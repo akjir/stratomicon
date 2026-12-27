@@ -115,12 +115,45 @@ pub(crate) fn find_entity_id_span(source: &str, entity_line: usize, entity_id: &
     let line_end = source[line_start..]
         .find('\n')
         .map_or(source.len(), |offset| line_start + offset);
-    let line_slice = &source[line_start..line_end];
-    if let Some(relative) = line_slice.find(entity_id) {
-        let start = line_start + relative;
-        return SourceSpan::new(start, start + entity_id.len());
+    let trimmed_line_end =
+        if line_end > line_start && source.as_bytes().get(line_end - 1) == Some(&b'\r') {
+            line_end - 1
+        } else {
+            line_end
+        };
+    let line_slice = &source[line_start..trimmed_line_end];
+    let bytes = line_slice.as_bytes();
+    let mut index: usize = 0;
+
+    // Skip optional leading horizontal whitespace (`SPACE` / `TAB`).
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
     }
-    SourceSpan::new(line_start, line_end)
+    // Skip `<entity_directive>` token.
+    let directive_start = index;
+    while matches!(bytes.get(index), Some(&byte) if !matches!(byte, b' ' | b'\t')) {
+        index += 1;
+    }
+    if index == directive_start {
+        return SourceSpan::new(line_start, trimmed_line_end);
+    }
+    // Skip mandatory horizontal whitespace between `<entity_directive>` and `<entity_id>`.
+    let separator_start = index;
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    if index > separator_start && !entity_id.is_empty() {
+        if let Some(after_id) = line_slice
+            .get(index..)
+            .and_then(|remainder| remainder.strip_prefix(entity_id))
+        {
+            if matches!(after_id.as_bytes().first(), Some(b' ' | b'\t')) {
+                let start = line_start + index;
+                return SourceSpan::new(start, start + entity_id.len());
+            }
+        }
+    }
+    SourceSpan::new(line_start, trimmed_line_end)
 }
 
 /// Returns the starting UTF-8 byte offset of 1-based `target_line` within `source`.
@@ -259,5 +292,47 @@ mod tests {
         assert_eq!(empty_diagnostic.start_line, 1);
         assert_eq!(empty_diagnostic.start_column, 1);
         assert!(empty_diagnostic.message.contains("(line 1)"));
+    }
+
+    #[test]
+    fn find_entity_id_span_targets_entity_id_token_when_directive_contains_id() {
+        let embedded = "NOM 1.0.0\n\nmy_4wElC0mE1a_doc 4wElC0mE1a 2026-12-06T12:00:00Z {\n}\n";
+        let embedded_span = find_entity_id_span(embedded, 3, "4wElC0mE1a");
+        assert_eq!(
+            embedded_span,
+            SourceSpan::new(29, 39),
+            "must highlight <entity_id> rather than substring inside <entity_directive>"
+        );
+        assert_eq!(
+            &embedded[embedded_span.start..embedded_span.end],
+            "4wElC0mE1a"
+        );
+
+        let diagnostic =
+            build_nom_diagnostic(embedded, &CoreError::DuplicateEntityId, embedded_span);
+        assert_eq!(diagnostic.start_line, 3);
+        assert_eq!(diagnostic.start_column, 19);
+        assert_eq!(diagnostic.end_column, 29);
+
+        let identical = "NOM 1.0.0\n\ncollection collection 2026-12-06T12:00:00Z {\n}\n";
+        let identical_span = find_entity_id_span(identical, 3, "collection");
+        assert_eq!(
+            identical_span,
+            SourceSpan::new(22, 32),
+            "must highlight second token when <entity_directive> equals <entity_id>"
+        );
+
+        let tabbed_crlf =
+            "NOM 1.0.0\r\n\r\n  \tcollection\t\tcollection\t2026-12-06T12:00:00Z {\r\n}\r\n";
+        let tabbed_span = find_entity_id_span(tabbed_crlf, 3, "collection");
+        assert_eq!(
+            &tabbed_crlf[tabbed_span.start..tabbed_span.end],
+            "collection"
+        );
+        let tabbed_diagnostic =
+            build_nom_diagnostic(tabbed_crlf, &CoreError::DuplicateEntityId, tabbed_span);
+        assert_eq!(tabbed_diagnostic.start_line, 3);
+        assert_eq!(tabbed_diagnostic.start_column, 16);
+        assert_eq!(tabbed_diagnostic.end_column, 26);
     }
 }

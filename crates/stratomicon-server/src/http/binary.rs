@@ -4,13 +4,18 @@
 //! Conditional binary HTTP response builders (`ETag`, `304`, `206`, `416`, `HEAD`, active-document
 //! sandbox CSP, and `nosniff`).
 
+use std::borrow::Cow;
+
 use axum::http::header::{
     HeaderName, HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use stratomicon_library::{encode_hex_lower, if_none_match_matches, sha256_bytes};
+use stratomicon_library::{
+    encode_hex_lower, if_none_match_matches, is_valid_http_field_value, is_valid_strong_etag,
+    sha256_bytes, trim_http_ows,
+};
 use stratomicon_protocol::ConditionalBinaryResponse;
 
 /// Strict sandbox CSP applied to untrusted active document MIME types (`text/html`, `image/svg+xml`,
@@ -23,16 +28,40 @@ const CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy"
 /// Byte length of the SHA-256 prefix encoded into strong HTTP `ETag` headers (128 bits).
 const ETAG_DIGEST_PREFIX_BYTES: usize = 16;
 
+/// Maximum combined UTF-8 bytes accepted across all `If-None-Match` header lines.
+const MAX_IF_NONE_MATCH_BYTES: usize = 8 * 1024;
+
+/// Maximum number of `If-None-Match` header lines evaluated on one HTTP request.
+const MAX_IF_NONE_MATCH_HEADER_VALUES: usize = 16;
+
+/// Maximum UTF-8 byte length accepted for a single HTTP `If-Range` header value.
+const MAX_IF_RANGE_HEADER_BYTES: usize = 1024;
+
+/// Maximum UTF-8 byte length accepted for a single HTTP `Range` header value.
+const MAX_RANGE_HEADER_BYTES: usize = 1024;
+
 /// Security header disabling MIME type sniffing on served vault and plugin assets.
 const NOSNIFF_HEADER: HeaderName = HeaderName::from_static("x-content-type-options");
 
 /// Controls whether active document MIME types receive [`ACTIVE_DOCUMENT_SANDBOX_CSP`].
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum ActiveDocumentCspPolicy {
-    /// Omit the strict sandbox header (for `--frontend-dir` app files and verified Core Mermaid sandbox HTML).
+    /// Omit the strict sandbox header (reserved for static `--frontend-dir` application assets).
     Exempt,
     /// Emit `Content-Security-Policy: sandbox; default-src 'none'` on active document MIME types.
     Sandbox,
+}
+
+/// Parsed RFC 9110 Section 13.1.5 `If-Range` precondition state for strong-ETag resources.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IfRangeHeader<'a> {
+    /// Request carried no `If-Range` header.
+    Absent,
+    /// Request carried a duplicate, oversized, malformed, weak-`ETag`, or HTTP-date `If-Range`
+    /// header that can never strongly match a strong `ETag` (requiring `Range` to be ignored).
+    Invalid,
+    /// Request carried one well-formed strong entity-tag (`"..."`) eligible for strong comparison.
+    StrongTag(&'a str),
 }
 
 /// Borrowed metadata applied to HTTP `206 Partial Content` headers for `GET` and `HEAD`.
@@ -47,24 +76,35 @@ struct PartialHeaderMetadata<'a> {
 }
 
 /// Builds a binary HTTP response for static `--frontend-dir` assets with explicit `Content-Type`,
-/// `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`, strong `ETag`, and `304` support
-/// without applying the untrusted-content sandbox CSP.
+/// `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`, strong `ETag`, `HEAD`, and `304`
+/// support without applying the untrusted-content sandbox CSP.
 #[must_use]
 pub(super) fn build_binary_response(
     request_headers: &HeaderMap,
     bytes: Vec<u8>,
     content_type: &'static str,
+    is_head: bool,
 ) -> Response {
     let digest = sha256_bytes(&bytes);
     let prefix = digest.get(..ETAG_DIGEST_PREFIX_BYTES).unwrap_or(&digest);
     let etag = format!("\"{}\"", encode_hex_lower(prefix));
-    let raw_if_none_match = request_headers
-        .get(IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok());
+    let raw_if_none_match = extract_if_none_match_header(request_headers);
 
-    if if_none_match_matches(raw_if_none_match, &etag) {
+    if if_none_match_matches(raw_if_none_match.as_deref(), &etag) {
         return build_conditional_binary_response_with_policy(
             ConditionalBinaryResponse::NotModified { etag },
+            ActiveDocumentCspPolicy::Exempt,
+        );
+    }
+    if is_head {
+        let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        return build_conditional_binary_response_with_policy(
+            ConditionalBinaryResponse::Head {
+                content_type,
+                etag,
+                supports_ranges: false,
+                total_size,
+            },
             ActiveDocumentCspPolicy::Exempt,
         );
     }
@@ -205,6 +245,107 @@ pub(super) fn build_conditional_binary_response_with_policy(
     }
 }
 
+/// Extracts and combines all `If-None-Match` header field lines per RFC 9110 Section 5.3 with
+/// strict header-count, byte-length, and RFC 9110 field-value bounds.
+///
+/// Returns `None` when absent, malformed, or exceeding bounds so callers fall back safely to `200`.
+#[must_use]
+pub(super) fn extract_if_none_match_header(headers: &HeaderMap) -> Option<Cow<'_, str>> {
+    let mut count: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut single_value: Option<&str> = None;
+    let mut combined: Option<String> = None;
+
+    for raw_value in headers.get_all(IF_NONE_MATCH) {
+        count += 1;
+        if count > MAX_IF_NONE_MATCH_HEADER_VALUES
+            || !is_valid_http_field_value(raw_value.as_bytes())
+        {
+            return None;
+        }
+        let text = raw_value.to_str().ok()?;
+        let trimmed = trim_http_ows(text);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(buffer) = combined.as_mut() {
+            total_bytes = total_bytes.saturating_add(2).saturating_add(trimmed.len());
+            if total_bytes > MAX_IF_NONE_MATCH_BYTES {
+                return None;
+            }
+            buffer.push_str(", ");
+            buffer.push_str(trimmed);
+        } else if let Some(first) = single_value {
+            total_bytes = first.len().saturating_add(2).saturating_add(trimmed.len());
+            if total_bytes > MAX_IF_NONE_MATCH_BYTES {
+                return None;
+            }
+            let mut buffer = String::with_capacity(total_bytes);
+            buffer.push_str(first);
+            buffer.push_str(", ");
+            buffer.push_str(trimmed);
+            combined = Some(buffer);
+        } else {
+            total_bytes = trimmed.len();
+            if total_bytes > MAX_IF_NONE_MATCH_BYTES {
+                return None;
+            }
+            single_value = Some(trimmed);
+        }
+    }
+
+    if let Some(owned) = combined {
+        Some(Cow::Owned(owned))
+    } else {
+        single_value.map(Cow::Borrowed)
+    }
+}
+
+/// Extracts and validates an optional single RFC 9110 Section 13.1.5 `If-Range` header for
+/// strong-ETag resources that do not emit `Last-Modified`.
+///
+/// Any duplicate, oversized, malformed, weak (`W/"..."`), or HTTP-date `If-Range` value returns
+/// [`IfRangeHeader::Invalid`] so callers suppress `Range` and return `200 OK` full content.
+#[must_use]
+pub(super) fn extract_if_range_header(headers: &HeaderMap) -> IfRangeHeader<'_> {
+    let mut values = headers.get_all(IF_RANGE).iter();
+    let Some(first) = values.next() else {
+        return IfRangeHeader::Absent;
+    };
+    if values.next().is_some()
+        || first.len() > MAX_IF_RANGE_HEADER_BYTES
+        || !is_valid_http_field_value(first.as_bytes())
+    {
+        return IfRangeHeader::Invalid;
+    }
+    let Ok(text) = first.to_str() else {
+        return IfRangeHeader::Invalid;
+    };
+    let trimmed = trim_http_ows(text);
+    if is_valid_strong_etag(trimmed) {
+        IfRangeHeader::StrongTag(trimmed)
+    } else {
+        IfRangeHeader::Invalid
+    }
+}
+
+/// Extracts a single bounded RFC 9110 `Range` header value.
+///
+/// Returns `None` when absent, when multiple `Range` header lines are present (falling back to
+/// `200 OK` full content per RFC 9110 Sections 5.3 and 14.1.2), or when invalid/oversized.
+#[must_use]
+pub(super) fn extract_single_range_header(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(RANGE).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    if first.len() > MAX_RANGE_HEADER_BYTES || !is_valid_http_field_value(first.as_bytes()) {
+        return None;
+    }
+    first.to_str().ok()
+}
+
 /// Inserts common `206 Partial Content` headers for both `GET` and `HEAD` ranged responses.
 fn apply_partial_headers(headers: &mut HeaderMap, meta: &PartialHeaderMetadata<'_>) {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(meta.content_type));
@@ -304,5 +445,60 @@ mod tests {
                 "unexpected CSP for `{safe_mime}`"
             );
         }
+    }
+
+    #[test]
+    fn extract_if_range_header_enforces_single_bounded_strong_etag_rules() {
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            extract_if_range_header(&empty_headers),
+            IfRangeHeader::Absent
+        );
+
+        let mut strong_headers = HeaderMap::new();
+        strong_headers.insert(IF_RANGE, HeaderValue::from_static(" \t\"abc123\"\t "));
+        assert_eq!(
+            extract_if_range_header(&strong_headers),
+            IfRangeHeader::StrongTag("\"abc123\"")
+        );
+
+        let mut duplicate_headers = HeaderMap::new();
+        duplicate_headers.append(IF_RANGE, HeaderValue::from_static("\"abc123\""));
+        duplicate_headers.append(IF_RANGE, HeaderValue::from_static("\"def456\""));
+        assert_eq!(
+            extract_if_range_header(&duplicate_headers),
+            IfRangeHeader::Invalid
+        );
+
+        for rejected in [
+            "W/\"abc123\"",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "*",
+            "",
+            "   ",
+            "unquoted-tag",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                IF_RANGE,
+                HeaderValue::from_str(rejected).expect("header value"),
+            );
+            assert_eq!(
+                extract_if_range_header(&headers),
+                IfRangeHeader::Invalid,
+                "expected IfRangeHeader::Invalid for `{rejected}`"
+            );
+        }
+
+        let oversized_tag = format!("\"{}\"", "a".repeat(MAX_IF_RANGE_HEADER_BYTES));
+        let mut oversized_headers = HeaderMap::new();
+        oversized_headers.insert(
+            IF_RANGE,
+            HeaderValue::from_str(&oversized_tag).expect("oversized header value"),
+        );
+        assert_eq!(
+            extract_if_range_header(&oversized_headers),
+            IfRangeHeader::Invalid
+        );
     }
 }

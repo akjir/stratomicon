@@ -41,6 +41,15 @@ impl<'a> QueryService<'a> {
         }
     }
 
+    /// Lists all indexed `.nom` entities up to `MAX_VAULT_FILES` without the search result cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`] when the query fails.
+    pub(crate) fn list_all_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
+        self.index.list_all_entities()
+    }
+
     /// Lists or searches indexed `.nom` entities matching `filter`.
     ///
     /// # Errors

@@ -305,23 +305,25 @@ pub(crate) async fn remove_config_option(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ConfigSnapshotDto, IpcError> {
-    let is_window_frame = (scope.kind == "module" || scope.kind == "section")
-        && scope.name == "app"
-        && key == "window_frame";
-    let (response, updated_frame_mode) = commands::run_blocking_ipc(
+    let is_window_frame = is_window_frame_config_target(&scope, &key);
+    let response = commands::run_blocking_ipc(
         state.inner(),
         "core",
         "Handled remove_config_option IPC request.",
         move |app_state| {
             let snapshot = app_state.core().remove_config_option(scope, &key)?;
-            let frame_mode =
-                is_window_frame.then(|| platform_window::configured_window_frame_mode(&app_state));
-            Ok::<_, IpcError>((snapshot, frame_mode))
+            if is_window_frame {
+                let _ = platform_window::configured_window_frame_mode(&app_state);
+            }
+            Ok::<_, IpcError>(snapshot)
         },
     )
     .await?;
-    if let Some(frame_mode) = updated_frame_mode {
-        platform_window::apply_window_frame_mode(&app_handle, frame_mode);
+    if is_window_frame {
+        platform_window::apply_window_frame_mode(
+            &app_handle,
+            state.inner().cached_window_frame_mode(),
+        );
     }
     Ok(response)
 }
@@ -333,18 +335,18 @@ pub(crate) async fn save_raw_config_nom(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ConfigSnapshotDto, IpcError> {
-    let (response, frame_mode) = commands::run_blocking_ipc(
+    let response = commands::run_blocking_ipc(
         state.inner(),
         "core",
         "Handled save_raw_config_nom IPC request.",
         move |app_state| {
             let snapshot = app_state.core().save_raw_config_nom(&raw_source)?;
-            let mode = platform_window::configured_window_frame_mode(&app_state);
-            Ok::<_, IpcError>((snapshot, mode))
+            let _ = platform_window::configured_window_frame_mode(&app_state);
+            Ok::<_, IpcError>(snapshot)
         },
     )
     .await?;
-    platform_window::apply_window_frame_mode(&app_handle, frame_mode);
+    platform_window::apply_window_frame_mode(&app_handle, state.inner().cached_window_frame_mode());
     Ok(response)
 }
 
@@ -357,23 +359,112 @@ pub(crate) async fn set_config_option(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ConfigSnapshotDto, IpcError> {
-    let is_window_frame = (scope.kind == "module" || scope.kind == "section")
-        && scope.name == "app"
-        && key == "window_frame";
-    let (response, updated_frame_mode) = commands::run_blocking_ipc(
+    let is_window_frame = is_window_frame_config_target(&scope, &key);
+    let response = commands::run_blocking_ipc(
         state.inner(),
         "core",
         "Handled set_config_option IPC request.",
         move |app_state| {
             let snapshot = app_state.core().set_config_option(scope, &key, &value)?;
-            let frame_mode =
-                is_window_frame.then(|| platform_window::configured_window_frame_mode(&app_state));
-            Ok::<_, IpcError>((snapshot, frame_mode))
+            if is_window_frame {
+                let _ = platform_window::configured_window_frame_mode(&app_state);
+            }
+            Ok::<_, IpcError>(snapshot)
         },
     )
     .await?;
-    if let Some(frame_mode) = updated_frame_mode {
-        platform_window::apply_window_frame_mode(&app_handle, frame_mode);
+    if is_window_frame {
+        platform_window::apply_window_frame_mode(
+            &app_handle,
+            state.inner().cached_window_frame_mode(),
+        );
     }
     Ok(response)
+}
+
+/// Returns true when `(scope, key)` targets desktop `app.window_frame`, matching the trimmed
+/// `ConfigScope::try_from` semantics on `scope.kind`.
+fn is_window_frame_config_target(scope: &ConfigScopeDto, key: &str) -> bool {
+    matches!(scope.kind.trim(), "module" | "section")
+        && scope.name == "app"
+        && key == "window_frame"
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value as JsonValue;
+    use stratomicon_core::RuntimeMode;
+    use stratomicon_protocol::ConfigScopeDto;
+
+    use crate::commands::platform_window;
+    use crate::ipc::AppState;
+
+    use super::*;
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn padded_module_scope_kind_updates_config_and_must_match_window_frame_target() {
+        let state = AppState::new(RuntimeMode::LocalVault);
+        for padded_kind in [" module ", "  section\t", "module", "section"] {
+            let scope = ConfigScopeDto {
+                kind: padded_kind.to_owned(),
+                name: "app".to_owned(),
+            };
+            assert!(
+                is_window_frame_config_target(&scope, "window_frame"),
+                "scope.kind `{padded_kind:?}` must match app.window_frame"
+            );
+        }
+        assert!(!is_window_frame_config_target(
+            &ConfigScopeDto {
+                kind: " plugin ".to_owned(),
+                name: "app".to_owned(),
+            },
+            "window_frame"
+        ));
+
+        let padded_scope = ConfigScopeDto {
+            kind: " module ".to_owned(),
+            name: "app".to_owned(),
+        };
+        let snapshot = state
+            .core()
+            .set_config_option(
+                padded_scope,
+                "window_frame",
+                &JsonValue::String("native".into()),
+            )
+            .expect("padded scope.kind is accepted by ConfigScope::try_from");
+        assert_eq!(
+            snapshot
+                .modules
+                .get("app")
+                .and_then(|section| section.get("window_frame")),
+            Some(&JsonValue::String("native".into()))
+        );
+        assert_eq!(
+            platform_window::configured_window_frame_mode(&state),
+            "native"
+        );
+        assert_eq!(state.cached_window_frame_mode(), "native");
+
+        // Concurrent later update to "custom" commits after "native": reading cached_window_frame_mode()
+        // post-await always observes the latest committed value ("custom") instead of stale "native".
+        let _ = state
+            .core()
+            .set_config_option(
+                ConfigScopeDto {
+                    kind: "section".to_owned(),
+                    name: "app".to_owned(),
+                },
+                "window_frame",
+                &JsonValue::String("custom".into()),
+            )
+            .expect("set custom frame mode");
+        assert_eq!(
+            platform_window::configured_window_frame_mode(&state),
+            "custom"
+        );
+        assert_eq!(state.cached_window_frame_mode(), "custom");
+    }
 }

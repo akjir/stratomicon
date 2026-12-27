@@ -273,14 +273,16 @@ impl PluginService {
         let allow_crash_level = self.registry().is_core_plugin(plugin_id);
         let source = LogSource::Plugin(plugin_id.to_owned());
         let mut recorded_any = false;
-        {
+        let store_updated = {
             let logger = sink.logger_mut();
+            let revision_before = logger.summary_counts().revision;
             for entry in entries.iter().take(MAX_WASM_LOG_ENTRIES_PER_CALL) {
                 recorded_any |=
                     record_single_wasm_log_entry(logger, &source, entry, allow_crash_level);
             }
-        }
-        sink.emit_log_update_if_recorded(recorded_any);
+            logger.summary_counts().revision != revision_before
+        };
+        sink.emit_log_update_if_recorded(recorded_any || store_updated);
     }
 
     /// Enriches a command payload with config (`config:read`) and binds an optional vault file (`file:read`).

@@ -420,21 +420,52 @@ fn extract_windows_drive_root(raw: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Returns true when the leading separator run mixes `/` and `\`.
+fn has_mixed_leading_separators(trimmed: &str) -> bool {
+    let mut saw_forward = false;
+    let mut saw_backward = false;
+    for byte in trimmed.bytes() {
+        match byte {
+            b'/' => saw_forward = true,
+            b'\\' => saw_backward = true,
+            _ => break,
+        }
+    }
+    saw_forward && saw_backward
+}
+
 /// Returns true when `segment` is a valid non-hidden relative vault path segment.
 fn is_valid_relative_segment(segment: &str) -> bool {
     segment != INTERNAL_METADATA_DIRECTORY
         && stratomicon_library::is_valid_relative_path_segment(segment)
 }
 
-/// Returns true when `trimmed` targets the Windows device namespace (`\\.\...` or `//./...`).
+/// Returns true when `segment` is a safe UNC host segment that cannot synthesize a Windows
+/// device/verbatim namespace or carry invalid host characters.
+fn is_valid_unc_server_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "?"
+        && segment != "."
+        && !segment.chars().any(|character| {
+            character.is_whitespace()
+                || matches!(character, '?' | '*' | ':' | '"' | '<' | '>' | '|')
+        })
+}
+
+/// Returns true when `trimmed` targets the Windows device namespace (`\\.\...`, `//./...`, or mixed).
 fn is_windows_device_namespace_prefix(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3 {
         return false;
     }
-    let has_prefix_slashes =
-        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
+    let has_prefix_slashes = matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/');
     has_prefix_slashes && bytes[2] == b'.' && (bytes.len() == 3 || matches!(bytes[3], b'\\' | b'/'))
+}
+
+/// Returns true when `trimmed` begins with a Windows drive-relative prefix (`C:`, `C:..`, `C:rel`).
+fn is_windows_drive_relative_prefix(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// Normalizes and validates slash-separated segments of a relative vault path, returning the
@@ -480,6 +511,9 @@ fn normalize_unc_segments(raw: &str) -> Result<String, CoreError> {
             continue;
         }
         validate_segment(segment)?;
+        if segment_count == 0 && !is_valid_unc_server_segment(segment) {
+            return Err(CoreError::InvalidVaultPathSegment);
+        }
         if segment_count > 0 {
             normalized.push('/');
         }
@@ -487,7 +521,7 @@ fn normalize_unc_segments(raw: &str) -> Result<String, CoreError> {
         segment_count += 1;
     }
 
-    if segment_count < 2 {
+    if segment_count < 2 || normalized.starts_with("//?/") || normalized.starts_with("//./") {
         return Err(CoreError::InvalidVaultPathSegment);
     }
 
@@ -495,9 +529,9 @@ fn normalize_unc_segments(raw: &str) -> Result<String, CoreError> {
 }
 
 /// Normalizes a trimmed path string while rejecting traversal, device namespace, malformed
-/// verbatim prefixes, and control-byte segments.
+/// verbatim prefixes, drive-relative paths, and control-byte segments.
 fn normalize_validated_path(trimmed: &str) -> Result<String, CoreError> {
-    if is_windows_device_namespace_prefix(trimmed) {
+    if has_mixed_leading_separators(trimmed) || is_windows_device_namespace_prefix(trimmed) {
         return Err(CoreError::InvalidVaultPathSegment);
     }
     if let Some(verbatim_rest) = strip_windows_verbatim_prefix(trimmed) {
@@ -517,12 +551,18 @@ fn normalize_validated_path(trimmed: &str) -> Result<String, CoreError> {
         return normalize_unc_segments(unc_rest);
     }
     if let Some(unc_rest) = trimmed.strip_prefix("//") {
-        if !unc_rest.starts_with(['/', '\\']) {
+        if !unc_rest.starts_with('/') {
             return normalize_unc_segments(unc_rest);
         }
     }
+    if trimmed.starts_with('\\') {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
     if let Some((drive, rest)) = extract_windows_drive_root(trimmed) {
         return normalize_windows_drive_segments(drive, rest);
+    }
+    if is_windows_drive_relative_prefix(trimmed) {
+        return Err(CoreError::InvalidVaultPathSegment);
     }
 
     let has_posix_root = trimmed.starts_with('/');
@@ -581,8 +621,7 @@ fn strip_windows_verbatim_prefix(trimmed: &str) -> Option<&str> {
     if bytes.len() < 3 {
         return None;
     }
-    let has_prefix_slashes =
-        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
+    let has_prefix_slashes = matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/');
     if !has_prefix_slashes || bytes[2] != b'?' {
         return None;
     }
@@ -592,9 +631,10 @@ fn strip_windows_verbatim_prefix(trimmed: &str) -> Option<&str> {
     matches!(bytes[3], b'\\' | b'/').then(|| &trimmed[4..])
 }
 
-/// Validates a single non-empty path segment against traversal, control characters, and `BiDi` overrides.
+/// Validates a single non-empty path segment against leading/trailing whitespace, traversal,
+/// control characters, and `BiDi` overrides.
 fn validate_segment(segment: &str) -> Result<(), CoreError> {
-    if segment == "." || segment == ".." {
+    if segment.trim() != segment || segment == "." || segment == ".." {
         return Err(CoreError::InvalidVaultPathSegment);
     }
 
@@ -662,6 +702,12 @@ mod tests {
                 parsed.as_ref().map(VaultPath::as_str).ok(),
                 Some(expected),
                 "expected valid normalization for `{input}`"
+            );
+            let reparsed = VaultPath::parse(expected);
+            assert_eq!(
+                reparsed.as_ref().map(VaultPath::as_str).ok(),
+                Some(expected),
+                "VaultPath::parse must be idempotent for `{expected}`"
             );
         }
     }
@@ -995,5 +1041,110 @@ mod tests {
                 "RelativeFolderPath must reject `{folder_input:?}`"
             );
         }
+    }
+
+    #[test]
+    fn vault_path_rejects_unc_synthesized_verbatim_prefix() {
+        for raw in [
+            r"\\?\UNC\?\Volume{1234}\vault",
+            "//?/UNC/?/Volume{1234}/vault",
+            r"\\?\UNC\?\GLOBALROOT\Device\HarddiskVolume1\vault",
+            r"\\?\UNC\?\pipe\test",
+            r"\\?\UNC\?\C:\Users\Alice\Vault",
+            r"\\?\UNC\host?\share",
+            r"\\?\UNC\host:80\share",
+            r"\\host*\share",
+            r"//??/share",
+        ] {
+            assert!(
+                matches!(
+                    VaultPath::parse(raw),
+                    Err(CoreError::InvalidVaultPathSegment)
+                ),
+                "expected InvalidVaultPathSegment for `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_path_rejects_windows_drive_relative_paths_and_traversal() {
+        for raw in [
+            "C:",
+            "C:.",
+            "C:..",
+            "C:../secret",
+            r"C:..\secret",
+            "C:./vault",
+            "C:relative",
+            "d:../other",
+        ] {
+            assert!(
+                matches!(
+                    VaultPath::parse(raw),
+                    Err(CoreError::InvalidVaultPathSegment)
+                ),
+                "expected InvalidVaultPathSegment for drive-relative path `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_path_rejects_mixed_slash_prefixes_nt_namespace_and_single_leading_backslash() {
+        for raw in [
+            r"\/?\Volume{1234}\vault",
+            r"/\?\Volume{1234}\vault",
+            r"//\?\Volume{1234}\vault",
+            r"///\?\Volume{1234}\vault",
+            r"\/.\pipe\test",
+            r"/\.\pipe\test",
+            r"\??\pipe\test",
+            r"\??\C:\Users\Alice\Vault",
+            r"\Users\Alice\Vault",
+            r"\C:\Users\Alice\Vault",
+            r"\/server\share\vault",
+            r"/\server\share\vault",
+        ] {
+            assert!(
+                matches!(
+                    VaultPath::parse(raw),
+                    Err(CoreError::InvalidVaultPathSegment)
+                ),
+                "expected InvalidVaultPathSegment for `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_path_rejects_whitespace_segments_and_preserves_idempotency() {
+        for raw in [
+            "/   /",
+            "/tmp/parent/   /",
+            "/tmp/parent/\u{00A0}/",
+            "/tmp/parent/vault /",
+            "/tmp/parent/ vault/",
+            "/tmp/parent/.. /",
+            "/tmp/parent/. /",
+            "//server/   /",
+            r"\\server\.. \",
+            r"\\. \pipe\test",
+            r"\\ . \share",
+            r"\\bad server\share",
+            "C:/   /",
+            "C:/vault /",
+        ] {
+            let parsed = VaultPath::parse(raw);
+            assert!(
+                matches!(parsed, Err(CoreError::InvalidVaultPathSegment)),
+                "expected InvalidVaultPathSegment for `{raw:?}`, got `{parsed:?}`"
+            );
+        }
+
+        let valid_with_interior_space =
+            VaultPath::parse("/home/stefan/My Vault/").expect("interior spaces remain valid");
+        assert_eq!(valid_with_interior_space.as_str(), "/home/stefan/My Vault");
+        assert_eq!(
+            VaultPath::parse(valid_with_interior_space.as_str()).ok(),
+            Some(valid_with_interior_space)
+        );
     }
 }

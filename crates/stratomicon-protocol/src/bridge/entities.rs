@@ -337,13 +337,15 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the vault switches mid-flight, or rebuilding fails.
     pub fn rebuild_index(&self) -> Result<IndexStatsDto, CoreBridgeError> {
+        let _rebuild_guard = self.lock_index_rebuild();
         let prepared = self.mutate_core("begin_index_rebuild", CoreApi::begin_index_rebuild)?;
         let vault_epoch = prepared.vault_epoch();
+        let rebuild_id = prepared.rebuild_id();
         let built = match prepared.build_staging() {
             Ok(built) => built,
             Err(error) => {
                 let _ = self.mutate_core("fail_index_rebuild", |api| {
-                    api.fail_index_rebuild(vault_epoch, &error);
+                    api.fail_index_rebuild_for_token(vault_epoch, rebuild_id, &error);
                     Ok(())
                 });
                 return Err(CoreBridgeError::Core(error));
@@ -365,6 +367,7 @@ impl CoreBridge {
         &self,
         force_rebuild: bool,
     ) -> Result<IndexRepairReportDto, CoreBridgeError> {
+        let _rebuild_guard = self.lock_index_rebuild();
         self.mutate_core("repair_index", |api| api.repair_index(force_rebuild))
             .map(IndexRepairReportDto::from)
     }

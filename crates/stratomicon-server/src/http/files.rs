@@ -3,8 +3,10 @@
 
 //! Non-`.nom` vault file routing, raw asset access, file handler preferences, and sync rules HTTP routes.
 
+use std::borrow::Cow;
+
 use axum::extract::State;
-use axum::http::header::{IF_NONE_MATCH, RANGE};
+use axum::http::header::IF_RANGE;
 use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -526,14 +528,14 @@ async fn handle_raw_vault_file(
         .strip_prefix("/api/files/raw/")
         .ok_or(ServerError::InvalidPathSegment)?;
     let relative_path = security::percent_decode_relative_path(raw_relative)?;
-    let if_none_match = headers
-        .get(IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let range_header = headers
-        .get(RANGE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
+    // Vault files emit only weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110 Sections
+    // 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range` must be ignored.
+    let range_header = if headers.contains_key(IF_RANGE) {
+        None
+    } else {
+        binary::extract_single_range_header(&headers).map(str::to_owned)
+    };
     let is_head = method == Method::HEAD;
     let outcome = run_blocking(move || {
         if is_head {

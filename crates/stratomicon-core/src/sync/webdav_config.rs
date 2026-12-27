@@ -106,8 +106,8 @@ impl Display for WebDavSyncMode {
 /// Vault-local `WebDAV` synchronization configuration (strictly non-secret).
 ///
 /// Stored in `tier vault_local` `config.nom` (`section "sync"`); credentials live separately in
-/// [`crate::SyncCredentialProvider`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// [`crate::SyncCredentialProvider`]. [`Debug`] redacts any embedded URL userinfo credentials.
+#[derive(Clone, Eq, PartialEq)]
 pub struct WebDavConfig {
     /// Explicit opt-in permitting unencrypted `http://` ONLY for loopback or private LAN hosts.
     pub allow_insecure_local_http: bool,
@@ -170,6 +170,25 @@ impl WebDavConfig {
             endpoint_path: parsed.endpoint_path,
             scheme: parsed.scheme,
         })
+    }
+}
+
+impl Debug for WebDavConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("WebDavConfig")
+            .field("allow_insecure_local_http", &self.allow_insecure_local_http)
+            .field("base_path", &self.base_path)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("enabled", &self.enabled)
+            .field("endpoint_url", &sanitize_url_for_debug(&self.endpoint_url))
+            .field("max_retries", &self.max_retries)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("retry_base_delay_ms", &self.retry_base_delay_ms)
+            .field("sync_interval_seconds", &self.sync_interval_seconds)
+            .field("sync_mode", &self.sync_mode)
+            .field("username", &self.username)
+            .finish()
     }
 }
 
@@ -256,14 +275,16 @@ impl Debug for ConfigureWebDavSyncRequest {
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("sync_interval_seconds", &self.sync_interval_seconds)
             .field("sync_mode", &self.sync_mode)
-            .field("url", &self.url)
+            .field("url", &sanitize_url_for_debug(&self.url))
             .field("username", &self.username)
             .finish()
     }
 }
 
 /// Sanitized snapshot of the active vault's `WebDAV` configuration (never exposing secrets).
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// [`Debug`] also redacts any embedded URL userinfo credentials.
+#[derive(Clone, Eq, PartialEq)]
 pub struct WebDavSyncConfigSnapshot {
     /// Explicit opt-in allowing unencrypted `http://` only for loopback or private LAN hosts.
     pub allow_insecure_local_http: bool,
@@ -283,6 +304,23 @@ pub struct WebDavSyncConfigSnapshot {
     pub url: String,
     /// Non-secret `WebDAV` username (empty when unset).
     pub username: String,
+}
+
+impl Debug for WebDavSyncConfigSnapshot {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("WebDavSyncConfigSnapshot")
+            .field("allow_insecure_local_http", &self.allow_insecure_local_http)
+            .field("base_path", &self.base_path)
+            .field("configured", &self.configured)
+            .field("enabled", &self.enabled)
+            .field("has_credentials", &self.has_credentials)
+            .field("sync_interval_seconds", &self.sync_interval_seconds)
+            .field("sync_mode", &self.sync_mode)
+            .field("url", &sanitize_url_for_debug(&self.url))
+            .field("username", &self.username)
+            .finish()
+    }
 }
 
 /// Request payload for non-mutating `WebDAV` connection tests with optional unsaved overrides.
@@ -315,7 +353,7 @@ impl Debug for TestWebDavConnectionRequest {
                 &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
-            .field("url", &self.url)
+            .field("url", &self.url.as_deref().map(sanitize_url_for_debug))
             .field("username", &self.username)
             .finish()
     }
@@ -360,12 +398,7 @@ impl ValidatedWebDavEndpoint {
     /// Returns the endpoint origin + endpoint path without `base_path` (no trailing slash).
     #[must_use]
     pub fn endpoint_url(&self) -> String {
-        if self.endpoint_path.is_empty() {
-            format!("{}://{}", self.scheme, self.authority)
-        } else {
-            let encoded = encode_relative_path_segments(self.endpoint_path.trim_start_matches('/'));
-            format!("{}://{}/{encoded}", self.scheme, self.authority)
-        }
+        format_canonical_webdav_url(&self.scheme, &self.authority, &self.endpoint_path)
     }
 
     /// Builds the percent-encoded URL for a vault-relative object path, rejecting traversal and
@@ -444,6 +477,11 @@ impl ValidatedWebDavEndpoint {
                 reason: "PROPFIND href must not contain query or fragment components".to_owned(),
             });
         }
+        if contains_forbidden_encoded_delimiter(raw_path) {
+            return Err(RemoteError::InvalidPath {
+                reason: "PROPFIND href contains forbidden encoded path delimiters".to_owned(),
+            });
+        }
         let decoded = percent_decode_utf8(raw_path).map_err(|_| RemoteError::InvalidPath {
             reason: "PROPFIND href failed UTF-8 percent-decoding".to_owned(),
         })?;
@@ -511,6 +549,14 @@ impl ValidatedWebDavEndpoint {
         } else {
             format!("{}://{}{encoded_root}", self.scheme, self.authority)
         }
+    }
+
+    /// Returns `true` when `self` and `other` share the exact same normalized `(scheme, host, port)`
+    /// origin (honoring case-insensitive hostnames, canonical IPv6 addresses, and default ports).
+    #[must_use]
+    pub fn same_origin(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && authorities_match(&self.authority, &other.authority, &self.scheme)
     }
 
     /// Returns the decoded normalized vault root path (leading `/`, no trailing `/`, or `""`).
@@ -612,14 +658,11 @@ pub fn validate_webdav_url(
     allow_insecure_local_http: bool,
 ) -> Result<String, RemoteError> {
     let parsed = parse_and_validate_webdav_url(raw_url, allow_insecure_local_http)?;
-    if parsed.endpoint_path.is_empty() {
-        Ok(format!("{}://{}", parsed.scheme, parsed.authority))
-    } else {
-        Ok(format!(
-            "{}://{}{}",
-            parsed.scheme, parsed.authority, parsed.endpoint_path
-        ))
-    }
+    Ok(format_canonical_webdav_url(
+        &parsed.scheme,
+        &parsed.authority,
+        &parsed.endpoint_path,
+    ))
 }
 
 /// Validates a vault-relative `WebDAV` object path, strictly excluding hidden metadata paths
@@ -679,6 +722,42 @@ pub fn validate_webdav_username(username: Option<&str>) -> Result<(), RemoteErro
     Ok(())
 }
 
+/// Returns `true` when `left_url` and `right_url` both validate under their respective HTTP
+/// policies and share the exact same normalized `(scheme, host, port)` origin.
+#[must_use]
+pub(crate) fn webdav_urls_share_origin(
+    left_url: &str,
+    left_allow_insecure_local_http: bool,
+    right_url: &str,
+    right_allow_insecure_local_http: bool,
+) -> bool {
+    let (Ok(left), Ok(right)) = (
+        parse_and_validate_webdav_url(left_url, left_allow_insecure_local_http),
+        parse_and_validate_webdav_url(right_url, right_allow_insecure_local_http),
+    ) else {
+        return false;
+    };
+    left.scheme == right.scheme
+        && authorities_match(&left.authority, &right.authority, &left.scheme)
+}
+
+/// Returns `true` when `raw_path` contains percent-encoded `/`, `\`, or NUL (`%2F`, `%5C`, `%00`).
+fn contains_forbidden_encoded_delimiter(raw_path: &str) -> bool {
+    let bytes = raw_path.as_bytes();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = bytes[index + 1].to_ascii_lowercase();
+            let low = bytes[index + 2].to_ascii_lowercase();
+            if matches!((high, low), (b'2', b'f') | (b'5', b'c') | (b'0', b'0')) {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Percent-encodes each `/`-separated relative path segment using RFC 3986 unreserved characters.
 fn encode_relative_path_segments(relative_path: &str) -> String {
     let mut encoded = String::with_capacity(relative_path.len() + 16);
@@ -735,6 +814,17 @@ fn extract_host_from_authority(authority: &str) -> Result<String, RemoteError> {
         validate_port_suffix(&format!(":{port_text}"))?;
     }
     Ok(host.to_ascii_lowercase())
+}
+
+/// Formats a validated `(scheme, authority, decoded_endpoint_path)` tuple into its canonical
+/// percent-encoded `WebDAV` endpoint URL (no trailing slash).
+fn format_canonical_webdav_url(scheme: &str, authority: &str, endpoint_path: &str) -> String {
+    if endpoint_path.is_empty() {
+        format!("{scheme}://{authority}")
+    } else {
+        let encoded_path = encode_relative_path_segments(endpoint_path.trim_start_matches('/'));
+        format!("{scheme}://{authority}/{encoded_path}")
+    }
 }
 
 /// Returns `true` when `host` is loopback (`127.0.0.0/8`, `::1`, `localhost`) or a private RFC 1918 /
@@ -828,6 +918,12 @@ fn parse_and_validate_webdav_url(
     }
 
     let normalized_path = validate_endpoint_url_path(raw_path)?;
+    let canonical_url = format_canonical_webdav_url(&scheme, authority, &normalized_path);
+    if canonical_url.len() > MAX_WEBDAV_URL_BYTES {
+        return Err(RemoteError::InvalidConfiguration {
+            reason: format!("WebDAV endpoint URL exceeds {MAX_WEBDAV_URL_BYTES} bytes."),
+        });
+    }
     Ok(ParsedWebDavUrl {
         authority: authority.to_owned(),
         endpoint_path: normalized_path,
@@ -851,6 +947,37 @@ fn percent_encode_segment(segment: &str) -> String {
         }
     }
     output
+}
+
+/// Redacts embedded userinfo credentials before the first path/query/fragment boundary in a single URL.
+fn redact_single_url_userinfo(raw_url: &str) -> String {
+    let Some((scheme, rest)) = raw_url.split_once("://") else {
+        return raw_url.to_owned();
+    };
+    let authority_end = rest
+        .bytes()
+        .position(|byte| matches!(byte, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_index) = authority.rfind('@') else {
+        return raw_url.to_owned();
+    };
+    let userinfo = &authority[..at_index];
+    let host_and_tail = &rest[at_index + 1..];
+    match userinfo.split_once(':') {
+        Some((username, _)) => format!("{scheme}://{username}:[REDACTED]@{host_and_tail}"),
+        None => format!("{scheme}://[REDACTED]@{host_and_tail}"),
+    }
+}
+
+/// Sanitizes an arbitrary or unvalidated `WebDAV` URL for [`Debug`] output without masking empty values.
+fn sanitize_url_for_debug(raw_url: &str) -> String {
+    if raw_url.is_empty() {
+        return String::new();
+    }
+    let userinfo_redacted = redact_single_url_userinfo(raw_url);
+    let redacted = sanitize_log_text(&userinfo_redacted, &[]);
+    sanitize_single_line_label(&redacted, MAX_WEBDAV_ERROR_BYTES)
 }
 
 /// Strips a matching `<scheme>://<authority>` prefix from an absolute `PROPFIND` `<href>`.
@@ -895,18 +1022,27 @@ fn authorities_match(left: &str, right: &str, scheme: &str) -> bool {
         == normalize_authority_for_match(right, default_port)
 }
 
-/// Normalizes an authority string for origin matching by lowercasing and stripping default ports.
+/// Normalizes an authority string for origin matching by lowercasing, canonicalizing IPv6
+/// literals, and stripping default ports (`80`/`443`).
 fn normalize_authority_for_match(authority: &str, default_port: Option<&str>) -> String {
     let lower = authority.to_ascii_lowercase();
-    if let Some(port) = default_port {
-        let suffix = format!(":{port}");
-        if let Some(stripped) = lower.strip_suffix(&suffix) {
-            if !stripped.contains(':') || stripped.ends_with(']') {
-                return stripped.to_owned();
+    let without_default_port = default_port
+        .and_then(|port| {
+            let suffix = format!(":{port}");
+            lower
+                .strip_suffix(&suffix)
+                .filter(|stripped| !stripped.contains(':') || stripped.ends_with(']'))
+        })
+        .unwrap_or(lower.as_str());
+
+    if let Some(after_open) = without_default_port.strip_prefix('[') {
+        if let Some((ipv6_text, tail)) = after_open.split_once(']') {
+            if let Ok(ipv6) = ipv6_text.parse::<Ipv6Addr>() {
+                return format!("[{ipv6}]{tail}");
             }
         }
     }
-    lower
+    without_default_port.to_owned()
 }
 
 /// Validates an optional `:port` suffix (`1..=65535`).
@@ -942,8 +1078,7 @@ fn validate_endpoint_url_path(raw_path: &str) -> Result<String, RemoteError> {
     if raw_path.is_empty() || raw_path == "/" {
         return Ok(String::new());
     }
-    let lower = raw_path.to_ascii_lowercase();
-    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+    if contains_forbidden_encoded_delimiter(raw_path) {
         return Err(RemoteError::InvalidConfiguration {
             reason: "WebDAV endpoint URL path contains forbidden encoded path delimiters."
                 .to_owned(),
@@ -1138,5 +1273,176 @@ mod tests {
         assert!(!clean.contains("YWxpY2U6bXktc3VwZXItcHc="));
         assert!(!clean.contains('\n'));
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn relative_path_from_href_rejects_percent_encoded_delimiters() {
+        let mut config = WebDavConfig::new("https://cloud.example.com/dav");
+        config.base_path = "my vault".to_owned();
+        let endpoint = config.validate_endpoint().expect("valid endpoint");
+
+        for encoded_escape in [
+            "/dav/my%20vault%2FNotes/secret.nom",
+            "/dav/my%20vault%2fNotes/secret.nom",
+            "/dav/my%20vault/Notes/a%2Fb.nom",
+            "/dav/my%20vault/Notes/a%5Cb.nom",
+            "/dav/my%20vault/Notes/a%5cb.nom",
+            "/dav/my%20vault/Notes/a%00b.nom",
+        ] {
+            assert!(
+                endpoint.relative_path_from_href(encoded_escape).is_err(),
+                "expected encoded delimiter rejection for `{encoded_escape}`"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_webdav_url_is_idempotent_for_percent_encoded_paths() {
+        for raw in [
+            "https://cloud.example.com/remote.php/dav/files/alice%20smith",
+            "https://cloud.example.com/dav/team%231",
+            "https://cloud.example.com/dav/q%3Fa",
+            "https://cloud.example.com/dav/100%25",
+            "https://cloud.example.com/dav/%252f",
+        ] {
+            let normalized = validate_webdav_url(raw, false).expect("valid encoded url");
+            assert_eq!(
+                validate_webdav_url(&normalized, false)
+                    .expect("normalized url must remain RFC 3986 valid"),
+                normalized,
+                "url `{raw}` normalized to `{normalized}` must be idempotent"
+            );
+            let config = WebDavConfig::new(normalized.clone());
+            assert_eq!(
+                config
+                    .validate_endpoint()
+                    .expect("normalized url must validate as endpoint")
+                    .endpoint_url(),
+                normalized
+            );
+        }
+    }
+
+    #[test]
+    fn debug_formatting_redacts_url_userinfo_passwords() {
+        let url = "https://alice:hunter2-secret@cloud.example.com/dav".to_owned();
+        let bare_token_url = "https://bare-secret-token@cloud.example.com/dav".to_owned();
+
+        let config = WebDavConfig::new(url.clone());
+        let config_debug = format!("{config:?}");
+        assert!(!config_debug.contains("hunter2-secret"));
+        assert!(config_debug.contains("[REDACTED]"));
+
+        let bare_config = WebDavConfig::new(bare_token_url.clone());
+        assert!(!format!("{bare_config:?}").contains("bare-secret-token"));
+
+        let test_request = TestWebDavConnectionRequest {
+            url: Some(url.clone()),
+            ..TestWebDavConnectionRequest::default()
+        };
+        assert!(!format!("{test_request:?}").contains("hunter2-secret"));
+
+        let configure_request = ConfigureWebDavSyncRequest {
+            allow_insecure_local_http: false,
+            base_path: String::new(),
+            bearer_token: None,
+            clear_credentials: false,
+            enabled: true,
+            password: None,
+            sync_interval_seconds: DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
+            sync_mode: WebDavSyncMode::Manual,
+            url: url.clone(),
+            username: String::new(),
+        };
+        assert!(!format!("{configure_request:?}").contains("hunter2-secret"));
+
+        let snapshot = WebDavSyncConfigSnapshot {
+            allow_insecure_local_http: false,
+            base_path: String::new(),
+            configured: true,
+            enabled: true,
+            has_credentials: false,
+            sync_interval_seconds: DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
+            sync_mode: WebDavSyncMode::Manual,
+            url,
+            username: String::new(),
+        };
+        assert!(!format!("{snapshot:?}").contains("hunter2-secret"));
+
+        let default_config_debug = format!("{:?}", WebDavConfig::default());
+        assert!(default_config_debug.contains("endpoint_url: \"\""));
+    }
+
+    #[test]
+    fn webdav_origin_matching_normalizes_case_default_ports_and_ipv6_and_rejects_downgrade() {
+        assert!(webdav_urls_share_origin(
+            "https://Cloud.Example.COM:443/dav/a",
+            false,
+            "https://cloud.example.com/dav/b",
+            false,
+        ));
+        assert!(webdav_urls_share_origin(
+            "http://[::1]:80/dav",
+            true,
+            "http://[0:0:0:0:0:0:0:1]/other",
+            true,
+        ));
+        assert!(!webdav_urls_share_origin(
+            "https://127.0.0.1:8443/dav",
+            false,
+            "http://127.0.0.1:8443/dav",
+            true,
+        ));
+        assert!(!webdav_urls_share_origin(
+            "https://cloud.example.com/dav",
+            false,
+            "https://cloud.example.com:8443/dav",
+            false,
+        ));
+        assert!(!webdav_urls_share_origin(
+            "https://a.example.com/dav",
+            false,
+            "https://b.example.com/dav",
+            false,
+        ));
+
+        let left = WebDavConfig::new("https://Cloud.Example.COM:443/dav/one")
+            .validate_endpoint()
+            .expect("left endpoint");
+        let right = WebDavConfig::new("https://cloud.example.com/dav/two")
+            .validate_endpoint()
+            .expect("right endpoint");
+        let other = WebDavConfig::new("https://evil.example.com/dav/two")
+            .validate_endpoint()
+            .expect("other endpoint");
+        assert!(left.same_origin(&right));
+        assert!(!left.same_origin(&other));
+    }
+
+    #[test]
+    fn validate_webdav_url_enforces_max_bytes_on_percent_encoded_output_and_stays_idempotent() {
+        let raw = format!("https://cloud.example.com/dav/{}", "ü".repeat(400));
+        assert!(raw.len() <= MAX_WEBDAV_URL_BYTES);
+        match validate_webdav_url(&raw, false) {
+            Ok(normalized) => {
+                assert!(
+                    normalized.len() <= MAX_WEBDAV_URL_BYTES,
+                    "normalized URL length {} exceeded MAX_WEBDAV_URL_BYTES",
+                    normalized.len()
+                );
+                assert_eq!(
+                    validate_webdav_url(&normalized, false)
+                        .expect("normalized URL must remain valid on re-validation"),
+                    normalized
+                );
+            }
+            Err(RemoteError::InvalidConfiguration { .. }) => {}
+            Err(other) => {
+                assert!(
+                    matches!(other, RemoteError::InvalidConfiguration { .. }),
+                    "unexpected error: {other:?}"
+                );
+            }
+        }
     }
 }

@@ -15,22 +15,24 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use stratomicon_core::{
-        AcknowledgedMeta, ArgumentToken, BlockMember, BlockNode, BlockUpdatePatch, CleanupMode,
-        ConflictKind, CoreApi, CoreError, CoreEvent, CreateEntityRequest, DeletionResolution,
-        DeviceConfig, FieldNode, HistoryListRequest, HistoryOrigin, IndexHealthStatus, JsonValue,
-        MutationSource, NewBlockInput, NomBaseErrorCode, NomSyncHandler, NomUtcTimestamp,
-        PutCondition, ReadFailureMode, ReconcileInput, ReconcileResult, RemoteError, RemoteEtag,
-        RemoteObject, RemoteObjectMeta, RemoteOperationKind, RemoteOperationRecord, RuntimeMode,
-        SimulatorError, SyncConflictBuilder, SyncConflictReport, SyncEngine, SyncEngineConfig,
+        AcknowledgedMeta, AppendBlockRequest, ArgumentToken, BlockMember, BlockNode,
+        BlockUpdatePatch, CleanupMode, ConflictKind, CoreApi, CoreError, CoreEvent,
+        CreateEntityRequest, DeletionResolution, DeviceConfig, FieldNode, HistoryListRequest,
+        HistoryOrigin, IndexHealthStatus, JsonValue, MutationSource, NewBlockInput,
+        NomBaseErrorCode, NomSyncHandler, NomUtcTimestamp, PutCondition, ReadFailureMode,
+        ReconcileInput, ReconcileResult, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta,
+        RemoteOperationKind, RemoteOperationRecord, RuntimeMode, SimulatorError,
+        SyncConflictBuilder, SyncConflictReport, SyncCoreAccess, SyncEngine, SyncEngineConfig,
         SyncError, SyncHandler, SyncRemote, SyncSimulator, WasmEngine, WriteFailureMode,
         MAX_PUBLISH_RETRIES,
     };
     use stratomicon_library::nom_base::parse_nom_base_str;
+    use stratomicon_library::sha256_hex;
     use stratomicon_plugin::{
         PluginError, SyncDecision, SyncHookContext, WasmFileInput, WasmModuleCacheKey,
         WasmPluginInfo, WasmSandboxLimits,
@@ -1515,33 +1517,120 @@ mod tests {
         assert_integrity(&simulator, "vault-b");
     }
 
-    /// Scenario 10: Different plugin sets across Vault A (with `mermaid`) and Vault B (without
-    /// `mermaid`) preserve unknown blocks losslessly through pull, sibling edits, AND concurrent
-    /// 3-way merges (`NOM-SYNC-017` graceful degradation).
+    /// Scenario 10: Different plugin sets across Vault A (with optional `diagram-opt`) and Vault B
+    /// (without `diagram-opt`) preserve unknown blocks losslessly through pull, sibling edits, AND
+    /// concurrent 3-way merges (`NOM-SYNC-017` graceful degradation).
     #[test]
     fn scenario_10_plugin_version_differences_preserve_unknown_blocks_through_merge() {
         let temp = TempSimDir::new("s10");
         let mut simulator =
             SyncSimulator::new(temp.path(), utc("2026-06-01T10:00:00Z")).expect("create simulator");
-        let plugins_dir = repo_core_plugins_dir();
+        let plugins_dir = temp.path().join("core-plugins");
+        let app_docs_src = repo_core_plugins_dir().join("app-docs");
+        let app_docs_dst = plugins_dir.join("app-docs");
+        fs::create_dir_all(app_docs_dst.join("rulesets")).expect("create app-docs rulesets dir");
+        fs::create_dir_all(app_docs_dst.join("ui")).expect("create app-docs ui dir");
+        fs::copy(
+            app_docs_src.join("plugin.nom"),
+            app_docs_dst.join("plugin.nom"),
+        )
+        .expect("copy app-docs plugin.nom");
+        fs::copy(
+            app_docs_src.join("rulesets").join("document.nom"),
+            app_docs_dst.join("rulesets").join("document.nom"),
+        )
+        .expect("copy app-docs document.nom");
+        fs::write(app_docs_dst.join("ui").join("app-docs.js"), "export {};\n")
+            .expect("write app-docs stub ui");
+        fs::write(app_docs_dst.join("ui").join("app-docs.css"), "")
+            .expect("write app-docs stub css");
+        let seeds_src = app_docs_src.join("assets").join("starter");
+        let seeds_dst = app_docs_dst.join("assets").join("starter");
+        let mut copy_stack = vec![(seeds_src, seeds_dst)];
+        while let Some((src_dir, dst_dir)) = copy_stack.pop() {
+            fs::create_dir_all(&dst_dir).expect("create app-docs starter dir");
+            for entry in fs::read_dir(&src_dir).expect("read starter seeds") {
+                let entry = entry.expect("starter seed entry");
+                let file_type = entry.file_type().expect("file type");
+                let next_dst = dst_dir.join(entry.file_name());
+                if file_type.is_dir() {
+                    copy_stack.push((entry.path(), next_dst));
+                } else if file_type.is_file() {
+                    fs::copy(entry.path(), next_dst).expect("copy starter seed");
+                }
+            }
+        }
+        let diagram_plugin_dir = plugins_dir.join("diagram-opt");
+        fs::create_dir_all(diagram_plugin_dir.join("rulesets"))
+            .expect("create diagram-opt rulesets dir");
+        fs::write(
+            diagram_plugin_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7dIaGrAm10 2026-12-09T00:00:00Z {\n",
+                "    plugin_spec 0.4.0\n",
+                "    id diagram-opt\n",
+                "    name \"Optional diagrams\"\n",
+                "    version 0.1.0\n",
+                "    origin core\n",
+                "    ruleset_file rs-diagram 2026-12-09T00:00:00Z {\n",
+                "        path \"rulesets/diagram.nom\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write diagram-opt manifest");
+        fs::write(
+            diagram_plugin_dir.join("rulesets").join("diagram.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "ruleset 7dIaGrAmR2 2026-12-09T00:00:00Z {\n",
+                "    ruleset_spec 0.5.0\n",
+                "    version 0.1.0\n",
+                "    namespace core\n",
+                "    block_rule blk-diagram-card 2026-12-09T00:00:00Z {\n",
+                "        directive diagram_card\n",
+                "        applies_to *\n",
+                "        sub_blocks closed\n",
+                "        unknown_fields preserve\n",
+                "        field body {\n",
+                "            name body\n",
+                "            cardinality 1 1\n",
+                "            arg 1 {\n",
+                "                type string\n",
+                "            }\n",
+                "        }\n",
+                "        field caption {\n",
+                "            name caption\n",
+                "            cardinality 0 1\n",
+                "            arg 1 {\n",
+                "                type string\n",
+                "                length 0 256\n",
+                "            }\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write diagram-opt ruleset");
 
         simulator
             .add_device(DeviceConfig::new("vault-a").with_core_plugins_dir(&plugins_dir))
-            .expect("add vault-a with mermaid");
+            .expect("add vault-a with diagram-opt");
         simulator
             .add_device(
                 DeviceConfig::new("vault-b")
                     .with_core_plugins_dir(&plugins_dir)
-                    .with_excluded_core_plugins(["mermaid"]),
+                    .with_excluded_core_plugins(["diagram-opt"]),
             )
-            .expect("add vault-b without mermaid");
+            .expect("add vault-b without diagram-opt");
 
-        let mermaid_block = BlockNode {
+        let diagram_block = BlockNode {
             children: vec![
                 BlockMember::Field(quoted_field("body", "flowchart TD\n    A --> B")),
                 BlockMember::Field(quoted_field("caption", "Sync pipeline")),
             ],
-            directive: "mermaid_diagram".to_owned(),
+            directive: "diagram_card".to_owned(),
             id: "diag1".to_owned(),
             modified: Some(utc("2026-06-01T10:00:00Z")),
             span: None,
@@ -1564,11 +1653,11 @@ mod tests {
                 "DiagramNote.nom",
                 vec![
                     text_block("intro", "Written on A", utc("2026-06-01T10:00:00Z")),
-                    mermaid_block,
+                    diagram_block,
                     future_plugin_block,
                 ],
             ))
-            .expect("create entity with mermaid and future blocks on A");
+            .expect("create entity with diagram and future blocks on A");
         let entity_id = created.file.entity.id.clone();
 
         let _ = simulator.sync_device("vault-a").expect("push from A");
@@ -1576,7 +1665,7 @@ mod tests {
         assert_eq!(pull_b.pulled, vec!["DiagramNote.nom"]);
         assert_vaults_converged(&simulator, "vault-a", "vault-b");
 
-        // Concurrent 3-way merge: Vault A updates `mermaid_diagram` while Vault B (lacking mermaid
+        // Concurrent 3-way merge: Vault A updates `diagram_card` while Vault B (lacking diagram-opt
         // and future_kanban rulesets) concurrently edits `intro`!
         let _ = simulator.advance_all_clocks(Duration::from_mins(5));
         let _ = simulator
@@ -1587,20 +1676,20 @@ mod tests {
                 "diag1",
                 body_update_patch("flowchart TD\n    A --> B --> C"),
             )
-            .expect("update mermaid block on A");
+            .expect("update diagram block on A");
         let _ = simulator
             .device_mut("vault-b")
             .expect("vault-b")
             .update_block(
                 &entity_id,
                 "intro",
-                body_update_patch("Edited on B without mermaid plugin"),
+                body_update_patch("Edited on B without diagram plugin"),
             )
             .expect("edit intro on B without stripping unknown blocks");
 
         let _ = simulator
             .sync_device("vault-a")
-            .expect("push A mermaid edit");
+            .expect("push A diagram edit");
         let merge_b = simulator
             .sync_device("vault-b")
             .expect("B merges concurrently preserving unknown blocks");
@@ -1617,9 +1706,9 @@ mod tests {
         assert_eq!(final_a.file.entity.blocks.len(), 3);
         assert_eq!(
             block_body_text(&final_a.file.entity.blocks[0]),
-            Some("Edited on B without mermaid plugin")
+            Some("Edited on B without diagram plugin")
         );
-        assert_eq!(final_a.file.entity.blocks[1].directive, "mermaid_diagram");
+        assert_eq!(final_a.file.entity.blocks[1].directive, "diagram_card");
         assert_eq!(
             block_body_text(&final_a.file.entity.blocks[1]),
             Some("flowchart TD\n    A --> B --> C")
@@ -2800,5 +2889,3512 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
             .expect("reopen vault");
         let reopened_status = reopened.get_sync_status().expect("reopened sync status");
         assert_eq!(reopened_status.baseline_entry_count, 1);
+    }
+
+    fn pick_ordered_binary_pair() -> (Vec<u8>, Vec<u8>) {
+        let first = b"binary-payload-alpha-120".to_vec();
+        let second = b"binary-payload-beta-120".to_vec();
+        if sha256_hex(&second) > sha256_hex(&first) {
+            (first, second)
+        } else {
+            (second, first)
+        }
+    }
+
+    /// Regression for #120 (part 1): `run_cycle_steps` must re-check `handled_paths` inside its
+    /// loop so a `keep_both` binary conflict copy already present on remote is never deleted in
+    /// the same cycle.
+    #[test]
+    fn keep_both_conflict_copy_already_on_remote_is_not_deleted_in_same_cycle() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r120-copy-delete", "2026-06-01T10:00:00Z");
+        let (loser_bytes, winner_bytes) = pick_ordered_binary_pair();
+        assert!(sha256_hex(&winner_bytes) > sha256_hex(&loser_bytes));
+        let loser_hash8 = &sha256_hex(&loser_bytes)[..8];
+        let copy_path = format!("data.conflict-{loser_hash8}.bin");
+        assert!("data.bin" < copy_path.as_str());
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("data.bin", b"v0")
+            .expect("seed v0");
+        let _ = simulator.sync_device("vault-a").expect("push v0");
+        let _ = simulator.sync_device("vault-b").expect("pull v0");
+
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .write_raw_vault_file_and_reconcile("data.bin", &winner_bytes)
+            .expect("write winner on B");
+        let _ = simulator.sync_device("vault-b").expect("push winner");
+        // Seed remote with the deterministic conflict copy (e.g., created by another peer).
+        let _ = simulator
+            .remote()
+            .put_object(&copy_path, &loser_bytes, PutCondition::IfNoneMatch)
+            .expect("seed remote conflict copy");
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("data.bin", &loser_bytes)
+            .expect("write loser on A");
+
+        let sync_a = simulator.sync_device("vault-a").expect("sync A");
+        assert!(
+            !sync_a.deleted_remote.contains(&copy_path),
+            "conflict copy must NOT be deleted from remote in the same cycle: {sync_a:?}"
+        );
+        let remote_copy = simulator
+            .remote()
+            .get_object(&copy_path)
+            .expect("get remote copy");
+        assert_eq!(
+            remote_copy.as_ref().map(|obj| obj.bytes.as_slice()),
+            Some(loser_bytes.as_slice()),
+            "remote conflict copy must remain intact with loser bytes"
+        );
+        let _ = simulator.sync_device("vault-b").expect("sync B pulls copy");
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+        assert_eq!(
+            simulator
+                .device("vault-b")
+                .expect("b")
+                .read_vault_file_bytes(&copy_path)
+                .expect("read copy on B"),
+            loser_bytes
+        );
+    }
+
+    /// Regression for #120 (part 2): `persist_and_publish_extra_file` must not overwrite or corrupt
+    /// baseline when an unrelated file already occupies `extra.relative_path` on local or remote.
+    #[test]
+    fn keep_both_conflict_copy_path_collision_preserves_unrelated_file_and_extra_bytes() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r120-copy-collision", "2026-06-01T10:00:00Z");
+        let (loser_bytes, winner_bytes) = pick_ordered_binary_pair();
+        let loser_hash8 = &sha256_hex(&loser_bytes)[..8];
+        let colliding_path = format!("data.conflict-{loser_hash8}.bin");
+        let unrelated_bytes = b"UNRELATED-USER-FILE-CONTENT-DO-NOT-CLOBBER".to_vec();
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("data.bin", b"v0")
+            .expect("seed v0");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile(&colliding_path, &unrelated_bytes)
+            .expect("seed unrelated file at colliding path");
+        let _ = simulator.sync_device("vault-a").expect("push initial");
+        let _ = simulator.sync_device("vault-b").expect("pull initial");
+
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .write_raw_vault_file_and_reconcile("data.bin", &winner_bytes)
+            .expect("edit B");
+        let _ = simulator.sync_device("vault-b").expect("push B");
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("data.bin", &loser_bytes)
+            .expect("edit A");
+        let _ = simulator.sync_device("vault-a").expect("reconcile A");
+        let _ = simulator.sync_device("vault-b").expect("converge B");
+        let _ = simulator.sync_device("vault-a").expect("stabilize A");
+
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes(&colliding_path)
+                .expect("unrelated file preserved locally"),
+            unrelated_bytes,
+            "pre-existing unrelated file must remain untouched"
+        );
+        assert_eq!(
+            simulator
+                .remote()
+                .get_object(&colliding_path)
+                .expect("remote colliding path")
+                .expect("exists remotely")
+                .bytes,
+            unrelated_bytes,
+            "pre-existing unrelated file must remain untouched remotely"
+        );
+        let files_a = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .list_vault_files()
+            .expect("list vault files");
+        let preserved_loser = files_a.iter().any(|entry| {
+            entry.relative_path != "data.bin"
+                && entry.relative_path != colliding_path
+                && simulator
+                    .device("vault-a")
+                    .expect("a")
+                    .read_vault_file_bytes(&entry.relative_path)
+                    .ok()
+                    .as_deref()
+                    == Some(loser_bytes.as_slice())
+        });
+        assert!(
+            preserved_loser,
+            "secondary conflict bytes must be preserved at a collision-free path; files={files_a:?}"
+        );
+    }
+
+    /// Regression for #121: `handle_remote_move` must enforce Layer B prior-ETag and Layer C
+    /// timestamp rollback checks on stateless remotes (`sync_generation() == Ok(None)`).
+    #[test]
+    fn stateless_remote_move_enforces_layer_b_prior_etag_and_layer_c_timestamp_rollback() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r121-move-rollback", "2026-06-01T10:00:00Z");
+        let created = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "old.nom",
+                vec![text_block("b1", "Backup v1", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create old.nom");
+        let entity_id = created.file.entity.id.clone();
+
+        let _ = simulator.sync_device("vault-a").expect("push v1");
+        let _ = simulator.sync_device("vault-b").expect("pull v1");
+        let backup_v1 = simulator.capture_remote_snapshot().expect("snapshot v1");
+
+        let _ = simulator.advance_all_clocks(Duration::from_hours(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&entity_id, "new.nom")
+            .expect("move old -> new");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .update_block(&entity_id, "b1", body_update_patch("Newer v2"))
+            .expect("update to v2");
+        let _ = simulator.sync_device("vault-a").expect("push v2");
+        let _ = simulator.sync_device("vault-b").expect("pull v2");
+
+        // Vault B also edits new.nom locally before backup restore (tests the merged branch too).
+        let _ = simulator.advance_all_clocks(Duration::from_mins(5));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .update_block(&entity_id, "b1", body_update_patch("Even newer v3"))
+            .expect("edit v3 on B");
+
+        simulator
+            .restore_remote_snapshot(&backup_v1)
+            .expect("restore backup_v1");
+
+        let blind_a = GenerationBlindRemote(simulator.remote().device_client("vault-a"));
+        let sync_a = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-a").expect("a").core_mut(),
+                &blind_a,
+            )
+            .expect("sync A with generation-blind remote");
+        assert!(
+            sync_a
+                .conflicts
+                .iter()
+                .any(|report| report.kind == ConflictKind::SyncGenerationRollback),
+            "expected SyncGenerationRollback on vault-a, got {sync_a:?}"
+        );
+        assert!(
+            sync_a.moved_local.is_empty(),
+            "rollback must not move vault-a back to old.nom: {sync_a:?}"
+        );
+        let entity_a = simulator
+            .device("vault-a")
+            .expect("a")
+            .get_entity(&entity_id)
+            .expect("entity intact on A");
+        assert_eq!(entity_a.relative_path, "new.nom");
+        assert_eq!(
+            block_body_text(&entity_a.file.entity.blocks[0]),
+            Some("Newer v2")
+        );
+        assert!(!simulator
+            .device("vault-a")
+            .expect("a")
+            .vault_dir()
+            .join("old.nom")
+            .exists());
+
+        let blind_b = GenerationBlindRemote(simulator.remote().device_client("vault-b"));
+        let sync_b = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-b").expect("b").core_mut(),
+                &blind_b,
+            )
+            .expect("sync B with generation-blind remote");
+        assert!(
+            sync_b
+                .conflicts
+                .iter()
+                .any(|report| report.kind == ConflictKind::SyncGenerationRollback),
+            "expected SyncGenerationRollback on vault-b, got {sync_b:?}"
+        );
+        assert!(
+            sync_b.moved_local.is_empty(),
+            "rollback must not move vault-b back to old.nom: {sync_b:?}"
+        );
+        let entity_b = simulator
+            .device("vault-b")
+            .expect("b")
+            .get_entity(&entity_id)
+            .expect("entity intact on B");
+        assert_eq!(entity_b.relative_path, "new.nom");
+        assert_eq!(
+            block_body_text(&entity_b.file.entity.blocks[0]),
+            Some("Even newer v3")
+        );
+    }
+
+    /// Regression for #122: when `rollback_detected` is `true`, `sync_single_path` must not
+    /// resurrect previously deleted files from backup and must not execute remote PUT/DELETE writes.
+    #[test]
+    fn rollback_detected_cycle_does_not_resurrect_deleted_files_or_write_to_rolled_back_remote() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r122-no-resurrect", "2026-06-01T10:00:00Z");
+        let keep = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "keep.nom",
+                vec![text_block("k1", "Keep v1", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create keep.nom");
+        let deleted_later = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "deleted_later.nom",
+                vec![text_block("d1", "Delete me", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create deleted_later.nom");
+        let _ = simulator.sync_device("vault-a").expect("push v1");
+        let backup_v1 = simulator.capture_remote_snapshot().expect("snapshot v1");
+
+        let _ = simulator.advance_all_clocks(Duration::from_hours(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .update_block(&keep.file.entity.id, "k1", body_update_patch("Keep v2"))
+            .expect("update keep");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .delete_entity(&deleted_later.file.entity.id)
+            .expect("delete deleted_later");
+        let _ = simulator.sync_device("vault-a").expect("push v2 + delete");
+
+        // Also create a brand-new local file that must not be written to the rolled-back remote.
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "brand_new_local.nom",
+                vec![text_block("n1", "New local", utc("2026-06-01T11:00:00Z"))],
+            ))
+            .expect("create brand_new_local");
+
+        simulator
+            .restore_remote_snapshot(&backup_v1)
+            .expect("restore backup_v1");
+
+        let ops_before = simulator
+            .remote()
+            .operation_log()
+            .expect("ops before")
+            .len();
+        let sync_a = simulator.sync_device("vault-a").expect("sync rollback");
+        let ops_after = simulator.remote().operation_log().expect("ops after");
+        let remote_writes: Vec<&RemoteOperationRecord> = ops_after
+            .get(ops_before..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.kind,
+                    RemoteOperationKind::Put | RemoteOperationKind::Delete
+                )
+            })
+            .collect();
+
+        assert!(
+            !sync_a.pulled.contains(&"deleted_later.nom".to_owned()),
+            "deleted_later.nom must not be resurrected on rollback: {sync_a:?}"
+        );
+        assert!(
+            !simulator
+                .device("vault-a")
+                .expect("a")
+                .vault_dir()
+                .join("deleted_later.nom")
+                .exists(),
+            "deleted_later.nom must not exist on local disk after rollback"
+        );
+        assert!(
+            sync_a.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::SyncGenerationRollback
+                    && report.relative_path == "deleted_later.nom"
+                    && report.local_revision.is_none()
+                    && report.remote_revision.is_some()
+            }),
+            "expected SyncGenerationRollback conflict for deleted_later.nom: {:?}",
+            sync_a.conflicts
+        );
+        assert!(
+            remote_writes.is_empty(),
+            "no remote PUT/DELETE mutations may execute against a rolled-back server: {remote_writes:?}"
+        );
+        assert!(
+            simulator
+                .remote()
+                .get_object("brand_new_local.nom")
+                .expect("check remote")
+                .is_none(),
+            "brand_new_local.nom must not be pushed during rollback"
+        );
+    }
+
+    /// Regression for #123: alphabetical path processing must not delete post-backup files before
+    /// Layer C timestamp rollback detection runs on a stateless remote with evicted `ETags`.
+    #[test]
+    fn layer_c_timestamp_rollback_preserves_alphabetically_earlier_post_backup_files() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r123-layer-c-order", "2026-06-01T10:00:00Z");
+        let z_doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "z_existing.nom",
+                vec![text_block("z1", "Backup v0", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create z_existing");
+        let _ = simulator.sync_device("vault-a").expect("push v0");
+        let backup_v0 = simulator.capture_remote_snapshot().expect("snapshot v0");
+
+        // Perform 17 updates to evict backup_v0's ETag from MAX_PREVIOUS_REMOTE_ETAGS (16).
+        for step in 1..=17 {
+            let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .update_block(
+                    &z_doc.file.entity.id,
+                    "z1",
+                    body_update_patch(&format!("Revision {step}")),
+                )
+                .expect("edit z_existing");
+            let _ = simulator.sync_device("vault-a").expect("sync revision");
+        }
+
+        let post_backup = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a_post_backup.nom",
+                vec![text_block(
+                    "a1",
+                    "Created after backup",
+                    utc("2026-06-01T10:17:00Z"),
+                )],
+            ))
+            .expect("create a_post_backup");
+        let _ = simulator.sync_device("vault-a").expect("push post backup");
+
+        simulator
+            .restore_remote_snapshot(&backup_v0)
+            .expect("restore backup_v0");
+
+        let blind_remote = GenerationBlindRemote(simulator.remote().device_client("vault-a"));
+        let sync_a = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-a").expect("a").core_mut(),
+                &blind_remote,
+            )
+            .expect("sync with blind remote");
+        assert!(
+            sync_a.deleted_local.is_empty(),
+            "post-backup file a_post_backup.nom must NOT be deleted before Layer C runs: {sync_a:?}"
+        );
+        assert!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .get_entity(&post_backup.file.entity.id)
+                .is_ok(),
+            "a_post_backup.nom must survive on local disk and in SQLite"
+        );
+        assert!(sync_a.conflicts.iter().any(|report| {
+            report.kind == ConflictKind::SyncGenerationRollback
+                && report.relative_path == "a_post_backup.nom"
+        }));
+        assert!(sync_a.conflicts.iter().any(|report| {
+            report.kind == ConflictKind::SyncGenerationRollback
+                && report.relative_path == "z_existing.nom"
+        }));
+    }
+
+    /// Regression for #124: spec-compliant `NOM-SYNC-008` tombstone expiry pruning must NOT
+    /// trigger false-positive `SyncGenerationRollback`.
+    #[test]
+    fn nom_sync_008_tombstone_expiry_pruning_does_not_trigger_false_rollback() {
+        let temp = TempSimDir::new("r124-tombstone-prune");
+        let mut simulator =
+            SyncSimulator::new(temp.path(), utc("2026-01-01T00:00:00Z")).expect("sim");
+        let plugins_dir = repo_core_plugins_dir();
+        for id in ["vault-a", "vault-b"] {
+            simulator
+                .add_device(
+                    DeviceConfig::new(id)
+                        .with_core_plugins_dir(&plugins_dir)
+                        .with_tombstone_retention_days(30),
+                )
+                .expect("add device");
+        }
+
+        let doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "doc.nom",
+                vec![
+                    text_block("b1", "Keep", utc("2026-01-01T00:00:00Z")),
+                    text_block("b2", "Temp", utc("2026-01-01T00:00:00Z")),
+                ],
+            ))
+            .expect("create doc.nom");
+        let other = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "zz_other.nom",
+                vec![text_block("o1", "Other v1", utc("2026-01-01T00:00:00Z"))],
+            ))
+            .expect("create zz_other.nom");
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // At T2: edit b2 (b2.modified = T2, entity.modified stays T1) and immediately delete b2
+        // at the same T2 -> entity.modified = T2 while deleted b2 @ T2+1s > T2!
+        let _ = simulator.advance_all_clocks_days(1);
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .update_block(&doc.file.entity.id, "b2", body_update_patch("Edited at T2"))
+            .expect("edit b2 at T2");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .delete_block(&doc.file.entity.id, "b2")
+            .expect("delete b2 at same T2");
+        let _ = simulator.sync_device("vault-a").expect("push tombstoned");
+        let _ = simulator.sync_device("vault-b").expect("pull tombstoned");
+
+        // Advance 31 days -> save_entity on vault-b triggers NOM-SYNC-008 #3 expiry pruning
+        // without advancing entity.modified!
+        let _ = simulator.advance_all_clocks_days(31);
+        let current_b = simulator
+            .device("vault-b")
+            .expect("b")
+            .get_entity(&doc.file.entity.id)
+            .expect("get doc on B");
+        assert_eq!(current_b.file.deleted.len(), 1);
+        let saved_b = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .save_entity(&current_b.file)
+            .expect("save_entity triggers tombstone pruning");
+        assert!(
+            saved_b.file.deleted.is_empty(),
+            "expired tombstone should be pruned on save"
+        );
+        assert_eq!(
+            saved_b.file.entity.modified, current_b.file.entity.modified,
+            "NOM-SYNC-008 #3 pruning must not advance entity.modified"
+        );
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .update_block(&other.file.entity.id, "o1", body_update_patch("Other v2"))
+            .expect("edit zz_other on B");
+        let _ = simulator.sync_device("vault-b").expect("push pruned doc");
+
+        let sync_a = simulator
+            .sync_device("vault-a")
+            .expect("sync A must pull pruned doc cleanly");
+        assert!(
+            sync_a.conflicts.is_empty(),
+            "tombstone expiry pruning must NOT trigger SyncGenerationRollback: {:?}",
+            sync_a.conflicts
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// Regression for #125 (part 1): local move destination collision must record a conflict
+    /// instead of returning `Err(PreconditionFailed)` and wedging the vault.
+    #[test]
+    fn local_move_destination_collision_records_conflict_without_wedging_vault_sync() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r125-dest-collision", "2026-06-01T10:00:00Z");
+        let e1 = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "old.nom",
+                vec![text_block("b1", "Entity 1", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create old.nom");
+        let _ = simulator.sync_device("vault-a").expect("push old.nom");
+        let _ = simulator.sync_device("vault-b").expect("pull old.nom");
+
+        // Offline: A moves old.nom -> target.nom and creates unrelated other.nom;
+        // B creates independent target.nom (E2) and syncs.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&e1.file.entity.id, "target.nom")
+            .expect("move on A");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "other.nom",
+                vec![text_block("o1", "Unrelated", utc("2026-06-01T10:01:00Z"))],
+            ))
+            .expect("create other.nom on A");
+
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .create_entity(&document_create_request(
+                "target.nom",
+                vec![text_block("b2", "Entity 2", utc("2026-06-01T10:01:00Z"))],
+            ))
+            .expect("create target.nom on B");
+        let _ = simulator.sync_device("vault-b").expect("push E2");
+
+        let sync_a = simulator
+            .sync_device("vault-a")
+            .expect("destination collision must not abort sync_once");
+        assert!(
+            sync_a.pushed.contains(&"other.nom".to_owned()),
+            "unrelated files must still sync cleanly: {sync_a:?}"
+        );
+        assert!(
+            sync_a.conflicts.iter().any(|report| {
+                matches!(
+                    report.kind,
+                    ConflictKind::PathConflict | ConflictKind::EntityMismatch
+                )
+            }),
+            "destination collision must persist a conflict report: {sync_a:?}"
+        );
+        // Repeated sync must also remain non-fatal and idempotent.
+        let repeat_a = simulator
+            .sync_device("vault-a")
+            .expect("repeated sync must stay healthy");
+        assert!(
+            !repeat_a.conflicts.is_empty(),
+            "repeated sync must continue reporting destination collision conflict: {repeat_a:?}"
+        );
+    }
+
+    /// Remote wrapper simulating a concurrent remote edit on `target_delete_path` right before
+    /// `delete_object` executes (triggering non-atomic PUT+DELETE `PreconditionFailed`).
+    struct RaceOnDeleteRemote<R> {
+        concurrent_bytes: Vec<u8>,
+        fired: AtomicBool,
+        inner: R,
+        race_remote: stratomicon_core::SimulatedRemote,
+        target_delete_path: String,
+    }
+
+    impl<R: SyncRemote> SyncRemote for RaceOnDeleteRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            if path == self.target_delete_path && !self.fired.swap(true, Ordering::SeqCst) {
+                let _ = self.race_remote.put_object(
+                    path,
+                    &self.concurrent_bytes,
+                    PutCondition::IfMatch(expected_etag.clone()),
+                );
+            }
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Remote wrapper simulating a network drop on the first `delete_object` for
+    /// `target_delete_path` after `put_object` already succeeded.
+    struct DropFirstDeleteRemote<R> {
+        fired: AtomicBool,
+        inner: R,
+        target_delete_path: String,
+    }
+
+    impl<R: SyncRemote> SyncRemote for DropFirstDeleteRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            if path == self.target_delete_path && !self.fired.swap(true, Ordering::SeqCst) {
+                return Err(RemoteError::Unavailable {
+                    message: "simulated network drop after PUT".to_owned(),
+                });
+            }
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Regression for #125 (part 2): `handle_local_move` must recover cleanly from non-atomic
+    /// PUT+DELETE races (`PreconditionFailed` or interrupted delete) without leaving duplicates.
+    #[test]
+    fn local_move_recovers_from_non_atomic_put_delete_precondition_failure() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r125-put-del-race", "2026-06-01T10:00:00Z");
+        let created = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "old.nom",
+                vec![
+                    text_block("b1", "Base 1", utc("2026-06-01T10:00:00Z")),
+                    text_block("b2", "Base 2", utc("2026-06-01T10:00:00Z")),
+                ],
+            ))
+            .expect("create old.nom");
+        let entity_id = created.file.entity.id.clone();
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&entity_id, "moved.nom")
+            .expect("move on A");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .update_block(&entity_id, "b1", body_update_patch("Local A edit"))
+            .expect("edit b1 on A");
+
+        // Prepare a concurrent remote edit to b2 on vault-b (not yet pushed).
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .update_block(&entity_id, "b2", body_update_patch("Concurrent B edit"))
+            .expect("edit b2 on B");
+        let concurrent_bytes = simulator
+            .device("vault-b")
+            .expect("b")
+            .read_vault_file_bytes("old.nom")
+            .expect("read B bytes");
+
+        let racing_remote = RaceOnDeleteRemote {
+            concurrent_bytes,
+            fired: AtomicBool::new(false),
+            inner: simulator.remote().device_client("vault-a"),
+            race_remote: simulator.remote().clone(),
+            target_delete_path: "old.nom".to_owned(),
+        };
+        let sync_a = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-a").expect("a").core_mut(),
+                &racing_remote,
+            )
+            .expect("PUT+DELETE race must recover cleanly");
+        assert!(
+            sync_a.conflicts.is_empty(),
+            "PUT+DELETE retry recovery must finish with zero conflicts: {sync_a:?}"
+        );
+        assert!(
+            simulator
+                .remote()
+                .get_object("old.nom")
+                .expect("check old.nom")
+                .is_none(),
+            "old.nom must be removed from remote after retry recovery"
+        );
+        assert!(simulator
+            .remote()
+            .get_object("moved.nom")
+            .expect("check moved.nom")
+            .is_some());
+
+        let _ = simulator.sync_device("vault-b").expect("sync B");
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+        let final_doc = simulator
+            .device("vault-a")
+            .expect("a")
+            .get_entity(&entity_id)
+            .expect("final entity");
+        assert_eq!(final_doc.relative_path, "moved.nom");
+        assert_eq!(
+            block_body_text(find_block(&final_doc.file.entity.blocks, "b1").expect("b1")),
+            Some("Local A edit")
+        );
+        assert_eq!(
+            block_body_text(find_block(&final_doc.file.entity.blocks, "b2").expect("b2")),
+            Some("Concurrent B edit")
+        );
+
+        // Also verify recovery when a network drop interrupts DELETE after PUT already succeeded,
+        // leaving duplicate remote objects at old and new paths across cycles.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&entity_id, "final_moved.nom")
+            .expect("move moved.nom -> final_moved.nom");
+        let drop_remote = DropFirstDeleteRemote {
+            fired: AtomicBool::new(false),
+            inner: simulator.remote().device_client("vault-a"),
+            target_delete_path: "moved.nom".to_owned(),
+        };
+        let dropped = SyncEngine::new().sync_once(
+            simulator.device_mut("vault-a").expect("a").core_mut(),
+            &drop_remote,
+        );
+        assert!(
+            dropped.is_err(),
+            "injected network drop on delete_object must abort first cycle"
+        );
+        assert!(simulator
+            .remote()
+            .get_object("moved.nom")
+            .expect("old path still on remote")
+            .is_some());
+        assert!(simulator
+            .remote()
+            .get_object("final_moved.nom")
+            .expect("new path already put on remote")
+            .is_some());
+        let recovered = simulator
+            .sync_device("vault-a")
+            .expect("next sync must recover interrupted 2-step move instead of wedging");
+        assert!(
+            recovered.conflicts.is_empty(),
+            "interrupted 2-step move recovery must have 0 conflicts: {recovered:?}"
+        );
+        assert!(simulator
+            .remote()
+            .get_object("moved.nom")
+            .expect("old path deleted after recovery")
+            .is_none());
+        let _ = simulator.sync_device("vault-b").expect("sync B");
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// Regression for #127: `handle_remote_move` must record a conflict when `remote_dest` is
+    /// already occupied locally instead of reporting `deferred_local_occ` or mutating remote.
+    #[test]
+    fn remote_move_target_path_exists_records_conflict_without_mutating_remote() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r127-target-exists", "2026-06-01T10:00:00Z");
+        let e1 = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "old.nom",
+                vec![text_block("b1", "Entity 1", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create old.nom");
+        let _ = simulator.sync_device("vault-a").expect("push old.nom");
+        let _ = simulator.sync_device("vault-b").expect("pull old.nom");
+
+        // Vault B moves old.nom -> new.nom and syncs.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&e1.file.entity.id, "new.nom")
+            .expect("move on B");
+        let _ = simulator.sync_device("vault-b").expect("push move B");
+
+        // Vault A creates an independent local file at new.nom (E2) and also edits old.nom.
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "new.nom",
+                vec![text_block("b2", "Entity 2", utc("2026-06-01T10:01:00Z"))],
+            ))
+            .expect("create independent new.nom on A");
+
+        let remote_before = simulator
+            .remote()
+            .get_object("new.nom")
+            .expect("get remote new.nom")
+            .expect("remote new.nom exists");
+
+        // Case A: old.nom unchanged on A.
+        let sync_a_unchanged = simulator
+            .sync_device("vault-a")
+            .expect("sync A with target collision");
+        assert!(
+            sync_a_unchanged.deferred_local_occ.is_empty(),
+            "deterministic TargetPathExists must NOT be deferred_local_occ: {sync_a_unchanged:?}"
+        );
+        assert!(
+            sync_a_unchanged.conflicts.iter().any(|report| {
+                matches!(
+                    report.kind,
+                    ConflictKind::PathConflict | ConflictKind::EntityMismatch
+                )
+            }),
+            "expected PathConflict/EntityMismatch on target collision: {sync_a_unchanged:?}"
+        );
+
+        // Case B: old.nom also edited locally on A -> must still record conflict WITHOUT mutating remote!
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .update_block(&e1.file.entity.id, "b1", body_update_patch("Edited on A"))
+            .expect("edit old.nom on A");
+        let sync_a_edited = simulator
+            .sync_device("vault-a")
+            .expect("sync A edited with target collision");
+        assert!(
+            sync_a_edited.deferred_local_occ.is_empty(),
+            "edited remote move collision must not report deferred_local_occ: {sync_a_edited:?}"
+        );
+        assert!(
+            !sync_a_edited.conflicts.is_empty(),
+            "edited remote move collision must persist conflict: {sync_a_edited:?}"
+        );
+        let remote_after = simulator
+            .remote()
+            .get_object("new.nom")
+            .expect("get remote new.nom after")
+            .expect("remote new.nom still exists");
+        assert_eq!(
+            remote_after.meta.etag, remote_before.meta.etag,
+            "remote new.nom must NOT be mutated when local target path is occupied"
+        );
+        assert_eq!(remote_after.bytes, remote_before.bytes);
+    }
+
+    /// Regression for #128: single-device path reuse (delete + move), chain renames, and swaps
+    /// must converge cleanly on untouched peers with zero entity loss and zero false conflicts.
+    #[test]
+    fn entity_move_graph_converges_path_reuse_chain_renames_and_swaps() {
+        // Subtest 1: Delete b.nom (E2) + Move a.nom (E1) -> b.nom.
+        {
+            let (_temp, mut simulator) =
+                two_device_simulator("r128-path-reuse", "2026-06-01T10:00:00Z");
+            let e1 = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .create_entity(&document_create_request(
+                    "a.nom",
+                    vec![text_block("a1", "Entity 1", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create a.nom");
+            let e2 = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .create_entity(&document_create_request(
+                    "b.nom",
+                    vec![text_block("b1", "Entity 2", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create b.nom");
+            let _ = simulator.sync_device("vault-a").expect("push init");
+            let _ = simulator.sync_device("vault-b").expect("pull init");
+
+            let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .delete_entity(&e2.file.entity.id)
+                .expect("delete b.nom on A");
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .move_entity(&e1.file.entity.id, "b.nom")
+                .expect("move a.nom -> b.nom on A");
+
+            let sync_a = simulator.sync_device("vault-a").expect("sync A reuse");
+            assert!(sync_a.conflicts.is_empty(), "A conflicts: {sync_a:?}");
+            let sync_b = simulator
+                .sync_device("vault-b")
+                .expect("sync untouched B reuse");
+            assert!(sync_b.conflicts.is_empty(), "B conflicts: {sync_b:?}");
+            assert_vaults_converged(&simulator, "vault-a", "vault-b");
+            let b_e1 = simulator
+                .device("vault-b")
+                .expect("b")
+                .get_entity(&e1.file.entity.id)
+                .expect("E1 must survive on untouched B");
+            assert_eq!(b_e1.relative_path, "b.nom");
+            assert!(simulator
+                .device("vault-b")
+                .expect("b")
+                .get_entity(&e2.file.entity.id)
+                .is_err());
+        }
+
+        // Subtest 2: Chain rename b.nom (E2) -> c.nom, then a.nom (E1) -> b.nom.
+        {
+            let (_temp, mut simulator) =
+                two_device_simulator("r128-chain-rename", "2026-06-01T10:00:00Z");
+            let e1 = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .create_entity(&document_create_request(
+                    "a.nom",
+                    vec![text_block("a1", "Entity 1", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create a.nom");
+            let e2 = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .create_entity(&document_create_request(
+                    "b.nom",
+                    vec![text_block("b1", "Entity 2", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create b.nom");
+            let _ = simulator.sync_device("vault-a").expect("push init");
+            let _ = simulator.sync_device("vault-b").expect("pull init");
+
+            let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .move_entity(&e2.file.entity.id, "c.nom")
+                .expect("move b -> c");
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .move_entity(&e1.file.entity.id, "b.nom")
+                .expect("move a -> b");
+
+            let sync_a = simulator.sync_device("vault-a").expect("sync A chain");
+            assert!(sync_a.conflicts.is_empty(), "A conflicts: {sync_a:?}");
+            let sync_b = simulator
+                .sync_device("vault-b")
+                .expect("sync untouched B chain");
+            assert!(sync_b.conflicts.is_empty(), "B conflicts: {sync_b:?}");
+            assert_vaults_converged(&simulator, "vault-a", "vault-b");
+            assert_eq!(
+                simulator
+                    .device("vault-b")
+                    .expect("b")
+                    .get_entity(&e1.file.entity.id)
+                    .expect("E1 on B")
+                    .relative_path,
+                "b.nom"
+            );
+            assert_eq!(
+                simulator
+                    .device("vault-b")
+                    .expect("b")
+                    .get_entity(&e2.file.entity.id)
+                    .expect("E2 on B")
+                    .relative_path,
+                "c.nom"
+            );
+        }
+
+        // Subtest 3: Swap a.nom (E1) <-> b.nom (E2).
+        {
+            let (_temp, mut simulator) = two_device_simulator("r128-swap", "2026-06-01T10:00:00Z");
+            let e1 = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .create_entity(&document_create_request(
+                    "a.nom",
+                    vec![text_block("a1", "Entity 1", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create a.nom");
+            let e2 = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .create_entity(&document_create_request(
+                    "b.nom",
+                    vec![text_block("b1", "Entity 2", utc("2026-06-01T10:00:00Z"))],
+                ))
+                .expect("create b.nom");
+            let _ = simulator.sync_device("vault-a").expect("push init");
+            let _ = simulator.sync_device("vault-b").expect("pull init");
+
+            let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .move_entity(&e1.file.entity.id, "swap_tmp.nom")
+                .expect("move a -> tmp");
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .move_entity(&e2.file.entity.id, "a.nom")
+                .expect("move b -> a");
+            let _ = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .move_entity(&e1.file.entity.id, "b.nom")
+                .expect("move tmp -> b");
+
+            let sync_a = simulator.sync_device("vault-a").expect("sync A swap");
+            assert!(sync_a.conflicts.is_empty(), "A conflicts: {sync_a:?}");
+            let sync_b = simulator
+                .sync_device("vault-b")
+                .expect("sync untouched B swap");
+            assert!(sync_b.conflicts.is_empty(), "B conflicts: {sync_b:?}");
+            assert_vaults_converged(&simulator, "vault-a", "vault-b");
+            assert_eq!(
+                simulator
+                    .device("vault-b")
+                    .expect("b")
+                    .get_entity(&e1.file.entity.id)
+                    .expect("E1 on B")
+                    .relative_path,
+                "b.nom"
+            );
+            assert_eq!(
+                simulator
+                    .device("vault-b")
+                    .expect("b")
+                    .get_entity(&e2.file.entity.id)
+                    .expect("E2 on B")
+                    .relative_path,
+                "a.nom"
+            );
+        }
+    }
+
+    /// `SyncCoreAccess` wrapper that trips `CoreError::StaleVaultEpoch` on the `fail_on_call`-th
+    /// `with_core` invocation to simulate mid-sync vault switching during plugin reconciliation.
+    struct StaleEpochOnCallAccess<'a> {
+        call_count: usize,
+        core: &'a mut CoreApi,
+        fail_from_call: usize,
+    }
+
+    impl SyncCoreAccess for StaleEpochOnCallAccess<'_> {
+        fn with_core<T>(
+            &mut self,
+            operation: impl FnOnce(&mut CoreApi) -> Result<T, SyncError>,
+        ) -> Result<T, SyncError> {
+            self.call_count += 1;
+            if self.call_count >= self.fail_from_call {
+                return Err(SyncError::Core(CoreError::StaleVaultEpoch));
+            }
+            operation(self.core)
+        }
+    }
+
+    /// Regression for #129: `reconcile_bytes` must propagate `CoreError::StaleVaultEpoch` from
+    /// `invoke_plugin_sync_hook` instead of swallowing it into a `PluginConflict` and letting
+    /// subsequent remote mutations execute.
+    #[test]
+    fn reconcile_bytes_propagates_stale_vault_epoch_from_plugin_hook_without_subsequent_remote_writes(
+    ) {
+        let temp = TempSimDir::new("r129-stale-epoch");
+        let mut simulator =
+            SyncSimulator::new(temp.path(), utc("2026-06-01T10:00:00Z")).expect("sim");
+        let plugins_dir = repo_core_plugins_dir();
+        let wasm_engine: Arc<dyn WasmEngine> = Arc::new(TestTdfWasmEngine);
+        for id in ["vault-a", "vault-b"] {
+            simulator
+                .add_device_with_wasm_engine(
+                    DeviceConfig::new(id).with_core_plugins_dir(&plugins_dir),
+                    Arc::clone(&wasm_engine),
+                )
+                .expect("add device");
+            let vault_dir = simulator.device(id).expect("dev").vault_dir().to_path_buf();
+            install_external_tdf_sync_plugin(&vault_dir);
+            let core = simulator.device_mut(id).expect("dev").core_mut();
+            let _ = core
+                .set_allow_external_plugins(true)
+                .expect("allow external plugins");
+            let _ = core
+                .set_plugin_wasm_approval("tdf-sync", true)
+                .expect("approve wasm");
+        }
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("a_board.tdf", b"a=1\nb=1\n")
+            .expect("seed tdf");
+        let del_doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b_deleted.nom",
+                vec![text_block("b1", "Delete me", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("seed b_deleted.nom");
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Concurrent edit to a_board.tdf (triggers delegate_plugin hook) + local delete of b_deleted.nom on B.
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("a_board.tdf", b"a=2\nb=1\n")
+            .expect("edit tdf on A");
+        let _ = simulator.sync_device("vault-a").expect("push tdf A");
+
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .write_raw_vault_file_and_reconcile("a_board.tdf", b"a=1\nb=2\n")
+            .expect("edit tdf on B");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .delete_entity(&del_doc.file.entity.id)
+            .expect("delete b_deleted.nom on B");
+
+        // Exact with_core calls on vault-b before invoke_plugin_sync_hook for "a_board.tdf":
+        // 1: initial baseline + list_vault_files
+        // 2: should_ignore_path("a_board.tdf")
+        // 3: load_baseline_bytes("a_board.tdf")
+        // 4: now_utc() inside reconcile_bytes
+        // 5: sync_rules_for_path("a_board.tdf") inside reconcile_bytes
+        // 6: invoke_plugin_sync_hook -> flip to StaleVaultEpoch here!
+        let remote_b = simulator.remote().device_client("vault-b");
+        let mut access = StaleEpochOnCallAccess {
+            call_count: 0,
+            core: simulator.device_mut("vault-b").expect("b").core_mut(),
+            fail_from_call: 6,
+        };
+        let outcome = SyncEngine::new().sync_once_with_access(&mut access, &remote_b);
+        assert!(
+            matches!(outcome, Err(SyncError::Core(CoreError::StaleVaultEpoch))),
+            "expected StaleVaultEpoch abort, got {outcome:?}"
+        );
+        assert!(
+            simulator
+                .remote()
+                .get_object("b_deleted.nom")
+                .expect("check remote b_deleted.nom")
+                .is_some(),
+            "remote DELETE on b_deleted.nom must NOT execute after StaleVaultEpoch!"
+        );
+    }
+
+    /// Remote wrapper that writes a newer local edit `next_local_bytes` to `target_file_path`
+    /// while `put_object` for `target_remote_path` is in flight.
+    struct InjectLocalEditOnPutRemote<R> {
+        fired: AtomicBool,
+        inner: R,
+        next_local_bytes: Vec<u8>,
+        target_file_path: PathBuf,
+        target_remote_path: String,
+    }
+
+    impl<R: SyncRemote> SyncRemote for InjectLocalEditOnPutRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            let etag = self.inner.put_object(path, bytes, condition)?;
+            if path == self.target_remote_path && !self.fired.swap(true, Ordering::SeqCst) {
+                fs::write(&self.target_file_path, &self.next_local_bytes)
+                    .expect("simulate concurrent local edit during PUT");
+            }
+            Ok(etag)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Regression for #131: when `reconcile_and_publish_with_cas_retry` succeeds in `put_object`
+    /// with `merged_bytes == local_bytes`, it must commit the confirmed baseline even if local
+    /// changed concurrently during the PUT so `keep_both` does not revert newer edits next cycle.
+    #[test]
+    fn cas_publish_commits_confirmed_baseline_when_local_changes_during_put() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r131-put-baseline", "2026-06-01T10:00:00Z");
+
+        // Deterministically find three payloads with sha256(l_v1) > sha256(r_1) and sha256(l_v1) > sha256(l_v2).
+        let mut candidates: Vec<(String, Vec<u8>)> = (0..16)
+            .map(|idx| {
+                let payload = format!("binary-asset-payload-{idx}").into_bytes();
+                (sha256_hex(&payload), payload)
+            })
+            .collect();
+        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        let l_v2 = candidates[0].1.clone();
+        let r_1 = candidates[1].1.clone();
+        let l_v1 = candidates[candidates.len() - 1].1.clone();
+        assert!(sha256_hex(&l_v1) > sha256_hex(&r_1));
+        assert!(sha256_hex(&l_v1) > sha256_hex(&l_v2));
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("asset.bin", b"base-v0")
+            .expect("seed asset.bin");
+        let _ = simulator.sync_device("vault-a").expect("push base");
+        let _ = simulator.sync_device("vault-b").expect("pull base");
+
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .write_raw_vault_file_and_reconcile("asset.bin", &r_1)
+            .expect("write r_1 on B");
+        let _ = simulator.sync_device("vault-b").expect("push r_1");
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("asset.bin", &l_v1)
+            .expect("write l_v1 on A");
+
+        let racing_remote = InjectLocalEditOnPutRemote {
+            fired: AtomicBool::new(false),
+            inner: simulator.remote().device_client("vault-a"),
+            next_local_bytes: l_v2.clone(),
+            target_file_path: simulator
+                .device("vault-a")
+                .expect("a")
+                .vault_dir()
+                .join("asset.bin"),
+            target_remote_path: "asset.bin".to_owned(),
+        };
+        let _ = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-a").expect("a").core_mut(),
+                &racing_remote,
+            )
+            .expect("cycle 1");
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .core_mut()
+            .reconcile_external_file_change("asset.bin", MutationSource::FileWatcher)
+            .expect("reconcile l_v2");
+        let cycle2 = simulator.sync_device("vault-a").expect("cycle 2");
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("asset.bin")
+                .expect("read asset.bin after cycle 2"),
+            l_v2,
+            "newer local edit l_v2 must NOT be reverted to stale l_v1 on cycle 2: {cycle2:?}"
+        );
+        assert_eq!(
+            simulator
+                .remote()
+                .get_object("asset.bin")
+                .expect("remote asset.bin")
+                .expect("exists")
+                .bytes,
+            l_v2,
+            "remote asset.bin must advance to l_v2 on cycle 2"
+        );
+    }
+
+    fn install_external_ignore_bin_plugin(vault_dir: &Path) {
+        let plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("ignore-bin");
+        fs::create_dir_all(&plugin_dir).expect("create ignore-bin plugin dir");
+        let manifest = "\
+NOM 1.0.0
+
+plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
+    plugin_spec 0.4.0
+    id ignore-bin
+    name \"Ignore bin\"
+    version 1.0.0
+    description \"Ignores large .bin archives during synchronization.\"
+    origin external
+    permissions file:read sync:rules
+
+    file_handler fh-bin 2026-06-01T00:00:00Z {
+        extensions \".bin\"
+        mime_types \"application/octet-stream\"
+        priority 100
+        mode view
+    }
+
+    sync sync-main 2026-06-01T00:00:00Z {
+        strategy ignore
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
+    }
+}
+";
+        fs::write(plugin_dir.join("plugin.nom"), manifest).expect("write plugin.nom");
+    }
+
+    /// Regression for #132: `sync_once_with_access` must skip files excluded by `sync_strategy ignore`
+    /// before hashing them, so oversized (>32 MiB) ignored files never abort vault sync.
+    #[test]
+    fn sync_once_skips_oversized_files_ignored_by_plugin_sync_strategy() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r132-ignore-oversized", "2026-06-01T10:00:00Z");
+        let vault_dir = simulator
+            .device("vault-a")
+            .expect("a")
+            .vault_dir()
+            .to_path_buf();
+        install_external_ignore_bin_plugin(&vault_dir);
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .core_mut()
+            .set_allow_external_plugins(true)
+            .expect("enable external plugins");
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "Note.nom",
+                vec![text_block("n1", "Synced note", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create Note.nom");
+
+        // Create a 33 MiB sparse file exceeding MAX_VAULT_BINARY_BYTES (32 MiB).
+        let oversized_path = vault_dir.join("ignored.bin");
+        let oversized_file = fs::File::create(&oversized_path).expect("create ignored.bin");
+        oversized_file
+            .set_len(33 * 1024 * 1024)
+            .expect("set_len 33 MiB");
+        drop(oversized_file);
+
+        let sync_a = simulator.sync_device("vault-a").expect(
+            "sync must ignore >32 MiB ignored.bin instead of returning RawTextFileTooLarge",
+        );
+        assert_eq!(sync_a.pushed, vec!["Note.nom"]);
+        assert!(simulator
+            .remote()
+            .get_object("ignored.bin")
+            .expect("check remote")
+            .is_none());
+    }
+
+    /// Counting remote wrapper measuring total `get_object` invocations during move discovery.
+    struct CountingRemote<R> {
+        get_count: AtomicUsize,
+        inner: R,
+    }
+
+    impl<R: SyncRemote> SyncRemote for CountingRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.get_count.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Regression for #133: folder renames must probe each new remote `.nom` path in linear time
+    /// without quadratic candidate scans or `2N` redundant downloads on small/matched renames.
+    #[test]
+    fn folder_rename_move_discovery_is_linear_and_avoids_redundant_downloads() {
+        let (_temp, mut simulator) =
+            two_device_simulator("r133-folder-rename", "2026-06-01T10:00:00Z");
+        let file_count = 40;
+        let mut entity_ids = Vec::with_capacity(file_count);
+        for index in 0..file_count {
+            let created = simulator
+                .device_mut("vault-a")
+                .expect("a")
+                .create_entity(&document_create_request(
+                    &format!("a/doc_{index:04}.nom"),
+                    vec![text_block(
+                        "b1",
+                        &format!("Body {index}"),
+                        utc("2026-06-01T10:00:00Z"),
+                    )],
+                ))
+                .expect("create doc");
+            entity_ids.push(created.file.entity.id);
+        }
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Rename in reversed alphabetical order on vault-b so naive eviction causes 2N GETs!
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        for (index, entity_id) in entity_ids.iter().enumerate() {
+            let reversed = file_count - 1 - index;
+            let _ = simulator
+                .device_mut("vault-b")
+                .expect("b")
+                .move_entity(entity_id, &format!("b/doc_{reversed:04}.nom"))
+                .expect("move on B");
+        }
+        let _ = simulator.sync_device("vault-b").expect("push moves B");
+
+        let counting = CountingRemote {
+            get_count: AtomicUsize::new(0),
+            inner: simulator.remote().device_client("vault-a"),
+        };
+        let sync_a = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-a").expect("a").core_mut(),
+                &counting,
+            )
+            .expect("pull reversed folder rename on A");
+        assert_eq!(sync_a.moved_local.len(), file_count);
+        let total_gets = counting.get_count.load(Ordering::Relaxed);
+        assert_eq!(
+            total_gets, file_count,
+            "reversed rename of {file_count} small docs should require exactly {file_count} GETs, got {total_gets}"
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// Remote wrapper that allows the first `put_object` call and fails the second `put_object`
+    /// call with [`RemoteError::Unavailable`].
+    struct FailNthPutRemote<R> {
+        fail_on_call: usize,
+        inner: R,
+        put_calls: AtomicUsize,
+    }
+
+    impl<R: SyncRemote> SyncRemote for FailNthPutRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            let call = self.put_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.fail_on_call {
+                return Err(RemoteError::Unavailable {
+                    message: "injected transient PUT failure".to_owned(),
+                });
+            }
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Regression for #84: `KeepBoth` binary reconciliation must stage the remote version durably
+    /// locally before overwriting remote primary, so a transient failure on the second PUT never
+    /// loses remote data.
+    #[test]
+    fn keep_both_primary_put_before_extra_persist_preserves_remote_version_on_second_put_failure() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-84-keep-both-stage", "2026-06-01T10:00:00Z");
+
+        let mut candidates: Vec<(String, Vec<u8>)> = (0..16)
+            .map(|index| {
+                let payload = format!("binary-keep-both-payload-{index}").into_bytes();
+                (sha256_hex(&payload), payload)
+            })
+            .collect();
+        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        let remote_bytes = candidates[0].1.clone();
+        let local_bytes = candidates[candidates.len() - 1].1.clone();
+        assert!(sha256_hex(&local_bytes) > sha256_hex(&remote_bytes));
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("asset.bin", b"base-v0")
+            .expect("seed asset.bin");
+        let _ = simulator.sync_device("vault-a").expect("push base");
+        let _ = simulator.sync_device("vault-b").expect("pull base");
+
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .write_raw_vault_file_and_reconcile("asset.bin", &remote_bytes)
+            .expect("write remote version on B");
+        let _ = simulator.sync_device("vault-b").expect("push R");
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("asset.bin", &local_bytes)
+            .expect("write local version on A");
+
+        let failing_remote = FailNthPutRemote {
+            fail_on_call: 2,
+            inner: simulator.remote().device_client("vault-a"),
+            put_calls: AtomicUsize::new(0),
+        };
+        let first_attempt = SyncEngine::new().sync_once(
+            simulator.device_mut("vault-a").expect("a").core_mut(),
+            &failing_remote,
+        );
+        assert!(
+            matches!(
+                first_attempt,
+                Err(SyncError::Remote(RemoteError::Unavailable { .. }))
+            ),
+            "expected injected Unavailable error on second PUT, got {first_attempt:?}"
+        );
+
+        let _ = simulator
+            .sync_device("vault-a")
+            .expect("follow-up sync against healthy remote");
+        let _ = simulator
+            .sync_device("vault-b")
+            .expect("converge vault-b after recovery");
+
+        let local_files = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .list_vault_files()
+            .expect("list vault-a files");
+        let local_preserves_remote = local_files.iter().any(|entry| {
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes(&entry.relative_path)
+                .is_ok_and(|bytes| bytes == remote_bytes)
+        });
+        assert!(
+            local_preserves_remote,
+            "remote version R must remain preserved locally after transient second PUT failure"
+        );
+
+        let remote_objects = simulator.remote().list_objects().expect("list remote");
+        let remote_preserves_remote = remote_objects.iter().any(|meta| {
+            simulator
+                .remote()
+                .get_object(&meta.path)
+                .expect("get remote object")
+                .is_some_and(|obj| obj.bytes == remote_bytes)
+        });
+        assert!(
+            remote_preserves_remote,
+            "remote version R must be uploaded on follow-up sync instead of permanently lost"
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// Remote wrapper that fails `put_object` for a specific target path with `PreconditionFailed`.
+    struct FailTargetPutRemote<R> {
+        fail_path: String,
+        inner: R,
+    }
+
+    impl<R: SyncRemote> SyncRemote for FailTargetPutRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            if path == self.fail_path {
+                return Err(RemoteError::PreconditionFailed {
+                    actual: None,
+                    expected: None,
+                    path: path.to_owned(),
+                });
+            }
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Regression for #86: `handle_local_move_cycle` must persist merged remote edits locally
+    /// before overwriting remote swap destinations so a mid-cycle PUT failure never destroys peer edits.
+    #[test]
+    fn local_move_cycle_second_put_failure_preserves_merged_remote_edit() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-86-local-cycle-put-fail", "2026-06-01T10:00:00Z");
+
+        let doc_a = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let doc_b = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom");
+        let id_a = doc_a.file.entity.id;
+        let id_b = doc_b.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Locally on vault-a: swap a.nom <-> b.nom.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_a, "tmp_swap.nom")
+            .expect("a -> tmp");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_b, "a.nom")
+            .expect("b -> a");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_a, "b.nom")
+            .expect("tmp -> b");
+
+        // On vault-b: edit b.nom (idB) adding a new remote-only block and sync to remote.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .append_block(
+                &id_b,
+                NewBlockInput {
+                    children: vec![BlockMember::Field(quoted_field("body", "Remote edit"))],
+                    directive: "text".to_owned(),
+                    id: Some("b_remote".to_owned()),
+                },
+            )
+            .expect("add remote edit block to idB");
+        let _ = simulator.sync_device("vault-b").expect("push remote edit");
+
+        // Wrap remote: PUT to "b.nom" (1st cycle PUT) succeeds, PUT to "a.nom" (2nd) fails!
+        let failing_remote = FailTargetPutRemote {
+            fail_path: "a.nom".to_owned(),
+            inner: simulator.remote().device_client("vault-a"),
+        };
+        let cycle1 = SyncEngine::new().sync_once(
+            simulator.device_mut("vault-a").expect("a").core_mut(),
+            &failing_remote,
+        );
+        assert!(
+            matches!(
+                cycle1,
+                Err(SyncError::Remote(RemoteError::PreconditionFailed { .. }))
+            ),
+            "expected PreconditionFailed on second cycle PUT, got {cycle1:?}"
+        );
+
+        let local_a_after_fail = String::from_utf8(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("a.nom")
+                .expect("read local a.nom"),
+        )
+        .expect("utf8");
+        assert!(
+            local_a_after_fail.contains("Remote edit"),
+            "merged remote edit must be saved locally BEFORE destructive remote swap PUTs: {local_a_after_fail}"
+        );
+
+        let _ = simulator
+            .sync_device("vault-a")
+            .expect("follow-up sync vault-a");
+        let _ = simulator
+            .sync_device("vault-b")
+            .expect("follow-up sync vault-b");
+        let converged_a = String::from_utf8(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("a.nom")
+                .expect("read converged a.nom"),
+        )
+        .expect("utf8");
+        assert!(
+            converged_a.contains("Remote edit"),
+            "remote edit must survive full convergence: {converged_a}"
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// `SyncCoreAccess` wrapper that injects a concurrent local edit on `target_entity_id`
+    /// immediately after `watch_entity_a` reaches `watch_path_a` and `watch_entity_b` reaches
+    /// `watch_path_b` (right before post-move `apply_sync_write`).
+    struct InjectEditAfterSwapMovesAccess<'a> {
+        block_body: String,
+        block_id: String,
+        core: &'a mut CoreApi,
+        injected: bool,
+        target_entity_id: String,
+        watch_entity_a: String,
+        watch_entity_b: String,
+        watch_path_a: String,
+        watch_path_b: String,
+    }
+
+    impl SyncCoreAccess for InjectEditAfterSwapMovesAccess<'_> {
+        fn with_core<T>(
+            &mut self,
+            operation: impl FnOnce(&mut CoreApi) -> Result<T, SyncError>,
+        ) -> Result<T, SyncError> {
+            if !self.injected {
+                let a_moved = self
+                    .core
+                    .get_entity(&self.watch_entity_a)
+                    .is_ok_and(|detail| detail.relative_path == self.watch_path_a);
+                let b_moved = self
+                    .core
+                    .get_entity(&self.watch_entity_b)
+                    .is_ok_and(|detail| detail.relative_path == self.watch_path_b);
+                if a_moved && b_moved {
+                    self.injected = true;
+                    let revision = self
+                        .core
+                        .get_entity(&self.target_entity_id)
+                        .expect("load target entity")
+                        .revision;
+                    let _ = self
+                        .core
+                        .append_block(&AppendBlockRequest {
+                            block: NewBlockInput {
+                                children: vec![BlockMember::Field(quoted_field(
+                                    "body",
+                                    &self.block_body,
+                                ))],
+                                directive: "text".to_owned(),
+                                id: Some(self.block_id.clone()),
+                            },
+                            change_group_id: None,
+                            dry_run: false,
+                            entity_id: self.target_entity_id.clone(),
+                            expected_revision: revision,
+                        })
+                        .expect("inject concurrent local edit before apply_sync_write");
+                }
+            }
+            operation(self.core)
+        }
+    }
+
+    /// Regression for #87: `handle_remote_move_cycle` must not advance baseline to the new remote
+    /// `ETag` when post-move `apply_sync_write` fails with `RevisionConflict`.
+    #[test]
+    fn move_cycle_post_move_write_occ_preserves_remote_edits_without_advancing_baseline() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-87-cycle-write-occ", "2026-06-01T10:00:00Z");
+
+        let doc_a = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let doc_b = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom");
+        let id_a = doc_a.file.entity.id;
+        let id_b = doc_b.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // On vault-b: swap a.nom <-> b.nom and add remote block to idB (now at a.nom).
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "tmp_swap.nom")
+            .expect("a -> tmp");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_b, "a.nom")
+            .expect("b -> a");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "b.nom")
+            .expect("tmp -> b");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .append_block(
+                &id_b,
+                NewBlockInput {
+                    children: vec![BlockMember::Field(quoted_field("body", "Keep remote"))],
+                    directive: "text".to_owned(),
+                    id: Some("b_remote".to_owned()),
+                },
+            )
+            .expect("add remote block on B");
+        let _ = simulator.sync_device("vault-b").expect("push remote swap");
+
+        // Cycle 1 on vault-a: inject concurrent local edit on idB right after swap moves finish.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let remote_a = simulator.remote().device_client("vault-a");
+        let mut racing_access = InjectEditAfterSwapMovesAccess {
+            block_body: "Keep local".to_owned(),
+            block_id: "b_local".to_owned(),
+            core: simulator.device_mut("vault-a").expect("a").core_mut(),
+            injected: false,
+            target_entity_id: id_b.clone(),
+            watch_entity_a: id_a.clone(),
+            watch_entity_b: id_b.clone(),
+            watch_path_a: "b.nom".to_owned(),
+            watch_path_b: "a.nom".to_owned(),
+        };
+        let cycle1 = SyncEngine::new()
+            .sync_once_with_access(&mut racing_access, &remote_a)
+            .expect("cycle 1");
+        assert!(
+            cycle1.deferred_local_occ.contains(&"a.nom".to_owned()),
+            "expected deferred_local_occ on a.nom: {cycle1:?}"
+        );
+
+        // Cycle 2 on vault-a must perform a 3-way merge preserving BOTH local and remote edits.
+        let _ = simulator.sync_device("vault-a").expect("cycle 2 vault-a");
+        let _ = simulator.sync_device("vault-b").expect("cycle 2 vault-b");
+        let final_a = String::from_utf8(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("a.nom")
+                .expect("read final a.nom"),
+        )
+        .expect("utf8");
+        assert!(
+            final_a.contains("Keep local"),
+            "concurrent local edit must survive cycle 2: {final_a}"
+        );
+        assert!(
+            final_a.contains("Keep remote"),
+            "remote edit must NOT be clobbered after post-move OCC: {final_a}"
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// Regression for #88: `reconcile_entity_moves` Phase 5 must not delete a baseline entry
+    /// written at `transfer.base_path` by Phase 3 or Phase 4.
+    #[test]
+    fn same_dest_transfer_phase5_preserves_baseline_written_at_base_path_by_phase3_or_phase4() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-88-phase5-baseline", "2026-06-01T10:00:00Z");
+
+        let doc_a = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let doc_b = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom");
+        let id_a = doc_a.file.entity.id;
+        let id_b = doc_b.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Both devices move b.nom (idB) -> c.nom; vault-a also moves a.nom (idA) -> b.nom.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_b, "c.nom")
+            .expect("vault-a move b -> c");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_a, "b.nom")
+            .expect("vault-a move a -> b");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_b, "c.nom")
+            .expect("vault-b move b -> c");
+        let _ = simulator.sync_device("vault-b").expect("sync vault-b");
+        let _ = simulator.sync_device("vault-a").expect("sync vault-a");
+
+        let status = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .get_sync_status()
+            .expect("sync status");
+        assert_eq!(
+            status.baseline_entry_count, 2,
+            "Phase 5 must preserve idA's new baseline entry at b.nom"
+        );
+
+        // Deleting b.nom locally on vault-a must delete it remotely rather than resurrecting it.
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .delete_entity(&id_a)
+            .expect("delete idA locally");
+        let cycle_del = simulator
+            .sync_device("vault-a")
+            .expect("sync local deletion");
+        assert!(
+            cycle_del.deleted_remote.contains(&"b.nom".to_owned()),
+            "b.nom deletion must propagate remotely: {cycle_del:?}"
+        );
+        assert!(
+            simulator
+                .remote()
+                .get_object("b.nom")
+                .expect("check remote b.nom")
+                .is_none(),
+            "b.nom must not remain on remote after local delete"
+        );
+        assert!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_a)
+                .is_err(),
+            "b.nom must not be resurrected locally"
+        );
+    }
+
+    /// Remote wrapper whose `list_objects()` advertises a fresh non-prior `ETag` while `get_object()`
+    /// returns a rolled-back backup with a prior `ETag`.
+    struct StaleGetRollbackRemote<R> {
+        inner: R,
+        listed_etag: RemoteEtag,
+        rolled_back_bytes: Vec<u8>,
+        rolled_back_etag: RemoteEtag,
+        target_path: String,
+    }
+
+    impl<R: SyncRemote> SyncRemote for StaleGetRollbackRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            let mut objects = self.inner.list_objects()?;
+            for meta in &mut objects {
+                if meta.path == self.target_path {
+                    meta.etag = self.listed_etag.clone();
+                }
+            }
+            Ok(objects)
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            if path == self.target_path {
+                return Ok(Some(RemoteObject {
+                    bytes: self.rolled_back_bytes.clone(),
+                    meta: RemoteObjectMeta {
+                        etag: self.rolled_back_etag.clone(),
+                        modified_utc: None,
+                        path: path.to_owned(),
+                        size_bytes: u64::try_from(self.rolled_back_bytes.len()).unwrap_or(u64::MAX),
+                    },
+                }));
+            }
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Regression for #89: `pull_single_sided_remote_update` must enforce the Layer B
+    /// `has_prior_etag` rollback check when remote regresses between `list_objects` and `get_object`.
+    #[test]
+    fn pull_single_sided_remote_update_enforces_layer_b_prior_etag_rollback_check() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-89-pull-prior-etag", "2026-06-01T10:00:00Z");
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("photo.bin", b"version-1")
+            .expect("write v1");
+        let _ = simulator.sync_device("vault-a").expect("push v1");
+        let etag_v1 = simulator
+            .remote()
+            .get_object("photo.bin")
+            .expect("get v1")
+            .expect("v1 exists")
+            .meta
+            .etag;
+
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .write_raw_vault_file_and_reconcile("photo.bin", b"version-2")
+            .expect("write v2");
+        let _ = simulator.sync_device("vault-a").expect("push v2");
+
+        let rolling_back_remote = StaleGetRollbackRemote {
+            inner: simulator.remote().device_client("vault-a"),
+            listed_etag: RemoteEtag::new("\"e3-fresh-listing\"").expect("fresh etag"),
+            rolled_back_bytes: b"version-1".to_vec(),
+            rolled_back_etag: etag_v1,
+            target_path: "photo.bin".to_owned(),
+        };
+        let summary = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-a").expect("a").core_mut(),
+                &rolling_back_remote,
+            )
+            .expect("sync under rollback");
+        assert!(
+            summary.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::SyncGenerationRollback
+                    && report.relative_path == "photo.bin"
+            }),
+            "expected SyncGenerationRollback conflict on photo.bin: {summary:?}"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("photo.bin")
+                .expect("read local photo.bin"),
+            b"version-2",
+            "newer local photo.bin must not be overwritten by rolled-back backup"
+        );
+    }
+
+    /// `SyncCoreAccess` wrapper that injects a concurrent local edit on `target_entity_id` once
+    /// `trigger_entity_id` has moved to `trigger_path`.
+    struct InjectEditOnEntityPathAccess<'a> {
+        block_body: String,
+        block_id: String,
+        core: &'a mut CoreApi,
+        injected: bool,
+        target_entity_id: String,
+        trigger_entity_id: String,
+        trigger_path: String,
+    }
+
+    impl SyncCoreAccess for InjectEditOnEntityPathAccess<'_> {
+        fn with_core<T>(
+            &mut self,
+            operation: impl FnOnce(&mut CoreApi) -> Result<T, SyncError>,
+        ) -> Result<T, SyncError> {
+            if !self.injected {
+                let triggered = self
+                    .core
+                    .get_entity(&self.trigger_entity_id)
+                    .is_ok_and(|detail| detail.relative_path == self.trigger_path);
+                if triggered {
+                    self.injected = true;
+                    let revision = self
+                        .core
+                        .get_entity(&self.target_entity_id)
+                        .expect("load target entity")
+                        .revision;
+                    let _ = self
+                        .core
+                        .append_block(&AppendBlockRequest {
+                            block: NewBlockInput {
+                                children: vec![BlockMember::Field(quoted_field(
+                                    "body",
+                                    &self.block_body,
+                                ))],
+                                directive: "text".to_owned(),
+                                id: Some(self.block_id.clone()),
+                            },
+                            change_group_id: None,
+                            dry_run: false,
+                            entity_id: self.target_entity_id.clone(),
+                            expected_revision: revision,
+                        })
+                        .expect("inject concurrent local edit");
+                }
+            }
+            operation(self.core)
+        }
+    }
+
+    /// Regression for #90: `handle_remote_move_cycle` rollback must unwind already-shifted files
+    /// in 3+ cycles before restoring the staged file so no `sync-swap-*` temp file is stranded.
+    #[test]
+    fn remote_move_3_cycle_occ_failure_unwinds_shifted_members_before_restoring_staged_file() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-90-3cycle-unwind", "2026-06-01T10:00:00Z");
+
+        let doc_a = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let doc_b = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom");
+        let doc_c = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "c.nom",
+                vec![text_block("c1", "Entity C", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create c.nom");
+        let id_a = doc_a.file.entity.id;
+        let id_b = doc_b.file.entity.id;
+        let id_c = doc_c.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // On vault-b: rotate a -> b, b -> c, c -> a and push to remote.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "tmp_rot.nom")
+            .expect("a -> tmp");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_c, "a.nom")
+            .expect("c -> a");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_b, "c.nom")
+            .expect("b -> c");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "b.nom")
+            .expect("tmp -> b");
+        let _ = simulator.sync_device("vault-b").expect("push 3-cycle");
+
+        // Cycle 1 on vault-a: right after idA -> staging and idC (c.nom -> a.nom) succeed,
+        // concurrently edit b.nom (idB) so index=1 (b.nom -> c.nom) hits RevisionConflict.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let remote_a = simulator.remote().device_client("vault-a");
+        let mut racing_access = InjectEditOnEntityPathAccess {
+            block_body: "Concurrent B edit".to_owned(),
+            block_id: "b_local".to_owned(),
+            core: simulator.device_mut("vault-a").expect("a").core_mut(),
+            injected: false,
+            target_entity_id: id_b.clone(),
+            trigger_entity_id: id_c.clone(),
+            trigger_path: "a.nom".to_owned(),
+        };
+        let cycle1 = SyncEngine::new()
+            .sync_once_with_access(&mut racing_access, &remote_a)
+            .expect("cycle 1");
+        assert!(
+            !cycle1.deferred_local_occ.is_empty(),
+            "expected deferred_local_occ on 3-cycle OCC: {cycle1:?}"
+        );
+
+        let files_after_rollback = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .list_vault_files()
+            .expect("list vault-a files");
+        assert!(
+            files_after_rollback
+                .iter()
+                .all(|entry| !entry.relative_path.contains("sync-swap-")),
+            "no sync-swap temp file may remain stranded on disk: {files_after_rollback:?}"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_a)
+                .expect("idA")
+                .relative_path,
+            "a.nom"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_b)
+                .expect("idB")
+                .relative_path,
+            "b.nom"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_c)
+                .expect("idC")
+                .relative_path,
+            "c.nom"
+        );
+
+        // Follow-up sync must converge the 3-cycle with zero conflicts and keep B's concurrent edit.
+        let cycle2 = simulator.sync_device("vault-a").expect("cycle 2 vault-a");
+        assert!(
+            cycle2.conflicts.is_empty(),
+            "follow-up sync must converge with zero conflicts: {cycle2:?}"
+        );
+        let _ = simulator.sync_device("vault-b").expect("cycle 2 vault-b");
+        let final_c = String::from_utf8(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("c.nom")
+                .expect("read c.nom"),
+        )
+        .expect("utf8");
+        assert!(
+            final_c.contains("Concurrent B edit"),
+            "concurrent B edit must survive 3-cycle convergence: {final_c}"
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// Remote wrapper that advertises a phantom vanished entry in `list_objects()` that returns
+    /// `Ok(None)` when fetched via `get_object()`.
+    struct PhantomListEntryRemote<R> {
+        inner: R,
+        phantom_path: String,
+    }
+
+    impl<R: SyncRemote> SyncRemote for PhantomListEntryRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            let mut objects = self.inner.list_objects()?;
+            if !objects.iter().any(|meta| meta.path == self.phantom_path) {
+                objects.push(RemoteObjectMeta {
+                    etag: RemoteEtag::new("\"phantom-etag\"").expect("phantom etag"),
+                    modified_utc: None,
+                    path: self.phantom_path.clone(),
+                    size_bytes: 42,
+                });
+            }
+            Ok(objects)
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            self.inner.get_object(path)
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// Regression for #91: `handle_local_move` must treat a vanished remote destination as absent
+    /// and proceed with `IfNoneMatch` PUT instead of abandoning the move and creating duplicate IDs.
+    #[test]
+    fn handle_local_move_vanished_remote_dest_proceeds_without_creating_duplicate_entity_id() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-91-vanished-dest", "2026-06-01T10:00:00Z");
+
+        let doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "old.nom",
+                vec![text_block("b1", "base", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create old.nom");
+        let id_a = doc.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Locally on vault-a: move old.nom -> new.nom and add local block b2.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_a, "new.nom")
+            .expect("move old -> new");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .append_block(
+                &id_a,
+                NewBlockInput {
+                    children: vec![BlockMember::Field(quoted_field("body", "local"))],
+                    directive: "text".to_owned(),
+                    id: Some("b2".to_owned()),
+                },
+            )
+            .expect("add local b2");
+
+        // On vault-b: edit old.nom (b1 = "remote") and push to remote.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .update_block(&id_a, "b1", body_update_patch("remote"))
+            .expect("edit b1 remotely");
+        let _ = simulator.sync_device("vault-b").expect("push remote edit");
+
+        // Wrap remote so list_objects() reports a vanished transient entry at "new.nom".
+        let phantom_remote = PhantomListEntryRemote {
+            inner: simulator.remote().device_client("vault-a"),
+            phantom_path: "new.nom".to_owned(),
+        };
+        let summary = SyncEngine::new()
+            .sync_once(
+                simulator.device_mut("vault-a").expect("a").core_mut(),
+                &phantom_remote,
+            )
+            .expect("sync with vanished remote dest");
+        assert!(
+            summary.conflicts.is_empty(),
+            "vanished remote destination must not emit false conflicts: {summary:?}"
+        );
+        assert!(
+            simulator
+                .remote()
+                .get_object("old.nom")
+                .expect("check old.nom")
+                .is_none(),
+            "old.nom must be deleted remotely so duplicate entity IDs are never created"
+        );
+        let remote_new = simulator
+            .remote()
+            .get_object("new.nom")
+            .expect("check new.nom")
+            .expect("new.nom must exist remotely");
+        let remote_text = String::from_utf8(remote_new.bytes).expect("utf8");
+        assert!(
+            remote_text.contains("remote") && remote_text.contains("local"),
+            "new.nom must contain both merged edits: {remote_text}"
+        );
+    }
+
+    /// Regression for #92: Phases 3/4 must not overwrite a Phase 2 divergent `PathConflict`
+    /// baseline entry when another entity moves into its old `base_path`.
+    #[test]
+    fn phase3_move_into_divergent_conflict_base_path_preserves_baseline_without_duplicate_id() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-92-divergent-base", "2026-06-01T10:00:00Z");
+
+        let doc_a = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let doc_b = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom");
+        let id_a = doc_a.file.entity.id;
+        let id_b = doc_b.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // On vault-a: move b.nom (idB) -> d.nom, then move a.nom (idA) -> b.nom.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_b, "d.nom")
+            .expect("vault-a b -> d");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_a, "b.nom")
+            .expect("vault-a a -> b");
+
+        // On vault-b: move b.nom (idB) -> c.nom and sync vault-b.
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_b, "c.nom")
+            .expect("vault-b b -> c");
+        let _ = simulator.sync_device("vault-b").expect("sync vault-b");
+
+        // Cycle 1 on vault-a: PathConflict recorded for idB at "b.nom".
+        let cycle1 = simulator.sync_device("vault-a").expect("cycle 1 vault-a");
+        assert!(
+            cycle1.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::PathConflict
+                    && report.entity_id.as_deref() == Some(id_b.as_str())
+            }),
+            "expected PathConflict for idB on cycle 1: {cycle1:?}"
+        );
+
+        // Cycle 2 on vault-a (before user resolves PathConflict): must NOT push duplicate idB
+        // to "d.nom" and must NOT erase the PathConflict.
+        let _ = simulator.sync_device("vault-a").expect("cycle 2 vault-a");
+        assert!(
+            simulator
+                .remote()
+                .get_object("d.nom")
+                .expect("check remote d.nom")
+                .is_none(),
+            "remote must not receive duplicate idB at d.nom while PathConflict is unresolved"
+        );
+        let persisted = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .list_sync_conflicts()
+            .expect("list conflicts after cycle 2");
+        assert!(
+            persisted.iter().any(|report| {
+                report.kind == ConflictKind::PathConflict
+                    && report.entity_id.as_deref() == Some(id_b.as_str())
+            }),
+            "PathConflict for idB must remain persisted across cycle 2: {persisted:?}"
+        );
+    }
+
+    /// Regression for #92 (symmetric Phase 4): remote move into a Phase 2 divergent
+    /// `PathConflict`'s `base_path` must not overwrite the conflict baseline or push duplicate IDs.
+    #[test]
+    fn phase4_remote_move_into_divergent_conflict_base_path_preserves_baseline() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-92-phase4-divergent-base", "2026-06-01T10:00:00Z");
+
+        let doc_a = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let doc_b = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom");
+        let id_a = doc_a.file.entity.id;
+        let id_b = doc_b.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // On vault-a: move b.nom (idB) -> d.nom.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_b, "d.nom")
+            .expect("vault-a b -> d");
+
+        // On vault-b: move b.nom (idB) -> c.nom, then move a.nom (idA) -> b.nom, and sync.
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_b, "c.nom")
+            .expect("vault-b b -> c");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "b.nom")
+            .expect("vault-b a -> b");
+        let _ = simulator.sync_device("vault-b").expect("sync vault-b");
+
+        let cycle1 = simulator.sync_device("vault-a").expect("cycle 1 vault-a");
+        assert!(
+            cycle1.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::PathConflict
+                    && report.entity_id.as_deref() == Some(id_b.as_str())
+            }),
+            "expected PathConflict for idB on cycle 1: {cycle1:?}"
+        );
+
+        let _ = simulator.sync_device("vault-a").expect("cycle 2 vault-a");
+        assert!(
+            simulator
+                .remote()
+                .get_object("d.nom")
+                .expect("check remote d.nom")
+                .is_none(),
+            "remote must not receive duplicate idB at d.nom while PathConflict is unresolved"
+        );
+        let persisted = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .list_sync_conflicts()
+            .expect("list conflicts after cycle 2");
+        assert!(
+            persisted.iter().any(|report| {
+                report.kind == ConflictKind::PathConflict
+                    && report.entity_id.as_deref() == Some(id_b.as_str())
+            }),
+            "PathConflict for idB must remain persisted across cycle 2: {persisted:?}"
+        );
+    }
+
+    /// Remote wrapper setting an `AtomicBool` once `get_object(watch_path)` executes.
+    struct NotifyOnGetRemote<R> {
+        inner: R,
+        seen_get: Arc<AtomicBool>,
+        watch_path: String,
+    }
+
+    impl<R: SyncRemote> SyncRemote for NotifyOnGetRemote<R> {
+        fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+            self.inner.list_objects()
+        }
+
+        fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
+            let outcome = self.inner.get_object(path);
+            if path == self.watch_path {
+                self.seen_get.store(true, Ordering::SeqCst);
+            }
+            outcome
+        }
+
+        fn put_object(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: PutCondition,
+        ) -> Result<RemoteEtag, RemoteError> {
+            self.inner.put_object(path, bytes, condition)
+        }
+
+        fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
+            self.inner.delete_object(path, expected_etag)
+        }
+
+        fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+            self.inner.sync_generation()
+        }
+    }
+
+    /// `SyncCoreAccess` wrapper that renames `entity_id` to `user_dest` off-lock once `trigger`
+    /// fires (preserving content revision `H1`).
+    struct RenameOnTriggerAccess<'a> {
+        core: &'a mut CoreApi,
+        entity_id: String,
+        injected: bool,
+        trigger: Arc<AtomicBool>,
+        user_dest: String,
+    }
+
+    impl SyncCoreAccess for RenameOnTriggerAccess<'_> {
+        fn with_core<T>(
+            &mut self,
+            operation: impl FnOnce(&mut CoreApi) -> Result<T, SyncError>,
+        ) -> Result<T, SyncError> {
+            if !self.injected && self.trigger.load(Ordering::SeqCst) {
+                self.injected = true;
+                let _ = self
+                    .core
+                    .move_entity(&self.entity_id, &self.user_dest, None)
+                    .expect("simulate concurrent off-lock local rename");
+            }
+            operation(self.core)
+        }
+    }
+
+    /// Regression for #93: `handle_remote_move` must verify expected source path inside the
+    /// `apply_sync_move_entity` lock so a concurrent off-lock local rename defers cleanly to `PathConflict`.
+    #[test]
+    fn handle_remote_move_does_not_clobber_concurrent_off_lock_local_rename() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-93-off-lock-rename", "2026-06-01T10:00:00Z");
+
+        let doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "old.nom",
+                vec![text_block("b1", "Body", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create old.nom");
+        let id_a = doc.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // On vault-b: move old.nom -> remote_dest.nom and sync vault-b.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "remote_dest.nom")
+            .expect("move on B");
+        let _ = simulator.sync_device("vault-b").expect("push remote move");
+
+        // Cycle 1 on vault-a: rename old.nom -> user_dest.nom after remote_dest.nom is fetched.
+        let trigger = Arc::new(AtomicBool::new(false));
+        let notifying_remote = NotifyOnGetRemote {
+            inner: simulator.remote().device_client("vault-a"),
+            seen_get: Arc::clone(&trigger),
+            watch_path: "remote_dest.nom".to_owned(),
+        };
+        let mut racing_access = RenameOnTriggerAccess {
+            core: simulator.device_mut("vault-a").expect("a").core_mut(),
+            entity_id: id_a.clone(),
+            injected: false,
+            trigger,
+            user_dest: "user_dest.nom".to_owned(),
+        };
+        let cycle1 = SyncEngine::new()
+            .sync_once_with_access(&mut racing_access, &notifying_remote)
+            .expect("cycle 1");
+        assert!(
+            cycle1.deferred_local_occ.contains(&"old.nom".to_owned()),
+            "concurrent off-lock local rename must defer via deferred_local_occ: {cycle1:?}"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_a)
+                .expect("idA exists")
+                .relative_path,
+            "user_dest.nom",
+            "user's concurrent local rename must not be clobbered"
+        );
+
+        // Next sync must surface ConflictKind::PathConflict between user_dest.nom and remote_dest.nom.
+        let cycle2 = simulator.sync_device("vault-a").expect("cycle 2");
+        assert!(
+            cycle2
+                .conflicts
+                .iter()
+                .any(|report| report.kind == ConflictKind::PathConflict),
+            "expected PathConflict on follow-up sync: {cycle2:?}"
+        );
+    }
+
+    /// Regression for #94: `pull_single_sided_remote_update` and `handle_remote_move` fast-forward
+    /// paths must enforce the `NOM-SYNC-010` `<entity_directive>` check and report `EntityMismatch`.
+    #[test]
+    fn pull_single_sided_remote_update_rejects_entity_directive_mismatch_per_nom_sync_010() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-94-directive-mismatch", "2026-06-01T10:00:00Z");
+
+        let doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "doc.nom",
+                vec![text_block("b1", "Original", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create doc.nom");
+        let id_a = doc.file.entity.id;
+        let doc_move = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "move_src.nom",
+                vec![text_block("m1", "Move orig", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create move_src.nom");
+        let id_move = doc_move.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+
+        // Replace remote doc.nom with same entity_id and newer timestamp, but directive `task`.
+        let current_etag = simulator
+            .remote()
+            .get_object("doc.nom")
+            .expect("get remote doc.nom")
+            .expect("exists")
+            .meta
+            .etag;
+        let mutated_doc = format!(
+            "NOM 1.0.0\n\ntask {id_a} 2026-06-01T10:05:00Z {{\n    text b1 2026-06-01T10:05:00Z {{\n        body \"Changed directive\"\n    }}\n}}\n"
+        );
+        let _ = simulator
+            .remote()
+            .put_object(
+                "doc.nom",
+                mutated_doc.as_bytes(),
+                PutCondition::IfMatch(current_etag),
+            )
+            .expect("overwrite remote doc.nom with task directive");
+
+        // Also simulate remote move of move_src.nom -> move_dst.nom with mutated directive `task`.
+        let move_src_etag = simulator
+            .remote()
+            .get_object("move_src.nom")
+            .expect("get move_src.nom")
+            .expect("exists")
+            .meta
+            .etag;
+        let mutated_move = format!(
+            "NOM 1.0.0\n\ntask {id_move} 2026-06-01T10:05:00Z {{\n    text m1 2026-06-01T10:05:00Z {{\n        body \"Moved with changed directive\"\n    }}\n}}\n"
+        );
+        let _ = simulator
+            .remote()
+            .put_object(
+                "move_dst.nom",
+                mutated_move.as_bytes(),
+                PutCondition::IfNoneMatch,
+            )
+            .expect("put move_dst.nom");
+        simulator
+            .remote()
+            .delete_object("move_src.nom", &move_src_etag)
+            .expect("delete move_src.nom");
+
+        let summary = simulator.sync_device("vault-a").expect("sync vault-a");
+        assert!(
+            summary.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::EntityMismatch && report.relative_path == "doc.nom"
+            }),
+            "pull_single_sided_remote_update must report EntityMismatch on directive change: {summary:?}"
+        );
+        assert!(
+            summary.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::EntityMismatch
+                    && report.relative_path == "move_src.nom"
+            }),
+            "handle_remote_move fast-forward must report EntityMismatch on directive change: {summary:?}"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_a)
+                .expect("idA")
+                .file
+                .entity
+                .directive,
+            "document",
+            "local doc.nom must retain its document directive"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_move)
+                .expect("idMove")
+                .file
+                .entity
+                .directive,
+            "document",
+            "local move_src.nom must retain its document directive"
+        );
+    }
+
+    /// Regression for #95: `handle_remote_move` must evict moved source paths from `local_files`
+    /// when post-move `apply_sync_write` hits `RevisionConflict`, so the next chain move succeeds.
+    #[test]
+    fn remote_move_chain_write_occ_evicts_freed_source_from_local_files_snapshot() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-95-chain-write-occ", "2026-06-01T10:00:00Z");
+
+        let doc_a = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let doc_b = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b.nom",
+                vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create b.nom");
+        let id_a = doc_a.file.entity.id;
+        let id_b = doc_b.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // On vault-b: chain move b.nom -> c.nom (with edit) and a.nom -> b.nom.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_b, "c.nom")
+            .expect("b -> c");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .append_block(
+                &id_b,
+                NewBlockInput {
+                    children: vec![BlockMember::Field(quoted_field("body", "Remote C edit"))],
+                    directive: "text".to_owned(),
+                    id: Some("b_remote".to_owned()),
+                },
+            )
+            .expect("edit c.nom on B");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "b.nom")
+            .expect("a -> b");
+        let _ = simulator.sync_device("vault-b").expect("push remote chain");
+
+        // Cycle 1 on vault-a: right after idB moves from b.nom -> c.nom, inject local edit on idB
+        // so apply_sync_write("c.nom") hits RevisionConflict.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let remote_a = simulator.remote().device_client("vault-a");
+        let mut racing_access = InjectEditOnEntityPathAccess {
+            block_body: "Local C edit".to_owned(),
+            block_id: "b_local".to_owned(),
+            core: simulator.device_mut("vault-a").expect("a").core_mut(),
+            injected: false,
+            target_entity_id: id_b.clone(),
+            trigger_entity_id: id_b.clone(),
+            trigger_path: "c.nom".to_owned(),
+        };
+        let cycle1 = SyncEngine::new()
+            .sync_once_with_access(&mut racing_access, &remote_a)
+            .expect("cycle 1");
+        assert!(
+            cycle1.conflicts.is_empty(),
+            "vacant b.nom must not produce bogus PathConflict: {cycle1:?}"
+        );
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .get_entity(&id_a)
+                .expect("idA")
+                .relative_path,
+            "b.nom",
+            "a.nom must move cleanly into freed b.nom"
+        );
+
+        let cycle2 = simulator.sync_device("vault-a").expect("cycle 2 vault-a");
+        assert!(cycle2.conflicts.is_empty(), "cycle 2 clean: {cycle2:?}");
+        let _ = simulator.sync_device("vault-b").expect("cycle 2 vault-b");
+        let final_c = String::from_utf8(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("c.nom")
+                .expect("read c.nom"),
+        )
+        .expect("utf8");
+        assert!(
+            final_c.contains("Local C edit") && final_c.contains("Remote C edit"),
+            "both edits on c.nom must merge cleanly: {final_c}"
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    /// Regression for #96: `reconcile_entity_moves` Phase 5 must record retired `base_path` in
+    /// `cleanly_synced_paths` so resolved `PathConflict` entries are pruned from `conflicts.json`.
+    #[test]
+    fn same_dest_transfer_convergence_prunes_prior_path_conflict_on_base_path() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-96-prune-path-conflict", "2026-06-01T10:00:00Z");
+
+        let doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "old.nom",
+                vec![text_block("b1", "Body", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create old.nom");
+        let id_a = doc.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Divergent moves -> PathConflict on old.nom.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .move_entity(&id_a, "dest_a.nom")
+            .expect("vault-a old -> dest_a");
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "dest_b.nom")
+            .expect("vault-b old -> dest_b");
+        let _ = simulator.sync_device("vault-b").expect("push dest_b");
+        let cycle1 = simulator.sync_device("vault-a").expect("cycle 1");
+        assert!(
+            cycle1.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::PathConflict && report.relative_path == "old.nom"
+            }),
+            "expected PathConflict on old.nom: {cycle1:?}"
+        );
+
+        // Converge vault-b onto dest_a.nom, then sync vault-a.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .move_entity(&id_a, "dest_a.nom")
+            .expect("vault-b dest_b -> dest_a");
+        let _ = simulator.sync_device("vault-b").expect("push dest_a");
+        let cycle2 = simulator.sync_device("vault-a").expect("cycle 2");
+        assert!(
+            cycle2.conflicts.is_empty(),
+            "cycle 2 must converge cleanly: {cycle2:?}"
+        );
+
+        let remaining = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .list_sync_conflicts()
+            .expect("list conflicts after convergence");
+        assert!(
+            remaining.is_empty(),
+            "resolved old.nom PathConflict must be pruned from conflicts.json: {remaining:?}"
+        );
+    }
+
+    /// Regression for #97: duplicate local `<entity_id>` copies on disk must report
+    /// `ConflictKind::DuplicateEntityId` instead of polluting remote with duplicate entity IDs.
+    #[test]
+    fn duplicate_local_entity_id_copy_reports_conflict_without_polluting_remote() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-97-dup-local-id", "2026-06-01T10:00:00Z");
+
+        let doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("b1", "Original", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let id_a = doc.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+
+        // Externally copy a.nom -> z.nom on disk (identical entity_id).
+        let vault_a_dir = simulator
+            .device("vault-a")
+            .expect("a")
+            .vault_dir()
+            .to_path_buf();
+        let _ = fs::copy(vault_a_dir.join("a.nom"), vault_a_dir.join("z.nom"))
+            .expect("copy a.nom -> z.nom");
+
+        let summary = simulator
+            .sync_device("vault-a")
+            .expect("sync with dup copy");
+        assert!(
+            summary.conflicts.iter().any(|report| {
+                report.kind == ConflictKind::DuplicateEntityId
+                    && report.entity_id.as_deref() == Some(id_a.as_str())
+            }),
+            "expected DuplicateEntityId conflict for external copy: {summary:?}"
+        );
+
+        let remote_objects = simulator.remote().list_objects().expect("list remote");
+        let matching_remote_count = remote_objects
+            .iter()
+            .filter(|meta| {
+                simulator
+                    .remote()
+                    .get_object(&meta.path)
+                    .expect("get remote")
+                    .and_then(|obj| String::from_utf8(obj.bytes).ok())
+                    .and_then(|src| parse_nom_base_str(&src).ok())
+                    .is_some_and(|node| node.entity.id == id_a)
+            })
+            .count();
+        assert_eq!(
+            matching_remote_count, 1,
+            "remote must not be polluted with duplicate entity IDs: {remote_objects:?}"
+        );
+
+        // Removing the external duplicate and syncing again must resolve cleanly and prune conflict.
+        fs::remove_file(vault_a_dir.join("z.nom")).expect("remove z.nom");
+        let recovery = simulator
+            .sync_device("vault-a")
+            .expect("sync after cleanup");
+        assert!(
+            recovery.conflicts.is_empty(),
+            "clean after removing dup: {recovery:?}"
+        );
+        assert!(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .core()
+                .list_sync_conflicts()
+                .expect("list conflicts")
+                .is_empty(),
+            "DuplicateEntityId conflict must prune after external duplicate is removed"
+        );
+    }
+
+    /// Regression for #98: when a sync cycle both updates a baseline blob for a clean file and
+    /// streams conflict side blobs for another file, end-of-cycle GC must preserve all new blobs.
+    #[test]
+    fn mixed_cycle_baseline_and_conflict_blobs_survive_end_of_cycle_gc() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p2-98-mixed-blob-gc", "2026-06-01T10:00:00Z");
+
+        let clean_doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "a_clean.nom",
+                vec![text_block("c1", "Clean base", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a_clean.nom");
+        let conflict_doc = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .create_entity(&document_create_request(
+                "b_conflict.nom",
+                vec![text_block(
+                    "k1",
+                    "Conflict base",
+                    utc("2026-06-01T10:00:00Z"),
+                )],
+            ))
+            .expect("create b_conflict.nom");
+        let id_clean = clean_doc.file.entity.id;
+        let id_conflict = conflict_doc.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // On vault-b: delete k1 (tombstone) on b_conflict.nom and sync.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .delete_block(&id_conflict, "k1")
+            .expect("delete k1 on B");
+        let _ = simulator.sync_device("vault-b").expect("push B");
+
+        // On vault-a: edit a_clean.nom (clean push -> writes new baseline blob) AND edit k1 on
+        // b_conflict.nom (DeletionConflict -> streams base/local/remote conflict blobs).
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .update_block(&id_clean, "c1", body_update_patch("Clean v2"))
+            .expect("edit clean doc");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .update_block(&id_conflict, "k1", body_update_patch("Local live edit"))
+            .expect("edit conflict doc");
+
+        let summary = simulator.sync_device("vault-a").expect("mixed cycle");
+        assert_eq!(summary.pushed, vec!["a_clean.nom"]);
+        assert_eq!(summary.conflicts.len(), 1);
+        let conflict_id = summary.conflicts[0].conflict_id.clone();
+
+        // Full conflict side payloads (base, local, remote) must remain intact after GC!
+        let detail = simulator
+            .device("vault-a")
+            .expect("a")
+            .core()
+            .get_sync_conflict(&conflict_id)
+            .expect("get conflict detail");
+        assert!(
+            detail
+                .base
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Conflict base")),
+            "base conflict blob must survive GC: {:?}",
+            detail.base
+        );
+        assert!(
+            detail
+                .remote
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("deleted")),
+            "remote conflict blob must survive GC: {:?}",
+            detail.remote
+        );
+
+        // And a_clean.nom's new baseline blob must also survive GC (verified via 3-way merge next cycle).
+        let _ = simulator
+            .sync_device("vault-b")
+            .expect("pull clean v2 on B");
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("b")
+            .update_block(&id_clean, "c1", body_update_patch("Clean v3 from B"))
+            .expect("edit c1 on B");
+        let _ = simulator.sync_device("vault-b").expect("push clean v3");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("a")
+            .append_block(
+                &id_clean,
+                NewBlockInput {
+                    children: vec![BlockMember::Field(quoted_field("body", "Added on A"))],
+                    directive: "text".to_owned(),
+                    id: Some("c2".to_owned()),
+                },
+            )
+            .expect("add c2 on A");
+        let followup = simulator.sync_device("vault-a").expect("merge a_clean.nom");
+        assert!(
+            followup.merged.contains(&"a_clean.nom".to_owned()),
+            "a_clean.nom must 3-way merge using surviving baseline blob: {followup:?}"
+        );
+        let merged_clean = String::from_utf8(
+            simulator
+                .device("vault-a")
+                .expect("a")
+                .read_vault_file_bytes("a_clean.nom")
+                .expect("read merged clean"),
+        )
+        .expect("utf8");
+        assert!(
+            merged_clean.contains("Clean v3 from B") && merged_clean.contains("Added on A"),
+            "3-way merge of a_clean.nom must preserve both sides: {merged_clean}"
+        );
+    }
+
+    #[test]
+    fn local_move_chain_write_occ_preserves_baseline_for_three_way_merge() {
+        struct InjectEditWhenRemotePathExistsAccess<'a> {
+            block_body: String,
+            block_id: String,
+            core: &'a mut CoreApi,
+            injected: bool,
+            remote: &'a stratomicon_core::SimulatedRemote,
+            target_entity_id: String,
+            trigger_remote_path: String,
+        }
+
+        impl SyncCoreAccess for InjectEditWhenRemotePathExistsAccess<'_> {
+            fn with_core<T>(
+                &mut self,
+                operation: impl FnOnce(&mut CoreApi) -> Result<T, SyncError>,
+            ) -> Result<T, SyncError> {
+                if !self.injected
+                    && self
+                        .remote
+                        .get_object(&self.trigger_remote_path)
+                        .expect("check trigger remote path")
+                        .is_some()
+                {
+                    self.injected = true;
+                    let revision = self
+                        .core
+                        .get_entity(&self.target_entity_id)
+                        .expect("load target entity")
+                        .revision;
+                    let _ = self
+                        .core
+                        .append_block(&AppendBlockRequest {
+                            block: NewBlockInput {
+                                children: vec![BlockMember::Field(quoted_field(
+                                    "body",
+                                    &self.block_body,
+                                ))],
+                                directive: "text".to_owned(),
+                                id: Some(self.block_id.clone()),
+                            },
+                            change_group_id: None,
+                            dry_run: false,
+                            entity_id: self.target_entity_id.clone(),
+                            expected_revision: revision,
+                        })
+                        .expect("inject concurrent local edit");
+                }
+                operation(self.core)
+            }
+        }
+
+        let (_temp, mut simulator) =
+            two_device_simulator("p3-local-chain-write-occ", "2026-06-01T10:00:00Z");
+        let document_a = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .create_entity(&document_create_request(
+                "a.nom",
+                vec![text_block("a1", "Entity A", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create a.nom");
+        let mut create_b = document_create_request(
+            "b.nom",
+            vec![text_block("b1", "Entity B", utc("2026-06-01T10:00:00Z"))],
+        );
+        create_b.fields.push(quoted_field("tags", "draft"));
+        let document_b = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .create_entity(&create_b)
+            .expect("create b.nom");
+        let entity_id_a = document_a.file.entity.id;
+        let entity_id_b = document_b.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+        let _ = simulator.sync_device("vault-b").expect("pull init");
+
+        // Device B updates entity field `tags` -> "published" at t1 and pushes to remote.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-b")
+            .expect("vault-b")
+            .set_entity_field(
+                &entity_id_b,
+                "tags",
+                vec![ArgumentToken::QuotedString("published".to_owned())],
+            )
+            .expect("update tags on B");
+        let _ = simulator.sync_device("vault-b").expect("push B");
+
+        // Device A chains b.nom -> c.nom and a.nom -> b.nom at t2 > t1.
+        let _ = simulator.advance_all_clocks(Duration::from_mins(1));
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .move_entity(&entity_id_b, "c.nom")
+            .expect("move b -> c");
+        let _ = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .move_entity(&entity_id_a, "b.nom")
+            .expect("move a -> b");
+
+        // Inject a concurrent append_block on c.nom right after remote PUT("c.nom") + DELETE("b.nom")
+        // so apply_sync_write("c.nom") in handle_local_move hits CoreError::RevisionConflict.
+        let remote_a = simulator.remote().device_client("vault-a");
+        let remote_ref = simulator.remote().clone();
+        let mut racing_access = InjectEditWhenRemotePathExistsAccess {
+            block_body: "Concurrent local block".to_owned(),
+            block_id: "b2".to_owned(),
+            core: simulator.device_mut("vault-a").expect("vault-a").core_mut(),
+            injected: false,
+            remote: &remote_ref,
+            target_entity_id: entity_id_b,
+            trigger_remote_path: "c.nom".to_owned(),
+        };
+        let cycle_one = SyncEngine::new()
+            .sync_once_with_access(&mut racing_access, &remote_a)
+            .expect("cycle 1");
+        assert!(
+            cycle_one.deferred_local_occ.contains(&"c.nom".to_owned()),
+            "expected deferred_local_occ for c.nom: {cycle_one:?}"
+        );
+
+        // Cycle 2 must 3-way merge c.nom preserving BOTH Device B's `tags "published"` and Device A's b2.
+        let _ = simulator.sync_device("vault-a").expect("cycle 2 vault-a");
+        let _ = simulator.sync_device("vault-b").expect("cycle 2 vault-b");
+        let final_c = String::from_utf8(
+            simulator
+                .device("vault-a")
+                .expect("vault-a")
+                .read_vault_file_bytes("c.nom")
+                .expect("read c.nom"),
+        )
+        .expect("utf8");
+        assert!(
+            final_c.contains("tags \"published\""),
+            "remote entity field edit must survive 3-way merge: {final_c}"
+        );
+        assert!(
+            final_c.contains("Concurrent local block"),
+            "local block edit must survive 3-way merge: {final_c}"
+        );
+        assert_vaults_converged(&simulator, "vault-a", "vault-b");
+    }
+
+    #[test]
+    fn remote_case_only_rename_succeeds_without_false_path_conflict() {
+        let (_temp, mut simulator) =
+            two_device_simulator("p3-case-only-remote-move", "2026-06-01T10:00:00Z");
+        let created = simulator
+            .device_mut("vault-a")
+            .expect("vault-a")
+            .create_entity(&document_create_request(
+                "notes/plan.nom",
+                vec![text_block("b1", "Plan", utc("2026-06-01T10:00:00Z"))],
+            ))
+            .expect("create notes/plan.nom");
+        let entity_id = created.file.entity.id;
+        let _ = simulator.sync_device("vault-a").expect("push init");
+
+        // Simulate peer performing a case-only rename notes/plan.nom -> notes/Plan.nom on remote.
+        let remote = simulator.remote();
+        let existing = remote
+            .get_object("notes/plan.nom")
+            .expect("get remote")
+            .expect("exists");
+        let _ = remote
+            .put_object("notes/Plan.nom", &existing.bytes, PutCondition::IfNoneMatch)
+            .expect("put notes/Plan.nom");
+        remote
+            .delete_object("notes/plan.nom", &existing.meta.etag)
+            .expect("delete notes/plan.nom");
+
+        let summary = simulator.sync_device("vault-a").expect("sync vault-a");
+        assert!(
+            summary.conflicts.is_empty(),
+            "case-only remote rename must not report bogus PathConflict: {summary:?}"
+        );
+        assert_eq!(summary.moved_local, vec!["notes/Plan.nom"]);
+        assert_eq!(
+            simulator
+                .device("vault-a")
+                .expect("vault-a")
+                .core()
+                .get_entity(&entity_id)
+                .expect("entity on vault-a")
+                .relative_path,
+            "notes/Plan.nom"
+        );
     }
 }

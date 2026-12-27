@@ -6,12 +6,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use stratomicon_library::nom_base::model::MAX_DELETED_RECORDS;
+use stratomicon_library::nom_base::model::{
+    MAX_DELETED_RECORDS, MAX_FILE_BYTES, MAX_IDENTIFIER_LENGTH,
+};
 use stratomicon_library::nom_base::{
     parse_nom_base_str, serialize_nom_base, BlockMember, BlockNode, DeletedBlockRecord, FileNode,
     NomBaseError, NomBaseErrorCode, NOM_BASE_VERSION,
 };
-use stratomicon_library::{NomUtcTimestamp, SECONDS_PER_DAY};
+use stratomicon_library::{is_valid_block_id, NomUtcTimestamp, SECONDS_PER_DAY};
 
 use crate::error::CoreError;
 
@@ -36,7 +38,8 @@ const STATIC_INDENT_SPACES: &str =
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::NomBase`] if `raw_source` fails Layer 1 `NOM Base 1.0.0` parsing.
+/// Returns [`CoreError::NomBase`] if `raw_source` fails Layer 1 `NOM Base 1.0.0` parsing or
+/// formatted output exceeds [`MAX_FILE_BYTES`].
 pub(crate) fn format_nom_base_source(
     raw_source: &str,
     indent_width: usize,
@@ -46,7 +49,7 @@ pub(crate) fn format_nom_base_source(
         return Ok(serialize_nom_base(&original)?);
     }
 
-    let formatted = format_lines_preserving_comments(raw_source, indent_width);
+    let formatted = format_lines_preserving_comments(raw_source, indent_width)?;
     let reparsed = parse_nom_base_str(&formatted)?;
     if reparsed != original {
         return Ok(serialize_nom_base(&original)?);
@@ -57,6 +60,8 @@ pub(crate) fn format_nom_base_source(
 /// Reconciles a locally edited [`FileNode`] against `previous` following `NOM Sync 1.0.0` rules.
 ///
 /// Enforces:
+/// - `NOM-SYNC-004`: Rejects invalid or out-of-range `now_utc` and malformed tombstone records
+///   prior to mutation or expiry pruning.
 /// - `NOM-SYNC-003` #3: `entity.id` and `entity.directive` remain immutable against `previous`.
 /// - `NOM-SYNC-003` / `NOM-SYNC-005`: Only modified Top-Level Blocks advance `modified = max(now, previous + 1s)`;
 ///   unchanged blocks preserve their previous `modified` verbatim. Entity-level `modified` advances
@@ -80,7 +85,16 @@ pub(crate) fn reconcile_local_save(
     if !(1..=MAX_TOMBSTONE_RETENTION_DAYS).contains(&retention_days) {
         return Err(CoreError::ConfigInvalidValue { line: 1 });
     }
-    NOM_BASE_VERSION.clone_into(&mut candidate.nom_version);
+    if !now_utc.is_valid() {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::InvalidTimestamp,
+        )));
+    }
+    if candidate.nom_version != NOM_BASE_VERSION {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::UnsupportedVersion,
+        )));
+    }
 
     let Some(previous_file) = previous else {
         return reconcile_initial_file(candidate, now_utc, retention_days);
@@ -178,22 +192,25 @@ fn collect_child_sub_blocks<'a>(
     }
 }
 
-/// Formats raw `NOM 1.0.0` lines with `indent_width` spaces per nesting depth while preserving comments.
-fn format_lines_preserving_comments(raw_source: &str, indent_width: usize) -> String {
-    let mut output = String::with_capacity(
-        raw_source
-            .len()
-            .saturating_add(FORMAT_OUTPUT_EXTRA_CAPACITY),
-    );
+/// Formats raw `NOM 1.0.0` lines with `indent_width` spaces per nesting depth while preserving
+/// comments and strictly enforcing [`MAX_FILE_BYTES`] before appending each line.
+fn format_lines_preserving_comments(
+    raw_source: &str,
+    indent_width: usize,
+) -> Result<String, CoreError> {
+    let initial_capacity = raw_source
+        .len()
+        .saturating_add(FORMAT_OUTPUT_EXTRA_CAPACITY)
+        .min(MAX_FILE_BYTES);
+    let mut output = String::with_capacity(initial_capacity);
     let mut depth: usize = 0;
-    let mut previous_was_blank = false;
+    let mut pending_blank_line = false;
 
     for raw_line in raw_source.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            if !output.is_empty() && !previous_was_blank {
-                output.push('\n');
-                previous_was_blank = true;
+            if !output.is_empty() {
+                pending_blank_line = true;
             }
             continue;
         }
@@ -202,17 +219,36 @@ fn format_lines_preserving_comments(raw_source: &str, indent_width: usize) -> St
         } else {
             depth
         };
-        push_indent_spaces(&mut output, effective_depth, indent_width);
+        let blank_bytes = usize::from(pending_blank_line);
+        let indent_spaces = effective_depth.saturating_mul(indent_width);
+        let next_length = output
+            .len()
+            .saturating_add(blank_bytes)
+            .saturating_add(indent_spaces)
+            .saturating_add(trimmed.len())
+            .saturating_add(1);
+        if next_length > MAX_FILE_BYTES {
+            return Err(CoreError::NomBase(NomBaseError::at_origin(
+                NomBaseErrorCode::LimitExceeded,
+            )));
+        }
+        if next_length > output.capacity() {
+            let target_capacity = next_length
+                .max(output.capacity().saturating_mul(2))
+                .min(MAX_FILE_BYTES);
+            output.reserve_exact(target_capacity.saturating_sub(output.len()));
+        }
+        if pending_blank_line {
+            output.push('\n');
+            pending_blank_line = false;
+        }
+        push_indent_spaces(&mut output, indent_spaces);
         output.push_str(trimmed);
         output.push('\n');
-        previous_was_blank = false;
         depth = update_brace_depth_for_line(depth, trimmed);
     }
 
-    while output.ends_with("\n\n") {
-        output.pop();
-    }
-    output
+    Ok(output)
 }
 
 /// Builds a fast lookup map from Top-Level `<block_id>` to its previous [`BlockNode`].
@@ -224,9 +260,8 @@ fn index_top_level_blocks(blocks: &[BlockNode]) -> HashMap<&str, &BlockNode> {
     indexed
 }
 
-/// Appends `depth * indent_width` ASCII spaces to `output` without allocating for standard depths.
-fn push_indent_spaces(output: &mut String, depth: usize, indent_width: usize) {
-    let total_spaces = depth.saturating_mul(indent_width);
+/// Appends `total_spaces` ASCII spaces to `output` in static chunks without temporary heap allocations.
+fn push_indent_spaces(output: &mut String, total_spaces: usize) {
     if total_spaces == 0 {
         return;
     }
@@ -234,7 +269,14 @@ fn push_indent_spaces(output: &mut String, depth: usize, indent_width: usize) {
         output.push_str(slice);
         return;
     }
-    output.push_str(&" ".repeat(total_spaces));
+    let mut remaining = total_spaces;
+    while remaining > 0 {
+        let chunk_length = remaining.min(STATIC_INDENT_SPACES.len());
+        if let Some(slice) = STATIC_INDENT_SPACES.get(..chunk_length) {
+            output.push_str(slice);
+        }
+        remaining -= chunk_length;
+    }
 }
 
 /// Reconciles an initial unsaved [`FileNode`] by stamping `now_utc`, pruning expired tombstones,
@@ -244,6 +286,11 @@ fn reconcile_initial_file(
     now_utc: NomUtcTimestamp,
     retention_days: i64,
 ) -> Result<FileNode, CoreError> {
+    if candidate.deleted.len() > MAX_DELETED_RECORDS {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
     candidate.entity.modified = now_utc;
     let mut live_ids = HashSet::with_capacity(candidate.entity.blocks.len());
     for block in &mut candidate.entity.blocks {
@@ -256,6 +303,7 @@ fn reconcile_initial_file(
     let now_seconds = now_utc.to_utc_seconds();
     let mut merged: BTreeMap<String, NomUtcTimestamp> = BTreeMap::new();
     for record in &candidate.deleted {
+        validate_deleted_record(record)?;
         if now_seconds.saturating_sub(record.deleted_at.to_utc_seconds()) >= retention_seconds {
             continue;
         }
@@ -297,6 +345,11 @@ fn reconcile_tombstones(
     now_utc: NomUtcTimestamp,
     retention_days: i64,
 ) -> Result<Vec<DeletedBlockRecord>, CoreError> {
+    if candidate_deleted.len() > MAX_DELETED_RECORDS {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
     let mut live_ids = HashSet::with_capacity(candidate_blocks.len());
     for block in candidate_blocks {
         live_ids.insert(block.id.as_str());
@@ -306,6 +359,7 @@ fn reconcile_tombstones(
     let now_seconds = now_utc.to_utc_seconds();
     let mut tombstones: BTreeMap<String, NomUtcTimestamp> = BTreeMap::new();
     for record in previous.deleted.iter().chain(candidate_deleted.iter()) {
+        validate_deleted_record(record)?;
         if now_seconds.saturating_sub(record.deleted_at.to_utc_seconds()) >= retention_seconds {
             continue;
         }
@@ -402,6 +456,27 @@ fn update_brace_depth_for_line(initial_depth: usize, trimmed_line: &str) -> usiz
         }
     }
     depth
+}
+
+/// Validates a tombstone record's `<block_id>` length/syntax and `<deleted_at>` timestamp
+/// prior to expiry pruning (`NOM-VAL-002`, `NOM-SYNC-004`).
+fn validate_deleted_record(record: &DeletedBlockRecord) -> Result<(), CoreError> {
+    if record.block_id.len() > MAX_IDENTIFIER_LENGTH {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
+    if !is_valid_block_id(&record.block_id) {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::InvalidIdentifier,
+        )));
+    }
+    if !record.deleted_at.is_valid() {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::InvalidTimestamp,
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -679,5 +754,226 @@ custom_rec 4wElC0mE1a 2026-12-06T12:00:00Z {
         let formatted_two =
             format_nom_base_source(two_space_no_comments, 2).expect("2-space format");
         assert!(formatted_two.contains("  card c1 2026-12-06T12:00:00Z {\n    value \"ok\"\n  }"));
+    }
+
+    #[test]
+    fn reconcile_local_save_rejects_invalid_now_utc_without_pruning_tombstones() {
+        let mut previous = sample_file();
+        previous.deleted.push(DeletedBlockRecord {
+            block_id: "actDel".to_owned(),
+            deleted_at: parse_timestamp("2026-12-01T10:05:00Z"),
+        });
+
+        let invalid_clocks = [
+            NomUtcTimestamp {
+                day: 1,
+                hour: 0,
+                minute: 0,
+                month: 1,
+                second: 0,
+                year: 10_000,
+            },
+            NomUtcTimestamp {
+                day: 1,
+                hour: 0,
+                minute: 0,
+                month: 1,
+                second: 0,
+                year: 0,
+            },
+            NomUtcTimestamp {
+                day: 30,
+                hour: 12,
+                minute: 0,
+                month: 2,
+                second: 0,
+                year: 2026,
+            },
+            NomUtcTimestamp {
+                day: 1,
+                hour: 24,
+                minute: 0,
+                month: 1,
+                second: 0,
+                year: 2026,
+            },
+        ];
+
+        for invalid_now in invalid_clocks {
+            let noop_result = reconcile_local_save(
+                Some(&previous),
+                previous.clone(),
+                invalid_now,
+                DEFAULT_TOMBSTONE_RETENTION_DAYS,
+            );
+            assert!(
+                matches!(
+                    noop_result,
+                    Err(CoreError::NomBase(error))
+                        if error.code == NomBaseErrorCode::InvalidTimestamp
+                ),
+                "expected InvalidTimestamp for invalid now_utc={invalid_now:?} on update"
+            );
+
+            let initial_result = reconcile_local_save(
+                None,
+                previous.clone(),
+                invalid_now,
+                DEFAULT_TOMBSTONE_RETENTION_DAYS,
+            );
+            assert!(
+                matches!(
+                    initial_result,
+                    Err(CoreError::NomBase(error))
+                        if error.code == NomBaseErrorCode::InvalidTimestamp
+                ),
+                "expected InvalidTimestamp for invalid now_utc={invalid_now:?} on initial create"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_local_save_validates_expired_deleted_records_before_pruning() {
+        let previous = sample_file();
+        let now_utc = parse_timestamp("2026-12-06T12:00:00Z");
+        let expired_timestamp = parse_timestamp("2020-01-01T00:00:00Z");
+
+        // 1. Expired invalid block_id syntax -> InvalidIdentifier.
+        let mut bad_id_candidate = previous.clone();
+        bad_id_candidate.deleted.push(DeletedBlockRecord {
+            block_id: "bad id!\0\n".to_owned(),
+            deleted_at: expired_timestamp,
+        });
+        assert!(matches!(
+            reconcile_local_save(Some(&previous), bad_id_candidate.clone(), now_utc, 30),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidIdentifier
+        ));
+        assert!(matches!(
+            reconcile_local_save(None, bad_id_candidate, now_utc, 30),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidIdentifier
+        ));
+
+        // 2. Expired oversized block_id (> 64 bytes) -> LimitExceeded.
+        let mut oversized_id_candidate = previous.clone();
+        oversized_id_candidate.deleted.push(DeletedBlockRecord {
+            block_id: "a".repeat(65),
+            deleted_at: expired_timestamp,
+        });
+        assert!(matches!(
+            reconcile_local_save(Some(&previous), oversized_id_candidate.clone(), now_utc, 30),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+        assert!(matches!(
+            reconcile_local_save(None, oversized_id_candidate, now_utc, 30),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+
+        // 3. Invalid deleted_at timestamp (year 0 appears expired) -> InvalidTimestamp.
+        let mut bad_timestamp_candidate = previous.clone();
+        bad_timestamp_candidate.deleted.push(DeletedBlockRecord {
+            block_id: "oldDel".to_owned(),
+            deleted_at: NomUtcTimestamp {
+                day: 0,
+                hour: 0,
+                minute: 0,
+                month: 0,
+                second: 0,
+                year: 0,
+            },
+        });
+        assert!(matches!(
+            reconcile_local_save(Some(&previous), bad_timestamp_candidate.clone(), now_utc, 30),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidTimestamp
+        ));
+        assert!(matches!(
+            reconcile_local_save(None, bad_timestamp_candidate, now_utc, 30),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidTimestamp
+        ));
+    }
+
+    #[test]
+    fn format_lines_preserving_comments_enforces_max_file_bytes_without_amplification() {
+        let header = concat!(
+            "NOM 1.0.0\n\n",
+            "doc 4wElC0mE1a 2026-12-06T12:00:00Z {\n",
+            "b1 id1 2026-12-06T12:00:00Z {\n",
+            "b2 id2 {\n",
+            "b3 id3 {\n",
+            "b4 id4 {\n",
+            "b5 id5 {\n",
+            "b6 id6 {\n",
+            "b7 id7 {\n",
+        );
+        let trailer = "}\n}\n}\n}\n}\n}\n}\n}\n";
+
+        let mut medium_source = String::with_capacity(header.len() + 70_000 * 2 + trailer.len());
+        medium_source.push_str(header);
+        for _ in 0..70_000 {
+            medium_source.push_str("#\n");
+        }
+        medium_source.push_str(trailer);
+        assert!(
+            parse_nom_base_str(&medium_source).is_ok(),
+            "depth-8 comment fixture must be Layer-1 valid"
+        );
+        assert!(matches!(
+            format_lines_preserving_comments(&medium_source, 8),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+
+        // Near-4 MiB Layer-1-valid comment payload must abort immediately at MAX_FILE_BYTES
+        // rather than amplifying to ~138 MiB (~256 MiB capacity).
+        let comment_lines = (MAX_FILE_BYTES - header.len() - trailer.len()) / 2;
+        let mut max_source = String::with_capacity(MAX_FILE_BYTES);
+        max_source.push_str(header);
+        for _ in 0..comment_lines {
+            max_source.push_str("#\n");
+        }
+        max_source.push_str(trailer);
+        assert!(max_source.len() <= MAX_FILE_BYTES);
+        assert!(parse_nom_base_str(&max_source).is_ok());
+        assert!(matches!(
+            format_nom_base_source(&max_source, 8),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+        assert!(matches!(
+            format_nom_base_source(&max_source, 4),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+
+        // Trailing blank lines must be dropped lazily without emitting trailing `\n\n`.
+        let with_trailing_blanks =
+            "NOM 1.0.0\n\n# comment\ndoc 4wElC0mE1a 2026-12-06T12:00:00Z {\n}\n\n\n";
+        let formatted = format_lines_preserving_comments(with_trailing_blanks, 4)
+            .expect("small source with trailing blanks must succeed");
+        assert!(!formatted.ends_with("\n\n"));
+        assert!(formatted.ends_with("}\n"));
+    }
+
+    #[test]
+    fn reconcile_local_save_rejects_unsupported_nom_version() {
+        let previous = sample_file();
+        let now_utc = parse_timestamp("2026-12-06T12:00:00Z");
+
+        for bad_version in ["", "2.0.0", "invalid"] {
+            let mut candidate = previous.clone();
+            candidate.nom_version = bad_version.to_owned();
+            assert!(
+                matches!(
+                    reconcile_local_save(Some(&previous), candidate.clone(), now_utc, 30),
+                    Err(CoreError::NomBase(error))
+                        if error.code == NomBaseErrorCode::UnsupportedVersion
+                ),
+                "reconcile_local_save(Some) must reject nom_version `{bad_version}`"
+            );
+            assert!(
+                matches!(
+                    reconcile_local_save(None, candidate, now_utc, 30),
+                    Err(CoreError::NomBase(error))
+                        if error.code == NomBaseErrorCode::UnsupportedVersion
+                ),
+                "reconcile_local_save(None) must reject nom_version `{bad_version}`"
+            );
+        }
     }
 }

@@ -63,7 +63,8 @@ pub(crate) struct ParsedYmdHms {
     pub(crate) year: i32,
 }
 
-/// Converts days since `1970-01-01` into a proleptic Gregorian `(year, month, day)` triple.
+/// Converts days since `1970-01-01` into a proleptic Gregorian `(year, month, day)` triple,
+/// clamping out-of-range `i32` years monotonically to `(i32::MIN, 1, 1)` or `(i32::MAX, 12, 31)`.
 #[must_use]
 pub fn civil_from_days(days_since_epoch: i64) -> (i32, u8, u8) {
     let shifted = days_since_epoch.saturating_add(EPOCH_TO_CIVIL_OFFSET_DAYS);
@@ -86,6 +87,12 @@ pub fn civil_from_days(days_since_epoch: i64) -> (i32, u8, u8) {
         raw_year
     };
 
+    if adjusted_year > i64::from(i32::MAX) {
+        return (i32::MAX, 12, 31);
+    }
+    if adjusted_year < i64::from(i32::MIN) {
+        return (i32::MIN, 1, 1);
+    }
     let year = i32::try_from(adjusted_year).unwrap_or(1970);
     let month = u8::try_from(month_value).unwrap_or(1);
     let day = u8::try_from(day_value).unwrap_or(1);
@@ -131,8 +138,12 @@ pub fn system_time_to_unix_ms(time: SystemTime) -> Option<i64> {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => i64::try_from(duration.as_millis()).ok(),
         Err(error) => {
-            let millis = i64::try_from(error.duration().as_millis()).ok()?;
-            millis.checked_neg()
+            let raw_millis = error.duration().as_millis();
+            if raw_millis == u128::from(i64::MIN.unsigned_abs()) {
+                Some(i64::MIN)
+            } else {
+                i64::try_from(raw_millis).ok()?.checked_neg()
+            }
         }
     }
 }
@@ -359,6 +370,8 @@ const fn two_ascii_digits(value: u8) -> [u8; 2] {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -433,5 +446,54 @@ mod tests {
         assert_ne!(ParseTimestampError::OutOfRange.to_string(), "");
         let error_ref: &dyn Error = &ParseTimestampError::InvalidFormat;
         assert!(error_ref.source().is_none());
+    }
+
+    #[test]
+    fn civil_from_days_overflow_clamps_monotonically_to_valid_calendar_dates() {
+        let max_days = days_from_civil(i32::MAX, 12, 31);
+        assert_eq!(civil_from_days(max_days), (i32::MAX, 12, 31));
+        assert_eq!(civil_from_days(max_days + 1), (i32::MAX, 12, 31));
+
+        let (overflow_year, overflow_month, overflow_day) = civil_from_days(max_days + 60);
+        assert_eq!(
+            (overflow_year, overflow_month, overflow_day),
+            (i32::MAX, 12, 31),
+            "year overflow past i32::MAX must clamp to (i32::MAX, 12, 31)"
+        );
+        assert!(overflow_day <= days_in_month(overflow_year, overflow_month));
+        assert_eq!(civil_from_days(i64::MAX), (i32::MAX, 12, 31));
+
+        let min_days = days_from_civil(i32::MIN, 1, 1);
+        assert_eq!(civil_from_days(min_days), (i32::MIN, 1, 1));
+        assert_eq!(civil_from_days(min_days - 1), (i32::MIN, 1, 1));
+        assert_eq!(civil_from_days(i64::MIN), (i32::MIN, 1, 1));
+    }
+
+    #[test]
+    fn system_time_to_unix_ms_handles_exact_i64_min_boundary() {
+        let minimum_abs_ms = i64::MIN.unsigned_abs();
+        if let Some(minimum_time) = UNIX_EPOCH.checked_sub(Duration::from_millis(minimum_abs_ms)) {
+            assert_eq!(
+                system_time_to_unix_ms(minimum_time),
+                Some(i64::MIN),
+                "exact i64::MIN pre-epoch SystemTime must convert without overflow"
+            );
+        }
+        if let Some(underflow_time) =
+            UNIX_EPOCH.checked_sub(Duration::from_millis(minimum_abs_ms + 1))
+        {
+            assert_eq!(
+                system_time_to_unix_ms(underflow_time),
+                None,
+                "pre-epoch SystemTime below i64::MIN must return None"
+            );
+        }
+        let maximum_ms = u64::try_from(i64::MAX).expect("i64::MAX fits in u64");
+        if let Some(maximum_time) = UNIX_EPOCH.checked_add(Duration::from_millis(maximum_ms)) {
+            assert_eq!(system_time_to_unix_ms(maximum_time), Some(i64::MAX));
+        }
+        if let Some(overflow_time) = UNIX_EPOCH.checked_add(Duration::from_millis(maximum_ms + 1)) {
+            assert_eq!(system_time_to_unix_ms(overflow_time), None);
+        }
     }
 }

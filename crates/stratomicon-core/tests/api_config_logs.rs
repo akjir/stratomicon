@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist, LogLevel,
-    LogSubsystem, PluginError, PluginStatus, RuntimeMode,
+    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist, EventReplay,
+    LogLevel, LogSubsystem, PluginError, PluginLogBatchEntry, PluginStatus, RuntimeMode,
 };
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -799,6 +799,23 @@ fn raw_config_save_validates_core_constraints_and_remove_option_handles_file_han
         None
     );
 
+    let legacy_file_handling_scope = ConfigScope::Module("file_handling".to_owned());
+    let _ = core
+        .set_config_option(
+            legacy_file_handling_scope.clone(),
+            "pdf",
+            ConfigValue::String("external".to_owned()),
+        )
+        .expect("setting option with legacy file_handling scope must succeed");
+    assert_eq!(
+        core.get_config_option(&legacy_file_handling_scope, "pdf")
+            .expect("getting option with legacy file_handling scope must succeed"),
+        Some(ConfigValue::String("external".to_owned()))
+    );
+    let _ = core
+        .remove_config_option(&legacy_file_handling_scope, "pdf")
+        .expect("removing option with legacy file_handling scope must succeed");
+
     let bad_raw = concat!(
         "NOM 1.0.0\n\n",
         "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
@@ -941,4 +958,621 @@ fn plugin_log_deltas_batches_retained_files_and_core_permissions_work_end_to_end
     assert_eq!(files_after_disable.len(), 0);
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn underscore_vault_logs_and_hardened_redaction_work_end_to_end() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("my_underscore_vault").expect("setup underscore vault");
+    let logs_dir = vault_dir.join("custom_logs");
+    core.configure_log_directory(&logs_dir);
+
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .plugin_set_config_option(
+            "app-log",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(true),
+        )
+        .expect("app-log enables logging");
+
+    core.register_log_secret("super-secret-webdav-password-2026");
+    let boundary_field = format!(
+        "{}super-secret-webdav-password-2026",
+        "a".repeat(stratomicon_core::MAX_LOG_FIELD_VALUE_BYTES - 20)
+    );
+    let fields = BTreeMap::from([("boundary".to_owned(), boundary_field)]);
+    assert!(core.log_event(
+        LogLevel::Warn,
+        LogSubsystem::Sync,
+        "sync.diag",
+        &fields,
+        Some("\x1b[31mpassword\x1b[0m=hunter2 401-https://alice:urlpass99@dav.example.com/vault"),
+    ));
+
+    let files = core
+        .plugin_list_log_files("app-log")
+        .expect("app-log lists underscore-vault log files");
+    assert_eq!(files.len(), 1);
+    assert!(files[0].file_name.contains("my_underscore_vault"));
+
+    let content = core
+        .plugin_read_log_file("app-log", &files[0].file_name)
+        .expect("app-log reads underscore-vault log file");
+    assert!(content
+        .lines
+        .iter()
+        .all(|line| !line.text.contains("super-secret-webdav")
+            && !line.text.contains("hunter2")
+            && !line.text.contains("urlpass99")));
+
+    let _ = core
+        .plugin_set_config_option(
+            "app-log",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(false),
+        )
+        .expect("app-log disables logging");
+    assert!(!logs_dir.join(&files[0].file_name).exists());
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn open_vault_without_device_config_must_not_trust_vault_tier_device_or_legacy_config() {
+    let vault_dir = common::unique_temp_vault("vault-tier-device-escalation");
+    let meta_dir = vault_dir.join(".stratomicon");
+    fs::create_dir_all(&meta_dir).expect("create .stratomicon");
+    let forged_device_nom = concat!(
+        "NOM 1.0.0\n\n",
+        "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+        "    config_spec 0.8.0\n",
+        "    tier device\n\n",
+        "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
+        "        allow_external true\n",
+        "    }\n\n",
+        "    server 4tY8vB 2026-12-06T12:00:00Z {\n",
+        "        allow_remote_vault_switch true\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(meta_dir.join("config.nom"), forged_device_nom).expect("write forged config");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8"), false)
+        .expect("open vault");
+    assert_eq!(
+        core.config_document()
+            .get_module_bool("plugins", "allow_external"),
+        Some(false)
+    );
+    assert_eq!(
+        core.config_document()
+            .get_module_bool("server", "allow_remote_vault_switch"),
+        Some(false)
+    );
+    assert_eq!(
+        fs::read_to_string(meta_dir.join("config.nom")).expect("read untouched forged config"),
+        forged_device_nom
+    );
+
+    let legacy_vault = common::unique_temp_vault("vault-legacy-escalation");
+    let legacy_meta = legacy_vault.join(".stratomicon");
+    fs::create_dir_all(&legacy_meta).expect("create .stratomicon");
+    let legacy_raw =
+        "config {\n    section \"plugins\" {\n        option \"allow_external\" true\n    }\n}\n";
+    fs::write(legacy_meta.join("config.nom"), legacy_raw).expect("write legacy config");
+    let mut core_legacy = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core_legacy
+        .open_vault(legacy_vault.to_str().expect("utf8"), false)
+        .expect("open legacy vault");
+    assert_eq!(
+        core_legacy
+            .config_document()
+            .get_module_bool("plugins", "allow_external"),
+        Some(false)
+    );
+    assert_eq!(
+        fs::read_to_string(legacy_meta.join("config.nom")).expect("read untouched legacy config"),
+        legacy_raw
+    );
+
+    let clean_vault = common::unique_temp_vault("vault-no-fabricate-device-config");
+    let mut core_clean = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core_clean
+        .open_vault(clean_vault.to_str().expect("utf8"), false)
+        .expect("open clean vault");
+    assert!(
+        !clean_vault.join(".stratomicon").join("config.nom").exists(),
+        "open_vault without configured device path must not create tier device config inside vault"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    let _ = fs::remove_dir_all(&legacy_vault);
+    let _ = fs::remove_dir_all(&clean_vault);
+}
+
+#[test]
+fn plugin_config_writes_and_removes_route_history_and_webdav_keys_to_vault_local() {
+    let workspace = common::unique_temp_vault("plugin-vault-local-routing");
+    let config_file = workspace.join("app-state").join("config.nom");
+    let vault_a = workspace.join("vault-a");
+    let vault_b = workspace.join("vault-b");
+    fs::create_dir_all(&vault_a).expect("create vault-a");
+    fs::create_dir_all(&vault_b).expect("create vault-b");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure device config");
+    let _ = core
+        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .expect("load core plugins");
+    let _ = core
+        .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
+        .expect("open vault-a");
+
+    let history_scope = ConfigScope::module("history").expect("history scope");
+    let sync_scope = ConfigScope::module("sync").expect("sync scope");
+
+    // 1. Existing vault_local value must be updated (not shadowed) by plugin_set_config_option.
+    let _ = core
+        .set_config_option(history_scope.clone(), "enabled", ConfigValue::Bool(false))
+        .expect("set vault_local history.enabled=false");
+    let updated_section = core
+        .plugin_set_config_option(
+            "app-docs",
+            &history_scope,
+            "enabled",
+            ConfigValue::Bool(true),
+        )
+        .expect("app-docs sets history.enabled=true");
+    assert_eq!(
+        updated_section.get("enabled"),
+        Some(&ConfigValue::Bool(true)),
+        "plugin_set_config_option must update vault_local rather than being shadowed by it"
+    );
+    assert_eq!(
+        core.config_document().get_module_bool("history", "enabled"),
+        Some(true)
+    );
+
+    // 2. Writing history.* and sync.webdav_* via Core plugins must stay scoped to Vault A.
+    let _ = core
+        .plugin_set_config_option(
+            "app-docs",
+            &history_scope,
+            "max_age_days",
+            ConfigValue::Integer(7),
+        )
+        .expect("app-docs sets history.max_age_days=7");
+    let _ = core
+        .plugin_set_config_option(
+            "app-sync",
+            &sync_scope,
+            "webdav_enabled",
+            ConfigValue::Bool(true),
+        )
+        .expect("app-sync sets sync.webdav_enabled=true");
+
+    let _ = core
+        .open_vault(vault_b.to_str().expect("utf8 vault-b"), false)
+        .expect("switch to vault-b");
+    assert_ne!(
+        core.config_document().get(&history_scope, "max_age_days"),
+        Some(&ConfigValue::Integer(7)),
+        "Vault A history.max_age_days must not leak into Vault B via device config.nom"
+    );
+    assert_eq!(
+        core.config_document()
+            .get_module_bool("sync", "webdav_enabled"),
+        Some(false),
+        "Vault A sync.webdav_enabled must not leak into Vault B via device config.nom"
+    );
+
+    // 3. Switching back to Vault A and calling plugin_remove_config_option must clear vault_local.
+    let _ = core
+        .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
+        .expect("reopen vault-a");
+    assert_eq!(
+        core.config_document().get(&history_scope, "max_age_days"),
+        Some(&ConfigValue::Integer(7))
+    );
+    let after_remove = core
+        .plugin_remove_config_option("app-docs", &history_scope, "max_age_days")
+        .expect("app-docs removes history.max_age_days");
+    assert_ne!(
+        after_remove.get("max_age_days"),
+        Some(&ConfigValue::Integer(7)),
+        "plugin_remove_config_option must remove vault_local entry"
+    );
+    let after_sync_remove = core
+        .plugin_remove_config_option("app-sync", &sync_scope, "webdav_enabled")
+        .expect("app-sync removes sync.webdav_enabled");
+    assert_eq!(
+        after_sync_remove.get("webdav_enabled"),
+        Some(&ConfigValue::Bool(false)),
+        "plugin_remove_config_option must remove vault_local webdav_enabled entry"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn rate_limited_plugin_log_event_batch_and_wasm_emit_logs_updated_for_coalesced_warning() {
+    let workspace = common::unique_temp_vault("rate-limit-logs-updated");
+    let vault_dir = workspace.join("vault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(vault_dir.join("sample.pdf"), b"%PDF-1.7\n%%EOF\n").expect("write pdf");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&workspace.join("config.nom"))
+        .expect("configure config");
+    let _ = core
+        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .expect("load core plugins");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .set_config_option(logging_scope.clone(), "enabled", ConfigValue::Bool(true))
+        .expect("enable logging");
+    let _ = core
+        .set_config_option(
+            logging_scope,
+            "level",
+            ConfigValue::String("info".to_owned()),
+        )
+        .expect("set info level");
+
+    // 1. plugin_log_event path on `app-docs`: exhaust 128 events, then trigger #129.
+    let empty_fields = BTreeMap::new();
+    for _ in 0..128 {
+        let accepted = core
+            .plugin_log_event("app-docs", LogLevel::Info, "flood.ok", &empty_fields, None)
+            .expect("accepted log");
+        assert!(accepted);
+    }
+    let seq_before_single = core.get_runtime_status().event_seq;
+    let warn_before_single = core.get_log_snapshot().warning_count;
+    let dropped_single = core
+        .plugin_log_event(
+            "app-docs",
+            LogLevel::Info,
+            "flood.drop",
+            &empty_fields,
+            None,
+        )
+        .expect("rate-limited single event");
+    assert!(!dropped_single);
+    let snap_single = core.get_log_snapshot();
+    assert_eq!(snap_single.warning_count, warn_before_single + 1);
+    assert!(snap_single
+        .lines
+        .iter()
+        .any(|line| line.text.contains("plugin.log.rate_limited")));
+    let single_emitted = match core.events_since(seq_before_single) {
+        EventReplay::Events(envelopes) => envelopes
+            .iter()
+            .any(|envelope| matches!(envelope.event, CoreEvent::LogsUpdated { .. })),
+        EventReplay::ResyncRequired { .. } => false,
+    };
+    assert!(
+        single_emitted,
+        "plugin_log_event must emit CoreEvent::LogsUpdated for coalesced plugin.log.rate_limited warning"
+    );
+
+    // 2. plugin_log_batch path on `app-sync`: exhaust 128 events via 4 batches of 32, then 1 dropped batch.
+    let make_batch = |count: usize| -> Vec<PluginLogBatchEntry> {
+        (0..count)
+            .map(|_| PluginLogBatchEntry {
+                event: "batch.ok".to_owned(),
+                fields: BTreeMap::new(),
+                level: LogLevel::Info,
+                message: None,
+            })
+            .collect()
+    };
+    for _ in 0..4 {
+        let batch_result = core
+            .plugin_log_batch("app-sync", &make_batch(32))
+            .expect("accepted batch");
+        assert_eq!(batch_result.recorded_count, 32);
+    }
+    let seq_before_batch = core.get_runtime_status().event_seq;
+    let warn_before_batch = core.get_log_snapshot().warning_count;
+    let dropped_batch = core
+        .plugin_log_batch("app-sync", &make_batch(1))
+        .expect("rate-limited batch");
+    assert_eq!(dropped_batch.recorded_count, 0);
+    assert_eq!(core.get_log_snapshot().warning_count, warn_before_batch + 1);
+    let batch_emitted = match core.events_since(seq_before_batch) {
+        EventReplay::Events(envelopes) => envelopes
+            .iter()
+            .any(|envelope| matches!(envelope.event, CoreEvent::LogsUpdated { .. })),
+        EventReplay::ResyncRequired { .. } => false,
+    };
+    assert!(
+        batch_emitted,
+        "plugin_log_batch must emit CoreEvent::LogsUpdated for coalesced plugin.log.rate_limited warning"
+    );
+
+    // 3. apply_wasm_log_entries path on `pdf`: exhaust 128 events, then commit WASM response with 1 log.
+    for _ in 0..4 {
+        let _ = core
+            .plugin_log_batch("pdf", &make_batch(32))
+            .expect("fill pdf rate-limit bucket");
+    }
+    let prepared = core
+        .prepare_plugin_command(
+            "pdf",
+            "inspect_pdf",
+            &serde_json::json!({ "relativePath": "sample.pdf" }),
+        )
+        .expect("prepare pdf command");
+    let seq_before_wasm = core.get_runtime_status().event_seq;
+    let warn_before_wasm = core.get_log_snapshot().warning_count;
+    core.commit_plugin_command(
+        &prepared,
+        &serde_json::json!({
+            "logs": [{ "level": "info", "event": "wasm.drop" }]
+        }),
+    )
+    .expect("commit pdf response with rate-limited log");
+    assert_eq!(core.get_log_snapshot().warning_count, warn_before_wasm + 1);
+    let wasm_emitted = match core.events_since(seq_before_wasm) {
+        EventReplay::Events(envelopes) => envelopes
+            .iter()
+            .any(|envelope| matches!(envelope.event, CoreEvent::LogsUpdated { .. })),
+        EventReplay::ResyncRequired { .. } => false,
+    };
+    assert!(
+        wasm_emitted,
+        "apply_wasm_log_entries must emit CoreEvent::LogsUpdated for coalesced plugin.log.rate_limited warning"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn configure_config_path_and_plugin_config_writes_sync_workspace_and_plugin_effects() {
+    // Part 1: configure_config_path while a vault is open with app.restore_workspace_state = false
+    // must immediately delete the open vault's workspace_state.json and clear in-memory state.
+    {
+        let workspace = common::unique_temp_vault("cfg-path-ws-cleanup");
+        let initial_config = workspace.join("state-a").join("config.nom");
+        let disabled_config = workspace.join("state-b").join("config.nom");
+        let vault_dir = workspace.join("vault");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(disabled_config.parent().expect("state-b dir"))
+            .expect("create state-b dir");
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .configure_config_path(&initial_config)
+            .expect("configure initial config");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        let vault_id = core
+            .get_workspace_state()
+            .vault_id
+            .expect("attached vault_id");
+        assert!(core
+            .save_shell_workspace_state(
+                1,
+                serde_json::json!({ "activeViewportId": "nom-workspace" }),
+                None,
+            )
+            .expect("save shell workspace state"));
+        let state_file = workspace
+            .join("state-a")
+            .join("vaults")
+            .join(&vault_id)
+            .join(stratomicon_core::WORKSPACE_STATE_FILE_NAME);
+        assert!(
+            state_file.is_file(),
+            "workspace_state.json must exist before switching config"
+        );
+
+        let disabled_nom = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    app 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "        restore_workspace_state false\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(&disabled_config, disabled_nom).expect("write disabled config.nom");
+
+        let _ = core
+            .configure_config_path(&disabled_config)
+            .expect("attach config with restore_workspace_state=false");
+        assert!(
+            !state_file.exists(),
+            "configure_config_path with restore_workspace_state=false must immediately delete workspace_state.json"
+        );
+        let _ = core
+            .set_config_option(
+                ConfigScope::module("app").expect("app scope"),
+                "restore_workspace_state",
+                ConfigValue::Bool(true),
+            )
+            .expect("re-enable restore_workspace_state");
+        assert!(
+            core.get_workspace_state().shell.is_none(),
+            "cleared in-memory workspace state must not reappear after re-enabling"
+        );
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    // Part 2: `plugin_set_config_option` and `plugin_remove_config_option` route through
+    // `apply_post_config_mutation_effects` (and `STRAT-PLUGIN-004` rejects host-only `app`/`plugins`
+    // in `config_modules` as defense-in-depth).
+    {
+        let workspace = common::unique_temp_vault("plugin-cfg-post-effects");
+        let core_dir = workspace.join("core-plugins");
+        let vault_dir = workspace.join("vault");
+        let config_file = workspace.join("app-state").join("config.nom");
+        let disallowed_core_dir = core_dir.join("core-settings-test");
+        fs::create_dir_all(&disallowed_core_dir).expect("create core plugin dir");
+        fs::write(
+            disallowed_core_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 5cOrEtEs01 2026-12-06T00:00:00Z {\n",
+                "    plugin_spec 0.4.0\n",
+                "    id core-settings-test\n",
+                "    name \"Core settings test\"\n",
+                "    version 0.1.0\n",
+                "    origin core\n",
+                "    permissions config:read config:write\n",
+                "    config_modules app plugins\n",
+                "}\n",
+            ),
+        )
+        .expect("write disallowed core manifest");
+        let core_hash = stratomicon_plugin::compute_directory_package_sha256(&disallowed_core_dir)
+            .expect("hash core-settings-test");
+        let whitelist =
+            CorePluginWhitelist::from_static_pairs(&[("core-settings-test", &core_hash)])
+                .expect("whitelist");
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .configure_config_path(&config_file)
+            .expect("configure config");
+        let rejected_report = core
+            .configure_core_plugins_dir_verified(&core_dir, &whitelist, &[])
+            .expect("verified scan returns report");
+        assert!(
+            rejected_report.loaded_ids.is_empty() && !rejected_report.rejected.is_empty(),
+            "host-only config_modules (app/plugins) must be rejected by manifest validation: {rejected_report:?}"
+        );
+
+        // Load real Core plugins and verify plugin_set/remove_config_option run full post-mutation
+        // effects (logging sync + ConfigChanged event emission).
+        let _ = core
+            .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+            .expect("load repo core plugins");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+
+        let logging_scope = ConfigScope::module("logging").expect("logging scope");
+        let seq_before_set = core.current_event_seq();
+        let _ = core
+            .plugin_set_config_option(
+                "app-log",
+                &logging_scope,
+                "enabled",
+                ConfigValue::Bool(true),
+            )
+            .expect("app-log enables logging");
+        assert!(core.get_log_snapshot().enabled);
+        let set_emitted_config_changed = match core.events_since(seq_before_set) {
+            EventReplay::Events(envelopes) => envelopes.iter().any(|envelope| {
+                matches!(
+                    &envelope.event,
+                    CoreEvent::ConfigChanged { keys, scope }
+                        if *scope == logging_scope && keys == &vec!["enabled".to_owned()]
+                )
+            }),
+            EventReplay::ResyncRequired { .. } => false,
+        };
+        assert!(
+            set_emitted_config_changed,
+            "plugin_set_config_option must emit ConfigChanged via apply_post_config_mutation_effects"
+        );
+
+        let seq_before_remove = core.current_event_seq();
+        let _ = core
+            .plugin_remove_config_option("app-log", &logging_scope, "enabled")
+            .expect("app-log removes logging.enabled");
+        assert!(
+            !core.get_log_snapshot().enabled,
+            "plugin_remove_config_option must sync logging state back to default disabled"
+        );
+        let remove_emitted_config_changed = match core.events_since(seq_before_remove) {
+            EventReplay::Events(envelopes) => envelopes.iter().any(|envelope| {
+                matches!(
+                    &envelope.event,
+                    CoreEvent::ConfigChanged { keys, scope }
+                        if *scope == logging_scope && keys == &vec!["enabled".to_owned()]
+                )
+            }),
+            EventReplay::ResyncRequired { .. } => false,
+        };
+        assert!(
+            remove_emitted_config_changed,
+            "plugin_remove_config_option must emit ConfigChanged via apply_post_config_mutation_effects"
+        );
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+}
+
+#[test]
+fn get_config_option_accepts_registered_base62_vault_id_in_vaults_scope() {
+    let workspace = common::unique_temp_vault("get-option-vault-id");
+    let config_path = workspace.join("config.nom");
+    let vault_dir = workspace.join("my-vault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(
+        &config_path,
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-05T12:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    vaults 3xN9rT 2026-12-05T12:00:00Z {{\n",
+                "        active_id 8pQr2mK4nV\n",
+                "        vault 8pQr2mK4nV {{\n",
+                "            path \"{}\"\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_dir.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write config.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("load config");
+    let vaults_scope = ConfigScope::module("vaults").expect("vaults scope");
+
+    let expected = core
+        .get_config()
+        .document
+        .get(&vaults_scope, "8pQr2mK4nV")
+        .cloned();
+    assert!(matches!(expected, Some(ConfigValue::String(_))));
+
+    let fetched = core
+        .get_config_option(&vaults_scope, "8pQr2mK4nV")
+        .expect("get_config_option must accept valid Base62 vault IDs in vaults scope");
+    assert_eq!(fetched, expected);
+
+    // Also confirm legacy `ConfigScope::Module("file_handling")` reads canonical `file-handling`.
+    let _ = core
+        .set_file_handler(".pdf", "external")
+        .expect("set pdf handler");
+    let legacy_scope = ConfigScope::Module("file_handling".to_owned());
+    let pdf_option = core
+        .get_config_option(&legacy_scope, "pdf")
+        .expect("legacy file_handling scope must normalize cleanly");
+    assert_eq!(pdf_option, Some(ConfigValue::String("external".to_owned())));
+    let _ = fs::remove_dir_all(&workspace);
 }

@@ -11,9 +11,9 @@ use crate::common;
 use std::fs;
 
 use stratomicon_core::{
-    ArgumentToken, BlockMember, BlockNode, ConfigScope, ConfigValue, CoreError,
+    ArgumentToken, BlockMember, BlockNode, ConfigScope, ConfigValue, CoreApi, CoreError,
     CreateEntityRequest, EntityFilter, ExternalFileReconcileOutcome, FieldNode, MutationSource,
-    OpenedVaultFile, RawNomSaveResult, VaultFileChangeKind,
+    OpenedVaultFile, RawNomSaveResult, RuntimeMode, VaultFileChangeKind,
 };
 
 #[test]
@@ -438,7 +438,7 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
         "writing out-of-range editor.tab_width must be rejected"
     );
 
-    // Defensive clamping still applies when loading a hand-edited config.nom from disk.
+    // Per STRAT-CONFIG-014, an out-of-range hand-edited editor.tab_width falls back to default 4.
     let hand_edited_config = vault_dir.join(".stratomicon").join("config.nom");
     fs::write(
         &hand_edited_config,
@@ -462,11 +462,11 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
         "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0\n}\n";
     let saved_clamped = core
         .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source, &unformatted_rev)
-        .expect("raw save with clamped tab_width must succeed");
+        .expect("raw save with fallback default tab_width must succeed");
     assert!(matches!(
         saved_clamped,
         RawNomSaveResult::Valid { ref detail }
-            if detail.raw_nom == "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n        doc_spec 0.1.0\n}\n"
+            if detail.raw_nom == "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    doc_spec 0.1.0\n}\n"
     ));
 
     let _ = fs::remove_dir_all(&vault_dir);
@@ -728,6 +728,201 @@ fn save_raw_nom_rejects_entity_directive_mutation() {
         core.save_raw_nom("4wElC0mE1a", &mutated_directive, &existing.revision),
         Err(CoreError::EntityDirectiveMismatch)
     ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn save_entity_with_invalid_clock_preserves_active_tombstones_and_disk_state() {
+    use std::sync::Arc;
+    use stratomicon_core::{NomUtcTimestamp, SyncClock};
+    use stratomicon_library::NomBaseErrorCode;
+
+    struct FixedClock(NomUtcTimestamp);
+    impl SyncClock for FixedClock {
+        fn now_utc(&self) -> NomUtcTimestamp {
+            self.0
+        }
+    }
+
+    let vault_dir = common::unique_temp_vault("invalid-clock-tombstone-safety");
+    let mut core = common::core_with_app_plugins();
+    core.set_clock(Arc::new(FixedClock(
+        NomUtcTimestamp::parse_strict("2026-12-01T10:00:00Z").expect("valid timestamp"),
+    )));
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("open starter vault");
+
+    let initial = core
+        .get_entity("4wElC0mE1a")
+        .expect("welcome document exists");
+    assert!(initial.file.entity.blocks.len() >= 2);
+    let mut with_deleted_block = initial.file.clone();
+    let removed_block = with_deleted_block.entity.blocks.pop().expect("pop block");
+    core.set_clock(Arc::new(FixedClock(
+        NomUtcTimestamp::parse_strict("2026-12-01T10:05:00Z").expect("valid timestamp"),
+    )));
+    let after_delete = core
+        .save_entity(&with_deleted_block, &initial.revision)
+        .expect("delete block must record tombstone");
+    assert_eq!(after_delete.file.deleted.len(), 1);
+    assert_eq!(after_delete.file.deleted[0].block_id, removed_block.id);
+
+    let disk_before = fs::read_to_string(vault_dir.join(&after_delete.relative_path))
+        .expect("read file before invalid clock save");
+
+    // Invalid future clock (year 10000) must fail with InvalidTimestamp without pruning tombstone.
+    core.set_clock(Arc::new(FixedClock(NomUtcTimestamp {
+        day: 1,
+        hour: 0,
+        minute: 0,
+        month: 1,
+        second: 0,
+        year: 10_000,
+    })));
+    assert!(matches!(
+        core.save_entity(&after_delete.file, &after_delete.revision),
+        Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidTimestamp
+    ));
+
+    let disk_after = fs::read_to_string(vault_dir.join(&after_delete.relative_path))
+        .expect("read file after rejected invalid clock save");
+    assert_eq!(
+        disk_after, disk_before,
+        "disk file and active tombstones must remain completely untouched"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn save_entity_rejects_expired_malformed_deleted_records() {
+    use std::sync::Arc;
+    use stratomicon_core::{DeletedBlockRecord, NomUtcTimestamp, SyncClock};
+    use stratomicon_library::NomBaseErrorCode;
+
+    struct FixedClock(NomUtcTimestamp);
+    impl SyncClock for FixedClock {
+        fn now_utc(&self) -> NomUtcTimestamp {
+            self.0
+        }
+    }
+
+    let vault_dir = common::unique_temp_vault("expired-bad-tombstones");
+    let mut core = common::core_with_app_plugins();
+    core.set_clock(Arc::new(FixedClock(
+        NomUtcTimestamp::parse_strict("2026-12-06T12:00:00Z").expect("valid timestamp"),
+    )));
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("open starter vault");
+
+    let existing = core
+        .get_entity("4wElC0mE1a")
+        .expect("welcome document exists");
+    let expired = NomUtcTimestamp::parse_strict("2020-01-01T00:00:00Z").expect("valid timestamp");
+
+    let mut bad_id = existing.file.clone();
+    bad_id.deleted.push(DeletedBlockRecord {
+        block_id: "bad id!\0\n".to_owned(),
+        deleted_at: expired,
+    });
+    assert!(matches!(
+        core.save_entity(&bad_id, &existing.revision),
+        Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidIdentifier
+    ));
+
+    let mut oversized_id = existing.file.clone();
+    oversized_id.deleted.push(DeletedBlockRecord {
+        block_id: "a".repeat(65),
+        deleted_at: expired,
+    });
+    assert!(matches!(
+        core.save_entity(&oversized_id, &existing.revision),
+        Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+    ));
+
+    let mut bad_timestamp = existing.file.clone();
+    bad_timestamp.deleted.push(DeletedBlockRecord {
+        block_id: "oldDel".to_owned(),
+        deleted_at: NomUtcTimestamp {
+            day: 0,
+            hour: 0,
+            minute: 0,
+            month: 0,
+            second: 0,
+            year: 0,
+        },
+    });
+    assert!(matches!(
+        core.save_entity(&bad_timestamp, &existing.revision),
+        Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidTimestamp
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn validate_raw_nom_duplicate_entity_id_highlights_id_not_directive() {
+    let vault_dir = common::unique_temp_vault("dup-id-directive-span");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("open starter vault");
+
+    let source = "NOM 1.0.0\n\nmy_4wElC0mE1a_doc 4wElC0mE1a 2026-12-06T12:00:00Z {\n}\n";
+    let validation = core
+        .validate_raw_nom(Some("Dup.nom"), source)
+        .expect("validate_raw_nom must succeed");
+    assert!(!validation.valid);
+    let diagnostic = validation
+        .diagnostic
+        .expect("duplicate entity ID diagnostic must be present");
+    assert_eq!(diagnostic.code, "duplicate_entity_id");
+    assert_eq!(diagnostic.start_line, 3);
+    assert_eq!(diagnostic.start_column, 19);
+    assert_eq!(diagnostic.end_column, 29);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn get_entity_rejects_mismatched_entity_id_on_disk_for_core_and_read_handle() {
+    let vault_dir = common::unique_temp_vault("get-entity-id-mismatch");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "record".to_owned(),
+            fields: Vec::new(),
+            relative_path: Some("Alpha.nom".to_owned()),
+            title: "Alpha".to_owned(),
+        })
+        .expect("create Alpha.nom");
+    let id_a = created.file.entity.id.clone();
+
+    let id_b = "9oThErId02";
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        format!("NOM 1.0.0\n\nrecord {id_b} 2026-12-23T00:00:00Z {{\n}}\n"),
+    )
+    .expect("replace Alpha.nom with another entity ID");
+
+    let via_core = core.get_entity(&id_a);
+    assert!(
+        matches!(via_core, Err(CoreError::EntityIdMismatch)),
+        "CoreApi::get_entity({id_a}) must reject mismatched on-disk entity {id_b}, got {via_core:?}"
+    );
+    let via_read_handle = core.read_handle().get_entity(&id_a);
+    assert!(
+        matches!(via_read_handle, Err(CoreError::EntityIdMismatch)),
+        "CoreReadHandle::get_entity({id_a}) must reject mismatched on-disk entity {id_b}, got {via_read_handle:?}"
+    );
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

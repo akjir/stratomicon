@@ -58,6 +58,7 @@ pub(crate) use desktop::{
     open_terminal, open_with_app, rename_entry, restore_trash_entries, search_directory,
     set_executable, stat_path, trash_entries,
 };
+pub(crate) use jobs::JobLease;
 pub(crate) use runtime::SystemFsRuntime;
 pub(crate) use shared::build_capabilities;
 

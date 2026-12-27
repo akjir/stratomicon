@@ -7,12 +7,15 @@
 //! - `/plugins/<plugin_id>/<asset_path>` -> read-only plugin UI JS/CSS assets contained in plugin root
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
-use stratomicon_core::PluginOrigin;
+use std::borrow::Cow;
+
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, PercentDecodeError,
+    has_unsafe_relative_path_pattern, is_valid_http_field_value, is_valid_plugin_id,
+    is_valid_strong_etag, percent_decode_utf8, trim_http_ows, PercentDecodeError,
 };
 use stratomicon_protocol::ConditionalBinaryResponse;
-use tauri::http::{Method as HttpMethod, Response as HttpResponse};
+use tauri::http::header::{IF_NONE_MATCH, IF_RANGE, ORIGIN, RANGE};
+use tauri::http::{HeaderMap, Method as HttpMethod, Response as HttpResponse};
 
 use crate::error::IpcError;
 use crate::ipc::AppState;
@@ -25,7 +28,7 @@ pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
 const ACTIVE_DOCUMENT_SANDBOX_CSP: &str = "sandbox; default-src 'none'";
 
 /// Allowed request headers exposed for `stratomicon-plugin://` CORS preflight checks.
-const CORS_ALLOW_HEADERS: &str = "Range, If-None-Match";
+const CORS_ALLOW_HEADERS: &str = "Range, If-None-Match, If-Range";
 
 /// Allowed HTTP methods exposed for `stratomicon-plugin://` CORS preflight checks.
 const CORS_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
@@ -33,20 +36,17 @@ const CORS_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
 /// Response headers exposed across `stratomicon-plugin://` CORS boundaries.
 const CORS_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length";
 
-/// Canonical plugin ID of the bundled Core Mermaid plugin whose isolated sandbox HTML is exempt.
-const MERMAID_CORE_PLUGIN_ID: &str = "mermaid";
+/// Maximum combined UTF-8 bytes accepted across all `If-None-Match` header lines.
+const MAX_IF_NONE_MATCH_BYTES: usize = 8 * 1024;
 
-/// Canonical relative path of the Core Mermaid sandbox HTML entry document.
-const MERMAID_SANDBOX_ASSET_PATH: &str = "ui/mermaid-sandbox.html";
+/// Maximum number of `If-None-Match` header lines evaluated on one custom-protocol request.
+const MAX_IF_NONE_MATCH_HEADER_VALUES: usize = 16;
 
-/// Controls whether active document MIME types receive [`ACTIVE_DOCUMENT_SANDBOX_CSP`].
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ActiveDocumentCspPolicy {
-    /// Omit the strict sandbox header (reserved strictly for verified Core `mermaid` sandbox HTML).
-    Exempt,
-    /// Emit `Content-Security-Policy: sandbox; default-src 'none'` on active document MIME types.
-    Sandbox,
-}
+/// Maximum UTF-8 byte length accepted for a single HTTP `If-Range` header value.
+const MAX_IF_RANGE_HEADER_BYTES: usize = 1024;
+
+/// Maximum UTF-8 byte length accepted for a single HTTP `Range` header value.
+const MAX_RANGE_HEADER_BYTES: usize = 1024;
 
 /// Decoded protocol route targeting either a plugin asset or a vault file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +63,18 @@ pub enum PluginProtocolRoute {
         /// Normalized relative path inside the active vault.
         relative_path: String,
     },
+}
+
+/// Parsed RFC 9110 Section 13.1.5 `If-Range` precondition state for strong-ETag resources.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IfRangeHeader<'a> {
+    /// Request carried no `If-Range` header.
+    Absent,
+    /// Request carried a duplicate, oversized, malformed, weak-`ETag`, or HTTP-date `If-Range`
+    /// header that can never strongly match a strong `ETag` (requiring `Range` to be ignored).
+    Invalid,
+    /// Request carried one well-formed strong entity-tag (`"..."`) eligible for strong comparison.
+    StrongTag(&'a str),
 }
 
 /// Parses and validates a custom-protocol request URI path, rejecting traversal and control bytes.
@@ -109,19 +121,19 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
     }
 }
 
-/// Builds a sanitized HTTP response for a `stratomicon-plugin://` request with validated CORS,
-/// `OPTIONS` preflight, `Cache-Control`, zero-read `ETag` / `If-None-Match` (`304 Not Modified`),
-/// and bounded HTTP byte-range (`206 Partial Content` / `416 Range Not Satisfiable`) support for
-/// both plugin assets and vault files.
-pub(crate) fn build_plugin_protocol_http_response(
+/// Builds a sanitized HTTP response for a `stratomicon-plugin://` request from raw HTTP headers,
+/// enforcing validated CORS, `OPTIONS` preflight, `Cache-Control`, multi-line `If-None-Match`
+/// (`304 Not Modified`), RFC 9110 Section 13.1.5 `If-Range` strong comparison, and single bounded
+/// HTTP byte-range (`206 Partial Content` / `416 Range Not Satisfiable`) support.
+#[must_use]
+pub(crate) fn build_plugin_protocol_http_response_from_headers(
     state: &AppState,
     method: &HttpMethod,
     uri_path: &str,
-    raw_origin: Option<&str>,
-    raw_if_none_match: Option<&str>,
-    raw_range: Option<&str>,
+    headers: &HeaderMap,
 ) -> HttpResponse<Vec<u8>> {
     let parsed_route = parse_protocol_route(uri_path);
+    let raw_origin = extract_single_origin_header(headers);
     let allowed_origin = resolve_allowed_origin_for_route(&parsed_route, raw_origin);
 
     if *method == HttpMethod::OPTIONS {
@@ -132,67 +144,84 @@ pub(crate) fn build_plugin_protocol_http_response(
         return build_method_not_allowed_response(allowed_origin);
     }
 
+    let is_head = *method == HttpMethod::HEAD;
     let route = match parsed_route {
         Ok(parsed) => parsed,
         Err(message) => {
-            return build_error_http_response(400, message.as_bytes().to_vec(), allowed_origin);
+            return build_error_http_response(
+                400,
+                if is_head {
+                    Vec::new()
+                } else {
+                    message.as_bytes().to_vec()
+                },
+                allowed_origin,
+            );
         }
     };
 
-    let is_head = *method == HttpMethod::HEAD;
+    let if_none_match = extract_if_none_match_header(headers);
     let outcome = match route {
         PluginProtocolRoute::PluginAsset {
             asset_path,
             plugin_id,
         } => {
+            let (if_range, range_header) = match extract_if_range_header(headers) {
+                IfRangeHeader::Absent => (None, extract_single_range_header(headers)),
+                IfRangeHeader::Invalid => (None, None),
+                IfRangeHeader::StrongTag(tag) => {
+                    let range = extract_single_range_header(headers);
+                    let strong_if_range = range.is_some().then_some(tag);
+                    (strong_if_range, range)
+                }
+            };
             let result = if is_head {
-                state.core().head_plugin_asset_conditional_with_origin(
+                state.core().head_plugin_asset_conditional_with_if_range(
                     &plugin_id,
                     &asset_path,
-                    raw_if_none_match,
-                    raw_range,
+                    if_none_match.as_deref(),
+                    if_range,
+                    range_header,
                 )
             } else {
-                state.core().read_plugin_asset_conditional_with_origin(
+                state.core().read_plugin_asset_conditional_with_if_range(
                     &plugin_id,
                     &asset_path,
-                    raw_if_none_match,
-                    raw_range,
+                    if_none_match.as_deref(),
+                    if_range,
+                    range_header,
                 )
             };
-            result
-                .map(|(conditional, origin)| {
-                    (
-                        conditional,
-                        plugin_asset_csp_policy(origin, &plugin_id, &asset_path),
-                    )
-                })
-                .map_err(IpcError::from)
+            result.map_err(IpcError::from)
         }
         PluginProtocolRoute::VaultFile { relative_path } => {
+            // Vault files emit only weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110
+            // Sections 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range`
+            // must be ignored.
+            let range_header = if headers.contains_key(IF_RANGE) {
+                None
+            } else {
+                extract_single_range_header(headers)
+            };
             let result = if is_head {
                 state.core().head_vault_file_conditional(
                     &relative_path,
-                    raw_if_none_match,
-                    raw_range,
+                    if_none_match.as_deref(),
+                    range_header,
                 )
             } else {
                 state.core().read_vault_file_conditional(
                     &relative_path,
-                    raw_if_none_match,
-                    raw_range,
+                    if_none_match.as_deref(),
+                    range_header,
                 )
             };
-            result
-                .map(|conditional| (conditional, ActiveDocumentCspPolicy::Sandbox))
-                .map_err(IpcError::from)
+            result.map_err(IpcError::from)
         }
     };
 
     match outcome {
-        Ok((conditional, csp_policy)) => {
-            build_conditional_http_response(conditional, allowed_origin, csp_policy, is_head)
-        }
+        Ok(conditional) => build_conditional_http_response(conditional, allowed_origin, is_head),
         Err(error) => build_error_http_response(
             status_code_for_ipc_error(&error),
             if is_head {
@@ -217,17 +246,14 @@ pub(crate) fn build_plugin_protocol_preflight_response(
     build_preflight_response_for_origin(allowed_origin)
 }
 
-/// Resolves the validated CORS origin permitted for a parsed `stratomicon-plugin://` route.
-fn resolve_allowed_origin_for_route(
-    parsed_route: &Result<PluginProtocolRoute, &'static str>,
-    raw_origin: Option<&str>,
-) -> Option<&'static str> {
-    match parsed_route {
-        Ok(PluginProtocolRoute::PluginAsset { .. }) => allowed_plugin_protocol_origin(raw_origin),
-        Ok(PluginProtocolRoute::VaultFile { .. }) | Err(_) => {
-            allowed_vault_protocol_origin(raw_origin)
-        }
-    }
+/// Builds a `204 No Content` CORS preflight response from raw HTTP headers, rejecting duplicate or
+/// malformed `Origin` header lines without reading files.
+#[must_use]
+pub(crate) fn build_plugin_protocol_preflight_response_from_headers(
+    uri_path: &str,
+    headers: &HeaderMap,
+) -> HttpResponse<Vec<u8>> {
+    build_plugin_protocol_preflight_response(uri_path, extract_single_origin_header(headers))
 }
 
 /// Returns the validated Tauri `WebView` or plugin-protocol self-origin permitted to receive CORS
@@ -261,7 +287,6 @@ fn allowed_vault_protocol_origin(raw_origin: Option<&str>) -> Option<&'static st
 fn build_conditional_http_response(
     conditional: ConditionalBinaryResponse,
     allowed_origin: Option<&'static str>,
-    csp_policy: ActiveDocumentCspPolicy,
     is_head: bool,
 ) -> HttpResponse<Vec<u8>> {
     match conditional {
@@ -314,7 +339,7 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
-            if should_emit_active_document_csp(csp_policy, content_type) {
+            if is_active_document_mime(content_type) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -343,7 +368,7 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
-            if should_emit_active_document_csp(csp_policy, content_type) {
+            if is_active_document_mime(content_type) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -372,7 +397,7 @@ fn build_conditional_http_response(
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
-            if should_emit_active_document_csp(csp_policy, content_type) {
+            if is_active_document_mime(content_type) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -401,7 +426,7 @@ fn build_conditional_http_response(
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
-            if should_emit_active_document_csp(csp_policy, content_type) {
+            if is_active_document_mime(content_type) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -412,24 +437,6 @@ fn build_conditional_http_response(
                 .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
         }
     }
-}
-
-/// Builds a `204 No Content` CORS preflight response for a pre-validated `allowed_origin`.
-fn build_preflight_response_for_origin(
-    allowed_origin: Option<&'static str>,
-) -> HttpResponse<Vec<u8>> {
-    let mut builder = HttpResponse::builder()
-        .status(204)
-        .header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
-        .header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Vary", "Origin");
-    if let Some(origin) = allowed_origin {
-        builder = builder.header("Access-Control-Allow-Origin", origin);
-    }
-    builder
-        .body(Vec::new())
-        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Builds a sanitized plain-text error response for invalid or rejected protocol requests.
@@ -469,6 +476,133 @@ fn build_method_not_allowed_response(
         .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
+/// Builds a `204 No Content` CORS preflight response for a pre-validated `allowed_origin`.
+fn build_preflight_response_for_origin(
+    allowed_origin: Option<&'static str>,
+) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(204)
+        .header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
+        .header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    builder
+        .body(Vec::new())
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+}
+
+/// Extracts and combines all `If-None-Match` header field lines per RFC 9110 Section 5.3 with
+/// strict header-count, byte-length, and RFC 9110 field-value bounds.
+///
+/// Returns `None` when absent, malformed, or exceeding bounds so callers fall back safely to `200`.
+fn extract_if_none_match_header(headers: &HeaderMap) -> Option<Cow<'_, str>> {
+    let mut count: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut single_value: Option<&str> = None;
+    let mut combined: Option<String> = None;
+
+    for raw_value in headers.get_all(IF_NONE_MATCH) {
+        count += 1;
+        if count > MAX_IF_NONE_MATCH_HEADER_VALUES
+            || !is_valid_http_field_value(raw_value.as_bytes())
+        {
+            return None;
+        }
+        let text = raw_value.to_str().ok()?;
+        let trimmed = trim_http_ows(text);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(buffer) = combined.as_mut() {
+            total_bytes = total_bytes.saturating_add(2).saturating_add(trimmed.len());
+            if total_bytes > MAX_IF_NONE_MATCH_BYTES {
+                return None;
+            }
+            buffer.push_str(", ");
+            buffer.push_str(trimmed);
+        } else if let Some(first) = single_value {
+            total_bytes = first.len().saturating_add(2).saturating_add(trimmed.len());
+            if total_bytes > MAX_IF_NONE_MATCH_BYTES {
+                return None;
+            }
+            let mut buffer = String::with_capacity(total_bytes);
+            buffer.push_str(first);
+            buffer.push_str(", ");
+            buffer.push_str(trimmed);
+            combined = Some(buffer);
+        } else {
+            total_bytes = trimmed.len();
+            if total_bytes > MAX_IF_NONE_MATCH_BYTES {
+                return None;
+            }
+            single_value = Some(trimmed);
+        }
+    }
+
+    if let Some(owned) = combined {
+        Some(Cow::Owned(owned))
+    } else {
+        single_value.map(Cow::Borrowed)
+    }
+}
+
+/// Extracts and validates an optional single RFC 9110 Section 13.1.5 `If-Range` header for
+/// strong-ETag resources that do not emit `Last-Modified`.
+///
+/// Any duplicate, oversized, malformed, weak (`W/"..."`), or HTTP-date `If-Range` value returns
+/// [`IfRangeHeader::Invalid`] so callers suppress `Range` and return `200 OK` full content.
+fn extract_if_range_header(headers: &HeaderMap) -> IfRangeHeader<'_> {
+    let mut values = headers.get_all(IF_RANGE).iter();
+    let Some(first) = values.next() else {
+        return IfRangeHeader::Absent;
+    };
+    if values.next().is_some()
+        || first.len() > MAX_IF_RANGE_HEADER_BYTES
+        || !is_valid_http_field_value(first.as_bytes())
+    {
+        return IfRangeHeader::Invalid;
+    }
+    let Ok(text) = first.to_str() else {
+        return IfRangeHeader::Invalid;
+    };
+    let trimmed = trim_http_ows(text);
+    if is_valid_strong_etag(trimmed) {
+        IfRangeHeader::StrongTag(trimmed)
+    } else {
+        IfRangeHeader::Invalid
+    }
+}
+
+/// Extracts a single valid `Origin` header value, returning `None` when absent, duplicated, or
+/// malformed so CORS response headers are omitted.
+fn extract_single_origin_header(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(ORIGIN).iter();
+    let first = values.next()?;
+    if values.next().is_some() || !is_valid_http_field_value(first.as_bytes()) {
+        return None;
+    }
+    first.to_str().ok()
+}
+
+/// Extracts a single bounded RFC 9110 `Range` header value.
+///
+/// Returns `None` when absent, when multiple `Range` header lines are present (falling back to
+/// `200 OK` full content per RFC 9110 Sections 5.3 and 14.1.2), or when invalid/oversized.
+fn extract_single_range_header(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(RANGE).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    if first.len() > MAX_RANGE_HEADER_BYTES || !is_valid_http_field_value(first.as_bytes()) {
+        return None;
+    }
+    first.to_str().ok()
+}
+
 /// Returns true when `content_type` carries an active document MIME type prefix before `;`.
 fn is_active_document_mime(content_type: &str) -> bool {
     let essence = content_type.split(';').next().map_or("", str::trim);
@@ -486,29 +620,17 @@ fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
     })
 }
 
-/// Selects the active-document CSP policy for a plugin asset, exempting strictly the verified Core
-/// `mermaid` sandbox HTML entry point while sandboxing every other active document asset.
-fn plugin_asset_csp_policy(
-    origin: PluginOrigin,
-    plugin_id: &str,
-    asset_path: &str,
-) -> ActiveDocumentCspPolicy {
-    if origin == PluginOrigin::Core
-        && plugin_id == MERMAID_CORE_PLUGIN_ID
-        && asset_path == MERMAID_SANDBOX_ASSET_PATH
-    {
-        ActiveDocumentCspPolicy::Exempt
-    } else {
-        ActiveDocumentCspPolicy::Sandbox
+/// Resolves the validated CORS origin permitted for a parsed `stratomicon-plugin://` route.
+fn resolve_allowed_origin_for_route(
+    parsed_route: &Result<PluginProtocolRoute, &'static str>,
+    raw_origin: Option<&str>,
+) -> Option<&'static str> {
+    match parsed_route {
+        Ok(PluginProtocolRoute::PluginAsset { .. }) => allowed_plugin_protocol_origin(raw_origin),
+        Ok(PluginProtocolRoute::VaultFile { .. }) | Err(_) => {
+            allowed_vault_protocol_origin(raw_origin)
+        }
     }
-}
-
-/// Returns true when `csp_policy` requires emitting [`ACTIVE_DOCUMENT_SANDBOX_CSP`] for `content_type`.
-fn should_emit_active_document_csp(
-    csp_policy: ActiveDocumentCspPolicy,
-    content_type: &str,
-) -> bool {
-    csp_policy == ActiveDocumentCspPolicy::Sandbox && is_active_document_mime(content_type)
 }
 
 /// Maps a sanitized [`IpcError`] code to an appropriate HTTP status code.

@@ -4,6 +4,7 @@
 //! Stage 6 conflict rejection (`STRAT-RULESET-011` Invariant 3) and closed-parent protection
 //! (`STRAT-RULESET-011` Invariant 4).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use stratomicon_library::nom_base::model::SourceSpan;
@@ -11,7 +12,7 @@ use stratomicon_library::nom_base::model::SourceSpan;
 use crate::arg_parser::ErrorSink;
 use crate::compiler::rooting::{FinalizedRuleEntry, FinalizedRuleKind};
 use crate::diagnostics::{CompileError, CompileErrorCode};
-use crate::model::{BlocksMode, TargetSelector};
+use crate::model::{BlockRefBound, BlocksMode, TargetSelector};
 use crate::registry::{BlockRule, EntityRule, SubBlockRule};
 
 /// Coverage table detecting overlapping `applies_to` targets for one `block_rule` directive.
@@ -21,27 +22,41 @@ struct BlockTargetCoverage<'a> {
     has_wildcard: bool,
 }
 
-/// Borrowed reference to either a [`BlockRule`] or [`SubBlockRule`] for `allows_sub_block`.
-enum ParentAllowedRef<'a> {
-    Block(&'a BlockRule),
-    SubBlock(&'a SubBlockRule),
+/// Allowed-child intersection tables for `O(N log N)` Stage 6 closed-parent protection checks.
+#[derive(Default)]
+struct ClosedParentIndex<'a> {
+    global_allowed: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    private_allowed: BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>,
 }
 
-impl ParentAllowedRef<'_> {
-    /// Returns true when the referenced parent rule explicitly lists `child_directive` in `sub_block`.
-    fn allows_sub_block(&self, child_directive: &str) -> bool {
-        match self {
-            Self::Block(rule) => rule.allows_sub_block(child_directive),
-            Self::SubBlock(rule) => rule.allows_sub_block(child_directive),
-        }
+impl<'a> ClosedParentIndex<'a> {
+    /// Indexes one closed parent rule into global and namespace-scoped allowed-child intersections.
+    fn index_closed_parent(
+        &mut self,
+        namespace: &'a str,
+        directive: &'a str,
+        refs: &'a [BlockRefBound],
+        allows: impl Fn(&str) -> bool,
+    ) {
+        intersect_closed_parent_allowed(&mut self.global_allowed, directive, refs, &allows);
+        intersect_closed_parent_allowed(
+            &mut self.private_allowed,
+            (namespace, directive),
+            refs,
+            &allows,
+        );
     }
-}
 
-/// Parent rule summary used by Invariant 4 closed-parent protection checks.
-struct ParentRuleSummary<'a> {
-    allowed: ParentAllowedRef<'a>,
-    is_closed: bool,
-    namespace: &'a str,
+    /// Returns true when any in-scope closed parent for `parent_directive` forbids `rule.directive()`.
+    fn is_forbidden(&self, rule: &SubBlockRule, parent_directive: &str) -> bool {
+        let allowed = if rule.is_plugin_private() {
+            self.private_allowed
+                .get(&(rule.namespace(), parent_directive))
+        } else {
+            self.global_allowed.get(parent_directive)
+        };
+        allowed.is_some_and(|set| !set.contains(rule.directive()))
+    }
 }
 
 /// Coverage table detecting overlapping `(parent_owner_ns, parent_directive)` for one `sub_block_rule` directive.
@@ -183,10 +198,10 @@ fn check_closed_parents(
     sink: &mut ErrorSink,
 ) {
     let mut entity_map: BTreeMap<&str, &EntityRule> = BTreeMap::new();
-    let mut parent_map: BTreeMap<&str, Vec<ParentRuleSummary<'_>>> = BTreeMap::new();
+    let mut closed_parents = ClosedParentIndex::default();
     for (entry, &is_valid) in finalized.iter().zip(conflict_free.iter()) {
         if is_valid {
-            index_accepted_parent_rule(&entry.rule, &mut entity_map, &mut parent_map);
+            index_accepted_parent_rule(&entry.rule, &mut entity_map, &mut closed_parents);
         }
     }
 
@@ -203,7 +218,7 @@ fn check_closed_parents(
             }
             FinalizedRuleKind::Entity(_) => {}
             FinalizedRuleKind::SubBlock(rule) => {
-                check_closed_sub_block_parents(rule, entry.span, &parent_map, sink);
+                check_closed_sub_block_parents(rule, entry.span, &closed_parents, sink);
             }
         }
     }
@@ -213,17 +228,14 @@ fn check_closed_parents(
 fn check_closed_sub_block_parents(
     rule: &SubBlockRule,
     span: SourceSpan,
-    parent_map: &BTreeMap<&str, Vec<ParentRuleSummary<'_>>>,
+    closed_parents: &ClosedParentIndex<'_>,
     sink: &mut ErrorSink,
 ) {
     let TargetSelector::Explicit(parents) = rule.parents() else {
         return;
     };
     for parent_directive in parents {
-        let Some(summaries) = parent_map.get(parent_directive.as_str()) else {
-            continue;
-        };
-        if has_forbidden_closed_parent(rule, summaries) {
+        if closed_parents.is_forbidden(rule, parent_directive.as_str()) {
             sink.push(CompileError::new(
                 CompileErrorCode::ClosedParentExtensionForbidden,
                 span,
@@ -330,43 +342,417 @@ fn check_sub_block_conflict<'a>(
     true
 }
 
-/// Returns true when any matching-scope closed parent rejects `rule.directive()`.
-fn has_forbidden_closed_parent(rule: &SubBlockRule, summaries: &[ParentRuleSummary<'_>]) -> bool {
-    summaries.iter().any(|parent| {
-        let in_scope = !rule.is_plugin_private() || parent.namespace == rule.namespace();
-        in_scope && parent.is_closed && !parent.allowed.allows_sub_block(rule.directive())
-    })
-}
-
-/// Indexes one conflict-free rule into Entity or Block/Sub-Block parent lookup maps for Invariant 4.
+/// Indexes one conflict-free rule into Entity or closed-parent lookup tables for Invariant 4.
 fn index_accepted_parent_rule<'a>(
     rule: &'a FinalizedRuleKind,
     entity_map: &mut BTreeMap<&'a str, &'a EntityRule>,
-    parent_map: &mut BTreeMap<&'a str, Vec<ParentRuleSummary<'a>>>,
+    closed_parents: &mut ClosedParentIndex<'a>,
 ) {
     match rule {
         FinalizedRuleKind::Block(block_rule) => {
-            parent_map
-                .entry(block_rule.directive())
-                .or_default()
-                .push(ParentRuleSummary {
-                    allowed: ParentAllowedRef::Block(block_rule),
-                    is_closed: block_rule.sub_blocks_mode() == BlocksMode::Closed,
-                    namespace: block_rule.namespace(),
-                });
+            if block_rule.sub_blocks_mode() == BlocksMode::Closed {
+                closed_parents.index_closed_parent(
+                    block_rule.namespace(),
+                    block_rule.directive(),
+                    block_rule.sub_block_refs(),
+                    |child| block_rule.allows_sub_block(child),
+                );
+            }
         }
         FinalizedRuleKind::Entity(entity_rule) => {
             entity_map.insert(entity_rule.directive(), entity_rule);
         }
         FinalizedRuleKind::SubBlock(sub_block_rule) => {
-            parent_map
-                .entry(sub_block_rule.directive())
-                .or_default()
-                .push(ParentRuleSummary {
-                    allowed: ParentAllowedRef::SubBlock(sub_block_rule),
-                    is_closed: sub_block_rule.sub_blocks_mode() == BlocksMode::Closed,
-                    namespace: sub_block_rule.namespace(),
-                });
+            if sub_block_rule.sub_blocks_mode() == BlocksMode::Closed {
+                closed_parents.index_closed_parent(
+                    sub_block_rule.namespace(),
+                    sub_block_rule.directive(),
+                    sub_block_rule.sub_block_refs(),
+                    |child| sub_block_rule.allows_sub_block(child),
+                );
+            }
         }
+    }
+}
+
+/// Inserts or intersects the allowed `sub_block` directive set for one closed parent key.
+fn intersect_closed_parent_allowed<'a, K: Ord>(
+    table: &mut BTreeMap<K, BTreeSet<&'a str>>,
+    key: K,
+    refs: &'a [BlockRefBound],
+    allows: impl Fn(&str) -> bool,
+) {
+    match table.entry(key) {
+        Entry::Vacant(slot) => {
+            let allowed: BTreeSet<&'a str> =
+                refs.iter().map(|entry| entry.directive.as_str()).collect();
+            slot.insert(allowed);
+        }
+        Entry::Occupied(mut slot) => {
+            slot.get_mut().retain(|directive| allows(directive));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use stratomicon_library::nom_base::model::{
+        ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode, NOM_BASE_VERSION,
+    };
+    use stratomicon_library::nom_base::parser::parse_nom_base_str;
+    use stratomicon_library::NomUtcTimestamp;
+
+    use crate::compiler::{compile, RulesetInput};
+    use crate::diagnostics::CompileErrorCode;
+    use crate::model::{RulesetOrigin, MAX_ACTIVE_RULESETS, MAX_RULES_PER_RULESET};
+
+    fn bare_field(name: &str, values: &[&str]) -> FieldNode {
+        FieldNode {
+            argument_spans: Vec::new(),
+            arguments: values
+                .iter()
+                .map(|value| ArgumentToken::BareWord((*value).to_owned()))
+                .collect(),
+            name: name.to_owned(),
+            span: None,
+        }
+    }
+
+    fn build_shared_directive_inputs(half_rulesets: usize) -> Vec<(String, FileNode)> {
+        let timestamp =
+            NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid timestamp");
+        let prefix = "a".repeat(26);
+        let mut built = Vec::with_capacity(half_rulesets * 2);
+        for ruleset_index in 0..half_rulesets {
+            let namespace = format!("{prefix}-a{ruleset_index:03}");
+            let mut blocks = Vec::with_capacity(MAX_RULES_PER_RULESET);
+            for rule_index in 0..MAX_RULES_PER_RULESET {
+                let parent_name = format!("{namespace}_r{rule_index}");
+                blocks.push(BlockNode {
+                    children: vec![
+                        BlockMember::Field(bare_field("directive", &["shared"])),
+                        BlockMember::Field(bare_field("parent", &[&parent_name])),
+                    ],
+                    directive: "sub_block_rule".to_owned(),
+                    id: format!("r{rule_index}"),
+                    modified: Some(timestamp),
+                    span: None,
+                });
+            }
+            built.push((
+                namespace.clone(),
+                FileNode {
+                    deleted: Vec::new(),
+                    entity: EntityNode {
+                        blocks,
+                        directive: "ruleset".to_owned(),
+                        fields: vec![
+                            bare_field("ruleset_spec", &["0.5.0"]),
+                            bare_field("version", &["1.0.0"]),
+                            bare_field("namespace", &[&namespace]),
+                        ],
+                        id: format!("A{ruleset_index:09}"),
+                        modified: timestamp,
+                        span: None,
+                    },
+                    nom_version: NOM_BASE_VERSION.to_owned(),
+                },
+            ));
+        }
+        for ruleset_index in 0..half_rulesets {
+            let namespace = format!("{prefix}-b{ruleset_index:03}");
+            let mut blocks = Vec::with_capacity(MAX_RULES_PER_RULESET);
+            let root_parent = format!("{namespace}_root");
+            blocks.push(BlockNode {
+                children: vec![
+                    BlockMember::Field(bare_field("directive", &["shared"])),
+                    BlockMember::Field(bare_field("parent", &[&root_parent])),
+                    BlockMember::Field(bare_field("sub_blocks", &["open"])),
+                ],
+                directive: "sub_block_rule".to_owned(),
+                id: "r0".to_owned(),
+                modified: Some(timestamp),
+                span: None,
+            });
+            for rule_index in 1..MAX_RULES_PER_RULESET {
+                let child_name = format!("child_{rule_index}");
+                blocks.push(BlockNode {
+                    children: vec![
+                        BlockMember::Field(bare_field("directive", &[&child_name])),
+                        BlockMember::Field(bare_field("parent", &["shared"])),
+                    ],
+                    directive: "sub_block_rule".to_owned(),
+                    id: format!("r{rule_index}"),
+                    modified: Some(timestamp),
+                    span: None,
+                });
+            }
+            built.push((
+                namespace.clone(),
+                FileNode {
+                    deleted: Vec::new(),
+                    entity: EntityNode {
+                        blocks,
+                        directive: "ruleset".to_owned(),
+                        fields: vec![
+                            bare_field("ruleset_spec", &["0.5.0"]),
+                            bare_field("version", &["1.0.0"]),
+                            bare_field("namespace", &[&namespace]),
+                        ],
+                        id: format!("B{ruleset_index:09}"),
+                        modified: timestamp,
+                        span: None,
+                    },
+                    nom_version: NOM_BASE_VERSION.to_owned(),
+                },
+            ));
+        }
+        built
+    }
+
+    #[test]
+    fn closed_parent_check_avoids_quadratic_blowup_across_shared_sub_block_directives() {
+        let small_owned = build_shared_directive_inputs(MAX_ACTIVE_RULESETS / 8);
+        let small_inputs: Vec<RulesetInput<'_>> = small_owned
+            .iter()
+            .map(|(namespace, file_node)| RulesetInput {
+                file_node,
+                origin: RulesetOrigin::External,
+                verified_namespace: namespace.as_str(),
+            })
+            .collect();
+        let small_start = Instant::now();
+        let small_registry = compile(&small_inputs).expect("valid small input must compile");
+        let small_elapsed = small_start.elapsed();
+        assert_eq!(small_registry.rulesets().len(), MAX_ACTIVE_RULESETS / 4);
+
+        let full_owned = build_shared_directive_inputs(MAX_ACTIVE_RULESETS / 2);
+        let full_inputs: Vec<RulesetInput<'_>> = full_owned
+            .iter()
+            .map(|(namespace, file_node)| RulesetInput {
+                file_node,
+                origin: RulesetOrigin::External,
+                verified_namespace: namespace.as_str(),
+            })
+            .collect();
+        let full_start = Instant::now();
+        let full_registry = compile(&full_inputs).expect("valid max-bounded input must compile");
+        let full_elapsed = full_start.elapsed();
+        assert_eq!(full_registry.rulesets().len(), MAX_ACTIVE_RULESETS);
+        assert!(
+            full_elapsed < small_elapsed.saturating_mul(8),
+            "expected near-linear scaling for 4x ruleset input; small={small_elapsed:?}, full={full_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn closed_parent_intersection_enforces_all_in_scope_closed_parents_and_respects_open_or_other_ns(
+    ) {
+        let intersection_allowed = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive box
+        applies_to doc_one
+        sub_blocks closed
+        sub_block alpha 0 1
+        sub_block shared_child 0 1
+    }
+    block_rule b2 2026-12-05T12:00:00Z {
+        directive box
+        applies_to doc_two
+        sub_blocks closed
+        sub_block shared_child 0 1
+        sub_block beta 0 1
+    }
+    block_rule b3 2026-12-05T12:00:00Z {
+        directive box
+        applies_to doc_three
+        sub_blocks open
+    }
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive shared_child
+        parent box
+    }
+}
+";
+        let allowed_file = parse_nom_base_str(intersection_allowed).expect("valid L1");
+        assert!(compile(&[RulesetInput {
+            file_node: &allowed_file,
+            origin: RulesetOrigin::Core,
+            verified_namespace: "core",
+        }])
+        .is_ok());
+
+        for forbidden_child in ["alpha", "beta", "unlisted"] {
+            let rejected_source = format!(
+                "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {{
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    block_rule b1 2026-12-05T12:00:00Z {{
+        directive box
+        applies_to doc_one
+        sub_blocks closed
+        sub_block alpha 0 1
+        sub_block shared_child 0 1
+    }}
+    block_rule b2 2026-12-05T12:00:00Z {{
+        directive box
+        applies_to doc_two
+        sub_blocks closed
+        sub_block shared_child 0 1
+        sub_block beta 0 1
+    }}
+    sub_block_rule s1 2026-12-05T12:00:00Z {{
+        directive {forbidden_child}
+        parent box
+    }}
+}}
+"
+            );
+            let rejected_file = parse_nom_base_str(&rejected_source).expect("valid L1");
+            let error = compile(&[RulesetInput {
+                file_node: &rejected_file,
+                origin: RulesetOrigin::Core,
+                verified_namespace: "core",
+            }])
+            .expect_err("child outside closed-parent intersection must fail");
+            assert_eq!(
+                error.code,
+                CompileErrorCode::ClosedParentExtensionForbidden,
+                "expected ClosedParentExtensionForbidden for `{forbidden_child}`"
+            );
+        }
+
+        let empty_closed_plus_non_empty = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive box
+        applies_to doc_one
+        sub_blocks closed
+        sub_block alpha 0 1
+    }
+    block_rule b2 2026-12-05T12:00:00Z {
+        directive box
+        applies_to doc_two
+        sub_blocks closed
+    }
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive alpha
+        parent box
+    }
+}
+";
+        let empty_closed_file = parse_nom_base_str(empty_closed_plus_non_empty).expect("valid L1");
+        let empty_error = compile(&[RulesetInput {
+            file_node: &empty_closed_file,
+            origin: RulesetOrigin::Core,
+            verified_namespace: "core",
+        }])
+        .expect_err("empty closed parent must forbid every child");
+        assert_eq!(
+            empty_error.code,
+            CompileErrorCode::ClosedParentExtensionForbidden
+        );
+
+        let acme_closed = parse_nom_base_str(
+            "\
+NOM 1.0.0
+ruleset 2a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace acme
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive shared
+        parent acme_root
+        sub_blocks closed
+    }
+}
+",
+        )
+        .expect("valid L1");
+        let beta_private_child = parse_nom_base_str(
+            "\
+NOM 1.0.0
+ruleset 3a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace beta
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive shared
+        parent beta_root
+        sub_blocks open
+    }
+    sub_block_rule s2 2026-12-05T12:00:00Z {
+        directive item
+        parent shared
+    }
+}
+",
+        )
+        .expect("valid L1");
+        assert!(
+            compile(&[
+                RulesetInput {
+                    file_node: &acme_closed,
+                    origin: RulesetOrigin::External,
+                    verified_namespace: "acme",
+                },
+                RulesetInput {
+                    file_node: &beta_private_child,
+                    origin: RulesetOrigin::External,
+                    verified_namespace: "beta",
+                },
+            ])
+            .is_ok(),
+            "plugin-private sub_block_rule must ignore closed parents in other namespaces"
+        );
+
+        let beta_prefixed_child = parse_nom_base_str(
+            "\
+NOM 1.0.0
+ruleset 4a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace beta
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive beta_item
+        parent shared
+    }
+}
+",
+        )
+        .expect("valid L1");
+        let global_error = compile(&[
+            RulesetInput {
+                file_node: &acme_closed,
+                origin: RulesetOrigin::External,
+                verified_namespace: "acme",
+            },
+            RulesetInput {
+                file_node: &beta_prefixed_child,
+                origin: RulesetOrigin::External,
+                verified_namespace: "beta",
+            },
+        ])
+        .expect_err(
+            "non-private prefixed sub_block_rule must fail against closed parent in any namespace",
+        );
+        assert_eq!(
+            global_error.code,
+            CompileErrorCode::ClosedParentExtensionForbidden
+        );
     }
 }

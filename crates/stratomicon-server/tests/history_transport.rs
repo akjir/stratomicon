@@ -307,4 +307,48 @@ mod tests {
 
         let _ = fs::remove_dir_all(&vault_dir);
     }
+
+    #[tokio::test]
+    async fn http_history_list_accepts_null_request_and_empty_body_for_tauri_parity() {
+        let vault_dir = unique_temp_vault("null-empty-list");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        let state = open_state(&vault_dir);
+        let app = build_router(state);
+
+        let (null_status, null_body) =
+            post_json(&app, "/api/history/list", json!({ "request": null })).await;
+        assert_eq!(
+            null_status,
+            StatusCode::OK,
+            "POST /api/history/list with explicit null request must match Tauri IPC parity: {null_body}"
+        );
+        assert_eq!(null_body["totalCount"], json!(0));
+
+        let empty_request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/history/list")
+            .header(header::HOST, "127.0.0.1:3847")
+            .body(Body::empty())
+            .expect("build empty history list request");
+        let empty_response = app
+            .clone()
+            .oneshot(empty_request)
+            .await
+            .expect("send empty history list request");
+        assert_eq!(
+            empty_response.status(),
+            StatusCode::OK,
+            "POST /api/history/list with empty body must default like sibling list routes"
+        );
+        let empty_bytes = empty_response
+            .into_body()
+            .collect()
+            .await
+            .expect("read body")
+            .to_bytes();
+        let empty_body: Value = serde_json::from_slice(&empty_bytes).expect("parse json");
+        assert_eq!(empty_body["totalCount"], json!(0));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

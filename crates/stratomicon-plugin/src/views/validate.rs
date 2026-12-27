@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use stratomicon_library::nom_base::model::{is_forbidden_nom_scalar, is_valid_bare_word};
 use stratomicon_library::{
     has_unsafe_relative_path_pattern, is_valid_directive_name, is_valid_entity_id,
     is_valid_folder_name, is_valid_lowercase_identifier,
@@ -13,13 +14,13 @@ use stratomicon_library::{
 use crate::error::PluginError;
 use crate::manifest::paths;
 use crate::views::types::{
-    DeclarativeActionKind, DeclarativeFilterOp, DeclarativeFilterValue, DeclarativeSortBy,
-    DeclarativeViewActionSpec, DeclarativeViewColumnSpec, DeclarativeViewFilterSpec,
-    DeclarativeViewSortSpec, DeclarativeViewSourceSpec, DeclarativeViewSpec, DeclarativeViewTarget,
-    DeclarativeViewType, MAX_VIEW_ACTIONS, MAX_VIEW_COLUMNS, MAX_VIEW_DESCRIPTION_SCALARS,
-    MAX_VIEW_FILTERS, MAX_VIEW_FILTER_IN_VALUES, MAX_VIEW_GROUP_ORDER, MAX_VIEW_LABEL_SCALARS,
-    MAX_VIEW_PAGE_SIZE, MAX_VIEW_PATH_BYTES, MAX_VIEW_SORTS, MAX_VIEW_TITLE_SCALARS,
-    MAX_VIEW_VALUE_BYTES, VIEW_SPEC_VERSION,
+    DeclarativeActionKind, DeclarativeFieldToken, DeclarativeFilterOp, DeclarativeFilterValue,
+    DeclarativeSortBy, DeclarativeTokenKind, DeclarativeViewActionSpec, DeclarativeViewColumnSpec,
+    DeclarativeViewFilterSpec, DeclarativeViewSortSpec, DeclarativeViewSourceSpec,
+    DeclarativeViewSpec, DeclarativeViewTarget, DeclarativeViewType, MAX_VIEW_ACTIONS,
+    MAX_VIEW_COLUMNS, MAX_VIEW_DESCRIPTION_SCALARS, MAX_VIEW_FILTERS, MAX_VIEW_FILTER_IN_VALUES,
+    MAX_VIEW_GROUP_ORDER, MAX_VIEW_LABEL_SCALARS, MAX_VIEW_PAGE_SIZE, MAX_VIEW_PATH_BYTES,
+    MAX_VIEW_SORTS, MAX_VIEW_TITLE_SCALARS, MAX_VIEW_VALUE_BYTES, VIEW_SPEC_VERSION,
 };
 
 /// Built-in metadata keys resolved directly from `EntityQueryHit` or `BlockQueryHit` without
@@ -51,6 +52,9 @@ impl DeclarativeViewSpec {
             return Err(PluginError::ViewInvalidValue { line: 1 });
         }
         validate_non_blank_text(&self.title, MAX_VIEW_TITLE_SCALARS, 1)?;
+        if self.description.as_bytes().contains(&0) {
+            return Err(PluginError::ViewInvalidValue { line: 1 });
+        }
         if exceeds_scalar_limit(&self.description, MAX_VIEW_DESCRIPTION_SCALARS) {
             return Err(PluginError::ViewLimitExceeded {
                 limit: MAX_VIEW_DESCRIPTION_SCALARS,
@@ -154,6 +158,35 @@ pub(crate) fn validate_template_reference(raw: &str, line: usize) -> Result<(), 
     Ok(())
 }
 
+/// Returns true when `field` is either a valid `.nom` directive name or built-in metadata key.
+fn is_valid_view_field_name(field: &str) -> bool {
+    is_builtin_view_field(field) || is_valid_directive_name(field)
+}
+
+/// Validates a Layer 1 `NOM Base 1.0.0` token used by `set_entity_field` actions.
+fn validate_action_field_token(token: &DeclarativeFieldToken) -> Result<(), PluginError> {
+    if token.value.len() > MAX_VIEW_VALUE_BYTES {
+        return Err(PluginError::ViewLimitExceeded {
+            limit: MAX_VIEW_VALUE_BYTES,
+        });
+    }
+    match token.kind {
+        DeclarativeTokenKind::Bare => {
+            if !is_valid_bare_word(&token.value) {
+                return Err(PluginError::ViewInvalidValue { line: 1 });
+            }
+        }
+        DeclarativeTokenKind::Quoted => {
+            if token.value.chars().any(|scalar| {
+                !matches!(scalar, '\n' | '\r' | '\t') && is_forbidden_nom_scalar(scalar)
+            }) {
+                return Err(PluginError::ViewInvalidValue { line: 1 });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates all declarative actions against strict allowlist field rules and count limits.
 fn validate_actions(actions: &[DeclarativeViewActionSpec]) -> Result<(), PluginError> {
     if actions.len() > MAX_VIEW_ACTIONS {
@@ -223,11 +256,6 @@ fn validate_columns(columns: &[DeclarativeViewColumnSpec]) -> Result<(), PluginE
     Ok(())
 }
 
-/// Returns true when `field` is either a valid `.nom` directive name or built-in metadata key.
-fn is_valid_view_field_name(field: &str) -> bool {
-    is_builtin_view_field(field) || is_valid_directive_name(field)
-}
-
 /// Validates one declarative filter value scalar against byte length and NUL safety.
 fn validate_filter_scalar(value: &DeclarativeFilterValue) -> Result<(), PluginError> {
     if let DeclarativeFilterValue::String(text) = value {
@@ -239,6 +267,34 @@ fn validate_filter_scalar(value: &DeclarativeFilterValue) -> Result<(), PluginEr
                 limit: MAX_VIEW_VALUE_BYTES,
             });
         }
+    }
+    Ok(())
+}
+
+/// Validates `in` filter operand bounds, scalar safety, and single scalar-category homogeneity.
+fn validate_in_filter_values(values: &[DeclarativeFilterValue]) -> Result<(), PluginError> {
+    if values.is_empty() {
+        return Err(PluginError::ViewInvalidValue { line: 1 });
+    }
+    if values.len() > MAX_VIEW_FILTER_IN_VALUES {
+        return Err(PluginError::ViewLimitExceeded {
+            limit: MAX_VIEW_FILTER_IN_VALUES,
+        });
+    }
+    let mut saw_bool = false;
+    let mut saw_number = false;
+    let mut saw_string = false;
+    for item in values {
+        validate_filter_scalar(item)?;
+        match item {
+            DeclarativeFilterValue::Bool(_) => saw_bool = true,
+            DeclarativeFilterValue::Float(_) | DeclarativeFilterValue::Int(_) => saw_number = true,
+            DeclarativeFilterValue::String(_) => saw_string = true,
+        }
+    }
+    let category_count = usize::from(saw_bool) + usize::from(saw_number) + usize::from(saw_string);
+    if category_count > 1 {
+        return Err(PluginError::ViewInvalidValue { line: 1 });
     }
     Ok(())
 }
@@ -294,14 +350,7 @@ fn validate_single_action(action: &DeclarativeViewActionSpec) -> Result<(), Plug
             let Some(token) = action.value.as_ref() else {
                 return Err(PluginError::ViewMissingField { field: "value" });
             };
-            if token.value.as_bytes().contains(&0) {
-                return Err(PluginError::ViewInvalidValue { line: 1 });
-            }
-            if token.value.len() > MAX_VIEW_VALUE_BYTES {
-                return Err(PluginError::ViewLimitExceeded {
-                    limit: MAX_VIEW_VALUE_BYTES,
-                });
-            }
+            validate_action_field_token(token)?;
         }
     }
     Ok(())
@@ -327,20 +376,24 @@ fn validate_single_filter(
             }
         }
         DeclarativeFilterOp::In => {
-            if filter.value.is_some() || filter.values.is_empty() {
+            if filter.value.is_some() {
                 return Err(PluginError::ViewInvalidValue { line: 1 });
             }
-            if filter.values.len() > MAX_VIEW_FILTER_IN_VALUES {
-                return Err(PluginError::ViewLimitExceeded {
-                    limit: MAX_VIEW_FILTER_IN_VALUES,
-                });
+            validate_in_filter_values(&filter.values)?;
+        }
+        DeclarativeFilterOp::Contains => {
+            if !filter.values.is_empty() {
+                return Err(PluginError::ViewInvalidValue { line: 1 });
             }
-            for item in &filter.values {
-                validate_filter_scalar(item)?;
+            let Some(scalar) = filter.value.as_ref() else {
+                return Err(PluginError::ViewMissingField { field: "value" });
+            };
+            validate_filter_scalar(scalar)?;
+            if !matches!(scalar, DeclarativeFilterValue::String(text) if !text.is_empty()) {
+                return Err(PluginError::ViewInvalidValue { line: 1 });
             }
         }
-        DeclarativeFilterOp::Contains
-        | DeclarativeFilterOp::Eq
+        DeclarativeFilterOp::Eq
         | DeclarativeFilterOp::Gt
         | DeclarativeFilterOp::Gte
         | DeclarativeFilterOp::Lt

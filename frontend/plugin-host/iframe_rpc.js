@@ -84,6 +84,7 @@ const RATE_WINDOW_MS = 1_000;
  *   isCurrentEpoch?: () => boolean,
  *   isModalOpen?: () => boolean,
  *   isPluginActive?: () => boolean,
+ *   loadPluginModule?: ((request: { fromPath: string, knownPaths: Array<string>, specifier: string }) => Promise<{ entryPath: string, modules: Array<any> }>) | null,
  *   maxInflight?: number,
  *   maxPayloadBytes?: number,
  *   maxRequestsPerSecond?: number,

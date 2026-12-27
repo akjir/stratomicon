@@ -7,19 +7,18 @@
 //! - [`PluginSyncHandlerAdapter`]: Byte-based delegation bridge connecting registered plugin
 //!   `on_sync_conflict` hooks (`stratomicon-plugin`) to [`crate::SyncEngine`].
 
-use stratomicon_library::{
-    extract_relative_file_name, extract_relative_parent_folder, sha256_hex,
-    split_file_name_stem_extension, NomUtcTimestamp,
-};
+use stratomicon_library::{sha256_hex, NomUtcTimestamp};
 use stratomicon_plugin::{
     ConflictResolutionPolicy, PluginError, PluginSyncReconcileRequest, SyncDecision,
 };
 
+use crate::fs_util::segments_eq_case_insensitive;
 use crate::sync::conflict::{ConflictKind, SyncConflictBuilder, SyncConflictReport};
 use crate::sync::error::SyncError;
 use crate::sync::handler::{
     AcknowledgedMeta, ExtraLocalFileWrite, ReconcileInput, ReconcileResult, SyncHandler,
 };
+use crate::sync::resolution::format_bounded_conflict_copy_path;
 
 /// Stable handler identifier reported by [`BinaryAtomicHandler::id`].
 pub const BINARY_ATOMIC_HANDLER_ID: &str = "binary-atomic";
@@ -114,7 +113,26 @@ impl SyncHandler for BinaryAtomicHandler {
                 } else {
                     (input.remote, input.local, local_hex)
                 };
-                let copy_path = build_conflict_copy_path(input.relative_path, &secondary_hex);
+                let Some(copy_path) = build_conflict_copy_path(input.relative_path, &secondary_hex)
+                else {
+                    let report = SyncConflictReport::build(SyncConflictBuilder {
+                        base_bytes: input.baseline,
+                        block_ids: Vec::new(),
+                        conflict_copy_path: None,
+                        detected_at: now_utc,
+                        detail: "Binary conflict copy path exceeds maximum vault or remote path length; manual resolution required.",
+                        entity_id: None,
+                        handler_id: self.id(),
+                        kind: ConflictKind::BinaryConflict,
+                        local_bytes: Some(input.local),
+                        local_path: None,
+                        relative_path: input.relative_path,
+                        remote_bytes: Some(input.remote),
+                        remote_etag: None,
+                        remote_path: None,
+                    });
+                    return Ok(ReconcileResult::Conflict(Box::new(report)));
+                };
                 let mut acknowledged_meta = AcknowledgedMeta::from_bytes(primary_bytes);
                 acknowledged_meta.extra_local_write = Some(ExtraLocalFileWrite {
                     bytes: secondary_bytes.to_vec(),
@@ -329,23 +347,24 @@ pub(crate) fn translate_plugin_sync_decision(
     }
 }
 
-/// Constructs a deterministic conflict copy path `<parent>/<stem>.conflict-<hash8><ext>`.
+/// Constructs a deterministic, bounded conflict copy path `<parent>/<stem>.conflict-<hash8>[.<ext>]`
+/// guaranteed to differ from `relative_path`, falling back to `conflict-<hash8>-2` if the primary
+/// suffix collapses onto `relative_path`, or `None` when neither distinct path fits within bounds.
 #[must_use]
-pub(crate) fn build_conflict_copy_path(relative_path: &str, sha256_hex_digest: &str) -> String {
+pub(crate) fn build_conflict_copy_path(
+    relative_path: &str,
+    sha256_hex_digest: &str,
+) -> Option<String> {
     let short_hash = sha256_hex_digest.get(..8).unwrap_or(sha256_hex_digest);
-    let parent = extract_relative_parent_folder(relative_path);
-    let file_name = extract_relative_file_name(relative_path);
-    let (stem, extension) = split_file_name_stem_extension(file_name);
-    let copy_name = if extension.is_empty() {
-        format!("{stem}.conflict-{short_hash}")
-    } else {
-        format!("{stem}.conflict-{short_hash}.{extension}")
-    };
-    if parent.is_empty() {
-        copy_name
-    } else {
-        format!("{parent}/{copy_name}")
+    let primary_suffix = format!("conflict-{short_hash}");
+    if let Some(candidate) = format_bounded_conflict_copy_path(relative_path, &primary_suffix) {
+        if !segments_eq_case_insensitive(&candidate, relative_path) {
+            return Some(candidate);
+        }
     }
+    let fallback_suffix = format!("conflict-{short_hash}-2");
+    format_bounded_conflict_copy_path(relative_path, &fallback_suffix)
+        .filter(|candidate| !segments_eq_case_insensitive(candidate, relative_path))
 }
 
 #[cfg(test)]
@@ -424,6 +443,11 @@ mod tests {
                     .extra_local_write
                     .expect("conflict copy must be produced");
                 assert!(extra.relative_path.starts_with("docs/manual.conflict-"));
+                assert!(
+                    !extra.relative_path.contains(".."),
+                    "conflict copy must not contain double dots: `{}`",
+                    extra.relative_path
+                );
                 assert!(std::path::Path::new(&extra.relative_path)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")));
@@ -478,5 +502,294 @@ mod tests {
                 if report.kind == ConflictKind::PluginConflict
                     && report.handler_id == "plugin:tdf-sync"
         ));
+    }
+
+    #[test]
+    fn binary_atomic_keep_both_must_not_emit_double_dot_extension() {
+        let handler = BinaryAtomicHandler::keep_both();
+        let empty = BTreeMap::new();
+        let result = handler
+            .reconcile(ReconcileInput {
+                baseline: Some(b"base"),
+                deletion_resolutions: &empty,
+                local: b"local-bytes",
+                mode: CleanupMode::PruneExpired,
+                now_utc: sample_now(),
+                relative_path: "docs/manual.pdf",
+                remote: b"remote-bytes",
+                retention_days: 30,
+            })
+            .expect("reconcile");
+        let copy_path = match result {
+            ReconcileResult::Merged {
+                acknowledged_meta, ..
+            } => {
+                acknowledged_meta
+                    .extra_local_write
+                    .expect("conflict copy must be emitted")
+                    .relative_path
+            }
+            other @ ReconcileResult::Conflict(_) => {
+                assert!(
+                    matches!(other, ReconcileResult::Merged { .. }),
+                    "expected Merged outcome for keep_both, got {other:?}"
+                );
+                String::new()
+            }
+        };
+        assert!(
+            !copy_path.contains(".."),
+            "unexpected double dot in `{copy_path}`"
+        );
+        let file_name = stratomicon_library::extract_relative_file_name(&copy_path);
+        let (stem, extension) = stratomicon_library::split_file_name_stem_extension(file_name);
+        assert_eq!(extension, ".pdf");
+        assert!(
+            stratomicon_library::is_valid_relative_path_segment(stem),
+            "conflict copy stem `{stem}` must remain a valid path segment"
+        );
+        assert!(
+            crate::sync::remote::validate_remote_path(&copy_path).is_ok(),
+            "conflict copy path `{copy_path}` must pass remote path validation"
+        );
+    }
+
+    #[test]
+    fn binary_atomic_keep_both_bounds_long_paths_and_escalates_unfit_parent() {
+        let handler = BinaryAtomicHandler::keep_both();
+        let empty = BTreeMap::new();
+
+        // 91 * 11 + 14 = 1015 bytes (valid: <= MAX_REMOTE_PATH_BYTES = 1024, segments <= 200).
+        let deep_parent = vec!["abcdefghij"; 91].join("/");
+        let long_valid_path = format!("{deep_parent}/manual1234.pdf");
+        assert!(crate::sync::remote::validate_remote_path(&long_valid_path).is_ok());
+
+        let deep_result = handler
+            .reconcile(ReconcileInput {
+                baseline: Some(b"base"),
+                deletion_resolutions: &empty,
+                local: b"local-v2",
+                mode: CleanupMode::PruneExpired,
+                now_utc: sample_now(),
+                relative_path: &long_valid_path,
+                remote: b"remote-v2",
+                retention_days: 30,
+            })
+            .expect("reconcile deep path");
+        if let ReconcileResult::Merged {
+            acknowledged_meta, ..
+        } = deep_result
+        {
+            if let Some(extra) = acknowledged_meta.extra_local_write {
+                assert!(
+                    crate::sync::remote::validate_remote_path(&extra.relative_path).is_ok(),
+                    "conflict copy path must remain valid: len={}",
+                    extra.relative_path.len()
+                );
+                assert!(
+                    crate::runtime::RelativeVaultPath::parse(&extra.relative_path).is_ok(),
+                    "conflict copy path must pass RelativeVaultPath::parse"
+                );
+            }
+        }
+
+        // Valid 245-byte filename at root must stay within NAME_MAX (<= 255 bytes).
+        let long_root_file = format!("{}.pdf", "a".repeat(241));
+        assert_eq!(long_root_file.len(), 245);
+        let root_result = handler
+            .reconcile(ReconcileInput {
+                baseline: Some(b"base"),
+                deletion_resolutions: &empty,
+                local: b"local-root",
+                mode: CleanupMode::PruneExpired,
+                now_utc: sample_now(),
+                relative_path: &long_root_file,
+                remote: b"remote-root",
+                retention_days: 30,
+            })
+            .expect("reconcile long root filename");
+        let root_copy = match root_result {
+            ReconcileResult::Merged {
+                acknowledged_meta, ..
+            } => {
+                acknowledged_meta
+                    .extra_local_write
+                    .expect("conflict copy for long root filename")
+                    .relative_path
+            }
+            other @ ReconcileResult::Conflict(_) => {
+                assert!(
+                    matches!(other, ReconcileResult::Merged { .. }),
+                    "expected Merged for long root filename, got {other:?}"
+                );
+                String::new()
+            }
+        };
+        assert!(
+            stratomicon_library::extract_relative_file_name(&root_copy).len() <= 255,
+            "conflict copy filename exceeded NAME_MAX: len={}",
+            root_copy.len()
+        );
+        assert!(crate::sync::remote::validate_remote_path(&root_copy).is_ok());
+
+        // Parent leaving fewer than 23 bytes for `<stem>.conflict-<hash8>.pdf` must escalate to BinaryConflict.
+        let overly_deep_parent = format!("{}/abcd", vec!["abcdefghij"; 91].join("/"));
+        let unfit_path = format!("{overly_deep_parent}/a.pdf");
+        assert!(crate::sync::remote::validate_remote_path(&unfit_path).is_ok());
+        let unfit_result = handler
+            .reconcile(ReconcileInput {
+                baseline: Some(b"base"),
+                deletion_resolutions: &empty,
+                local: b"local-unfit",
+                mode: CleanupMode::PruneExpired,
+                now_utc: sample_now(),
+                relative_path: &unfit_path,
+                remote: b"remote-unfit",
+                retention_days: 30,
+            })
+            .expect("reconcile unfit parent");
+        assert!(
+            matches!(
+                unfit_result,
+                ReconcileResult::Conflict(report) if report.kind == ConflictKind::BinaryConflict
+            ),
+            "parent leaving insufficient room for conflict copy must escalate to BinaryConflict"
+        );
+    }
+
+    #[test]
+    fn binary_atomic_keep_both_must_never_return_conflict_copy_equal_to_primary_path() {
+        let handler = BinaryAtomicHandler::keep_both();
+        let empty = BTreeMap::new();
+        let candidate_a = b"%PDF-1.5 version-a";
+        let candidate_b = b"%PDF-1.5 version-b";
+        let (local, remote) = if sha256_hex(candidate_a) < sha256_hex(candidate_b) {
+            (candidate_a.as_slice(), candidate_b.as_slice())
+        } else {
+            (candidate_b.as_slice(), candidate_a.as_slice())
+        };
+        let secondary_hex = sha256_hex(local);
+        let short_hash = &secondary_hex[..8];
+
+        // Valid 200-byte root filename at MAX_CONFLICT_COPY_SEGMENT_BYTES.
+        let root_path = format!("{}.conflict-{short_hash}.pdf", "a".repeat(178));
+        assert_eq!(root_path.len(), 200);
+        assert!(crate::sync::remote::validate_remote_path(&root_path).is_ok());
+
+        let root_result = handler
+            .reconcile(ReconcileInput {
+                baseline: None,
+                deletion_resolutions: &empty,
+                local,
+                mode: CleanupMode::PruneExpired,
+                now_utc: sample_now(),
+                relative_path: &root_path,
+                remote,
+                retention_days: 30,
+            })
+            .expect("reconcile root conflict-shaped filename");
+        if let ReconcileResult::Merged {
+            acknowledged_meta, ..
+        } = root_result
+        {
+            let extra = acknowledged_meta
+                .extra_local_write
+                .expect("KeepBoth must produce conflict copy or escalate to Conflict");
+            assert_ne!(
+                extra.relative_path, root_path,
+                "conflict copy path must differ from primary path"
+            );
+            assert!(crate::sync::remote::validate_remote_path(&extra.relative_path).is_ok());
+            assert!(crate::runtime::RelativeVaultPath::parse(&extra.relative_path).is_ok());
+        }
+
+        // Valid 1024-byte nested path where suffixed retry `-2` does not fit.
+        let deep_parent = format!("{}/0123456789", vec!["abcdefghij"; 90].join("/"));
+        let deep_path = format!("{deep_parent}/a.conflict-{short_hash}.pdf");
+        assert_eq!(deep_path.len(), 1024);
+        assert!(crate::sync::remote::validate_remote_path(&deep_path).is_ok());
+
+        let deep_result = handler
+            .reconcile(ReconcileInput {
+                baseline: None,
+                deletion_resolutions: &empty,
+                local,
+                mode: CleanupMode::PruneExpired,
+                now_utc: sample_now(),
+                relative_path: &deep_path,
+                remote,
+                retention_days: 30,
+            })
+            .expect("reconcile deep 1024-byte conflict-shaped path");
+        assert!(
+            matches!(
+                deep_result,
+                ReconcileResult::Conflict(report) if report.kind == ConflictKind::BinaryConflict
+            ),
+            "1024-byte conflict-shaped path with no room for distinct copy must escalate to BinaryConflict"
+        );
+    }
+
+    #[test]
+    fn conflict_copy_paths_reject_case_insensitive_alias_of_primary_path() {
+        use crate::fs_util::segments_eq_case_insensitive;
+        use crate::sync::resolution::build_unique_conflict_copy_path;
+
+        let candidate_a = b"%PDF-1.5 version-a";
+        let candidate_b = b"%PDF-1.5 version-b";
+        let (local, remote) = if sha256_hex(candidate_a) < sha256_hex(candidate_b) {
+            (candidate_a.as_slice(), candidate_b.as_slice())
+        } else {
+            (candidate_b.as_slice(), candidate_a.as_slice())
+        };
+        let secondary_hex = sha256_hex(local);
+        let short_hash = &secondary_hex[..8];
+
+        // 1. 200-byte root filename differing only in ASCII case (CONFLICT vs conflict).
+        let upper_root_path = format!("{}.CONFLICT-{short_hash}.pdf", "a".repeat(178));
+        assert_eq!(upper_root_path.len(), 200);
+        assert!(
+            format_bounded_conflict_copy_path(&upper_root_path, &format!("conflict-{short_hash}"))
+                .is_none(),
+            "format_bounded_conflict_copy_path must reject case-insensitive alias of base_relative_path"
+        );
+        let unique_copy = build_unique_conflict_copy_path(&upper_root_path, local, |_| false)
+            .expect("attempt -2 must succeed when attempt 1 aliases primary case-insensitively");
+        assert!(
+            !segments_eq_case_insensitive(&unique_copy, &upper_root_path),
+            "unique conflict copy `{unique_copy}` must not case-insensitively alias `{upper_root_path}`"
+        );
+        let built_copy = build_conflict_copy_path(&upper_root_path, &secondary_hex)
+            .expect("build_conflict_copy_path must fall back to -2 on case-insensitive alias");
+        assert!(
+            !segments_eq_case_insensitive(&built_copy, &upper_root_path),
+            "built conflict copy `{built_copy}` must not case-insensitively alias `{upper_root_path}`"
+        );
+
+        // 2. 1024-byte nested path with uppercase CONFLICT leaving no room for -2 must escalate.
+        let handler = BinaryAtomicHandler::keep_both();
+        let empty = BTreeMap::new();
+        let deep_parent = format!("{}/0123456789", vec!["abcdefghij"; 90].join("/"));
+        let upper_deep_path = format!("{deep_parent}/a.CONFLICT-{short_hash}.pdf");
+        assert_eq!(upper_deep_path.len(), 1024);
+        let deep_result = handler
+            .reconcile(ReconcileInput {
+                baseline: None,
+                deletion_resolutions: &empty,
+                local,
+                mode: CleanupMode::PruneExpired,
+                now_utc: sample_now(),
+                relative_path: &upper_deep_path,
+                remote,
+                retention_days: 30,
+            })
+            .expect("reconcile deep uppercase conflict-shaped path");
+        assert!(
+            matches!(
+                deep_result,
+                ReconcileResult::Conflict(report) if report.kind == ConflictKind::BinaryConflict
+            ),
+            "1024-byte path whose only bounded copy case-insensitively aliases primary must escalate to BinaryConflict"
+        );
     }
 }

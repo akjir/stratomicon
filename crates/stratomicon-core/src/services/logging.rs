@@ -225,6 +225,7 @@ impl LogService {
         }
         let is_core = plugins.is_core_plugin(plugin_id);
         let source = LogSource::Plugin(plugin_id.to_owned());
+        let revision_before = self.store.summary_counts().revision;
         let mut recorded_count = 0usize;
         let mut dropped_count = 0usize;
         let processed = entries.len().min(MAX_PLUGIN_LOG_BATCH_SIZE);
@@ -253,7 +254,8 @@ impl LogService {
             }
         }
 
-        if recorded_count > 0 {
+        let store_updated = self.store.summary_counts().revision != revision_before;
+        if recorded_count > 0 || store_updated {
             self.store.flush_active_file();
             let mut sink = EventLogSink::new(
                 context.events,
@@ -296,6 +298,7 @@ impl LogService {
         if !self.store.should_record_plugin(effective_level) {
             return Ok(false);
         }
+        let revision_before = self.store.summary_counts().revision;
         let recorded = self.store.record(
             effective_level,
             &LogSource::Plugin(plugin_id.to_owned()),
@@ -303,13 +306,14 @@ impl LogService {
             fields,
             message,
         );
+        let store_updated = self.store.summary_counts().revision != revision_before;
         let mut sink = EventLogSink::new(
             context.events,
             &mut self.store,
             context.vault_epoch,
             context.source,
         );
-        sink.emit_log_update_if_recorded(recorded);
+        sink.emit_log_update_if_recorded(recorded || store_updated);
         Ok(recorded)
     }
 

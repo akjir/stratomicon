@@ -16,7 +16,7 @@ use stratomicon_protocol::{normalize_json_log_fields, ConfigScopeDto, PluginLogB
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson};
+use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/logs/event`.
 #[derive(Deserialize)]
@@ -183,7 +183,10 @@ pub(super) fn router() -> Router<ServerState> {
 }
 
 /// Handles `POST /api/logs/clear`.
-async fn handle_clear_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
+async fn handle_clear_logs(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().clear_logs()?)).await?;
     middleware::log_debug("core", "Handled POST /api/logs/clear.");
     Ok(Json(snapshot).into_response())
@@ -211,7 +214,10 @@ async fn handle_get_lock_telemetry(State(state): State<ServerState>) -> Response
 }
 
 /// Handles `POST /api/diagnostics/lock-telemetry/reset` without locking `CoreApi`.
-async fn handle_reset_lock_telemetry(State(state): State<ServerState>) -> Response {
+async fn handle_reset_lock_telemetry(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Response {
     let snapshot = state.core().reset_lock_telemetry();
     middleware::log_debug(
         "core",

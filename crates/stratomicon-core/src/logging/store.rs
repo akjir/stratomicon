@@ -6,7 +6,7 @@
 //! daily file listing/reading, and batched `Debug` file flushes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -19,8 +19,9 @@ use crate::fs_util::strip_path_prefix_with_case;
 use crate::runtime::CORE_VERSION;
 
 use super::files::{
-    delete_all_platform_log_files, delete_stream_log_files, list_log_files, open_append_log_file,
-    prune_expired_log_files, read_log_file_by_name, read_trailing_file_utf8, write_full_log_file,
+    delete_all_platform_log_files, delete_stream_log_files, ensure_non_symlink_log_directory,
+    list_log_files, open_append_log_file, prune_expired_log_files, read_log_file_by_name,
+    read_trailing_file_utf8, write_full_log_file,
 };
 use super::sanitize::{
     build_formatted_log_entry, format_log_file_name, format_meta_header_lines,
@@ -34,8 +35,8 @@ use super::types::{
     MAX_PLUGIN_LOG_EVENTS_PER_SECOND, MAX_REGISTERED_SECRETS,
 };
 
-/// Maximum buffered `Debug` lines held in `BufWriter` before forcing a write flush.
-const MAX_UNFLUSHED_DEBUG_LINES: usize = 8;
+/// Number of lines in the canonical `@meta` header block emitted at the top of daily log files.
+const CANONICAL_HEADER_LINE_COUNT: usize = 4;
 
 /// Bit flag indicating diagnostic logging is enabled inside [`LogFilterGate`].
 const LOG_GATE_ENABLED_BIT: u8 = 0b1000_0000;
@@ -45,6 +46,9 @@ const LOG_GATE_INCLUDE_PLUGINS_BIT: u8 = 0b0100_0000;
 
 /// Bit mask encoding the active minimum [`LogLevel::rank`] inside [`LogFilterGate`].
 const LOG_GATE_LEVEL_MASK: u8 = 0b0000_0111;
+
+/// Maximum buffered `Debug` lines held in `BufWriter` before forcing a write flush.
+const MAX_UNFLUSHED_DEBUG_LINES: usize = 8;
 
 /// Lock-free atomic snapshot of active diagnostic logging filter settings shared with transport bridges.
 #[derive(Clone, Debug)]
@@ -114,12 +118,6 @@ impl LogFilterGate {
     }
 }
 
-/// Tracks whether local log file cleanup has already run for the current directory while disabled.
-enum DisabledCleanupState {
-    Cleaned(Option<PathBuf>),
-    Pending,
-}
-
 /// Core-owned diagnostic logger coordinating structured buffers, rate limits, and daily log files.
 pub struct LogStore {
     active_date: String,
@@ -141,7 +139,7 @@ pub struct LogStore {
     next_seq: u64,
     plugin_rate_limiter: PluginRateLimiter,
     pruned_count: u64,
-    registered_secrets: Vec<String>,
+    registered_secrets: RegisteredSecretSet,
     revision: u64,
     total_entries: usize,
     unflushed_debug_lines: usize,
@@ -180,7 +178,7 @@ impl LogStore {
             next_seq: 0,
             plugin_rate_limiter: PluginRateLimiter::default(),
             pruned_count: 0,
-            registered_secrets: Vec::new(),
+            registered_secrets: RegisteredSecretSet::default(),
             revision: 0,
             total_entries: 0,
             unflushed_debug_lines: 0,
@@ -205,16 +203,18 @@ impl LogStore {
                 &self.metadata.vault_id,
             );
         }
+        let mut write_result = Ok(());
         if self.enabled {
             let now = UtcTimestamp::now();
             self.active_date = now.format_date();
             self.metadata.session_start_utc = now.format_iso8601();
             self.refresh_active_file_path();
             self.install_header_lines();
-            self.write_full_file()?;
+            write_result = self.write_full_file();
         }
         self.mark_stream_reset();
         self.bump_revision();
+        write_result?;
         Ok(self.snapshot())
     }
 
@@ -365,22 +365,7 @@ impl LogStore {
 
     /// Registers a sensitive secret value to redact from all subsequent log lines.
     pub fn register_secret(&mut self, secret: &str) {
-        if secret.is_empty() {
-            return;
-        }
-        if let Some(existing_index) = self
-            .registered_secrets
-            .iter()
-            .position(|existing| existing == secret)
-        {
-            self.registered_secrets.remove(existing_index);
-        } else if self.registered_secrets.len() >= MAX_REGISTERED_SECRETS {
-            self.registered_secrets.pop();
-        }
-        self.registered_secrets.push(secret.to_owned());
-        self.registered_secrets.sort_unstable_by(|left, right| {
-            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
-        });
+        self.registered_secrets.register(secret);
     }
 
     /// Updates the active vault context used for dated log filenames and `@meta` headers.
@@ -714,16 +699,17 @@ impl LogStore {
         self.refresh_active_file_path();
 
         if let Some(directory) = self.log_directory.clone() {
-            let _ = fs::create_dir_all(&directory);
-            let _ = prune_expired_log_files(
-                &directory,
-                &self.metadata.platform,
-                &self.metadata.vault_id,
-                now.days_since_epoch(),
-            );
-            if let Some(path) = self.active_file_path.clone() {
-                if let Ok(existing_text) = read_trailing_file_utf8(&path, MAX_LOG_FILE_BYTES) {
-                    self.load_existing_lines(&existing_text);
+            if ensure_non_symlink_log_directory(&directory).is_ok() {
+                let _ = prune_expired_log_files(
+                    &directory,
+                    &self.metadata.platform,
+                    &self.metadata.vault_id,
+                    now.days_since_epoch(),
+                );
+                if let Some(path) = self.active_file_path.clone() {
+                    if let Ok(existing_text) = read_trailing_file_utf8(&path, MAX_LOG_FILE_BYTES) {
+                        self.load_existing_lines(&existing_text);
+                    }
                 }
             }
         }
@@ -754,14 +740,24 @@ impl LogStore {
         }
     }
 
-    /// Loads non-empty lines from an existing same-day log file into memory.
+    /// Loads at most the newest non-header lines fitting within [`MAX_LOG_LINES`] from an existing
+    /// same-day log file into memory without unbounded intermediate allocations.
     fn load_existing_lines(&mut self, content: &str) {
+        let max_body_lines = MAX_LOG_LINES.saturating_sub(CANONICAL_HEADER_LINE_COUNT);
+        let mut tail_lines: VecDeque<&str> = VecDeque::new();
         for raw_line in content.lines() {
-            if !raw_line.is_empty() {
-                let seq = self.allocate_seq();
-                let entry = parse_log_line_entry(raw_line, seq);
-                self.push_entry_unchecked(entry);
+            if raw_line.is_empty() || is_header_line(raw_line) {
+                continue;
             }
+            if tail_lines.len() >= max_body_lines {
+                let _ = tail_lines.pop_front();
+            }
+            tail_lines.push_back(raw_line);
+        }
+        for raw_line in tail_lines {
+            let seq = self.allocate_seq();
+            let entry = parse_log_line_entry(raw_line, seq);
+            self.push_entry_unchecked(entry);
         }
     }
 
@@ -832,7 +828,7 @@ impl LogStore {
             fields,
             level,
             message,
-            secrets: &self.registered_secrets,
+            secrets: self.registered_secrets.as_slice(),
             seq,
             source,
             timestamp_iso: &timestamp_iso,
@@ -974,6 +970,68 @@ impl Default for LogStore {
 impl Drop for LogStore {
     fn drop(&mut self) {
         self.flush_active_file();
+    }
+}
+
+/// Tracks whether local log file cleanup has already run for the current directory while disabled.
+enum DisabledCleanupState {
+    Cleaned(Option<PathBuf>),
+    Pending,
+}
+
+/// Bounded LRU secret registry maintaining longest-first matching order for redaction.
+#[derive(Default)]
+struct RegisteredSecretSet {
+    next_sequence: u64,
+    recency: Vec<u64>,
+    secrets: Vec<String>,
+}
+
+impl RegisteredSecretSet {
+    /// Returns registered secrets ordered longest-first for deterministic redaction.
+    #[must_use]
+    fn as_slice(&self) -> &[String] {
+        &self.secrets
+    }
+
+    /// Registers or refreshes `secret`, evicting the least-recently-registered entry when full.
+    fn register(&mut self, secret: &str) {
+        if secret.is_empty() {
+            return;
+        }
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        let sequence = self.next_sequence;
+
+        match self.secrets.binary_search_by(|existing| {
+            secret
+                .len()
+                .cmp(&existing.len())
+                .then_with(|| existing.as_str().cmp(secret))
+        }) {
+            Ok(existing_index) => {
+                if let Some(slot) = self.recency.get_mut(existing_index) {
+                    *slot = sequence;
+                }
+            }
+            Err(mut insert_index) => {
+                if self.secrets.len() >= MAX_REGISTERED_SECRETS {
+                    if let Some((oldest_index, _)) = self
+                        .recency
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, recency)| **recency)
+                    {
+                        self.secrets.remove(oldest_index);
+                        self.recency.remove(oldest_index);
+                        if oldest_index < insert_index {
+                            insert_index = insert_index.saturating_sub(1);
+                        }
+                    }
+                }
+                self.secrets.insert(insert_index, secret.to_owned());
+                self.recency.insert(insert_index, sequence);
+            }
+        }
     }
 }
 
@@ -1585,5 +1643,282 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn underscore_vault_folder_log_files_are_listed_readable_and_deleted_on_disable() {
+        let directory = unique_log_dir("underscore-vault");
+        let mut store = LogStore::new();
+        store.configure_directory(&directory);
+        let _ = store.set_vault_context_with_id(Some("/tmp/my_vault"), Some("4wElC0mE1a"));
+        store.configure_from_settings(true, LogLevel::Info, true);
+
+        let snapshot = store.snapshot();
+        assert!(snapshot.active_file_name.contains("my_vault"));
+        let active_path = PathBuf::from(snapshot.active_file_path.expect("active file path"));
+        assert!(active_path.is_file());
+
+        let listed = store.list_files().expect("list files");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].file_name, snapshot.active_file_name);
+        let _ = store
+            .read_file(&snapshot.active_file_name)
+            .expect("reading active underscore-vault log file must succeed");
+
+        store.configure_from_settings(false, LogLevel::Info, true);
+        assert!(
+            !active_path.exists(),
+            "disabling logging must delete log files for vaults with underscores in folder names"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn register_secret_evicts_oldest_instead_of_shortest_so_active_basic_password_is_retained() {
+        let mut store = LogStore::new();
+        store.configure_from_settings(true, LogLevel::Info, true);
+
+        for index in 0..MAX_REGISTERED_SECRETS {
+            store.register_secret(&format!("stale-long-bearer-token-value-{index:04}"));
+        }
+
+        store.register_secret("MyPass99");
+        store.register_secret("YWxpY2U6TXlQYXNzOTk=");
+
+        assert!(store.record(
+            LogLevel::Error,
+            &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            "sync.failed",
+            &BTreeMap::new(),
+            Some("remote rejected MyPass99 and YWxpY2U6TXlQYXNzOTk="),
+        ));
+
+        let snapshot = store.snapshot();
+        assert!(
+            snapshot
+                .lines
+                .iter()
+                .all(|line| !line.text.contains("MyPass99")),
+            "newly registered WebDAV password must not be evicted by longer tokens"
+        );
+        assert!(snapshot
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("YWxpY2U6TXlQYXNzOTk=")));
+
+        // Re-registering an existing short secret refreshes its recency so subsequent registrations
+        // evict older entries first.
+        store.register_secret("MyPass99");
+        for index in 0..(MAX_REGISTERED_SECRETS - 1) {
+            store.register_secret(&format!("newer-long-bearer-token-value-{index:04}"));
+        }
+        assert!(store.record(
+            LogLevel::Error,
+            &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            "sync.failed.again",
+            &BTreeMap::new(),
+            Some("still redacting MyPass99 after refresh"),
+        ));
+        assert!(
+            store
+                .snapshot()
+                .lines
+                .iter()
+                .all(|line| !line.text.contains("MyPass99")),
+            "re-registered short secret must remain protected across MAX_REGISTERED_SECRETS - 1 inserts"
+        );
+    }
+
+    #[test]
+    fn initialize_session_file_bounds_reloaded_lines_to_max_log_lines() {
+        let directory = unique_log_dir("reload-line-cap");
+        fs::create_dir_all(&directory).expect("create directory");
+
+        let today = UtcTimestamp::now().format_date();
+        let platform = current_platform_slug();
+        let file_name = format!("stratomicon_{today}_{platform}_demo.log");
+        let mut seeded = String::with_capacity(MAX_LOG_LINES * 4 * 16);
+        for index in 0..(MAX_LOG_LINES * 4) {
+            let _ = std::fmt::Write::write_fmt(&mut seeded, format_args!("line-{index}\n"));
+        }
+        fs::write(directory.join(&file_name), &seeded).expect("seed oversized-line log");
+
+        let mut direct_store = LogStore::new();
+        direct_store.load_existing_lines(&seeded);
+        assert!(
+            direct_store.entries.len() <= MAX_LOG_LINES,
+            "load_existing_lines must cap retained entries ({}) at MAX_LOG_LINES ({MAX_LOG_LINES})",
+            direct_store.entries.len()
+        );
+
+        let mut store = LogStore::new();
+        store.configure_directory(&directory);
+        let _ = store.set_vault_context(Some("/tmp/demo"));
+        store.configure_from_settings(true, LogLevel::Info, true);
+
+        let snapshot = store.snapshot();
+        assert!(
+            snapshot.lines.len() <= MAX_LOG_LINES,
+            "reloaded buffer ({}) must stay within MAX_LOG_LINES ({MAX_LOG_LINES})",
+            snapshot.lines.len()
+        );
+        assert!(
+            snapshot.lines.iter().any(|entry| entry
+                .text
+                .contains(&format!("line-{}", MAX_LOG_LINES * 4 - 1))),
+            "newest reloaded log line must be preserved"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn clear_marks_stream_reset_and_bumps_revision_even_when_disk_rewrite_fails() {
+        let directory = unique_log_dir("clear-write-fail");
+        let mut store = LogStore::new();
+        store.configure_directory(&directory);
+        let _ = store.set_vault_context(Some("/tmp/demo"));
+        store.configure_from_settings(true, LogLevel::Info, true);
+        assert!(store.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "before.clear",
+            &BTreeMap::new(),
+            None,
+        ));
+
+        let before = store.snapshot();
+        let active_path = PathBuf::from(before.active_file_path.expect("active file path"));
+        store.flush_and_close_active_file();
+        fs::remove_file(&active_path).expect("remove log file");
+        fs::create_dir(&active_path).expect("create blocking directory");
+        fs::write(active_path.join("blocker"), b"x").expect("seed blocker");
+
+        assert!(
+            store.clear().is_err(),
+            "clear must return I/O error when rewrite fails"
+        );
+
+        let delta = store.snapshot_since(before.latest_seq);
+        assert!(
+            delta.reset,
+            "cleared stream must force consumer reset even after disk write error"
+        );
+        assert!(
+            delta.revision > before.revision,
+            "revision must advance after in-memory clear"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_log_directory_must_not_read_write_list_or_delete_external_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_log_dir("symlink-log-dir");
+        let outside = root.join("outside");
+        let vault_internal = root.join("vault").join(".stratomicon");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::create_dir_all(&vault_internal).expect("create .stratomicon dir");
+
+        let platform = current_platform_slug();
+        let today = UtcTimestamp::now().format_date();
+        let outside_today = outside.join(format!("stratomicon_{today}_{platform}_demo.log"));
+        let outside_old = outside.join(format!("stratomicon_2020-01-01_{platform}_demo.log"));
+        let outside_other = outside.join(format!("stratomicon_2026-11-28_{platform}_other.log"));
+        let original_today =
+            "2026-12-27T00:00:00.000Z [INFO ] [CORE     ] leaked.secret | message=\"OUTSIDE_SECRET\"\n";
+        fs::write(&outside_today, original_today).expect("seed outside today");
+        fs::write(&outside_old, "old outside file\n").expect("seed outside old");
+        fs::write(&outside_other, "other outside file\n").expect("seed outside other");
+
+        let linked_logs = vault_internal.join("logs");
+        symlink(&outside, &linked_logs).expect("symlink .stratomicon/logs -> outside");
+
+        let mut store = LogStore::new();
+        store.configure_directory(&linked_logs);
+        let _ = store.set_vault_context(Some("/tmp/demo"));
+        store.configure_from_settings(true, LogLevel::Info, true);
+
+        let snap = store.snapshot();
+        assert!(
+            snap.lines
+                .iter()
+                .all(|line| !line.text.contains("OUTSIDE_SECRET")),
+            "symlinked logs dir leaked external file into LogStore snapshot"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_today).expect("read outside today"),
+            original_today,
+            "symlinked logs dir must not overwrite external today file"
+        );
+        assert!(
+            outside_old.is_file(),
+            "symlinked logs dir deleted external expired file"
+        );
+        assert!(
+            store.list_files().is_err(),
+            "list_files must reject symlinked logs dir"
+        );
+        assert!(
+            store
+                .read_file(&format!("stratomicon_2026-11-28_{platform}_other.log"))
+                .is_err(),
+            "read_file must reject symlinked logs dir"
+        );
+        assert!(
+            store.clear().is_err(),
+            "clear must reject symlinked logs dir"
+        );
+        assert!(
+            outside_today.is_file(),
+            "clear must not delete external files through symlinked logs dir"
+        );
+
+        store.configure_from_settings(false, LogLevel::Info, true);
+        assert!(
+            outside_other.is_file(),
+            "disable_and_delete_logs must not delete external files through symlink"
+        );
+        assert!(
+            outside_today.is_file(),
+            "disable_and_delete_logs must not delete external today file"
+        );
+
+        // Also verify a symlinked enclosing `.stratomicon` parent is rejected.
+        let outside_internal = root.join("outside-internal");
+        let outside_internal_logs = outside_internal.join("logs");
+        fs::create_dir_all(&outside_internal_logs).expect("create outside-internal/logs");
+        let internal_target_file =
+            outside_internal_logs.join(format!("stratomicon_2026-11-28_{platform}_other.log"));
+        fs::write(&internal_target_file, "internal secret\n").expect("seed internal target");
+        let vault_two = root.join("vault-two");
+        fs::create_dir_all(&vault_two).expect("create vault-two");
+        symlink(&outside_internal, vault_two.join(".stratomicon"))
+            .expect("symlink .stratomicon -> outside-internal");
+
+        let mut store_two = LogStore::new();
+        store_two.configure_directory(&vault_two.join(".stratomicon").join("logs"));
+        assert!(
+            store_two.list_files().is_err(),
+            "list_files must reject symlinked .stratomicon parent"
+        );
+        assert!(
+            store_two
+                .read_file(&format!("stratomicon_2026-11-28_{platform}_other.log"))
+                .is_err(),
+            "read_file must reject symlinked .stratomicon parent"
+        );
+        store_two.configure_from_settings(false, LogLevel::Info, true);
+        assert!(
+            internal_target_file.is_file(),
+            "disable_and_delete_logs must not delete through symlinked .stratomicon parent"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

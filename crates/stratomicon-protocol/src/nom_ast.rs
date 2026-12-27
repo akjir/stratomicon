@@ -200,8 +200,16 @@ impl NomFileDto {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::NomBase`] when bounds, nesting depth, or timestamps are invalid.
+    /// Returns [`CoreError::NomBase`] when `nom_version` is unsupported or when bounds, nesting
+    /// depth, or timestamps are invalid.
     pub fn try_into_core(self) -> Result<FileNode, CoreError> {
+        if self.nom_version != DEFAULT_NOM_VERSION {
+            return Err(CoreError::NomBase(NomBaseError::new(
+                NomBaseErrorCode::UnsupportedVersion,
+                1,
+                1,
+            )));
+        }
         if self.deleted.len() > MAX_WIRE_DELETED_BLOCKS {
             return Err(CoreError::NomBase(NomBaseError::new(
                 NomBaseErrorCode::LimitExceeded,
@@ -209,6 +217,7 @@ impl NomFileDto {
                 1,
             )));
         }
+        validate_wire_entity_statement_count(self.entity.fields.len(), self.entity.blocks.len())?;
         let modified = match self.entity.modified {
             Some(ref raw) => parse_wire_timestamp(raw)?,
             None => NomUtcTimestamp::now(),
@@ -304,8 +313,15 @@ pub(crate) fn convert_wire_block_children(
 
 /// Converts a bounded list of Top-Level [`NomBlockDto`]s starting at `NOM-MODEL-001` depth 2.
 pub(crate) fn convert_wire_blocks(dtos: Vec<NomBlockDto>) -> Result<Vec<BlockNode>, CoreError> {
+    if dtos.len() > MAX_WIRE_STMTS_PER_BLOCK {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            1,
+            1,
+        )));
+    }
     let mut total_blocks = 0usize;
-    let mut blocks = Vec::with_capacity(dtos.len().min(MAX_WIRE_TOTAL_BLOCKS));
+    let mut blocks = Vec::with_capacity(dtos.len());
     for block_dto in dtos {
         blocks.push(convert_wire_block(
             block_dto,
@@ -330,6 +346,33 @@ pub(crate) fn convert_wire_fields(dtos: Vec<NomFieldDto>) -> Result<Vec<FieldNod
         fields.push(convert_wire_field(dto)?);
     }
     Ok(fields)
+}
+
+/// Enforces the `NOM-VAL-002` direct-statement cap across entity fields and Top-Level Blocks.
+pub(crate) fn validate_wire_entity_statement_count(
+    field_count: usize,
+    block_count: usize,
+) -> Result<(), CoreError> {
+    if field_count.saturating_add(block_count) > MAX_WIRE_STMTS_PER_BLOCK {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            1,
+            1,
+        )));
+    }
+    Ok(())
+}
+
+/// Enforces the `NOM-VAL-002` direct-statement cap on field-removal lists across wire boundaries.
+pub(crate) fn validate_wire_remove_fields(names: &[String]) -> Result<(), CoreError> {
+    if names.len() > MAX_WIRE_STMTS_PER_BLOCK {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            1,
+            1,
+        )));
+    }
+    Ok(())
 }
 
 /// Converts a bounded [`NomBlockDto`] tree into a Layer 1 [`BlockNode`].
@@ -595,5 +638,115 @@ mod tests {
             bad_timestamp.try_into_core(),
             Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidTimestamp
         ));
+    }
+
+    #[test]
+    fn nom_file_dto_rejects_unsupported_nom_versions() {
+        for bad_version in ["", "0.9.0", "1.0.1", "2.0.0", " 1.0.0", "invalid"] {
+            let dto = NomFileDto {
+                deleted: Vec::new(),
+                entity: NomEntityDto {
+                    blocks: Vec::new(),
+                    directive: "document".to_owned(),
+                    fields: Vec::new(),
+                    id: "4bOaRd0001".to_owned(),
+                    modified: Some("2026-12-06T12:00:00Z".to_owned()),
+                },
+                nom_version: bad_version.to_owned(),
+            };
+            assert!(
+                matches!(
+                    dto.try_into_core(),
+                    Err(CoreError::NomBase(error))
+                        if error.code == NomBaseErrorCode::UnsupportedVersion
+                ),
+                "expected UnsupportedVersion for nom_version `{bad_version}`"
+            );
+        }
+    }
+
+    #[test]
+    fn nom_file_dto_enforces_nom_val_002_entity_direct_statement_limit() {
+        let exact_blocks: Vec<NomBlockDto> = (0..MAX_WIRE_STMTS_PER_BLOCK)
+            .map(|index| NomBlockDto {
+                children: Vec::new(),
+                directive: "text".to_owned(),
+                id: format!("b{index}"),
+                modified: Some("2026-12-06T12:00:00Z".to_owned()),
+            })
+            .collect();
+        let exact_limit = NomFileDto {
+            deleted: Vec::new(),
+            entity: NomEntityDto {
+                blocks: exact_blocks,
+                directive: "document".to_owned(),
+                fields: Vec::new(),
+                id: "4bOaRd0001".to_owned(),
+                modified: Some("2026-12-06T12:00:00Z".to_owned()),
+            },
+            nom_version: "1.0.0".to_owned(),
+        };
+        assert!(
+            exact_limit.try_into_core().is_ok(),
+            "entity with exactly MAX_WIRE_STMTS_PER_BLOCK Top-Level Blocks must succeed"
+        );
+
+        let blocks: Vec<NomBlockDto> = (0..=MAX_WIRE_STMTS_PER_BLOCK)
+            .map(|index| NomBlockDto {
+                children: Vec::new(),
+                directive: "text".to_owned(),
+                id: format!("b{index}"),
+                modified: Some("2026-12-06T12:00:00Z".to_owned()),
+            })
+            .collect();
+        let too_many_top_blocks = NomFileDto {
+            deleted: Vec::new(),
+            entity: NomEntityDto {
+                blocks,
+                directive: "document".to_owned(),
+                fields: Vec::new(),
+                id: "4bOaRd0001".to_owned(),
+                modified: Some("2026-12-06T12:00:00Z".to_owned()),
+            },
+            nom_version: "1.0.0".to_owned(),
+        };
+        assert!(
+            matches!(
+                too_many_top_blocks.try_into_core(),
+                Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+            ),
+            "entity with MAX_WIRE_STMTS_PER_BLOCK + 1 Top-Level Blocks must fail with LimitExceeded"
+        );
+
+        let combined_overflow = NomFileDto {
+            deleted: Vec::new(),
+            entity: NomEntityDto {
+                blocks: (0..1_025)
+                    .map(|index| NomBlockDto {
+                        children: Vec::new(),
+                        directive: "text".to_owned(),
+                        id: format!("b{index}"),
+                        modified: Some("2026-12-06T12:00:00Z".to_owned()),
+                    })
+                    .collect(),
+                directive: "document".to_owned(),
+                fields: (0..1_025)
+                    .map(|index| NomFieldDto {
+                        arguments: vec![NomArgTokenDto::Bare("1".to_owned())],
+                        name: format!("f{index}"),
+                    })
+                    .collect(),
+                id: "4bOaRd0001".to_owned(),
+                modified: Some("2026-12-06T12:00:00Z".to_owned()),
+            },
+            nom_version: "1.0.0".to_owned(),
+        };
+        assert!(
+            matches!(
+                combined_overflow.try_into_core(),
+                Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+            ),
+            "entity with combined fields + blocks > MAX_WIRE_STMTS_PER_BLOCK must fail with LimitExceeded"
+        );
     }
 }

@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Cross-OS regular-file open helpers defending against symlink-swap and FIFO-blocking TOCTOU,
+//! plus canonical package hash summaries shared across directory and `.nomp` archive backends.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{Error as IoError, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+use stratomicon_library::{constant_time_eq_bytes, sha256_bytes, SHA256_DIGEST_BYTES};
+
+use crate::error::PluginError;
+use crate::manifest::types::PluginOrigin;
+
+/// Linux/Android `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_ERRNO_ELOOP: i32 = 40;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
+
+/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symlinks and junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Integrity verification policy applied when reading a plugin asset or declared package file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AssetIntegrityCheck {
+    /// Enforce load-time SHA-256 and byte-length pinning for a verified Core or packaged External
+    /// plugin. When `expected` is `None`, missing files still report [`PluginError::AssetNotFound`],
+    /// while any existing post-verification dropped file fails closed with an integrity error.
+    Pinned {
+        expected: Option<VerifiedPackageFile>,
+        origin: PluginOrigin,
+    },
+    /// Unverified dev-mode load: serve live package bytes without load-time digest pinning.
+    Unpinned,
+}
+
+/// Platform file identity pinning `(dev, ino)` on Unix and `(creation_time, file_size, is_dir,
+/// last_write_time)` on Windows across `symlink_metadata` and `open`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    file_size: u64,
+    #[cfg(windows)]
+    is_dir: bool,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl FileIdentity {
+    /// Captures the file identity from verified filesystem [`Metadata`].
+    #[must_use]
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let is_dir = metadata.is_dir();
+            Self {
+                creation_time: metadata.creation_time(),
+                file_size: if is_dir { 0 } else { metadata.file_size() },
+                is_dir,
+                last_write_time: if is_dir {
+                    0
+                } else {
+                    metadata.last_write_time()
+                },
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Self {}
+        }
+    }
+}
+
+/// Outcome of opening a regular file with platform no-follow/non-blocking flags and identity pinning.
+pub(crate) enum OpenRegularFileOutcome {
+    /// Target remained a regular non-symlink file, but its Unix `(dev, ino)` changed across open
+    /// (for example due to a concurrent atomic temp-file rename).
+    IdentityChanged,
+    /// Target opened safely as a regular non-symlink file matching the pinned identity.
+    Opened(File, Metadata, FileIdentity),
+}
+
+/// Canonical package SHA-256 hex digest paired with the bounded per-file digest map captured
+/// during the exact same single-pass hash walk (at most `MAX_ARCHIVE_ENTRIES = 512` files).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PackageHashSummary {
+    pub(crate) file_digests: BTreeMap<String, VerifiedPackageFile>,
+    pub(crate) package_sha256: String,
+}
+
+/// Selects the domain [`PluginError`] mapping when opening a regular plugin package file fails.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RegularFileOpenPolicy {
+    /// Packaged `.nomp` archive file open.
+    Archive,
+    /// Contained regular file inside an unpacked plugin directory.
+    DirectoryAsset,
+    /// Invocation-scoped file opened for sandboxed WASM execution.
+    #[cfg(feature = "wasm-runtime")]
+    ScopedWasmFile,
+}
+
+impl RegularFileOpenPolicy {
+    /// Returns the fail-closed domain error used when symlink, special-file, or identity checks fail.
+    fn rejection_error(self) -> PluginError {
+        match self {
+            Self::Archive => PluginError::InvalidArchive {
+                reason: "archive path must be a regular non-symlink file".into(),
+            },
+            Self::DirectoryAsset => PluginError::InvalidRelativePath,
+            #[cfg(feature = "wasm-runtime")]
+            Self::ScopedWasmFile => PluginError::InvalidRelativePath,
+        }
+    }
+}
+
+/// Load-time verified SHA-256 digest and exact byte length of one runtime file inside a plugin package.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VerifiedPackageFile {
+    pub(crate) byte_len: u64,
+    pub(crate) sha256: [u8; SHA256_DIGEST_BYTES],
+}
+
+impl VerifiedPackageFile {
+    /// Computes the verified byte length and SHA-256 digest of `bytes`.
+    #[must_use]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            byte_len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            sha256: sha256_bytes(bytes),
+        }
+    }
+
+    /// Returns true when `other` matches this verified length and digest in constant time.
+    #[must_use]
+    pub(crate) fn matches(self, other: Self) -> bool {
+        self.byte_len == other.byte_len && constant_time_eq_bytes(&self.sha256, &other.sha256)
+    }
+
+    /// Returns true when `bytes` match this verified length and SHA-256 digest in constant time.
+    #[must_use]
+    pub(crate) fn matches_bytes(self, bytes: &[u8]) -> bool {
+        let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        actual_len == self.byte_len && constant_time_eq_bytes(&sha256_bytes(bytes), &self.sha256)
+    }
+}
+
+/// Returns the origin-appropriate fail-closed integrity error when a verified package file
+/// diverges from its load-time SHA-256 digest.
+#[must_use]
+pub(crate) fn integrity_mismatch_error(origin: PluginOrigin) -> PluginError {
+    match origin {
+        PluginOrigin::Core => PluginError::CorePluginHashMismatch,
+        PluginOrigin::External => PluginError::InvalidArchive {
+            reason: "plugin file digest does not match verified package".into(),
+        },
+    }
+}
+
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+#[must_use]
+pub(crate) fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Maps [`PluginError::AssetTooLarge`] to an integrity error when a pinned file's verified
+/// load-time size fit within `max_bytes` (or when a post-verification dropped file exceeded
+/// `max_bytes`), while preserving legitimate [`PluginError::AssetTooLarge`] and
+/// [`PluginError::AssetNotFound`] errors.
+#[must_use]
+pub(crate) fn map_pinned_size_error(
+    error: PluginError,
+    max_bytes: usize,
+    integrity: AssetIntegrityCheck,
+) -> PluginError {
+    let PluginError::AssetTooLarge { .. } = &error else {
+        return error;
+    };
+    match integrity {
+        AssetIntegrityCheck::Pinned {
+            expected: None,
+            origin,
+        } => integrity_mismatch_error(origin),
+        AssetIntegrityCheck::Pinned {
+            expected: Some(expected_file),
+            origin,
+        } => {
+            let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+            if expected_file.byte_len <= max_bytes_u64 {
+                integrity_mismatch_error(origin)
+            } else {
+                error
+            }
+        }
+        AssetIntegrityCheck::Unpinned => error,
+    }
+}
+
+/// Opens `path` read-only with platform no-follow/non-blocking flags and verifies regular-file
+/// status plus Unix `(dev, ino)` stability against `symlink_metadata` and `expected_identity`.
+pub(crate) fn open_verified_regular_file(
+    path: &Path,
+    expected_identity: Option<FileIdentity>,
+    policy: RegularFileOpenPolicy,
+) -> Result<(File, Metadata, FileIdentity), PluginError> {
+    match open_verified_regular_file_checked(path, expected_identity, policy)? {
+        OpenRegularFileOutcome::Opened(file, open_metadata, open_identity) => {
+            Ok((file, open_metadata, open_identity))
+        }
+        OpenRegularFileOutcome::IdentityChanged => Err(policy.rejection_error()),
+    }
+}
+
+/// Opens `path` read-only with platform no-follow/non-blocking flags, rejecting symlinks,
+/// reparse points, and special files immediately while distinguishing concurrent regular-file
+/// atomic replacement ([`OpenRegularFileOutcome::IdentityChanged`]) from security rejections.
+pub(crate) fn open_verified_regular_file_checked(
+    path: &Path,
+    expected_identity: Option<FileIdentity>,
+    policy: RegularFileOpenPolicy,
+) -> Result<OpenRegularFileOutcome, PluginError> {
+    let link_metadata =
+        fs::symlink_metadata(path).map_err(|error| map_open_io_error(error, policy))?;
+    if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.is_file() {
+        return Err(policy.rejection_error());
+    }
+    let link_identity = FileIdentity::from_metadata(&link_metadata);
+    if expected_identity.is_some_and(|expected| expected != link_identity) {
+        return Ok(OpenRegularFileOutcome::IdentityChanged);
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+        options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(windows)]
+    options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+
+    let file = options
+        .open(path)
+        .map_err(|error| map_open_io_error(error, policy))?;
+    let open_metadata = file
+        .metadata()
+        .map_err(|error| map_open_io_error(error, policy))?;
+    if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
+        return Err(policy.rejection_error());
+    }
+    let open_identity = FileIdentity::from_metadata(&open_metadata);
+    if open_identity != link_identity
+        || expected_identity.is_some_and(|expected| expected != open_identity)
+    {
+        return Ok(OpenRegularFileOutcome::IdentityChanged);
+    }
+    Ok(OpenRegularFileOutcome::Opened(
+        file,
+        open_metadata,
+        open_identity,
+    ))
+}
+
+/// Verifies `bytes` against `integrity` in constant time when pinning is enforced.
+pub(crate) fn verify_pinned_bytes(
+    bytes: &[u8],
+    integrity: AssetIntegrityCheck,
+) -> Result<(), PluginError> {
+    let AssetIntegrityCheck::Pinned { expected, origin } = integrity else {
+        return Ok(());
+    };
+    let Some(expected_file) = expected else {
+        return Err(integrity_mismatch_error(origin));
+    };
+    if !expected_file.matches_bytes(bytes) {
+        return Err(integrity_mismatch_error(origin));
+    }
+    Ok(())
+}
+
+/// Verifies an existing file's `actual_size` against `max_bytes` and `integrity` before reading
+/// bytes, preserving [`PluginError::AssetTooLarge`] when the genuine file exceeds `max_bytes`
+/// while failing closed with an integrity error on tampered sizes or post-verification dropped files.
+pub(crate) fn verify_pinned_size_for_read(
+    actual_size: u64,
+    max_bytes: usize,
+    integrity: AssetIntegrityCheck,
+) -> Result<(), PluginError> {
+    match integrity {
+        AssetIntegrityCheck::Pinned {
+            expected: None,
+            origin,
+        } => Err(integrity_mismatch_error(origin)),
+        AssetIntegrityCheck::Pinned {
+            expected: Some(expected_file),
+            origin,
+        } => {
+            let pinned_length = usize::try_from(expected_file.byte_len).unwrap_or(usize::MAX);
+            if pinned_length > max_bytes {
+                return Err(PluginError::AssetTooLarge {
+                    length: pinned_length,
+                    max_length: max_bytes,
+                });
+            }
+            if actual_size != expected_file.byte_len {
+                return Err(integrity_mismatch_error(origin));
+            }
+            Ok(())
+        }
+        AssetIntegrityCheck::Unpinned => {
+            let measured_length = usize::try_from(actual_size).unwrap_or(usize::MAX);
+            if measured_length > max_bytes {
+                return Err(PluginError::AssetTooLarge {
+                    length: measured_length,
+                    max_length: max_bytes,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Returns true when `error` indicates `open` rejected a symbolic link via `O_NOFOLLOW`.
+fn is_symlink_open_error(error: &IoError) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        error.raw_os_error() == Some(UNIX_ERRNO_ELOOP)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Maps low-level open/stat I/O errors to the appropriate domain error for `policy`.
+fn map_open_io_error(error: IoError, policy: RegularFileOpenPolicy) -> PluginError {
+    if error.kind() == ErrorKind::NotFound && policy == RegularFileOpenPolicy::DirectoryAsset {
+        return PluginError::AssetNotFound;
+    }
+    if is_symlink_open_error(&error) {
+        return policy.rejection_error();
+    }
+    PluginError::Io(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn file_identity_distinguishes_distinct_regular_files_and_matches_same_file() {
+        let sequence = TEST_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-safe-fs-identity-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp root");
+
+        let first_path = root.join("first.bin");
+        let second_path = root.join("second.bin");
+        fs::write(&first_path, b"short").expect("write first file");
+        fs::write(&second_path, b"longer-distinct-payload").expect("write second file");
+
+        let first_link_meta = fs::symlink_metadata(&first_path).expect("first link metadata");
+        let second_link_meta = fs::symlink_metadata(&second_path).expect("second link metadata");
+        let first_identity = FileIdentity::from_metadata(&first_link_meta);
+        let second_identity = FileIdentity::from_metadata(&second_link_meta);
+        assert_ne!(
+            first_identity, second_identity,
+            "distinct regular files must produce distinct FileIdentity values"
+        );
+
+        let (_, _, open_identity) = open_verified_regular_file(
+            &first_path,
+            Some(first_identity),
+            RegularFileOpenPolicy::DirectoryAsset,
+        )
+        .expect("opening first file with matching FileIdentity must succeed");
+        assert_eq!(open_identity, first_identity);
+
+        let mismatched = open_verified_regular_file(
+            &first_path,
+            Some(second_identity),
+            RegularFileOpenPolicy::DirectoryAsset,
+        );
+        assert!(
+            matches!(mismatched, Err(PluginError::InvalidRelativePath)),
+            "opening first file with second file's FileIdentity must fail closed"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

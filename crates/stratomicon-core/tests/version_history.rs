@@ -25,7 +25,7 @@ mod tests {
         AppendBlockRequest, ArgumentToken, BeginChangeGroupRequest, BlockMember, ConfigScope,
         ConfigValue, CoreApi, CoreError, CreateEntityRequest, EntityFilter, FieldNode,
         HistoryDocumentTarget, HistoryListRequest, HistoryOrigin, HistoryRestoreRequest,
-        MutationSource, NewBlockInput, OpenedVaultFile,
+        IndexHealthStatus, MutationSource, NewBlockInput, OpenedVaultFile, RawNomSaveResult,
     };
 
     use super::common::{core_with_app_plugins, unique_temp_vault};
@@ -719,5 +719,762 @@ mod tests {
                 .any(|entry| entry.text.contains("history.capture_failed")),
             "history failure must be logged cleanly in LogStore"
         );
+    }
+
+    #[test]
+    fn purge_vault_history_recovers_corrupt_manifest_without_leaking_orphan_blobs() {
+        let (vault, mut core) = open_test_core("corrupt-manifest-recovery");
+
+        let created = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: None,
+                title: "Recoverable".to_owned(),
+            })
+            .expect("create entity");
+        let entity_id = created.file.entity.id.clone();
+
+        let step_one = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("First edit"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_id.clone(),
+                expected_revision: created.revision,
+            })
+            .expect("append step one");
+        assert_eq!(count_blob_files(vault.root()), 1);
+
+        // Corrupt manifest.json as a regular file.
+        let manifest_path = vault
+            .root()
+            .join(".stratomicon")
+            .join("history")
+            .join("manifest.json");
+        fs::write(&manifest_path, "{corrupt").expect("corrupt manifest");
+
+        // Subsequent edit succeeds (fault isolation) without leaking a second orphan blob.
+        let step_two = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("Second edit during corrupt manifest"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_id.clone(),
+                expected_revision: step_one.revision,
+            })
+            .expect("mutation must succeed while history manifest is corrupt");
+        assert_eq!(
+            count_blob_files(vault.root()),
+            1,
+            "failed history capture on corrupt manifest must not leak a new orphan blob"
+        );
+
+        // purge_vault_history wipes the corrupt manifest and existing blobs cleanly.
+        let purged = core
+            .purge_vault_history()
+            .expect("purge_vault_history must recover from corrupt manifest");
+        assert_eq!(purged.deleted_blobs, 1);
+        assert_eq!(purged.deleted_entries, 0);
+        assert!(!vault.root().join(".stratomicon").join("history").exists());
+
+        // Subsequent edits resume capturing history normally.
+        let _ = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("Third edit after recovery"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_id.clone(),
+                expected_revision: step_two.revision,
+            })
+            .expect("append after recovery");
+        let listed = core
+            .list_document_history(&HistoryListRequest {
+                entity_id: Some(entity_id),
+                ..HistoryListRequest::default()
+            })
+            .expect("list history after recovery");
+        assert_eq!(listed.total_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_vault_rejects_symlinked_dot_stratomicon_without_touching_external_history() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempVaultGuard::new("external-history-target");
+        let mut outside_core = core_with_app_plugins();
+        let _ = outside_core
+            .open_vault(outside.path_str(), false)
+            .expect("open outside vault");
+        let created = outside_core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: None,
+                title: "ExternalSecret".to_owned(),
+            })
+            .expect("create external entity");
+        let _ = outside_core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("External change"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: created.file.entity.id,
+                expected_revision: created.revision,
+            })
+            .expect("seed external history");
+        assert_eq!(count_blob_files(outside.root()), 1);
+
+        let malicious_vault = TempVaultGuard::new("vault-with-symlink-metadata");
+        symlink(
+            outside.root().join(".stratomicon"),
+            malicious_vault.root().join(".stratomicon"),
+        )
+        .expect("symlink .stratomicon");
+
+        let mut core = core_with_app_plugins();
+        let open_result = core.open_vault(malicious_vault.path_str(), false);
+        assert!(
+            matches!(
+                open_result,
+                Err(CoreError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "open_vault must reject symlinked .stratomicon directory"
+        );
+        assert_eq!(
+            count_blob_files(outside.root()),
+            1,
+            "external history blobs must remain untouched"
+        );
+    }
+
+    #[test]
+    fn restore_document_version_rejects_duplicate_entity_id_and_returns_none_entity_id_for_invalid_nom(
+    ) {
+        let (vault, mut core) = open_test_core("restore-duplicate-id");
+
+        let entity_a = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/a.nom".to_owned()),
+                title: "a".to_owned(),
+            })
+            .expect("create notes/a.nom");
+        let entity_b = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/b.nom".to_owned()),
+                title: "b".to_owned(),
+            })
+            .expect("create notes/b.nom");
+        let raw_b = entity_b.raw_nom.clone();
+
+        // Save duplicate ID into notes/a.nom (syntax-tolerant raw save returns Invalid).
+        let duplicate_save = core
+            .save_raw_nom_file("notes/a.nom", &raw_b, &entity_a.revision)
+            .expect("raw save duplicate id");
+        let rev_a2 = match duplicate_save {
+            RawNomSaveResult::Invalid {
+                diagnostic,
+                revision,
+                ..
+            } => {
+                assert_eq!(diagnostic.code, "duplicate_entity_id");
+                Some(revision)
+            }
+            RawNomSaveResult::Valid { .. } => None,
+        }
+        .expect("expected Invalid duplicate_entity_id save");
+
+        // Now save a fresh unique entity E3 at notes/a.nom, capturing raw_b in history.
+        let raw_e3 =
+            "NOM 1.0.0\n\ndocument 3uNiQuE003 2026-12-06T00:00:05Z {\n    doc_spec 0.1.0\n}\n";
+        let valid_save = core
+            .save_raw_nom_file("notes/a.nom", raw_e3, &rev_a2)
+            .expect("raw save valid E3");
+        let rev_a3 = match valid_save {
+            RawNomSaveResult::Valid { detail } => Some(detail.revision),
+            RawNomSaveResult::Invalid { .. } => None,
+        }
+        .expect("expected Valid save for E3");
+
+        let listed = core
+            .list_document_history(&HistoryListRequest {
+                change_group_id: None,
+                entity_id: None,
+                limit: Some(10),
+                relative_path: Some("notes/a.nom".to_owned()),
+            })
+            .expect("list history for notes/a.nom");
+        let duplicate_entry = listed
+            .entries
+            .iter()
+            .find(|entry| entry.previous_revision == rev_a2)
+            .expect("snapshot containing duplicate raw_b");
+
+        let restore_dup = core.restore_document_version(&HistoryRestoreRequest {
+            entry_id: duplicate_entry.entry_id.clone(),
+            expected_revision: Some(rev_a3.clone()),
+        });
+        assert!(
+            matches!(restore_dup, Err(CoreError::DuplicateEntityId)),
+            "restoring a snapshot whose entity ID collides with another live entity must return DuplicateEntityId, got {restore_dup:?}"
+        );
+        assert_eq!(
+            core.get_entity("3uNiQuE003")
+                .expect("live entity E3 must remain indexed")
+                .relative_path,
+            "notes/a.nom"
+        );
+        assert!(fs::read_to_string(vault.root().join("notes/a.nom"))
+            .expect("read a.nom")
+            .contains("3uNiQuE003"));
+
+        // Genuinely syntax-invalid .nom snapshot must restore with entity_id == None.
+        let broken_save = core
+            .save_raw_nom_file("notes/a.nom", "BROKEN SYNTAX\n", &rev_a3)
+            .expect("save broken nom");
+        let rev_broken = match broken_save {
+            RawNomSaveResult::Invalid { revision, .. } => Some(revision),
+            RawNomSaveResult::Valid { .. } => None,
+        }
+        .expect("expected Invalid broken save");
+        let fixed_save = core
+            .save_raw_nom_file("notes/a.nom", raw_e3, &rev_broken)
+            .expect("save fixed E3");
+        let rev_fixed = match fixed_save {
+            RawNomSaveResult::Valid { detail } => Some(detail.revision),
+            RawNomSaveResult::Invalid { .. } => None,
+        }
+        .expect("expected Valid fixed save");
+        let listed_after_broken = core
+            .list_document_history(&HistoryListRequest {
+                change_group_id: None,
+                entity_id: None,
+                limit: Some(10),
+                relative_path: Some("notes/a.nom".to_owned()),
+            })
+            .expect("list history after broken");
+        let broken_entry = listed_after_broken
+            .entries
+            .iter()
+            .find(|entry| entry.previous_revision == rev_broken)
+            .expect("snapshot containing broken nom");
+
+        let restored_invalid = core
+            .restore_document_version(&HistoryRestoreRequest {
+                entry_id: broken_entry.entry_id.clone(),
+                expected_revision: Some(rev_fixed),
+            })
+            .expect("restoring syntax-invalid snapshot must succeed");
+        assert_eq!(
+            restored_invalid.entity_id, None,
+            "restoring syntax-invalid .nom must report entity_id = None"
+        );
+        assert!(matches!(
+            core.get_entity("3uNiQuE003"),
+            Err(CoreError::EntityNotFound)
+        ));
+    }
+
+    #[test]
+    fn restore_document_version_propagates_index_degraded_without_recreating_stale_pre_move_path() {
+        let (vault, mut core) = open_test_core("restore-degraded-moved");
+
+        let created = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/old.nom".to_owned()),
+                title: "old".to_owned(),
+            })
+            .expect("create old.nom");
+        let entity_id = created.file.entity.id.clone();
+
+        let _ = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("Second revision"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_id.clone(),
+                expected_revision: created.revision,
+            })
+            .expect("append block to capture history");
+
+        let history = core
+            .list_document_history(&HistoryListRequest {
+                change_group_id: None,
+                entity_id: Some(entity_id.clone()),
+                limit: Some(10),
+                relative_path: None,
+            })
+            .expect("list history");
+        let entry_id = history.entries[0].entry_id.clone();
+
+        let _ = core
+            .move_entity(&entity_id, "notes/new.nom", None)
+            .expect("move entity to new path");
+        assert!(!vault.root().join("notes/old.nom").exists());
+        assert!(vault.root().join("notes/new.nom").is_file());
+
+        // Close vault and block index.sqlite3 with a directory so reopen enters Degraded deterministically.
+        let _ = core.close_vault();
+        let db_path = vault.root().join(".stratomicon").join("index.sqlite3");
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
+        fs::create_dir_all(db_path.join("blocker")).expect("create sqlite blocker dir");
+
+        let mut degraded_core = core_with_app_plugins();
+        let snapshot = degraded_core
+            .open_vault(vault.path_str(), false)
+            .expect("open in degraded mode");
+        assert_eq!(snapshot.index_health.status, IndexHealthStatus::Degraded);
+
+        let restore_result = degraded_core.restore_document_version(&HistoryRestoreRequest {
+            entry_id,
+            expected_revision: None,
+        });
+        assert!(
+            matches!(restore_result, Err(CoreError::IndexDegraded)),
+            "entity history restore in Degraded mode must return IndexDegraded, got {restore_result:?}"
+        );
+        assert!(
+            !vault.root().join("notes/old.nom").exists(),
+            "degraded restore must not recreate duplicate entity at stale pre-move path"
+        );
+    }
+
+    #[test]
+    fn purge_document_history_by_entity_id_preserves_other_entity_history_at_reused_path() {
+        let (_vault, mut core) = open_test_core("purge-reused-path");
+
+        // 1. Create and edit entity E1 at notes/shared.nom -> captures H1 (entity_id=E1, path="notes/shared.nom").
+        let entity_one = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/shared.nom".to_owned()),
+                title: "shared".to_owned(),
+            })
+            .expect("create E1");
+        let entity_one_v2 = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("E1 edit"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_one.file.entity.id.clone(),
+                expected_revision: entity_one.revision,
+            })
+            .expect("edit E1");
+
+        // 2. Move E1 to archive/e1.nom so notes/shared.nom can be reused by E2.
+        let _ = core
+            .move_entity(
+                &entity_one.file.entity.id,
+                "archive/e1.nom",
+                Some(&entity_one_v2.revision),
+            )
+            .expect("move E1");
+
+        // 3. Create and edit distinct entity E2 at notes/shared.nom -> captures H2 (entity_id=E2, path="notes/shared.nom").
+        let entity_two = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/shared.nom".to_owned()),
+                title: "shared".to_owned(),
+            })
+            .expect("create E2");
+        let _ = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("E2 edit"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_two.file.entity.id.clone(),
+                expected_revision: entity_two.revision,
+            })
+            .expect("edit E2");
+
+        // Listing by both entity_id=E2 and relative_path="notes/shared.nom" must NOT leak E1's snapshot.
+        let listed_two = core
+            .list_document_history(&HistoryListRequest {
+                entity_id: Some(entity_two.file.entity.id.clone()),
+                relative_path: Some("notes/shared.nom".to_owned()),
+                ..HistoryListRequest::default()
+            })
+            .expect("list E2 by entity_id and path");
+        assert_eq!(
+            listed_two.total_count, 1,
+            "listing E2 by entity_id+path must not include E1's snapshot at reused path"
+        );
+        assert_eq!(
+            listed_two.entries[0].entity_id.as_deref(),
+            Some(entity_two.file.entity.id.as_str())
+        );
+
+        // 4. Purge ONLY E2 by entity_id -> E1's snapshot and blob must remain intact.
+        let purged = core
+            .purge_document_history(&HistoryDocumentTarget {
+                entity_id: Some(entity_two.file.entity.id.clone()),
+                relative_path: None,
+            })
+            .expect("purge E2 history");
+        assert_eq!(
+            purged.deleted_entries, 1,
+            "purging E2 must only delete E2's snapshot, not E1's snapshot at reused path"
+        );
+        let entity_one_history = core
+            .list_document_history(&HistoryListRequest {
+                entity_id: Some(entity_one.file.entity.id.clone()),
+                ..HistoryListRequest::default()
+            })
+            .expect("list E1 history after E2 purge");
+        assert_eq!(
+            entity_one_history.total_count, 1,
+            "E1 history entry must survive purging E2 at reused path"
+        );
+        let snapshot_one = core
+            .get_history_snapshot(&entity_one_history.entries[0].entry_id)
+            .expect("E1 snapshot blob must still be readable");
+        assert_eq!(
+            snapshot_one.entry.entity_id.as_deref(),
+            Some(entity_one.file.entity.id.as_str())
+        );
+
+        // 5. Same invariant when E3 was deleted (leaving a deletion-recovery snapshot at notes/deleted.nom)
+        //    and E4 reuses notes/deleted.nom before E4's history is purged.
+        let entity_three = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/deleted.nom".to_owned()),
+                title: "deleted".to_owned(),
+            })
+            .expect("create E3");
+        let _ = core
+            .delete_entity(&entity_three.file.entity.id, Some(&entity_three.revision))
+            .expect("delete E3");
+        let entity_four = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/deleted.nom".to_owned()),
+                title: "deleted".to_owned(),
+            })
+            .expect("create E4");
+        let _ = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("E4 edit"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_four.file.entity.id.clone(),
+                expected_revision: entity_four.revision,
+            })
+            .expect("edit E4");
+
+        let purged_four = core
+            .purge_document_history(&HistoryDocumentTarget {
+                entity_id: Some(entity_four.file.entity.id),
+                relative_path: None,
+            })
+            .expect("purge E4 history");
+        assert_eq!(purged_four.deleted_entries, 1);
+        let entity_three_history = core
+            .list_document_history(&HistoryListRequest {
+                entity_id: Some(entity_three.file.entity.id),
+                ..HistoryListRequest::default()
+            })
+            .expect("list E3 recovery history");
+        assert_eq!(
+            entity_three_history.total_count, 1,
+            "deleted E3 recovery snapshot must survive purging E4 at reused path"
+        );
+    }
+
+    #[test]
+    fn restore_valid_nom_snapshot_with_none_metadata_entity_id_rejects_index_degraded() {
+        let (vault, mut core) = open_test_core("restore-degraded-none-entity-id");
+        let created = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/old.nom".to_owned()),
+                title: "old".to_owned(),
+            })
+            .expect("create notes/old.nom");
+        let entity_id = created.file.entity.id.clone();
+        let _ = core.close_vault();
+
+        // Force Degraded mode by blocking index.sqlite3 with a directory.
+        let database_path = vault.root().join(".stratomicon").join("index.sqlite3");
+        let _ = fs::remove_file(&database_path);
+        let _ = fs::remove_file(database_path.with_extension("sqlite3-wal"));
+        let _ = fs::remove_file(database_path.with_extension("sqlite3-shm"));
+        fs::create_dir_all(database_path.join("blocker")).expect("create sqlite blocker dir");
+
+        let mut degraded = core_with_app_plugins();
+        let snapshot = degraded
+            .open_vault(vault.path_str(), false)
+            .expect("open degraded");
+        assert_eq!(snapshot.index_health.status, IndexHealthStatus::Degraded);
+
+        // 1. Raw invalid save while Degraded followed by move while Degraded.
+        let broken = degraded
+            .save_raw_nom_file("notes/old.nom", "BROKEN\n", &created.revision)
+            .expect("save broken while degraded");
+        let revision_broken = match broken {
+            RawNomSaveResult::Invalid { revision, .. } => Some(revision),
+            RawNomSaveResult::Valid { .. } => None,
+        }
+        .expect("expected Invalid raw save");
+        let _ = degraded
+            .save_raw_nom_file("notes/old.nom", &created.raw_nom, &revision_broken)
+            .expect("restore valid raw while degraded");
+
+        // Also capture a snapshot via delete_vault_file while Degraded (which stores entity_id = None),
+        // then recreate at notes/new.nom.
+        let _ = degraded
+            .move_vault_file("notes/old.nom", "notes/new.nom", None)
+            .expect("move file while degraded");
+        assert!(!vault.root().join("notes/old.nom").exists());
+        assert!(vault.root().join("notes/new.nom").is_file());
+
+        let listed = degraded
+            .list_document_history(&HistoryListRequest {
+                change_group_id: None,
+                entity_id: None,
+                limit: Some(10),
+                relative_path: Some("notes/old.nom".to_owned()),
+            })
+            .expect("list history");
+        let captured_entry = listed
+            .entries
+            .iter()
+            .find(|entry| entry.previous_revision == created.revision)
+            .expect("captured valid E1 snapshot");
+
+        let result = degraded.restore_document_version(&HistoryRestoreRequest {
+            entry_id: captured_entry.entry_id.clone(),
+            expected_revision: None,
+        });
+        assert!(
+            matches!(result, Err(CoreError::IndexDegraded)),
+            "valid .nom restore in Degraded mode must return IndexDegraded, got {result:?}"
+        );
+        assert!(
+            !vault.root().join("notes/old.nom").exists(),
+            "must not recreate duplicate entity at stale pre-move path"
+        );
+
+        // 2. Also verify a snapshot whose persisted metadata truly has entity_id == None
+        //    (captured via delete_vault_file while Degraded): must reject IndexDegraded while degraded
+        //    and restore at the live moved path after repair.
+        let _ = degraded
+            .delete_vault_file("notes/new.nom", None)
+            .expect("delete notes/new.nom while degraded");
+        let deleted_list = degraded
+            .list_document_history(&HistoryListRequest {
+                change_group_id: None,
+                entity_id: None,
+                limit: Some(10),
+                relative_path: Some("notes/new.nom".to_owned()),
+            })
+            .expect("list deleted history");
+        let none_id_entry = deleted_list
+            .entries
+            .iter()
+            .find(|entry| entry.entity_id.is_none() && entry.previous_revision == created.revision)
+            .expect("delete_vault_file in degraded mode captures entity_id = None");
+        let moved_raw = format!(
+            "NOM 1.0.0\n\ndocument {entity_id} 2026-12-06T00:00:09Z {{\n    doc_spec 0.1.0\n}}\n"
+        );
+        fs::write(vault.root().join("notes/final.nom"), &moved_raw).expect("write notes/final.nom");
+
+        let degraded_none_restore = degraded.restore_document_version(&HistoryRestoreRequest {
+            entry_id: none_id_entry.entry_id.clone(),
+            expected_revision: None,
+        });
+        assert!(
+            matches!(degraded_none_restore, Err(CoreError::IndexDegraded)),
+            "valid .nom snapshot with metadata entity_id == None must return IndexDegraded, got {degraded_none_restore:?}"
+        );
+        assert!(!vault.root().join("notes/new.nom").exists());
+
+        // Repair index -> restoring none_id_entry must target live moved path notes/final.nom.
+        fs::remove_dir_all(&database_path).expect("remove sqlite blocker");
+        let _ = degraded.repair_index(true).expect("repair index");
+        let final_entity = degraded
+            .get_entity(&entity_id)
+            .expect("get entity at final path");
+        assert_eq!(final_entity.relative_path, "notes/final.nom");
+        let restored_at_live = degraded
+            .restore_document_version(&HistoryRestoreRequest {
+                entry_id: none_id_entry.entry_id.clone(),
+                expected_revision: Some(final_entity.revision),
+            })
+            .expect("restore none-entity-id snapshot onto live moved path");
+        assert_eq!(restored_at_live.relative_path, "notes/final.nom");
+        assert!(!vault.root().join("notes/new.nom").exists());
+    }
+
+    #[test]
+    fn restore_document_version_does_not_overwrite_unrelated_live_entity_from_unindexed_duplicate_snapshot(
+    ) {
+        let (_vault, mut core) = open_test_core("history-duplicate-hijack");
+
+        // 1. Create live indexed document notes/b.nom (entity E_b, v1).
+        let entity_b_v1 = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/b.nom".to_owned()),
+                title: "b".to_owned(),
+            })
+            .expect("create notes/b.nom");
+        let entity_b_id = entity_b_v1.file.entity.id.clone();
+        let raw_b_v1 = entity_b_v1.raw_nom.clone();
+        let revision_b_v1 = entity_b_v1.revision.clone();
+
+        // 2. Create notes/a.nom, overwrite it with duplicate raw_b_v1 (unindexed), then overwrite
+        //    notes/a.nom with invalid syntax so HistoryStore records a snapshot for notes/a.nom
+        //    with entity_id == None and bytes == raw_b_v1.
+        let entity_a = core
+            .create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: doc_spec_fields(),
+                relative_path: Some("notes/a.nom".to_owned()),
+                title: "a".to_owned(),
+            })
+            .expect("create notes/a.nom");
+        let duplicate_save_first = core
+            .save_raw_nom_file("notes/a.nom", &raw_b_v1, &entity_a.revision)
+            .expect("save duplicate raw_b_v1 at notes/a.nom");
+        let revision_a_duplicate_first = match duplicate_save_first {
+            RawNomSaveResult::Invalid { revision, .. } => Some(revision),
+            RawNomSaveResult::Valid { .. } => None,
+        }
+        .expect("expected Invalid duplicate_entity_id");
+
+        let broken_save = core
+            .save_raw_nom_file(
+                "notes/a.nom",
+                "BROKEN SYNTAX\n",
+                &revision_a_duplicate_first,
+            )
+            .expect("save broken syntax at notes/a.nom");
+        let revision_a_broken = match broken_save {
+            RawNomSaveResult::Invalid { revision, .. } => Some(revision),
+            RawNomSaveResult::Valid { .. } => None,
+        }
+        .expect("expected Invalid broken syntax");
+
+        let listed = core
+            .list_document_history(&HistoryListRequest {
+                change_group_id: None,
+                entity_id: None,
+                limit: Some(10),
+                relative_path: Some("notes/a.nom".to_owned()),
+            })
+            .expect("list history for notes/a.nom");
+        let duplicate_snapshot = listed
+            .entries
+            .iter()
+            .find(|entry| entry.previous_revision == revision_b_v1 && entry.entity_id.is_none())
+            .expect("duplicate snapshot at notes/a.nom has entity_id == None")
+            .clone();
+
+        // 3. Advance notes/b.nom (E_b) to v2 with new content.
+        let entity_b_v2 = core
+            .append_block(&AppendBlockRequest {
+                block: new_text_block("Important B v2"),
+                change_group_id: None,
+                dry_run: false,
+                entity_id: entity_b_id.clone(),
+                expected_revision: revision_b_v1,
+            })
+            .expect("update notes/b.nom to v2");
+        let revision_b_v2 = entity_b_v2.revision.clone();
+
+        // 3b. While notes/a.nom holds BROKEN SYNTAX, restoring duplicate_snapshot with notes/a.nom's
+        //     revision must reject with DuplicateEntityId (never leak notes/b.nom in RevisionConflict).
+        let broken_restore = core.restore_document_version(&HistoryRestoreRequest {
+            entry_id: duplicate_snapshot.entry_id.clone(),
+            expected_revision: Some(revision_a_broken.clone()),
+        });
+        assert!(
+            matches!(broken_restore, Err(CoreError::DuplicateEntityId)),
+            "expected DuplicateEntityId while notes/a.nom holds broken syntax, got {broken_restore:?}"
+        );
+
+        // 4. Write notes/b.nom's v2 text into notes/a.nom so notes/a.nom is a live file at rev_b2.
+        let entity_b_v2_detail = core
+            .get_entity(&entity_b_id)
+            .expect("read notes/b.nom v2 raw_nom");
+        let duplicate_save_second = core
+            .save_raw_nom_file(
+                "notes/a.nom",
+                &entity_b_v2_detail.raw_nom,
+                &revision_a_broken,
+            )
+            .expect("save duplicate raw_b_v2 at notes/a.nom");
+        let revision_a_duplicate_second = match duplicate_save_second {
+            RawNomSaveResult::Invalid { revision, .. } => Some(revision),
+            RawNomSaveResult::Valid { .. } => None,
+        }
+        .expect("expected Invalid duplicate_entity_id");
+        assert_eq!(revision_a_duplicate_second, revision_b_v2);
+
+        // 5. Restoring notes/a.nom's duplicate snapshot with notes/a.nom's live revision MUST reject
+        //    with DuplicateEntityId and MUST NOT overwrite notes/b.nom.
+        let result = core.restore_document_version(&HistoryRestoreRequest {
+            entry_id: duplicate_snapshot.entry_id.clone(),
+            expected_revision: Some(revision_a_duplicate_second),
+        });
+        assert!(
+            matches!(result, Err(CoreError::DuplicateEntityId)),
+            "expected DuplicateEntityId, got {result:?}"
+        );
+        let live_b = core
+            .get_entity(&entity_b_id)
+            .expect("notes/b.nom still live");
+        assert!(
+            live_b.raw_nom.contains("Important B v2"),
+            "notes/b.nom v2 content was clobbered by notes/a.nom history restore: {}",
+            live_b.raw_nom
+        );
+
+        // 6. Deleting notes/a.nom and attempting to recreate it with expected_revision = None must
+        //    also return DuplicateEntityId instead of leaking notes/b.nom's path and revision.
+        let _ = core
+            .delete_vault_file("notes/a.nom", None)
+            .expect("delete notes/a.nom");
+        let recreate_result = core.restore_document_version(&HistoryRestoreRequest {
+            entry_id: duplicate_snapshot.entry_id,
+            expected_revision: None,
+        });
+        assert!(
+            matches!(recreate_result, Err(CoreError::DuplicateEntityId)),
+            "expected DuplicateEntityId on deleted duplicate recreate, got {recreate_result:?}"
+        );
+        let live_b_after = core
+            .get_entity(&entity_b_id)
+            .expect("notes/b.nom still live after recreate attempt");
+        assert!(live_b_after.raw_nom.contains("Important B v2"));
     }
 }

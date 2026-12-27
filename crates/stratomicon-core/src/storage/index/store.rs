@@ -3,8 +3,10 @@
 
 //! Low-level `SQLite` v6 index connection and transaction layer ([`VaultIndex`]).
 
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::io::{Error as IoError, ErrorKind};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use stratomicon_library::nom_base::FileNode;
@@ -12,7 +14,7 @@ use stratomicon_library::rewrite_relative_path_prefix;
 use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 
 use crate::error::CoreError;
-use crate::fs_util::FileStatSignature;
+use crate::fs_util::{is_symlink_or_reparse_point, open_regular_file_nofollow, FileStatSignature};
 use crate::index_health::IndexHealthStatus;
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
@@ -23,15 +25,15 @@ use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::{
     attach_fields_to_summaries, build_count_entities_query, build_list_entities_query,
     collect_rows, folder_prefix_bounds, map_backlink_row, map_entity_summary_row,
-    map_outgoing_link_row, query_count, query_directive_counts,
+    map_outgoing_link_row, query_count, query_directive_counts, validate_entity_filter,
 };
 use super::query_engine_exec::execute_vault_query_on_connection;
 use super::schema::{
-    encode_offset_cursor, register_unicode_lower_function, resolve_pagination_offset,
-    wrap_sqlite_error, EntityFilter, EntityPage, EntityPathMetadata, InsertStatements,
-    ReadSnapshotGuard, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_READ_ONLY_PRAGMAS_SQL, INDEX_RESET_SQL,
-    INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL, MAX_SEARCH_RESULTS,
-    MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
+    encode_offset_cursor, ensure_safe_internal_metadata_dir, register_unicode_lower_function,
+    resolve_pagination_offset, wrap_sqlite_error, EntityFilter, EntityPage, EntityPathMetadata,
+    InsertStatements, ReadSnapshotGuard, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_READ_ONLY_PRAGMAS_SQL,
+    INDEX_RESET_SQL, INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL,
+    MAX_SEARCH_RESULTS, MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
 };
 use super::sync::{
     rebuild_connection_from_vault_directory, rebuild_staging_bulk_from_vault_directory,
@@ -52,9 +54,10 @@ impl ReadOnlyVaultIndex {
     /// Returns [`CoreError::IndexFailure`] when the database file cannot be opened read-only or
     /// read-only pragmas fail.
     pub(crate) fn open(database_path: &Path) -> Result<Self, CoreError> {
+        let resolved_path = prepare_safe_sqlite_open_path(database_path, false, true)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection =
-            Connection::open_with_flags(database_path, flags).map_err(wrap_sqlite_error)?;
+            Connection::open_with_flags(&resolved_path, flags).map_err(wrap_sqlite_error)?;
         connection
             .execute_batch(INDEX_READ_ONLY_PRAGMAS_SQL)
             .map_err(wrap_sqlite_error)?;
@@ -144,7 +147,8 @@ impl ReadOnlyVaultIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidIdentifier`] or [`CoreError::IndexFailure`].
+    /// Returns [`CoreError::InvalidIdentifier`], [`CoreError::InvalidQuery`], or
+    /// [`CoreError::IndexFailure`].
     pub(crate) fn list_entities(
         &self,
         filter: &EntityFilter,
@@ -156,7 +160,8 @@ impl ReadOnlyVaultIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidIdentifier`] or [`CoreError::IndexFailure`].
+    /// Returns [`CoreError::InvalidIdentifier`], [`CoreError::InvalidQuery`], or
+    /// [`CoreError::IndexFailure`].
     pub(crate) fn list_entities_page(
         &self,
         filter: &EntityFilter,
@@ -194,6 +199,13 @@ impl ReadOnlyVaultIndex {
     }
 }
 
+/// Optional validation reuse and case-aliased replacement eviction for single-entity upserts.
+#[derive(Clone, Copy, Default)]
+pub(super) struct EntityUpsertOptions<'a> {
+    pub(super) replaced_entity_id: Option<&'a str>,
+    pub(super) validation: Option<&'a ValidationReport>,
+}
+
 /// Manages the local disposable `SQLite` cache for a single Stratomicon vault.
 pub struct VaultIndex {
     connection: Connection,
@@ -206,10 +218,12 @@ impl VaultIndex {
     ///
     /// Returns [`CoreError`] when the parent directory or `SQLite` schema cannot be initialized.
     pub fn open(database_path: &Path) -> Result<Self, CoreError> {
-        if let Some(parent_directory) = database_path.parent() {
-            fs::create_dir_all(parent_directory)?;
-        }
-        let connection = Connection::open(database_path).map_err(wrap_sqlite_error)?;
+        let resolved_path = prepare_safe_sqlite_open_path(database_path, true, false)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection =
+            Connection::open_with_flags(&resolved_path, flags).map_err(wrap_sqlite_error)?;
         connection
             .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
             .map_err(wrap_sqlite_error)?;
@@ -225,10 +239,12 @@ impl VaultIndex {
     ///
     /// Returns [`CoreError`] when the parent directory or `SQLite` tables cannot be initialized.
     pub(crate) fn open_staging_bulk(database_path: &Path) -> Result<Self, CoreError> {
-        if let Some(parent_directory) = database_path.parent() {
-            fs::create_dir_all(parent_directory)?;
-        }
-        let connection = Connection::open(database_path).map_err(wrap_sqlite_error)?;
+        let resolved_path = prepare_safe_sqlite_open_path(database_path, true, false)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection =
+            Connection::open_with_flags(&resolved_path, flags).map_err(wrap_sqlite_error)?;
         connection
             .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
             .map_err(wrap_sqlite_error)?;
@@ -372,6 +388,38 @@ impl VaultIndex {
         index_status: IndexHealthStatus,
     ) -> Result<QueryResult, CoreError> {
         execute_vault_query_on_connection(&self.connection, query, registry, index_status)
+    }
+
+    /// Lists all indexed `(entity_id, relative_path)` rows whose normalized path matches
+    /// `relative_path` case-insensitively using Unicode case folding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] or [`CoreError::InvalidRelativeNomPath`] on failure.
+    pub(crate) fn find_entities_by_path_case_insensitive(
+        &self,
+        relative_path: &str,
+    ) -> Result<Vec<(String, RelativeNomPath)>, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, relative_path
+                 FROM entities
+                 WHERE unicode_lower(relative_path) = unicode_lower(?1)
+                 ORDER BY relative_path ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params![relative_path], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(wrap_sqlite_error)?;
+        let raw_entries = collect_rows(rows)?;
+        let mut parsed = Vec::with_capacity(raw_entries.len());
+        for (entity_id, path_string) in raw_entries {
+            parsed.push((entity_id, RelativeNomPath::parse(&path_string)?));
+        }
+        Ok(parsed)
     }
 
     /// Looks up the stable entity ID associated with a normalized relative `.nom` path.
@@ -559,9 +607,11 @@ impl VaultIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidIdentifier`] on malformed pagination cursor or
+    /// Returns [`CoreError::InvalidIdentifier`] on malformed pagination cursor,
+    /// [`CoreError::InvalidQuery`] on invalid search query bounds or NUL bytes, or
     /// [`CoreError::IndexFailure`] if the `SQLite` query fails.
     pub fn list_entities(&self, filter: &EntityFilter) -> Result<Vec<EntitySummary>, CoreError> {
+        validate_entity_filter(filter)?;
         let effective_limit = filter
             .limit
             .unwrap_or(MAX_SEARCH_RESULTS)
@@ -589,9 +639,11 @@ impl VaultIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidIdentifier`] on malformed pagination cursor or
+    /// Returns [`CoreError::InvalidIdentifier`] on malformed pagination cursor,
+    /// [`CoreError::InvalidQuery`] on invalid search query bounds or NUL bytes, or
     /// [`CoreError::IndexFailure`] if the `SQLite` query fails.
     pub fn list_entities_page(&self, filter: &EntityFilter) -> Result<EntityPage, CoreError> {
+        validate_entity_filter(filter)?;
         let effective_limit = filter
             .limit
             .unwrap_or(MAX_SEARCH_RESULTS)
@@ -709,33 +761,6 @@ impl VaultIndex {
         collect_rows(rows)
     }
 
-    /// Lists `(entity_id, relative_path)` for all indexed `.nom` files nested under `folder_prefix`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::IndexFailure`] when reading indexed paths fails.
-    pub(crate) fn list_entity_paths_in_folder(
-        &self,
-        folder_prefix: &str,
-    ) -> Result<Vec<(String, String)>, CoreError> {
-        let (lower, upper) = folder_prefix_bounds(folder_prefix);
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, relative_path
-                 FROM entities
-                 WHERE relative_path >= ?1 AND relative_path < ?2
-                 ORDER BY relative_path ASC",
-            )
-            .map_err(wrap_sqlite_error)?;
-        let rows = statement
-            .query_map(params![lower, upper], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(wrap_sqlite_error)?;
-        collect_rows(rows)
-    }
-
     /// Plans and validates relative-path updates for all indexed `.nom` files nested under `old_folder`
     /// using an exact B-tree prefix range on `UNIQUE(relative_path)`.
     ///
@@ -822,55 +847,6 @@ impl VaultIndex {
             .map_err(wrap_sqlite_error)
     }
 
-    /// Updates an indexed entity's `relative_path`, `title_plain`, and file stat signature in place
-    /// without deleting and re-inserting its fields, blocks, or links.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to update the row.
-    pub(crate) fn update_entity_path(
-        &mut self,
-        entity_id: &str,
-        new_relative_path: &RelativeNomPath,
-        stat: FileStatSignature,
-    ) -> Result<(), CoreError> {
-        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
-        {
-            let mut statement = transaction
-                .prepare(
-                    "UPDATE entities
-                     SET relative_path = ?1, title_plain = ?2, file_mtime_ns = ?3, file_size_bytes = ?4
-                     WHERE id = ?5",
-                )
-                .map_err(wrap_sqlite_error)?;
-            statement
-                .execute(params![
-                    new_relative_path.as_str(),
-                    new_relative_path.title(),
-                    stat.mtime_ns,
-                    stat.size_bytes,
-                    entity_id
-                ])
-                .map_err(wrap_sqlite_error)?;
-            let mut fts_stmt = transaction
-                .prepare(
-                    "UPDATE entity_search_fts
-                     SET relative_path = ?1, title_plain = ?2
-                     WHERE rowid = (SELECT rowid FROM entities WHERE id = ?3)",
-                )
-                .map_err(wrap_sqlite_error)?;
-            fts_stmt
-                .execute(params![
-                    new_relative_path.as_str().to_lowercase(),
-                    new_relative_path.title().to_lowercase(),
-                    entity_id
-                ])
-                .map_err(wrap_sqlite_error)?;
-        }
-        transaction.commit().map_err(wrap_sqlite_error)?;
-        Ok(())
-    }
-
     /// Inserts or replaces a single entity, its fields, block tree, and extracted links atomically.
     ///
     /// # Errors
@@ -885,6 +861,53 @@ impl VaultIndex {
         revision: &str,
     ) -> Result<(), CoreError> {
         self.upsert_entity_with_validation(relative_path, file, registry, stat, revision, None)
+    }
+
+    /// Inserts or replaces a single entity atomically, optionally reusing a precomputed Layer 2
+    /// [`ValidationReport`] and evicting an additional replaced entity ID inside one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to update the rows.
+    pub(super) fn upsert_entity_with_options(
+        &mut self,
+        relative_path: &RelativeNomPath,
+        file: &FileNode,
+        registry: &CompiledRegistry,
+        stat: FileStatSignature,
+        revision: &str,
+        options: EntityUpsertOptions<'_>,
+    ) -> Result<(), CoreError> {
+        let prepared = prepare_entity_rows_with_validation(
+            relative_path,
+            file,
+            registry,
+            stat,
+            revision,
+            options.validation,
+        );
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+        {
+            let mut delete_statement = transaction
+                .prepare(
+                    "DELETE FROM entities
+                     WHERE id = ?1 OR relative_path = ?2 OR (?3 IS NOT NULL AND id = ?3)",
+                )
+                .map_err(wrap_sqlite_error)?;
+            delete_statement
+                .execute(params![
+                    prepared.id,
+                    prepared.relative_path,
+                    options.replaced_entity_id
+                ])
+                .map_err(wrap_sqlite_error)?;
+        }
+        {
+            let mut statements = InsertStatements::prepare(&transaction)?;
+            statements.insert_prepared(&prepared)?;
+        }
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        Ok(())
     }
 
     /// Inserts or replaces a single entity atomically, reusing an already-computed Layer 2
@@ -902,29 +925,17 @@ impl VaultIndex {
         revision: &str,
         validation: Option<&ValidationReport>,
     ) -> Result<(), CoreError> {
-        let prepared = prepare_entity_rows_with_validation(
+        self.upsert_entity_with_options(
             relative_path,
             file,
             registry,
             stat,
             revision,
-            validation,
-        );
-        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
-        {
-            let mut delete_statement = transaction
-                .prepare("DELETE FROM entities WHERE id = ?1 OR relative_path = ?2")
-                .map_err(wrap_sqlite_error)?;
-            delete_statement
-                .execute(params![prepared.id, prepared.relative_path])
-                .map_err(wrap_sqlite_error)?;
-        }
-        {
-            let mut statements = InsertStatements::prepare(&transaction)?;
-            statements.insert_prepared(&prepared)?;
-        }
-        transaction.commit().map_err(wrap_sqlite_error)?;
-        Ok(())
+            EntityUpsertOptions {
+                replaced_entity_id: None,
+                validation,
+            },
+        )
     }
 
     /// Checkpoints WAL frames into the main database file and switches back to `DELETE` journal mode
@@ -934,9 +945,26 @@ impl VaultIndex {
     ///
     /// Returns [`CoreError::IndexFailure`] when checkpointing or closing WAL mode fails.
     pub(crate) fn finalize_for_rename(self) -> Result<(), CoreError> {
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .map_err(wrap_sqlite_error)?;
+        if busy != 0 || (log_frames >= 0 && checkpointed_frames != log_frames) {
+            return Err(CoreError::IndexFailure(Box::new(IoError::other(
+                "SQLite WAL checkpoint was blocked before index rename.",
+            ))));
+        }
+        let journal_mode: String = self
+            .connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .map_err(wrap_sqlite_error)?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(CoreError::IndexFailure(Box::new(IoError::other(
+                "SQLite failed to switch out of WAL journal mode before index rename.",
+            ))));
+        }
         drop(self.connection);
         Ok(())
     }
@@ -971,6 +999,39 @@ pub(crate) fn is_structural_sqlite_error(error: &CoreError) -> bool {
     }
 }
 
+/// Validates that `database_path`, its parent directory, and its `-wal`/`-shm`/`-journal` sidecars
+/// are non-symlinked, non-reparse regular files (or absent when permitted) before invoking `SQLite`.
+pub(super) fn validate_sqlite_database_paths(
+    database_path: &Path,
+    allow_create_parent: bool,
+    require_existing_db: bool,
+) -> Result<(), CoreError> {
+    let parent_directory = database_path.parent().ok_or_else(|| {
+        CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "SQLite index path must have a parent directory.",
+        ))
+    })?;
+    ensure_safe_internal_metadata_dir(parent_directory, allow_create_parent)?;
+    if !allow_create_parent {
+        let parent_metadata = fs::symlink_metadata(parent_directory)?;
+        if is_symlink_or_reparse_point(&parent_metadata) || !parent_metadata.file_type().is_dir() {
+            return Err(CoreError::Io(IoError::new(
+                ErrorKind::InvalidInput,
+                "SQLite index parent directory must be a real non-symlink directory.",
+            )));
+        }
+    }
+
+    validate_sqlite_file_entry(database_path, require_existing_db)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = OsString::from(database_path.as_os_str());
+        sidecar.push(suffix);
+        validate_sqlite_file_entry(Path::new(&sidecar), false)?;
+    }
+    Ok(())
+}
+
 /// Upgrades or initializes the disposable `SQLite` schema to [`INDEX_SCHEMA_VERSION`].
 fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
     let user_version: i64 = connection
@@ -995,9 +1056,69 @@ fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates `database_path`, its parent directory, and its sidecars, then resolves the parent
+/// directory canonically so bundled `SQLite` (`-DSQLITE_USE_URI`) can never interpret a relative
+/// `file:` path as a URI.
+fn prepare_safe_sqlite_open_path(
+    database_path: &Path,
+    allow_create_parent: bool,
+    require_existing_db: bool,
+) -> Result<PathBuf, CoreError> {
+    validate_sqlite_database_paths(database_path, allow_create_parent, require_existing_db)?;
+    let parent_directory = database_path.parent().ok_or_else(|| {
+        CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "SQLite index path must have a parent directory.",
+        ))
+    })?;
+    let file_name = database_path.file_name().ok_or_else(|| {
+        CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "SQLite index path must end with a file name.",
+        ))
+    })?;
+    let canonical_parent = fs::canonicalize(parent_directory)?;
+    let resolved_path = canonical_parent.join(file_name);
+    if resolved_path
+        .as_os_str()
+        .to_str()
+        .is_some_and(|text| text.starts_with("file:"))
+    {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "SQLite index path must not resolve to a file: URI prefix.",
+        )));
+    }
+    Ok(resolved_path)
+}
+
+/// Verifies a single `SQLite` file or sidecar is a non-symlink regular file (or absent when allowed),
+/// probing existing files with no-follow/non-blocking open to reject FIFOs and TOCTOU symlink swaps.
+fn validate_sqlite_file_entry(path: &Path, require_exists: bool) -> Result<(), CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                return Err(CoreError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "SQLite index path must be a regular non-symlink file.",
+                )));
+            }
+            let _ = open_regular_file_nofollow(path)?;
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if require_exists {
+                Err(CoreError::Io(error))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1265,11 +1386,17 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         // Cross-field boundary must not falsely match across separate tags/blocks.
         assert_eq!(search(&index, "q4 operator"), Vec::<String>::new());
 
-        // Path rename updates FTS5 in place.
+        // Path rename updates FTS5 via full entity upsert.
         let renamed_path = RelativeNomPath::parse("archive/LaunchPlan.nom").expect("renamed path");
         index
-            .update_entity_path("4fTsAlPh01", &renamed_path, FileStatSignature::default())
-            .expect("update path");
+            .upsert_entity(
+                &renamed_path,
+                &alpha,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:alpha",
+            )
+            .expect("upsert renamed alpha");
         assert_eq!(search(&index, "ctatl"), Vec::<String>::new());
         assert_eq!(search(&index, "launchplan"), vec!["4fTsAlPh01"]);
 
@@ -1453,5 +1580,257 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         assert_eq!(index.get_stats().expect("stats").entity_count, 1);
 
         let _ = fs::remove_file(&db_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_index_and_read_only_open_reject_symlinks_sidecars_and_fifos() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let base = temp_index_path("symlink-db")
+            .parent()
+            .expect("parent")
+            .to_path_buf();
+        let vault_root = base.join("vault");
+        let outside_dir = base.join("outside");
+        let metadata_dir = vault_root.join(".stratomicon");
+        fs::create_dir_all(&metadata_dir).expect("create metadata dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let outside_db = outside_dir.join("victim.sqlite3");
+        let outside_wal_victim = outside_dir.join("victim.txt");
+        fs::write(&outside_wal_victim, "do-not-overwrite").expect("write outside victim");
+
+        // Case 1: dangling symlink at index.sqlite3 must not create a database outside the vault.
+        let db_path = metadata_dir.join(INDEX_FILE_NAME);
+        symlink(&outside_db, &db_path).expect("create dangling db symlink");
+        assert!(
+            VaultIndex::open(&db_path).is_err(),
+            "VaultIndex::open must reject symlinked index.sqlite3"
+        );
+        assert!(
+            !outside_db.exists(),
+            "VaultIndex::open must not create file outside vault"
+        );
+        assert!(
+            ReadOnlyVaultIndex::open(&db_path).is_err(),
+            "ReadOnlyVaultIndex::open must reject symlinked index.sqlite3"
+        );
+
+        // Case 2: symlink at index.sqlite3-wal must not overwrite an external target file.
+        fs::remove_file(&db_path).expect("remove db symlink");
+        let wal_path = metadata_dir.join("index.sqlite3-wal");
+        symlink(&outside_wal_victim, &wal_path).expect("create wal symlink");
+        assert!(
+            VaultIndex::open(&db_path).is_err(),
+            "VaultIndex::open must reject symlinked -wal sidecar"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_wal_victim).expect("read outside victim"),
+            "do-not-overwrite"
+        );
+
+        // Case 3: symlink at index.sqlite3-shm must also be rejected.
+        fs::remove_file(&wal_path).expect("remove wal symlink");
+        let shm_path = metadata_dir.join("index.sqlite3-shm");
+        symlink(&outside_wal_victim, &shm_path).expect("create shm symlink");
+        assert!(
+            VaultIndex::open(&db_path).is_err(),
+            "VaultIndex::open must reject symlinked -shm sidecar"
+        );
+        fs::remove_file(&shm_path).expect("remove shm symlink");
+
+        // Case 4: symlinked parent metadata directory must be rejected.
+        let symlink_vault = base.join("symlink-vault");
+        fs::create_dir_all(&symlink_vault).expect("create symlink vault");
+        symlink(&outside_dir, symlink_vault.join(".stratomicon")).expect("symlink metadata dir");
+        let escaped_db = symlink_vault.join(".stratomicon").join(INDEX_FILE_NAME);
+        assert!(
+            VaultIndex::open(&escaped_db).is_err(),
+            "VaultIndex::open must reject symlinked parent directory"
+        );
+        assert!(
+            !outside_dir.join(INDEX_FILE_NAME).exists(),
+            "must not create index.sqlite3 inside symlinked parent directory"
+        );
+
+        // Case 5: FIFO at index.sqlite3 must fail immediately without hanging.
+        let fifo_db = metadata_dir.join("fifo.sqlite3");
+        if Command::new("mkfifo")
+            .arg(&fifo_db)
+            .status()
+            .is_ok_and(|exit| exit.success())
+        {
+            assert!(
+                VaultIndex::open(&fifo_db).is_err(),
+                "VaultIndex::open must reject FIFO without blocking"
+            );
+            assert!(
+                ReadOnlyVaultIndex::open(&fifo_db).is_err(),
+                "ReadOnlyVaultIndex::open must reject FIFO without blocking"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_index_open_and_staging_open_do_not_interpret_sqlite_file_uri() {
+        use std::os::unix::fs::symlink;
+
+        struct CleanupPaths {
+            directories: Vec<PathBuf>,
+            files: Vec<PathBuf>,
+        }
+
+        impl Drop for CleanupPaths {
+            fn drop(&mut self) {
+                for file_path in &self.files {
+                    let _ = fs::remove_file(file_path);
+                }
+                for directory_path in &self.directories {
+                    let _ = fs::remove_dir_all(directory_path);
+                }
+            }
+        }
+
+        let base = temp_index_path("uri-bypass")
+            .parent()
+            .expect("parent")
+            .to_path_buf();
+        fs::create_dir_all(&base).expect("create base dir");
+
+        let unique_open = format!(
+            "stratomicon-uri-bypass-open-{}-{}",
+            std::process::id(),
+            TEST_INDEX_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let unique_staging = format!(
+            "stratomicon-uri-bypass-staging-{}-{}",
+            std::process::id(),
+            TEST_INDEX_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+
+        let victim_open = base.join("outside-victim-open.sqlite3");
+        let victim_staging = base.join("outside-victim-staging.sqlite3");
+        let cwd_symlink_open = PathBuf::from(&unique_open);
+        let cwd_symlink_staging = PathBuf::from(&unique_staging);
+        let uri_vault_open = PathBuf::from(format!("file:{unique_open}#"));
+        let uri_vault_staging = PathBuf::from(format!("file:{unique_staging}#"));
+
+        let _cleanup = CleanupPaths {
+            directories: vec![
+                uri_vault_open.clone(),
+                uri_vault_staging.clone(),
+                base.clone(),
+            ],
+            files: vec![cwd_symlink_open.clone(), cwd_symlink_staging.clone()],
+        };
+
+        symlink(&victim_open, &cwd_symlink_open).expect("create open target symlink");
+        let database_path_open = uri_vault_open.join(".stratomicon").join(INDEX_FILE_NAME);
+        let opened = VaultIndex::open(&database_path_open);
+        assert!(
+            opened.is_ok(),
+            "VaultIndex::open must succeed on literal file: directory path: {:?}",
+            opened.err()
+        );
+        drop(opened);
+        assert!(
+            !victim_open.exists(),
+            "VaultIndex::open must not parse file: URIs or follow external symlinks via SQLITE_OPEN_URI"
+        );
+        assert!(
+            database_path_open.is_file(),
+            "VaultIndex::open must create the database literally at database_path"
+        );
+        let read_only = ReadOnlyVaultIndex::open(&database_path_open);
+        assert!(
+            read_only.is_ok(),
+            "ReadOnlyVaultIndex::open must open literal file: directory path without URI parsing"
+        );
+        drop(read_only);
+        assert!(
+            !victim_open.exists(),
+            "ReadOnlyVaultIndex::open must not follow external symlinks via SQLITE_OPEN_URI"
+        );
+
+        symlink(&victim_staging, &cwd_symlink_staging).expect("create staging target symlink");
+        let database_path_staging = uri_vault_staging.join(".stratomicon").join(INDEX_FILE_NAME);
+        let opened_staging = VaultIndex::open_staging_bulk(&database_path_staging);
+        assert!(
+            opened_staging.is_ok(),
+            "VaultIndex::open_staging_bulk must succeed on literal file: directory path"
+        );
+        drop(opened_staging);
+        assert!(
+            !victim_staging.exists(),
+            "VaultIndex::open_staging_bulk must not parse file: URIs or follow external symlinks via SQLITE_OPEN_URI"
+        );
+        assert!(
+            database_path_staging.is_file(),
+            "VaultIndex::open_staging_bulk must create the database literally at database_path"
+        );
+    }
+
+    #[test]
+    fn finalize_for_rename_returns_error_when_external_reader_pins_wal_checkpoint() {
+        let database_path = temp_index_path("finalize-blocked-wal");
+        let parent_directory = database_path.parent().expect("parent").to_path_buf();
+        let mut index = VaultIndex::open(&database_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+
+        let alpha_path = RelativeNomPath::parse("Alpha.nom").expect("parse Alpha.nom");
+        let alpha_file =
+            parse_nom_base_str("NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n")
+                .expect("parse Alpha");
+        index
+            .upsert_entity(
+                &alpha_path,
+                &alpha_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:alpha",
+            )
+            .expect("upsert Alpha");
+        index.trim_memory().expect("checkpoint Alpha");
+
+        let external_reader = Connection::open_with_flags(
+            &database_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open external reader");
+        external_reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM entities;")
+            .expect("pin WAL read mark");
+
+        let beta_path = RelativeNomPath::parse("Beta.nom").expect("parse Beta.nom");
+        let beta_file =
+            parse_nom_base_str("NOM 1.0.0\n\nrecord 5bEtAb0002 2026-12-23T09:01:00Z {\n}\n")
+                .expect("parse Beta");
+        index
+            .upsert_entity(
+                &beta_path,
+                &beta_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:beta",
+            )
+            .expect("upsert Beta into WAL");
+        index
+            .connection
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .expect("set short busy timeout");
+
+        let finalize_result = index.finalize_for_rename();
+        drop(external_reader);
+        let _ = fs::remove_dir_all(&parent_directory);
+
+        assert!(
+            finalize_result.is_err(),
+            "finalize_for_rename must return Err when WAL checkpoint is blocked by an active reader"
+        );
     }
 }

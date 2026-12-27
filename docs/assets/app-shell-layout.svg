@@ -216,7 +216,7 @@
       <!-- Framed Block Card example -->
       <rect x="310" y="370" width="362" height="104" rx="6" class="chrome-box" />
       <rect x="310" y="370" width="362" height="28" rx="6" class="win-header" />
-      <text x="322" y="388" class="mono">mermaid_diagram (Archetype 5 Framed Card)</text>
+      <text x="322" y="388" class="mono">image / plugin block (Archetype 5 Framed Card)</text>
       <text x="322" y="422" class="label-muted">Lazy block_handler / file_handler Web Components</text>
       <text x="322" y="440" class="label-muted">mount inside any window via shell.nomViews / fileViews.</text>
 

@@ -505,14 +505,14 @@ fn contains_percent_separator(raw: &str) -> bool {
 
 /// Normalizes a local filesystem [`Path`] returned by a native file dialog.
 fn normalize_local_path(path: &Path) -> Option<String> {
-    let raw = path.to_string_lossy();
+    let raw = path.to_str()?;
     if raw.trim().is_empty()
         || raw.len() > MAX_PICKED_PATH_BYTES
         || raw.chars().any(is_forbidden_control_or_bidi)
     {
         return None;
     }
-    Some(raw.into_owned())
+    Some(raw.to_owned())
 }
 
 /// Strips C0/C1/DEL controls and Unicode `BiDi` overrides, trims edge spaces, and clamps to `max_bytes`.
@@ -574,14 +574,25 @@ fn sanitize_single_filter(filter: &FilePickerFilterDto) -> Option<ValidatedFileF
 
 /// Simplifies short Windows verbatim drive (`\\?\C:\...`) and UNC (`\\?\UNC\...`) prefixes before
 /// passing paths to OS shell openers (`ShellExecuteW` and File Explorer).
+///
+/// Refuses to strip `\\?\` when the path contains forward slashes, parent traversal (`..`),
+/// leading-dash segments, or malformed/oversized UNC tails.
 #[must_use]
 fn simplify_windows_verbatim_path_str(raw: &str) -> Cow<'_, str> {
     let Some(rest) = raw.strip_prefix(r"\\?\") else {
         return Cow::Borrowed(raw);
     };
+    if rest.is_empty() || validate_windows_verbatim_open_path_str(raw).is_err() {
+        return Cow::Borrowed(raw);
+    }
     if let Some(unc_prefix) = rest.get(..4) {
         if unc_prefix.eq_ignore_ascii_case(r"UNC\") {
-            if let Some(unc_tail) = rest.get(4..).filter(|tail| !tail.is_empty()) {
+            if let Some(unc_tail) = rest.get(4..).filter(|tail| {
+                !tail.is_empty()
+                    && !tail.starts_with('\\')
+                    && tail.contains('\\')
+                    && tail.len().saturating_add(2) < WINDOWS_MAX_PATH_BYTES
+            }) {
                 let mut simplified = String::with_capacity(2 + unc_tail.len());
                 simplified.push_str(r"\\");
                 simplified.push_str(unc_tail);
@@ -600,7 +611,8 @@ fn simplify_windows_verbatim_path_str(raw: &str) -> Cow<'_, str> {
 }
 
 /// Validates that a local path intended for external opening is absolute, safe UTF-8, within
-/// length bounds, and free of traversal or leading-dash segments.
+/// length bounds, and free of traversal or leading-dash segments both before and after Windows
+/// verbatim-prefix simplification.
 fn validate_local_open_path(path: &Path) -> Result<&str, IpcError> {
     if !path.is_absolute() {
         return Err(IpcError::ExternalOpenFailed);
@@ -613,18 +625,53 @@ fn validate_local_open_path(path: &Path) -> Result<&str, IpcError> {
     {
         return Err(IpcError::ExternalOpenFailed);
     }
+    validate_windows_verbatim_open_path_str(raw)?;
+    validate_open_path_components(path)?;
+
+    let simplified = simplify_windows_verbatim_path_str(raw);
+    if simplified.as_ref() != raw {
+        let simplified_path = Path::new(simplified.as_ref());
+        if !simplified_path.is_absolute() {
+            return Err(IpcError::ExternalOpenFailed);
+        }
+        validate_open_path_components(simplified_path)?;
+    }
+    Ok(raw)
+}
+
+/// Validates path components against parent traversal and leading-dash segments.
+fn validate_open_path_components(path: &Path) -> Result<(), IpcError> {
     for component in path.components() {
         match component {
             Component::ParentDir => return Err(IpcError::ExternalOpenFailed),
             Component::Normal(segment)
-                if segment.to_str().is_some_and(|text| text.starts_with('-')) =>
+                if segment
+                    .to_str()
+                    .is_none_or(|text| text == ".." || text.starts_with('-')) =>
             {
                 return Err(IpcError::ExternalOpenFailed);
             }
             _ => {}
         }
     }
-    Ok(raw)
+    Ok(())
+}
+
+/// Rejects forward slashes, `..` traversal segments, and leading-dash segments inside Windows
+/// `\\?\` verbatim paths where `std::path::Path` does not treat `/` as a separator.
+fn validate_windows_verbatim_open_path_str(raw: &str) -> Result<(), IpcError> {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return Ok(());
+    };
+    if rest.is_empty() || rest.contains('/') {
+        return Err(IpcError::ExternalOpenFailed);
+    }
+    for segment in rest.split('\\') {
+        if segment == ".." || segment.starts_with('-') {
+            return Err(IpcError::ExternalOpenFailed);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use stratomicon_core::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreApi, CoreReadSession,
-    ResolvedSyncRules, VaultFileFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, ConditionalFileRead, CoreApi,
+    CoreReadSession, ResolvedSyncRules, VaultFileFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -498,46 +498,35 @@ impl CoreBridge {
             |read| read.resolve_vault_file_handle(relative_path),
             |core| core.resolve_vault_file_handle(relative_path),
         )?;
-        let (etag, total_size) = handle.stat_etag()?;
-        if if_none_match_matches(if_none_match, &etag) {
-            return Ok(ConditionalBinaryResponse::NotModified { etag });
-        }
-
-        if let Some(raw_range) = range_header {
-            let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
-            match parse_single_byte_range(raw_range, total_size, max_chunk) {
-                ByteRangeResult::Ignore => {}
-                ByteRangeResult::Unsatisfiable => {
-                    return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
-                }
-                ByteRangeResult::Satisfied { end, start } => {
-                    let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
-                        .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES);
-                    let body = handle.read_range(start, expected_len)?;
-                    if body.is_empty() {
-                        return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
-                    }
-                    let actual_end = start
-                        .saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
-                    return Ok(ConditionalBinaryResponse::Partial {
-                        body,
-                        content_type: handle.content_type(),
-                        end: actual_end,
-                        etag,
-                        start,
-                        total_size,
-                    });
-                }
+        let content_type = handle.content_type();
+        match handle.read_conditional(if_none_match, range_header)? {
+            ConditionalFileRead::Full { body, etag } => Ok(ConditionalBinaryResponse::Full {
+                body,
+                content_type,
+                etag,
+                supports_ranges: true,
+            }),
+            ConditionalFileRead::NotModified { etag } => {
+                Ok(ConditionalBinaryResponse::NotModified { etag })
+            }
+            ConditionalFileRead::Partial {
+                body,
+                end,
+                etag,
+                start,
+                total_size,
+            } => Ok(ConditionalBinaryResponse::Partial {
+                body,
+                content_type,
+                end,
+                etag,
+                start,
+                total_size,
+            }),
+            ConditionalFileRead::RangeNotSatisfiable { total_size } => {
+                Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size })
             }
         }
-
-        let body = handle.read_bounded_bytes()?;
-        Ok(ConditionalBinaryResponse::Full {
-            body,
-            content_type: handle.content_type(),
-            etag,
-            supports_ranges: true,
-        })
     }
 
     /// Resolves and verifies the canonical filesystem path of an existing vault file.

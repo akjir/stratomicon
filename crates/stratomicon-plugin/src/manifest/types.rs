@@ -25,8 +25,9 @@ pub const MAX_MANIFEST_BLOCK_HANDLERS: usize = 64;
 /// Maximum permitted raw UTF-8 byte length of a single `plugin.nom` manifest (`256 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 262_144;
 
-/// Maximum permitted Core-only built-in `config_modules` entries inside a single plugin manifest.
-pub const MAX_MANIFEST_CONFIG_MODULES: usize = 16;
+/// Maximum permitted Core-only built-in `config_modules` entries inside a single plugin manifest
+/// (`STRAT-PLUGIN-004`).
+pub const MAX_MANIFEST_CONFIG_MODULES: usize = 8;
 
 /// Maximum permitted `config_section` blocks inside a single plugin manifest (`STRAT-CONFIG-012`).
 pub const MAX_MANIFEST_CONFIG_SECTIONS: usize = 8;
@@ -93,6 +94,18 @@ pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
 
 /// Exact supported `STRAT-PLUGIN` manifest specification version (`STRAT-PLUGIN-004`).
 pub const PLUGIN_SPEC_VERSION: &str = "0.4.0";
+
+/// Maximum permitted extension entries inside one `file_handler.extensions` field (`STRAT-PLUGIN-005`).
+pub(crate) const MAX_MANIFEST_FILE_HANDLER_EXTENSIONS: usize = 64;
+
+/// Maximum permitted MIME type entries inside one `file_handler.mime_types` field (`STRAT-PLUGIN-005`).
+pub(crate) const MAX_MANIFEST_FILE_HANDLER_MIME_TYPES: usize = 64;
+
+/// Maximum permitted command names inside one `wasm.commands` field (`STRAT-PLUGIN-005`).
+pub(crate) const MAX_MANIFEST_WASM_COMMANDS: usize = 64;
+
+/// Maximum permitted sync hook kinds inside one `wasm.hooks` field (`STRAT-PLUGIN-005`).
+pub(crate) const MAX_MANIFEST_WASM_HOOKS: usize = 3;
 
 /// Declarative `.nom` Top-Level Block Web Component handler inside `plugin.nom` (`STRAT-PLUGIN-005`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

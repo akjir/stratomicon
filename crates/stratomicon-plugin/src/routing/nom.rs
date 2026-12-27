@@ -21,8 +21,10 @@
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
+use stratomicon_library::is_valid_directive_name;
 
 use crate::manifest::types::{BlockHandlerSpec, EntityHandlerSpec, PluginManifest, PluginOrigin};
+use crate::manifest::validate;
 
 /// Deterministic match produced by `PluginRegistry::resolve_block_handler`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -140,6 +142,9 @@ pub(crate) fn find_best_block_handler<'a>(
     entity_directive: &str,
     block_directive: &str,
 ) -> Option<(&'a BlockHandlerSpec, bool)> {
+    if !is_valid_target_entity_directive(entity_directive) {
+        return None;
+    }
     let mut best: Option<(&'a BlockHandlerSpec, bool)> = None;
     for handler in handlers {
         if handler.directive != block_directive {
@@ -224,10 +229,22 @@ fn compare_entity_precedence(
         .then_with(|| left.plugin_id.cmp(right.plugin_id))
 }
 
+/// Returns true when `entity_directive` is a valid non-reserved `.nom` Entity directive.
+fn is_valid_target_entity_directive(entity_directive: &str) -> bool {
+    is_valid_directive_name(entity_directive)
+        && !validate::is_reserved_handler_directive(entity_directive)
+}
+
 /// Matches `entity_directive` against `applies_to`, returning `Some(true)` on explicit match,
-/// `Some(false)` on wildcard `*`, or `None` when not matched.
+/// `Some(false)` on wildcard `*`, or `None` when not matched or `entity_directive` is invalid.
 fn match_applies_to(applies_to: &[String], entity_directive: &str) -> Option<bool> {
-    if applies_to.iter().any(|target| target == entity_directive) {
+    if !is_valid_target_entity_directive(entity_directive) {
+        return None;
+    }
+    if applies_to
+        .iter()
+        .any(|target| target != "*" && target == entity_directive)
+    {
         return Some(true);
     }
     if applies_to.iter().any(|target| target == "*") {

@@ -9,20 +9,24 @@
 //! Stage 4 (`SQLite` index update) even when `index.sqlite3` is locked or corrupt.
 
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::fs;
+use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    read_regular_file_bounded_utf8, remove_file_if_exists, write_utf8_atomically,
+    is_symlink_or_reparse_point, read_regular_file_bounded_utf8, remove_file_if_exists,
+    write_utf8_atomically,
 };
 use crate::index_health::{
     DirtyLedgerScope, IndexHealthSnapshot, IndexHealthStatus, INDEX_RECOVERY_LEDGER_FILE_NAME,
     MAX_RECOVERY_LEDGER_BYTES, MAX_RECOVERY_LEDGER_ENTRIES,
 };
-use crate::runtime::INTERNAL_METADATA_DIRECTORY;
+use crate::runtime::{RelativeFolderPath, RelativeNomPath, INTERNAL_METADATA_DIRECTORY};
+
+use super::schema::ensure_safe_internal_metadata_dir;
 
 /// Schema version tag written to `index-recovery.json`.
 const RECOVERY_LEDGER_SCHEMA_VERSION: u64 = 1;
@@ -53,6 +57,17 @@ impl RecoveryLedgerState {
     /// Loads `index-recovery.json` from `ledger_path`, classifying missing, valid, or corrupt state.
     #[must_use]
     pub(crate) fn load(ledger_path: &Path) -> RecoveryLedgerLoadOutcome {
+        let Some(metadata_dir) = ledger_path.parent() else {
+            return RecoveryLedgerLoadOutcome::Corrupt(
+                "Recovery ledger path has no metadata directory.".to_owned(),
+            );
+        };
+        if ensure_safe_internal_metadata_dir(metadata_dir, false).is_err() {
+            return RecoveryLedgerLoadOutcome::Corrupt(
+                "Vault metadata directory could not be verified safely.".to_owned(),
+            );
+        }
+
         let raw_text = match read_regular_file_bounded_utf8(
             ledger_path,
             MAX_RECOVERY_LEDGER_BYTES,
@@ -93,20 +108,45 @@ impl RecoveryLedgerState {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Io`] when deleting or atomically writing `ledger_path` fails.
+    /// Returns [`CoreError::WorkspaceStateTooLarge`] when the serialized ledger exceeds
+    /// [`MAX_RECOVERY_LEDGER_BYTES`], or [`CoreError::Io`] when metadata validation, deleting, or
+    /// atomically writing `ledger_path` fails.
     pub(crate) fn persist(&self, ledger_path: &Path) -> Result<(), CoreError> {
+        let metadata_dir = ledger_path
+            .parent()
+            .ok_or(CoreError::InvalidRelativeVaultPath)?;
         if self.is_clean() {
+            ensure_safe_internal_metadata_dir(metadata_dir, false)?;
+            verify_ledger_target_regular_or_absent(ledger_path)?;
             return remove_file_if_exists(ledger_path);
         }
+        ensure_safe_internal_metadata_dir(metadata_dir, true)?;
+        verify_ledger_target_regular_or_absent(ledger_path)?;
         let encoded = self.to_json_string()?;
+        if encoded.len() > MAX_RECOVERY_LEDGER_BYTES {
+            return Err(CoreError::WorkspaceStateTooLarge {
+                length: encoded.len(),
+                max_length: MAX_RECOVERY_LEDGER_BYTES,
+            });
+        }
         write_utf8_atomically(
             ledger_path,
             "stratomicon-index-recovery",
             ".json.tmp",
             &encoded,
-            true,
+            false,
             CoreError::InvalidRelativeVaultPath,
         )
+    }
+
+    /// Returns true when serializing this ledger state (accounting for the 1-byte JSON growth
+    /// when `rebuilding: true` later flips to `false`) would exceed [`MAX_RECOVERY_LEDGER_BYTES`].
+    fn exceeds_max_encoded_bytes(&self) -> bool {
+        let Ok(encoded) = self.to_json_string() else {
+            return true;
+        };
+        let rebuilding_clear_growth = usize::from(self.rebuilding);
+        encoded.len().saturating_add(rebuilding_clear_growth) > MAX_RECOVERY_LEDGER_BYTES
     }
 
     /// Parses and validates a JSON object into [`RecoveryLedgerState`].
@@ -116,8 +156,8 @@ impl RecoveryLedgerState {
         if version != RECOVERY_LEDGER_SCHEMA_VERSION {
             return None;
         }
-        let dirty_paths = parse_safe_relative_set(object.get("dirty_paths")?)?;
-        let dirty_prefixes = parse_safe_relative_set(object.get("dirty_prefixes")?)?;
+        let dirty_paths = parse_safe_nom_path_set(object.get("dirty_paths")?)?;
+        let dirty_prefixes = parse_safe_folder_prefix_set(object.get("dirty_prefixes")?)?;
         if dirty_paths.len().saturating_add(dirty_prefixes.len()) > MAX_RECOVERY_LEDGER_ENTRIES {
             return None;
         }
@@ -187,6 +227,7 @@ pub(crate) struct PendingCommitToken {
     ledger_persist_failed: bool,
     newly_added_paths: Vec<String>,
     newly_added_prefixes: Vec<String>,
+    set_full_rebuild_required: bool,
 }
 
 impl PendingCommitToken {
@@ -259,6 +300,49 @@ impl IndexHealthTracker {
         self.observable_dirty_prefixes.remove(relative_prefix);
     }
 
+    /// Removes all dirty file paths and dirty folder prefixes strictly beneath `folder_prefix`
+    /// after targeted subtree reconciliation has synced the entire subtree against disk.
+    pub(crate) fn clear_repaired_subtree_entries(&mut self, folder_prefix: &str) {
+        let _ = self.remove_subtree_entries(folder_prefix);
+    }
+
+    /// Heals only entries in `scope` that are already present in the recovery ledger after a
+    /// clean Stage 4 external reconciliation, performing zero ledger mutations or disk I/O when
+    /// none of `scope`'s entries were dirty.
+    pub(crate) fn clear_synced_scope(
+        &mut self,
+        scope: &DirtyLedgerScope,
+    ) -> Option<IndexHealthSnapshot> {
+        if scope.is_empty() {
+            return None;
+        }
+        let (paths, prefixes) = scope_entries(scope);
+        let mut removed_any = false;
+        for path in &paths {
+            if self.ledger.dirty_paths.remove(path) {
+                removed_any = true;
+            }
+            if self.observable_dirty_paths.remove(path) {
+                removed_any = true;
+            }
+        }
+        for prefix in &prefixes {
+            if self.ledger.dirty_prefixes.remove(prefix) {
+                removed_any = true;
+            }
+            if self.observable_dirty_prefixes.remove(prefix) {
+                removed_any = true;
+            }
+            if self.remove_subtree_entries(prefix) {
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return None;
+        }
+        self.persist_and_finalize_synced_state()
+    }
+
     /// Completes a Stage 4 update that succeeded, clearing both newly marked and previously dirty
     /// paths for this scope (opportunistic self-healing).
     ///
@@ -277,40 +361,60 @@ impl IndexHealthTracker {
         for prefix in &token.all_prefixes {
             self.ledger.dirty_prefixes.remove(prefix);
             self.observable_dirty_prefixes.remove(prefix);
+            let _ = self.remove_subtree_entries(prefix);
         }
+        if token.set_full_rebuild_required {
+            self.ledger.full_rebuild_required = false;
+        }
+        self.persist_and_finalize_synced_state()
+    }
+
+    /// Clears the active `rebuilding` flag when an off-lock staging swap aborted cleanly and the
+    /// previous live `SQLite` handle was restored intact, restoring `Degraded` when
+    /// `full_rebuild_required` is set or ledger persistence fails, `Dirty` when pending entries
+    /// remain, or `Current` otherwise.
+    pub(crate) fn finish_aborted_rebuild_with_live_index(&mut self) -> Option<IndexHealthSnapshot> {
+        self.ledger.rebuilding = false;
         if self.ledger.persist(&self.ledger_path).is_err() {
+            self.escalate_full_rebuild_and_clear_dirty_sets();
+            let _ = self.ledger.persist(&self.ledger_path);
             return self.apply_observable_state(
                 IndexHealthStatus::Degraded,
                 Some("Failed to persist index recovery ledger.".to_owned()),
             );
         }
-
-        if self.snapshot.status == IndexHealthStatus::Degraded {
-            return self.apply_observable_state(
-                IndexHealthStatus::Degraded,
-                self.snapshot.last_error.clone(),
-            );
+        if self.ledger.full_rebuild_required {
+            let error = self
+                .snapshot
+                .last_error
+                .clone()
+                .or_else(|| Some("SQLite index requires a full rebuild.".to_owned()));
+            return self.apply_observable_state(IndexHealthStatus::Degraded, error);
         }
-        if self.has_observable_pending_work() {
-            return self.apply_observable_state(
-                IndexHealthStatus::Dirty,
-                self.snapshot.last_error.clone(),
-            );
-        }
-        self.apply_observable_state(IndexHealthStatus::Current, None)
-    }
-
-    /// Clears the active `rebuilding` flag when an off-lock staging swap aborted cleanly and the
-    /// previous live `SQLite` handle was restored intact, returning to `Dirty` if pending entries
-    /// remain or `Current` otherwise.
-    pub(crate) fn finish_aborted_rebuild_with_live_index(&mut self) -> Option<IndexHealthSnapshot> {
-        self.ledger.rebuilding = false;
-        let _ = self.ledger.persist(&self.ledger_path);
         if self.has_observable_pending_work() {
             self.apply_observable_state(IndexHealthStatus::Dirty, self.snapshot.last_error.clone())
         } else {
             self.apply_observable_state(IndexHealthStatus::Current, None)
         }
+    }
+
+    /// Returns true when any pre-existing observable dirty path, dirty prefix, or full-rebuild
+    /// marker overlaps `folder_prefix` (equal, ancestor, or descendant).
+    #[must_use]
+    pub(crate) fn has_observable_dirty_overlap_for_folder(&self, folder_prefix: &str) -> bool {
+        if self.ledger.full_rebuild_required {
+            return true;
+        }
+        if self.observable_dirty_prefixes.iter().any(|existing| {
+            existing == folder_prefix
+                || is_descendant_of_folder(existing, folder_prefix)
+                || is_descendant_of_folder(folder_prefix, existing)
+        }) {
+            return true;
+        }
+        self.observable_dirty_paths
+            .iter()
+            .any(|path| is_descendant_of_folder(path, folder_prefix))
     }
 
     /// Transitions the tracker to [`IndexHealthStatus::Current`], clears the ledger on disk,
@@ -320,6 +424,7 @@ impl IndexHealthTracker {
         self.observable_dirty_paths.clear();
         self.observable_dirty_prefixes.clear();
         if self.ledger.persist(&self.ledger_path).is_err() {
+            self.ledger.full_rebuild_required = true;
             return self.apply_observable_state(
                 IndexHealthStatus::Degraded,
                 Some("Failed to clear index recovery ledger.".to_owned()),
@@ -332,9 +437,23 @@ impl IndexHealthTracker {
     /// and a sanitized diagnostic error message.
     pub(crate) fn mark_degraded(&mut self, sanitized_error: String) -> Option<IndexHealthSnapshot> {
         self.ledger.rebuilding = false;
-        self.ledger.full_rebuild_required = true;
+        self.escalate_full_rebuild_and_clear_dirty_sets();
         let _ = self.ledger.persist(&self.ledger_path);
         self.apply_observable_state(IndexHealthStatus::Degraded, Some(sanitized_error))
+    }
+
+    /// Marks `full_rebuild_required = true` in the durable recovery ledger while keeping an active
+    /// [`IndexHealthStatus::Rebuilding`] session and its crash-recovery marker intact.
+    pub(crate) fn mark_full_rebuild_required_during_rebuild(
+        &mut self,
+    ) -> Option<IndexHealthSnapshot> {
+        self.ledger.rebuilding = true;
+        self.escalate_full_rebuild_and_clear_dirty_sets();
+        let _ = self.ledger.persist(&self.ledger_path);
+        self.apply_observable_state(
+            IndexHealthStatus::Rebuilding,
+            self.snapshot.last_error.clone(),
+        )
     }
 
     /// Pre-marks `scope` in the durable recovery ledger immediately before Stage 3 disk commit.
@@ -350,28 +469,72 @@ impl IndexHealthTracker {
         }
 
         let (paths, prefixes) = scope_entries(scope);
-        for path in paths {
-            if self.ledger.dirty_paths.insert(path.clone()) {
-                token.newly_added_paths.push(path.clone());
+        token.all_paths = paths;
+        token.all_prefixes = prefixes;
+
+        if self.ledger.full_rebuild_required {
+            let compact = self.compact_full_rebuild_ledger();
+            if compact.persist(&self.ledger_path).is_err() {
+                token.ledger_persist_failed = true;
             }
-            token.all_paths.push(path);
-        }
-        for prefix in prefixes {
-            if self.ledger.dirty_prefixes.insert(prefix.clone()) {
-                token.newly_added_prefixes.push(prefix.clone());
-            }
-            token.all_prefixes.push(prefix);
+            return token;
         }
 
-        if self
+        let mut new_paths = BTreeSet::new();
+        for path in &token.all_paths {
+            if !self.ledger.dirty_paths.contains(path) {
+                new_paths.insert(path.clone());
+            }
+        }
+        let mut new_prefixes = BTreeSet::new();
+        for prefix in &token.all_prefixes {
+            if !self.ledger.dirty_prefixes.contains(prefix) {
+                new_prefixes.insert(prefix.clone());
+            }
+        }
+
+        let projected_entries = self
             .ledger
             .dirty_paths
             .len()
             .saturating_add(self.ledger.dirty_prefixes.len())
-            > MAX_RECOVERY_LEDGER_ENTRIES
-        {
+            .saturating_add(new_paths.len())
+            .saturating_add(new_prefixes.len());
+        if projected_entries > MAX_RECOVERY_LEDGER_ENTRIES {
             self.ledger.full_rebuild_required = true;
+            token.set_full_rebuild_required = true;
+            let compact = self.compact_full_rebuild_ledger();
+            if compact.persist(&self.ledger_path).is_err() {
+                token.ledger_persist_failed = true;
+            }
+            return token;
         }
+
+        for path in new_paths {
+            self.ledger.dirty_paths.insert(path.clone());
+            token.newly_added_paths.push(path);
+        }
+        for prefix in new_prefixes {
+            self.ledger.dirty_prefixes.insert(prefix.clone());
+            token.newly_added_prefixes.push(prefix);
+        }
+
+        if self.ledger.exceeds_max_encoded_bytes() {
+            for path in token.newly_added_paths.drain(..) {
+                self.ledger.dirty_paths.remove(&path);
+            }
+            for prefix in token.newly_added_prefixes.drain(..) {
+                self.ledger.dirty_prefixes.remove(&prefix);
+            }
+            self.ledger.full_rebuild_required = true;
+            token.set_full_rebuild_required = true;
+            let compact = self.compact_full_rebuild_ledger();
+            if compact.persist(&self.ledger_path).is_err() {
+                token.ledger_persist_failed = true;
+            }
+            return token;
+        }
+
         if self.ledger.persist(&self.ledger_path).is_err() {
             token.ledger_persist_failed = true;
         }
@@ -395,42 +558,70 @@ impl IndexHealthTracker {
 
     /// Records a Stage 4 `SQLite` update failure after Stage 3 committed on disk (or during
     /// external reconciliation), keeping affected entries in the recovery ledger and transitioning
-    /// to [`IndexHealthStatus::Dirty`] or [`IndexHealthStatus::Degraded`].
+    /// to [`IndexHealthStatus::Dirty`], [`IndexHealthStatus::Rebuilding`], or
+    /// [`IndexHealthStatus::Degraded`].
     pub(crate) fn record_commit_index_failure(
         &mut self,
         token: PendingCommitToken,
         structural_failure: bool,
         sanitized_error: String,
     ) -> Option<IndexHealthSnapshot> {
-        for path in token.all_paths {
-            self.ledger.dirty_paths.insert(path.clone());
-            self.observable_dirty_paths.insert(path);
-        }
-        for prefix in token.all_prefixes {
-            self.ledger.dirty_prefixes.insert(prefix.clone());
-            self.observable_dirty_prefixes.insert(prefix);
+        let mut is_degraded = structural_failure
+            || token.ledger_persist_failed
+            || self.snapshot.status == IndexHealthStatus::Degraded
+            || self.ledger.full_rebuild_required;
+
+        if token.is_empty() && !is_degraded {
+            return None;
         }
 
-        let is_degraded = structural_failure
-            || token.ledger_persist_failed
-            || self.snapshot.status == IndexHealthStatus::Degraded;
+        if !is_degraded {
+            for path in token.all_paths {
+                self.ledger.dirty_paths.insert(path.clone());
+                self.observable_dirty_paths.insert(path);
+            }
+            for prefix in token.all_prefixes {
+                self.ledger.dirty_prefixes.insert(prefix.clone());
+                self.observable_dirty_prefixes.insert(prefix);
+            }
+            let total_entries = self
+                .ledger
+                .dirty_paths
+                .len()
+                .saturating_add(self.ledger.dirty_prefixes.len());
+            let exceeds_bytes = total_entries > MAX_RECOVERY_LEDGER_ENTRIES
+                || self.ledger.exceeds_max_encoded_bytes();
+            if exceeds_bytes {
+                is_degraded = true;
+            }
+        }
+
         if is_degraded {
-            self.ledger.full_rebuild_required = true;
+            self.escalate_full_rebuild_and_clear_dirty_sets();
         }
         let persist_failed = self.ledger.persist(&self.ledger_path).is_err();
+        if persist_failed {
+            self.escalate_full_rebuild_and_clear_dirty_sets();
+            let _ = self.ledger.persist(&self.ledger_path);
+        }
+
         let next_status = if is_degraded || persist_failed {
-            self.ledger.full_rebuild_required = true;
             IndexHealthStatus::Degraded
+        } else if self.ledger.rebuilding || self.snapshot.status == IndexHealthStatus::Rebuilding {
+            IndexHealthStatus::Rebuilding
         } else {
             IndexHealthStatus::Dirty
         };
         self.apply_observable_state(next_status, Some(sanitized_error))
     }
 
-    /// Rolls back only newly added pre-Stage-3 ledger entries when Stage 3 aborted before disk commit,
-    /// preserving any previously dirty paths or prefixes untouched.
+    /// Rolls back only newly added pre-Stage-3 ledger entries (and any transient overflow flag)
+    /// when Stage 3 aborted before disk commit, preserving any previously dirty entries untouched.
     pub(crate) fn rollback_pending_commit(&mut self, token: &PendingCommitToken) {
-        if token.newly_added_paths.is_empty() && token.newly_added_prefixes.is_empty() {
+        if token.newly_added_paths.is_empty()
+            && token.newly_added_prefixes.is_empty()
+            && !token.set_full_rebuild_required
+        {
             return;
         }
         for path in &token.newly_added_paths {
@@ -438,6 +629,9 @@ impl IndexHealthTracker {
         }
         for prefix in &token.newly_added_prefixes {
             self.ledger.dirty_prefixes.remove(prefix);
+        }
+        if token.set_full_rebuild_required {
+            self.ledger.full_rebuild_required = false;
         }
         let _ = self.ledger.persist(&self.ledger_path);
     }
@@ -495,12 +689,91 @@ impl IndexHealthTracker {
         Some(self.snapshot.clone())
     }
 
+    /// Builds a compact bounded [`RecoveryLedgerState`] signaling a full rebuild on crash.
+    const fn compact_full_rebuild_ledger(&self) -> RecoveryLedgerState {
+        RecoveryLedgerState {
+            dirty_paths: BTreeSet::new(),
+            dirty_prefixes: BTreeSet::new(),
+            full_rebuild_required: true,
+            rebuilding: self.ledger.rebuilding,
+        }
+    }
+
+    /// Marks `full_rebuild_required = true` and drops per-path dirty sets to bound memory and disk.
+    fn escalate_full_rebuild_and_clear_dirty_sets(&mut self) {
+        self.ledger.full_rebuild_required = true;
+        self.ledger.dirty_paths.clear();
+        self.ledger.dirty_prefixes.clear();
+        self.observable_dirty_paths.clear();
+        self.observable_dirty_prefixes.clear();
+    }
+
     /// Returns true when any observable dirty paths, prefixes, or rebuild flags remain pending.
     fn has_observable_pending_work(&self) -> bool {
         !self.observable_dirty_paths.is_empty()
             || !self.observable_dirty_prefixes.is_empty()
             || self.ledger.full_rebuild_required
             || self.ledger.rebuilding
+    }
+
+    /// Persists the updated ledger and computes the next observable health snapshot after a
+    /// clean Stage 4 synchronization.
+    fn persist_and_finalize_synced_state(&mut self) -> Option<IndexHealthSnapshot> {
+        if self.ledger.persist(&self.ledger_path).is_err() {
+            self.escalate_full_rebuild_and_clear_dirty_sets();
+            let _ = self.ledger.persist(&self.ledger_path);
+            return self.apply_observable_state(
+                IndexHealthStatus::Degraded,
+                Some("Failed to persist index recovery ledger.".to_owned()),
+            );
+        }
+
+        if self.snapshot.status == IndexHealthStatus::Degraded {
+            return self.apply_observable_state(
+                IndexHealthStatus::Degraded,
+                self.snapshot.last_error.clone(),
+            );
+        }
+        if self.ledger.rebuilding || self.snapshot.status == IndexHealthStatus::Rebuilding {
+            return self.apply_observable_state(
+                IndexHealthStatus::Rebuilding,
+                self.snapshot.last_error.clone(),
+            );
+        }
+        if self.ledger.full_rebuild_required {
+            let error = self
+                .snapshot
+                .last_error
+                .clone()
+                .or_else(|| Some("SQLite index requires a full rebuild.".to_owned()));
+            return self.apply_observable_state(IndexHealthStatus::Degraded, error);
+        }
+        if self.has_observable_pending_work() {
+            return self.apply_observable_state(
+                IndexHealthStatus::Dirty,
+                self.snapshot.last_error.clone(),
+            );
+        }
+        self.apply_observable_state(IndexHealthStatus::Current, None)
+    }
+
+    /// Removes all dirty paths and prefixes strictly beneath `folder_prefix`, returning `true`
+    /// when any ledger or observable entry was removed.
+    fn remove_subtree_entries(&mut self, folder_prefix: &str) -> bool {
+        let mut removed_any = false;
+        if retain_non_descendants(&mut self.ledger.dirty_paths, folder_prefix) {
+            removed_any = true;
+        }
+        if retain_non_descendants(&mut self.observable_dirty_paths, folder_prefix) {
+            removed_any = true;
+        }
+        if retain_non_descendants(&mut self.ledger.dirty_prefixes, folder_prefix) {
+            removed_any = true;
+        }
+        if retain_non_descendants(&mut self.observable_dirty_prefixes, folder_prefix) {
+            removed_any = true;
+        }
+        removed_any
     }
 }
 
@@ -528,13 +801,21 @@ pub(crate) fn sanitize_index_error(error: &CoreError) -> String {
     }
 }
 
-/// Validates a JSON array of safe vault-relative paths or folder prefixes.
-fn parse_safe_relative_set(value: &Value) -> Option<BTreeSet<String>> {
+/// Returns true when `candidate` lies strictly beneath `folder_prefix` on a `/` segment boundary.
+fn is_descendant_of_folder(candidate: &str, folder_prefix: &str) -> bool {
+    candidate
+        .strip_prefix(folder_prefix)
+        .is_some_and(|remainder| remainder.starts_with('/'))
+}
+
+/// Validates a JSON array of exact canonical vault-relative folder prefixes.
+fn parse_safe_folder_prefix_set(value: &Value) -> Option<BTreeSet<String>> {
     let array = value.as_array()?;
     let mut entries = BTreeSet::new();
     for item in array {
         let text = item.as_str()?;
-        if !is_safe_ledger_relative_entry(text) {
+        let parsed = RelativeFolderPath::parse(text).ok()?;
+        if parsed.as_str() != text {
             return None;
         }
         entries.insert(text.to_owned());
@@ -542,23 +823,26 @@ fn parse_safe_relative_set(value: &Value) -> Option<BTreeSet<String>> {
     Some(entries)
 }
 
-/// Rejects empty, absolute, backslash, NUL, or traversal segments in persisted ledger paths.
-fn is_safe_ledger_relative_entry(entry: &str) -> bool {
-    if entry.is_empty()
-        || entry.len() > 1024
-        || entry.starts_with('/')
-        || entry.ends_with('/')
-        || entry.contains('\\')
-        || entry.contains('\0')
-    {
-        return false;
-    }
-    for segment in entry.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return false;
+/// Validates a JSON array of exact canonical vault-relative `.nom` file paths.
+fn parse_safe_nom_path_set(value: &Value) -> Option<BTreeSet<String>> {
+    let array = value.as_array()?;
+    let mut entries = BTreeSet::new();
+    for item in array {
+        let text = item.as_str()?;
+        let parsed = RelativeNomPath::parse(text).ok()?;
+        if parsed.as_str() != text {
+            return None;
         }
+        entries.insert(text.to_owned());
     }
-    true
+    Some(entries)
+}
+
+/// Retains only entries not strictly beneath `folder_prefix`, returning `true` when any were removed.
+fn retain_non_descendants(entries: &mut BTreeSet<String>, folder_prefix: &str) -> bool {
+    let initial_count = entries.len();
+    entries.retain(|entry| !is_descendant_of_folder(entry, folder_prefix));
+    entries.len() < initial_count
 }
 
 /// Expands a [`DirtyLedgerScope`] into concrete file-path and folder-prefix lists.
@@ -573,6 +857,23 @@ fn scope_entries(scope: &DirtyLedgerScope) -> (Vec<String>, Vec<String>) {
             (vec![first.clone(), second.clone()], Vec::new())
         }
         DirtyLedgerScope::SinglePath(path) => (vec![path.clone()], Vec::new()),
+    }
+}
+
+/// Verifies `ledger_path`, when present on disk, is a regular non-symlink, non-reparse file.
+fn verify_ledger_target_regular_or_absent(ledger_path: &Path) -> Result<(), CoreError> {
+    match fs::symlink_metadata(ledger_path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                return Err(CoreError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "Recovery ledger target must be a regular non-symlink file.",
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Io(error)),
     }
 }
 
@@ -694,5 +995,421 @@ mod tests {
         assert!(!ledger_file.exists());
 
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn rebuilding_status_is_preserved_across_synced_commits_and_non_structural_failures() {
+        let vault_root = unique_vault_dir("rebuilding-preserve");
+        let mut tracker = IndexHealthTracker::new(&vault_root);
+        let rebuild_snapshot = tracker
+            .begin_rebuilding()
+            .expect("must emit Rebuilding transition");
+        assert_eq!(rebuild_snapshot.status, IndexHealthStatus::Rebuilding);
+
+        let synced_token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath("Concurrent.nom".to_owned()));
+        let after_sync = tracker.complete_commit_synced(&synced_token);
+        assert!(
+            after_sync.is_none(),
+            "synced commit during Rebuilding must not clobber Rebuilding into Dirty"
+        );
+        assert_eq!(tracker.status(), IndexHealthStatus::Rebuilding);
+
+        let busy_token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath("Busy.nom".to_owned()));
+        let after_busy =
+            tracker.record_commit_index_failure(busy_token, false, "SQLite busy.".to_owned());
+        assert_eq!(
+            tracker.status(),
+            IndexHealthStatus::Rebuilding,
+            "non-structural failure during Rebuilding must keep Rebuilding status"
+        );
+        assert!(
+            after_busy.is_some(),
+            "recording dirty path during Rebuilding should update observable dirty_paths"
+        );
+        assert_eq!(tracker.snapshot().dirty_paths, vec!["Busy.nom".to_owned()]);
+
+        // Aborting the rebuild with live index intact must preserve the recorded dirty path as Dirty.
+        let aborted = tracker
+            .finish_aborted_rebuild_with_live_index()
+            .expect("aborting rebuild with recorded dirty path must transition to Dirty");
+        assert_eq!(aborted.status, IndexHealthStatus::Dirty);
+        assert_eq!(aborted.dirty_paths, vec!["Busy.nom".to_owned()]);
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn finish_aborted_rebuild_preserves_degraded_when_full_rebuild_required_or_persist_fails() {
+        let vault_root = unique_vault_dir("aborted-rebuild-degraded");
+        let mut tracker = IndexHealthTracker::new(&vault_root);
+        let _ = tracker.mark_degraded("Corrupt index.".to_owned());
+        assert_eq!(tracker.status(), IndexHealthStatus::Degraded);
+        assert!(tracker.ledger_state().full_rebuild_required);
+
+        let _ = tracker.begin_rebuilding();
+        assert_eq!(tracker.status(), IndexHealthStatus::Rebuilding);
+
+        let restored = tracker.finish_aborted_rebuild_with_live_index();
+        assert!(
+            restored.is_some(),
+            "aborting rebuild from full_rebuild_required must transition back to Degraded"
+        );
+        assert_eq!(
+            tracker.status(),
+            IndexHealthStatus::Degraded,
+            "finish_aborted_rebuild_with_live_index must never downgrade full_rebuild_required to Dirty"
+        );
+
+        // Blocking index-recovery.json with a directory causes persist failure -> must enter Degraded.
+        let clean_root = unique_vault_dir("aborted-rebuild-persist-fail");
+        let mut clean_tracker = IndexHealthTracker::new(&clean_root);
+        let _ = clean_tracker.begin_rebuilding();
+        let ledger_file = recovery_ledger_path(&clean_root);
+        let _ = fs::remove_file(&ledger_file);
+        fs::create_dir_all(&ledger_file).expect("replace ledger file with directory");
+        let persist_failed = clean_tracker.finish_aborted_rebuild_with_live_index();
+        assert!(persist_failed.is_some());
+        assert_eq!(
+            clean_tracker.status(),
+            IndexHealthStatus::Degraded,
+            "ledger persist failure in finish_aborted_rebuild_with_live_index must escalate to Degraded"
+        );
+        assert!(clean_tracker.ledger_state().full_rebuild_required);
+
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&clean_root);
+    }
+
+    #[test]
+    fn recovery_ledger_rejects_windows_drive_hidden_dos_and_control_entries() {
+        let vault_root = unique_vault_dir("ledger-unsafe-entries");
+        let ledger_path = recovery_ledger_path(&vault_root);
+        fs::create_dir_all(ledger_path.parent().expect("metadata parent"))
+            .expect("create metadata dir");
+
+        for payload in [
+            r#"{"schema_version":1,"dirty_paths":[],"dirty_prefixes":["C:/Windows/Temp"],"full_rebuild_required":false,"rebuilding":false}"#,
+            r#"{"schema_version":1,"dirty_paths":[],"dirty_prefixes":[".stratomicon"],"full_rebuild_required":false,"rebuilding":false}"#,
+            r#"{"schema_version":1,"dirty_paths":["notes/\u001b[31mred.nom"],"dirty_prefixes":[],"full_rebuild_required":false,"rebuilding":false}"#,
+            r#"{"schema_version":1,"dirty_paths":["CON.nom"],"dirty_prefixes":[],"full_rebuild_required":false,"rebuilding":false}"#,
+            r#"{"schema_version":1,"dirty_paths":[" alpha.nom"],"dirty_prefixes":[],"full_rebuild_required":false,"rebuilding":false}"#,
+            r#"{"schema_version":1,"dirty_paths":["notes/plain.txt"],"dirty_prefixes":[],"full_rebuild_required":false,"rebuilding":false}"#,
+            r#"{"schema_version":1,"dirty_paths":[],"dirty_prefixes":["notes//sub"],"full_rebuild_required":false,"rebuilding":false}"#,
+        ] {
+            fs::write(&ledger_path, payload).expect("write unsafe ledger payload");
+            assert!(
+                matches!(
+                    RecoveryLedgerState::load(&ledger_path),
+                    RecoveryLedgerLoadOutcome::Corrupt(_)
+                ),
+                "must reject unsafe ledger payload: {payload}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_metadata_dir_blocks_ledger_load_and_persist() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_vault_dir("ledger-symlink-meta");
+        let vault_root = base.join("vault");
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(&vault_root).expect("create vault dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        symlink(&outside_dir, vault_root.join(".stratomicon")).expect("symlink .stratomicon");
+
+        let ledger_path = recovery_ledger_path(&vault_root);
+        let mut state = RecoveryLedgerState::default();
+        state.dirty_paths.insert("Alpha.nom".to_owned());
+        assert!(
+            state.persist(&ledger_path).is_err(),
+            "persist must reject symlinked .stratomicon metadata directory"
+        );
+        assert!(
+            !outside_dir.join(INDEX_RECOVERY_LEDGER_FILE_NAME).exists(),
+            "persist must never write index-recovery.json outside vault_root"
+        );
+
+        let outside_ledger = outside_dir.join(INDEX_RECOVERY_LEDGER_FILE_NAME);
+        fs::write(
+            &outside_ledger,
+            "{\"schema_version\":1,\"dirty_paths\":[],\"dirty_prefixes\":[],\"full_rebuild_required\":false,\"rebuilding\":false}\n",
+        )
+        .expect("write outside ledger");
+        assert!(
+            matches!(
+                RecoveryLedgerState::load(&ledger_path),
+                RecoveryLedgerLoadOutcome::Corrupt(_)
+            ),
+            "load must reject symlinked .stratomicon metadata directory"
+        );
+        assert!(
+            outside_ledger.exists(),
+            "load must never delete files outside vault_root through a symlinked .stratomicon"
+        );
+
+        let clean = RecoveryLedgerState::default();
+        assert!(
+            clean.persist(&ledger_path).is_err(),
+            "clean persist must reject symlinked .stratomicon metadata directory"
+        );
+        assert!(
+            outside_ledger.exists(),
+            "clean persist must never delete files outside vault_root through a symlinked .stratomicon"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage3_abort_at_max_ledger_entries_keeps_ledger_loadable_and_avoids_poisoning_full_rebuild()
+    {
+        let vault_root = unique_vault_dir("ledger-max-entries");
+        let ledger_path = recovery_ledger_path(&vault_root);
+
+        let mut initial = RecoveryLedgerState::default();
+        for index in 0..MAX_RECOVERY_LEDGER_ENTRIES {
+            initial.dirty_paths.insert(format!("d/{index}.nom"));
+        }
+        initial
+            .persist(&ledger_path)
+            .expect("persist initial max entries");
+        let mut tracker = IndexHealthTracker::from_loaded_ledger(
+            &vault_root,
+            initial,
+            IndexHealthStatus::Dirty,
+            Some("busy".to_owned()),
+        );
+        assert!(!tracker.ledger_state().full_rebuild_required);
+
+        let token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath("d/overflow.nom".to_owned()));
+        assert!(
+            matches!(
+                RecoveryLedgerState::load(&ledger_path),
+                RecoveryLedgerLoadOutcome::Loaded(ref loaded) if loaded.full_rebuild_required
+            ),
+            "overflow pre-Stage-3 ledger must remain loadable with full_rebuild_required = true"
+        );
+
+        tracker.rollback_pending_commit(&token);
+        assert!(
+            !tracker.ledger_state().full_rebuild_required,
+            "Stage 3 abort must restore full_rebuild_required back to false"
+        );
+        assert_eq!(
+            tracker.ledger_state().dirty_paths.len(),
+            MAX_RECOVERY_LEDGER_ENTRIES
+        );
+        assert!(matches!(
+            RecoveryLedgerState::load(&ledger_path),
+            RecoveryLedgerLoadOutcome::Loaded(ref loaded) if !loaded.full_rebuild_required
+        ));
+
+        // Confirmed Stage 4 failure past MAX_RECOVERY_LEDGER_ENTRIES must escalate to Degraded
+        // with bounded, loadable ledger state.
+        let fail_token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath("d/overflow.nom".to_owned()));
+        let escalated =
+            tracker.record_commit_index_failure(fail_token, false, "SQLite busy.".to_owned());
+        assert!(escalated.is_some());
+        assert_eq!(tracker.status(), IndexHealthStatus::Degraded);
+        assert!(tracker.ledger_state().full_rebuild_required);
+        assert!(tracker.ledger_state().dirty_paths.is_empty());
+        assert!(matches!(
+            RecoveryLedgerState::load(&ledger_path),
+            RecoveryLedgerLoadOutcome::Loaded(ref loaded)
+                if loaded.full_rebuild_required && loaded.dirty_paths.is_empty()
+        ));
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn complete_commit_synced_for_folder_prefix_heals_descendant_dirty_paths_and_prefixes() {
+        let vault_root = unique_vault_dir("folder-prefix-descendant-heal");
+        let ledger_file = recovery_ledger_path(&vault_root);
+        let mut tracker = IndexHealthTracker::new(&vault_root);
+
+        let file_token = tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath(
+            "notes/sub/Alpha.nom".to_owned(),
+        ));
+        let _ = tracker.record_commit_index_failure(file_token, false, "SQLite busy.".to_owned());
+        let sub_token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::FolderPrefix("notes/sub".to_owned()));
+        let _ = tracker.record_commit_index_failure(sub_token, false, "SQLite busy.".to_owned());
+        let sibling_token = tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath(
+            "notes-extra/Keep.nom".to_owned(),
+        ));
+        let _ =
+            tracker.record_commit_index_failure(sibling_token, false, "SQLite busy.".to_owned());
+        assert_eq!(tracker.status(), IndexHealthStatus::Dirty);
+
+        // Syncing parent folder "notes" must clear descendants under "notes/" without touching "notes-extra/".
+        let delete_token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::FolderPrefix("notes".to_owned()));
+        let after_notes = tracker
+            .complete_commit_synced(&delete_token)
+            .expect("clearing descendants under notes must update observable snapshot");
+        assert_eq!(after_notes.status, IndexHealthStatus::Dirty);
+        assert_eq!(
+            after_notes.dirty_paths,
+            vec!["notes-extra/Keep.nom".to_owned()]
+        );
+        assert_eq!(after_notes.dirty_prefixes, Vec::<String>::new());
+
+        // Syncing sibling folder "notes-extra" heals the remaining dirty descendant -> Current.
+        let delete_sibling_token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::FolderPrefix("notes-extra".to_owned()));
+        let healed = tracker
+            .complete_commit_synced(&delete_sibling_token)
+            .expect("deleting folder must heal Dirty -> Current");
+        assert_eq!(healed.status, IndexHealthStatus::Current);
+        assert_eq!(healed.dirty_paths, Vec::<String>::new());
+        assert_eq!(healed.dirty_prefixes, Vec::<String>::new());
+        assert!(!ledger_file.exists());
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn clear_synced_scope_for_folder_prefix_heals_descendant_dirty_entries() {
+        let vault_root = unique_vault_dir("clear-synced-scope-descendants");
+        let ledger_file = recovery_ledger_path(&vault_root);
+        let mut tracker = IndexHealthTracker::new(&vault_root);
+
+        let file_token = tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath(
+            "notes/sub/Alpha.nom".to_owned(),
+        ));
+        let _ = tracker.record_commit_index_failure(file_token, false, "SQLite busy.".to_owned());
+        let sub_token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::FolderPrefix("notes/sub".to_owned()));
+        let _ = tracker.record_commit_index_failure(sub_token, false, "SQLite busy.".to_owned());
+        assert_eq!(tracker.status(), IndexHealthStatus::Dirty);
+
+        let healed = tracker
+            .clear_synced_scope(&DirtyLedgerScope::FolderPrefix("notes".to_owned()))
+            .expect("clear_synced_scope on parent prefix must heal Dirty -> Current");
+        assert_eq!(healed.status, IndexHealthStatus::Current);
+        assert_eq!(healed.dirty_paths, Vec::<String>::new());
+        assert_eq!(healed.dirty_prefixes, Vec::<String>::new());
+        assert!(!ledger_file.exists());
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn recovery_ledger_persist_rejects_payloads_exceeding_max_bytes() {
+        let vault_root = unique_vault_dir("ledger-persist-max-bytes");
+        let ledger_path = recovery_ledger_path(&vault_root);
+        let mut oversized = RecoveryLedgerState::default();
+        for index in 0..300_usize {
+            oversized
+                .dirty_paths
+                .insert(format!("d/{index:04}-{}.nom", "a".repeat(980)));
+        }
+        assert!(oversized.to_json_string().expect("serialize").len() > MAX_RECOVERY_LEDGER_BYTES);
+        let error = oversized
+            .persist(&ledger_path)
+            .expect_err("persist must reject oversized recovery ledger payloads");
+        assert!(matches!(
+            error,
+            CoreError::WorkspaceStateTooLarge {
+                max_length: MAX_RECOVERY_LEDGER_BYTES,
+                ..
+            }
+        ));
+        assert!(
+            !ledger_path.exists(),
+            "rejected oversized persist must not create an unloadable ledger on disk"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn finish_aborted_rebuild_near_max_ledger_bytes_keeps_persisted_ledger_loadable() {
+        // Case 1: filling dirty_paths during Rebuilding up to exact MAX_RECOVERY_LEDGER_BYTES
+        // and then aborting the rebuild must never produce an unloadable MAX + 1 ledger file.
+        let vault_root = unique_vault_dir("ledger-rebuilding-byte-boundary");
+        let ledger_path = recovery_ledger_path(&vault_root);
+        let mut tracker = IndexHealthTracker::new(&vault_root);
+        let _ = tracker.begin_rebuilding();
+        assert!(tracker.ledger_state().rebuilding);
+
+        let mut index: usize = 0;
+        loop {
+            let current_len = tracker
+                .ledger_state()
+                .to_json_string()
+                .expect("serialize")
+                .len();
+            let remaining = MAX_RECOVERY_LEDGER_BYTES.saturating_sub(current_len);
+            if remaining <= 1_020 {
+                break;
+            }
+            let path = format!("d/{index:04}-{}.nom", "a".repeat(980));
+            let token = tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath(path));
+            let _ = tracker.record_commit_index_failure(token, false, "SQLite busy.".to_owned());
+            index = index.saturating_add(1);
+        }
+
+        // Compute the path length that would land on exact MAX_RECOVERY_LEDGER_BYTES while rebuilding == true.
+        let base_state = tracker.ledger_state();
+        let current_len = base_state.to_json_string().expect("serialize").len();
+        let remaining = MAX_RECOVERY_LEDGER_BYTES.saturating_sub(current_len);
+        // Each added entry in a non-empty pretty JSON array adds 8 bytes (`    "<path>",\n`) + path.len().
+        let exact_max_path = format!("z/{}.nom", "b".repeat(remaining - 8 - 6));
+
+        let token =
+            tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath(exact_max_path.clone()));
+        let _ = tracker.record_commit_index_failure(token, false, "SQLite busy.".to_owned());
+        let _ = tracker.finish_aborted_rebuild_with_live_index();
+
+        let loaded = RecoveryLedgerState::load(&ledger_path);
+        assert!(
+            matches!(loaded, RecoveryLedgerLoadOutcome::Loaded(_)),
+            "persisted recovery ledger after aborted rebuild must remain loadable, got: {loaded:?}"
+        );
+
+        // Case 2: a pre-existing valid MAX_RECOVERY_LEDGER_BYTES ledger loaded with rebuilding == true
+        // must escalate cleanly to a compact loadable full_rebuild_required ledger on abort.
+        let loaded_root = unique_vault_dir("ledger-loaded-exact-max-abort");
+        let loaded_ledger_path = recovery_ledger_path(&loaded_root);
+        let mut exact_max_state = base_state;
+        exact_max_state.dirty_paths.insert(exact_max_path);
+        assert_eq!(
+            exact_max_state.to_json_string().expect("serialize").len(),
+            MAX_RECOVERY_LEDGER_BYTES
+        );
+        exact_max_state
+            .persist(&loaded_ledger_path)
+            .expect("exact MAX_RECOVERY_LEDGER_BYTES while rebuilding == true is valid on disk");
+
+        let mut loaded_tracker = IndexHealthTracker::from_loaded_ledger(
+            &loaded_root,
+            exact_max_state,
+            IndexHealthStatus::Rebuilding,
+            None,
+        );
+        let _ = loaded_tracker.finish_aborted_rebuild_with_live_index();
+        assert_eq!(loaded_tracker.status(), IndexHealthStatus::Degraded);
+        let loaded_after_abort = RecoveryLedgerState::load(&loaded_ledger_path);
+        assert!(
+            matches!(
+                loaded_after_abort,
+                RecoveryLedgerLoadOutcome::Loaded(ref state)
+                    if state.full_rebuild_required && state.dirty_paths.is_empty()
+            ),
+            "aborting exact-MAX rebuilding ledger must persist compact loadable Degraded ledger, got: {loaded_after_abort:?}"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&loaded_root);
     }
 }

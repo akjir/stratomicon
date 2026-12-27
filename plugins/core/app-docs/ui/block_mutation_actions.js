@@ -20,6 +20,10 @@ import {
     isPaneEntityStillActive,
 } from "./inline_edit_session.js";
 import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
+import {
+    isValidNomBlockChildren,
+    sanitizeIncomingEntityFile,
+} from "./nom_draft_validation.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -90,16 +94,26 @@ export async function handleDisplayAddBlock(
 
 /**
  * Replaces one Top-Level Block in `paneId` from a direct block Web Component mutation and persists it.
+ * Enforces strict block ownership via `expectedBlockId` (or `blockIndex`) and preserves the owned
+ * block's stable `id` and `directive`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} blockIndex Zero-based block index.
  * @param {NomBlock} updatedBlock Updated block AST node.
  * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @param {string | null} [expectedBlockId] Trusted host-captured block ID bound to the mounted block card.
  * @returns {Promise<boolean>}
  */
-export async function handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId) {
+export async function handleMutateBlock(
+    runtime,
+    controllers,
+    blockIndex,
+    updatedBlock,
+    paneId,
+    expectedBlockId = null
+) {
     const pane = runtime.getPane(paneId);
-    if (pane === null || pane.activeDetail === null) {
+    if (pane === null || pane.activeDetail === null || !updatedBlock || typeof updatedBlock !== "object") {
         return false;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
@@ -115,17 +129,50 @@ export async function handleMutateBlock(runtime, controllers, blockIndex, update
             ? pane.document.state.draftFile
             : pane.activeDetail.file;
     const nextFile = cloneNomFile(baseFile);
+    const blocks = nextFile.entity.blocks;
+    const pinnedBlockId =
+        typeof expectedBlockId === "string" && expectedBlockId.length > 0 ? expectedBlockId : null;
     let targetIndex = -1;
-    if (typeof updatedBlock?.id === "string" && updatedBlock.id.length > 0) {
-        targetIndex = nextFile.entity.blocks.findIndex((candidate) => candidate.id === updatedBlock.id);
+    if (pinnedBlockId !== null) {
+        targetIndex = blocks.findIndex((candidate) => candidate.id === pinnedBlockId);
+    } else if (typeof updatedBlock.id === "string" && updatedBlock.id.length > 0) {
+        targetIndex = blocks.findIndex((candidate) => candidate.id === updatedBlock.id);
     }
-    if (targetIndex < 0) {
+    if (
+        pinnedBlockId === null &&
+        targetIndex < 0 &&
+        Number.isInteger(blockIndex) &&
+        blockIndex >= 0 &&
+        blockIndex < blocks.length
+    ) {
         targetIndex = blockIndex;
     }
-    if (targetIndex < 0 || targetIndex >= nextFile.entity.blocks.length) {
+    if (targetIndex < 0 || targetIndex >= blocks.length) {
         return false;
     }
-    nextFile.entity.blocks[targetIndex] = updatedBlock;
+    const existingBlock = blocks[targetIndex];
+    if (
+        typeof updatedBlock.id === "string" &&
+        updatedBlock.id.length > 0 &&
+        updatedBlock.id !== existingBlock.id
+    ) {
+        return false;
+    }
+    if (
+        updatedBlock.children !== undefined &&
+        !isValidNomBlockChildren(updatedBlock.children)
+    ) {
+        return false;
+    }
+    blocks[targetIndex] = {
+        ...existingBlock,
+        children:
+            updatedBlock.children !== undefined
+                ? cloneNomFile(updatedBlock.children)
+                : existingBlock.children,
+        directive: existingBlock.directive,
+        id: existingBlock.id,
+    };
     return await controllers.save.saveStructuredEntity(
         nextFile,
         "Saved changes to .nom file.",
@@ -136,27 +183,36 @@ export async function handleMutateBlock(runtime, controllers, blockIndex, update
 
 /**
  * Commits a direct full-file AST mutation from an entity Web Component (such as entity-level metadata changes).
+ * Enforces structural validity and strict entity ownership (`entity.id`, `entity.directive`, `nomVersion`).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {NomFile} updatedFile Updated `NomFile` AST.
  * @param {string} [paneId] Target window ID (defaults to focused window).
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 export async function handleMutateFile(runtime, controllers, updatedFile, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane === null || pane.activeDetail === null) {
-        return;
+    if (pane === null || pane.activeDetail === null || pane.rawMode) {
+        return false;
+    }
+    const initialSanitized = sanitizeIncomingEntityFile(pane.activeDetail.file, updatedFile);
+    if (initialSanitized === null) {
+        return false;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
     if (pane.editMode && !(await ensureInlineCommitted(runtime, controllers, pane))) {
-        return;
+        return false;
     }
     if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
-        return;
+        return false;
     }
-    await controllers.save.saveStructuredEntity(
-        updatedFile,
+    const sanitizedFile = sanitizeIncomingEntityFile(pane.activeDetail.file, initialSanitized);
+    if (sanitizedFile === null) {
+        return false;
+    }
+    return await controllers.save.saveStructuredEntity(
+        sanitizedFile,
         "Saved changes to .nom file.",
         null,
         pane.paneId

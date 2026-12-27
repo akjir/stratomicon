@@ -143,7 +143,7 @@ fn map_field_filter(filter: &DeclarativeViewFilterSpec) -> QueryFilter {
     QueryFilter::Field {
         arg_index: None,
         block_directive: filter.block_directive.clone(),
-        case_sensitive: Some(filter.case_sensitive),
+        case_sensitive: filter.case_sensitive.then_some(true),
         field: filter.field.clone(),
         op: map_filter_op(filter.op),
         value: filter.value.as_ref().map(map_filter_value),
@@ -202,5 +202,85 @@ const fn map_target(target: DeclarativeViewTarget) -> QueryTarget {
     match target {
         DeclarativeViewTarget::Blocks => QueryTarget::Blocks,
         DeclarativeViewTarget::Entities => QueryTarget::Entities,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_plugin::parse_declarative_view;
+
+    use super::*;
+
+    const VIEW_WITH_OMITTED_AND_EXPLICIT_CASE_SENSITIVE: &str = r#"NOM 1.0.0
+
+view 7vIwCas001 2026-12-23T00:00:00Z {
+    view_spec 0.1.0
+    id project-tasks
+    title "Project tasks"
+    view_type list
+    page_size 50
+
+    source src001 2026-12-23T00:00:00Z {
+        target entities
+        entity_type acme_task
+
+        filter flt001 {
+            field project
+            op eq
+            value "000000000A"
+        }
+
+        filter flt002 {
+            field title_tag
+            op eq
+            value "Urgent"
+            case_sensitive true
+        }
+    }
+
+    column col001 2026-12-23T00:00:00Z {
+        field title
+        label "Title"
+        renderer text
+    }
+}
+"#;
+
+    #[test]
+    fn omitted_case_sensitive_compiles_to_none_while_true_compiles_to_some_true() {
+        let view = parse_declarative_view(VIEW_WITH_OMITTED_AND_EXPLICIT_CASE_SENSITIVE)
+            .expect("parse declarative view");
+        let query =
+            compile_declarative_view_query(&view, &DeclarativeViewQueryOverrides::default())
+                .expect("compile declarative view");
+
+        assert_eq!(
+            query.filter,
+            Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "acme_task".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "project".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("000000000A".to_owned())),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: Some(true),
+                        field: "title_tag".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("Urgent".to_owned())),
+                        values: None,
+                    },
+                ],
+            })
+        );
     }
 }

@@ -13,7 +13,8 @@ use crate::error::PluginError;
 use crate::manifest::blocks::args::{self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3};
 use crate::manifest::types::{
     BlockHandlerSpec, EntityHandlerSpec, FileHandlerMode, FileHandlerSpec,
-    DEFAULT_HANDLER_PRIORITY, MAX_MANIFEST_HANDLER_TARGETS,
+    DEFAULT_HANDLER_PRIORITY, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
+    MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_HANDLER_TARGETS,
 };
 use crate::manifest::validate;
 
@@ -291,6 +292,11 @@ fn parse_applies_to_field(field: &FieldNode) -> Result<Vec<String>, PluginError>
 /// Parses a quoted dot-prefixed `extensions` field rejecting duplicates and `.nom`.
 fn parse_extensions_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
     let line = field.location().line;
+    if field.arguments.len() > MAX_MANIFEST_FILE_HANDLER_EXTENSIONS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
+        });
+    }
     let mut normalized = Vec::with_capacity(field.arguments.len());
     let mut seen = HashSet::with_capacity(field.arguments.len());
     for token in &field.arguments {
@@ -319,6 +325,11 @@ fn parse_handler_directive_argument(field: &FieldNode) -> Result<String, PluginE
 /// Parses a quoted `mime_types` field rejecting duplicates and malformed values.
 fn parse_mime_types_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
     let line = field.location().line;
+    if field.arguments.len() > MAX_MANIFEST_FILE_HANDLER_MIME_TYPES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_FILE_HANDLER_MIME_TYPES,
+        });
+    }
     let mut normalized = Vec::with_capacity(field.arguments.len());
     let mut seen = HashSet::with_capacity(field.arguments.len());
     for token in &field.arguments {

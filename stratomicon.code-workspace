@@ -54,7 +54,6 @@
             "build",
             "crates/stratomicon-app/gen",
             "dist",
-            "plugins/core/mermaid/vendor",
             "plugins/core/pdf/wasm/target",
             "target"
         ],
@@ -549,7 +548,6 @@
                     "plugins/core/app-images",
                     "plugins/core/app-log",
                     "plugins/core/app-sync",
-                    "plugins/core/mermaid",
                     "plugins/core/pdf"
                 ],
                 "default": "plugins/core/pdf"

@@ -20,7 +20,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+    cpSync,
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    readdirSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -224,6 +233,35 @@ class CdpClient {
     }
 
     /**
+     * Evaluates an expression in a specific attached CDP target session (such as an OOPIF sandbox
+     * iframe) and returns its serialized value.
+     * @param {string} sessionId Attached CDP target session ID.
+     * @param {string} expression JavaScript expression.
+     * @param {number} [timeoutMs] Per-command timeout in milliseconds.
+     * @returns {Promise<any>}
+     */
+    async evaluateInSession(sessionId, expression, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
+        const result = await this.send(
+            "Runtime.evaluate",
+            {
+                awaitPromise: true,
+                expression,
+                returnByValue: true,
+            },
+            timeoutMs,
+            sessionId
+        );
+        if (result?.exceptionDetails) {
+            const detail =
+                result.exceptionDetails.exception?.description ??
+                result.exceptionDetails.text ??
+                "Frame evaluation exception";
+            throw new Error(detail);
+        }
+        return result?.result?.value;
+    }
+
+    /**
      * Returns true when the underlying WebSocket is currently open.
      * @returns {boolean}
      */
@@ -246,13 +284,14 @@ class CdpClient {
     }
 
     /**
-     * Sends one CDP command with per-command timeout and open-state validation.
+     * Sends one CDP command with per-command timeout, optional flattened `sessionId`, and open-state validation.
      * @param {string} method CDP method name.
      * @param {Record<string, unknown>} [params] Command parameters.
      * @param {number} [timeoutMs] Command timeout in milliseconds.
+     * @param {string | null} [sessionId] Optional attached OOPIF target session ID.
      * @returns {Promise<any>}
      */
-    send(method, params = {}, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
+    send(method, params = {}, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS, sessionId = null) {
         if (!this.isOpen() || !this.socket) {
             return Promise.reject(new Error(`CDP client is not open for ${method}.`));
         }
@@ -266,7 +305,10 @@ class CdpClient {
             }, timeoutMs);
             this.pending.set(id, { reject, resolve, timeoutId });
             try {
-                this.socket?.send(JSON.stringify({ id, method, params }));
+                const payload = sessionId
+                    ? { id, method, params, sessionId }
+                    : { id, method, params };
+                this.socket?.send(JSON.stringify(payload));
             } catch (error) {
                 this.pending.delete(id);
                 clearTimeout(timeoutId);
@@ -423,6 +465,8 @@ async function main() {
     const chromeStderr = [];
     const pageErrors = [];
     const consoleErrors = [];
+    /** @type {Set<string>} */
+    const activeFrameSessions = new Set();
     const runAbortController = new AbortController();
     let suitePassed = false;
 
@@ -518,6 +562,11 @@ async function main() {
             path.join(externalPluginsDir, "task-tracker"),
             { recursive: true }
         );
+        seedMultiModuleBlockE2ePlugin(externalPluginsDir);
+        const mermaidNompPath = resolveSiblingMermaidNompPath();
+        if (mermaidNompPath !== null) {
+            cpSync(mermaidNompPath, path.join(externalPluginsDir, path.basename(mermaidNompPath)));
+        }
 
         const serverPort = await allocateLoopbackPort();
         const cdpPort = await allocateLoopbackPort();
@@ -568,7 +617,11 @@ async function main() {
                 AbortSignal.timeout(DEFAULT_COMMAND_TIMEOUT_MS),
             ]),
         });
-        assert.equal(enableResponse.ok, true, "enabling allow_external via API must succeed");
+        assert.equal(
+            enableResponse.ok,
+            true,
+            `enabling allow_external via API must succeed (status=${enableResponse.status}, body=${await enableResponse.text()})`
+        );
 
         if (runAbortController.signal.aborted) {
             throw new Error("E2E run aborted before starting Chromium.");
@@ -601,8 +654,24 @@ async function main() {
 
         cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
         await cdp.connect();
+        cdp.on("Target.attachedToTarget", (params) => {
+            if (typeof params?.sessionId === "string" && params.sessionId.length > 0) {
+                activeFrameSessions.add(params.sessionId);
+                void cdp?.send("Runtime.enable", {}, 3_000, params.sessionId).catch(() => {});
+            }
+        });
+        cdp.on("Target.detachedFromTarget", (params) => {
+            if (typeof params?.sessionId === "string") {
+                activeFrameSessions.delete(params.sessionId);
+            }
+        });
         await cdp.send("Page.enable");
         await cdp.send("Runtime.enable");
+        await cdp.send("Target.setAutoAttach", {
+            autoAttach: true,
+            flatten: true,
+            waitForDebuggerOnStart: false,
+        });
         await cdp.send("Emulation.setDeviceMetricsOverride", {
             deviceScaleFactor: 1,
             height: 820,
@@ -808,6 +877,26 @@ async function main() {
         );
         logLine("[e2e] 4b. Real zero-code declarative task-tracker view mounted cleanly.");
 
+        // 4c. Real multi-file ES module + dynamic import() external `.nom` block handler in Chromium.
+        await runExternalMultiModuleNomBlockCheck({
+            activeFrameSessions,
+            baseUrl,
+            cdp,
+            vaultDir,
+        });
+        logLine("[e2e] 4c. Real multi-module + dynamic import() external .nom block handler verified.");
+
+        // 4d. Real external stratomicon-mermaid .nomp (mermaid@12.4.1) inside strict sandbox iframe.
+        if (mermaidNompPath !== null) {
+            await runExternalMermaidNompCheck({
+                activeFrameSessions,
+                baseUrl,
+                cdp,
+                vaultDir,
+            });
+            logLine("[e2e] 4d. Real stratomicon-mermaid .nomp (mermaid@12.4.1 SVG + theme-safe edit + Escape cancel + save + unload) verified.");
+        }
+
         // 5. Command Palette, Theme/Density/Motion, Live i18n, Settings/Vault modals, and Android Back stack.
         const uiFlowCheck = await cdp.evaluate(`(() => {
             // Open Command Palette via Alt+Shift+P and execute shell:open-settings.
@@ -978,7 +1067,10 @@ async function main() {
         assert.deepEqual(pageErrors, [], `unexpected page exceptions: ${pageErrors.join(" | ")}`);
         assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join(" | ")}`);
         suitePassed = true;
-        logLine("[e2e] ALL 7 REAL-ENGINE CHROMIUM SMOKE CHECKS PASSED (0 page errors, 0 console errors).");
+        const totalChecks = mermaidNompPath !== null ? 9 : 8;
+        logLine(
+            `[e2e] ALL ${totalChecks} REAL-ENGINE CHROMIUM SMOKE CHECKS PASSED (0 page errors, 0 console errors).`
+        );
     } finally {
         clearTimeout(globalDeadlineTimer);
         process.off("SIGINT", handleTerminationSignal);
@@ -999,10 +1091,20 @@ async function main() {
                             startupErrMsg: document.getElementById("startup-error-message")?.textContent,
                             windows: document.querySelectorAll(".tile-window").length,
                             toasts: Array.from(document.querySelectorAll(".tile-toast")).map((node) => node.textContent),
+                            sandboxIframes: Array.from(document.querySelectorAll("iframe[data-stratomicon-plugin-sandbox]")).map((el) => ({
+                                height: Math.round(el.getBoundingClientRect().height),
+                                pluginId: el.getAttribute("data-plugin-id"),
+                                surface: el.getAttribute("data-plugin-surface"),
+                            })),
+                            sandboxErrors: Array.from(document.querySelectorAll(".plugin-sandbox-error-card")).map((el) => el.textContent?.trim()),
+                            editingBlocks: Array.from(document.querySelectorAll(".block-card-editing")).map((el) => ({
+                                directive: el.dataset.blockDirective,
+                                text: el.textContent?.trim()?.slice(0, 200),
+                            })),
                         })`,
                         DIAGNOSTIC_TIMEOUT_MS
                     );
-                    process.stderr.write(`[page diag] ${JSON.stringify(diagnostics)}\n`);
+                    process.stderr.write(`[page diag] sessions=${activeFrameSessions.size} ${JSON.stringify(diagnostics)}\n`);
                 } catch {
                     // Ignore diagnostic evaluation errors during teardown.
                 }
@@ -1018,6 +1120,564 @@ async function main() {
             }
         }
     }
+}
+
+/**
+ * Evaluates a probe expression across all attached OOPIF CDP sessions until one returns truthy.
+ * @param {CdpClient} cdp Connected CDP client.
+ * @param {Set<string>} sessionIds Live attached OOPIF session IDs.
+ * @param {string} probeExpression JS expression returning a truthy result inside the target iframe.
+ * @param {string} description Human-readable expectation.
+ * @param {number} [timeoutMs] Wait timeout in milliseconds.
+ * @returns {Promise<{ sessionId: string, value: any }>}
+ */
+async function waitForMatchingFrameSession(
+    cdp,
+    sessionIds,
+    probeExpression,
+    description,
+    timeoutMs = DEFAULT_STEP_TIMEOUT_MS
+) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        for (const sessionId of [...sessionIds]) {
+            try {
+                const value = await cdp.evaluateInSession(sessionId, probeExpression, 2_000);
+                if (value) {
+                    return { sessionId, value };
+                }
+            } catch {
+                // Session may have detached or belong to another frame.
+            }
+        }
+        await delayMs(80);
+    }
+    throw new Error(`Timed out waiting for frame session: ${description}`);
+}
+
+/**
+ * Recursively collects all `.nom` files inside `vaultDir` outside `.stratomicon`.
+ * @param {string} dirPath Directory to scan.
+ * @returns {Array<string>}
+ */
+function listVaultNomFiles(dirPath) {
+    /** @type {Array<string>} */
+    const found = [];
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+        if (entry.name.startsWith(".")) {
+            continue;
+        }
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+            found.push(...listVaultNomFiles(fullPath));
+        } else if (entry.name.endsWith(".nom")) {
+            found.push(fullPath);
+        }
+    }
+    return found;
+}
+
+/**
+ * Resolves the built `stratomicon-mermaid` `.nomp` archive when present beside this workspace.
+ * @returns {string | null}
+ */
+function resolveSiblingMermaidNompPath() {
+    const envPath = process.env.STRATOMICON_MERMAID_NOMP;
+    if (typeof envPath === "string" && envPath.trim().length > 0 && existsSync(envPath.trim())) {
+        return envPath.trim();
+    }
+    const siblingCandidate = path.resolve(
+        REPO_ROOT,
+        "..",
+        "stratomicon-mermaid",
+        "dist",
+        "plugins",
+        "stratomicon-mermaid-0.1.0.nomp"
+    );
+    return existsSync(siblingCandidate) ? siblingCandidate : null;
+}
+
+/**
+ * Seeds a multi-file ES module + dynamic `import()` external `.nom` block-handler plugin into
+ * `externalPluginsDir` to verify multi-module loading, auto-height, live editing, and resting click.
+ * @param {string} externalPluginsDir Target `.stratomicon/plugins` directory.
+ */
+function seedMultiModuleBlockE2ePlugin(externalPluginsDir) {
+    const pluginRoot = path.join(externalPluginsDir, "multi-block-e2e");
+    mkdirSync(path.join(pluginRoot, "rulesets"), { recursive: true });
+    mkdirSync(path.join(pluginRoot, "ui"), { recursive: true });
+
+    writeFileSync(
+        path.join(pluginRoot, "plugin.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "plugin mUlT1B10cK 2026-12-09T00:00:00Z {",
+            "    plugin_spec 0.4.0",
+            "    id multi-block-e2e",
+            '    name "Multi module block"',
+            "    version 0.1.0",
+            '    description "Multi-file ES module and dynamic import block handler E2E fixture."',
+            "    origin external",
+            "",
+            "    ui ui-main 2026-12-09T00:00:00Z {",
+            '        entry "ui/index.js"',
+            '        styles "ui/styles.css"',
+            "    }",
+            "",
+            "    ruleset_file rs-card 2026-12-09T00:00:00Z {",
+            '        path "rulesets/card.nom"',
+            "    }",
+            "",
+            "    block_handler bh-card 2026-12-09T00:00:00Z {",
+            "        directive multi-block-e2e_card",
+            "        applies_to *",
+            "        tag_name multi-block-e2e-view",
+            "        priority 100",
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    writeFileSync(
+        path.join(pluginRoot, "rulesets", "card.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "ruleset rDeF000001 2026-12-09T00:00:00Z {",
+            "    ruleset_spec 0.5.0",
+            "    version 0.1.0",
+            "    namespace multi-block-e2e",
+            '    description "Multi-module E2E card block."',
+            "",
+            "    block_rule blk-card 2026-12-09T00:00:00Z {",
+            "        directive multi-block-e2e_card",
+            "        applies_to *",
+            '        description "Multi-module test card block."',
+            "        sub_blocks closed",
+            "        unknown_fields preserve",
+            "        max_stmts 8",
+            "        field body {",
+            "            name body",
+            "            cardinality 1 1",
+            '            description "Card text body."',
+            "            arg 1 {",
+            "                type string",
+            '                default "initial"',
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    writeFileSync(
+        path.join(pluginRoot, "ui", "styles.css"),
+        [
+            ".mm-card-resting { padding: 14px; min-height: 112px; display: flex; flex-direction: column; gap: 8px; cursor: pointer; }",
+            ".mm-card-editor { padding: 10px; display: flex; flex-direction: column; gap: 8px; }",
+            ".mm-card-textarea { width: 100%; min-height: 96px; }",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    writeFileSync(
+        path.join(pluginRoot, "ui", "helper.js"),
+        [
+            'export function readBody(block) {',
+            '    const field = (block?.children ?? []).find((m) => m.kind === "field" && m.name === "body");',
+            '    return String(field?.arguments?.[0]?.value ?? "");',
+            "}",
+            'export function writeBody(block, value) {',
+            '    if (!Array.isArray(block.children)) { block.children = []; }',
+            '    const existing = block.children.find((m) => m.kind === "field" && m.name === "body");',
+            '    if (existing) { existing.arguments = [{ kind: "quoted", value }]; return; }',
+            '    block.children.push({ arguments: [{ kind: "quoted", value }], kind: "field", name: "body" });',
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    writeFileSync(
+        path.join(pluginRoot, "ui", "lazy_chunk.js"),
+        ['export function formatLazyTag(text) { return `LAZY:${text || "empty"}`; }', ""].join("\n"),
+        "utf8"
+    );
+
+    writeFileSync(
+        path.join(pluginRoot, "ui", "index.js"),
+        [
+            'import { readBody, writeBody } from "./helper.js";',
+            'const TAG = "multi-block-e2e-view";',
+            "export function registerNomComponents(globalObject = globalThis) {",
+            "    if (globalObject.customElements.get(TAG)) return;",
+            "    class MultiBlockView extends globalObject.HTMLElement {",
+            "        setPluginContext(ctx) { this._ctx = ctx; void this._render(); }",
+            "        updateNomContext(nom) { this._ctx = { ...this._ctx, nom }; void this._render(); }",
+            "        async _render() {",
+            "            const nom = this._ctx?.nom;",
+            "            const block = nom?.block;",
+            "            if (!block) return;",
+            "            const doc = this.ownerDocument;",
+            "            if (nom.isEditing && !nom.readOnly) {",
+            '                nom.onRegisterCardChrome?.("default");',
+            '                const wrap = doc.createElement("div");',
+            '                wrap.className = "mm-card-editor";',
+            '                const area = doc.createElement("textarea");',
+            '                area.className = "mm-card-textarea";',
+            "                area.value = readBody(block);",
+            '                area.addEventListener("input", () => {',
+            "                    writeBody(block, area.value);",
+            "                    nom.onInputBlock?.(block);",
+            "                    nom.onDirtyChange?.();",
+            "                });",
+            "                wrap.appendChild(area);",
+            "                this.replaceChildren(wrap);",
+            "                return;",
+            "            }",
+            '            nom.onRegisterCardChrome?.("framed");',
+            '            const wrap = doc.createElement("div");',
+            '            wrap.className = "mm-card-resting";',
+            '            wrap.addEventListener("click", (ev) => { ev.stopPropagation(); nom.onStartEdit?.(null); });',
+            '            const icon = nom.createIcon?.("check", "mm-check-icon");',
+            "            if (icon) wrap.appendChild(icon);",
+            '            const lazyMod = await import("./lazy_chunk.js");',
+            '            const badge = doc.createElement("div");',
+            '            badge.className = "mm-card-output";',
+            "            badge.textContent = lazyMod.formatLazyTag(readBody(block));",
+            "            wrap.appendChild(badge);",
+            "            this.replaceChildren(wrap);",
+            "        }",
+            "    }",
+            "    globalObject.customElements.define(TAG, MultiBlockView);",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+}
+
+/**
+ * Ensures the primary `app-docs` tile window is visible, focused, displaying a `.nom` document, and
+ * switched into Edit mode so Add-Block buttons are reachable.
+ * @param {CdpClient} cdp Connected CDP client.
+ */
+async function ensureAppDocsInEditMode(cdp) {
+    await cdp.evaluate(`(() => {
+        const docsTile = document.querySelector('.tile-window[data-plugin-id="app-docs"]');
+        if (docsTile) {
+            docsTile.click();
+        }
+    })()`);
+    await cdp.waitFor(
+        `(() => {
+            const tile = document.querySelector('.tile-window[data-plugin-id="app-docs"]');
+            return Boolean(tile && tile.querySelector('[data-action="toggle-edit-mode"], #edit-mode-btn, .mode-toggle-btn, .add-block-bar'));
+        })()`,
+        "app-docs workspace toolbar"
+    );
+    await cdp.evaluate(`(() => {
+        const tile = document.querySelector('.tile-window[data-plugin-id="app-docs"]');
+        if (!tile) return;
+        const pane = tile.querySelector(".display-pane");
+        if (pane?.dataset?.mode !== "edit") {
+            const editBtn = Array.from(tile.querySelectorAll("button")).find(
+                (btn) => btn.textContent?.trim() === "Edit" && !btn.disabled
+            );
+            editBtn?.click();
+        }
+    })()`);
+    await cdp.waitFor(
+        `(() => {
+            const tile = document.querySelector('.tile-window[data-plugin-id="app-docs"]');
+            const bar = tile?.querySelector(".add-block-bar");
+            return Boolean(bar && !bar.hidden && bar.querySelectorAll("button").length > 0);
+        })()`,
+        "app-docs Edit mode with visible Add block bar"
+    );
+}
+
+/**
+ * Exercises the seeded multi-file ES module + dynamic `import()` external `.nom` block handler
+ * end-to-end inside Chromium.
+ * @param {{ activeFrameSessions: Set<string>, baseUrl: string, cdp: CdpClient, vaultDir: string }} deps
+ */
+async function runExternalMultiModuleNomBlockCheck(deps) {
+    const { activeFrameSessions, cdp, vaultDir } = deps;
+    await ensureAppDocsInEditMode(cdp);
+
+    // Click the Add block button for multi-block-e2e_card.
+    await cdp.waitFor(
+        `Boolean(document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="multi-block-e2e_card"]'))`,
+        "multi-block-e2e_card button in Add block bar"
+    );
+    await cdp.evaluate(`(() => {
+        const btn = document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="multi-block-e2e_card"]');
+        btn?.click();
+    })()`);
+
+    // Wait for the sandboxed nom_block iframe to mount in edit mode and type into its textarea.
+    const editFrame = await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `Boolean(document.querySelector("multi-block-e2e-view .mm-card-textarea"))`,
+        "multi-block-e2e edit textarea inside sandbox iframe"
+    );
+    await cdp.evaluateInSession(
+        editFrame.sessionId,
+        `(() => {
+            const area = document.querySelector("multi-block-e2e-view .mm-card-textarea");
+            area.value = "MultiModuleLiveValue";
+            area.dispatchEvent(new Event("input", { bubbles: true }));
+            return true;
+        })()`
+    );
+    await delayMs(120);
+
+    // Click Done on the enclosing editing block card in the host DOM.
+    await cdp.evaluate(`(() => {
+        const card = document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e_card"]');
+        const doneBtn = Array.from(card?.querySelectorAll(".inline-editor-footer button") ?? []).find(
+            (btn) => btn.textContent?.trim() === "Done"
+        );
+        doneBtn?.click();
+    })()`);
+
+    // Wait for resting view to mount inside a fresh sandbox iframe and execute dynamic import("./lazy_chunk.js").
+    const restingFrame = await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `(() => {
+            const out = document.querySelector("multi-block-e2e-view .mm-card-output")?.textContent ?? "";
+            const hasIcon = Boolean(document.querySelector("multi-block-e2e-view svg.mm-check-icon"));
+            return out === "LAZY:MultiModuleLiveValue" && hasIcon ? { hasIcon, out } : false;
+        })()`,
+        "multi-block-e2e resting dynamic import output and nom.createIcon SVG"
+    );
+    assert.equal(restingFrame.value.out, "LAZY:MultiModuleLiveValue");
+    assert.equal(restingFrame.value.hasIcon, true);
+
+    // Verify automatic ResizeObserver -> nom.reportHeight resized the host iframe > 100px.
+    await cdp.waitFor(
+        `(() => {
+            const iframe = document.querySelector('.block-card[data-block-directive="multi-block-e2e_card"] iframe.plugin-sandbox-iframe-nom_block');
+            return Boolean(iframe && iframe.getBoundingClientRect().height >= 100);
+        })()`,
+        "auto-resized nom_block iframe height >= 100px"
+    );
+
+    // Verify persisted `.nom` file on disk contains the edited block content.
+    const savedOnDisk = listVaultNomFiles(vaultDir).some((filePath) => {
+        const text = readFileSync(filePath, "utf8");
+        return text.includes("multi-block-e2e_card") && text.includes("MultiModuleLiveValue");
+    });
+    assert.equal(savedOnDisk, true, "saved .nom document on disk must contain MultiModuleLiveValue");
+
+    // Verify clicking the resting card inside the sandbox iframe opens inline edit mode via nom.onStartEdit.
+    await cdp.evaluateInSession(
+        restingFrame.sessionId,
+        `(() => {
+            document.querySelector("multi-block-e2e-view .mm-card-resting")?.click();
+            return true;
+        })()`
+    );
+    await cdp.waitFor(
+        `Boolean(document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e_card"]'))`,
+        "resting iframe click transitioning host block card into inline edit mode"
+    );
+    // Cancel edit to return to clean state.
+    await cdp.evaluate(`(() => {
+        const card = document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e_card"]');
+        const cancelBtn = Array.from(card?.querySelectorAll(".inline-editor-footer button") ?? []).find(
+            (btn) => btn.textContent?.trim() === "Cancel"
+        );
+        cancelBtn?.click();
+    })()`);
+}
+
+/**
+ * Exercises the real packaged `stratomicon-mermaid-0.1.0.nomp` (`mermaid@12.4.1`) end-to-end
+ * inside Stratomicon's strict `<iframe sandbox="allow-scripts">` in headless Chromium.
+ * @param {{ activeFrameSessions: Set<string>, baseUrl: string, cdp: CdpClient, vaultDir: string }} deps
+ */
+async function runExternalMermaidNompCheck(deps) {
+    const { activeFrameSessions, baseUrl, cdp, vaultDir } = deps;
+    await ensureAppDocsInEditMode(cdp);
+
+    await cdp.waitFor(
+        `Boolean(document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="stratomicon-mermaid_diagram"]'))`,
+        "stratomicon-mermaid_diagram button in Add block bar"
+    );
+    await cdp.evaluate(`(() => {
+        const btn = document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="stratomicon-mermaid_diagram"]');
+        btn?.click();
+    })()`);
+
+    // Wait for editor textarea inside sandbox iframe, enter diagram source, and verify real Mermaid live preview SVG.
+    const editFrame = await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `Boolean(document.querySelector("stratomicon-mermaid-block .mermaid-source-area"))`,
+        "stratomicon-mermaid edit textarea inside sandbox iframe"
+    );
+    await cdp.evaluateInSession(
+        editFrame.sessionId,
+        `(() => {
+            const area = document.querySelector("stratomicon-mermaid-block .mermaid-source-area");
+            area.value = "flowchart TD\\n    Alpha[Start] --> Beta[Verified]";
+            area.dispatchEvent(new Event("input", { bubbles: true }));
+            return true;
+        })()`
+    );
+
+    const previewSvgCheck = await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `(() => {
+            const host = document.querySelector("stratomicon-mermaid-block .mermaid-block-preview-canvas .mermaid-svg-host");
+            const svg = host?.shadowRoot?.querySelector("svg") ?? null;
+            if (!svg) return false;
+            const text = svg.textContent ?? "";
+            const rect = svg.getBoundingClientRect();
+            return text.includes("Start") && text.includes("Verified") && rect.height > 20
+                ? { height: Math.round(rect.height), width: Math.round(rect.width) }
+                : false;
+        })()`,
+        "real mermaid@12.4.1 live preview SVG inside ShadowRoot",
+        20_000
+    );
+    assert.ok(previewSvgCheck.value.height > 20, "live preview SVG must have positive rendered height");
+
+    // Toggle shell theme while actively editing inside the sandbox iframe and verify the textarea
+    // DOM/value stays intact while the sandbox theme and preview SVG re-render cleanly.
+    await cdp.evaluate(`document.getElementById("tile-theme-btn")?.click()`);
+    await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `(() => {
+            const theme = document.documentElement?.getAttribute("data-theme") ?? "";
+            const area = document.querySelector("stratomicon-mermaid-block .mermaid-source-area");
+            const svg = document.querySelector("stratomicon-mermaid-block .mermaid-block-preview-canvas .mermaid-svg-host")?.shadowRoot?.querySelector("svg") ?? null;
+            return theme === "light" && Boolean(area && area.value.includes("Beta[Verified]") && svg && svg.textContent?.includes("Verified"));
+        })()`,
+        "stratomicon-mermaid inline editor preserving textarea and preview across dark->light theme toggle",
+        15_000
+    );
+    await cdp.evaluate(`document.getElementById("tile-theme-btn")?.click()`);
+    await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `document.documentElement?.getAttribute("data-theme") === "dark"`,
+        "stratomicon-mermaid sandbox theme returning to dark",
+        10_000
+    );
+
+    // Commit inline edit via Done button.
+    await cdp.evaluate(`(() => {
+        const card = document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid_diagram"]');
+        const doneBtn = Array.from(card?.querySelectorAll(".inline-editor-footer button") ?? []).find(
+            (btn) => btn.textContent?.trim() === "Done"
+        );
+        doneBtn?.click();
+    })()`);
+
+    // Verify resting view mounts real Mermaid SVG inside ShadowRoot and iframe auto-sizes cleanly.
+    const restingFrame = await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `(() => {
+            const resting = document.querySelector("stratomicon-mermaid-block .mermaid-block-resting");
+            const host = resting?.querySelector(".mermaid-block-canvas .mermaid-svg-host");
+            const svg = host?.shadowRoot?.querySelector("svg") ?? null;
+            if (!svg) return false;
+            const text = svg.textContent ?? "";
+            const rect = svg.getBoundingClientRect();
+            const label = resting?.querySelector(".mermaid-block-label")?.textContent?.trim() ?? "";
+            return text.includes("Start") && text.includes("Verified") && rect.height > 20
+                ? { height: Math.round(rect.height), label, width: Math.round(rect.width) }
+                : false;
+        })()`,
+        "real mermaid@12.4.1 resting SVG inside ShadowRoot",
+        20_000
+    );
+    assert.equal(restingFrame.value.label, "Mermaid", "resting header must show Mermaid badge");
+    assert.ok(restingFrame.value.height > 20);
+
+    await cdp.waitFor(
+        `(() => {
+            const iframe = document.querySelector('.block-card[data-block-directive="stratomicon-mermaid_diagram"] iframe.plugin-sandbox-iframe-nom_block');
+            return Boolean(iframe && iframe.getBoundingClientRect().height >= 100);
+        })()`,
+        "stratomicon-mermaid resting iframe auto-height >= 100px"
+    );
+
+    // Verify saved .nom file on disk contains the Mermaid block and diagram source.
+    const savedOnDisk = listVaultNomFiles(vaultDir).some((filePath) => {
+        const text = readFileSync(filePath, "utf8");
+        return text.includes("stratomicon-mermaid_diagram") && text.includes("Alpha[Start] --> Beta[Verified]");
+    });
+    assert.equal(savedOnDisk, true, "saved .nom file must persist stratomicon-mermaid_diagram source");
+
+    // Verify clicking the resting Mermaid card inside the sandbox iframe re-opens edit mode,
+    // typing a draft edit, and pressing Escape inside the iframe cancels cleanly without saving.
+    await cdp.evaluateInSession(
+        restingFrame.sessionId,
+        `(() => {
+            document.querySelector("stratomicon-mermaid-block .mermaid-block-resting")?.click();
+            return true;
+        })()`
+    );
+    await cdp.waitFor(
+        `Boolean(document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid_diagram"]'))`,
+        "stratomicon-mermaid resting click transitioning host block card into inline edit mode"
+    );
+    const reopenEditFrame = await waitForMatchingFrameSession(
+        cdp,
+        activeFrameSessions,
+        `Boolean(document.querySelector("stratomicon-mermaid-block .mermaid-source-area"))`,
+        "stratomicon-mermaid reopened edit textarea inside sandbox iframe"
+    );
+    await cdp.evaluateInSession(
+        reopenEditFrame.sessionId,
+        `(() => {
+            const area = document.querySelector("stratomicon-mermaid-block .mermaid-source-area");
+            area.value = "flowchart LR\\n    Unsaved[Transient] --> Discard[Gone]";
+            area.dispatchEvent(new Event("input", { bubbles: true }));
+            area.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+            return true;
+        })()`
+    );
+    await cdp.waitFor(
+        `document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid_diagram"]') === null`,
+        "Escape inside stratomicon-mermaid sandbox textarea cancelling inline edit"
+    );
+    const revertedOnDisk = listVaultNomFiles(vaultDir).every(
+        (filePath) => !readFileSync(filePath, "utf8").includes("Unsaved[Transient]")
+    );
+    assert.equal(revertedOnDisk, true, "Escape cancel must never persist transient Mermaid draft edits");
+
+    // Disable stratomicon-mermaid via API and confirm iframe unloads cleanly.
+    const disableResp = await fetch(`${baseUrl}/api/plugins/enabled`, {
+        body: JSON.stringify({ enabled: false, pluginId: "stratomicon-mermaid" }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+        signal: AbortSignal.timeout(DEFAULT_COMMAND_TIMEOUT_MS),
+    });
+    assert.equal(
+        disableResp.ok,
+        true,
+        `disabling stratomicon-mermaid via API must succeed (status=${disableResp.status})`
+    );
+    await cdp.waitFor(
+        `document.querySelector('iframe[data-plugin-id="stratomicon-mermaid"]') === null`,
+        "stratomicon-mermaid sandbox iframe teardown on plugin disable"
+    );
 }
 
 /**

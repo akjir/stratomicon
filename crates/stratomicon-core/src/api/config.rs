@@ -12,6 +12,7 @@ use crate::config::{ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue, Mc
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::services::EventLogSink;
+use crate::sync::webdav_config::WebDavConfig;
 
 impl CoreApi {
     /// Returns a read-only reference to the active resolved [`ConfigDocument`] without
@@ -27,13 +28,26 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when the path is invalid or loading/persisting `config.nom` fails.
     pub fn configure_config_path(&mut self, path: &Path) -> Result<ConfigSnapshot, CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.configure_path(path)?;
+        self.clear_webdav_credentials_if_origin_changed(previous_webdav);
         if let Some(parent) = path.parent() {
             self.logging.configure_default_directory_under(parent);
         }
         self.logging.sync_from_config(self.config.document());
+        let restore_enabled = self.config.is_workspace_state_enabled();
+        let vault_epoch = self.vault_session.vault_epoch();
+        {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.workspace
+                .clear_when_disabled(restore_enabled, &mut sink);
+        }
         if self.plugins.sync_policy_from_config(&self.config) {
-            let vault_epoch = self.vault_session.vault_epoch();
             let open_vault = self.vault_session.optional_open_vault_mut();
             let mut sink = EventLogSink::new(
                 &mut self.events,
@@ -120,26 +134,18 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
-        let vault_epoch = self.vault_session.vault_epoch();
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let section = self.config.plugin_remove_option_quiet(
             self.plugins.registry(),
             plugin_id,
             scope,
             key,
         )?;
-        if matches!(scope, ConfigScope::Module(name) if name == "logging") {
-            self.logging.sync_from_config(self.config.document());
-        }
-        let mut sink = EventLogSink::new(
-            &mut self.events,
-            self.logging.store_mut(),
-            vault_epoch,
-            self.active_source,
+        self.apply_post_config_mutation_effects(
+            scope.clone(),
+            vec![key.to_owned()],
+            previous_webdav,
         );
-        sink.emit(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope: scope.clone(),
-        });
         Ok(section)
     }
 
@@ -159,7 +165,7 @@ impl CoreApi {
         key: &str,
         value: ConfigValue,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
-        let vault_epoch = self.vault_session.vault_epoch();
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let section = self.config.plugin_set_option_quiet(
             self.plugins.registry(),
             plugin_id,
@@ -167,19 +173,11 @@ impl CoreApi {
             key,
             value,
         )?;
-        if matches!(scope, ConfigScope::Module(name) if name == "logging") {
-            self.logging.sync_from_config(self.config.document());
-        }
-        let mut sink = EventLogSink::new(
-            &mut self.events,
-            self.logging.store_mut(),
-            vault_epoch,
-            self.active_source,
+        self.apply_post_config_mutation_effects(
+            scope.clone(),
+            vec![key.to_owned()],
+            previous_webdav,
         );
-        sink.emit(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope: scope.clone(),
-        });
         Ok(section)
     }
 
@@ -193,8 +191,13 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<ConfigSnapshot, CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.remove_option(scope, key)?;
-        self.apply_post_config_mutation_effects(scope.clone(), vec![key.to_owned()]);
+        self.apply_post_config_mutation_effects(
+            scope.clone(),
+            vec![key.to_owned()],
+            previous_webdav,
+        );
         Ok(snapshot)
     }
 
@@ -204,10 +207,12 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] on syntax, validation, bound, or persistence failures.
     pub fn save_raw_config_nom(&mut self, raw_source: &str) -> Result<ConfigSnapshot, CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.save_raw_nom(raw_source)?;
         self.apply_post_config_mutation_effects(
             ConfigScope::Module("global".to_owned()),
             Vec::new(),
+            previous_webdav,
         );
         Ok(snapshot)
     }
@@ -223,13 +228,20 @@ impl CoreApi {
         key: &str,
         value: ConfigValue,
     ) -> Result<ConfigSnapshot, CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.set_option(&scope, key, value)?;
-        self.apply_post_config_mutation_effects(scope, vec![key.to_owned()]);
+        self.apply_post_config_mutation_effects(scope, vec![key.to_owned()], previous_webdav);
         Ok(snapshot)
     }
 
-    /// Synchronizes workspace state, logging, plugin policy/rulesets, and domain events after config writes.
-    fn apply_post_config_mutation_effects(&mut self, scope: ConfigScope, keys: Vec<String>) {
+    /// Synchronizes `WebDAV` credentials, workspace state, logging, plugin policy/rulesets, and domain events after config writes.
+    fn apply_post_config_mutation_effects(
+        &mut self,
+        scope: ConfigScope,
+        keys: Vec<String>,
+        previous_webdav: Option<(String, WebDavConfig)>,
+    ) {
+        self.clear_webdav_credentials_if_origin_changed(previous_webdav);
         let restore_enabled = self.config.is_workspace_state_enabled();
         let vault_epoch = self.vault_session.vault_epoch();
         {

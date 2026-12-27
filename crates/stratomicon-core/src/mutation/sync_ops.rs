@@ -21,7 +21,7 @@ use stratomicon_ruleset::CompiledRegistry;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
-use crate::history::MAX_HISTORY_SNAPSHOT_BYTES;
+use crate::history::{HistoryRetentionPolicy, MAX_HISTORY_SNAPSHOT_BYTES};
 use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::revision::Revision;
@@ -30,7 +30,11 @@ use crate::storage::files::{FileStore, MAX_VAULT_BINARY_BYTES};
 use crate::storage::index::IndexService;
 
 use super::coordinator::MutationCoordinator;
-use super::helpers::enforce_structured_ruleset_validation;
+use super::helpers::{
+    canonicalize_target_vault_parent, enforce_structured_ruleset_validation,
+    has_live_duplicate_nom_on_disk, resolve_effective_physical_path,
+    resolve_live_nom_identity_path,
+};
 use super::types::{
     IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedHistoryCapture,
     PreparedStage, RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
@@ -65,9 +69,11 @@ enum SyncWriteContent {
 
 /// Stage 1 inspection result for the target path on local disk.
 struct InspectedSyncTarget {
+    effective_relative: String,
     existing_absolute: Option<PathBuf>,
     history_capture: Option<PreparedHistoryCapture>,
     observed_revision: ObservedRevision,
+    previous_entity_id: Option<String>,
     previous_revision: Option<String>,
 }
 
@@ -75,6 +81,7 @@ struct InspectedSyncTarget {
 struct PreparedSyncWrite {
     content: SyncWriteContent,
     existing_absolute: Option<PathBuf>,
+    previous_entity_id: Option<String>,
     previous_revision: Option<String>,
     target_relative: String,
 }
@@ -83,6 +90,7 @@ struct PreparedSyncWrite {
 struct PersistedSyncWrite {
     content: SyncWriteContent,
     existed_before: bool,
+    previous_entity_id: Option<String>,
     revision: Revision,
     stat: FileStatSignature,
     target_relative: String,
@@ -94,6 +102,8 @@ struct SyncEntityEventMeta {
     entity_directive: String,
     entity_id: String,
     modified: String,
+    replaced_entity_id: Option<String>,
+    same_entity_updated: bool,
     title: String,
 }
 
@@ -163,6 +173,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         relative_path: &str,
         bytes: &[u8],
         indent_width: usize,
+        reserved_entity_id: Option<&str>,
     ) -> Result<SyncWriteOutcome, CoreError> {
         let check = RevisionCheck::ExactOrMustNotExist(None);
         let payload_bytes = bytes.to_vec();
@@ -171,7 +182,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             MutationKind::SyncWrite,
             &check,
             |files, index, _rulesets| {
-                let validated_vault_path = RelativeVaultPath::parse(relative_path)?;
+                let parsed_vault_path = RelativeVaultPath::parse(relative_path)?;
+                let validated_vault_path =
+                    canonicalize_target_vault_parent(files, &parsed_vault_path)?;
                 let target_relative = validated_vault_path.as_str().to_owned();
                 let is_nom = has_nom_extension(&target_relative);
                 let target_exists =
@@ -199,11 +212,24 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     let mut file = parse_nom_base_str(&raw_source)?;
                     let id_collides = match index.find_relative_path(&file.entity.id) {
                         Ok(Some(_)) => true,
-                        Ok(None) | Err(CoreError::IndexDegraded) => false,
+                        Ok(None) => {
+                            index.health_status() != IndexHealthStatus::Current
+                                || reserved_entity_id
+                                    .is_some_and(|reserved| reserved == file.entity.id)
+                        }
                         Err(error) => return Err(error),
                     };
                     let formatted = if id_collides {
-                        let fresh_id = index.allocate_unique_entity_id()?;
+                        let original_id = file.entity.id.clone();
+                        let fresh_id = match reserved_entity_id {
+                            Some(reserved) if reserved != original_id => index
+                                .allocate_unique_entity_id_excluding(&[
+                                    original_id.as_str(),
+                                    reserved,
+                                ])?,
+                            _ => index
+                                .allocate_unique_entity_id_excluding(&[original_id.as_str()])?,
+                        };
                         file.entity.id = fresh_id;
                         file.entity.modified = now_utc;
                         serialize_nom_base_with_indent(&file, indent_width)?
@@ -238,6 +264,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     PreparedSyncWrite {
                         content,
                         existing_absolute: None,
+                        previous_entity_id: None,
                         previous_revision: None,
                         target_relative,
                     },
@@ -269,6 +296,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 Ok(PersistedStage::committed(PersistedSyncWrite {
                     content,
                     existed_before: false,
+                    previous_entity_id: None,
                     revision,
                     stat,
                     target_relative,
@@ -303,20 +331,19 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             &check,
             |files, index, rulesets| {
                 let validated_vault_path = RelativeVaultPath::parse(relative_path)?;
-                let target_relative = validated_vault_path.as_str().to_owned();
-                let is_nom = has_nom_extension(&target_relative);
-                let capture_enabled =
-                    history_policy.enabled && !history_policy.is_path_excluded(&target_relative);
+                let is_nom = has_nom_extension(validated_vault_path.as_str());
 
                 let inspected = inspect_existing_sync_target(
                     files,
                     index,
                     &validated_vault_path,
                     is_nom,
-                    capture_enabled,
+                    &history_policy,
                     max_capture_bytes,
                 )?;
+                let target_relative = inspected.effective_relative;
                 let content = prepare_sync_content(
+                    files,
                     index,
                     rulesets,
                     &target_relative,
@@ -336,6 +363,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     PreparedSyncWrite {
                         content,
                         existing_absolute: inspected.existing_absolute,
+                        previous_entity_id: inspected.previous_entity_id,
                         previous_revision: inspected.previous_revision,
                         target_relative,
                     },
@@ -347,6 +375,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 let PreparedSyncWrite {
                     content,
                     existing_absolute,
+                    previous_entity_id,
                     previous_revision,
                     target_relative,
                 } = prepared;
@@ -401,6 +430,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 Ok(PersistedStage::committed(PersistedSyncWrite {
                     content,
                     existed_before,
+                    previous_entity_id,
                     revision,
                     stat,
                     target_relative,
@@ -425,6 +455,7 @@ fn apply_sync_stage4_index_update(
     let PersistedSyncWrite {
         content,
         existed_before,
+        previous_entity_id,
         revision,
         stat,
         target_relative,
@@ -434,11 +465,16 @@ fn apply_sync_stage4_index_update(
             file, relative_nom, ..
         } => {
             let entity_id = file.entity.id.clone();
+            let same_entity_updated = previous_entity_id.as_deref() == Some(entity_id.as_str());
+            let replaced_entity_id =
+                previous_entity_id.filter(|previous_id| previous_id != &entity_id);
             let meta = SyncEntityEventMeta {
                 block_count: file.entity.blocks.len(),
                 entity_directive: file.entity.directive.clone(),
                 entity_id: entity_id.clone(),
                 modified: file.entity.modified.to_string(),
+                replaced_entity_id,
+                same_entity_updated,
                 title: relative_nom.title().to_owned(),
             };
             let write_result =
@@ -497,7 +533,13 @@ fn emit_sync_stage5_events(
         },
     );
     if let Some(meta) = &event_output.entity_event {
-        if outcome.existed_before {
+        if let Some(evicted_id) = &meta.replaced_entity_id {
+            sink.emit(CoreEvent::EntityDeleted {
+                entity_id: evicted_id.clone(),
+                relative_path: outcome.relative_path.clone(),
+            });
+        }
+        if meta.same_entity_updated {
             sink.emit(CoreEvent::EntityUpdated {
                 block_count: Some(meta.block_count),
                 entity_directive: meta.entity_directive.clone(),
@@ -538,21 +580,25 @@ fn inspect_existing_sync_target(
     index: &IndexService,
     validated_vault_path: &RelativeVaultPath,
     is_nom: bool,
-    capture_enabled: bool,
+    history_policy: &HistoryRetentionPolicy,
     max_capture_bytes: usize,
 ) -> Result<InspectedSyncTarget, CoreError> {
-    let target_relative = validated_vault_path.as_str();
+    let requested_relative = validated_vault_path.as_str();
     match files.resolve_contained_file(validated_vault_path) {
         Ok(absolute_path) => {
-            let current_entity_id = if is_nom {
-                match index.find_entity_id_by_path(target_relative) {
-                    Ok(id) => id,
-                    Err(CoreError::IndexDegraded) => None,
-                    Err(error) => return Err(error),
-                }
+            let (effective_relative, current_entity_id) = if is_nom {
+                resolve_live_nom_identity_path(files, index, validated_vault_path, &absolute_path)?
             } else {
-                None
+                (requested_relative.to_owned(), None)
             };
+            let target_absolute = resolve_effective_physical_path(
+                files,
+                requested_relative,
+                &effective_relative,
+                absolute_path,
+            )?;
+            let capture_enabled =
+                history_policy.enabled && !history_policy.is_path_excluded(&effective_relative);
 
             if capture_enabled {
                 let bound = if is_nom {
@@ -560,48 +606,63 @@ fn inspect_existing_sync_target(
                 } else {
                     max_capture_bytes
                 };
-                if let Ok(existing_bytes) = FileStore::read_bounded_bytes(&absolute_path, bound) {
+                if let Ok(existing_bytes) = FileStore::read_bounded_bytes(&target_absolute, bound) {
                     let revision = Revision::from_bytes(&existing_bytes);
-                    let rev_string = revision.as_str().to_owned();
+                    let revision_string = revision.as_str().to_owned();
                     let capture = PreparedHistoryCapture {
                         bytes: existing_bytes,
                         change_group_id: None,
-                        entity_id: current_entity_id,
+                        entity_id: current_entity_id.clone(),
                         operation: "sync_write".to_owned(),
-                        path: target_relative.to_owned(),
-                        previous_revision: rev_string.clone(),
+                        path: effective_relative.clone(),
+                        previous_revision: revision_string.clone(),
                     };
                     return Ok(InspectedSyncTarget {
-                        existing_absolute: Some(absolute_path),
+                        effective_relative,
+                        existing_absolute: Some(target_absolute),
                         history_capture: Some(capture),
                         observed_revision: ObservedRevision::present(revision),
-                        previous_revision: Some(rev_string),
+                        previous_entity_id: current_entity_id,
+                        previous_revision: Some(revision_string),
                     });
                 }
             }
 
-            let Some(revision) = FileStore::hash_regular_file_at(&absolute_path)? else {
+            let maybe_revision = if is_nom {
+                FileStore::hash_nom_file_at(&target_absolute)?
+            } else {
+                FileStore::hash_vault_file_at(&target_absolute)?
+            };
+            let Some(revision) = maybe_revision else {
                 return Ok(InspectedSyncTarget {
+                    effective_relative,
                     existing_absolute: None,
                     history_capture: None,
                     observed_revision: ObservedRevision::absent(),
+                    previous_entity_id: None,
                     previous_revision: None,
                 });
             };
-            let rev_string = revision.as_str().to_owned();
+            let revision_string = revision.as_str().to_owned();
             Ok(InspectedSyncTarget {
-                existing_absolute: Some(absolute_path),
+                effective_relative,
+                existing_absolute: Some(target_absolute),
                 history_capture: None,
                 observed_revision: ObservedRevision::present(revision),
-                previous_revision: Some(rev_string),
+                previous_entity_id: current_entity_id,
+                previous_revision: Some(revision_string),
             })
         }
         Err(CoreError::FileNotFound) => {
-            let _ = files.verify_create_target_parent_and_exists(target_relative)?;
+            let effective_path = canonicalize_target_vault_parent(files, validated_vault_path)?;
+            let effective_relative = effective_path.as_str().to_owned();
+            let _ = files.verify_create_target_parent_and_exists(&effective_relative)?;
             Ok(InspectedSyncTarget {
+                effective_relative,
                 existing_absolute: None,
                 history_capture: None,
                 observed_revision: ObservedRevision::absent(),
+                previous_entity_id: None,
                 previous_revision: None,
             })
         }
@@ -612,6 +673,7 @@ fn inspect_existing_sync_target(
 /// Validates sync payload bytes enforcing Layer 1 `NOM Base 1.0.0` + unique entity ID for `.nom`
 /// files, and optionally strict Layer 2 `STRAT-RULESET 0.5.0` validation for manual conflict merges.
 fn prepare_sync_content(
+    files: &FileStore,
     index: &IndexService,
     rulesets: &CompiledRegistry,
     target_relative: &str,
@@ -650,7 +712,15 @@ fn prepare_sync_content(
     }
 
     match index.find_relative_path(&file.entity.id) {
-        Ok(Some(existing_path)) if existing_path != relative_nom => {
+        Ok(Some(existing_path))
+            if existing_path != relative_nom
+                && has_live_duplicate_nom_on_disk(
+                    files,
+                    &existing_path,
+                    Some(&relative_nom),
+                    &file.entity.id,
+                ) =>
+        {
             return Err(CoreError::DuplicateEntityId);
         }
         Ok(_) | Err(CoreError::IndexDegraded) => {}

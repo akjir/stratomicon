@@ -177,6 +177,8 @@ pub(crate) fn inspect_wasm_plugin_info(
             entry.inline_wasm_bytes.as_deref(),
             &entry.package_source,
             &wasm_path,
+            entry.origin,
+            entry.verified_wasm_sha256,
             limits.max_module_bytes,
         )
     };
@@ -226,9 +228,11 @@ pub(crate) fn prepare_command(
         engine: Arc::clone(engine),
         inline_wasm_bytes: entry.inline_wasm_bytes.as_ref().map(Arc::clone),
         limits: *policy.sandbox_limits(),
+        origin: entry.origin,
         package_sha256: entry.package_sha256.clone(),
         package_source: entry.package_source.clone(),
         plugin_id: entry.manifest.id.clone(),
+        verified_wasm_sha256: entry.verified_wasm_sha256,
         wasm_path,
     })
 }
@@ -263,6 +267,8 @@ pub(crate) fn invoke_sync_hook(
             entry.inline_wasm_bytes.as_deref(),
             &entry.package_source,
             &wasm_path,
+            entry.origin,
+            entry.verified_wasm_sha256,
             limits.max_module_bytes,
         )
     };
@@ -626,6 +632,8 @@ fn require_executable_wasm_target(
             None,
             &entry.package_source,
             &wasm_spec.path,
+            entry.origin,
+            entry.verified_wasm_sha256,
             policy.sandbox_limits().max_module_bytes,
         )?;
         WasmModuleCacheKey::from_inline(Some(&entry.manifest.id), &fallback_bytes)

@@ -16,10 +16,11 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rusqlite::Connection;
 use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CreateEntityRequest, EntityDetail,
     EntityFilter, FieldNode, IndexHealthStatus, IndexRepairAction, OpenedVaultFile,
-    RawNomSaveResult, Revision, INDEX_RECOVERY_LEDGER_FILE_NAME,
+    RawNomSaveResult, Revision, RuntimeMode, INDEX_RECOVERY_LEDGER_FILE_NAME,
 };
 
 fn sqlite_path(vault_dir: &Path) -> PathBuf {
@@ -773,4 +774,87 @@ fn startup_case_b_dirty_ledger_also_syncs_offline_external_disk_edits() {
     assert_eq!(offline_entity.relative_path, "OfflineNew.nom");
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn stale_rollback_journal_does_not_wipe_freshly_rebuilt_staging_index() {
+    let base = common::unique_temp_vault("hot-journal-case-c");
+    let vault_root = base.join("vault");
+    let donor_vault = base.join("donor_empty_vault");
+    fs::create_dir_all(vault_root.join(".stratomicon")).expect("create vault metadata dir");
+    fs::create_dir_all(&donor_vault).expect("create donor vault");
+
+    fs::write(
+        vault_root.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )
+    .expect("write Alpha.nom");
+    fs::write(
+        vault_root.join("Beta.nom"),
+        "NOM 1.0.0\n\nrecord 5bEtA00002 2026-12-23T09:00:00Z {\n}\n",
+    )
+    .expect("write Beta.nom");
+
+    // Build an empty schema-v6 donor DB and spill a genuine hot rollback journal covering its pages.
+    let mut donor_core = CoreApi::new(RuntimeMode::LocalVault);
+    donor_core
+        .open_vault(donor_vault.to_str().expect("utf8 donor path"), false)
+        .expect("open empty donor vault");
+    donor_core.close_vault();
+    let donor_database = sqlite_path(&donor_vault);
+    let donor_connection = Connection::open(&donor_database).expect("open donor sqlite");
+    donor_connection
+        .execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA journal_mode = DELETE;
+             PRAGMA synchronous = FULL;
+             PRAGMA cache_size = 1;
+             BEGIN IMMEDIATE;
+             DROP TRIGGER IF EXISTS trg_entities_after_delete;
+             DROP TABLE entity_diagnostics;
+             DROP TABLE links;
+             DROP TABLE block_fields;
+             DROP TABLE blocks;
+             DROP TABLE entity_fields;
+             DROP TABLE entities;
+             DROP TABLE entity_search_fts;
+             DROP TABLE index_meta;
+             CREATE TABLE spill(payload BLOB);
+             INSERT INTO spill VALUES (zeroblob(500000));",
+        )
+        .expect("spill empty-v6 hot rollback journal");
+    let donor_journal = donor_vault
+        .join(".stratomicon")
+        .join("index.sqlite3-journal");
+    assert!(
+        donor_journal.is_file(),
+        "hot rollback journal must exist before commit"
+    );
+
+    fs::copy(
+        &donor_journal,
+        vault_root
+            .join(".stratomicon")
+            .join("index.sqlite3-journal"),
+    )
+    .expect("plant stale hot rollback journal");
+    drop(donor_connection);
+
+    write_recovery_ledger(&vault_root, &[], &[], false, true).expect("write rebuilding ledger");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let snapshot = core
+        .open_vault(vault_root.to_str().expect("utf8 vault path"), false)
+        .expect("Case C startup recovery must succeed");
+    assert_eq!(snapshot.index_health.status, IndexHealthStatus::Current);
+
+    let entities = core
+        .list_entities(&EntityFilter::default())
+        .expect("list entities");
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(
+        entities.len(),
+        2,
+        "rebuilt index must contain both Alpha.nom and Beta.nom instead of replaying stale empty journal"
+    );
 }

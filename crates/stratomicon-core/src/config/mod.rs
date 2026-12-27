@@ -22,7 +22,9 @@ pub use self::types::{
     MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
 };
 
+pub(crate) use self::mutate::VaultLocalPluginPolicyRevocation;
 pub(crate) use self::store::{delete_regular_config_file, ConfigStore};
 pub(crate) use self::types::{
-    config_section_to_json, NomFormatOptions, StoredPluginPolicy, StoredVaultRecord,
+    config_section_to_json, is_valid_option_key_for_scope, NomFormatOptions, StoredPluginPolicy,
+    StoredVaultRecord, MAX_KNOWN_VAULTS,
 };

@@ -32,6 +32,7 @@ use crate::telemetry::{
 #[derive(Clone)]
 pub struct CoreBridge {
     core: Arc<Mutex<CoreApi>>,
+    index_rebuild_lock: Arc<Mutex<()>>,
     log_filter_gate: Arc<OnceLock<LogFilterGate>>,
     mcp_enabled_gate: Arc<OnceLock<McpEnabledGate>>,
     read_handle: Arc<OnceLock<CoreReadHandle>>,
@@ -55,6 +56,7 @@ impl CoreBridge {
         let _ = mcp_cell.set(mcp_enabled_gate);
         Self {
             core: Arc::new(Mutex::new(api)),
+            index_rebuild_lock: Arc::new(Mutex::new(())),
             log_filter_gate: gate_cell,
             mcp_enabled_gate: mcp_cell,
             read_handle: read_cell,
@@ -69,6 +71,7 @@ impl CoreBridge {
     pub fn from_shared(core: Arc<Mutex<CoreApi>>, source: MutationSource) -> Self {
         Self {
             core,
+            index_rebuild_lock: Arc::new(Mutex::new(())),
             log_filter_gate: Arc::new(OnceLock::new()),
             mcp_enabled_gate: Arc::new(OnceLock::new()),
             read_handle: Arc::new(OnceLock::new()),
@@ -89,6 +92,7 @@ impl CoreBridge {
         let _ = gate_cell.set(log_filter_gate);
         Self {
             core,
+            index_rebuild_lock: Arc::new(Mutex::new(())),
             log_filter_gate: gate_cell,
             mcp_enabled_gate: Arc::new(OnceLock::new()),
             read_handle: Arc::new(OnceLock::new()),
@@ -112,14 +116,14 @@ impl CoreBridge {
     }
 
     /// Returns true when `server.mcp_enabled` is currently enabled, reading the shared atomic gate
-    /// without blocking on [`CoreApi`].
+    /// without blocking on [`CoreApi`] and failing closed when the gate cannot yet be observed.
     #[must_use]
     pub fn is_mcp_enabled(&self) -> bool {
         if self.core.is_poisoned() {
             return false;
         }
         self.mcp_enabled_gate()
-            .is_none_or(McpEnabledGate::is_enabled)
+            .is_some_and(McpEnabledGate::is_enabled)
     }
 
     /// Returns a point-in-time snapshot of [`CoreBridge`] mutex wait/hold telemetry without locking [`CoreApi`].
@@ -186,11 +190,20 @@ impl CoreBridge {
     pub fn with_source(&self, source: MutationSource) -> Self {
         Self {
             core: Arc::clone(&self.core),
+            index_rebuild_lock: Arc::clone(&self.index_rebuild_lock),
             log_filter_gate: Arc::clone(&self.log_filter_gate),
             mcp_enabled_gate: Arc::clone(&self.mcp_enabled_gate),
             read_handle: Arc::clone(&self.read_handle),
             source,
             telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// Serializes [`Self::rebuild_index`] and [`Self::repair_index`] off the [`CoreApi`] mutex.
+    pub(super) fn lock_index_rebuild(&self) -> MutexGuard<'_, ()> {
+        match self.index_rebuild_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
 
@@ -507,5 +520,51 @@ mod tests {
         assert!(bridge.is_mcp_enabled());
         assert!(shared_mcp_bridge.is_mcp_enabled());
         drop(held_again);
+    }
+
+    #[test]
+    fn from_shared_is_mcp_enabled_fails_closed_when_uninitialized_and_contended() {
+        let shared = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        {
+            let mut core = shared.lock().expect("lock core");
+            core.set_config_option(
+                stratomicon_core::ConfigScope::module("server").expect("server scope"),
+                "mcp_enabled",
+                stratomicon_core::ConfigValue::Bool(false),
+            )
+            .expect("disable server.mcp_enabled");
+        }
+
+        // Hold CoreApi mutex to simulate a concurrent vault open, index repair, or sync step.
+        let held_disabled = shared.lock().expect("hold mutex while mcp disabled");
+        let bridge = CoreBridge::from_shared(Arc::clone(&shared), MutationSource::Api);
+        assert!(
+            !bridge.is_mcp_enabled(),
+            "is_mcp_enabled must fail closed when server.mcp_enabled is false and mutex is held"
+        );
+        drop(held_disabled);
+
+        // Once unlocked, lazy probe caches the atomic gate and preserves disabled state.
+        assert!(!bridge.is_mcp_enabled());
+
+        // Re-enable server.mcp_enabled and verify cached gate observes true even while locked,
+        // whereas a brand-new uninitialized bridge under contention still fails closed until probed.
+        {
+            let mut core = shared.lock().expect("lock core to re-enable mcp");
+            core.remove_config_option(
+                &stratomicon_core::ConfigScope::module("server").expect("server scope"),
+                "mcp_enabled",
+            )
+            .expect("reset server.mcp_enabled");
+        }
+        let held_enabled = shared.lock().expect("hold mutex while mcp enabled");
+        assert!(bridge.is_mcp_enabled());
+        let uninitialized = CoreBridge::from_shared(Arc::clone(&shared), MutationSource::Api);
+        assert!(
+            !uninitialized.is_mcp_enabled(),
+            "uninitialized bridge under contention must fail closed until gate is observed"
+        );
+        drop(held_enabled);
+        assert!(uninitialized.is_mcp_enabled());
     }
 }

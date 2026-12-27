@@ -28,12 +28,13 @@ struct IndexedPathState {
     stat: FileStatSignature,
 }
 
-/// Partitioned incremental diff separating unchanged entity IDs, paths to re-parse, and stale IDs
-/// to delete prior to insertion.
+/// Partitioned incremental diff separating unchanged entity IDs/paths, paths to re-parse, and
+/// stale IDs to delete prior to insertion.
 struct IncrementalPartition<'a> {
     stale_ids: Vec<String>,
     to_parse: Vec<&'a DiscoveredNomFile>,
     unchanged_ids: HashSet<String>,
+    unchanged_paths: HashSet<String>,
 }
 
 /// Bulk-populates a fresh staging `SQLite` database (opened with tables only, zero secondary
@@ -50,9 +51,10 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
     {
         let mut statements = InsertStatements::prepare(&transaction)?;
         let mut seen_ids = HashSet::with_capacity(discovered.len());
+        let mut seen_paths = HashSet::with_capacity(discovered.len());
         for chunk in discovered.chunks(INDEX_BATCH_SIZE) {
             let batch = parse_chunk_in_parallel(chunk, registry);
-            insert_rebuild_batch(&mut statements, &mut seen_ids, &batch)?;
+            insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
         }
     }
     {
@@ -100,9 +102,10 @@ pub(super) fn rebuild_connection_from_vault_directory(
     {
         let mut statements = InsertStatements::prepare(&transaction)?;
         let mut seen_ids = HashSet::with_capacity(discovered.len());
+        let mut seen_paths = HashSet::with_capacity(discovered.len());
         for chunk in discovered.chunks(INDEX_BATCH_SIZE) {
             let batch = parse_chunk_in_parallel(chunk, registry);
-            insert_rebuild_batch(&mut statements, &mut seen_ids, &batch)?;
+            insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
         }
     }
     {
@@ -150,12 +153,15 @@ pub(super) fn sync_connection_from_vault_directory(
     {
         let mut statements = InsertStatements::prepare(&transaction)?;
         let mut inserted_ids: HashSet<String> = HashSet::with_capacity(partition.to_parse.len());
+        let mut inserted_paths: HashSet<String> = HashSet::with_capacity(partition.to_parse.len());
         for chunk in partition.to_parse.chunks(INDEX_BATCH_SIZE) {
             let batch = parse_incremental_chunk_in_parallel(chunk, registry);
             insert_incremental_batch(
                 &mut statements,
                 &partition.unchanged_ids,
+                &partition.unchanged_paths,
                 &mut inserted_ids,
+                &mut inserted_paths,
                 &batch,
             )?;
         }
@@ -185,38 +191,51 @@ fn delete_entity_ids_in_tx(
 }
 
 /// Inserts one incremental parallel-parsed batch into the active transaction without retaining
-/// earlier batches in memory.
+/// earlier batches in memory, deduplicating both entity IDs and relative paths.
 fn insert_incremental_batch(
     statements: &mut InsertStatements<'_>,
     unchanged_ids: &HashSet<String>,
+    unchanged_paths: &HashSet<String>,
     inserted_ids: &mut HashSet<String>,
+    inserted_paths: &mut HashSet<String>,
     batch: &[Option<PreparedEntityRows>],
 ) -> Result<(), CoreError> {
     for maybe_prepared in batch {
         let Some(prepared) = maybe_prepared else {
             continue;
         };
-        if unchanged_ids.contains(&prepared.id) || !inserted_ids.insert(prepared.id.clone()) {
+        if unchanged_ids.contains(&prepared.id)
+            || unchanged_paths.contains(&prepared.relative_path)
+            || inserted_ids.contains(&prepared.id)
+            || inserted_paths.contains(&prepared.relative_path)
+        {
             continue;
         }
+        inserted_ids.insert(prepared.id.clone());
+        inserted_paths.insert(prepared.relative_path.clone());
         statements.insert_prepared(prepared)?;
     }
     Ok(())
 }
 
-/// Inserts one full-rebuild parallel-parsed batch into the active transaction, deduplicating entity IDs.
+/// Inserts one full-rebuild parallel-parsed batch into the active transaction, deduplicating both
+/// entity IDs and relative paths.
 fn insert_rebuild_batch(
     statements: &mut InsertStatements<'_>,
     seen_ids: &mut HashSet<String>,
+    seen_paths: &mut HashSet<String>,
     batch: &[Option<PreparedEntityRows>],
 ) -> Result<(), CoreError> {
     for maybe_record in batch {
         let Some(record) = maybe_record else {
             continue;
         };
-        if seen_ids.insert(record.id.clone()) {
-            statements.insert_prepared(record)?;
+        if seen_ids.contains(&record.id) || seen_paths.contains(&record.relative_path) {
+            continue;
         }
+        seen_ids.insert(record.id.clone());
+        seen_paths.insert(record.relative_path.clone());
+        statements.insert_prepared(record)?;
     }
     Ok(())
 }
@@ -283,18 +302,23 @@ fn partition_incremental_changes<'a>(
 ) -> IncrementalPartition<'a> {
     let mut discovered_paths: HashSet<&str> = HashSet::with_capacity(discovered.len());
     let mut unchanged_ids: HashSet<String> = HashSet::with_capacity(discovered.len());
+    let mut unchanged_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
     let mut to_parse: Vec<&'a DiscoveredNomFile> = Vec::new();
     let mut stale_ids: Vec<String> = Vec::new();
 
     for entry in discovered {
         let relative = entry.relative_path.as_str();
-        discovered_paths.insert(relative);
+        if !discovered_paths.insert(relative) {
+            continue;
+        }
         if let Some(indexed) = indexed_by_path.get(relative) {
             let is_unchanged = indexed.stat.size_bytes > 0
+                && indexed.stat.mtime_ns > 0
                 && indexed.stat.size_bytes == entry.stat.size_bytes
                 && indexed.stat.mtime_ns == entry.stat.mtime_ns;
             if is_unchanged {
                 unchanged_ids.insert(indexed.id.clone());
+                unchanged_paths.insert(relative.to_owned());
                 continue;
             }
             stale_ids.push(indexed.id.clone());
@@ -312,6 +336,7 @@ fn partition_incremental_changes<'a>(
         stale_ids,
         to_parse,
         unchanged_ids,
+        unchanged_paths,
     }
 }
 
@@ -344,4 +369,193 @@ fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
 #[cfg(not(target_os = "android"))]
 fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     work()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::super::schema::{EntityFilter, INDEX_FILE_NAME};
+    use super::super::store::VaultIndex;
+    use super::*;
+    use crate::runtime::RelativeNomPath;
+
+    static SYNC_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_vault_directory(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = SYNC_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "stratomicon-index-sync-{tag}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create temp vault dir");
+        directory
+    }
+
+    #[test]
+    fn partition_incremental_changes_reindexes_files_when_mtime_is_zero_sentinel() {
+        let discovered = vec![
+            DiscoveredNomFile {
+                absolute_path: PathBuf::from("/vault/ZeroMtime.nom"),
+                relative_path: RelativeNomPath::parse("ZeroMtime.nom").expect("parse path"),
+                stat: FileStatSignature {
+                    mtime_ns: 0,
+                    size_bytes: 128,
+                },
+            },
+            DiscoveredNomFile {
+                absolute_path: PathBuf::from("/vault/PositiveMtime.nom"),
+                relative_path: RelativeNomPath::parse("PositiveMtime.nom").expect("parse path"),
+                stat: FileStatSignature {
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    size_bytes: 128,
+                },
+            },
+        ];
+
+        let mut indexed_by_path = HashMap::new();
+        indexed_by_path.insert(
+            "ZeroMtime.nom".to_owned(),
+            IndexedPathState {
+                id: "4zErOmT001".to_owned(),
+                stat: FileStatSignature {
+                    mtime_ns: 0,
+                    size_bytes: 128,
+                },
+            },
+        );
+        indexed_by_path.insert(
+            "PositiveMtime.nom".to_owned(),
+            IndexedPathState {
+                id: "5pOsMtM002".to_owned(),
+                stat: FileStatSignature {
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    size_bytes: 128,
+                },
+            },
+        );
+
+        let partition = partition_incremental_changes(&discovered, &indexed_by_path);
+        assert_eq!(
+            partition.to_parse.len(),
+            1,
+            "files with mtime_ns == 0 sentinel must be re-parsed"
+        );
+        assert_eq!(
+            partition.to_parse[0].relative_path.as_str(),
+            "ZeroMtime.nom"
+        );
+        assert_eq!(partition.stale_ids, vec!["4zErOmT001".to_owned()]);
+        assert!(partition.unchanged_ids.contains("5pOsMtM002"));
+        assert!(!partition.unchanged_ids.contains("4zErOmT001"));
+    }
+
+    #[test]
+    fn incremental_sync_reindexes_same_size_edit_when_mtime_maps_to_zero_sentinel() {
+        let vault_root = unique_vault_directory("mtime-zero-sentinel");
+        let nom_path = vault_root.join("Alpha.nom");
+        let version_one = concat!(
+            "NOM 1.0.0\n\n",
+            "record 4aLpHa0001 2026-12-23T09:00:00Z {\n",
+            "    note n1 2026-12-23T09:00:00Z {\n",
+            "        body \"TokenOld1\"\n",
+            "    }\n",
+            "}\n",
+        );
+        let version_two = concat!(
+            "NOM 1.0.0\n\n",
+            "record 4aLpHa0001 2026-12-23T09:00:00Z {\n",
+            "    note n1 2026-12-23T09:00:00Z {\n",
+            "        body \"TokenNew2\"\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(version_one.len(), version_two.len());
+
+        // UNIX_EPOCH produces FileStatSignature::mtime_ns == 0 across all platforms.
+        fs::write(&nom_path, version_one).expect("write version one");
+        File::options()
+            .write(true)
+            .open(&nom_path)
+            .expect("open version one")
+            .set_modified(UNIX_EPOCH)
+            .expect("set UNIX_EPOCH mtime");
+
+        let registry = CompiledRegistry::empty();
+        let database_path = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
+        let mut index = VaultIndex::open(&database_path).expect("open index");
+        index
+            .sync_from_vault_directory(&vault_root, &registry)
+            .expect("initial sync");
+
+        // Overwrite with identical byte length and UNIX_EPOCH (mtime_ns == 0).
+        fs::write(&nom_path, version_two).expect("write version two");
+        File::options()
+            .write(true)
+            .open(&nom_path)
+            .expect("open version two")
+            .set_modified(UNIX_EPOCH)
+            .expect("set UNIX_EPOCH mtime again");
+        index
+            .sync_from_vault_directory(&vault_root, &registry)
+            .expect("second sync");
+
+        let matches_new = index
+            .list_entities(&EntityFilter {
+                search_query: Some("TokenNew2".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("search TokenNew2");
+        assert_eq!(
+            matches_new.len(),
+            1,
+            "incremental sync must re-index modified files whose mtime_ns == 0 sentinel"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::time::Duration;
+
+            let version_three = concat!(
+                "NOM 1.0.0\n\n",
+                "record 4aLpHa0001 2026-12-23T09:00:00Z {\n",
+                "    note n1 2026-12-23T09:00:00Z {\n",
+                "        body \"TokenPre3\"\n",
+                "    }\n",
+                "}\n",
+            );
+            assert_eq!(version_two.len(), version_three.len());
+            fs::write(&nom_path, version_three).expect("write version three");
+            File::options()
+                .write(true)
+                .open(&nom_path)
+                .expect("open version three")
+                .set_modified(UNIX_EPOCH - Duration::from_hours(24))
+                .expect("set pre-epoch mtime");
+            index
+                .sync_from_vault_directory(&vault_root, &registry)
+                .expect("third sync");
+
+            let matches_pre_epoch = index
+                .list_entities(&EntityFilter {
+                    search_query: Some("TokenPre3".to_owned()),
+                    ..EntityFilter::default()
+                })
+                .expect("search TokenPre3");
+            assert_eq!(
+                matches_pre_epoch.len(),
+                1,
+                "incremental sync must re-index modified files with pre-1970 mtime mapping to 0"
+            );
+        }
+
+        drop(index);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
 }

@@ -15,11 +15,12 @@ mod tests {
     use flate2::Crc;
     use stratomicon_plugin::{
         classify_trust_profile, parse_declarative_view, parse_plugin_manifest,
-        DeclarativeActionKind, DeclarativeFieldRenderer, DeclarativeFilterOp,
-        DeclarativeFilterValue, DeclarativeSortBy, DeclarativeSortDirection, DeclarativeTokenKind,
-        DeclarativeViewTarget, DeclarativeViewType, PluginCodeAuditability, PluginError,
-        PluginExecutionModel, PluginIsolationLevel, PluginOrigin, PluginRegistry,
-        PluginTrustPolicy, PluginTrustRequirement, RiskLevel, MAX_VIEW_PAGE_SIZE,
+        DeclarativeActionKind, DeclarativeFieldRenderer, DeclarativeFieldToken,
+        DeclarativeFilterOp, DeclarativeFilterValue, DeclarativeFloat, DeclarativeSortBy,
+        DeclarativeSortDirection, DeclarativeTokenKind, DeclarativeViewTarget, DeclarativeViewType,
+        PluginCodeAuditability, PluginError, PluginExecutionModel, PluginIsolationLevel,
+        PluginOrigin, PluginRegistry, PluginTrustPolicy, PluginTrustRequirement, RiskLevel,
+        MAX_VIEW_PAGE_SIZE,
     };
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -558,5 +559,221 @@ ruleset 7rLsTsk001 2026-12-23T00:00:00Z {
             "view_invalid_value"
         );
         assert!(archive_desc.declarative_view_diagnostics[0].line.is_some());
+    }
+
+    #[test]
+    fn rejects_invalid_contains_operands_and_heterogeneous_in_lists() {
+        let build_view = |filter_body: &str| {
+            format!(
+                "NOM 1.0.0\n\nview 7vIwBad001 2026-12-23T00:00:00Z {{\n\
+                 \x20   view_spec 0.1.0\n\
+                 \x20   id bad-filter\n\
+                 \x20   title \"Bad filter\"\n\
+                 \x20   view_type list\n\
+                 \x20   source src001 2026-12-23T00:00:00Z {{\n\
+                 \x20       entity_type task\n\
+                 \x20       filter flt001 {{\n\
+                 {filter_body}\n\
+                 \x20       }}\n\
+                 \x20   }}\n\
+                 \x20   column col001 2026-12-23T00:00:00Z {{\n\
+                 \x20       field title\n\
+                 \x20       label \"Title\"\n\
+                 \x20       renderer text\n\
+                 \x20   }}\n\
+                 }}\n"
+            )
+        };
+
+        for valid_filter in [
+            "            field notes\n            op contains\n            value \"urgent\"",
+            "            field priority\n            op in\n            values 1 2.5",
+        ] {
+            assert!(
+                parse_declarative_view(&build_view(valid_filter)).is_ok(),
+                "expected valid filter to parse:\n{valid_filter}"
+            );
+        }
+
+        for invalid_filter in [
+            "            field notes\n            op contains\n            value \"\"",
+            "            field priority\n            op contains\n            value 42",
+            "            field archived\n            op contains\n            value true",
+            "            field score\n            op contains\n            value 3.5",
+            "            field status\n            op in\n            values todo 1",
+            "            field flag\n            op in\n            values true \"yes\"",
+            "            field mixed\n            op in\n            values 1 true",
+            "            field mixed_float\n            op in\n            values 1.5 \"two\"",
+        ] {
+            assert!(
+                matches!(
+                    parse_declarative_view(&build_view(invalid_filter)),
+                    Err(PluginError::ViewInvalidValue { .. })
+                ),
+                "expected ViewInvalidValue for filter:\n{invalid_filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_set_entity_field_tokens_and_nul_description() {
+        let valid_source = r#"NOM 1.0.0
+
+view 7vIwAct001 2026-12-23T00:00:00Z {
+    view_spec 0.1.0
+    id task-actions
+    title "Task actions"
+    view_type list
+
+    source src001 2026-12-23T00:00:00Z {
+        entity_type task
+    }
+
+    column col001 2026-12-23T00:00:00Z {
+        field title
+        label "Title"
+        renderer text
+    }
+
+    action act001 2026-12-23T00:00:00Z {
+        kind set_entity_field
+        label "Mark done"
+        field status
+        value done
+    }
+}
+"#;
+        let base = parse_declarative_view(valid_source).expect("valid view must parse");
+
+        let mut valid_quoted = base.clone();
+        valid_quoted.actions[0].value = Some(DeclarativeFieldToken {
+            kind: DeclarativeTokenKind::Quoted,
+            value: "line1\nline2\tindented\r".to_owned(),
+        });
+        assert!(
+            valid_quoted.validate().is_ok(),
+            "quoted token with allowed LF/CR/TAB escapes must validate"
+        );
+
+        for bad_bare in [
+            "",
+            "has space",
+            "done\n    injected evil",
+            "bad{brace",
+            "bad}brace",
+            "bad\"quote",
+            "bad#comment",
+            "café",
+        ] {
+            let mut spec = base.clone();
+            spec.actions[0].value = Some(DeclarativeFieldToken {
+                kind: DeclarativeTokenKind::Bare,
+                value: bad_bare.to_owned(),
+            });
+            assert!(
+                matches!(spec.validate(), Err(PluginError::ViewInvalidValue { .. })),
+                "expected Bare token `{bad_bare:?}` to fail validate()"
+            );
+        }
+
+        for bad_quoted in [
+            "ok\x1b[31m",
+            "ok\u{202E}bidi",
+            "\u{FEFF}bom",
+            "ok\u{0085}c1",
+            "ok\0nul",
+        ] {
+            let mut spec = base.clone();
+            spec.actions[0].value = Some(DeclarativeFieldToken {
+                kind: DeclarativeTokenKind::Quoted,
+                value: bad_quoted.to_owned(),
+            });
+            assert!(
+                matches!(spec.validate(), Err(PluginError::ViewInvalidValue { .. })),
+                "expected Quoted token `{bad_quoted:?}` to fail validate()"
+            );
+        }
+
+        let mut nul_desc = base;
+        nul_desc.description = "bad\0description".to_owned();
+        assert!(matches!(
+            nul_desc.validate(),
+            Err(PluginError::ViewInvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_scientific_notation_float_barewords_without_decimal_point() {
+        let build_view = |filter_body: &str| {
+            format!(
+                "NOM 1.0.0\n\nview 7vIwSci001 2026-12-23T00:00:00Z {{\n\
+                 \x20   view_spec 0.1.0\n\
+                 \x20   id sci-filter\n\
+                 \x20   title \"Scientific filter\"\n\
+                 \x20   view_type list\n\
+                 \x20   source src001 2026-12-23T00:00:00Z {{\n\
+                 \x20       entity_type metric\n\
+                 \x20       filter flt001 {{\n\
+                 {filter_body}\n\
+                 \x20       }}\n\
+                 \x20   }}\n\
+                 \x20   column col001 2026-12-23T00:00:00Z {{\n\
+                 \x20       field title\n\
+                 \x20       label \"Title\"\n\
+                 \x20       renderer text\n\
+                 \x20   }}\n\
+                 }}\n"
+            )
+        };
+
+        let in_rates = parse_declarative_view(&build_view(
+            "            field rate\n            op in\n            values 0.5 1e-3",
+        ))
+        .expect("homogeneous float in-filter with exponent-only float must parse");
+        assert_eq!(
+            in_rates.source.filters[0].values,
+            vec![
+                DeclarativeFilterValue::Float(DeclarativeFloat::new(0.5).expect("0.5 finite")),
+                DeclarativeFilterValue::Float(DeclarativeFloat::new(1e-3).expect("1e-3 finite")),
+            ]
+        );
+
+        let in_mixed_numeric = parse_declarative_view(&build_view(
+            "            field score\n            op in\n            values 1 1e5 -2E6",
+        ))
+        .expect("homogeneous numeric in-filter with int and exponent-only floats must parse");
+        assert_eq!(
+            in_mixed_numeric.source.filters[0].values,
+            vec![
+                DeclarativeFilterValue::Int(1),
+                DeclarativeFilterValue::Float(DeclarativeFloat::new(1e5).expect("1e5 finite")),
+                DeclarativeFilterValue::Float(DeclarativeFloat::new(-2e6).expect("-2e6 finite")),
+            ]
+        );
+
+        let gt_sci = parse_declarative_view(&build_view(
+            "            field score\n            op gt\n            value 1e5",
+        ))
+        .expect("gt filter with exponent-only float must parse");
+        assert_eq!(
+            gt_sci.source.filters[0].value,
+            Some(DeclarativeFilterValue::Float(
+                DeclarativeFloat::new(1e5).expect("1e5 finite")
+            ))
+        );
+
+        // Non-finite tokens and quoted strings must continue to parse as String.
+        for raw_text in ["NaN", "inf", "-inf", "infinity", "1e999", "\"1e5\""] {
+            let expected = raw_text.trim_matches('"');
+            let parsed = parse_declarative_view(&build_view(&format!(
+                "            field label\n            op eq\n            value {raw_text}"
+            )))
+            .expect("non-finite or quoted token must parse as string");
+            assert_eq!(
+                parsed.source.filters[0].value,
+                Some(DeclarativeFilterValue::String(expected.to_owned())),
+                "expected String for `{raw_text}`"
+            );
+        }
     }
 }

@@ -159,9 +159,7 @@ impl EmbeddedServerManager {
         let runtime = self.ensure_runtime()?;
         let server_state = ServerState::from_shared_bridge(bridge, ServerHostMode::Embedded)
             .with_auth_token(auth_token);
-        let handle = runtime
-            .block_on(spawn_http_server(bind_address, server_state))
-            .map_err(|_| IpcError::ServerStartFailed)?;
+        let handle = start_running_handle_safely(runtime, bind_address, server_state)?;
         let actual_address = handle.local_addr();
         self.handle = Some(handle);
         Ok(actual_address)
@@ -246,6 +244,30 @@ fn shutdown_embedded_server(handle: Option<RunningServerHandle>, runtime: Option
     }
     if let Some(active_runtime) = runtime {
         active_runtime.shutdown_timeout(SERVER_RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+}
+
+/// Spawns the embedded HTTP server without panicking when called inside an active Tokio runtime.
+#[cfg(not(target_os = "android"))]
+fn start_running_handle_safely(
+    runtime: &TokioRuntime,
+    bind_address: SocketAddr,
+    server_state: ServerState,
+) -> Result<RunningServerHandle, IpcError> {
+    if TokioHandle::try_current().is_ok() {
+        let runtime_handle = runtime.handle().clone();
+        let worker = thread::Builder::new()
+            .name("stratomicon-server-start".to_owned())
+            .spawn(move || runtime_handle.block_on(spawn_http_server(bind_address, server_state)))
+            .map_err(|_| IpcError::ServerStartFailed)?;
+        worker
+            .join()
+            .map_err(|_| IpcError::ServerStartFailed)?
+            .map_err(|_| IpcError::ServerStartFailed)
+    } else {
+        runtime
+            .block_on(spawn_http_server(bind_address, server_state))
+            .map_err(|_| IpcError::ServerStartFailed)
     }
 }
 
@@ -427,6 +449,21 @@ mod tests {
         assert_eq!(running_manager.listen_address(), Some(address));
         // Dropping inside the active Tokio runtime must offload shutdown cleanly without panicking.
         drop(running_manager);
+    }
+
+    #[tokio::test]
+    async fn starting_embedded_server_inside_tokio_runtime_does_not_panic() {
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let bind_address = format!(
+            "127.0.0.1:{}",
+            reserve_loopback_port().expect("reserve loopback port")
+        );
+        let mut manager = EmbeddedServerManager::new();
+        let listen = manager
+            .start(core, &bind_address)
+            .expect("start_with_bridge must not panic when invoked inside a Tokio runtime");
+        assert_eq!(manager.listen_address(), Some(listen));
+        manager.stop().expect("stop embedded server");
     }
 
     fn send_http_get(

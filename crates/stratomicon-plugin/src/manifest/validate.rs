@@ -19,11 +19,13 @@ use crate::manifest::types::{
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
     ViewDeclSpec, WasmMode, WasmSpec, WindowCapability, MAX_MANIFEST_BLOCK_HANDLERS,
     MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS,
-    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_HANDLER_TARGETS,
-    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
-    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
-    MAX_MANIFEST_VIEWS, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT,
-    MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
+    MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS,
+    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES,
+    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
+    MAX_MANIFEST_WASM_COMMANDS, MAX_MANIFEST_WASM_HOOKS, MAX_WINDOW_MIN_HEIGHT,
+    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
+    PLUGIN_SPEC_VERSION,
 };
 use crate::sync_contract::SyncHookKind;
 
@@ -112,16 +114,17 @@ pub fn is_valid_plugin_identifier(candidate: &str) -> bool {
     is_valid_plugin_id(candidate)
 }
 
-/// Validates a Core-only `config.nom` module identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`).
+/// Maps a Core-only plugin-writable `config.nom` module scope to its unique deduplication bit,
+/// returning `None` for host-only or unknown scopes (`STRAT-PLUGIN-004`, `STRAT-CONFIG-007`).
 #[must_use]
-pub(crate) fn is_valid_config_module_name(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 32
-        && bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+pub(crate) fn config_module_bit(candidate: &str) -> Option<u8> {
+    match candidate {
+        "editor" => Some(1 << 0),
+        "history" => Some(1 << 1),
+        "logging" => Some(1 << 2),
+        "sync" => Some(1 << 3),
+        _ => None,
+    }
 }
 
 /// Returns true when `directive` is a reserved Layer 1 or meta-schema directive name.
@@ -316,18 +319,22 @@ fn validate_block_handlers(
     Ok(())
 }
 
-/// Validates Core-only `config_modules` bounds, lowercase hyphen syntax, and uniqueness.
+/// Validates Core-only `config_modules` bounds, closed allowlist membership, and uniqueness.
 fn validate_config_modules(modules: &[String]) -> Result<(), PluginError> {
     if modules.len() > MAX_MANIFEST_CONFIG_MODULES {
         return Err(PluginError::ManifestLimitExceeded {
             limit: MAX_MANIFEST_CONFIG_MODULES,
         });
     }
-    let mut seen = HashSet::with_capacity(modules.len());
+    let mut seen_mask: u8 = 0;
     for module_name in modules {
-        if !is_valid_config_module_name(module_name) || !seen.insert(module_name.as_str()) {
+        let Some(bit) = config_module_bit(module_name) else {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        };
+        if (seen_mask & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
+        seen_mask |= bit;
     }
     Ok(())
 }
@@ -439,6 +446,11 @@ fn validate_handler_directive(
 
 /// Validates canonical lowercase dot-prefixed non-`.nom` extensions inside one [`FileHandlerSpec`].
 fn validate_handler_extensions(extensions: &[String]) -> Result<(), PluginError> {
+    if extensions.len() > MAX_MANIFEST_FILE_HANDLER_EXTENSIONS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
+        });
+    }
     let mut seen = HashSet::with_capacity(extensions.len());
     for extension in extensions {
         let Some(stripped) = extension.strip_prefix('.') else {
@@ -456,6 +468,11 @@ fn validate_handler_extensions(extensions: &[String]) -> Result<(), PluginError>
 
 /// Validates canonical lowercase MIME type syntax and uniqueness inside one [`FileHandlerSpec`].
 fn validate_handler_mime_types(mime_types: &[String]) -> Result<(), PluginError> {
+    if mime_types.len() > MAX_MANIFEST_FILE_HANDLER_MIME_TYPES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_FILE_HANDLER_MIME_TYPES,
+        });
+    }
     let mut seen = HashSet::with_capacity(mime_types.len());
     for mime_type in mime_types {
         if !is_valid_normalized_mime_type(mime_type) || !seen.insert(mime_type.as_str()) {
@@ -508,6 +525,11 @@ fn validate_optional_wasm(wasm_spec: Option<&WasmSpec>) -> Result<(), PluginErro
     if !paths::has_non_empty_extension(normalized, ".wasm") {
         return Err(PluginError::InvalidRelativePath);
     }
+    if spec.commands.len() > MAX_MANIFEST_WASM_COMMANDS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_WASM_COMMANDS,
+        });
+    }
     let mut seen_commands = HashSet::with_capacity(spec.commands.len());
     for command in &spec.commands {
         if !is_valid_lowercase_identifier(command) {
@@ -516,6 +538,11 @@ fn validate_optional_wasm(wasm_spec: Option<&WasmSpec>) -> Result<(), PluginErro
         if !seen_commands.insert(command.as_str()) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
+    }
+    if spec.hooks.len() > MAX_MANIFEST_WASM_HOOKS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_WASM_HOOKS,
+        });
     }
     let mut seen_hooks: u8 = 0;
     for hook in &spec.hooks {

@@ -24,8 +24,9 @@ pub mod uri;
 pub use crate::base64::{decode_base64_strict, encode_base64, Base64DecodeError};
 pub use crate::http::{
     accepts_json_media_type, decode_base64_header_sentinel, if_none_match_matches,
-    is_json_content_type, is_valid_http_field_value, parse_single_byte_range, trim_http_ows,
-    ByteRangeResult, HeaderSentinelError, MAX_HTTP_RANGE_CHUNK_BYTES,
+    if_range_matches_strong, is_json_content_type, is_valid_http_field_value, is_valid_strong_etag,
+    parse_single_byte_range, trim_http_ows, ByteRangeResult, HeaderSentinelError,
+    MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 pub use crate::identifier::{
     is_valid_config_section_suffix, is_valid_custom_element_tag, is_valid_identifier,

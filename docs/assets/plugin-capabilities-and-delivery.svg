@@ -1,0 +1,379 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1190" width="1200" height="1190" role="img" aria-labelledby="title desc">
+  <title id="title">Stratomicon Plugin Capabilities and Delivery Architecture</title>
+  <desc id="desc">Complete end-to-end overview showing every capability a Stratomicon plugin can declare in plugin.nom, how the host delivers each capability across Declarative-Only, External Sandboxed JS iframe (with multi-module ES graph loader and plugin-bridge/1 RPC), Sandboxed WASM ABI v2, and Verified Core runtimes, the eight functional plugin API domains, and Core-only security exclusions.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .panel { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .card { fill: #12171f; stroke: #314054; stroke-width: 1.25; }
+      .card-blue { fill: rgba(94, 159, 248, 0.10); stroke: #5e9ff8; stroke-width: 1.4; }
+      .card-purple { fill: rgba(181, 137, 255, 0.11); stroke: #b589ff; stroke-width: 1.5; }
+      .card-green { fill: rgba(70, 190, 138, 0.10); stroke: #46be8a; stroke-width: 1.4; }
+      .card-amber { fill: rgba(227, 170, 79, 0.10); stroke: #e3aa4f; stroke-width: 1.4; }
+      .pill-blue { fill: rgba(94, 159, 248, 0.16); stroke: #5e9ff8; stroke-width: 1; }
+      .pill-purple { fill: rgba(181, 137, 255, 0.18); stroke: #b589ff; stroke-width: 1; }
+      .pill-green { fill: rgba(70, 190, 138, 0.16); stroke: #46be8a; stroke-width: 1; }
+      .pill-amber { fill: rgba(227, 170, 79, 0.16); stroke: #e3aa4f; stroke-width: 1; }
+      .danger-box { fill: #201318; stroke: #f27474; stroke-width: 1.4; stroke-dasharray: 6 4; }
+      .pipe-blue { stroke: #5e9ff8; stroke-width: 2; fill: none; }
+      .pipe-purple { stroke: #b589ff; stroke-width: 2.2; fill: none; }
+      .pipe-green { stroke: #46be8a; stroke-width: 2; fill: none; }
+      .pipe-amber { stroke: #e3aa4f; stroke-width: 2; fill: none; }
+      .divider { stroke: #263140; stroke-width: 1; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: #e8edf4; }
+      .title-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10.8px; font-weight: 600; fill: #d8e1ec; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 10.2px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.2px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.2px; fill: #9be7c4; }
+      .mono-purple { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.2px; fill: #decbff; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.2px; fill: #f4d08c; }
+      .mono-red { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 9.6px; font-weight: 600; fill: #f49b9b; }
+      .badge-txt-blue { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 9.2px; font-weight: 700; fill: #9cc4ff; }
+      .badge-txt-purple { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 9.2px; font-weight: 700; fill: #decbff; }
+      .badge-txt-green { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 9.2px; font-weight: 700; fill: #9be7c4; }
+      .badge-txt-amber { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 9.2px; font-weight: 700; fill: #f4d08c; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e9ff8" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#b589ff" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#46be8a" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e3aa4f" />
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="8" y="8" width="1184" height="1174" rx="12" class="bg-canvas" />
+
+  <!-- Header -->
+  <text x="28" y="38" class="title-lg">Stratomicon Plugin Capabilities and Host Delivery Map</text>
+  <text x="28" y="57" class="label-muted">Complete map of what a plugin declares in plugin.nom, how the host provisions it securely, and every injected API namespace.</text>
+
+  <!-- Legend Pills -->
+  <rect x="652" y="23" width="114" height="22" rx="11" class="pill-green" />
+  <text x="709" y="37" text-anchor="middle" class="badge-txt-green">Declarative / .nom</text>
+  <rect x="774" y="23" width="136" height="22" rx="11" class="pill-purple" />
+  <text x="842" y="37" text-anchor="middle" class="badge-txt-purple">External iframe + RPC</text>
+  <rect x="918" y="23" width="122" height="22" rx="11" class="pill-amber" />
+  <text x="979" y="37" text-anchor="middle" class="badge-txt-amber">Hash-Pinned / WASM</text>
+  <rect x="1048" y="23" width="124" height="22" rx="11" class="pill-blue" />
+  <text x="1110" y="37" text-anchor="middle" class="badge-txt-blue">Core + Shared API</text>
+
+  <!-- ================= BAND 1: MANIFEST DECLARATIONS (plugin.nom) ================= -->
+  <rect x="28" y="72" width="1144" height="148" rx="10" class="panel" />
+  <text x="44" y="96" class="title-md">1. Plugin Package Declaration (plugin.nom, STRAT-PLUGIN 0.4.0, unpacked directory or .nomp archive)</text>
+
+  <g transform="translate(44, 108)">
+    <rect x="0" y="0" width="358" height="98" rx="8" class="card" />
+    <text x="14" y="20" class="title-sm">A. UI Entry &amp; Shell Regions</text>
+    <line x1="14" y1="28" x2="344" y2="28" class="divider" />
+    <text x="14" y="45" class="mono">ui { entry, styles, tag_name }</text>
+    <text x="14" y="61" class="mono">ui_slot { region: window | top_bar |</text>
+    <text x="14" y="75" class="mono">          ribbon_action | settings }</text>
+    <text x="14" y="90" class="label-muted">window_mode single|multi, capabilities, min_width/height</text>
+  </g>
+
+  <g transform="translate(420, 108)">
+    <rect x="0" y="0" width="358" height="98" rx="8" class="card" />
+    <text x="14" y="20" class="title-sm">B. .nom Schemas, Views &amp; Handlers</text>
+    <line x1="14" y1="28" x2="344" y2="28" class="divider" />
+    <text x="14" y="45" class="mono-green">ruleset_file { path } (STRAT-RULESET 0.5.0)</text>
+    <text x="14" y="61" class="mono-green">view_file { path } (table | list | board)</text>
+    <text x="14" y="76" class="mono-purple">entity_handler / block_handler (STRAT-PLUGIN-019)</text>
+    <text x="14" y="91" class="mono-purple">file_handler { extensions, mime_types, mode }</text>
+  </g>
+
+  <g transform="translate(796, 108)">
+    <rect x="0" y="0" width="360" height="98" rx="8" class="card" />
+    <text x="14" y="20" class="title-sm">C. Permissions, Config, Sync &amp; WASM</text>
+    <line x1="14" y1="28" x2="346" y2="28" class="divider" />
+    <text x="14" y="45" class="mono">permissions: file:* config:* sync:* wasm:execute</text>
+    <text x="14" y="61" class="mono-amber">host-pinned: system_fs:read|write|trash os:launch</text>
+    <text x="14" y="76" class="mono">config_section { section, tier_policy }</text>
+    <text x="14" y="91" class="mono-amber">wasm { path, mode: optional|required, commands }</text>
+  </g>
+
+  <!-- Band 1 -> Band 2 Connectors -->
+  <line x1="176" y1="220" x2="176" y2="250" class="pipe-green" marker-end="url(#arrow-green)" />
+  <line x1="458" y1="220" x2="458" y2="250" class="pipe-purple" marker-end="url(#arrow-purple)" />
+  <line x1="740" y1="220" x2="740" y2="250" class="pipe-amber" marker-end="url(#arrow-amber)" />
+  <line x1="1022" y1="220" x2="1022" y2="250" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- ================= BAND 2: DELIVERY PIPELINES ================= -->
+  <rect x="28" y="254" width="1144" height="236" rx="10" class="panel" />
+  <text x="44" y="278" class="title-md">2. How the Host Delivers Capabilities (Four Provisioning Channels)</text>
+  <text x="1156" y="278" text-anchor="end" class="label-muted">Verified by stratomicon-plugin &amp; CoreApi before activation</text>
+
+  <!-- Channel 1: Declarative -->
+  <g transform="translate(44, 290)">
+    <rect x="0" y="0" width="266" height="186" rx="8" class="card-green" />
+    <text x="14" y="21" class="title-sm">Declarative Host Engine</text>
+    <text x="14" y="36" class="mono-green">Zero JS, Zero WASM (Low risk)</text>
+    <line x1="14" y1="44" x2="252" y2="44" stroke="#2c5345" />
+    <text x="14" y="61" class="label-md">How it is provided:</text>
+    <text x="14" y="77" class="label-muted">• Rust compiles rulesets + view .nom</text>
+    <text x="14" y="92" class="label-muted">• Host runs VaultQuery over SQLite</text>
+    <text x="14" y="107" class="label-muted">• Renders multi-window table/list/board</text>
+    <text x="14" y="122" class="label-muted">• 6 typed safe-DOM cell renderers</text>
+    <text x="14" y="137" class="label-muted">• 3 OCC actions: open, create, set_field</text>
+    <text x="14" y="158" class="mono-green">frontend/declarative/ + ruleset</text>
+    <text x="14" y="173" class="label-muted">Auto-updates on CoreEvent stream</text>
+  </g>
+
+  <!-- Channel 2: External JS Sandbox -->
+  <g transform="translate(326, 290)">
+    <rect x="0" y="0" width="266" height="186" rx="8" class="card-purple" />
+    <text x="14" y="21" class="title-sm">External iframe Sandbox</text>
+    <text x="14" y="36" class="mono-purple">sandbox="allow-scripts" | origin "null"</text>
+    <line x1="14" y1="44" x2="252" y2="44" stroke="#4d3575" />
+    <text x="14" y="61" class="label-md">How it is provided:</text>
+    <text x="14" y="77" class="label-muted">• Multi-file ESM + lazy import() graph</text>
+    <text x="14" y="92" class="label-muted">  rewritten to post-order blob: URLs</text>
+    <text x="14" y="107" class="label-muted">  (24 MiB / 512 files, hash-cached)</text>
+    <text x="14" y="122" class="label-muted">• Local context.ui + drawers + icons</text>
+    <text x="14" y="137" class="label-muted">• Host RPC via MessageChannel (120/s)</text>
+    <text x="14" y="158" class="mono-purple">plugin-bridge/1 + CSPRNG nonce</text>
+    <text x="14" y="173" class="label-muted">connect/frame/worker-src 'none'</text>
+  </g>
+
+  <!-- Channel 3: WASM ABI v2 -->
+  <g transform="translate(608, 290)">
+    <rect x="0" y="0" width="266" height="186" rx="8" class="card-amber" />
+    <text x="14" y="21" class="title-sm">Sandboxed WASM Runtime</text>
+    <text x="14" y="36" class="mono-amber">wasmi ABI v2 (No JIT, off-lock)</text>
+    <line x1="14" y1="44" x2="252" y2="44" stroke="#5a4926" />
+    <text x="14" y="61" class="label-md">How it is provided:</text>
+    <text x="14" y="77" class="label-muted">• Called via invokePluginCommand()</text>
+    <text x="14" y="92" class="label-muted">• Fuel cap + 16 MiB linear RAM cap</text>
+    <text x="14" y="107" class="label-muted">• stratomicon_host file_size +</text>
+    <text x="14" y="122" class="label-muted">  read_file_slice (&lt;= 64 KiB contained)</text>
+    <text x="14" y="137" class="label-muted">• Sync hooks + &lt;= 64 config edits</text>
+    <text x="14" y="158" class="mono-amber">External: hash-pinned user approval</text>
+    <text x="14" y="173" class="label-muted">SHA-256 verified before commit</text>
+  </g>
+
+  <!-- Channel 4: Verified Core -->
+  <g transform="translate(890, 290)">
+    <rect x="0" y="0" width="266" height="186" rx="8" class="card-blue" />
+    <text x="14" y="21" class="title-sm">Verified Core Realm</text>
+    <text x="14" y="36" class="mono">Build-time SHA-256 whitelist</text>
+    <line x1="14" y1="44" x2="252" y2="44" stroke="#2c4360" />
+    <text x="14" y="61" class="label-md">How it is provided:</text>
+    <text x="14" y="77" class="label-muted">• Imported in App Shell ES realm</text>
+    <text x="14" y="92" class="label-muted">  with ?v=&lt;sha12&gt; cache busting</text>
+    <text x="14" y="107" class="label-muted">• Direct frozen capability proxies</text>
+    <text x="14" y="122" class="label-muted">• Shared STRATOMICON_UI + WindowShell</text>
+    <text x="14" y="137" class="label-muted">• Zero hardcoded Shell DOM hooks</text>
+    <text x="14" y="158" class="mono">app-docs / images / sync / log, pdf</text>
+    <text x="14" y="173" class="label-muted">Adds Core-only host admin methods</text>
+  </g>
+
+  <!-- Band 2 -> Band 3 Connectors -->
+  <line x1="176" y1="490" x2="176" y2="520" class="pipe-green" marker-end="url(#arrow-green)" />
+  <line x1="458" y1="490" x2="458" y2="520" class="pipe-purple" marker-end="url(#arrow-purple)" />
+  <line x1="740" y1="490" x2="740" y2="520" class="pipe-amber" marker-end="url(#arrow-amber)" />
+  <line x1="1022" y1="490" x2="1022" y2="520" class="pipe-blue" marker-end="url(#arrow-blue)" />
+
+  <!-- ================= BAND 3: COMPLETE 8-DOMAIN CAPABILITY SURFACE ================= -->
+  <rect x="28" y="524" width="1144" height="568" rx="10" class="panel" />
+  <text x="44" y="549" class="title-md">3. Complete Plugin Capability Surface (Frozen APIs Available to Plugins)</text>
+  <text x="1156" y="549" text-anchor="end" class="label-muted">Injected via activate(context), mount(windowContext), or setPluginContext(ctx)</text>
+
+  <!-- ROW 1: UI, WindowShell, UI Kit, .nom/File Handlers -->
+  <!-- Domain 1: Shell & Navigation -->
+  <g transform="translate(44, 563)">
+    <rect x="0" y="0" width="266" height="250" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">1. Shell &amp; Navigation</text>
+    <rect x="174" y="7" width="80" height="18" rx="9" class="pill-purple" />
+    <text x="214" y="19" text-anchor="middle" class="badge-txt-purple">Core + Ext</text>
+    <text x="12" y="36" class="mono">context.shell</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">Slots &amp; Command Palette:</text>
+    <text x="12" y="75" class="mono">registerWindowType / TopBarStatusItem</text>
+    <text x="12" y="90" class="mono">registerRibbonAction / SettingsSection</text>
+    <text x="12" y="105" class="mono">registerCommand (Palette, &lt;= 32 Ext)</text>
+    <text x="12" y="124" class="label-md">Windows &amp; Entity-Blind Routing:</text>
+    <text x="12" y="139" class="mono">spawnWindow / focusWindow / closeWindow</text>
+    <text x="12" y="154" class="mono">getFocusedWindowId / getOpenWindows</text>
+    <text x="12" y="169" class="mono">openEntity(id) / openVaultFile(path)</text>
+    <text x="12" y="188" class="label-md">UX, Icons, State &amp; Bus:</text>
+    <text x="12" y="203" class="mono">notify / showConfirm / showPrompt</text>
+    <text x="12" y="218" class="mono">copyText / openSettings / closeSettings</text>
+    <text x="12" y="233" class="mono">createIcon / getTheme / getVaultEpoch</text>
+    <text x="12" y="245" class="label-muted">getVaultSnapshot / PlatformCaps / on / emit</text>
+  </g>
+
+  <!-- Domain 2: Per-Window Mini-Shell -->
+  <g transform="translate(326, 563)">
+    <rect x="0" y="0" width="266" height="250" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">2. Window Mini-Shell</text>
+    <rect x="174" y="7" width="80" height="18" rx="9" class="pill-purple" />
+    <text x="214" y="19" text-anchor="middle" class="badge-txt-purple">Core + Ext</text>
+    <text x="12" y="36" class="mono">windowContext.windowShell</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">Header Chrome Controls:</text>
+    <text x="12" y="75" class="mono">setTitle / setSubtitle / setIcon</text>
+    <text x="12" y="90" class="mono">setDirty(bool) / setHeaderBadge</text>
+    <text x="12" y="105" class="mono">setHeaderActions (max 6 actions)</text>
+    <text x="12" y="124" class="label-md">Per-Window Responsive Drawers:</text>
+    <text x="12" y="139" class="mono">registerDrawerView(side, spec)</text>
+    <text x="12" y="154" class="mono">setDrawerOpen / activateDrawerView</text>
+    <text x="12" y="169" class="label-muted">left/right/bottom (&lt;= 12 tabs/side);</text>
+    <text x="12" y="183" class="label-muted">docked &gt;= 520px, overlay &lt; 520px</text>
+    <text x="12" y="202" class="label-md">Lifecycle, Geometry &amp; Drops:</text>
+    <text x="12" y="217" class="mono">getMetrics() / focus() / close()</text>
+    <text x="12" y="232" class="mono">onBeforeClose / onCaptureCloseState</text>
+    <text x="12" y="245" class="mono">onExternalFileDrop(handler)</text>
+  </g>
+
+  <!-- Domain 3: Built-In UI Kit -->
+  <g transform="translate(608, 563)">
+    <rect x="0" y="0" width="266" height="250" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">3. Built-In UI Kit</text>
+    <rect x="166" y="7" width="88" height="18" rx="9" class="pill-green" />
+    <text x="210" y="19" text-anchor="middle" class="badge-txt-green">Local (0 RPC)</text>
+    <text x="12" y="36" class="mono-green">context.ui (stratomicon-ui v1.0.0)</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">7 Frozen Namespaces (Core &amp; Ext):</text>
+    <text x="12" y="76" class="mono-green">components (19 .skit-* factories):</text>
+    <text x="12" y="91" class="label-muted">  Button, IconBtn, Input, Textarea, Select,</text>
+    <text x="12" y="105" class="label-muted">  Toggle, Field, Badge, Banner, Card,</text>
+    <text x="12" y="119" class="label-muted">  FramedCard, Section, Surface, Toolbar,</text>
+    <text x="12" y="133" class="label-muted">  ListRow, EmptyState, Tabs, Progress, VList</text>
+    <text x="12" y="152" class="mono-green">theme (28 Tier 2 tokens, StyleScope)</text>
+    <text x="12" y="168" class="mono-green">dom (10 safe DOM/SVG builders)</text>
+    <text x="12" y="184" class="mono-green">overlays (confirm, prompt, choose, pop)</text>
+    <text x="12" y="200" class="mono-green">selection (11 range/marquee ops)</text>
+    <text x="12" y="216" class="mono-green">shortcuts (Shadow-DOM-safe manager)</text>
+    <text x="12" y="232" class="mono-green">pointerDrag (ghost, auto-scroll, copy)</text>
+    <text x="12" y="245" class="label-muted">CSS + dark/light/density/motion synced</text>
+  </g>
+
+  <!-- Domain 4: .nom & File Handlers -->
+  <g transform="translate(890, 563)">
+    <rect x="0" y="0" width="266" height="250" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">4. .nom &amp; File Handlers</text>
+    <rect x="174" y="7" width="80" height="18" rx="9" class="pill-purple" />
+    <text x="214" y="19" text-anchor="middle" class="badge-txt-purple">Core + Ext</text>
+    <text x="12" y="36" class="mono-purple">setPluginContext / updateNomContext</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">.nom Block / Entity (context.nom):</text>
+    <text x="12" y="75" class="mono-purple">block / blockRule / diagnostics / theme</text>
+    <text x="12" y="90" class="mono-purple">isEditing / readOnly / createIcon</text>
+    <text x="12" y="105" class="mono-purple">onStartEdit / onDirtyChange</text>
+    <text x="12" y="120" class="mono-purple">onInputBlock / onMutateBlock (owned)</text>
+    <text x="12" y="135" class="mono-purple">onCommitInline / onCancelInline</text>
+    <text x="12" y="150" class="mono-purple">onRegisterCardChrome("framed")</text>
+    <text x="12" y="165" class="mono-purple">onRegisterCommitMode / FocusTarget</text>
+    <text x="12" y="180" class="mono-purple">reportHeight (auto ResizeObserver)</text>
+    <text x="12" y="199" class="label-md">Non-.nom File Handler Context:</text>
+    <text x="12" y="214" class="mono">file, handler, syncRules, hasWasm,</text>
+    <text x="12" y="229" class="mono">wasmEnabled, openExternally()</text>
+    <text x="12" y="244" class="label-muted">External nom_block omits sibling blocks</text>
+  </g>
+
+  <!-- ROW 2: Vault Data, Config/State/Log, Desktop systemFs, Events & WASM -->
+  <!-- Domain 5: Vault Data & Files -->
+  <g transform="translate(44, 829)">
+    <rect x="0" y="0" width="266" height="248" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">5. Vault Data &amp; Files</text>
+    <rect x="174" y="7" width="80" height="18" rx="9" class="pill-blue" />
+    <text x="214" y="19" text-anchor="middle" class="badge-txt-blue">Perm-Gated</text>
+    <text x="12" y="36" class="mono">context.transport &amp; context.files</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">Always (Active Plugin):</text>
+    <text x="12" y="75" class="mono">getActiveSchema() / call(41 allowlist)</text>
+    <text x="12" y="94" class="label-md">Permission file:read:</text>
+    <text x="12" y="109" class="mono">getEntity / listEntities / queryVault</text>
+    <text x="12" y="124" class="mono">listVaultFiles(Page) / listFolders</text>
+    <text x="12" y="139" class="mono">openVaultFile / readVaultFileBase64</text>
+    <text x="12" y="154" class="mono">validateRawNom / DocumentHistory</text>
+    <text x="12" y="173" class="label-md">Permission file:write (OCC pipeline):</text>
+    <text x="12" y="188" class="mono">create/save/move/deleteEntity, RawNom</text>
+    <text x="12" y="203" class="mono">append/insert/update/move/deleteBlock</text>
+    <text x="12" y="218" class="mono">set/removeEntityField, ChangeGroups</text>
+    <text x="12" y="233" class="mono">files.* (copy/create/move/delete/rename)</text>
+    <text x="12" y="244" class="label-muted">sync:rules -&gt; getSyncRulesFor(path)</text>
+  </g>
+
+  <!-- Domain 6: Config, State & Diagnostics -->
+  <g transform="translate(326, 829)">
+    <rect x="0" y="0" width="266" height="248" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">6. Config, State &amp; Logs</text>
+    <rect x="174" y="7" width="80" height="18" rx="9" class="pill-blue" />
+    <text x="214" y="19" text-anchor="middle" class="badge-txt-blue">Identity-Pin</text>
+    <text x="12" y="36" class="mono">context.config / state / log</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">config (config:read / config:write):</text>
+    <text x="12" y="75" class="mono">get / setOption / removeOption</text>
+    <text x="12" y="90" class="label-muted">External: writes own scope; reads own,</text>
+    <text x="12" y="104" class="label-muted">global, editor. Secret keys rejected.</text>
+    <text x="12" y="123" class="label-md">state (per-vault workspace_state.json):</text>
+    <text x="12" y="138" class="mono">registerProvider / markDirty / isEnabled</text>
+    <text x="12" y="153" class="mono">load() / save(data, opts) / clear()</text>
+    <text x="12" y="168" class="label-muted">Disposable UI state, vaultEpoch guarded</text>
+    <text x="12" y="187" class="label-md">log (no perm required, 128/s cap):</text>
+    <text x="12" y="202" class="mono">debug / info / warn / error / event</text>
+    <text x="12" y="217" class="mono">batch(&lt;= 32 entries) / withContext(obj)</text>
+    <text x="12" y="232" class="label-muted">Stamped PLUGIN:&lt;id&gt;, redacted by core,</text>
+    <text x="12" y="244" class="label-muted">7-day / 5-file retention policy</text>
+  </g>
+
+  <!-- Domain 7: Desktop Host OS (systemFs) -->
+  <g transform="translate(608, 829)">
+    <rect x="0" y="0" width="266" height="248" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">7. Desktop Host OS</text>
+    <rect x="166" y="7" width="88" height="18" rx="9" class="pill-amber" />
+    <text x="210" y="19" text-anchor="middle" class="badge-txt-amber">Hash-Pinned</text>
+    <text x="12" y="36" class="mono-amber">context.systemFs (Tauri desktop)</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">Always (Feature-Detection):</text>
+    <text x="12" y="75" class="mono-amber">getCapabilities() (false on HTTP/Android)</text>
+    <text x="12" y="94" class="label-md">system_fs:read (declared + approved):</text>
+    <text x="12" y="109" class="mono-amber">listPlaces / listDirectory / statPath</text>
+    <text x="12" y="124" class="mono-amber">searchDirectory / listRecents / cancelJob</text>
+    <text x="12" y="139" class="mono-amber">watchDirectory / unwatchDirectory</text>
+    <text x="12" y="158" class="label-md">system_fs:write &amp; system_fs:trash:</text>
+    <text x="12" y="173" class="mono-amber">createDir/File, rename, move, copy,</text>
+    <text x="12" y="188" class="mono-amber">compress, setExecutable, deletePerm</text>
+    <text x="12" y="203" class="mono-amber">trashEntries / list / restore / emptyTrash</text>
+    <text x="12" y="222" class="label-md">os:launch (+ focus + userActivation):</text>
+    <text x="12" y="237" class="mono-amber">listOpenWithApps / openWithApp / Terminal</text>
+  </g>
+
+  <!-- Domain 8: Events, Lifecycle & WASM -->
+  <g transform="translate(890, 829)">
+    <rect x="0" y="0" width="266" height="248" rx="8" class="card" />
+    <text x="12" y="21" class="title-sm">8. Events &amp; WASM</text>
+    <rect x="166" y="7" width="88" height="18" rx="9" class="pill-amber" />
+    <text x="210" y="19" text-anchor="middle" class="badge-txt-amber">Push + ABI v2</text>
+    <text x="12" y="36" class="mono">shell.on / signal / wasm:execute</text>
+    <line x1="12" y1="44" x2="254" y2="44" class="divider" />
+    <text x="12" y="60" class="label-md">Lifecycle &amp; Surface Events:</text>
+    <text x="12" y="75" class="mono">context.signal / windowContext.signal</text>
+    <text x="12" y="90" class="mono">theme:changed (tokens, density, motion)</text>
+    <text x="12" y="105" class="mono">resize / vault:epoch / session-state:*</text>
+    <text x="12" y="120" class="mono">shell:command-run / slot:activate|action</text>
+    <text x="12" y="139" class="label-md">Permission-Filtered core:* Events:</text>
+    <text x="12" y="154" class="mono">core:vault:* / core:index:* / core:resync</text>
+    <text x="12" y="169" class="mono">file:read -&gt; core:entity|folder|file:*</text>
+    <text x="12" y="184" class="mono">config:read -&gt; core:config:changed</text>
+    <text x="12" y="199" class="mono">system_fs:read -&gt; core:fs:changed</text>
+    <text x="12" y="218" class="label-md">Sandboxed Compute (wasm:execute):</text>
+    <text x="12" y="233" class="mono-amber">transport.invokePluginCommand(cmd, args)</text>
+    <text x="12" y="244" class="label-muted">External: in-place "Retry plugin" card</text>
+  </g>
+
+  <!-- ================= BAND 4: CORE-ONLY & HARD SECURITY BOUNDARY ================= -->
+  <rect x="28" y="1104" width="1144" height="66" rx="8" class="danger-box" />
+  <text x="44" y="1123" class="mono-red">CORE-ONLY EXCLUSIONS: shell.nomViews / fileViews | showDialog / Popover / ContextMenu | setTheme / openVault / rebuildIndex</text>
+  <text x="44" y="1139" class="mono-red">                      log:read / log:manage | sync:manage | placement bottom | config_modules | vault_seed | importVaultFile</text>
+  <text x="44" y="1158" class="label-muted">FORBIDDEN FOR ALL PLUGINS: Direct window.__TAURI__, fetch(), EventSource, Shell chrome DOM mutation, sibling plugin state, raw disk/config.nom I/O, or forged reserved event topics.</text>
+</svg>

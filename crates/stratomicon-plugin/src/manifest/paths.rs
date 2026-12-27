@@ -5,18 +5,24 @@
 //! helpers shared across `plugin.nom` manifests, packages, and asset serving.
 
 use stratomicon_library::{
-    extract_relative_file_name, has_unsafe_relative_path_pattern, is_forbidden_control_or_bidi,
-    is_valid_folder_name, split_file_name_stem_extension, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS,
+    extract_relative_file_name, has_unsafe_relative_path_pattern, is_valid_folder_name,
+    is_valid_relative_path_segment, split_file_name_stem_extension,
+    PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS,
 };
 
 use crate::error::PluginError;
 use crate::manifest::types::MAX_PLUGIN_ASSET_PATH_BYTES;
 
+/// Maximum permitted ASCII byte length of a non-`.nom` extension body after `.`
+/// (`STRAT-PLUGIN-005`, `STRAT-CONFIG-008`).
+pub(crate) const MAX_EXTENSION_BODY_BYTES: usize = 32;
+
 /// Validates a strict relative path inside a plugin package (`STRAT-PLUGIN-007`).
 ///
-/// Rejects empty strings, leading/trailing whitespace, leading `/`, `./`, or `\`, trailing `/`,
-/// backslashes, colons, `.` / `..` / hidden dot-segments, NUL/control/BiDi scalars, and paths
-/// longer than `MAX_PLUGIN_ASSET_PATH_BYTES` (`256` bytes).
+/// Rejects empty strings, leading/trailing whitespace, per-segment whitespace, leading `/`, `./`,
+/// or `\`, trailing `/`, trailing dots, backslashes, colons, `.` / `..` / hidden dot-segments,
+/// Windows reserved DOS device names, Windows-forbidden filename characters, NUL/control/BiDi
+/// scalars, and paths longer than `MAX_PLUGIN_ASSET_PATH_BYTES` (`256` bytes).
 ///
 /// # Errors
 ///
@@ -72,7 +78,7 @@ pub(crate) fn is_excluded_top_dir(segment: &str) -> bool {
 #[must_use]
 pub(crate) fn is_valid_extension_body(stripped: &str) -> bool {
     !stripped.is_empty()
-        && stripped.len() <= 32
+        && stripped.len() <= MAX_EXTENSION_BODY_BYTES
         && !stripped.eq_ignore_ascii_case("nom")
         && stripped
             .bytes()
@@ -148,10 +154,7 @@ pub(crate) fn validate_vault_seed_target_path_str(raw_path: &str) -> Result<&str
 
 /// Validates one slash-separated path segment inside a plugin root directory.
 fn validate_plugin_path_segment(segment: &str) -> Result<(), PluginError> {
-    if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with('.') {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    if segment.chars().any(is_forbidden_control_or_bidi) {
+    if !is_valid_relative_path_segment(segment) {
         return Err(PluginError::InvalidRelativePath);
     }
     Ok(())
@@ -199,7 +202,10 @@ mod tests {
             "wasm",
             "WASM",
             "nested/inner.nomp",
+            "nested/inner.nomp.",
             "archive.NOMP",
+            "wasm./evil.js",
+            "wasm /evil.wasm",
         ] {
             assert!(
                 matches!(

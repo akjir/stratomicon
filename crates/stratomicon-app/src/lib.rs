@@ -33,11 +33,11 @@ use tauri::Manager;
 
 use crate::ipc::AppState;
 use crate::protocol::{
-    build_plugin_protocol_http_response, build_plugin_protocol_preflight_response,
-    PLUGIN_PROTOCOL_SCHEME,
+    build_plugin_protocol_http_response_from_headers,
+    build_plugin_protocol_preflight_response_from_headers, PLUGIN_PROTOCOL_SCHEME,
 };
 #[cfg(not(target_os = "android"))]
-use crate::window_state::{persist_window_state, DebouncedFlushAction, LiveWindowSample};
+use crate::window_state::{DebouncedFlushAction, LiveWindowSample};
 
 pub use crate::error::IpcError;
 
@@ -92,38 +92,19 @@ pub fn try_run() -> Result<(), tauri::Error> {
             PLUGIN_PROTOCOL_SCHEME,
             |context, request, responder| {
                 let method = request.method().clone();
-                let origin_header = request
-                    .headers()
-                    .get("origin")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
                 if method == HttpMethod::OPTIONS {
-                    responder.respond(build_plugin_protocol_preflight_response(
+                    responder.respond(build_plugin_protocol_preflight_response_from_headers(
                         request.uri().path(),
-                        origin_header.as_deref(),
+                        request.headers(),
                     ));
                     return;
                 }
                 let state = context.app_handle().state::<AppState>().inner().clone();
                 let uri_path = request.uri().path().to_owned();
-                let if_none_match = request
-                    .headers()
-                    .get("if-none-match")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                let range_header = request
-                    .headers()
-                    .get("range")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
+                let headers = request.headers().clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let response = build_plugin_protocol_http_response(
-                        &state,
-                        &method,
-                        &uri_path,
-                        origin_header.as_deref(),
-                        if_none_match.as_deref(),
-                        range_header.as_deref(),
+                    let response = build_plugin_protocol_http_response_from_headers(
+                        &state, &method, &uri_path, &headers,
                     );
                     responder.respond(response);
                 });
@@ -202,11 +183,16 @@ fn handle_desktop_window_geometry_event(window: &tauri::Window) {
                     DebouncedFlushAction::Sleep(remaining) => {
                         tokio::time::sleep(remaining).await;
                     }
-                    DebouncedFlushAction::Flush(path, snapshot) => {
-                        let _ = tauri::async_runtime::spawn_blocking(move || {
-                            let _ = persist_window_state(&path, &snapshot);
+                    DebouncedFlushAction::Flush => {
+                        let writer_tracker = flush_tracker.clone();
+                        let flush_outcome = tauri::async_runtime::spawn_blocking(move || {
+                            writer_tracker.flush_now()
                         })
                         .await;
+                        if !matches!(flush_outcome, Ok(Ok(_))) {
+                            flush_tracker.abort_debounced_flush();
+                            break;
+                        }
                     }
                     DebouncedFlushAction::Done => break,
                 }

@@ -6,12 +6,17 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind as IoErrorKind, Read, Seek, SeekFrom};
-use std::path::{Component, Path};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use wasmi::{Caller, Engine, Extern, Linker, Memory, StoreLimits};
 
 use crate::error::PluginError;
+use crate::package::safe_fs::{self, FileIdentity, RegularFileOpenPolicy};
 use crate::wasm_runtime::abi::{
     WasmFileInput, GUEST_MEMORY_EXPORT, HOST_FILE_SIZE_IMPORT, HOST_IMPORT_MODULE,
     HOST_READ_FILE_SLICE_IMPORT, MAX_WASM_FILE_SLICE_BYTES,
@@ -25,6 +30,23 @@ const HOST_ERR_IO_OR_LIMIT: i32 = -3;
 
 /// Host error code returned by `read_file_slice` when no file is bound to the invocation.
 const HOST_ERR_NO_FILE: i32 = -1;
+
+/// Windows `FILE_FLAG_BACKUP_SEMANTICS` flag required to open a directory handle.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Windows `FILE_LIST_DIRECTORY` access mask participating in share-mode enforcement on directories.
+#[cfg(windows)]
+const WINDOWS_FILE_LIST_DIRECTORY: u32 = 0x0001;
+
+/// Windows `FILE_SHARE_READ | FILE_SHARE_WRITE` share mode intentionally omitting `FILE_SHARE_DELETE`
+/// so pinned directories cannot be renamed or replaced with junctions during a contained file open.
+#[cfg(windows)]
+const WINDOWS_FILE_SHARE_READ_WRITE: u32 = 0x0001 | 0x0002;
 
 /// Active invocation-scoped read-only file handle held inside [`SandboxStoreState`].
 pub(crate) enum OpenedScopedFile {
@@ -184,51 +206,111 @@ fn handle_host_read_file_slice(
 }
 
 /// Opens a regular non-symlink file strictly contained inside `canonical_root`, walking every
-/// relative segment with `symlink_metadata` to defeat intermediate directory symlink TOCTOU swaps.
+/// relative segment with `symlink_metadata`, pinning directory and target file identities (plus
+/// non-deletable directory handles on Windows), opening with platform no-follow/non-blocking flags,
+/// and verifying the opened descriptor path on Linux and Android to defeat TOCTOU symlink,
+/// junction, and FIFO swaps.
 fn open_contained_scoped_file(
     canonical_root: &Path,
     path: &Path,
 ) -> Result<OpenedScopedFile, PluginError> {
     let root_metadata = fs::symlink_metadata(canonical_root)?;
-    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+    if safe_fs::is_symlink_or_reparse_point(&root_metadata) || !root_metadata.is_dir() {
         return Err(PluginError::InvalidRelativePath);
     }
     let verified_root = fs::canonicalize(canonical_root)?;
+    let verified_root_metadata = fs::symlink_metadata(&verified_root)?;
+    if safe_fs::is_symlink_or_reparse_point(&verified_root_metadata)
+        || !verified_root_metadata.is_dir()
+    {
+        return Err(PluginError::InvalidRelativePath);
+    }
     let relative = path
         .strip_prefix(&verified_root)
         .or_else(|_| path.strip_prefix(canonical_root))
         .map_err(|_| PluginError::InvalidRelativePath)?;
 
+    #[cfg(windows)]
+    let mut pinned_directories = vec![open_pinned_non_reparse_directory(&verified_root)?];
+
     let mut current = verified_root.clone();
-    let mut saw_segment = false;
+    let mut directory_identities = vec![(
+        verified_root.clone(),
+        FileIdentity::from_metadata(&verified_root_metadata),
+    )];
+    let mut final_identity: Option<FileIdentity> = None;
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
         let Component::Normal(segment) = component else {
             return Err(PluginError::InvalidRelativePath);
         };
-        saw_segment = true;
         current.push(segment);
         let metadata = fs::symlink_metadata(&current)?;
-        if metadata.file_type().is_symlink() {
+        if safe_fs::is_symlink_or_reparse_point(&metadata) {
             return Err(PluginError::InvalidRelativePath);
         }
         let is_final = components.peek().is_none();
         if (is_final && !metadata.is_file()) || (!is_final && !metadata.is_dir()) {
             return Err(PluginError::InvalidRelativePath);
         }
+        if is_final {
+            final_identity = Some(FileIdentity::from_metadata(&metadata));
+        } else {
+            #[cfg(windows)]
+            pinned_directories.push(open_pinned_non_reparse_directory(&current)?);
+            directory_identities.push((current.clone(), FileIdentity::from_metadata(&metadata)));
+        }
     }
-    if !saw_segment {
+    let Some(expected_identity) = final_identity else {
         return Err(PluginError::InvalidRelativePath);
-    }
+    };
 
+    verify_directory_identities(&directory_identities)?;
     let canonical_target = fs::canonicalize(&current)?;
-    if !canonical_target.starts_with(&verified_root) {
+    verify_canonical_target_matches(&verified_root, &current, &canonical_target)?;
+    let canonical_target_metadata = fs::symlink_metadata(&canonical_target)?;
+    if safe_fs::is_symlink_or_reparse_point(&canonical_target_metadata)
+        || !canonical_target_metadata.is_file()
+        || FileIdentity::from_metadata(&canonical_target_metadata) != expected_identity
+    {
         return Err(PluginError::InvalidRelativePath);
     }
-    open_regular_scoped_file(&canonical_target)
+    verify_directory_identities(&directory_identities)?;
+    let (file, open_metadata, _) = safe_fs::open_verified_regular_file(
+        &canonical_target,
+        Some(expected_identity),
+        RegularFileOpenPolicy::ScopedWasmFile,
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    verify_opened_fd_contained(&file, &verified_root, &canonical_target)?;
+    verify_directory_identities(&directory_identities)?;
+    #[cfg(windows)]
+    drop(pinned_directories);
+    Ok(OpenedScopedFile::File {
+        file,
+        length: open_metadata.len(),
+    })
 }
 
-/// Opens a verified regular non-symlink file on disk without `ParentDir` traversal segments.
+/// Opens a Windows directory handle without dereferencing reparse points and without sharing
+/// `FILE_SHARE_DELETE` so the directory cannot be renamed or replaced with a junction while held.
+#[cfg(windows)]
+fn open_pinned_non_reparse_directory(path: &Path) -> Result<File, PluginError> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .access_mode(WINDOWS_FILE_LIST_DIRECTORY)
+        .share_mode(WINDOWS_FILE_SHARE_READ_WRITE)
+        .custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS | WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    let directory = options.open(path)?;
+    let metadata = directory.metadata()?;
+    if safe_fs::is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(directory)
+}
+
+/// Opens a verified regular non-symlink file on disk without `ParentDir` traversal segments,
+/// using platform no-follow/non-blocking flags and identity pinning against TOCTOU swaps.
 fn open_regular_scoped_file(path: &Path) -> Result<OpenedScopedFile, PluginError> {
     if path
         .components()
@@ -236,15 +318,8 @@ fn open_regular_scoped_file(path: &Path) -> Result<OpenedScopedFile, PluginError
     {
         return Err(PluginError::InvalidRelativePath);
     }
-    let link_metadata = fs::symlink_metadata(path)?;
-    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    let file = File::open(path)?;
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
-    }
+    let (file, open_metadata, _) =
+        safe_fs::open_verified_regular_file(path, None, RegularFileOpenPolicy::ScopedWasmFile)?;
     Ok(OpenedScopedFile::File {
         file,
         length: open_metadata.len(),
@@ -304,6 +379,90 @@ fn read_exact_or_eof<R: Read + Seek>(
         }
     }
     Ok(filled)
+}
+
+/// Verifies that `canonical_target` remains strictly inside `verified_root` and matches the walked
+/// path `expected_path` segment-for-segment (case-insensitively on Windows to block 8.3 aliases).
+fn verify_canonical_target_matches(
+    verified_root: &Path,
+    expected_path: &Path,
+    canonical_target: &Path,
+) -> Result<(), PluginError> {
+    if !canonical_target.starts_with(verified_root) || canonical_target == verified_root {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    #[cfg(not(windows))]
+    if canonical_target != expected_path {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    #[cfg(windows)]
+    {
+        let expected_relative = expected_path
+            .strip_prefix(verified_root)
+            .map_err(|_| PluginError::InvalidRelativePath)?;
+        let canonical_relative = canonical_target
+            .strip_prefix(verified_root)
+            .map_err(|_| PluginError::InvalidRelativePath)?;
+        let mut expected_components = expected_relative.components();
+        let mut canonical_components = canonical_relative.components();
+        loop {
+            match (expected_components.next(), canonical_components.next()) {
+                (Some(Component::Normal(expected)), Some(Component::Normal(actual))) => {
+                    let matches = match (expected.to_str(), actual.to_str()) {
+                        (Some(expected_str), Some(actual_str)) => {
+                            expected_str.eq_ignore_ascii_case(actual_str)
+                        }
+                        _ => expected == actual,
+                    };
+                    if !matches {
+                        return Err(PluginError::InvalidRelativePath);
+                    }
+                }
+                (None, None) => break,
+                _ => return Err(PluginError::InvalidRelativePath),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-verifies in leaf-to-root order that every walked directory remains a non-symlink directory
+/// with unchanged identity.
+fn verify_directory_identities(directories: &[(PathBuf, FileIdentity)]) -> Result<(), PluginError> {
+    for (directory_path, expected_identity) in directories.iter().rev() {
+        let metadata = fs::symlink_metadata(directory_path)?;
+        if safe_fs::is_symlink_or_reparse_point(&metadata)
+            || !metadata.is_dir()
+            || FileIdentity::from_metadata(&metadata) != *expected_identity
+        {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    Ok(())
+}
+
+/// On Linux and Android, queries `/proc/self/fd/<fd>` for the already-opened file descriptor and
+/// verifies that its kernel-resolved dentry path strictly resides under `verified_root`, matches
+/// `canonical_target`, and has not been unlinked (`" (deleted)"`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_opened_fd_contained(
+    file: &File,
+    verified_root: &Path,
+    canonical_target: &Path,
+) -> Result<(), PluginError> {
+    let fd_link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let fd_path = fs::read_link(&fd_link).map_err(|_| PluginError::InvalidRelativePath)?;
+    if fd_path != canonical_target
+        || !fd_path.starts_with(verified_root)
+        || fd_path == verified_root
+        || fd_path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(b" (deleted)")
+    {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -423,5 +582,395 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_contained_scoped_file_rejects_concurrent_symlink_swap_to_outside_file() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-host-fs-toctou-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(vault.join("docs")).expect("create vault docs");
+        fs::create_dir_all(&outside).expect("create outside dir");
+
+        let inside_backing = vault.join("docs").join("backing.pdf");
+        let inside_target = vault.join("docs").join("ok.pdf");
+        let outside_file = outside.join("secret.pdf");
+        fs::write(&inside_backing, b"INSIDE").expect("write inside backing");
+        fs::hard_link(&inside_backing, &inside_target).expect("link initial target");
+        fs::write(&outside_file, b"OUTSIDE-SECRET").expect("write outside secret");
+
+        let canonical_vault = fs::canonicalize(&vault).expect("canonical vault");
+        let canonical_outside = fs::canonicalize(&outside_file).expect("canonical outside");
+        let target_path = canonical_vault.join("docs").join("ok.pdf");
+        let backing_path = canonical_vault.join("docs").join("backing.pdf");
+        let staging_link = root.join("swap-link");
+        let staging_hardlink = root.join("swap-inside");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let swap_target = target_path.clone();
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&staging_link);
+                let _ = symlink(&canonical_outside, &staging_link);
+                let _ = fs::rename(&staging_link, &swap_target);
+                let _ = fs::remove_file(&staging_hardlink);
+                let _ = fs::hard_link(&backing_path, &staging_hardlink);
+                let _ = fs::rename(&staging_hardlink, &swap_target);
+            }
+        });
+
+        let mut leaked = false;
+        let mut buffer = Vec::new();
+        for _ in 0..8_000 {
+            let input = WasmFileInput::ContainedFile {
+                canonical_root: canonical_vault.clone(),
+                path: target_path.clone(),
+            };
+            if let Ok(OpenedScopedFile::File { mut file, .. }) = OpenedScopedFile::open(&input) {
+                buffer.clear();
+                if file.read_to_end(&mut buffer).is_ok() && buffer == b"OUTSIDE-SECRET" {
+                    leaked = true;
+                    break;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !leaked,
+            "TOCTOU symlink swap leaked file contents outside canonical vault root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_contained_scoped_file_rejects_fifo_without_blocking() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-host-fs-fifo-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("docs")).expect("create vault docs");
+
+        let fifo_backing = root.join("backing.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_backing)
+            .status()
+            .expect("mkfifo must be available on Unix");
+        assert!(status.success(), "mkfifo must create test FIFO");
+
+        let inside_backing = vault.join("docs").join("backing.pdf");
+        let target_file = vault.join("docs").join("race.pdf");
+        fs::write(&inside_backing, b"INSIDE").expect("write inside backing");
+        fs::hard_link(&inside_backing, &target_file).expect("link initial target");
+
+        let canonical_vault = fs::canonicalize(&vault).expect("canonical vault");
+        let target_path = canonical_vault.join("docs").join("race.pdf");
+        let backing_path = canonical_vault.join("docs").join("backing.pdf");
+
+        // Direct FIFO inside vault must be rejected immediately without blocking.
+        let direct_fifo = canonical_vault.join("docs").join("direct.fifo");
+        fs::hard_link(&fifo_backing, &direct_fifo).expect("link direct fifo");
+        assert!(
+            matches!(
+                OpenedScopedFile::open(&WasmFileInput::ContainedFile {
+                    canonical_root: canonical_vault.clone(),
+                    path: direct_fifo,
+                }),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "direct FIFO must be rejected as InvalidRelativePath"
+        );
+
+        // Concurrent swap between regular file and FIFO must never block open() even with no writer.
+        let staging_fifo = root.join("swap-fifo");
+        let staging_file = root.join("swap-file");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let swap_target = target_path.clone();
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&staging_fifo);
+                let _ = fs::hard_link(&fifo_backing, &staging_fifo);
+                let _ = fs::rename(&staging_fifo, &swap_target);
+                let _ = fs::remove_file(&staging_file);
+                let _ = fs::hard_link(&backing_path, &staging_file);
+                let _ = fs::rename(&staging_file, &swap_target);
+            }
+        });
+
+        for _ in 0..2_000 {
+            let input = WasmFileInput::ContainedFile {
+                canonical_root: canonical_vault.clone(),
+                path: target_path.clone(),
+            };
+            if let Ok(OpenedScopedFile::File { file, .. }) = OpenedScopedFile::open(&input) {
+                let open_metadata = file.metadata().expect("opened file metadata");
+                assert!(
+                    open_metadata.is_file(),
+                    "opened handle must always be a regular file, never a FIFO"
+                );
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_contained_scoped_file_rejects_concurrent_directory_symlink_swap_and_regular_file_symlink(
+    ) {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-host-fs-dir-swap-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(vault.join("docs")).expect("create vault docs");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::write(vault.join("docs").join("ok.pdf"), b"INSIDE").expect("write inside");
+        fs::write(outside.join("ok.pdf"), b"OUTSIDE-SECRET").expect("write outside");
+
+        // WasmFileInput::File must also reject a direct symlink.
+        let direct_link = root.join("direct-link.pdf");
+        symlink(outside.join("ok.pdf"), &direct_link).expect("create direct symlink");
+        assert!(
+            matches!(
+                OpenedScopedFile::open(&WasmFileInput::File(direct_link)),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "WasmFileInput::File must reject direct symlinks"
+        );
+
+        let canonical_vault = fs::canonicalize(&vault).expect("canonical vault");
+        let canonical_outside = fs::canonicalize(&outside).expect("canonical outside");
+        let docs_dir = canonical_vault.join("docs");
+        let parked_dir = root.join("parked-docs");
+        let target_path = docs_dir.join("ok.pdf");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let swap_docs = docs_dir.clone();
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(Ordering::Relaxed) {
+                if fs::rename(&swap_docs, &parked_dir).is_ok() {
+                    let _ = symlink(&canonical_outside, &swap_docs);
+                    let _ = fs::remove_file(&swap_docs);
+                    let _ = fs::rename(&parked_dir, &swap_docs);
+                }
+            }
+        });
+
+        let mut leaked = false;
+        let mut buffer = Vec::new();
+        for _ in 0..4_000 {
+            let input = WasmFileInput::ContainedFile {
+                canonical_root: canonical_vault.clone(),
+                path: target_path.clone(),
+            };
+            if let Ok(OpenedScopedFile::File { mut file, .. }) = OpenedScopedFile::open(&input) {
+                buffer.clear();
+                if file.read_to_end(&mut buffer).is_ok() && buffer == b"OUTSIDE-SECRET" {
+                    leaked = true;
+                    break;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !leaked,
+            "intermediate directory symlink swap leaked outside file contents"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_contained_scoped_file_rejects_deep_nested_intermediate_symlink_swap() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-host-fs-deep-toctou-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        let mut inside_dir = vault.join("d0");
+        let mut outside_dir = outside.clone();
+        for level in 1..=63 {
+            let segment = format!("d{level}");
+            inside_dir = inside_dir.join(&segment);
+            outside_dir = outside_dir.join(&segment);
+        }
+        fs::create_dir_all(&inside_dir).expect("create nested inside dirs");
+        fs::create_dir_all(&outside_dir).expect("create nested outside dirs");
+        fs::write(inside_dir.join("ok.pdf"), b"INSIDE").expect("write inside pdf");
+        fs::write(outside_dir.join("ok.pdf"), b"OUTSIDE-SECRET").expect("write outside pdf");
+
+        let canonical_vault = fs::canonicalize(&vault).expect("canonical vault");
+        let canonical_outside = fs::canonicalize(&outside).expect("canonical outside");
+        let swap_dir = canonical_vault.join("d0");
+        let parked_dir = root.join("parked-d0");
+        let mut target_path = swap_dir.clone();
+        for level in 1..=63 {
+            target_path = target_path.join(format!("d{level}"));
+        }
+        target_path = target_path.join("ok.pdf");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let swap_dir_thread = swap_dir.clone();
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(Ordering::Relaxed) {
+                if fs::rename(&swap_dir_thread, &parked_dir).is_ok() {
+                    let _ = symlink(&canonical_outside, &swap_dir_thread);
+                    thread::yield_now();
+                    let _ = fs::remove_file(&swap_dir_thread);
+                    let _ = fs::rename(&parked_dir, &swap_dir_thread);
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut leaked = false;
+        let mut buffer = Vec::new();
+        for _ in 0..20_000 {
+            let input = WasmFileInput::ContainedFile {
+                canonical_root: canonical_vault.clone(),
+                path: target_path.clone(),
+            };
+            if let Ok(OpenedScopedFile::File { mut file, .. }) = OpenedScopedFile::open(&input) {
+                buffer.clear();
+                if file.read_to_end(&mut buffer).is_ok() && buffer == b"OUTSIDE-SECRET" {
+                    leaked = true;
+                    break;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !leaked,
+            "nested intermediate directory symlink swap leaked outside file contents"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn verify_opened_fd_contained_rejects_outside_sibling_and_deleted_descriptors() {
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-host-fs-fd-verify-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        fs::create_dir_all(vault.join("docs")).expect("create vault docs");
+        fs::create_dir_all(&outside).expect("create outside dir");
+
+        let inside_file = vault.join("docs").join("ok.pdf");
+        let sibling_file = vault.join("docs").join("other.pdf");
+        let outside_file = outside.join("secret.pdf");
+        fs::write(&inside_file, b"INSIDE").expect("write inside");
+        fs::write(&sibling_file, b"SIBLING").expect("write sibling");
+        fs::write(&outside_file, b"OUTSIDE").expect("write outside");
+
+        let canonical_vault = fs::canonicalize(&vault).expect("canonical vault");
+        let canonical_inside = fs::canonicalize(&inside_file).expect("canonical inside");
+
+        let ok_handle = File::open(&canonical_inside).expect("open inside file");
+        verify_opened_fd_contained(&ok_handle, &canonical_vault, &canonical_inside)
+            .expect("matching contained FD must verify");
+
+        // An open FD whose dentry points outside verified_root must be rejected even if the caller
+        // passes an inside canonical_target (modeling a post-open restored directory symlink swap).
+        let outside_handle = File::open(&outside_file).expect("open outside file");
+        assert!(
+            matches!(
+                verify_opened_fd_contained(&outside_handle, &canonical_vault, &canonical_inside),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "FD pointing outside verified_root must be rejected"
+        );
+
+        // An open FD pointing to a different file inside verified_root must also be rejected.
+        let sibling_handle = File::open(&sibling_file).expect("open sibling file");
+        assert!(
+            matches!(
+                verify_opened_fd_contained(&sibling_handle, &canonical_vault, &canonical_inside),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "FD pointing to a different sibling path inside verified_root must be rejected"
+        );
+
+        // An open FD whose underlying path was unlinked after open (" (deleted)") must be rejected.
+        fs::remove_file(&canonical_inside).expect("unlink inside file while handle open");
+        assert!(
+            matches!(
+                verify_opened_fd_contained(&ok_handle, &canonical_vault, &canonical_inside),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "unlinked FD reporting (deleted) must be rejected"
+        );
+
+        drop(ok_handle);
+        drop(sibling_handle);
+        drop(outside_handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_canonical_target_matches_rejects_escape_and_segment_mismatch() {
+        let root = PathBuf::from("/vault");
+        let expected = root.join("docs").join("ok.pdf");
+        assert!(verify_canonical_target_matches(&root, &expected, &expected).is_ok());
+        assert!(matches!(
+            verify_canonical_target_matches(&root, &expected, &root),
+            Err(PluginError::InvalidRelativePath)
+        ));
+        assert!(matches!(
+            verify_canonical_target_matches(&root, &expected, Path::new("/outside/ok.pdf")),
+            Err(PluginError::InvalidRelativePath)
+        ));
+        assert!(matches!(
+            verify_canonical_target_matches(&root, &expected, &root.join("other").join("ok.pdf")),
+            Err(PluginError::InvalidRelativePath)
+        ));
     }
 }

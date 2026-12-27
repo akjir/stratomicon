@@ -460,11 +460,13 @@ fn entity_write_tool_definitions() -> Vec<JsonValue> {
                     "expectedRevision": { "type": "string" },
                     "file": {
                         "type": "object",
+                        "additionalProperties": false,
                         "required": ["entity"],
                         "properties": {
                             "deleted": { "type": "array" },
                             "entity": {
                                 "type": "object",
+                                "additionalProperties": false,
                                 "required": ["id", "directive"],
                                 "properties": {
                                     "blocks": { "type": "array" },

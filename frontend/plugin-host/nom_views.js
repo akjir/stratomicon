@@ -547,19 +547,23 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
 
     const sanitizedInitial = applySanitizer(nomContext);
     let currentNomContext = sanitizedInitial;
+    const isReadOnlyContext = () => Boolean(currentNomContext?.readOnly);
     const nomCallbacks = {
-        onCancelInline: () => currentNomContext?.onCancelInline?.(),
-        onCommitInline: () => currentNomContext?.onCommitInline?.(),
-        onDirtyChange: () => currentNomContext?.onDirtyChange?.(),
-        onInputBlock: (updatedBlock) => currentNomContext?.onInputBlock?.(updatedBlock),
-        onInputFile: (updatedFile) => currentNomContext?.onInputFile?.(updatedFile),
+        onCancelInline: () => (isReadOnlyContext() ? false : currentNomContext?.onCancelInline?.()),
+        onCommitInline: () => (isReadOnlyContext() ? false : currentNomContext?.onCommitInline?.()),
+        onDirtyChange: () => (isReadOnlyContext() ? false : currentNomContext?.onDirtyChange?.()),
+        onInputBlock: (updatedBlock) =>
+            isReadOnlyContext() ? false : currentNomContext?.onInputBlock?.(updatedBlock),
+        onInputFile: (updatedFile) =>
+            isReadOnlyContext() ? false : currentNomContext?.onInputFile?.(updatedFile),
         onMutateBlock: (updatedBlock) => currentNomContext?.onMutateBlock?.(updatedBlock),
         onMutateFile: (updatedFile) => currentNomContext?.onMutateFile?.(updatedFile),
         onNavigateEntity: (entityId, blockPath) =>
             currentNomContext?.onNavigateEntity?.(entityId, blockPath),
         onRegisterCardChrome: (chrome) => currentNomContext?.onRegisterCardChrome?.(chrome),
         onRegisterCommitMode: (mode) => currentNomContext?.onRegisterCommitMode?.(mode),
-        onStartEdit: (focusHint) => currentNomContext?.onStartEdit?.(focusHint),
+        onStartEdit: (focusHint) =>
+            isReadOnlyContext() ? false : currentNomContext?.onStartEdit?.(focusHint),
     };
     const isBlockHandler = "appliesTo" in match.handler;
     let unregisterMount = () => {};
@@ -578,7 +582,9 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
             Boolean(hostOptions.isPluginActive(match.plugin.id)),
         nomCallbacks,
         nomContext: sanitizedInitial,
+        onFocusFromSandbox: hostOptions.onFocusFromSandbox,
         onIframeMounted: hostOptions.onIframeMounted,
+        onSandboxShortcut: hostOptions.onSandboxShortcut,
         onShellEvent: hostOptions.onShellEvent,
         plugin: match.plugin,
         stylesPath: match.plugin.ui?.styles ?? null,

@@ -6,9 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use stratomicon_library::is_valid_sha256_hex;
 use stratomicon_library::nom_base::{
-    serialize_nom_base, ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode,
-    NOM_BASE_VERSION,
+    format_canonical_top_level_block, serialize_nom_base, ArgumentToken, BlockMember, BlockNode,
+    EntityNode, FieldNode, FileNode, NOM_BASE_VERSION,
 };
 use stratomicon_plugin::PluginPermission;
 
@@ -17,6 +18,98 @@ use crate::error::CoreError;
 use super::codec::map_nom_base_error;
 use super::types::{ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord};
 use super::validation::{MAX_BLOCKS_PER_PLUGIN, MAX_PLUGIN_CONFIG_BYTES};
+
+/// Appends deduplicated desktop host permission approval fields onto `children` only when pinned
+/// by a valid 64-char lowercase SHA-256 hex digest (`STRAT-CONFIG-008`).
+pub(super) fn append_host_permission_fields(
+    policy: &StoredPluginPolicy,
+    children: &mut Vec<BlockMember>,
+) {
+    let Some(digest) = policy
+        .permissions_sha256
+        .as_deref()
+        .filter(|hex| is_valid_sha256_hex(hex))
+    else {
+        return;
+    };
+    let mut unique_tokens = BTreeSet::new();
+    for token in &policy.approved_permissions {
+        if PluginPermission::from_str_name(token).is_some_and(PluginPermission::is_host_privileged)
+        {
+            unique_tokens.insert(token.clone());
+        }
+    }
+    if unique_tokens.is_empty() {
+        return;
+    }
+    children.push(BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: unique_tokens
+            .into_iter()
+            .map(ArgumentToken::BareWord)
+            .collect(),
+        name: "approved_permissions".to_owned(),
+        span: None,
+    }));
+    if let Some(approved_at) = policy.permissions_approved_at {
+        children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
+            name: "permissions_approved_at".to_owned(),
+            span: None,
+        }));
+    }
+    children.push(BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::QuotedString(digest.to_owned())],
+        name: "permissions_sha256".to_owned(),
+        span: None,
+    }));
+}
+
+/// Appends WASM approval fields onto `children` only when pinned by a valid SHA-256 hex digest,
+/// or emits an explicit `false` override in `VaultLocal` (`STRAT-CONFIG-008`).
+pub(super) fn append_wasm_approval_fields(
+    tier: ConfigTier,
+    policy: &StoredPluginPolicy,
+    children: &mut Vec<BlockMember>,
+) {
+    let valid_digest = policy
+        .wasm_sha256
+        .as_deref()
+        .filter(|hex| is_valid_sha256_hex(hex));
+    let Some(digest) = valid_digest.filter(|_| policy.wasm_approved) else {
+        if tier == ConfigTier::VaultLocal && policy.wasm_approved_present {
+            children.push(BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("false".to_owned())],
+                name: "wasm_approved".to_owned(),
+                span: None,
+            }));
+        }
+        return;
+    };
+    children.push(BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord("true".to_owned())],
+        name: "wasm_approved".to_owned(),
+        span: None,
+    }));
+    if let Some(approved_at) = policy.wasm_approved_at {
+        children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
+            name: "wasm_approved_at".to_owned(),
+            span: None,
+        }));
+    }
+    children.push(BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::QuotedString(digest.to_owned())],
+        name: "wasm_sha256".to_owned(),
+        span: None,
+    }));
+}
 
 /// Builds a canonical `handler <ext> { action ...; [plugin_id ...] }` Nested Sub-Block.
 pub(super) fn build_handler_sub_block(
@@ -143,11 +236,11 @@ pub(super) fn enforce_plugin_byte_quota(
         },
         nom_version: NOM_BASE_VERSION.to_owned(),
     };
-    let serialized = serialize_nom_base(&probe).map_err(map_nom_base_error)?;
-    let header_overhead = serialized
-        .find('\n')
-        .map_or(0, |first_newline| first_newline + 2);
-    let owned_bytes = serialized.len().saturating_sub(header_overhead);
+    let _ = serialize_nom_base(&probe).map_err(map_nom_base_error)?;
+    let mut owned_bytes: usize = 0;
+    for block in &probe.entity.blocks {
+        owned_bytes = owned_bytes.saturating_add(format_canonical_top_level_block(block).len());
+    }
     if owned_bytes > MAX_PLUGIN_CONFIG_BYTES {
         return Err(CoreError::ConfigValueTooLarge {
             length: owned_bytes,
@@ -197,86 +290,6 @@ pub(super) fn option_to_field(
     option_into_field(scope, key, value.clone())
 }
 
-/// Appends deduplicated desktop host permission approval fields onto `children`.
-fn append_host_permission_fields(policy: &StoredPluginPolicy, children: &mut Vec<BlockMember>) {
-    let mut unique_tokens = BTreeSet::new();
-    for token in &policy.approved_permissions {
-        if PluginPermission::from_str_name(token).is_some_and(PluginPermission::is_host_privileged)
-        {
-            unique_tokens.insert(token.clone());
-        }
-    }
-    if unique_tokens.is_empty() {
-        return;
-    }
-    children.push(BlockMember::Field(FieldNode {
-        argument_spans: Vec::new(),
-        arguments: unique_tokens
-            .into_iter()
-            .map(ArgumentToken::BareWord)
-            .collect(),
-        name: "approved_permissions".to_owned(),
-        span: None,
-    }));
-    if let Some(approved_at) = policy.permissions_approved_at {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
-            name: "permissions_approved_at".to_owned(),
-            span: None,
-        }));
-    }
-    if let Some(ref digest) = policy.permissions_sha256 {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::QuotedString(digest.clone())],
-            name: "permissions_sha256".to_owned(),
-            span: None,
-        }));
-    }
-}
-
-/// Appends WASM approval fields onto `children` when approved, or an explicit `false` override in `VaultLocal`.
-fn append_wasm_approval_fields(
-    tier: ConfigTier,
-    policy: &StoredPluginPolicy,
-    children: &mut Vec<BlockMember>,
-) {
-    if !policy.wasm_approved {
-        if tier == ConfigTier::VaultLocal && policy.wasm_approved_present {
-            children.push(BlockMember::Field(FieldNode {
-                argument_spans: Vec::new(),
-                arguments: vec![ArgumentToken::BareWord("false".to_owned())],
-                name: "wasm_approved".to_owned(),
-                span: None,
-            }));
-        }
-        return;
-    }
-    children.push(BlockMember::Field(FieldNode {
-        argument_spans: Vec::new(),
-        arguments: vec![ArgumentToken::BareWord("true".to_owned())],
-        name: "wasm_approved".to_owned(),
-        span: None,
-    }));
-    if let Some(approved_at) = policy.wasm_approved_at {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
-            name: "wasm_approved_at".to_owned(),
-            span: None,
-        }));
-    }
-    if let Some(ref digest) = policy.wasm_sha256 {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::QuotedString(digest.clone())],
-            name: "wasm_sha256".to_owned(),
-            span: None,
-        }));
-    }
-}
-
 /// Builds a canonical `plugin <plugin_id> { ... }` Nested Sub-Block when non-default policy or `VaultLocal` override exists.
 fn build_plugin_policy_sub_block(
     tier: ConfigTier,
@@ -289,8 +302,20 @@ fn build_plugin_policy_sub_block(
     } else {
         policy.enabled == Some(false)
     };
-    let has_wasm_policy = policy.wasm_approved || (is_vault_local && policy.wasm_approved_present);
-    let has_host_approvals = !policy.approved_permissions.is_empty();
+    let has_valid_wasm_approval = policy.wasm_approved
+        && policy
+            .wasm_sha256
+            .as_deref()
+            .is_some_and(is_valid_sha256_hex);
+    let has_wasm_policy =
+        has_valid_wasm_approval || (is_vault_local && policy.wasm_approved_present);
+    let has_host_approvals = policy
+        .permissions_sha256
+        .as_deref()
+        .is_some_and(is_valid_sha256_hex)
+        && policy.approved_permissions.iter().any(|token| {
+            PluginPermission::from_str_name(token).is_some_and(PluginPermission::is_host_privileged)
+        });
     if !has_enabled_policy && !has_wasm_policy && !has_host_approvals {
         return None;
     }
@@ -570,6 +595,87 @@ mod tests {
         assert_eq!(
             device_sub_blocks, 0,
             "Device tier must continue omitting default enabled=true and wasm_approved=false"
+        );
+    }
+
+    #[test]
+    fn enforce_plugin_byte_quota_allows_exact_16384_canonical_block_bytes() {
+        use stratomicon_library::nom_base::format_canonical_top_level_block;
+
+        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("timestamp");
+        let mut stored = StoredConfigFile::new_minimal(ConfigTier::Device, now);
+        let scope = ConfigScope::plugin("sample").expect("scope");
+        for index in 0..3 {
+            stored
+                .set_option(
+                    &scope,
+                    &format!("c{index}"),
+                    ConfigValue::String("a".repeat(4_096)),
+                    false,
+                    now,
+                )
+                .expect("chunk");
+        }
+        let current_block_len =
+            format_canonical_top_level_block(&stored.file_node.entity.blocks[0]).len();
+        let fill_len = MAX_PLUGIN_CONFIG_BYTES - current_block_len - 16;
+        stored
+            .set_option(
+                &scope,
+                "fill",
+                ConfigValue::String("b".repeat(fill_len)),
+                false,
+                now,
+            )
+            .expect("fill");
+        assert_eq!(
+            format_canonical_top_level_block(&stored.file_node.entity.blocks[0]).len(),
+            MAX_PLUGIN_CONFIG_BYTES
+        );
+        enforce_plugin_byte_quota(&stored.file_node, "sample")
+            .expect("exact MAX_PLUGIN_CONFIG_BYTES block must be accepted");
+
+        stored
+            .set_option(
+                &scope,
+                "fill",
+                ConfigValue::String("b".repeat(fill_len + 1)),
+                false,
+                now,
+            )
+            .expect("fill + 1");
+        assert!(matches!(
+            enforce_plugin_byte_quota(&stored.file_node, "sample"),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_PLUGIN_CONFIG_BYTES,
+            }) if length == MAX_PLUGIN_CONFIG_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn build_plugin_policies_children_never_emits_unpinned_or_malformed_approvals() {
+        let mut policies = BTreeMap::new();
+        policies.insert(
+            "ext-unpinned".to_owned(),
+            StoredPluginPolicy {
+                approved_permissions: vec!["system_fs:read".to_owned()],
+                approved_permissions_present: true,
+                permissions_sha256: None,
+                wasm_approved: true,
+                wasm_approved_present: true,
+                wasm_sha256: Some("not-valid-hex".to_owned()),
+                ..StoredPluginPolicy::default()
+            },
+        );
+        let children = build_plugin_policies_children(ConfigTier::Device, true, true, &policies);
+        let sub_blocks = children
+            .iter()
+            .filter(|member| matches!(member, BlockMember::SubBlock(_)))
+            .count();
+        assert_eq!(
+            sub_blocks, 0,
+            "unpinned or malformed approvals must not be emitted on Device tier"
         );
     }
 }

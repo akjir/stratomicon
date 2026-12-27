@@ -38,16 +38,31 @@ fn path_and_segment_validators_reject_traversal_nul_and_bidi_characters() {
         "",
         r"relative\path",
         r"C:\temp\..\Windows",
+        r"C:\temp\.",
+        r"C:\temp\.\nested",
         "C:\\temp\\has\0nul",
         "C:\\temp\\has\u{202E}bidi",
         "C:\\temp\\has\nnewline",
         r"\\.\pipe\test",
+        r"\\?\pipe\test",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+        r"\\?\PhysicalDrive0",
+        r"\\?\NUL",
+        r"//?/pipe/test",
+        r"//./pipe/test",
+        r"\\?\UNC\?\pipe",
+        r"\\?\UNC\.\pipe",
+        r"\\?\C:\temp\..\Windows",
+        r"\\?\C:\temp\.",
+        r"\\?\C:/temp",
     ];
     #[cfg(not(windows))]
     let invalid_paths = [
         "",
         "relative/path",
         "/tmp/../etc/passwd",
+        "/tmp/work/.",
+        "/tmp/./work",
         "/tmp/has\0nul",
         "/tmp/has\u{202E}bidi",
         "/tmp/has\nnewline",
@@ -391,14 +406,18 @@ fn linux_xbel_and_desktop_exec_parsers_handle_spaces_and_quotes() {
 
     let tokens = linux_desktop_apps::tokenize_desktop_exec("\"/usr/bin/my editor\" --wait %F");
     assert_eq!(tokens, vec!["/usr/bin/my editor", "--wait", "%F"]);
-    let expanded =
-        linux_desktop_apps::expand_desktop_exec_args(&tokens[1..], Path::new("/tmp/a b.txt"));
+    let expanded = linux_desktop_apps::expand_desktop_exec_args(
+        &tokens[1..],
+        Path::new("/tmp/a b.txt"),
+        "My Editor",
+    );
     assert_eq!(expanded, vec!["--wait", "/tmp/a b.txt"]);
 
     let url_tokens = vec!["%u".to_owned()];
     let expanded_url = linux_desktop_apps::expand_desktop_exec_args(
         &url_tokens,
         Path::new("/tmp/notes 100% #1?v=2.txt"),
+        "My Editor",
     );
     assert_eq!(
         expanded_url,
@@ -752,6 +771,582 @@ fn read_bounded_follow_symlinks_reads_symlinked_xdg_files_and_rejects_oversized_
         shared::read_bounded_follow_symlinks(&link_dir, 1024).is_none(),
         "symlink to directory must be rejected"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn is_forbidden_windows_namespace_path_rejects_verbatim_device_and_slash_pipe_bypasses() {
+    for forbidden in [
+        r"\\.\pipe\test",
+        r"\\.\PhysicalDrive0",
+        r"\\?\pipe\test",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+        r"\\?\PhysicalDrive0",
+        r"\\?\NUL",
+        r"//?/pipe/test",
+        r"//./pipe/test",
+        r"\\?/pipe/test",
+        r"/\?/pipe/test",
+        r"\/?/pipe/test",
+        r"\\?\UNC\?\pipe",
+        r"\\?\UNC\.\pipe",
+        r"\\?\UNC\server\",
+        r"\\?\C:/Users/alice",
+        r"\\?\C:",
+        r"\\?\unc\server\share",
+        r"\\\?\pipe\test",
+    ] {
+        assert!(
+            shared::is_forbidden_windows_namespace_path(forbidden),
+            "expected forbidden Windows namespace path for `{forbidden:?}`"
+        );
+    }
+    for allowed in [
+        r"C:\Users\alice\notes.txt",
+        r"C:\",
+        r"\\fileserver\share\notes.txt",
+        r"\\?\C:\Users\alice\notes.txt",
+        r"\\?\C:\",
+        r"\\?\UNC\fileserver\share\notes.txt",
+    ] {
+        assert!(
+            !shared::is_forbidden_windows_namespace_path(allowed),
+            "expected allowed Windows path for `{allowed:?}`"
+        );
+    }
+}
+
+#[test]
+fn validate_system_path_strips_trailing_separators_and_preserves_roots() {
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            shared::validate_system_path("/")
+                .expect("root path valid")
+                .to_str(),
+            Some("/")
+        );
+        assert_eq!(
+            shared::validate_system_path("///")
+                .expect("multi-slash root valid")
+                .to_str(),
+            Some("/")
+        );
+        assert_eq!(
+            shared::validate_system_path("/tmp/work/dir/")
+                .expect("trailing slash normalized")
+                .to_str(),
+            Some("/tmp/work/dir")
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            shared::validate_system_path(r"C:\")
+                .expect("drive root valid")
+                .to_str(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            shared::validate_system_path(r"C:\work\dir\")
+                .expect("trailing backslash normalized")
+                .to_str(),
+            Some(r"C:\work\dir")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_trailing_slash_and_dot_on_symlink_never_dereference_or_delete_target() {
+    use std::os::unix::fs::symlink;
+    use stratomicon_plugin::NompArchive;
+
+    let root = unique_temp_dir("unix-trailing-slash-symlink").expect("temp dir");
+    let work = root.join("work");
+    let outside = root.join("outside");
+    let copy_destination = root.join("copy-destination");
+    fs::create_dir_all(&work).expect("create work");
+    fs::create_dir_all(&outside).expect("create outside");
+    fs::create_dir_all(&copy_destination).expect("create copy_destination");
+
+    let outside_keep = outside.join("keep.txt");
+    fs::write(&outside_keep, "precious-outside-data").expect("write outside file");
+
+    let link_path = work.join("escape-link");
+    symlink(&outside, &link_path).expect("create symlink to outside");
+    let link_with_slash = format!("{}/", link_path.display());
+    let link_with_dot = format!("{}/.", link_path.display());
+
+    let stat_result = stat_path(&link_with_slash).expect("stat trailing-slash symlink");
+    assert!(
+        stat_result.is_symlink,
+        "trailing slash must not cause stat_path to dereference symlink"
+    );
+    assert!(!stat_result.is_dir);
+    assert!(stat_result.symlink_target.is_some());
+
+    let cancel = AtomicBool::new(false);
+    let copy_outcomes = copy_entries(
+        std::slice::from_ref(&link_with_slash),
+        copy_destination.to_str().expect("utf8 copy_destination"),
+        &SystemFsTransferOptionsDto::default(),
+        &cancel,
+    )
+    .expect("copy trailing-slash symlink");
+    assert_eq!(copy_outcomes[0].status, "ok");
+    let copied_link = copy_destination.join("escape-link");
+    assert!(
+        fs::symlink_metadata(&copied_link)
+            .expect("copied link metadata")
+            .file_type()
+            .is_symlink(),
+        "copy_entries with trailing slash must copy symlink entry without dereferencing target"
+    );
+
+    let archive_path = root.join("symlink-only.zip");
+    let _ = compress_entries(
+        std::slice::from_ref(&link_with_slash),
+        archive_path.to_str().expect("utf8 archive"),
+        &SystemFsCompressOptionsDto {
+            format: Some("zip".to_owned()),
+            job_id: None,
+        },
+        &cancel,
+    )
+    .expect("compress trailing-slash symlink");
+    let zip_bytes = fs::read(&archive_path).expect("read zip bytes");
+    let outside_text = outside.to_string_lossy();
+    assert!(
+        zip_bytes
+            .windows(outside_text.len())
+            .any(|window| window == outside_text.as_bytes()),
+        "zip archive must store the symlink target path verbatim"
+    );
+    assert!(
+        !zip_bytes
+            .windows(b"keep.txt".len())
+            .any(|window| window == b"keep.txt"),
+        "compress_entries with trailing slash must not traverse symlink target"
+    );
+    assert!(
+        NompArchive::open(&archive_path).is_err(),
+        "NompArchive rejects zip archives containing preserved symlink entries"
+    );
+
+    assert!(
+        matches!(
+            delete_permanently(&[link_with_dot], &cancel),
+            Err(IpcError::SystemFsInvalidPath)
+        ),
+        "trailing '/.' path must be rejected by validate_system_path"
+    );
+    assert!(
+        outside_keep.is_file(),
+        "outside target must survive rejected '/.' deletion attempt"
+    );
+
+    delete_permanently(&[link_with_slash], &cancel).expect("delete trailing-slash symlink");
+    assert!(
+        !shared::path_exists_no_follow(&link_path),
+        "symlink itself must be unlinked"
+    );
+    assert!(
+        outside_keep.is_file(),
+        "outside target must never be deleted when deleting symlink with trailing slash"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_open_verified_regular_file_blocks_toctou_symlink_swap_race() {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::thread;
+    use std::time::Instant;
+
+    let root = unique_temp_dir("toctou-open-regular").expect("temp dir");
+    let secret = root.join("secret.txt");
+    let direct_link = root.join("direct-link.txt");
+    let target = root.join("target.txt");
+    let stage_regular = root.join("stage-regular.tmp");
+    let stage_link = root.join("stage-link.tmp");
+    fs::write(&secret, "SECRET").expect("write secret");
+    symlink(&secret, &direct_link).expect("create direct symlink");
+    fs::write(&target, "safe").expect("write initial target");
+
+    assert!(
+        matches!(
+            shared::open_verified_regular_file(&direct_link),
+            Err(IpcError::SystemFsInvalidPath)
+        ),
+        "direct symlink must be rejected by open_verified_regular_file"
+    );
+    assert!(
+        matches!(
+            shared::open_verified_regular_file(&root),
+            Err(IpcError::SystemFsInvalidPath)
+        ),
+        "directory must be rejected by open_verified_regular_file"
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let secret_worker = secret.clone();
+    let target_worker = target.clone();
+    let swapper = thread::spawn(move || {
+        while !stop_worker.load(Ordering::Relaxed) {
+            let _ = fs::write(&stage_regular, "safe");
+            let _ = fs::rename(&stage_regular, &target_worker);
+            let _ = fs::remove_file(&stage_link);
+            let _ = symlink(&secret_worker, &stage_link);
+            let _ = fs::rename(&stage_link, &target_worker);
+        }
+    });
+
+    let mut leaked_secret = false;
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    for _ in 0..20_000_usize {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(mut file) = shared::open_verified_regular_file(&target) {
+            let mut content = String::new();
+            if file.read_to_string(&mut content).is_ok() && content == "SECRET" {
+                leaked_secret = true;
+                break;
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("swapper thread joins");
+    let _ = fs::remove_dir_all(&root);
+
+    assert!(
+        !leaked_secret,
+        "open_verified_regular_file must never follow a TOCTOU symlink swap to read secret target"
+    );
+}
+
+#[test]
+fn rename_conflict_policy_fails_with_conflict_instead_of_overwriting_overflow_target() {
+    let root = unique_temp_dir("rename-overflow").expect("temp dir");
+    let source_dir = root.join("src");
+    let target_dir = root.join("dst");
+    fs::create_dir_all(&source_dir).expect("create src");
+    fs::create_dir_all(&target_dir).expect("create dst");
+
+    let source_file = source_dir.join("note.txt");
+    fs::write(&source_file, "new").expect("write source");
+    fs::write(target_dir.join("note.txt"), "existing-base").expect("write base");
+    fs::write(target_dir.join("note (copy).txt"), "existing-1").expect("write copy 1");
+    for index in 2_u32..10_000_u32 {
+        fs::write(target_dir.join(format!("note (copy {index}).txt")), "x")
+            .expect("write numbered copy");
+    }
+    let overflow_file = target_dir.join("note (copy overflow).txt");
+    fs::write(&overflow_file, "precious").expect("write overflow target");
+
+    let cancel = AtomicBool::new(false);
+    let rename_options = SystemFsTransferOptionsDto {
+        conflict_policy: Some("rename".to_owned()),
+        job_id: None,
+    };
+    let move_outcomes = move_entries(
+        &[source_file.to_string_lossy().into_owned()],
+        target_dir.to_str().expect("utf8 dst"),
+        &rename_options,
+        &cancel,
+    )
+    .expect("move_entries must return per-item outcome");
+    assert_eq!(move_outcomes[0].status, "error");
+    assert_eq!(
+        move_outcomes[0].error_code.as_deref(),
+        Some("system_fs_conflict")
+    );
+    assert_eq!(
+        fs::read_to_string(&overflow_file).expect("overflow target must survive"),
+        "precious"
+    );
+    assert_eq!(
+        fs::read_to_string(&source_file).expect("source must remain intact on conflict"),
+        "new"
+    );
+
+    let copy_outcomes = copy_entries(
+        &[source_file.to_string_lossy().into_owned()],
+        target_dir.to_str().expect("utf8 dst"),
+        &rename_options,
+        &cancel,
+    )
+    .expect("copy_entries must return per-item outcome");
+    assert_eq!(copy_outcomes[0].status, "error");
+    assert_eq!(
+        copy_outcomes[0].error_code.as_deref(),
+        Some("system_fs_conflict")
+    );
+    assert_eq!(
+        fs::read_to_string(&overflow_file).expect("overflow target must survive copy"),
+        "precious"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_set_executable_preserves_private_group_and_other_permission_isolation() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let root = unique_temp_dir("chmod-private").expect("temp dir");
+
+    let cases = [
+        ("private-600", 0o600_u32, 0o700_u32),
+        ("group-read-640", 0o640_u32, 0o750_u32),
+        ("world-read-644", 0o644_u32, 0o755_u32),
+    ];
+    for (file_name, initial_mode, expected_executable_mode) in cases {
+        let file_path = root.join(file_name);
+        fs::write(&file_path, "#!/bin/sh\necho ok\n").expect("write script");
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(initial_mode))
+            .expect("set initial mode");
+
+        let path_text = file_path.to_str().expect("utf8 path");
+        let made_executable = set_executable(path_text, true).expect("chmod +x");
+        assert!(
+            made_executable.is_executable,
+            "{file_name} should be executable"
+        );
+        let after_enable = fs::metadata(&file_path)
+            .expect("metadata after +x")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            after_enable, expected_executable_mode,
+            "{file_name}: expected {expected_executable_mode:04o}, got {after_enable:04o}"
+        );
+
+        let cleared_executable = set_executable(path_text, false).expect("chmod -x");
+        assert!(
+            !cleared_executable.is_executable,
+            "{file_name} should no longer be executable"
+        );
+        let after_disable = fs::metadata(&file_path)
+            .expect("metadata after -x")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            after_disable, initial_mode,
+            "{file_name}: expected restored mode {initial_mode:04o}, got {after_disable:04o}"
+        );
+    }
+
+    let symlink_target = root.join("symlink-target");
+    let symlink_path = root.join("symlink-entry");
+    fs::write(&symlink_target, "data").expect("write symlink target");
+    fs::set_permissions(&symlink_target, fs::Permissions::from_mode(0o600))
+        .expect("set target mode");
+    symlink(&symlink_target, &symlink_path).expect("create symlink");
+    assert!(
+        matches!(
+            set_executable(symlink_path.to_str().expect("utf8 symlink"), true),
+            Err(IpcError::SystemFsInvalidPath)
+        ),
+        "set_executable must reject symlinks"
+    );
+    let target_mode = fs::metadata(&symlink_target)
+        .expect("target metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        target_mode, 0o600,
+        "symlink target permissions must remain untouched"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn is_forbidden_windows_segment_rejects_latin1_superscript_dos_devices() {
+    for forbidden in [
+        "COM\u{00B9}",
+        "COM\u{00B2}.txt",
+        "com\u{00B3} .log",
+        "LPT\u{00B9}",
+        "LPT\u{00B2}.txt",
+        "lpt\u{00B3} .log",
+    ] {
+        assert!(
+            shared::is_forbidden_windows_segment(forbidden),
+            "expected forbidden Windows DOS device segment for `{forbidden:?}`"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_bounded_follow_symlinks_must_not_hang_on_fifo_toctou_swap() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let root = unique_temp_dir("xdg-fifo-toctou").expect("temp dir");
+    let regular_template = root.join("regular.desktop");
+    let fifo_anchor = root.join("fifo.anchor");
+    let target = root.join("target.desktop");
+    let stage_swap = root.join(".stage-swap");
+    fs::write(&regular_template, b"[Desktop Entry]\nName=Demo\n").expect("write regular template");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo_anchor)
+            .status()
+            .expect("mkfifo")
+            .success(),
+        "mkfifo must succeed"
+    );
+    fs::hard_link(&regular_template, &target).expect("seed target");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swap = Arc::clone(&stop);
+    let regular_swap = regular_template.clone();
+    let fifo_swap = fifo_anchor.clone();
+    let target_swap = target.clone();
+    let swapper = thread::spawn(move || {
+        let mut use_fifo = true;
+        while !stop_swap.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&stage_swap);
+            let source = if use_fifo { &fifo_swap } else { &regular_swap };
+            if fs::hard_link(source, &stage_swap).is_ok() {
+                let _ = fs::rename(&stage_swap, &target_swap);
+            }
+            use_fifo = !use_fifo;
+        }
+    });
+
+    let progress = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let progress_reader = Arc::clone(&progress);
+    let finished_reader = Arc::clone(&finished);
+    let stop_reader = Arc::clone(&stop);
+    let target_reader = target.clone();
+    let reader = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..50_000_usize {
+            if stop_reader.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                break;
+            }
+            let _ = shared::read_bounded_follow_symlinks(&target_reader, 1024);
+            progress_reader.fetch_add(1, Ordering::Relaxed);
+        }
+        finished_reader.store(true, Ordering::Release);
+    });
+
+    let mut last_progress = progress.load(Ordering::Relaxed);
+    let mut last_advance = Instant::now();
+    let mut hung = false;
+    while !finished.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(10));
+        let current = progress.load(Ordering::Relaxed);
+        if current != last_progress {
+            last_progress = current;
+            last_advance = Instant::now();
+        } else if last_advance.elapsed() >= Duration::from_millis(500) {
+            hung = true;
+            break;
+        }
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    swapper.join().expect("join swapper thread");
+    if hung {
+        const LINUX_O_NONBLOCK: i32 = 0x800;
+        let _ = OpenOptions::new()
+            .write(true)
+            .custom_flags(LINUX_O_NONBLOCK)
+            .open(&fifo_anchor);
+    }
+    reader.join().expect("join reader thread");
+    let _ = fs::remove_dir_all(&root);
+
+    assert!(
+        !hung,
+        "read_bounded_follow_symlinks hung indefinitely on concurrent FIFO swap"
+    );
+}
+
+#[test]
+fn copy_entries_rename_policy_handles_near_max_length_filenames_without_enametoolong() {
+    let root = unique_temp_dir("rename-long-name").expect("temp dir");
+    let source_dir = root.join("src");
+    let target_dir = root.join("dst");
+    fs::create_dir_all(&source_dir).expect("create src");
+    fs::create_dir_all(&target_dir).expect("create dst");
+
+    let rename_options = SystemFsTransferOptionsDto {
+        conflict_policy: Some("rename".to_owned()),
+        job_id: None,
+    };
+    let cancel = AtomicBool::new(false);
+
+    // 250-byte ASCII filename, 255-byte exact max filename, multi-byte UTF-8 near-max filename,
+    // and extreme-length extension filename must all succeed under ConflictPolicy::Rename.
+    let long_cases = [
+        format!("{}.txt", "a".repeat(246)),
+        format!("{}.txt", "b".repeat(251)),
+        format!("{}.txt", "\u{00FC}".repeat(124)),
+        format!("a.{}", "e".repeat(253)),
+    ];
+    for long_name in long_cases {
+        assert!(
+            long_name.len() <= 255,
+            "fixture filename must be <= 255 bytes"
+        );
+        let source_entry = create_file(source_dir.to_str().expect("utf8 src"), &long_name)
+            .expect("create valid source file");
+        let _existing = create_file(target_dir.to_str().expect("utf8 dst"), &long_name)
+            .expect("seed colliding target file");
+
+        for copy_round in 0..2_usize {
+            let outcomes = copy_entries(
+                std::slice::from_ref(&source_entry.path),
+                target_dir.to_str().expect("utf8 dst"),
+                &rename_options,
+                &cancel,
+            )
+            .expect("copy_entries returns outcome");
+            assert_eq!(
+                outcomes[0].status,
+                "ok",
+                "rename policy round {copy_round} must succeed for {}-byte filename: {:?}",
+                long_name.len(),
+                outcomes[0]
+            );
+            let destination_name = PathBuf::from(
+                outcomes[0]
+                    .destination_path
+                    .as_deref()
+                    .expect("destination path"),
+            )
+            .file_name()
+            .expect("destination file name")
+            .to_string_lossy()
+            .into_owned();
+            assert!(
+                destination_name.len() <= 255,
+                "generated rename candidate must not exceed 255 bytes: {}",
+                destination_name.len()
+            );
+        }
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

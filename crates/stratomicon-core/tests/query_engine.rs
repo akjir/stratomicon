@@ -1424,4 +1424,1151 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
         assert_eq!(created.relative_path, "Unicode.nom");
         let _ = fs::remove_dir_all(vault_dir);
     }
+
+    #[test]
+    fn entities_block_directive_range_conjunction_matches_across_multiple_blocks() {
+        let vault_dir = common::unique_temp_vault("multi-block-range");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+        write_file(
+            &vault_dir,
+            "docs/MultiHeading.nom",
+            r#"NOM 1.0.0
+
+document 4mLtHdG001 2026-12-20T00:00:00Z {
+    doc_spec 0.1.0
+
+    heading h1 2026-12-20T00:00:00Z {
+        level 1
+        text "Intro"
+    }
+
+    heading h2 2026-12-20T00:00:00Z {
+        level 4
+        text "Details"
+    }
+}
+"#,
+        );
+        write_file(
+            &vault_dir,
+            "notes/CustomMultiLevel.nom",
+            r"NOM 1.0.0
+
+custom_note 4cStMlT002 2026-12-20T00:00:00Z {
+    heading h1 2026-12-20T00:00:00Z {
+        level 1
+        level 4
+    }
+}
+",
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        let entity_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "document".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: Some("heading".to_owned()),
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: Some("heading".to_owned()),
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(4)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let entity_result = core.query_vault(&entity_query).expect("valid entity query");
+        assert_eq!(entity_ids(&entity_result), vec!["4mLtHdG001"]);
+
+        // Un-narrowed Blocks query must not fuse `level` on `custom_note` (not targeted by blk-heading).
+        let block_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "heading".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(4)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let block_result = core.query_vault(&block_query).expect("valid block query");
+        assert_eq!(block_ids(&block_result), vec!["4cStMlT002:h1"]);
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn heterogeneous_checklist_item_matches_string_and_bool_slots_without_arg_index() {
+        let vault_dir = common::unique_temp_vault("checklist-multi-arg");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+        write_file(
+            &vault_dir,
+            "docs/Groceries.nom",
+            r#"NOM 1.0.0
+
+document 4gRoCrY001 2026-12-20T00:00:00Z {
+    doc_spec 0.1.0
+
+    checklist c1 2026-12-20T00:00:00Z {
+        item false "Buy milk"
+        item true "Bake bread"
+    }
+}
+"#,
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        let contains_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "checklist".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "item".to_owned(),
+                        op: FieldFilterOp::Contains,
+                        value: Some(QueryValue::String("milk".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let contains_result = core
+            .query_vault(&contains_query)
+            .expect("must match string arg 2 of checklist item");
+        assert_eq!(block_ids(&contains_result), vec!["4gRoCrY001:c1"]);
+
+        let entity_eq_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "document".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: Some("checklist".to_owned()),
+                        case_sensitive: None,
+                        field: "item".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("Buy milk".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let entity_eq_result = core
+            .query_vault(&entity_eq_query)
+            .expect("entity block_directive checklist.item eq string");
+        assert_eq!(entity_ids(&entity_eq_result), vec!["4gRoCrY001"]);
+
+        let bool_eq_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "checklist".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "item".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::Bool(true)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let bool_eq_result = core
+            .query_vault(&bool_eq_query)
+            .expect("checklist.item eq bool");
+        assert_eq!(block_ids(&bool_eq_result), vec!["4gRoCrY001:c1"]);
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn any_scalar_field_supports_numeric_bool_filters_and_numeric_sort() {
+        const WIDGET_MANIFEST: &str = r#"NOM 1.0.0
+
+plugin 9wDgPlG001 2026-12-01T00:00:00Z {
+    plugin_spec 0.4.0
+    id widget
+    name "Widget"
+    version 0.1.0
+    description "Test plugin with any_scalar and closed rules."
+    origin external
+
+    ruleset_file rs-widget 2026-12-01T00:00:00Z {
+        path "rulesets/widget.nom"
+    }
+}
+"#;
+        const WIDGET_RULESET: &str = r"NOM 1.0.0
+
+ruleset 9wDgRuL001 2026-12-01T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace widget
+
+    entity_rule ent-widget 2026-12-01T00:00:00Z {
+        directive widget_item
+        blocks open
+        field meta {
+            name meta
+            cardinality 0 1
+            arg 1 {
+                type any_scalar
+            }
+        }
+    }
+}
+";
+
+        let vault_dir = common::unique_temp_vault("any-scalar");
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+        let plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("widget");
+        fs::create_dir_all(plugin_dir.join("rulesets")).expect("create plugin dirs");
+        fs::write(plugin_dir.join("plugin.nom"), WIDGET_MANIFEST).expect("write manifest");
+        fs::write(
+            plugin_dir.join("rulesets").join("widget.nom"),
+            WIDGET_RULESET,
+        )
+        .expect("write ruleset");
+
+        write_file(
+            &vault_dir,
+            "widgets/Small.nom",
+            "NOM 1.0.0\n\nwidget_item 4wDgSmL001 2026-12-20T00:00:00Z {\n    meta 2\n}\n",
+        );
+        write_file(
+            &vault_dir,
+            "widgets/Large.nom",
+            "NOM 1.0.0\n\nwidget_item 4wDgLrG002 2026-12-20T00:00:00Z {\n    meta 10\n}\n",
+        );
+        write_file(
+            &vault_dir,
+            "widgets/Flagged.nom",
+            "NOM 1.0.0\n\nwidget_item 4wDgFlG003 2026-12-20T00:00:00Z {\n    meta true\n}\n",
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        let _ = core
+            .set_allow_external_plugins(true)
+            .expect("allow external");
+        let _ = core
+            .set_plugin_enabled("widget", true)
+            .expect("enable widget");
+        let _ = core.rebuild_index().expect("rebuild index");
+
+        let filtered_int = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::And {
+                    filters: vec![
+                        QueryFilter::EntityType {
+                            directive: "widget_item".to_owned(),
+                        },
+                        QueryFilter::Field {
+                            arg_index: None,
+                            block_directive: None,
+                            case_sensitive: None,
+                            field: "meta".to_owned(),
+                            op: FieldFilterOp::Gt,
+                            value: Some(QueryValue::Int(5)),
+                            values: None,
+                        },
+                    ],
+                }),
+                ..VaultQuery::default()
+            })
+            .expect("any_scalar must accept Int Gt filter");
+        assert_eq!(entity_ids(&filtered_int), vec!["4wDgLrG002"]);
+
+        let filtered_bool = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::And {
+                    filters: vec![
+                        QueryFilter::EntityType {
+                            directive: "widget_item".to_owned(),
+                        },
+                        QueryFilter::Field {
+                            arg_index: None,
+                            block_directive: None,
+                            case_sensitive: None,
+                            field: "meta".to_owned(),
+                            op: FieldFilterOp::Eq,
+                            value: Some(QueryValue::Bool(true)),
+                            values: None,
+                        },
+                    ],
+                }),
+                ..VaultQuery::default()
+            })
+            .expect("any_scalar must accept Bool Eq filter");
+        assert_eq!(entity_ids(&filtered_bool), vec!["4wDgFlG003"]);
+
+        let sorted = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::EntityType {
+                    directive: "widget_item".to_owned(),
+                }),
+                sort: vec![QuerySort {
+                    block_directive: None,
+                    by: QuerySortBy::Field,
+                    direction: QuerySortDirection::Asc,
+                    field: Some("meta".to_owned()),
+                }],
+                ..VaultQuery::default()
+            })
+            .expect("sort any_scalar");
+        let ordered_ids = entity_ids(&sorted);
+        let small_position = ordered_ids
+            .iter()
+            .position(|id| id == "4wDgSmL001")
+            .expect("small widget present");
+        let large_position = ordered_ids
+            .iter()
+            .position(|id| id == "4wDgLrG002")
+            .expect("large widget present");
+        assert!(
+            small_position < large_position,
+            "any_scalar numeric values must sort numerically (2 before 10), got {ordered_ids:?}"
+        );
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn declarative_view_entity_id_filter_does_not_collide_across_base62_case() {
+        const PROJECT_TASKS_VIEW: &str = r#"NOM 1.0.0
+
+view 7vIwPrJ001 2026-12-23T00:00:00Z {
+    view_spec 0.1.0
+    id project-tasks
+    title "Project tasks"
+    view_type list
+    page_size 50
+
+    source src001 2026-12-23T00:00:00Z {
+        target entities
+        entity_type acme_task
+
+        filter flt001 {
+            field project
+            op eq
+            value "000000000A"
+        }
+    }
+
+    column col001 2026-12-23T00:00:00Z {
+        field title
+        label "Title"
+        renderer text
+    }
+}
+"#;
+
+        let (vault_dir, core) = open_acme_vault("base62-view-case", |dir| {
+            write_file(
+                dir,
+                "tasks/UpperProject.nom",
+                r#"NOM 1.0.0
+
+acme_task 4tSkUpP001 2026-12-20T00:00:00Z {
+    status open
+    assignee "alice"
+    project 000000000A
+}
+"#,
+            );
+            write_file(
+                dir,
+                "tasks/LowerProject.nom",
+                r#"NOM 1.0.0
+
+acme_task 4tSkLoW002 2026-12-20T00:00:00Z {
+    status open
+    assignee "alice"
+    project 000000000a
+}
+"#,
+            );
+        });
+
+        let view = stratomicon_core::parse_declarative_view(PROJECT_TASKS_VIEW)
+            .expect("parse project tasks view");
+        let compiled_query = stratomicon_core::compile_declarative_view_query(
+            &view,
+            &stratomicon_core::DeclarativeViewQueryOverrides::default(),
+        )
+        .expect("compile declarative view");
+        let result = core.query_vault(&compiled_query).expect("execute view");
+        assert_eq!(entity_ids(&result), vec!["4tSkUpP001"]);
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn entities_block_directive_filter_and_sort_ignore_nested_sub_blocks() {
+        let vault_dir = common::unique_temp_vault("top-level-block-scope");
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+
+        write_file(
+            &vault_dir,
+            "docs/NestedOnly.nom",
+            r#"NOM 1.0.0
+
+custom_doc 4nStOnL001 2026-12-20T00:00:00Z {
+    section s1 2026-12-20T00:00:00Z {
+        properties p1 {
+            status "open"
+        }
+    }
+}
+"#,
+        );
+        write_file(
+            &vault_dir,
+            "docs/TopAndNested.nom",
+            r#"NOM 1.0.0
+
+custom_doc 4tOpNst002 2026-12-20T00:00:00Z {
+    section a1 2026-12-20T00:00:00Z {
+        properties p2 {
+            status "aaa_nested"
+        }
+    }
+
+    properties z1 2026-12-20T00:00:00Z {
+        status "zzz_top"
+    }
+}
+"#,
+        );
+        write_file(
+            &vault_dir,
+            "docs/TopAlpha.nom",
+            r#"NOM 1.0.0
+
+custom_doc 4tOpAlp003 2026-12-20T00:00:00Z {
+    properties m1 2026-12-20T00:00:00Z {
+        status "mmm_top"
+    }
+}
+"#,
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let snapshot = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        assert_eq!(snapshot.stats.entity_count, 3);
+
+        let eq_nested = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: Some("properties".to_owned()),
+                    case_sensitive: None,
+                    field: "status".to_owned(),
+                    op: FieldFilterOp::Eq,
+                    value: Some(QueryValue::String("open".to_owned())),
+                    values: None,
+                }),
+                target: QueryTarget::Entities,
+                ..VaultQuery::default()
+            })
+            .expect("eq query");
+        assert_eq!(eq_nested.total_count, 0);
+
+        let neq_nested = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: Some("properties".to_owned()),
+                    case_sensitive: None,
+                    field: "status".to_owned(),
+                    op: FieldFilterOp::Neq,
+                    value: Some(QueryValue::String("aaa_nested".to_owned())),
+                    values: None,
+                }),
+                sort: vec![QuerySort {
+                    block_directive: Some("properties".to_owned()),
+                    by: QuerySortBy::Field,
+                    direction: QuerySortDirection::Asc,
+                    field: Some("status".to_owned()),
+                }],
+                target: QueryTarget::Entities,
+                ..VaultQuery::default()
+            })
+            .expect("neq and sort query");
+        // Must exclude NestedOnly, keep TopAlpha (`mmm_top`) BEFORE TopAndNested (`zzz_top`).
+        assert_eq!(entity_ids(&neq_nested), vec!["4tOpAlp003", "4tOpNst002"]);
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn entity_narrowed_blocks_or_nested_and_and_unnarrowed_properties_queries_succeed() {
+        let vault_dir = common::unique_temp_vault("narrowing-and-any-field");
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+
+        write_file(
+            &vault_dir,
+            "notes/CustomHeading.nom",
+            r#"NOM 1.0.0
+
+custom_note 4cStHdG001 2026-12-20T00:00:00Z {
+    heading h1 2026-12-20T00:00:00Z {
+        level "senior"
+    }
+}
+"#,
+        );
+        write_file(
+            &vault_dir,
+            "docs/MixedBlocks.nom",
+            r#"NOM 1.0.0
+
+document 4mXdBlK002 2026-12-20T00:00:00Z {
+    doc_spec 0.1.0
+
+    heading h1 2026-12-20T00:00:00Z {
+        level 1
+        text "Heading"
+    }
+
+    properties p1 2026-12-20T00:00:00Z {
+        level "senior"
+    }
+
+    properties p2 2026-12-20T00:00:00Z {
+        level "2"
+    }
+}
+"#,
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        // Finding #71: entity-narrowed `custom_note` heading must not inherit `document`'s `blk-heading`.
+        let custom_heading = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::And {
+                    filters: vec![
+                        QueryFilter::EntityType {
+                            directive: "custom_note".to_owned(),
+                        },
+                        QueryFilter::BlockType {
+                            directive: "heading".to_owned(),
+                        },
+                        QueryFilter::Field {
+                            arg_index: None,
+                            block_directive: None,
+                            case_sensitive: None,
+                            field: "level".to_owned(),
+                            op: FieldFilterOp::Eq,
+                            value: Some(QueryValue::String("senior".to_owned())),
+                            values: None,
+                        },
+                    ],
+                }),
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("custom_note heading is not governed by document blk-heading");
+        assert_eq!(block_ids(&custom_heading), vec!["4cStHdG001:h1"]);
+
+        // Finding #72: Or-nested And branches narrow independently and respect properties.any_field.
+        let or_query = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Or {
+                    filters: vec![
+                        QueryFilter::And {
+                            filters: vec![
+                                QueryFilter::BlockType {
+                                    directive: "heading".to_owned(),
+                                },
+                                QueryFilter::Field {
+                                    arg_index: None,
+                                    block_directive: None,
+                                    case_sensitive: None,
+                                    field: "level".to_owned(),
+                                    op: FieldFilterOp::Eq,
+                                    value: Some(QueryValue::Int(1)),
+                                    values: None,
+                                },
+                            ],
+                        },
+                        QueryFilter::And {
+                            filters: vec![
+                                QueryFilter::BlockType {
+                                    directive: "properties".to_owned(),
+                                },
+                                QueryFilter::Field {
+                                    arg_index: None,
+                                    block_directive: None,
+                                    case_sensitive: None,
+                                    field: "level".to_owned(),
+                                    op: FieldFilterOp::Eq,
+                                    value: Some(QueryValue::String("senior".to_owned())),
+                                    values: None,
+                                },
+                            ],
+                        },
+                    ],
+                }),
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("nested Or/And must match both heading and properties");
+        assert_eq!(block_ids(&or_query), vec!["4mXdBlK002:h1", "4mXdBlK002:p1"]);
+
+        // Finding #72: Un-narrowed string "2" query must match quoted `properties p2 { level "2" }`.
+        let quoted_two = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: None,
+                    case_sensitive: None,
+                    field: "level".to_owned(),
+                    op: FieldFilterOp::Eq,
+                    value: Some(QueryValue::String("2".to_owned())),
+                    values: None,
+                }),
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("unnarrowed string level query must succeed");
+        assert_eq!(block_ids(&quoted_two), vec!["4mXdBlK002:p2"]);
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn unnarrowed_block_and_entity_queries_do_not_inherit_unrelated_rule_or_any_field_types() {
+        let vault_dir = common::unique_temp_vault("unnarrowed-any-field-regression");
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+        write_file(
+            &vault_dir,
+            "docs/Metrics.nom",
+            r"NOM 1.0.0
+
+document 4dOcMtr001 2026-12-20T00:00:00Z {
+    doc_spec 0.1.0
+
+    acme_metric m1 2026-12-20T00:00:00Z {
+        score 2
+        enabled true
+    }
+
+    acme_metric m2 2026-12-20T00:00:00Z {
+        score 10
+        enabled false
+    }
+}
+",
+        );
+        write_file(
+            &vault_dir,
+            "notes/CustomTemplate.nom",
+            r#"NOM 1.0.0
+
+custom_note 4cStTmP002 2026-12-20T00:00:00Z {
+    template "Weekly Review"
+}
+"#,
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        // 1. Un-narrowed numeric and boolean block filters (with and without EntityType("document"))
+        //    must not be hijacked by blk-properties.any_field (`type string`).
+        let high_scores = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: None,
+                    case_sensitive: None,
+                    field: "score".to_owned(),
+                    op: FieldFilterOp::Gte,
+                    value: Some(QueryValue::Int(5)),
+                    values: None,
+                }),
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("unnarrowed numeric block filter must succeed");
+        assert_eq!(block_ids(&high_scores), vec!["4dOcMtr001:m2"]);
+
+        let document_enabled = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::And {
+                    filters: vec![
+                        QueryFilter::EntityType {
+                            directive: "document".to_owned(),
+                        },
+                        QueryFilter::Field {
+                            arg_index: None,
+                            block_directive: None,
+                            case_sensitive: None,
+                            field: "enabled".to_owned(),
+                            op: FieldFilterOp::Eq,
+                            value: Some(QueryValue::Bool(true)),
+                            values: None,
+                        },
+                    ],
+                }),
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("entity-narrowed block bool filter without BlockType must succeed");
+        assert_eq!(block_ids(&document_enabled), vec!["4dOcMtr001:m1"]);
+
+        // 2. Un-narrowed block numeric sort must sort 2 before 10 (not lexicographical "10" before "2").
+        let sorted = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: None,
+                    case_sensitive: None,
+                    field: "score".to_owned(),
+                    op: FieldFilterOp::Exists,
+                    value: None,
+                    values: None,
+                }),
+                sort: vec![QuerySort {
+                    block_directive: None,
+                    by: QuerySortBy::Field,
+                    direction: QuerySortDirection::Asc,
+                    field: Some("score".to_owned()),
+                }],
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("unnarrowed numeric block sort must succeed");
+        assert_eq!(block_ids(&sorted), vec!["4dOcMtr001:m1", "4dOcMtr001:m2"]);
+
+        // 3. Un-narrowed Entities query must not inherit document.template (EntityId) and override
+        //    explicit `case_sensitive: Some(false)`.
+        let custom_template = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: None,
+                    case_sensitive: Some(false),
+                    field: "template".to_owned(),
+                    op: FieldFilterOp::Eq,
+                    value: Some(QueryValue::String("weekly review".to_owned())),
+                    values: None,
+                }),
+                target: QueryTarget::Entities,
+                ..VaultQuery::default()
+            })
+            .expect("unnarrowed entity template query");
+        assert_eq!(entity_ids(&custom_template), vec!["4cStTmP002"]);
+
+        let _ = fs::remove_dir_all(vault_dir);
+
+        // 4. With plugin ruleset declaring `acme_task.priority: int`, un-narrowed Entities queries
+        //    must still match string `priority` fields on open `document` entities without error or drop.
+        let (acme_vault_dir, acme_core) =
+            open_acme_vault("unnarrowed-entity-priority", |directory| {
+                write_file(
+                    directory,
+                    "docs/StringHigh.nom",
+                    r#"NOM 1.0.0
+
+document 4dOcPrH001 2026-12-20T00:00:00Z {
+    doc_spec 0.1.0
+    priority "high"
+}
+"#,
+                );
+                write_file(
+                    directory,
+                    "docs/StringTwo.nom",
+                    r#"NOM 1.0.0
+
+document 4dOcPrT002 2026-12-20T00:00:00Z {
+    doc_spec 0.1.0
+    priority "2"
+}
+"#,
+                );
+                write_file(
+                    directory,
+                    "docs/StringAlpha.nom",
+                    r#"NOM 1.0.0
+
+document 4dOcPrA003 2026-12-20T00:00:00Z {
+    doc_spec 0.1.0
+    priority "alpha"
+}
+"#,
+                );
+            });
+
+        let priority_high = acme_core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: None,
+                    case_sensitive: None,
+                    field: "priority".to_owned(),
+                    op: FieldFilterOp::Eq,
+                    value: Some(QueryValue::String("high".to_owned())),
+                    values: None,
+                }),
+                target: QueryTarget::Entities,
+                ..VaultQuery::default()
+            })
+            .expect("unnarrowed entity priority string Eq must succeed");
+        assert_eq!(entity_ids(&priority_high), vec!["4dOcPrH001"]);
+
+        let priority_two = acme_core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: None,
+                    case_sensitive: None,
+                    field: "priority".to_owned(),
+                    op: FieldFilterOp::Eq,
+                    value: Some(QueryValue::String("2".to_owned())),
+                    values: None,
+                }),
+                target: QueryTarget::Entities,
+                ..VaultQuery::default()
+            })
+            .expect("unnarrowed entity priority quoted '2' Eq must succeed");
+        assert_eq!(entity_ids(&priority_two), vec!["4dOcPrT002"]);
+
+        let sorted_priorities = acme_core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: None,
+                    case_sensitive: None,
+                    field: "priority".to_owned(),
+                    op: FieldFilterOp::Exists,
+                    value: None,
+                    values: None,
+                }),
+                sort: vec![QuerySort {
+                    block_directive: None,
+                    by: QuerySortBy::Field,
+                    direction: QuerySortDirection::Asc,
+                    field: Some("priority".to_owned()),
+                }],
+                target: QueryTarget::Entities,
+                ..VaultQuery::default()
+            })
+            .expect("unnarrowed entity priority sort must succeed");
+        assert_eq!(
+            entity_ids(&sorted_priorities),
+            vec!["4dOcPrT002", "4dOcPrA003", "4dOcPrH001"]
+        );
+
+        let _ = fs::remove_dir_all(acme_vault_dir);
+    }
+
+    #[test]
+    fn block_directive_query_without_entity_type_must_not_inherit_scoped_block_rule_type() {
+        let vault_dir = common::unique_temp_vault("scoped-block-rule-leak");
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+        write_file(
+            &vault_dir,
+            "notes/CustomHeadings.nom",
+            r#"NOM 1.0.0
+
+custom_note 4cStHdG001 2026-12-20T00:00:00Z {
+    heading h1 2026-12-20T00:00:00Z {
+        level "senior"
+    }
+
+    heading h2 2026-12-20T00:00:00Z {
+        level "2"
+    }
+
+    heading h3 2026-12-20T00:00:00Z {
+        level "alpha"
+    }
+}
+"#,
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        // 1. BlockType(heading) without EntityType must match QuotedString `level "2"`.
+        let quoted_two = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::And {
+                    filters: vec![
+                        QueryFilter::BlockType {
+                            directive: "heading".to_owned(),
+                        },
+                        QueryFilter::Field {
+                            arg_index: None,
+                            block_directive: None,
+                            case_sensitive: None,
+                            field: "level".to_owned(),
+                            op: FieldFilterOp::Eq,
+                            value: Some(QueryValue::String("2".to_owned())),
+                            values: None,
+                        },
+                    ],
+                }),
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("block query with BlockType(heading) and string '2'");
+        assert_eq!(block_ids(&quoted_two), vec!["4cStHdG001:h2"]);
+
+        // 2. Entities + block_directive("heading") without EntityType must accept string "senior".
+        let entity_senior = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::Field {
+                    arg_index: None,
+                    block_directive: Some("heading".to_owned()),
+                    case_sensitive: None,
+                    field: "level".to_owned(),
+                    op: FieldFilterOp::Eq,
+                    value: Some(QueryValue::String("senior".to_owned())),
+                    values: None,
+                }),
+                target: QueryTarget::Entities,
+                ..VaultQuery::default()
+            })
+            .expect("entity query with block_directive(heading) and string 'senior' must succeed");
+        assert_eq!(entity_ids(&entity_senior), vec!["4cStHdG001"]);
+
+        // 3. Sorting BlockType(heading) without EntityType must preserve string sort order (not NULLs).
+        let sorted_headings = core
+            .query_vault(&VaultQuery {
+                filter: Some(QueryFilter::BlockType {
+                    directive: "heading".to_owned(),
+                }),
+                sort: vec![QuerySort {
+                    block_directive: None,
+                    by: QuerySortBy::Field,
+                    direction: QuerySortDirection::Asc,
+                    field: Some("level".to_owned()),
+                }],
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            })
+            .expect("sort BlockType(heading) without EntityType");
+        assert_eq!(
+            block_ids(&sorted_headings),
+            vec!["4cStHdG001:h2", "4cStHdG001:h3", "4cStHdG001:h1"]
+        );
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn contains_on_entity_id_and_node_address_enforces_base62_case_sensitivity() {
+        const ADDRESS_PLUGIN_MANIFEST: &str = r#"NOM 1.0.0
+
+plugin 9aDrPlG001 2026-12-01T00:00:00Z {
+    plugin_spec 0.4.0
+    id addr
+    name "Address Test"
+    version 0.1.0
+    description "Test plugin with node_address field."
+    origin external
+
+    ruleset_file rs-addr 2026-12-01T00:00:00Z {
+        path "rulesets/addr.nom"
+    }
+}
+"#;
+        const ADDRESS_RULESET: &str = r"NOM 1.0.0
+
+ruleset 9aDrRuL001 2026-12-01T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace addr
+
+    entity_rule ent-bookmark 2026-12-01T00:00:00Z {
+        directive addr_bookmark
+        blocks open
+        field anchor {
+            name anchor
+            cardinality 0 1
+            arg 1 {
+                type node_address
+            }
+        }
+    }
+}
+";
+
+        let vault_dir = common::unique_temp_vault("entity-id-and-node-address-contains-case");
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+        let plugin_dir = vault_dir.join(".stratomicon").join("plugins").join("addr");
+        fs::create_dir_all(plugin_dir.join("rulesets")).expect("create plugin dirs");
+        fs::write(plugin_dir.join("plugin.nom"), ADDRESS_PLUGIN_MANIFEST).expect("write manifest");
+        fs::write(
+            plugin_dir.join("rulesets").join("addr.nom"),
+            ADDRESS_RULESET,
+        )
+        .expect("write ruleset");
+
+        write_file(
+            &vault_dir,
+            "docs/Upper.nom",
+            "NOM 1.0.0\n\ndocument 4dOcUpP001 2026-12-20T00:00:00Z {\n    doc_spec 0.1.0\n    template 000000000A\n}\n",
+        );
+        write_file(
+            &vault_dir,
+            "docs/Lower.nom",
+            "NOM 1.0.0\n\ndocument 4dOcLoW002 2026-12-20T00:00:00Z {\n    doc_spec 0.1.0\n    template 000000000a\n}\n",
+        );
+        write_file(
+            &vault_dir,
+            "bookmarks/UpperAnchor.nom",
+            "NOM 1.0.0\n\naddr_bookmark 4bMkUpP003 2026-12-20T00:00:00Z {\n    anchor 000000000A:b1\n}\n",
+        );
+        write_file(
+            &vault_dir,
+            "bookmarks/LowerAnchor.nom",
+            "NOM 1.0.0\n\naddr_bookmark 4bMkLoW004 2026-12-20T00:00:00Z {\n    anchor 000000000a:b1\n}\n",
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        let _ = core
+            .set_allow_external_plugins(true)
+            .expect("allow external plugins");
+        let _ = core.set_plugin_enabled("addr", true).expect("enable addr");
+        let _ = core.rebuild_index().expect("rebuild index");
+
+        for case_sensitive in [None, Some(false)] {
+            let document_result = core
+                .query_vault(&VaultQuery {
+                    filter: Some(QueryFilter::And {
+                        filters: vec![
+                            QueryFilter::EntityType {
+                                directive: "document".to_owned(),
+                            },
+                            QueryFilter::Field {
+                                arg_index: None,
+                                block_directive: None,
+                                case_sensitive,
+                                field: "template".to_owned(),
+                                op: FieldFilterOp::Contains,
+                                value: Some(QueryValue::String("000000000A".to_owned())),
+                                values: None,
+                            },
+                        ],
+                    }),
+                    ..VaultQuery::default()
+                })
+                .expect("query document.template contains");
+            assert_eq!(
+                entity_ids(&document_result),
+                vec!["4dOcUpP001"],
+                "document.template Contains must not collide across Base62 case (case_sensitive={case_sensitive:?})"
+            );
+
+            let bookmark_result = core
+                .query_vault(&VaultQuery {
+                    filter: Some(QueryFilter::And {
+                        filters: vec![
+                            QueryFilter::EntityType {
+                                directive: "addr_bookmark".to_owned(),
+                            },
+                            QueryFilter::Field {
+                                arg_index: None,
+                                block_directive: None,
+                                case_sensitive,
+                                field: "anchor".to_owned(),
+                                op: FieldFilterOp::Contains,
+                                value: Some(QueryValue::String("000000000A".to_owned())),
+                                values: None,
+                            },
+                        ],
+                    }),
+                    ..VaultQuery::default()
+                })
+                .expect("query addr_bookmark.anchor contains");
+            assert_eq!(
+                entity_ids(&bookmark_result),
+                vec!["4bMkUpP003"],
+                "addr_bookmark.anchor Contains must not collide across Base62 case (case_sensitive={case_sensitive:?})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
 }

@@ -131,7 +131,7 @@ pub struct LogFileContent {
     pub error_count: usize,
     /// Validated canonical filename (`stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`).
     pub file_name: String,
-    /// Parsed structured lines loaded from the file (up to [`MAX_LOG_FILE_BYTES`]).
+    /// Parsed structured lines loaded from the file (up to [`MAX_LOG_FILE_BYTES`] and [`MAX_LOG_LINES`]).
     pub lines: Vec<LogLineEntry>,
     /// Sorted unique plugin identifiers observed in the loaded file.
     pub plugin_sources: Vec<String>,
@@ -139,7 +139,7 @@ pub struct LogFileContent {
     pub size_bytes: u64,
     /// Count of non-header entries inside the loaded slice.
     pub total_entries: usize,
-    /// True when only the trailing [`MAX_LOG_FILE_BYTES`] bytes were read.
+    /// True when only the trailing [`MAX_LOG_FILE_BYTES`] bytes or [`MAX_LOG_LINES`] lines were read.
     pub truncated: bool,
     /// Count of `[WARN]` entries inside the loaded slice.
     pub warning_count: usize,

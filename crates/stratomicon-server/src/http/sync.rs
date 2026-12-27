@@ -18,7 +18,7 @@ use stratomicon_protocol::{
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson};
+use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request body for `POST /api/sync/conflicts/get`.
 #[derive(Deserialize)]
@@ -151,7 +151,10 @@ async fn handle_test_webdav_connection(
 }
 
 /// Handles `POST /api/sync/trigger`.
-async fn handle_trigger_sync(State(state): State<ServerState>) -> Result<Response, ServerError> {
+async fn handle_trigger_sync(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Result<Response, ServerError> {
     let summary = run_blocking(move || Ok(state.core().trigger_sync()?)).await?;
     middleware::log_debug("transport", "Handled POST /api/sync/trigger.");
     Ok(Json(summary).into_response())

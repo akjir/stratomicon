@@ -73,8 +73,9 @@ impl BlockUpdatePatchDto {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when child sub-blocks or field arguments violate Layer 1 bounds.
+    /// Returns [`CoreError`] when child sub-blocks, field removals, or field arguments violate Layer 1 bounds.
     pub fn try_into_core(self) -> Result<BlockUpdatePatch, CoreError> {
+        nom_ast::validate_wire_remove_fields(&self.remove_fields)?;
         let children = match self.children {
             Some(items) => Some(nom_ast::convert_wire_block_children(items)?),
             None => None,
@@ -398,5 +399,59 @@ impl UpdateBlockRequestDto {
             entity_id: self.entity_id,
             expected_revision: self.expected_revision,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_core::{MutationSource, NomBaseErrorCode, RuntimeMode};
+
+    use crate::{CoreBridge, CoreBridgeError};
+
+    use super::*;
+
+    #[test]
+    fn block_update_patch_dto_enforces_max_wire_stmts_bound_on_remove_fields_before_locking() {
+        let exact_limit = BlockUpdatePatchDto {
+            remove_fields: vec!["body".to_owned(); 2_048],
+            ..BlockUpdatePatchDto::default()
+        };
+        assert!(
+            exact_limit.try_into_core().is_ok(),
+            "2048 remove_fields entries at NOM-VAL-002 bound must convert"
+        );
+
+        let oversized_patch = BlockUpdatePatchDto {
+            remove_fields: vec!["body".to_owned(); 2_049],
+            ..BlockUpdatePatchDto::default()
+        };
+        assert!(
+            matches!(
+                oversized_patch.clone().try_into_core(),
+                Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+            ),
+            "remove_fields exceeding MAX_WIRE_STMTS_PER_BLOCK must fail with LimitExceeded"
+        );
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Api);
+        let outcome =
+            bridge.update_block(UpdateBlockRequestDto {
+                block_id: "blk001".to_owned(),
+                change_group_id: None,
+                changes: oversized_patch,
+                dry_run: false,
+                entity_id: "4wElC0mE1a".to_owned(),
+                expected_revision:
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_owned(),
+            });
+        assert!(
+            matches!(
+                outcome,
+                Err(CoreBridgeError::Core(CoreError::NomBase(error)))
+                    if error.code == NomBaseErrorCode::LimitExceeded
+            ),
+            "CoreBridge::update_block must reject oversized remove_fields before locking CoreApi"
+        );
     }
 }

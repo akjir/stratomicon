@@ -643,47 +643,18 @@ impl SimulatedRemote {
             );
         }
 
-        let current_etag = state
-            .objects
-            .get(&normalized_path)
-            .map(|entry| entry.etag.clone());
-        match condition {
-            PutCondition::IfNoneMatch => {
-                if current_etag.is_some() {
-                    let error = RemoteError::PreconditionFailed {
-                        actual: current_etag,
-                        expected: None,
-                        path: normalized_path.clone(),
-                    };
-                    return state.fail_op(
-                        device_id,
-                        RemoteOperationKind::Put,
-                        Some(normalized_path),
-                        error,
-                    );
-                }
-                if state.objects.len() >= MAX_REMOTE_OBJECTS {
-                    return Err(RemoteError::LimitExceeded {
-                        limit: MAX_REMOTE_OBJECTS,
-                        path: normalized_path,
-                    });
-                }
+        if let Err(error) =
+            validate_put_preconditions(&state, &normalized_path, condition, MAX_REMOTE_OBJECTS)
+        {
+            if matches!(error, RemoteError::LimitExceeded { .. }) {
+                return Err(error);
             }
-            PutCondition::IfMatch(expected_etag) => {
-                if current_etag.as_ref() != Some(expected_etag) {
-                    let error = RemoteError::PreconditionFailed {
-                        actual: current_etag,
-                        expected: Some(expected_etag.clone()),
-                        path: normalized_path.clone(),
-                    };
-                    return state.fail_op(
-                        device_id,
-                        RemoteOperationKind::Put,
-                        Some(normalized_path),
-                        error,
-                    );
-                }
-            }
+            return state.fail_op(
+                device_id,
+                RemoteOperationKind::Put,
+                Some(normalized_path),
+                error,
+            );
         }
 
         let next_sequence = state.next_write_sequence();
@@ -739,6 +710,22 @@ impl SimulatedRemote {
                 path: normalized_path.clone(),
             },
             WriteFailureMode::TruncatedCommit { max_bytes } => {
+                if let Err(error) = validate_put_preconditions(
+                    state,
+                    &normalized_path,
+                    condition,
+                    MAX_REMOTE_OBJECTS,
+                ) {
+                    if matches!(error, RemoteError::LimitExceeded { .. }) {
+                        return Err(error);
+                    }
+                    return state.fail_op(
+                        device_id,
+                        RemoteOperationKind::Put,
+                        Some(normalized_path),
+                        error,
+                    );
+                }
                 let cut = bytes.len().min(max_bytes);
                 let partial = bytes.get(..cut).unwrap_or_default().to_vec();
                 let next_sequence = state.next_write_sequence();
@@ -911,6 +898,46 @@ fn compute_deterministic_etag(bytes: &[u8], write_sequence: u64) -> RemoteEtag {
     RemoteEtag::from_trusted_ascii(format!("sha256:{digest}:v{write_sequence}"))
 }
 
+/// Validates Compare-And-Swap [`PutCondition`] and `max_objects` ceiling before mutating remote state.
+fn validate_put_preconditions(
+    state: &SimulatedRemoteState,
+    normalized_path: &str,
+    condition: &PutCondition,
+    max_objects: usize,
+) -> Result<(), RemoteError> {
+    let current_etag = state
+        .objects
+        .get(normalized_path)
+        .map(|entry| entry.etag.clone());
+    match condition {
+        PutCondition::IfNoneMatch => {
+            if current_etag.is_some() {
+                return Err(RemoteError::PreconditionFailed {
+                    actual: current_etag,
+                    expected: None,
+                    path: normalized_path.to_owned(),
+                });
+            }
+            if state.objects.len() >= max_objects {
+                return Err(RemoteError::LimitExceeded {
+                    limit: max_objects,
+                    path: normalized_path.to_owned(),
+                });
+            }
+        }
+        PutCondition::IfMatch(expected_etag) => {
+            if current_etag.as_ref() != Some(expected_etag) {
+                return Err(RemoteError::PreconditionFailed {
+                    actual: current_etag,
+                    expected: Some(expected_etag.clone()),
+                    path: normalized_path.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1095,78 @@ mod tests {
                 .bytes,
             b"version-1"
         );
+    }
+
+    #[test]
+    fn truncated_commit_must_respect_cas_preconditions() {
+        let remote = SimulatedRemote::with_default_clock();
+        let _etag_v1 = remote
+            .put_object("Doc.nom", b"intact-v1", PutCondition::IfNoneMatch)
+            .expect("create initial object");
+        let stale = RemoteEtag::new("sha256:stale:v0").expect("valid stale etag");
+
+        // Stale IfMatch must fail with PreconditionFailed without corrupting Doc.nom.
+        remote
+            .inject_next_write_failure(WriteFailureMode::TruncatedCommit { max_bytes: 3 })
+            .expect("inject truncated commit");
+        let stale_result =
+            remote.put_object("Doc.nom", b"corrupt", PutCondition::IfMatch(stale.clone()));
+        assert!(matches!(
+            stale_result,
+            Err(RemoteError::PreconditionFailed { .. })
+        ));
+        assert_eq!(
+            remote
+                .get_object("Doc.nom")
+                .expect("read intact")
+                .expect("object exists")
+                .bytes,
+            b"intact-v1"
+        );
+
+        // Duplicate IfNoneMatch must fail with PreconditionFailed without corrupting Doc.nom.
+        remote
+            .inject_next_write_failure(WriteFailureMode::TruncatedCommit { max_bytes: 3 })
+            .expect("inject truncated commit");
+        let duplicate_result = remote.put_object("Doc.nom", b"dup", PutCondition::IfNoneMatch);
+        assert!(matches!(
+            duplicate_result,
+            Err(RemoteError::PreconditionFailed { .. })
+        ));
+        assert_eq!(
+            remote
+                .get_object("Doc.nom")
+                .expect("read intact after duplicate")
+                .expect("object exists")
+                .bytes,
+            b"intact-v1"
+        );
+
+        // IfMatch on a non-existent object must not create the object under TruncatedCommit.
+        remote
+            .inject_next_write_failure(WriteFailureMode::TruncatedCommit { max_bytes: 3 })
+            .expect("inject truncated commit");
+        let absent_result = remote.put_object("Ghost.nom", b"ghost", PutCondition::IfMatch(stale));
+        assert!(matches!(
+            absent_result,
+            Err(RemoteError::PreconditionFailed { .. })
+        ));
+        assert!(remote
+            .get_object("Ghost.nom")
+            .expect("check absent")
+            .is_none());
+
+        // Object-count limit enforcement must reject new inserts at ceiling.
+        let remote_state = remote.lock_state().expect("lock state");
+        let limit_result = validate_put_preconditions(
+            &remote_state,
+            "Overflow.nom",
+            &PutCondition::IfNoneMatch,
+            remote_state.objects.len(),
+        );
+        assert!(matches!(
+            limit_result,
+            Err(RemoteError::LimitExceeded { .. })
+        ));
     }
 }

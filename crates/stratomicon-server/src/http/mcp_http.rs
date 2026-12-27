@@ -7,7 +7,8 @@ use axum::extract::{Request, State};
 use axum::http::header::{HeaderValue, ACCEPT, ALLOW, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::routing::{any, post};
+use axum::{Json, Router};
 use stratomicon_library::{
     accepts_json_media_type, is_json_content_type, is_valid_http_field_value,
 };
@@ -21,12 +22,21 @@ use super::middleware;
 /// Maximum number of `Accept` header entries inspected on a single `POST /mcp` request.
 const MAX_ACCEPT_HEADER_VALUES: usize = 16;
 
+/// Builds the sub-router for `/mcp`, suppressing Axum's automatic `Allow` injection via `any(...)`
+/// merge so `Allow: POST` is emitted strictly on `405 Method Not Allowed` when MCP is enabled.
+pub(super) fn router() -> Router<ServerState> {
+    Router::new().route(
+        "/mcp",
+        post(handle_mcp_post).merge(any(handle_mcp_method_not_allowed)),
+    )
+}
+
 /// Handles unsupported HTTP methods on `/mcp` (`GET`, `DELETE`, `PUT`, `PATCH`, `HEAD`) with
-/// `404 Not Found` when MCP is disabled or `405 Method Not Allowed` (`Allow: POST`) when enabled.
-pub(super) async fn handle_mcp_method_not_allowed(
+/// `404 Not Found` when MCP is disabled, `500` when core state is poisoned, or `405` (`Allow: POST`).
+async fn handle_mcp_method_not_allowed(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
-    if !state.core().is_mcp_enabled() {
+    if !state.is_mcp_enabled()? {
         return Err(ServerError::StaticAssetNotFound);
     }
     let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -40,11 +50,11 @@ pub(super) async fn handle_mcp_method_not_allowed(
 ///
 /// Checks `server.mcp_enabled` lock-free and dispatches static metadata methods, notifications,
 /// and parse/validation errors inline on the async worker without spawning a blocking thread.
-pub(super) async fn handle_mcp_post(
+async fn handle_mcp_post(
     State(state): State<ServerState>,
     request: Request,
 ) -> Result<Response, ServerError> {
-    if !state.core().is_mcp_enabled() {
+    if !state.is_mcp_enabled()? {
         return Err(ServerError::StaticAssetNotFound);
     }
 

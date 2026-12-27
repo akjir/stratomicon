@@ -21,8 +21,10 @@ const MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32;
 const MAX_CONCURRENT_PLUGIN_MODALS = 1;
 const MAX_HEADER_ACTIONS = 6;
 const MAX_ICON_NAME_CHARS = 32;
+const MAX_KNOWN_MODULE_PATHS = 512;
 const MAX_LABEL_CHARS = 80;
 const MAX_MODAL_BODY_CHARS = 2_000;
+const MAX_MODULE_PATH_CHARS = 256;
 const MAX_PROMPT_FIELD_CHARS = 512;
 const MAX_STATE_VERSION = 0xffff_ffff;
 const MAX_TITLE_CHARS = 160;
@@ -76,6 +78,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         globalObject = globalThis,
         isAuthorizedInteractive: explicitInteractiveCheck = null,
         isModalOpen: explicitModalCheck = null,
+        loadPluginModule = null,
         nomCallbacks = null,
         onCustomShellEvent = null,
         plugin,
@@ -254,6 +257,35 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         setTransport(methodName, (params) => [
             defaultEmptyObject ? (params[paramKey] ?? {}) : params[paramKey],
         ]);
+    }
+
+    if (typeof loadPluginModule === "function") {
+        table.set("plugin.loadModuleGraph", (params) => {
+            const fromPath = typeof params.fromPath === "string" ? params.fromPath : "";
+            const specifier = typeof params.specifier === "string" ? params.specifier : "";
+            if (fromPath.length === 0 || specifier.length === 0) {
+                throw bridgeError(
+                    "invalid_params",
+                    "plugin.loadModuleGraph requires non-empty fromPath and specifier strings."
+                );
+            }
+            /** @type {Array<string>} */
+            const knownPaths = [];
+            if (Array.isArray(params.knownPaths)) {
+                const maxKnown = Math.min(params.knownPaths.length, MAX_KNOWN_MODULE_PATHS);
+                for (let index = 0; index < maxKnown; index += 1) {
+                    const candidate = params.knownPaths[index];
+                    if (
+                        typeof candidate === "string" &&
+                        candidate.length > 0 &&
+                        candidate.length <= MAX_MODULE_PATH_CHARS
+                    ) {
+                        knownPaths.push(candidate);
+                    }
+                }
+            }
+            return loadPluginModule({ fromPath, knownPaths, specifier });
+        });
     }
 
     attachFilesRpcMethods(table, scopedFiles);
@@ -557,26 +589,39 @@ function attachSurfaceRpcMethods(
                 handler(params);
                 return true;
             });
+        const setNomResult = (method, handler) =>
+            table.set(method, (params) =>
+                Promise.resolve(handler(params)).then((result) =>
+                    result === undefined ? true : Boolean(result)
+                )
+            );
         const requirePlainParam = (value, message) => {
             if (!isPlainObject(value)) {
                 throw bridgeError("invalid_params", message);
             }
             return value;
         };
-        for (const [method, callbackName] of [
-            ["nom.cancelInline", "onCancelInline"],
-            ["nom.commitInline", "onCommitInline"],
-            ["nom.dirtyChange", "onDirtyChange"],
-        ]) {
-            setNom(method, () => nomCallbacks[callbackName]?.());
-        }
+        setNom("nom.cancelInline", () => nomCallbacks.onCancelInline?.());
+        setNomResult("nom.commitInline", () => nomCallbacks.onCommitInline?.());
+        setNom("nom.dirtyChange", () => nomCallbacks.onDirtyChange?.());
         for (const [method, paramKey, callbackName, label] of [
             ["nom.inputBlock", "block", "onInputBlock", "block"],
             ["nom.inputFile", "file", "onInputFile", "file"],
+        ]) {
+            setNom(method, (params) =>
+                nomCallbacks[callbackName]?.(
+                    requirePlainParam(
+                        params[paramKey],
+                        `${method} requires a plain object ${label} payload.`
+                    )
+                )
+            );
+        }
+        for (const [method, paramKey, callbackName, label] of [
             ["nom.mutateBlock", "block", "onMutateBlock", "block"],
             ["nom.mutateFile", "file", "onMutateFile", "file"],
         ]) {
-            setNom(method, (params) =>
+            setNomResult(method, (params) =>
                 nomCallbacks[callbackName]?.(
                     requirePlainParam(
                         params[paramKey],

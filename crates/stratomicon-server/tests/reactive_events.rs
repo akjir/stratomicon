@@ -164,6 +164,12 @@ async fn assert_embedded_vault_switches_blocked(
                 "newName": "RenamedRemote"
             }),
         ),
+        (
+            "/api/vaults/remove",
+            json!({
+                "vaultId": "any-vault"
+            }),
+        ),
     ];
 
     for (path, payload) in blocked_requests {
@@ -509,4 +515,87 @@ async fn sse_events_endpoint_enforces_max_concurrent_connection_cap_and_releases
         StatusCode::OK,
         "dropping one active SSE stream must immediately free a connection slot"
     );
+}
+
+#[tokio::test]
+async fn embedded_mode_blocks_remote_vault_removal_until_config_opt_in() {
+    let workspace = unique_temp_dir("embedded-remove-lock");
+    let config_directory = workspace.join("config");
+    let vault_directory = workspace.join("vault-one");
+    fs::create_dir_all(&config_directory).expect("config directory");
+    fs::create_dir_all(&vault_directory).expect("vault directory");
+
+    let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+    let active_vault_id = {
+        let mut core = shared_core.lock().expect("core lock");
+        let _ = core
+            .configure_config_path(&config_directory.join("config.nom"))
+            .expect("attach config.nom");
+        let _ = core
+            .open_vault(vault_directory.to_str().expect("utf8"), true)
+            .expect("open desktop vault");
+        let _ = core
+            .save_shell_workspace_state(1, json!({ "pane": "editor" }), None)
+            .expect("persist workspace state");
+        core.list_vaults()
+            .active_vault_id
+            .expect("active vault registered")
+    };
+    let workspace_state_file = config_directory
+        .join("vaults")
+        .join(&active_vault_id)
+        .join("workspace_state.json");
+    assert!(workspace_state_file.is_file());
+
+    let state =
+        ServerState::from_shared_core_with_mode(Arc::clone(&shared_core), ServerHostMode::Embedded);
+    let app = build_router(state);
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/vaults/remove",
+        Some(json!({ "vaultId": active_vault_id })),
+        None,
+    )
+    .await
+    .expect("POST /api/vaults/remove");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], json!("vault_switch_locked_by_app"));
+    assert!(
+        workspace_state_file.is_file(),
+        "locked embedded removal must preserve workspace_state.json"
+    );
+    assert_eq!(
+        shared_core
+            .lock()
+            .expect("core lock")
+            .list_vaults()
+            .active_vault_id
+            .as_deref(),
+        Some(active_vault_id.as_str())
+    );
+
+    // After explicit desktop opt-in, remote removal succeeds.
+    {
+        let mut core = shared_core.lock().expect("core lock");
+        let _ = core
+            .set_config_option(
+                ConfigScope::module("server").expect("server scope"),
+                "allow_remote_vault_switch",
+                ConfigValue::Bool(true),
+            )
+            .expect("enable remote vault switch");
+    }
+    let (unlocked_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/vaults/remove",
+        Some(json!({ "vaultId": active_vault_id })),
+        None,
+    )
+    .await
+    .expect("unlocked POST /api/vaults/remove");
+    assert_eq!(unlocked_status, StatusCode::OK);
+    let _ = fs::remove_dir_all(&workspace);
 }

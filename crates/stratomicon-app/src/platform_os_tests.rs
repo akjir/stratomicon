@@ -528,3 +528,93 @@ fn validate_clipboard_text_accepts_verbatim_code_and_rejects_oversized_or_nul() 
         );
     }
 }
+
+#[test]
+fn simplify_windows_verbatim_path_does_not_strip_prefix_from_forward_slash_or_traversal_paths() {
+    for bypassed in [
+        r"\\?\C:\tmp/../Windows/win.ini",
+        r"\\?\C:\tmp/-flag.pdf",
+        r"\\?\UNC\server\share\vault/../../secret.pdf",
+    ] {
+        assert_eq!(
+            simplify_windows_verbatim_path_str(bypassed).as_ref(),
+            bypassed,
+            "malformed verbatim path with forward slashes must not have \\\\?\\ stripped: `{bypassed}`"
+        );
+        assert!(
+            matches!(
+                validate_windows_verbatim_open_path_str(bypassed),
+                Err(IpcError::ExternalOpenFailed)
+            ),
+            "verbatim validator must reject `{bypassed}`"
+        );
+    }
+    for clean_verbatim in [
+        r"\\?\C:\Users\Alice\paper.pdf",
+        r"\\?\UNC\server\share\paper.pdf",
+    ] {
+        assert!(
+            validate_windows_verbatim_open_path_str(clean_verbatim).is_ok(),
+            "clean Windows verbatim path must pass validation: `{clean_verbatim}`"
+        );
+    }
+    for backslash_bypass in [
+        r"\\?\C:\tmp\..\Windows\win.ini",
+        r"\\?\C:\tmp\-flag.pdf",
+        r"\\?\UNC\server\share\..\secret.pdf",
+    ] {
+        assert!(
+            matches!(
+                validate_windows_verbatim_open_path_str(backslash_bypass),
+                Err(IpcError::ExternalOpenFailed)
+            ),
+            "verbatim validator must reject backslash traversal/dash: `{backslash_bypass}`"
+        );
+        assert_eq!(
+            simplify_windows_verbatim_path_str(backslash_bypass).as_ref(),
+            backslash_bypass,
+            "malformed backslash verbatim path must not be simplified: `{backslash_bypass}`"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn validate_local_open_path_rejects_forward_slash_traversal_and_dash_under_windows_verbatim_prefix()
+{
+    for bypassed in [
+        r"\\?\C:\tmp/../Windows/win.ini",
+        r"\\?\C:\tmp/-flag.pdf",
+        r"\\?\C:\tmp\..\Windows\win.ini",
+        r"\\?\UNC\server\share\vault/../../secret.pdf",
+    ] {
+        assert!(
+            matches!(
+                validate_local_open_path(Path::new(bypassed)),
+                Err(IpcError::ExternalOpenFailed)
+            ),
+            "verbatim path with forward-slash traversal or dash segment must be rejected: `{bypassed}`"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn normalize_dialog_file_path_rejects_non_utf8_paths_without_lossy_corruption() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let invalid_utf8 = PathBuf::from(OsString::from_vec(b"/tmp/notes_\xff.nom".to_vec()));
+    assert_eq!(
+        normalize_dialog_file_path(FilePath::from(invalid_utf8)),
+        None,
+        "non-UTF-8 OS path must be rejected rather than corrupted with U+FFFD"
+    );
+
+    let invalid_file_url = FilePath::from_str("file:///tmp/notes_%FF.nom").expect("file url");
+    assert_eq!(
+        normalize_dialog_file_path(invalid_file_url),
+        None,
+        "file:// URL decoding to non-UTF-8 bytes must be rejected"
+    );
+}

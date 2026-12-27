@@ -12,9 +12,12 @@
  * propagation (`sandbox:focus`), `stratomicon-ui.css` injection, crash isolation, and clean teardown.
  */
 
+import { fetchPluginAssetText } from "../transport/plugin_assets.js";
 import { createPluginLogApi } from "./helpers.js";
 import {
     buildThemePayload,
+    createPluginModuleFetcher,
+    getPluginModuleRewriteCache,
     initializeSandboxSession,
     serializeNomContextSnapshot,
 } from "./iframe_assets.js";
@@ -41,6 +44,10 @@ import {
     createScopedPluginTransport,
 } from "./sandbox.js";
 import { PLUGIN_BRIDGE_PROTOCOL, buildSandboxFrameDocument } from "./sandbox_bootstrap.js";
+import {
+    loadPluginModuleGraph,
+    resolveContainedPluginModulePath,
+} from "./sandbox_modules.js";
 
 const DEFAULT_BEFORE_CLOSE_TIMEOUT_MS = 2_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
@@ -251,7 +258,7 @@ export function mountSandboxedPluginIframe(container, options) {
               ? undefined
               : () => canAcceptSandboxFocus(documentObject, currentIframe, isModalOpen);
 
-    const createSessionRpcDispatcher = (sessionId) =>
+    const createSessionRpcDispatcher = (sessionId, loadPluginModule) =>
         createPluginBridgeRpcDispatcher({
             fileCallbacks: options.fileCallbacks ?? null,
             globalObject,
@@ -264,6 +271,7 @@ export function mountSandboxedPluginIframe(container, options) {
             isCurrentEpoch: options.isCurrentEpoch,
             isModalOpen,
             isPluginActive: options.isPluginActive,
+            loadPluginModule,
             maxInflight: options.maxInflight,
             maxPayloadBytes: options.maxPayloadBytes,
             maxRequestsPerSecond: options.maxRequestsPerSecond,
@@ -781,7 +789,31 @@ export function mountSandboxedPluginIframe(container, options) {
         }
         const sessionIframe = currentIframe;
         const sessionFetchController = new AbortController();
-        const sessionRpcDispatcher = createSessionRpcDispatcher(sessionId);
+        const sessionModuleBudget = { loadedBytes: 0, loadedPaths: new Set() };
+        const baseHref =
+            typeof globalObject?.location?.href === "string" ? globalObject.location.href : null;
+        const sessionFetchAsset = options.fetchAssetText ?? fetchPluginAssetText;
+        const sessionRewriteCache = getPluginModuleRewriteCache(plugin, sessionFetchAsset);
+        const sessionModuleFetcher = createPluginModuleFetcher({
+            baseHref,
+            fetchAsset: sessionFetchAsset,
+            plugin,
+            signal: sessionFetchController.signal,
+            transport: options.transport ?? null,
+        });
+        const loadPluginModule = ({ fromPath, knownPaths, specifier }) => {
+            const resolvedPath = resolveContainedPluginModulePath(fromPath, specifier);
+            return loadPluginModuleGraph({
+                entryPath: resolvedPath,
+                fetchModuleText: sessionModuleFetcher,
+                knownPaths,
+                rewriteCache: sessionRewriteCache.rewriteCache,
+                rewriteCacheKeyPrefix: sessionRewriteCache.rewriteCacheKeyPrefix,
+                sessionBudget: sessionModuleBudget,
+                signal: sessionFetchController.signal,
+            });
+        };
+        const sessionRpcDispatcher = createSessionRpcDispatcher(sessionId, loadPluginModule);
         currentFetchAbortController = sessionFetchController;
         currentRpcDispatcher = sessionRpcDispatcher;
         currentReady = initializeSandboxSession({
@@ -835,6 +867,8 @@ export function mountSandboxedPluginIframe(container, options) {
                 }
             },
             scopedSystemFs,
+            sessionModuleBudget,
+            sessionModuleFetcher,
             setFrameBlobUrl: (url) => {
                 if (sessionId === sessionGeneration && !disposed && !unmounting) {
                     frameBlobUrl = url;

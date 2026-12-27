@@ -18,8 +18,8 @@ mod tests {
         BlockNode, BlockUpdatePatch, ChangeGroupStatus, ChangeGroupStepOutcome, ConfigScope,
         ConfigValue, CoreApi, CoreError, CoreEvent, CreateEntityRequest, DeleteBlockRequest,
         EventReplay, FieldNode, IndexHealthStatus, InsertBlockAfterRequest, MoveBlockRequest,
-        MutationSource, NewBlockInput, NomBaseErrorCode, RemoveEntityFieldRequest, RuntimeMode,
-        SetEntityFieldRequest, UpdateBlockRequest, MAX_RETAINED_CHANGE_GROUPS,
+        MutationSource, NewBlockInput, NomBaseErrorCode, RemoveEntityFieldRequest, Revision,
+        RuntimeMode, SetEntityFieldRequest, UpdateBlockRequest, MAX_RETAINED_CHANGE_GROUPS,
     };
 
     use super::common::{core_with_app_plugins, unique_temp_vault};
@@ -834,6 +834,187 @@ mod tests {
             core.get_change_group(&active_ids[0]),
             Err(CoreError::ChangeGroupNotFound)
         ));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn entity_patch_rejects_on_disk_entity_id_mismatch_without_evicting_other_entity() {
+        let vault_dir = unique_temp_vault("patch-entity-id-mismatch");
+        let mut core = core_with_app_plugins();
+        core.open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("open vault");
+
+        let (first_entity_id, _) = create_sample_document(&mut core, "notes/a.nom", "a");
+        let (second_entity_id, _) = create_sample_document(&mut core, "notes/b.nom", "b");
+        let detail_second = core
+            .get_entity(&second_entity_id)
+            .expect("load second entity");
+        let raw_second = detail_second.raw_nom.clone();
+
+        // Simulate external edit overwriting notes/a.nom with notes/b.nom's raw content.
+        fs::write(vault_dir.join("notes/a.nom"), &raw_second).expect("overwrite a.nom with b.nom");
+        let current_revision = Revision::from_bytes(raw_second.as_bytes()).into_string();
+
+        let patch_result = core.append_block(&AppendBlockRequest {
+            block: NewBlockInput {
+                children: vec![BlockMember::Field(field("body", "Patched"))],
+                directive: "text".to_owned(),
+                id: None,
+            },
+            change_group_id: None,
+            dry_run: false,
+            entity_id: first_entity_id,
+            expected_revision: current_revision,
+        });
+        assert!(
+            matches!(patch_result, Err(CoreError::EntityIdMismatch)),
+            "entity patch must fail with EntityIdMismatch when disk file holds another entity ID, got {patch_result:?}"
+        );
+
+        // Both files on disk and SQLite's mapping for second_entity_id must remain untouched.
+        assert_eq!(
+            core.get_entity(&second_entity_id)
+                .expect("second entity must remain indexed at notes/b.nom")
+                .relative_path,
+            "notes/b.nom"
+        );
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("notes/a.nom")).expect("read a.nom"),
+            raw_second
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn change_group_record_step_bounds_failed_step_strings_and_rejects_non_entity_ids() {
+        let vault_dir = unique_temp_vault("cg-unbounded-step");
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        let group = core
+            .begin_change_group(&BeginChangeGroupRequest {
+                title: "Batch".to_owned(),
+                ..BeginChangeGroupRequest::default()
+            })
+            .expect("begin change group");
+
+        let oversized_entity_id = "X".repeat(256 * 1024);
+        let oversized_block_id = "Y".repeat(256 * 1024);
+        let oversized_field_name = "Z".repeat(256 * 1024);
+        for _ in 0..8 {
+            let _ = core.delete_block(&DeleteBlockRequest {
+                block_id: oversized_block_id.clone(),
+                change_group_id: Some(group.change_group_id.clone()),
+                dry_run: false,
+                entity_id: oversized_entity_id.clone(),
+                expected_revision: "not-a-valid-revision".to_owned(),
+            });
+            let _ = core.set_entity_field(&SetEntityFieldRequest {
+                change_group_id: Some(group.change_group_id.clone()),
+                dry_run: false,
+                entity_id: oversized_entity_id.clone(),
+                expected_revision: "not-a-valid-revision".to_owned(),
+                field: oversized_field_name.clone(),
+                value: vec![ArgumentToken::BareWord("v".to_owned())],
+            });
+        }
+
+        let summary = core
+            .get_change_group(&group.change_group_id)
+            .expect("get change group");
+        assert_eq!(summary.entries.len(), 16);
+        assert!(
+            summary
+                .entries
+                .iter()
+                .all(|entry| entry.entity_id.len() <= 64
+                    && entry.block_id.as_deref().map_or(0, str::len) <= 64
+                    && entry.field_name.as_deref().map_or(0, str::len) <= 64),
+            "change group entries must bound caller-supplied identifier strings"
+        );
+        assert!(
+            summary.affected_entity_ids.is_empty(),
+            "affected_entity_ids must not retain invalid non-entity-ID strings: {:?}",
+            summary.affected_entity_ids
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn failed_change_group_step_sanitizes_control_ansi_and_bidi_and_rejects_disguised_entity_ids() {
+        let vault_dir = unique_temp_vault("cg-failed-sanitize");
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        let group = core
+            .begin_change_group(&BeginChangeGroupRequest {
+                title: "Batch".to_owned(),
+                ..BeginChangeGroupRequest::default()
+            })
+            .expect("begin change group");
+
+        let dirty_entity_id = format!("bad\r\n\x1b[31m\u{202E}\0{}", "A".repeat(256 * 1024));
+        let dirty_block_id = format!("blk\n\u{2066}\u{0085}{}", "B".repeat(256 * 1024));
+        let dirty_field_name = format!("fld\r\t\u{202E}{}", "C".repeat(256 * 1024));
+
+        let err_delete = core.delete_block(&DeleteBlockRequest {
+            block_id: dirty_block_id,
+            change_group_id: Some(group.change_group_id.clone()),
+            dry_run: false,
+            entity_id: dirty_entity_id,
+            expected_revision: "not-a-revision".to_owned(),
+        });
+        assert!(matches!(err_delete, Err(CoreError::InvalidRevision)));
+
+        // Disguised entity ID: stripping BiDi yields 10 Base62 chars ("1234567890"), which must
+        // NEVER be promoted into `affected_entity_ids` because the caller input was invalid.
+        let disguised_entity_id = "12345\u{202E}67890".to_owned();
+        let err_field = core.set_entity_field(&SetEntityFieldRequest {
+            change_group_id: Some(group.change_group_id.clone()),
+            dry_run: false,
+            entity_id: disguised_entity_id,
+            expected_revision: "not-a-revision".to_owned(),
+            field: dirty_field_name,
+            value: vec![ArgumentToken::BareWord("v".to_owned())],
+        });
+        assert!(matches!(err_field, Err(CoreError::InvalidRevision)));
+
+        let summary = core
+            .get_change_group(&group.change_group_id)
+            .expect("get change group");
+        assert_eq!(summary.entries.len(), 2);
+        assert!(
+            summary.affected_entity_ids.is_empty(),
+            "disguised/invalid entity_id must never enter affected_entity_ids: {:?}",
+            summary.affected_entity_ids
+        );
+        for entry in &summary.entries {
+            assert!(entry.entity_id.len() <= 64);
+            assert!(entry.block_id.as_deref().map_or(0, str::len) <= 64);
+            assert!(entry.field_name.as_deref().map_or(0, str::len) <= 64);
+            for token in [
+                Some(entry.entity_id.as_str()),
+                entry.block_id.as_deref(),
+                entry.field_name.as_deref(),
+                entry.error_message.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(
+                    !token.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')
+                        || stratomicon_library::is_forbidden_control_or_bidi(ch)),
+                    "change group entry retained forbidden control/BiDi scalar: {token:?}"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&vault_dir);
     }

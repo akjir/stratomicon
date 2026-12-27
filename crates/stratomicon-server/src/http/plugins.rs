@@ -3,28 +3,22 @@
 
 //! Plugin discovery, policy, command invocation, and asset delivery HTTP routes.
 
+use std::borrow::Cow;
+
 use axum::extract::State;
-use axum::http::header::{IF_NONE_MATCH, RANGE};
 use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use stratomicon_core::PluginOrigin;
 
 use crate::error::ServerError;
 use crate::security;
 use crate::state::{run_blocking, ServerState};
 
-use super::binary::{self, ActiveDocumentCspPolicy};
+use super::binary::{self, IfRangeHeader};
 use super::middleware::{self, BoundedJson};
-
-/// Canonical plugin ID of the bundled Core Mermaid plugin whose isolated sandbox HTML is exempt.
-const MERMAID_CORE_PLUGIN_ID: &str = "mermaid";
-
-/// Canonical relative path of the Core Mermaid sandbox HTML entry document.
-const MERMAID_SANDBOX_ASSET_PATH: &str = "ui/mermaid-sandbox.html";
 
 /// Request wrapper for `POST /api/plugins/invoke`.
 #[derive(Deserialize)]
@@ -145,44 +139,42 @@ async fn handle_plugin_asset(
         .ok_or(ServerError::InvalidPathSegment)?;
     let plugin_id = security::percent_decode_single_segment(raw_plugin_id)?;
     let asset_path = security::percent_decode_relative_path(raw_asset_path)?;
-    let if_none_match = headers
-        .get(IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let range_header = headers
-        .get(RANGE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
+    let (if_range, range_header) = match binary::extract_if_range_header(&headers) {
+        IfRangeHeader::Absent => (
+            None,
+            binary::extract_single_range_header(&headers).map(str::to_owned),
+        ),
+        IfRangeHeader::Invalid => (None, None),
+        IfRangeHeader::StrongTag(tag) => {
+            let range = binary::extract_single_range_header(&headers).map(str::to_owned);
+            let strong_if_range = range.is_some().then(|| tag.to_owned());
+            (strong_if_range, range)
+        }
+    };
     let is_head = method == Method::HEAD;
-    let is_mermaid_sandbox_path =
-        plugin_id == MERMAID_CORE_PLUGIN_ID && asset_path == MERMAID_SANDBOX_ASSET_PATH;
-    let (outcome, origin) = run_blocking(move || {
+    let outcome = run_blocking(move || {
         if is_head {
-            Ok(state.core().head_plugin_asset_conditional_with_origin(
+            Ok(state.core().head_plugin_asset_conditional_with_if_range(
                 &plugin_id,
                 &asset_path,
                 if_none_match.as_deref(),
+                if_range.as_deref(),
                 range_header.as_deref(),
             )?)
         } else {
-            Ok(state.core().read_plugin_asset_conditional_with_origin(
+            Ok(state.core().read_plugin_asset_conditional_with_if_range(
                 &plugin_id,
                 &asset_path,
                 if_none_match.as_deref(),
+                if_range.as_deref(),
                 range_header.as_deref(),
             )?)
         }
     })
     .await?;
-    let csp_policy = if origin == PluginOrigin::Core && is_mermaid_sandbox_path {
-        ActiveDocumentCspPolicy::Exempt
-    } else {
-        ActiveDocumentCspPolicy::Sandbox
-    };
     middleware::log_debug("plugin", "Handled GET /api/plugins/{plugin_id}/assets.");
-    Ok(binary::build_conditional_binary_response_with_policy(
-        outcome, csp_policy,
-    ))
+    Ok(binary::build_conditional_binary_response(outcome))
 }
 
 /// Handles `POST /api/plugins/external-allowed`.

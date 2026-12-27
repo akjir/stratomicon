@@ -11,19 +11,23 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+#[cfg(all(test, unix))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base};
 use stratomicon_library::{
-    is_forbidden_control_or_bidi, is_valid_folder_name, rewrite_relative_path_prefix,
+    is_forbidden_control_or_bidi, is_valid_folder_name, is_valid_relative_path_segment,
+    rewrite_relative_path_prefix,
 };
-use stratomicon_plugin::ActiveCoreVaultSeed;
+use stratomicon_plugin::{has_nom_extension, ActiveCoreVaultSeed, MAX_RAW_TEXT_FILE_BYTES};
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    hash_regular_file_revision, read_regular_file_bounded_utf8, rename_with_retry,
-    verify_expected_file_revision, write_bytes_atomically_new, write_utf8_atomically,
-    write_utf8_atomically_checked, FileStatSignature,
+    ensure_non_symlink_directory, hash_regular_file_bounded_revision, is_symlink_file_type,
+    is_symlink_or_reparse_point, read_regular_file_bounded_utf8, rename_with_retry,
+    verify_expected_file_revision, write_bytes_atomically_new, write_utf8_atomically_checked,
+    FileStatSignature,
 };
 use crate::nom::CreateEntityRequest;
 use crate::revision::Revision;
@@ -32,19 +36,29 @@ use crate::runtime::{
     EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
 };
 
+#[cfg(all(test, unix))]
+use super::folders::canonicalize_existing_target_parent_path_simulating_case_insensitive;
 use super::folders::{
+    canonicalize_existing_target_folder_parent, canonicalize_existing_target_parent_path,
     delete_contained_vault_folder, prepare_contained_folder_move, prepare_contained_folder_rename,
-    rename_directory_on_disk, verify_delete_folder_preconditions,
-    verify_folder_move_preconditions_without_mkdir,
+    rename_directory_on_disk, resolve_canonical_vault_folder_relative,
+    verify_delete_folder_preconditions, verify_folder_move_preconditions_without_mkdir,
 };
 use super::ops::{
-    build_vault_file_entry, discover_vault_files, discover_vault_files_and_folders,
-    discover_vault_files_scoped, ensure_contained_target_parent,
-    ensure_safe_create_target_with_root, ensure_safe_move_target_with_root, read_bounded_bytes,
-    read_bounded_raw_text, read_classification_sample, resolve_contained_vault_file_with_root,
-    verify_contained_target_parent_readonly, verify_move_target_without_mkdir,
+    build_vault_file_entry, canonical_relative_path_with_root, discover_vault_files,
+    discover_vault_files_and_folders, discover_vault_files_scoped, ensure_contained_target_parent,
+    ensure_safe_create_target_with_root, ensure_safe_move_target_with_root,
+    is_safe_contained_subdirectory, is_same_physical_file, is_strictly_contained_non_hidden_path,
+    read_bounded_binary_bytes, read_bounded_bytes, read_classification_sample,
+    resolve_contained_vault_file_with_root, verify_contained_target_parent_readonly,
+    verify_move_target_without_mkdir,
 };
-use super::types::{ResolvedFolderRename, VaultFileEntry};
+#[cfg(all(test, unix))]
+use super::ops::{
+    is_same_physical_file_simulating_case_insensitive_mount,
+    verify_move_target_without_mkdir_simulating_case_insensitive_mount,
+};
+use super::types::{ResolvedFolderRename, VaultFileEntry, MAX_VAULT_BINARY_BYTES};
 
 /// Maximum number of non-hidden directories scanned inside a single vault.
 pub(crate) const MAX_VAULT_FOLDERS: usize = 50_000;
@@ -63,6 +77,10 @@ const MAX_DERIVED_FILENAME_STEM_BYTES: usize = 200;
 pub(crate) struct FileStore {
     canonical_root: PathBuf,
     root_directory: PathBuf,
+    #[cfg(all(test, unix))]
+    simulate_case_insensitive_mount: AtomicBool,
+    #[cfg(all(test, unix))]
+    simulate_case_insensitive_parent_lookup: AtomicBool,
     vault_path: VaultPath,
 }
 
@@ -82,13 +100,17 @@ impl FileStore {
         ensure_vault_directories(&root_directory)?;
         let canonical_root = fs::canonicalize(&root_directory)?;
 
-        if !core_seeds.is_empty() && !directory_has_nom_files(&root_directory)? {
-            seed_vault_from_core_plugins(&root_directory, core_seeds)?;
+        if !core_seeds.is_empty() && !directory_has_nom_files(&canonical_root, &root_directory)? {
+            seed_vault_from_core_plugins(&canonical_root, &root_directory, core_seeds)?;
         }
 
         Ok(Self {
             canonical_root,
             root_directory,
+            #[cfg(all(test, unix))]
+            simulate_case_insensitive_mount: AtomicBool::new(false),
+            #[cfg(all(test, unix))]
+            simulate_case_insensitive_parent_lookup: AtomicBool::new(false),
             vault_path,
         })
     }
@@ -120,6 +142,71 @@ impl FileStore {
         )
     }
 
+    /// Derives the normalized forward-slash vault-relative path for a canonicalized on-disk file,
+    /// preserving the true on-disk casing beneath this vault's canonical root.
+    #[must_use]
+    pub(crate) fn canonical_relative_path(&self, canonical_target: &Path) -> Option<String> {
+        canonical_relative_path_with_root(&self.canonical_root, canonical_target)
+    }
+
+    /// Returns the pre-canonicalized vault root directory path for containment verification.
+    #[must_use]
+    pub(crate) fn canonical_root(&self) -> &Path {
+        self.canonical_root.as_path()
+    }
+
+    /// Canonicalizes any existing ancestor directory segments of `target_folder` to match their
+    /// true on-disk casing while preserving non-existent segments and the leaf segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeFolderPath`] if canonicalization fails validation.
+    pub(crate) fn canonicalize_existing_target_folder_parent(
+        &self,
+        target_folder: &RelativeFolderPath,
+    ) -> Result<RelativeFolderPath, CoreError> {
+        #[cfg(all(test, unix))]
+        if self
+            .simulate_case_insensitive_parent_lookup
+            .load(Ordering::Relaxed)
+        {
+            let resolved = canonicalize_existing_target_parent_path_simulating_case_insensitive(
+                &self.canonical_root,
+                &self.root_directory,
+                target_folder.as_str(),
+            );
+            return RelativeFolderPath::parse(&resolved);
+        }
+        canonicalize_existing_target_folder_parent(
+            &self.canonical_root,
+            &self.root_directory,
+            target_folder,
+        )
+    }
+
+    /// Canonicalizes any existing ancestor directory segments of `relative_path` (all segments
+    /// before the final leaf segment) to match their true on-disk casing while preserving
+    /// non-existent segments and the leaf segment.
+    #[must_use]
+    pub(crate) fn canonicalize_existing_target_parent_path(&self, relative_path: &str) -> String {
+        #[cfg(all(test, unix))]
+        if self
+            .simulate_case_insensitive_parent_lookup
+            .load(Ordering::Relaxed)
+        {
+            return canonicalize_existing_target_parent_path_simulating_case_insensitive(
+                &self.canonical_root,
+                &self.root_directory,
+                relative_path,
+            );
+        }
+        canonicalize_existing_target_parent_path(
+            &self.canonical_root,
+            &self.root_directory,
+            relative_path,
+        )
+    }
+
     /// Discovers all non-hidden regular files in the vault, associating indexed `.nom` metadata.
     ///
     /// # Errors
@@ -129,7 +216,12 @@ impl FileStore {
         &self,
         entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     ) -> Result<Vec<VaultFileEntry>, CoreError> {
-        discover_vault_files(&self.root_directory, entity_meta_by_path)
+        discover_vault_files(
+            &self.canonical_root,
+            &self.root_directory,
+            MAX_VAULT_FOLDERS,
+            entity_meta_by_path,
+        )
     }
 
     /// Discovers non-hidden regular files under an optional validated `folder_prefix` (or vault root),
@@ -149,30 +241,50 @@ impl FileStore {
             .filter(|value| !value.is_empty())
         else {
             return discover_vault_files_scoped(
+                &self.canonical_root,
                 &self.root_directory,
                 &self.root_directory,
                 recursive,
+                MAX_VAULT_FOLDERS,
                 entity_meta_by_path,
             );
         };
         let validated = RelativeFolderPath::parse(raw_prefix)?;
-        let candidate = self.root_directory.join(validated.as_str());
-        let metadata = match fs::symlink_metadata(&candidate) {
-            Ok(meta) => meta,
+        let mut current = self.root_directory.clone();
+        for segment in validated.as_str().split('/') {
+            current.push(segment);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) => {
+                    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+                        return Err(CoreError::InvalidRelativeFolderPath);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(CoreError::Io(error)),
+            }
+        }
+        let canonical_dir = match fs::canonicalize(&current) {
+            Ok(path) => path,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(CoreError::Io(error)),
         };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(CoreError::InvalidRelativeFolderPath);
-        }
-        let canonical_dir = fs::canonicalize(&candidate)?;
-        if !canonical_dir.starts_with(&self.canonical_root) || !canonical_dir.is_dir() {
+        let canonical_metadata = match fs::symlink_metadata(&canonical_dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_dir)
+            || is_symlink_or_reparse_point(&canonical_metadata)
+            || !canonical_metadata.file_type().is_dir()
+        {
             return Err(CoreError::InvalidRelativeFolderPath);
         }
         discover_vault_files_scoped(
+            &self.canonical_root,
             &self.root_directory,
-            &candidate,
+            &current,
             recursive,
+            MAX_VAULT_FOLDERS,
             entity_meta_by_path,
         )
     }
@@ -187,6 +299,7 @@ impl FileStore {
         entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     ) -> Result<(Vec<VaultFileEntry>, Vec<String>), CoreError> {
         discover_vault_files_and_folders(
+            &self.canonical_root,
             &self.root_directory,
             entity_meta_by_path,
             MAX_VAULT_FOLDERS,
@@ -199,7 +312,48 @@ impl FileStore {
     ///
     /// Returns [`CoreError`] when directory traversal or folder bounds fail.
     pub(crate) fn discover_folders(&self) -> Result<Vec<String>, CoreError> {
-        discover_vault_folders(&self.root_directory)
+        discover_vault_folders(&self.canonical_root, &self.root_directory)
+    }
+
+    /// Discovers readable non-hidden relative folder paths best-effort, skipping unreadable
+    /// subdirectories and capping cleanly at [`MAX_VAULT_FOLDERS`] without failing committed writes.
+    #[must_use]
+    pub(crate) fn discover_folders_best_effort(&self) -> Vec<String> {
+        discover_vault_folders_best_effort(&self.canonical_root, &self.root_directory)
+    }
+
+    /// Returns true when every segment of `relative_path` still matches an exact on-disk directory
+    /// entry spelling beneath this vault root (conservatively returning true if a directory cannot
+    /// be enumerated).
+    #[must_use]
+    pub(crate) fn has_exact_on_disk_spelling(&self, relative_path: &str) -> bool {
+        let mut parent = self.root_directory.clone();
+        for segment in relative_path.split('/') {
+            let Ok(entries) = fs::read_dir(&parent) else {
+                return true;
+            };
+            let mut found_exact = false;
+            for entry_result in entries {
+                let Ok(entry) = entry_result else {
+                    continue;
+                };
+                if entry.file_name().to_str() == Some(segment) {
+                    found_exact = true;
+                    break;
+                }
+            }
+            if !found_exact {
+                return false;
+            }
+            parent.push(segment);
+        }
+        true
+    }
+
+    /// Returns true when `left` and `right` refer to the exact same physical file on disk.
+    #[must_use]
+    pub(crate) fn is_same_physical_file(left: &Path, right: &Path) -> bool {
+        is_same_physical_file(left, right)
     }
 
     /// Prepares a validated in-place folder rename without mutating the filesystem.
@@ -218,6 +372,19 @@ impl FileStore {
             source_folder,
             target_folder,
         )
+    }
+
+    /// Reads at most `max_bytes` from an already-validated regular non-symlink binary file on disk,
+    /// returning [`CoreError::BinaryFileTooLarge`] when the file exceeds `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file is missing, symlinked, oversized, or unreadable.
+    pub(crate) fn read_bounded_binary_bytes(
+        absolute_path: &Path,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, CoreError> {
+        read_bounded_binary_bytes(absolute_path, max_bytes)
     }
 
     /// Reads at most `max_bytes` from an already-validated regular non-symlink file on disk.
@@ -241,15 +408,6 @@ impl FileStore {
         read_bounded_nom_file(absolute_path)
     }
 
-    /// Reads a bounded UTF-8 raw text file from an already-validated regular vault path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] on bound, UTF-8, or I/O failure.
-    pub(crate) fn read_bounded_raw_text(absolute_path: &Path) -> Result<String, CoreError> {
-        read_bounded_raw_text(absolute_path)
-    }
-
     /// Reads the leading sniff sample and byte size for non-`.nom` file classification.
     ///
     /// # Errors
@@ -259,6 +417,23 @@ impl FileStore {
         absolute_path: &Path,
     ) -> Result<(Vec<u8>, u64), CoreError> {
         read_classification_sample(absolute_path)
+    }
+
+    /// Resolves an existing contained vault folder and recovers its true on-disk segment casing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::FolderNotFound`], [`CoreError::InvalidRelativeFolderPath`], or
+    /// [`CoreError::Io`].
+    pub(crate) fn resolve_canonical_folder_relative_path(
+        &self,
+        folder_path: &RelativeFolderPath,
+    ) -> Result<RelativeFolderPath, CoreError> {
+        resolve_canonical_vault_folder_relative(
+            &self.canonical_root,
+            &self.root_directory,
+            folder_path,
+        )
     }
 
     /// Resolves and canonicalizes an existing regular non-symlink file strictly inside the vault.
@@ -278,6 +453,30 @@ impl FileStore {
         )
     }
 
+    /// Resolves an existing contained file and reports whether it refers to the same physical
+    /// file on disk as `compare_to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::FileNotFound`] when missing or [`CoreError::InvalidRelativeVaultPath`]
+    /// when symlinked or escaping containment.
+    pub(crate) fn resolve_contained_file_with_identity(
+        &self,
+        relative_path: &RelativeVaultPath,
+        compare_to: &Path,
+    ) -> Result<(PathBuf, bool), CoreError> {
+        let resolved = self.resolve_contained_file(relative_path)?;
+        #[cfg(all(test, unix))]
+        let same_physical = if self.simulate_case_insensitive_mount.load(Ordering::Relaxed) {
+            is_same_physical_file_simulating_case_insensitive_mount(&resolved, compare_to)
+        } else {
+            is_same_physical_file(&resolved, compare_to)
+        };
+        #[cfg(not(all(test, unix)))]
+        let same_physical = is_same_physical_file(&resolved, compare_to);
+        Ok((resolved, same_physical))
+    }
+
     /// Resolves and canonicalizes an existing regular non-symlink `.nom` file strictly inside the vault.
     ///
     /// # Errors
@@ -291,16 +490,66 @@ impl FileStore {
         self.resolve_contained_file(&vault_path)
     }
 
-    /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] for an existing regular file
-    /// at `absolute_path`, returning `Ok(None)` when the path does not exist.
+    /// Resolves an existing contained `.nom` file and reports whether it refers to the same
+    /// physical file on disk as `compare_to`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Io`] when `absolute_path` is symlinked, non-regular, or unreadable.
-    pub(crate) fn hash_regular_file_at(
+    /// Returns [`CoreError::FileNotFound`] or [`CoreError::InvalidRelativeVaultPath`] on failure.
+    pub(crate) fn resolve_contained_nom_file_with_identity(
+        &self,
+        relative_path: &RelativeNomPath,
+        compare_to: &Path,
+    ) -> Result<(PathBuf, bool), CoreError> {
+        let vault_path = RelativeVaultPath::parse(relative_path.as_str())?;
+        self.resolve_contained_file_with_identity(&vault_path, compare_to)
+    }
+
+    /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] for an existing regular
+    /// `.nom` file at `absolute_path` enforcing [`MAX_FILE_BYTES`], returning `Ok(None)` when missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::NomFileTooLarge`] when exceeding [`MAX_FILE_BYTES`], or
+    /// [`CoreError::Io`] when `absolute_path` is symlinked, non-regular, or unreadable.
+    pub(crate) fn hash_nom_file_at(absolute_path: &Path) -> Result<Option<Revision>, CoreError> {
+        hash_regular_file_bounded_revision(absolute_path, MAX_FILE_BYTES, |length, max_length| {
+            CoreError::NomFileTooLarge { length, max_length }
+        })
+    }
+
+    /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] for an existing regular
+    /// raw text file at `absolute_path` enforcing [`MAX_RAW_TEXT_FILE_BYTES`], returning `Ok(None)`
+    /// when missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::RawTextFileTooLarge`] when exceeding [`MAX_RAW_TEXT_FILE_BYTES`], or
+    /// [`CoreError::Io`] when `absolute_path` is symlinked, non-regular, or unreadable.
+    pub(crate) fn hash_raw_text_file_at(
         absolute_path: &Path,
     ) -> Result<Option<Revision>, CoreError> {
-        hash_regular_file_revision(absolute_path)
+        hash_regular_file_bounded_revision(
+            absolute_path,
+            max_raw_text_file_bytes(),
+            |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+        )
+    }
+
+    /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] for an existing regular
+    /// generic vault file at `absolute_path` enforcing [`MAX_VAULT_BINARY_BYTES`], returning
+    /// `Ok(None)` when missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::BinaryFileTooLarge`] when exceeding [`MAX_VAULT_BINARY_BYTES`], or
+    /// [`CoreError::Io`] when `absolute_path` is symlinked, non-regular, or unreadable.
+    pub(crate) fn hash_vault_file_at(absolute_path: &Path) -> Result<Option<Revision>, CoreError> {
+        hash_regular_file_bounded_revision(
+            absolute_path,
+            MAX_VAULT_BINARY_BYTES,
+            |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
+        )
     }
 
     /// Resolves either the caller-requested relative path or `<sanitized_title>.nom` at vault root.
@@ -330,6 +579,22 @@ impl FileStore {
     #[must_use]
     pub(crate) fn root_directory(&self) -> &Path {
         self.root_directory.as_path()
+    }
+
+    /// Enables or disables test-only Android/case-insensitive-mount inode alias simulation for
+    /// this [`FileStore`] instance on case-sensitive Unix filesystems.
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_simulate_case_insensitive_mount(&self, enabled: bool) {
+        self.simulate_case_insensitive_mount
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Enables or disables test-only simulated case-insensitive parent-directory lookup for
+    /// target-path canonicalization on case-sensitive Unix filesystems.
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_simulate_case_insensitive_parent_lookup(&self, enabled: bool) {
+        self.simulate_case_insensitive_parent_lookup
+            .store(enabled, Ordering::Relaxed);
     }
 
     /// Reads the filesystem `(mtime_ns, size_bytes)` signature for `absolute_path`.
@@ -458,6 +723,16 @@ impl FileStore {
         source_relative: &str,
         target_relative: &str,
     ) -> Result<(), CoreError> {
+        #[cfg(all(test, unix))]
+        if self.simulate_case_insensitive_mount.load(Ordering::Relaxed) {
+            return verify_move_target_without_mkdir_simulating_case_insensitive_mount(
+                &self.canonical_root,
+                &self.root_directory,
+                source_canonical,
+                source_relative,
+                target_relative,
+            );
+        }
         verify_move_target_without_mkdir(
             &self.canonical_root,
             &self.root_directory,
@@ -492,7 +767,9 @@ impl FileStore {
             return Err(CoreError::Io(error));
         }
         let canonical_created = fs::canonicalize(&absolute_path)?;
-        if !canonical_created.starts_with(&self.canonical_root) || !canonical_created.is_dir() {
+        if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_created)
+            || !canonical_created.is_dir()
+        {
             return Err(CoreError::InvalidRelativeFolderPath);
         }
         Ok(())
@@ -613,7 +890,7 @@ impl FileStore {
     ) -> Result<(), CoreError> {
         self.ensure_within_vault_root(absolute_path)?;
         if let Some(expected_revision) = expected {
-            verify_expected_file_revision(absolute_path, target_relative, expected_revision)?;
+            verify_expected_vault_file_revision(absolute_path, target_relative, expected_revision)?;
         }
         fs::remove_file(absolute_path)?;
         Ok(())
@@ -635,7 +912,11 @@ impl FileStore {
         self.ensure_within_vault_root(source_absolute)?;
         self.ensure_within_vault_root(target_absolute)?;
         if let Some(expected_revision) = expected {
-            verify_expected_file_revision(source_absolute, source_relative, expected_revision)?;
+            verify_expected_vault_file_revision(
+                source_absolute,
+                source_relative,
+                expected_revision,
+            )?;
         }
         rename_with_retry(source_absolute, target_absolute)?;
         Ok(FileStatSignature::from_path(target_absolute))
@@ -681,7 +962,7 @@ impl FileStore {
             bytes,
             false,
             CoreError::InvalidRelativeVaultPath,
-            |path| verify_expected_file_revision(path, target_relative, expected),
+            |path| verify_expected_vault_file_revision(path, target_relative, expected),
         )?;
         Ok(FileStatSignature::from_path(target_absolute))
     }
@@ -730,7 +1011,15 @@ impl FileStore {
             content,
             false,
             CoreError::InvalidRelativeNomPath,
-            |path| verify_expected_file_revision(path, target_relative, expected),
+            |path| {
+                verify_expected_file_revision(
+                    path,
+                    target_relative,
+                    expected,
+                    MAX_FILE_BYTES,
+                    |length, max_length| CoreError::NomFileTooLarge { length, max_length },
+                )
+            },
         )?;
         Ok(FileStatSignature::from_path(target_absolute))
     }
@@ -780,7 +1069,15 @@ impl FileStore {
             content,
             false,
             CoreError::InvalidRelativeVaultPath,
-            |path| verify_expected_file_revision(path, target_relative, expected),
+            |path| {
+                verify_expected_file_revision(
+                    path,
+                    target_relative,
+                    expected,
+                    max_raw_text_file_bytes(),
+                    |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+                )
+            },
         )?;
         Ok(FileStatSignature::from_path(target_absolute))
     }
@@ -794,16 +1091,25 @@ impl FileStore {
     }
 }
 
-/// Ensures the vault root, `.stratomicon/`, and `.stratomicon/plugins/` directories exist.
+/// Ensures the vault root, `.stratomicon/`, and `.stratomicon/plugins/` directories exist
+/// without traversing symlinked internal metadata directories.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Io`] if directory creation fails.
+/// Returns [`CoreError::Io`] if directory creation fails or an internal metadata directory is
+/// symlinked or not a directory.
 pub(crate) fn ensure_vault_directories(vault_root: &Path) -> Result<(), CoreError> {
     fs::create_dir_all(vault_root)?;
     let internal_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
-    fs::create_dir_all(&internal_dir)?;
-    fs::create_dir_all(internal_dir.join(EXTERNAL_PLUGINS_SUBDIRECTORY))?;
+    ensure_non_symlink_directory(
+        &internal_dir,
+        "Vault metadata directory must be a non-symlink directory.",
+    )?;
+    let external_plugins_dir = internal_dir.join(EXTERNAL_PLUGINS_SUBDIRECTORY);
+    ensure_non_symlink_directory(
+        &external_plugins_dir,
+        "Vault external plugins directory must be a non-symlink directory.",
+    )?;
     Ok(())
 }
 
@@ -844,11 +1150,28 @@ fn derive_filename_stem_from_title(raw_title: &str) -> String {
     }
 }
 
-/// Checks whether `vault_root` already contains at least one non-hidden `.nom` file.
-fn directory_has_nom_files(vault_root: &Path) -> Result<bool, CoreError> {
+/// Checks whether `vault_root` already contains at least one indexable non-hidden `.nom` file.
+fn directory_has_nom_files(canonical_root: &Path, vault_root: &Path) -> Result<bool, CoreError> {
+    directory_has_nom_files_bounded(canonical_root, vault_root, MAX_VAULT_FOLDERS)
+}
+
+/// Checks whether `vault_root` already contains an indexable non-hidden `.nom` file within `max_folders`.
+fn directory_has_nom_files_bounded(
+    canonical_root: &Path,
+    vault_root: &Path,
+    max_folders: usize,
+) -> Result<bool, CoreError> {
     let mut pending = vec![vault_root.to_path_buf()];
+    let mut visited_folders: usize = 0;
     while let Some(directory) = pending.pop() {
-        if scan_dir_for_any_nom(&directory, &mut pending)? {
+        if scan_dir_for_any_nom(
+            canonical_root,
+            vault_root,
+            &directory,
+            max_folders,
+            &mut visited_folders,
+            &mut pending,
+        )? {
             return Ok(true);
         }
     }
@@ -856,14 +1179,100 @@ fn directory_has_nom_files(vault_root: &Path) -> Result<bool, CoreError> {
 }
 
 /// Discovers all non-hidden directories inside `vault_root` sorted lexicographically.
-fn discover_vault_folders(vault_root: &Path) -> Result<Vec<String>, CoreError> {
+fn discover_vault_folders(
+    canonical_root: &Path,
+    vault_root: &Path,
+) -> Result<Vec<String>, CoreError> {
     let mut pending = vec![vault_root.to_path_buf()];
     let mut discovered = Vec::new();
     while let Some(directory) = pending.pop() {
-        scan_dir_for_folders(vault_root, &directory, &mut pending, &mut discovered)?;
+        scan_dir_for_folders(
+            canonical_root,
+            vault_root,
+            &directory,
+            &mut pending,
+            &mut discovered,
+        )?;
     }
     discovered.sort_unstable();
     Ok(discovered)
+}
+
+/// Discovers readable non-hidden directories inside `vault_root` best-effort, skipping unreadable,
+/// symlinked, or escaped subdirectories and stopping cleanly at [`MAX_VAULT_FOLDERS`].
+fn discover_vault_folders_best_effort(canonical_root: &Path, vault_root: &Path) -> Vec<String> {
+    let mut pending = vec![vault_root.to_path_buf()];
+    let mut discovered = Vec::new();
+    while let Some(directory) = pending.pop() {
+        if discovered.len() >= MAX_VAULT_FOLDERS {
+            break;
+        }
+        if !is_safe_contained_subdirectory(canonical_root, vault_root, &directory).unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry_result in entries {
+            if discovered.len() >= MAX_VAULT_FOLDERS {
+                break;
+            }
+            let Ok(entry) = entry_result else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if is_symlink_file_type(file_type) || !file_type.is_dir() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !is_valid_relative_path_segment(name_str) {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(relative) = entry_path.strip_prefix(vault_root) else {
+                continue;
+            };
+            let Some(relative_str) = relative.to_str() else {
+                continue;
+            };
+            let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
+                continue;
+            };
+            discovered.push(validated.as_str().to_owned());
+            pending.push(entry_path);
+        }
+    }
+    discovered.sort_unstable();
+    discovered
+}
+
+/// Returns true when `entry` is an indexable regular non-symlink `.nom` file within relative-path bounds.
+fn is_indexable_nom_candidate(
+    vault_root: &Path,
+    entry: &fs::DirEntry,
+    entry_path: &Path,
+) -> Result<bool, CoreError> {
+    let Ok(relative) = entry_path.strip_prefix(vault_root) else {
+        return Ok(false);
+    };
+    let Some(relative_str) = relative.to_str() else {
+        return Ok(false);
+    };
+    if RelativeNomPath::parse(relative_str).is_err() {
+        return Ok(false);
+    }
+    let metadata = match entry.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    Ok(!is_symlink_or_reparse_point(&metadata) && metadata.file_type().is_file())
 }
 
 /// Maps parent-directory containment errors from `ops` into folder-specific errors.
@@ -872,6 +1281,38 @@ fn map_folder_parent_error(error: CoreError) -> CoreError {
         CoreError::InvalidRelativeVaultPath => CoreError::InvalidRelativeFolderPath,
         other => other,
     }
+}
+
+/// Returns [`MAX_RAW_TEXT_FILE_BYTES`] converted safely into `usize`.
+fn max_raw_text_file_bytes() -> usize {
+    usize::try_from(MAX_RAW_TEXT_FILE_BYTES).unwrap_or(2 * 1024 * 1024)
+}
+
+/// Validates a subdirectory's relative path and queues it while enforcing `max_folders`.
+fn queue_bounded_subdir(
+    vault_root: &Path,
+    entry_path: PathBuf,
+    max_folders: usize,
+    visited_folders: &mut usize,
+    pending: &mut Vec<PathBuf>,
+) -> Result<(), CoreError> {
+    let Ok(relative) = entry_path.strip_prefix(vault_root) else {
+        return Ok(());
+    };
+    let Some(relative_str) = relative.to_str() else {
+        return Ok(());
+    };
+    if RelativeFolderPath::parse(relative_str).is_err() {
+        return Ok(());
+    }
+    if *visited_folders >= max_folders {
+        return Err(CoreError::VaultFileLimitExceeded {
+            max_files: max_folders,
+        });
+    }
+    *visited_folders += 1;
+    pending.push(entry_path);
+    Ok(())
 }
 
 /// Reads a bounded regular non-symlink `.nom` file from disk enforcing [`MAX_FILE_BYTES`].
@@ -907,48 +1348,104 @@ fn record_discovered_folder(
     Ok(())
 }
 
-/// Scans one directory for any non-hidden `.nom` file, queueing subdirectories.
-fn scan_dir_for_any_nom(directory: &Path, pending: &mut Vec<PathBuf>) -> Result<bool, CoreError> {
-    for entry_result in fs::read_dir(directory)? {
-        let entry = entry_result?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+/// Scans one verified contained directory for any indexable non-hidden `.nom` file, queueing
+/// bounded subdirectories while skipping vanished or symlink-swapped entries.
+fn scan_dir_for_any_nom(
+    canonical_root: &Path,
+    vault_root: &Path,
+    directory: &Path,
+    max_folders: usize,
+    visited_folders: &mut usize,
+    pending: &mut Vec<PathBuf>,
+) -> Result<bool, CoreError> {
+    if !is_safe_contained_subdirectory(canonical_root, vault_root, directory)? {
+        return Ok(false);
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if directory != vault_root && error.kind() == ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    for entry_result in entries {
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_file_type(file_type) {
             continue;
         }
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if name_str.starts_with('.') {
+        if !is_valid_relative_path_segment(name_str) {
             continue;
         }
+        let entry_path = entry.path();
         if file_type.is_dir() {
-            pending.push(entry.path());
-        } else if file_type.is_file() && strip_nom_extension(name_str).is_some() {
+            queue_bounded_subdir(
+                vault_root,
+                entry_path,
+                max_folders,
+                visited_folders,
+                pending,
+            )?;
+        } else if file_type.is_file()
+            && strip_nom_extension(name_str).is_some()
+            && is_indexable_nom_candidate(vault_root, &entry, &entry_path)?
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Scans one directory for non-hidden child folders, enforcing [`MAX_VAULT_FOLDERS`].
+/// Scans one verified contained directory for non-hidden child folders, enforcing
+/// [`MAX_VAULT_FOLDERS`] and skipping vanished entries.
 fn scan_dir_for_folders(
+    canonical_root: &Path,
     vault_root: &Path,
     directory: &Path,
     pending: &mut Vec<PathBuf>,
     discovered: &mut Vec<String>,
 ) -> Result<(), CoreError> {
-    for entry_result in fs::read_dir(directory)? {
-        let entry = entry_result?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() || !file_type.is_dir() {
+    if !is_safe_contained_subdirectory(canonical_root, vault_root, directory)? {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if directory != vault_root && error.kind() == ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    for entry_result in entries {
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_file_type(file_type) || !file_type.is_dir() {
             continue;
         }
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if name_str.starts_with('.') {
+        if !is_valid_relative_path_segment(name_str) {
             continue;
         }
         record_discovered_folder(vault_root, entry.path(), pending, discovered)?;
@@ -956,8 +1453,10 @@ fn scan_dir_for_folders(
     Ok(())
 }
 
-/// Validates and writes active Core plugin starter `.nom` seeds into an empty `vault_root`.
+/// Validates and writes active Core plugin starter `.nom` seeds into an empty `vault_root`
+/// without traversing symlinked subdirectories or overwriting existing files.
 fn seed_vault_from_core_plugins(
+    canonical_root: &Path,
     vault_root: &Path,
     seeds: &[ActiveCoreVaultSeed],
 ) -> Result<(), CoreError> {
@@ -965,25 +1464,46 @@ fn seed_vault_from_core_plugins(
         let validated_target = RelativeNomPath::parse(&seed.target)?;
         let parsed = parse_nom_base_str(&seed.raw_nom)?;
         let canonical = serialize_nom_base(&parsed)?;
-        let target_path = vault_root.join(validated_target.as_str());
-        if let Some(parent_directory) = target_path.parent() {
-            fs::create_dir_all(parent_directory)?;
-        }
-        write_nom_file_atomically(&target_path, &canonical)?;
+        let target_path = ensure_safe_create_target_with_root(
+            canonical_root,
+            vault_root,
+            validated_target.as_str(),
+        )?;
+        write_bytes_atomically_new(
+            &target_path,
+            "stratomicon-nom-tmp",
+            ".nom",
+            canonical.as_bytes(),
+            false,
+            CoreError::InvalidRelativeNomPath,
+        )?;
     }
     Ok(())
 }
 
-/// Atomically writes UTF-8 `.nom` content via sibling temporary file rename.
-fn write_nom_file_atomically(target_path: &Path, content: &str) -> Result<(), CoreError> {
-    write_utf8_atomically(
-        target_path,
-        "stratomicon-nom-tmp",
-        ".nom",
-        content,
-        true,
-        CoreError::InvalidRelativeNomPath,
-    )
+/// Verifies `expected` against `target_path` using `.nom` or generic vault binary byte bounds.
+fn verify_expected_vault_file_revision(
+    target_path: &Path,
+    target_relative: &str,
+    expected: &Revision,
+) -> Result<(), CoreError> {
+    if has_nom_extension(target_relative) {
+        verify_expected_file_revision(
+            target_path,
+            target_relative,
+            expected,
+            MAX_FILE_BYTES,
+            |length, max_length| CoreError::NomFileTooLarge { length, max_length },
+        )
+    } else {
+        verify_expected_file_revision(
+            target_path,
+            target_relative,
+            expected,
+            MAX_VAULT_BINARY_BYTES,
+            |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1024,5 +1544,434 @@ mod tests {
 
         assert_eq!(derive_filename_stem_from_title("Console"), "Console");
         assert_eq!(derive_filename_stem_from_title("COM0"), "COM0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_vault_directories_rejects_symlinked_internal_and_plugins_directories() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-ensure-vault-dirs-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let outside = root.join("outside");
+        let vault_with_symlink_internal = root.join("vault-symlink-internal");
+        let vault_with_symlink_plugins = root.join("vault-symlink-plugins");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::create_dir_all(&vault_with_symlink_internal).expect("create vault 1");
+        fs::create_dir_all(vault_with_symlink_plugins.join(INTERNAL_METADATA_DIRECTORY))
+            .expect("create vault 2 internal dir");
+
+        symlink(
+            &outside,
+            vault_with_symlink_internal.join(INTERNAL_METADATA_DIRECTORY),
+        )
+        .expect("symlink .stratomicon");
+        symlink(
+            &outside,
+            vault_with_symlink_plugins
+                .join(INTERNAL_METADATA_DIRECTORY)
+                .join(EXTERNAL_PLUGINS_SUBDIRECTORY),
+        )
+        .expect("symlink .stratomicon/plugins");
+
+        assert!(
+            matches!(
+                ensure_vault_directories(&vault_with_symlink_internal),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "ensure_vault_directories must reject symlinked .stratomicon"
+        );
+        assert!(
+            !outside.join(EXTERNAL_PLUGINS_SUBDIRECTORY).exists(),
+            "ensure_vault_directories must not create plugins inside symlinked target"
+        );
+        assert!(
+            matches!(
+                ensure_vault_directories(&vault_with_symlink_plugins),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "ensure_vault_directories must reject symlinked .stratomicon/plugins"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_files_scoped_rejects_intermediate_symlink_and_avoids_oracle() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-discover-scoped-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let vault_dir = workspace.join("vault");
+        let outside_dir = workspace.join("outside");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(outside_dir.join("present_dir")).expect("create outside subdir");
+
+        let store =
+            FileStore::open(vault_dir.to_str().expect("utf8 path"), &[]).expect("open file store");
+        fs::write(
+            vault_dir
+                .join(INTERNAL_METADATA_DIRECTORY)
+                .join(EXTERNAL_PLUGINS_SUBDIRECTORY)
+                .join("secret.txt"),
+            "hidden",
+        )
+        .expect("write internal secret");
+        symlink(
+            vault_dir.join(INTERNAL_METADATA_DIRECTORY),
+            vault_dir.join("alias"),
+        )
+        .expect("symlink internal dir");
+        symlink(&outside_dir, vault_dir.join("escape_dir")).expect("symlink outside dir");
+
+        let empty_metadata = HashMap::new();
+        assert!(matches!(
+            store.discover_files_scoped(Some("alias/plugins"), true, &empty_metadata),
+            Err(CoreError::InvalidRelativeFolderPath)
+        ));
+        assert!(matches!(
+            store.discover_files_scoped(Some("escape_dir/missing_dir"), true, &empty_metadata),
+            Err(CoreError::InvalidRelativeFolderPath)
+        ));
+        assert!(matches!(
+            store.discover_files_scoped(Some("escape_dir/present_dir"), true, &empty_metadata),
+            Err(CoreError::InvalidRelativeFolderPath)
+        ));
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_vault_from_core_plugins_rejects_symlinked_seed_subdirectory() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-seed-symlink-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let vault_dir = workspace.join("vault");
+        let outside_dir = workspace.join("outside");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let victim = outside_dir.join("Core architecture.nom");
+        fs::write(&victim, "original outside content").expect("write victim");
+        symlink(&outside_dir, vault_dir.join("projects")).expect("symlink projects dir");
+
+        let seed = ActiveCoreVaultSeed {
+            plugin_id: "app-docs".to_owned(),
+            raw_nom: "NOM 1.0.0\n\ndocument 4sEeD00001 2026-12-06T12:00:00Z {\n}\n".to_owned(),
+            source: "seeds/core-architecture.nom".to_owned(),
+            target: "projects/Core architecture.nom".to_owned(),
+        };
+        let result = FileStore::open(vault_dir.to_str().expect("utf8 path"), &[seed]);
+        assert!(
+            matches!(result, Err(CoreError::InvalidRelativeVaultPath)),
+            "seeding through symlinked subdirectory must fail with InvalidRelativeVaultPath"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read untouched victim"),
+            "original outside content"
+        );
+
+        let root_link_vault = workspace.join("vault-root-link");
+        fs::create_dir_all(&root_link_vault).expect("create root link vault");
+        symlink(&victim, root_link_vault.join("Welcome.nom")).expect("symlink root seed file");
+        let root_seed = ActiveCoreVaultSeed {
+            plugin_id: "app-docs".to_owned(),
+            raw_nom: "NOM 1.0.0\n\ndocument 4sEeD00002 2026-12-06T12:00:00Z {\n}\n".to_owned(),
+            source: "seeds/welcome.nom".to_owned(),
+            target: "Welcome.nom".to_owned(),
+        };
+        let root_result =
+            FileStore::open(root_link_vault.to_str().expect("utf8 path"), &[root_seed]);
+        assert!(
+            matches!(root_result, Err(CoreError::InvalidRelativeVaultPath)),
+            "seeding onto root symlink target must fail with InvalidRelativeVaultPath"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read untouched victim after root link"),
+            "original outside content"
+        );
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_vault_folders_skips_posix_backslashes_and_outer_whitespace() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let vault_dir = std::env::temp_dir().join(format!(
+            "stratomicon-folder-discovery-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(vault_dir.join("valid")).expect("create valid dir");
+        fs::create_dir_all(vault_dir.join(" spaced ")).expect("create spaced dir");
+        fs::create_dir_all(vault_dir.join("a\\b")).expect("create backslash dir");
+
+        let canonical_root = fs::canonicalize(&vault_dir).expect("canonicalize vault dir");
+        let discovered =
+            discover_vault_folders(&canonical_root, &vault_dir).expect("discover folders");
+        assert_eq!(discovered, vec!["valid".to_owned()]);
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_and_nom_presence_walkers_reject_symlink_swapped_directories() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-filestore-swap-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let vault_root = workspace.join("vault");
+        let outside_dir = workspace.join("outside");
+        fs::create_dir_all(&vault_root).expect("create vault root");
+        fs::create_dir_all(outside_dir.join("secret_sub")).expect("create outside subdir");
+        fs::write(outside_dir.join("secret.nom"), "NOM 1.0.0\n").expect("write outside nom");
+        let swapped = vault_root.join("swapped");
+        symlink(&outside_dir, &swapped).expect("symlink outside dir");
+
+        let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
+        let mut nom_pending = Vec::new();
+        let mut visited_folders: usize = 0;
+        assert!(
+            !scan_dir_for_any_nom(
+                &canonical_root,
+                &vault_root,
+                &swapped,
+                MAX_VAULT_FOLDERS,
+                &mut visited_folders,
+                &mut nom_pending,
+            )
+            .expect("scan swapped nom dir"),
+            "scan_dir_for_any_nom must reject symlink-swapped subdirectory"
+        );
+        assert!(
+            nom_pending.is_empty(),
+            "symlink-swapped nom dir must not queue pending dirs: {nom_pending:?}"
+        );
+
+        let mut folder_pending = Vec::new();
+        let mut folders = Vec::new();
+        scan_dir_for_folders(
+            &canonical_root,
+            &vault_root,
+            &swapped,
+            &mut folder_pending,
+            &mut folders,
+        )
+        .expect("scan swapped folder dir");
+        assert!(
+            folders.is_empty(),
+            "scan_dir_for_folders must not disclose symlink-swapped subdirs: {folders:?}"
+        );
+        assert!(
+            folder_pending.is_empty(),
+            "symlink-swapped folder dir must not queue pending dirs: {folder_pending:?}"
+        );
+
+        let best_effort_folders = discover_vault_folders_best_effort(&canonical_root, &vault_root);
+        assert!(
+            best_effort_folders.is_empty(),
+            "discover_vault_folders_best_effort must not disclose symlinked subdirs: {best_effort_folders:?}"
+        );
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn folder_and_nom_walkers_skip_vanished_subdirectories() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let vault_root = std::env::temp_dir().join(format!(
+            "stratomicon-filestore-vanished-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&vault_root).expect("create vault root");
+        let vanished_subdir = vault_root.join("deleted_concurrently");
+
+        let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
+        let mut pending = Vec::new();
+        let mut folders = Vec::new();
+        let folder_result = scan_dir_for_folders(
+            &canonical_root,
+            &vault_root,
+            &vanished_subdir,
+            &mut pending,
+            &mut folders,
+        );
+        assert!(
+            folder_result.is_ok(),
+            "scan_dir_for_folders must skip vanished subdir, got {folder_result:?}"
+        );
+
+        let mut visited_folders: usize = 0;
+        let nom_result = scan_dir_for_any_nom(
+            &canonical_root,
+            &vault_root,
+            &vanished_subdir,
+            MAX_VAULT_FOLDERS,
+            &mut visited_folders,
+            &mut pending,
+        );
+        assert!(
+            matches!(nom_result, Ok(false)),
+            "scan_dir_for_any_nom must skip vanished subdir, got {nom_result:?}"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn directory_has_nom_files_skips_paths_beyond_max_relative_bytes_and_preserves_seeding() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let vault_root = std::env::temp_dir().join(format!(
+            "stratomicon-deep-nom-seed-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let mut deep_path = vault_root.clone();
+        // 55 segments of 20 ASCII chars = 1154 bytes (> MAX_RELATIVE_PATH_BYTES = 1024).
+        for index in 0..55_usize {
+            deep_path.push(format!("folder_{index:013}"));
+        }
+        fs::create_dir_all(&deep_path).expect("create deep unindexable folder");
+        fs::write(deep_path.join("unreachable.nom"), "NOM 1.0.0\n").expect("write deep nom");
+
+        let seed = ActiveCoreVaultSeed {
+            plugin_id: "app-docs".to_owned(),
+            raw_nom: "NOM 1.0.0\n\ndocument 4sEeD00001 2026-12-06T12:00:00Z {\n}\n".to_owned(),
+            source: "seeds/welcome.nom".to_owned(),
+            target: "Welcome.nom".to_owned(),
+        };
+        let store = FileStore::open(vault_root.to_str().expect("utf8 path"), &[seed])
+            .expect("open file store");
+        let files = store
+            .discover_files(&HashMap::new())
+            .expect("discover files");
+        assert!(
+            vault_root.join("Welcome.nom").exists(),
+            "unindexable deep .nom beyond MAX_RELATIVE_PATH_BYTES must not suppress vault seeding"
+        );
+        assert_eq!(files.len(), 1);
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn directory_has_nom_files_bounded_enforces_exact_folder_limit_and_nom_path_limit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let vault_root = std::env::temp_dir().join(format!(
+            "stratomicon-nom-folder-limit-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(vault_root.join("one")).expect("create one");
+        fs::create_dir_all(vault_root.join("two")).expect("create two");
+        let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
+
+        assert!(
+            !directory_has_nom_files_bounded(&canonical_root, &vault_root, 2)
+                .expect("exact N=2 folders without .nom must return Ok(false)")
+        );
+
+        fs::create_dir_all(vault_root.join("three")).expect("create three");
+        let overflow = directory_has_nom_files_bounded(&canonical_root, &vault_root, 2);
+        assert!(
+            matches!(
+                overflow,
+                Err(CoreError::VaultFileLimitExceeded { max_files: 2 })
+            ),
+            "N+1 folders must trigger VaultFileLimitExceeded, got {overflow:?}"
+        );
+
+        // Folder just under 1024 bytes containing a .nom file whose full relative path exceeds 1024 bytes.
+        let boundary_vault = std::env::temp_dir().join(format!(
+            "stratomicon-nom-boundary-limit-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let mut boundary_dir = boundary_vault.clone();
+        // 50 segments of 19 chars + 49 slashes = 999 bytes (valid RelativeFolderPath <= 1024).
+        for index in 0..50_usize {
+            boundary_dir.push(format!("segment_{index:011}"));
+        }
+        fs::create_dir_all(&boundary_dir).expect("create 999-byte boundary dir");
+        // 999 + 1 ('/') + 26 = 1026 bytes (> MAX_RELATIVE_PATH_BYTES = 1024).
+        fs::write(
+            boundary_dir.join("exceeds_path_limit_123.nom"),
+            "NOM 1.0.0\n",
+        )
+        .expect("write 1026-byte nom file");
+        let canonical_boundary =
+            fs::canonicalize(&boundary_vault).expect("canonicalize boundary vault");
+        assert!(
+            !directory_has_nom_files(&canonical_boundary, &boundary_vault)
+                .expect("scan boundary vault"),
+            ".nom file exceeding MAX_RELATIVE_PATH_BYTES inside a valid folder must be ignored"
+        );
+
+        let _ = fs::remove_dir_all(&boundary_vault);
+        let _ = fs::remove_dir_all(&vault_root);
     }
 }

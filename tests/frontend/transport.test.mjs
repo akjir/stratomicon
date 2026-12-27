@@ -1449,7 +1449,6 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
 test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, console logs, and direct Tauri leaks", () => {
     const frontendDirectory = path.join(REPOSITORY_ROOT, "frontend");
     const appBaseDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-docs", "ui");
-    const mermaidDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "mermaid", "ui");
     /** @param {string} directory @param {string} [prefix] @returns {Array<string>} */
     const collectJsFilesRecursive = (directory, prefix = "") => {
         /** @type {Array<string>} */
@@ -1467,10 +1466,6 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     const frontendJavascriptFiles = collectJsFilesRecursive(frontendDirectory);
     const appBaseFiles = fs
         .readdirSync(appBaseDirectory)
-        .filter((fileName) => fileName.endsWith(".js"))
-        .sort();
-    const mermaidFiles = fs
-        .readdirSync(mermaidDirectory)
         .filter((fileName) => fileName.endsWith(".js"))
         .sort();
 
@@ -1521,11 +1516,6 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             allowTauri: false,
             label: `plugins/core/app-images/ui/${fileName}`,
             path: path.join(appImagesDirectory, fileName),
-        })),
-        ...mermaidFiles.map((fileName) => ({
-            allowTauri: false,
-            label: `plugins/core/mermaid/ui/${fileName}`,
-            path: path.join(mermaidDirectory, fileName),
         })),
         {
             allowTauri: false,

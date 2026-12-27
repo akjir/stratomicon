@@ -7,7 +7,7 @@
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
-const ICON_DEFINITIONS = new Map([
+export const ICON_DEFINITIONS = new Map([
     [
         "archive",
         [

@@ -3,8 +3,6 @@
 
 //! Single-pass physical line lexer and argument token scanners for `NOM Base 1.0.0`.
 
-use std::str::CharIndices;
-
 use crate::nom_base::model::{
     self, ArgumentToken, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_ARGS_PER_STMT,
     MAX_IDENTIFIER_LENGTH, MAX_TOKEN_BYTES,
@@ -58,14 +56,14 @@ struct QuotedStringScanner<'a> {
     chunk_start: usize,
     content_start: usize,
     decoded: Option<String>,
-    line: &'a str,
+    line: &'a [u8],
     line_number: usize,
     start: usize,
 }
 
 impl<'a> QuotedStringScanner<'a> {
     /// Creates a new scanner positioned immediately after the opening `"`.
-    const fn new(line: &'a str, start: usize, line_number: usize) -> Self {
+    const fn new(line: &'a [u8], start: usize, line_number: usize) -> Self {
         Self {
             chunk_start: start + 1,
             content_start: start + 1,
@@ -77,10 +75,8 @@ impl<'a> QuotedStringScanner<'a> {
     }
 
     /// Rejects quoted tokens whose raw byte width exceeds `MAX_TOKEN_BYTES`.
-    fn check_token_limit(&self, absolute_index: usize, scalar: char) -> Result<(), NomBaseError> {
-        let token_bytes = absolute_index
-            .saturating_sub(self.start)
-            .saturating_add(scalar.len_utf8());
+    fn check_token_bytes(&self, index: usize, width: usize) -> Result<(), NomBaseError> {
+        let token_bytes = index.saturating_sub(self.start).saturating_add(width);
         if token_bytes > MAX_TOKEN_BYTES {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::LimitExceeded,
@@ -91,27 +87,26 @@ impl<'a> QuotedStringScanner<'a> {
         Ok(())
     }
 
-    /// Flushes the clean prefix preceding `\`, decodes one escape, and advances `chunk_start`.
-    fn consume_escape(
-        &mut self,
-        backslash_index: usize,
-        characters: &mut CharIndices<'_>,
-    ) -> Result<(), NomBaseError> {
-        let Some((escaped_relative, escaped)) = characters.next() else {
+    /// Flushes the clean prefix preceding `\`, decodes one escape, and returns the next byte index.
+    fn consume_escape(&mut self, backslash_index: usize) -> Result<usize, NomBaseError> {
+        let escaped_index = backslash_index + 1;
+        if escaped_index >= self.line.len() {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::UnterminatedString,
                 self.line_number,
                 self.line.len() + 1,
             ));
-        };
-        let escaped_index = self.content_start + escaped_relative;
-        self.check_token_limit(escaped_index, escaped)?;
+        }
+        self.check_token_bytes(escaped_index, 1)?;
+        let (escaped, width) = decode_utf8_scalar(self.line, escaped_index, self.line_number)?;
+        self.check_token_bytes(escaped_index, width)?;
         let mapped = decode_escape_character(
             escaped,
             self.line_number,
             backslash_index + 1,
             escaped_index + 1,
         )?;
+        let clean_prefix = self.validated_slice(self.chunk_start, backslash_index)?;
         let buffer = self.decoded.get_or_insert_with(|| {
             let prefix_length = backslash_index.saturating_sub(self.content_start);
             let capacity = prefix_length
@@ -119,12 +114,11 @@ impl<'a> QuotedStringScanner<'a> {
                 .min(MAX_TOKEN_BYTES);
             String::with_capacity(capacity)
         });
-        if let Some(clean_prefix) = self.line.get(self.chunk_start..backslash_index) {
-            buffer.push_str(clean_prefix);
-        }
+        buffer.push_str(clean_prefix);
         buffer.push(mapped);
-        self.chunk_start = escaped_index + escaped.len_utf8();
-        Ok(())
+        let next_index = escaped_index + width;
+        self.chunk_start = next_index;
+        Ok(next_index)
     }
 
     /// Validates the byte following closing `"` and emits the decoded string in one allocation
@@ -133,7 +127,6 @@ impl<'a> QuotedStringScanner<'a> {
         let after_quote = quote_index + 1;
         if self
             .line
-            .as_bytes()
             .get(after_quote)
             .is_some_and(|&next_byte| !matches!(next_byte, b' ' | b'\t' | b'#'))
         {
@@ -144,20 +137,32 @@ impl<'a> QuotedStringScanner<'a> {
             ));
         }
 
+        let tail_start = if self.decoded.is_some() {
+            self.chunk_start
+        } else {
+            self.content_start
+        };
+        let tail = self.validated_slice(tail_start, quote_index)?;
         let value = match self.decoded {
             Some(mut buffer) => {
-                if let Some(tail) = self.line.get(self.chunk_start..quote_index) {
-                    buffer.push_str(tail);
-                }
+                buffer.push_str(tail);
                 buffer
             }
-            None => self
-                .line
-                .get(self.content_start..quote_index)
-                .unwrap_or_default()
-                .to_owned(),
+            None => tail.to_owned(),
         };
         Ok((value, after_quote))
+    }
+
+    /// Borrows a previously UTF-8-validated slice inside `self.line` without unsafe code.
+    fn validated_slice(&self, start: usize, end: usize) -> Result<&'a str, NomBaseError> {
+        let raw = self.line.get(start..end).unwrap_or_default();
+        std::str::from_utf8(raw).map_err(|utf8_error| {
+            NomBaseError::new(
+                NomBaseErrorCode::UnexpectedToken,
+                self.line_number,
+                start + utf8_error.valid_up_to() + 1,
+            )
+        })
     }
 }
 
@@ -173,12 +178,11 @@ enum TailStep {
 
 /// Lexes a single physical line (without line terminator) into a [`ParsedLine`].
 pub(super) fn lex_physical_line(
-    line: &str,
+    line: &[u8],
     line_number: usize,
 ) -> Result<ParsedLine, NomBaseError> {
-    let bytes = line.as_bytes();
-    let index = skip_horizontal_whitespace(bytes, 0);
-    let Some(&first_byte) = bytes.get(index) else {
+    let index = skip_horizontal_whitespace(line, 0);
+    let Some(&first_byte) = line.get(index) else {
         return Ok(ParsedLine::Empty);
     };
 
@@ -187,7 +191,7 @@ pub(super) fn lex_physical_line(
     }
 
     let (directive, after_directive) = scan_directive_name(line, index, line_number)?;
-    if bytes.get(after_directive) == Some(&b'{') {
+    if line.get(after_directive) == Some(&b'{') {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidBlockHeader,
             line_number,
@@ -213,22 +217,6 @@ pub(super) fn lex_physical_line(
     }
 }
 
-/// Computes 1-based `(line, column)` for a byte offset inside a partially valid UTF-8 buffer.
-pub(super) fn line_column_at_byte(bytes: &[u8], offset: usize) -> (usize, usize) {
-    let prefix = bytes.get(..offset.min(bytes.len())).unwrap_or_default();
-    let mut line: usize = 1;
-    let mut column: usize = 1;
-    for &byte in prefix {
-        if byte == b'\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
-}
-
 /// Parses an unquoted strict 20-byte `NOM-TYPE-001` UTC timestamp argument.
 pub(super) fn parse_timestamp_argument(
     argument: &SpannedArgument,
@@ -245,20 +233,30 @@ pub(super) fn parse_timestamp_argument(
         .ok_or_else(|| NomBaseError::new(NomBaseErrorCode::InvalidTimestamp, line, argument.column))
 }
 
-/// Extracts the current physical line ending at `\n`, `\r\n`, or `EOF`, leaving standalone `\r` for lexing.
-pub(super) fn slice_physical_line(input: &str, start: usize) -> (&str, usize, bool) {
-    let bytes = input.as_bytes();
+/// Extracts raw bytes for the current physical line ending at `\n`, `\r\n`, or `EOF`, leaving
+/// standalone `\r` inside the slice for lexing.
+pub(super) fn slice_physical_line_bytes(bytes: &[u8], start: usize) -> (&[u8], usize, bool) {
     let mut index = start;
-    while let Some(&byte) = bytes.get(index) {
+    let (line_end, next_cursor, ended_with_newline) = loop {
+        let Some(&byte) = bytes.get(index) else {
+            break (bytes.len(), bytes.len(), false);
+        };
         if byte == b'\n' {
-            return (input.get(start..index).unwrap_or_default(), index + 1, true);
+            break (index, index + 1, true);
         }
         if byte == b'\r' {
-            return finish_carriage_return_line(input, bytes, start, index);
+            if bytes.get(index + 1) == Some(&b'\n') {
+                break (index, index + 2, true);
+            }
+            break (index + 1, index + 1, false);
         }
         index += 1;
-    }
-    (input.get(start..).unwrap_or_default(), bytes.len(), false)
+    };
+    (
+        bytes.get(start..line_end).unwrap_or_default(),
+        next_cursor,
+        ended_with_newline,
+    )
 }
 
 /// Splits parsed [`SpannedArgument`] items into parallel argument tokens and 1-based source spans.
@@ -329,6 +327,18 @@ pub(super) fn take_entity_id_argument(
     Ok(raw)
 }
 
+/// Borrows a previously ASCII-validated byte range inside `line` as `&str` without unsafe code.
+fn ascii_slice(
+    line: &[u8],
+    start: usize,
+    end: usize,
+    line_number: usize,
+) -> Result<&str, NomBaseError> {
+    let raw = line.get(start..end).unwrap_or_default();
+    std::str::from_utf8(raw)
+        .map_err(|_| NomBaseError::new(NomBaseErrorCode::UnexpectedToken, line_number, start + 1))
+}
+
 /// Classifies one byte while scanning a `BareWord` token.
 fn classify_bare_word_byte(
     byte: u8,
@@ -357,7 +367,7 @@ fn classify_bare_word_byte(
 
 /// Handles non-directive leading bytes (`#`, `}`, `{`, `"`, standalone CR, or non-ASCII/control).
 fn classify_leading_line_token(
-    line: &str,
+    line: &[u8],
     first_byte: u8,
     index: usize,
     line_number: usize,
@@ -414,30 +424,48 @@ fn decode_escape_character(
     }
 }
 
-/// Splits a `\r\n` physical line cleanly or exposes a standalone `\r` to the lexer for rejection.
-fn finish_carriage_return_line<'a>(
-    input: &'a str,
+/// Decodes one UTF-8 scalar starting at `index` in `bytes`, failing with `UnexpectedToken` at
+/// `(line_number, index + 1)` on ill-formed UTF-8 (`NOM-LEX-001`).
+fn decode_utf8_scalar(
     bytes: &[u8],
-    start: usize,
-    carriage_index: usize,
-) -> (&'a str, usize, bool) {
-    if bytes.get(carriage_index + 1) == Some(&b'\n') {
-        return (
-            input.get(start..carriage_index).unwrap_or_default(),
-            carriage_index + 2,
-            true,
-        );
+    index: usize,
+    line_number: usize,
+) -> Result<(char, usize), NomBaseError> {
+    let &first_byte = bytes.get(index).ok_or_else(|| {
+        NomBaseError::new(NomBaseErrorCode::UnexpectedToken, line_number, index + 1)
+    })?;
+    if first_byte < 0x80 {
+        return Ok((char::from(first_byte), 1));
     }
-    (
-        input.get(start..=carriage_index).unwrap_or_default(),
-        carriage_index + 1,
-        false,
-    )
+    let width = match first_byte {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::UnexpectedToken,
+                line_number,
+                index + 1,
+            ));
+        }
+    };
+    let slice = bytes
+        .get(index..index.saturating_add(width))
+        .ok_or_else(|| {
+            NomBaseError::new(NomBaseErrorCode::UnexpectedToken, line_number, index + 1)
+        })?;
+    let text = std::str::from_utf8(slice).map_err(|_| {
+        NomBaseError::new(NomBaseErrorCode::UnexpectedToken, line_number, index + 1)
+    })?;
+    let scalar = text.chars().next().ok_or_else(|| {
+        NomBaseError::new(NomBaseErrorCode::UnexpectedToken, line_number, index + 1)
+    })?;
+    Ok((scalar, width))
 }
 
 /// Scans one `BareWord` argument, enforcing `MAX_ARGS_PER_STMT`, and pushes it onto `arguments`.
 fn push_bare_argument(
-    line: &str,
+    line: &[u8],
     index: usize,
     line_number: usize,
     arguments: &mut Vec<SpannedArgument>,
@@ -459,7 +487,7 @@ fn push_bare_argument(
 
 /// Scans one `QuotedString` argument, enforcing separation and `MAX_ARGS_PER_STMT`.
 fn push_quoted_argument(
-    line: &str,
+    line: &[u8],
     index: usize,
     before_whitespace: usize,
     line_number: usize,
@@ -489,13 +517,12 @@ fn push_quoted_argument(
 
 /// Scans one `BareWord` token, validating `MAX_TOKEN_BYTES` and forbidden attached quotes or controls.
 fn scan_bare_word(
-    line: &str,
+    line: &[u8],
     start: usize,
     line_number: usize,
 ) -> Result<(String, usize), NomBaseError> {
-    let bytes = line.as_bytes();
     let mut index = start;
-    while let Some(&byte) = bytes.get(index) {
+    while let Some(&byte) = line.get(index) {
         if matches!(
             classify_bare_word_byte(byte, line_number, index + 1)?,
             BareWordStep::Stop
@@ -511,18 +538,18 @@ fn scan_bare_word(
             ));
         }
     }
-    Ok((line.get(start..index).unwrap_or_default().to_owned(), index))
+    let word = ascii_slice(line, start, index, line_number)?;
+    Ok((word.to_owned(), index))
 }
 
 /// Scans and validates the leading `<directive_name>` token of a statement line.
 fn scan_directive_name(
-    line: &str,
+    line: &[u8],
     start: usize,
     line_number: usize,
 ) -> Result<(String, usize), NomBaseError> {
-    let bytes = line.as_bytes();
     let mut index = start;
-    while let Some(&byte) = bytes.get(index) {
+    while let Some(&byte) = line.get(index) {
         if matches!(byte, b' ' | b'\t' | b'#' | b'{') {
             break;
         }
@@ -534,16 +561,16 @@ fn scan_directive_name(
             ));
         }
         index += 1;
+        if index - start > MAX_IDENTIFIER_LENGTH {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::LimitExceeded,
+                line_number,
+                start + 1,
+            ));
+        }
     }
 
-    let word = line.get(start..index).unwrap_or_default();
-    if word.len() > MAX_IDENTIFIER_LENGTH {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::LimitExceeded,
-            line_number,
-            start + 1,
-        ));
-    }
+    let word = ascii_slice(line, start, index, line_number)?;
     if !nom_id::is_valid_directive_name(word) {
         return Err(NomBaseError::new(
             NomBaseErrorCode::InvalidDirectiveName,
@@ -556,36 +583,51 @@ fn scan_directive_name(
 
 /// Scans one double-quoted string `"..."`, decoding exact 5 escapes and enforcing `NOM-LEX-001`.
 fn scan_quoted_string(
-    line: &str,
+    line: &[u8],
     start: usize,
     line_number: usize,
 ) -> Result<(String, usize), NomBaseError> {
-    let content_start = start + 1;
     let mut scanner = QuotedStringScanner::new(line, start, line_number);
-    let mut characters = line.get(content_start..).unwrap_or_default().char_indices();
+    let mut index = start + 1;
 
-    while let Some((relative_index, scalar)) = characters.next() {
-        let absolute_index = content_start + relative_index;
-        scanner.check_token_limit(absolute_index, scalar)?;
-        match scalar {
-            '"' => return scanner.finish(absolute_index),
-            '\\' => scanner.consume_escape(absolute_index, &mut characters)?,
-            '\r' | '\n' => {
-                return Err(NomBaseError::new(
-                    NomBaseErrorCode::UnterminatedString,
-                    line_number,
-                    absolute_index + 1,
-                ));
+    while let Some(&byte) = line.get(index) {
+        scanner.check_token_bytes(index, 1)?;
+        if byte < 0x80 {
+            match byte {
+                b'"' => return scanner.finish(index),
+                b'\\' => {
+                    index = scanner.consume_escape(index)?;
+                }
+                b'\r' | b'\n' => {
+                    return Err(NomBaseError::new(
+                        NomBaseErrorCode::UnterminatedString,
+                        line_number,
+                        index + 1,
+                    ));
+                }
+                other if model::is_forbidden_nom_scalar(char::from(other)) => {
+                    return Err(NomBaseError::new(
+                        NomBaseErrorCode::UnexpectedToken,
+                        line_number,
+                        index + 1,
+                    ));
+                }
+                _ => {
+                    index += 1;
+                }
             }
-            other if model::is_forbidden_nom_scalar(other) => {
-                return Err(NomBaseError::new(
-                    NomBaseErrorCode::UnexpectedToken,
-                    line_number,
-                    absolute_index + 1,
-                ));
-            }
-            _ => {}
+            continue;
         }
+        let (scalar, width) = decode_utf8_scalar(line, index, line_number)?;
+        scanner.check_token_bytes(index, width)?;
+        if model::is_forbidden_nom_scalar(scalar) {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::UnexpectedToken,
+                line_number,
+                index + 1,
+            ));
+        }
+        index += width;
     }
 
     Err(NomBaseError::new(
@@ -597,18 +639,17 @@ fn scan_quoted_string(
 
 /// Scans argument tokens after `<directive_name>` up to optional `{`, `#`, or end of line.
 fn scan_statement_tail(
-    line: &str,
+    line: &[u8],
     start: usize,
     line_number: usize,
 ) -> Result<(Vec<SpannedArgument>, bool), NomBaseError> {
-    let bytes = line.as_bytes();
     let mut index = start;
     let mut arguments = Vec::new();
 
-    while index < bytes.len() {
+    while index < line.len() {
         let before_whitespace = index;
-        index = skip_horizontal_whitespace(bytes, index);
-        let Some(&byte) = bytes.get(index) else {
+        index = skip_horizontal_whitespace(line, index);
+        let Some(&byte) = line.get(index) else {
             break;
         };
         match scan_tail_token(
@@ -630,7 +671,7 @@ fn scan_statement_tail(
 
 /// Dispatches one statement-tail byte into an argument token, opening `{`, comment, or error.
 fn scan_tail_token(
-    line: &str,
+    line: &[u8],
     byte: u8,
     index: usize,
     before_whitespace: usize,
@@ -680,31 +721,44 @@ fn skip_horizontal_whitespace(bytes: &[u8], mut index: usize) -> usize {
 
 /// Validates every scalar inside a `#` comment against `NOM-LEX-001` and standalone `CR`.
 fn validate_comment_tail(
-    line: &str,
+    line: &[u8],
     hash_index: usize,
     line_number: usize,
 ) -> Result<(), NomBaseError> {
-    for (relative_index, scalar) in line.get(hash_index..).unwrap_or_default().char_indices() {
-        if scalar == '\r' || model::is_forbidden_nom_scalar(scalar) {
+    let mut index = hash_index;
+    while let Some(&byte) = line.get(index) {
+        if byte < 0x80 {
+            if byte == b'\r' || model::is_forbidden_nom_scalar(char::from(byte)) {
+                return Err(NomBaseError::new(
+                    NomBaseErrorCode::UnexpectedToken,
+                    line_number,
+                    index + 1,
+                ));
+            }
+            index += 1;
+            continue;
+        }
+        let (scalar, width) = decode_utf8_scalar(line, index, line_number)?;
+        if model::is_forbidden_nom_scalar(scalar) {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::UnexpectedToken,
                 line_number,
-                hash_index + relative_index + 1,
+                index + 1,
             ));
         }
+        index += width;
     }
     Ok(())
 }
 
 /// Validates that only horizontal whitespace and an optional `#` comment follow `{` or `}`.
 fn validate_trailing_whitespace_and_comment(
-    line: &str,
+    line: &[u8],
     start: usize,
     line_number: usize,
 ) -> Result<(), NomBaseError> {
-    let bytes = line.as_bytes();
-    let index = skip_horizontal_whitespace(bytes, start);
-    let Some(&byte) = bytes.get(index) else {
+    let index = skip_horizontal_whitespace(line, start);
+    let Some(&byte) = line.get(index) else {
         return Ok(());
     };
     if byte == b'#' {

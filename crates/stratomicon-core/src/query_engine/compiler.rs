@@ -13,7 +13,8 @@ use std::fmt::Write as _;
 use rusqlite::types::Value as SqlValue;
 use stratomicon_library::{is_valid_nom_date, NomUtcTimestamp};
 use stratomicon_ruleset::{
-    ArgSlotRule, CompiledRegistry, FieldRule, PrimitiveType, WildcardFieldRule,
+    ArgSlotRule, BlockRule, BlocksMode, CompiledRegistry, FieldRule, PrimitiveType, TargetSelector,
+    WildcardFieldRule,
 };
 
 use crate::error::CoreError;
@@ -315,7 +316,7 @@ fn append_contains_condition(
             "Operator `contains` requires a string value.",
         ));
     };
-    if case_sensitive == Some(true) {
+    if is_case_sensitive_identifier_type(resolved_type) || case_sensitive == Some(true) {
         sql.push_str(" AND INSTR(f.value_plain, ?) > 0");
         params.push(SqlValue::Text(needle.clone()));
     } else {
@@ -620,7 +621,7 @@ fn compile_field_filter_group(
             QueryTarget::Entities => {
                 if let Some(block_directive) = primary.block_directive.as_deref() {
                     sql.push_str(
-                        "e.id IN (SELECT f.entity_id FROM block_fields f WHERE f.block_directive = ? AND f.field_name = ?",
+                        "e.id IN (SELECT f.entity_id FROM block_fields f WHERE f.block_directive = ? AND f.field_name = ? AND INSTR(f.block_path, ':') = 0",
                     );
                     params.push(SqlValue::Text(block_directive.to_owned()));
                     params.push(SqlValue::Text(primary.field.clone()));
@@ -747,7 +748,7 @@ fn append_field_subquery_prefix(
             params.push(SqlValue::Text(field_name.to_owned()));
         } else {
             sql.push_str(
-                "SELECT 1 FROM block_fields f WHERE f.entity_id = e.id AND f.field_name = ?",
+                "SELECT 1 FROM block_fields f WHERE f.entity_id = e.id AND f.field_name = ? AND INSTR(f.block_path, ':') = 0",
             );
             params.push(SqlValue::Text(field_name.to_owned()));
             if let Some(block_directive) = target.block_directive {
@@ -989,6 +990,10 @@ fn compile_and_combinator(
     sql: &mut String,
     params: &mut Vec<SqlValue>,
 ) -> Result<(), CoreError> {
+    let local_context = CompileContext {
+        narrowed: narrow_directives_for_and(ctx.narrowed, children),
+        ..ctx
+    };
     let mut consumed = vec![false; children.len()];
     let mut emitted = 0usize;
     sql.push('(');
@@ -1003,9 +1008,9 @@ fn compile_and_combinator(
         if let ValidatedFilter::Field(primary) = child {
             if is_range_field_op(primary.op)
                 && is_single_value_schema_field(
-                    ctx.registry,
-                    ctx.target,
-                    ctx.narrowed,
+                    local_context.registry,
+                    local_context.target,
+                    local_context.narrowed,
                     primary.block_directive.as_deref(),
                     &primary.field,
                 )
@@ -1027,11 +1032,11 @@ fn compile_and_combinator(
                         }
                     }
                 }
-                compile_field_filter_group(ctx, &fused, sql, params)?;
+                compile_field_filter_group(local_context, &fused, sql, params)?;
                 continue;
             }
         }
-        compile_filter(ctx, child, sql, params)?;
+        compile_filter(local_context, child, sql, params)?;
     }
     sql.push(')');
     Ok(())
@@ -1192,10 +1197,10 @@ fn compile_field_sort_term(
             | PrimitiveType::NodeAddress
             | PrimitiveType::Semver,
         ) => ("fs.value_plain", ""),
-        Some(PrimitiveType::String | PrimitiveType::Url | PrimitiveType::AnyScalar) => {
+        Some(PrimitiveType::String | PrimitiveType::Url) => {
             ("fs.value_plain", " COLLATE NOCASE")
         }
-        None => (
+        Some(PrimitiveType::AnyScalar) | None => (
             "CASE WHEN fs.value_num IS NOT NULL THEN fs.value_num WHEN fs.value_bool IS NOT NULL THEN fs.value_bool ELSE fs.value_plain END",
             " COLLATE NOCASE",
         ),
@@ -1213,7 +1218,7 @@ fn compile_field_sort_term(
             if let Some(directive) = block_directive {
                 let _ = write!(
                     sql,
-                    "(SELECT {value_expr} FROM block_fields fs WHERE fs.entity_id = e.id AND fs.block_directive = ? AND fs.field_name = ? ORDER BY fs.block_path ASC, fs.field_index ASC, fs.arg_index ASC LIMIT 1){collation} {direction} NULLS LAST"
+                    "(SELECT {value_expr} FROM block_fields fs WHERE fs.entity_id = e.id AND fs.block_directive = ? AND fs.field_name = ? AND INSTR(fs.block_path, ':') = 0 ORDER BY fs.block_path ASC, fs.field_index ASC, fs.arg_index ASC LIMIT 1){collation} {direction} NULLS LAST"
                 );
                 params.push(SqlValue::Text(directive.to_owned()));
                 params.push(SqlValue::Text(field_name.to_owned()));
@@ -1225,6 +1230,16 @@ fn compile_field_sort_term(
                 params.push(SqlValue::Text(field_name.to_owned()));
             }
         }
+    }
+}
+
+/// Returns `Some(primitive_type)` iff an iterator yields at least one type and every yielded type equals it.
+fn consensus_type(mut types: impl Iterator<Item = PrimitiveType>) -> Option<PrimitiveType> {
+    let first = types.next()?;
+    if types.all(|other| other == first) {
+        Some(first)
+    } else {
+        None
     }
 }
 
@@ -1301,6 +1316,26 @@ fn has_conjunctive_modified_bound(filter: &ValidatedFilter) -> bool {
     }
 }
 
+/// Returns true when any `blocks closed` [`EntityRule`] permits `block_directive` without an
+/// explicit [`BlockRule`] targeting that entity (`STRAT-RULESET-014`).
+fn has_ungoverned_closed_entity(registry: &CompiledRegistry, block_directive: &str) -> bool {
+    registry.entity_rules().iter().any(|entity_rule| {
+        entity_rule.blocks_mode() == BlocksMode::Closed
+            && entity_rule.allows_block(block_directive)
+            && registry
+                .resolve_block_rule(entity_rule.directive(), block_directive, false)
+                .is_none()
+    })
+}
+
+/// Returns true for case-sensitive Base62 schema identifier types (`EntityId`, `NodeAddress`).
+const fn is_case_sensitive_identifier_type(resolved_type: Option<PrimitiveType>) -> bool {
+    matches!(
+        resolved_type,
+        Some(PrimitiveType::EntityId | PrimitiveType::NodeAddress)
+    )
+}
+
 /// Returns true for ordered range comparison operators eligible for single-field range fusion.
 const fn is_range_field_op(op: FieldFilterOp) -> bool {
     matches!(
@@ -1320,39 +1355,45 @@ fn is_single_value_schema_field(
 ) -> bool {
     let is_single =
         |rule: &FieldRule| rule.max_occurrences() == 1 && rule.argument_arity_bounds().1 == 1;
-    let is_block_field = target == QueryTarget::Blocks || explicit_block_directive.is_some();
-    if is_block_field {
-        let Some(block_dir) = explicit_block_directive.or(narrowed.block_directive) else {
+    if target == QueryTarget::Entities && explicit_block_directive.is_some() {
+        return false;
+    }
+    if target == QueryTarget::Blocks {
+        let Some(block_directive) = explicit_block_directive.or(narrowed.block_directive) else {
             return false;
         };
-        if let Some(entity_dir) = narrowed.entity_directive {
-            return registry
-                .resolve_block_rule(entity_dir, block_dir, true)
+        if let Some(entity_directive) = narrowed.entity_directive {
+            return resolve_effective_block_rule(registry, entity_directive, block_directive)
                 .and_then(|rule| rule.field_by_name(field_name))
                 .is_some_and(is_single);
         }
-        let mut matched_any = false;
+        let mut has_wildcard = false;
         for rule in registry
             .all_block_rules()
             .iter()
-            .filter(|rule| rule.directive() == block_dir)
+            .filter(|rule| rule.directive() == block_directive)
         {
+            if matches!(rule.applies_to(), TargetSelector::Wildcard) {
+                has_wildcard = true;
+            }
             let Some(field_rule) = rule.field_by_name(field_name) else {
                 return false;
             };
             if !is_single(field_rule) {
                 return false;
             }
-            matched_any = true;
         }
-        return matched_any;
+        if !has_wildcard {
+            return false;
+        }
+        return !has_ungoverned_closed_entity(registry, block_directive);
     }
 
-    let Some(entity_dir) = narrowed.entity_directive else {
+    let Some(entity_directive) = narrowed.entity_directive else {
         return false;
     };
     registry
-        .entity_rule(entity_dir)
+        .entity_rule(entity_directive)
         .and_then(|rule| rule.field_by_name(field_name))
         .is_some_and(is_single)
 }
@@ -1368,8 +1409,47 @@ fn folder_prefix_bounds(folder_prefix: &str) -> (String, String) {
     (lower, upper)
 }
 
+/// Merges `outer` narrowings with conjunctive directives found inside `children` of an `And` node,
+/// keeping a directive only when all collected candidates agree.
+fn narrow_directives_for_and<'a>(
+    outer: NarrowedDirectives<'a>,
+    children: &'a [ValidatedFilter],
+) -> NarrowedDirectives<'a> {
+    let mut entity_candidates: Vec<&str> = Vec::new();
+    let mut block_candidates: Vec<&str> = Vec::new();
+    if let Some(directive) = outer.entity_directive {
+        entity_candidates.push(directive);
+    }
+    if let Some(directive) = outer.block_directive {
+        block_candidates.push(directive);
+    }
+    for child in children {
+        collect_conjunctive_directives(child, &mut entity_candidates, &mut block_candidates);
+    }
+    NarrowedDirectives {
+        block_directive: unique_single_str(&block_candidates),
+        entity_directive: unique_single_str(&entity_candidates),
+    }
+}
+
+/// Resolves the active [`BlockRule`] for `(entity_directive, block_directive)`, enforcing
+/// `BlocksMode::Closed` and explicit `allow_block` lists (`STRAT-RULESET-014`).
+fn resolve_effective_block_rule<'a>(
+    registry: &'a CompiledRegistry,
+    entity_directive: &str,
+    block_directive: &str,
+) -> Option<&'a BlockRule> {
+    let entity_rule = registry.entity_rule(entity_directive);
+    let allow_wildcard = entity_rule.is_none_or(|rule| rule.blocks_mode() == BlocksMode::Open);
+    if !allow_wildcard && entity_rule.is_some_and(|rule| !rule.allows_block(block_directive)) {
+        return None;
+    }
+    registry.resolve_block_rule(entity_directive, block_directive, allow_wildcard)
+}
+
 /// Resolves the [`PrimitiveType`] of `(field_name, arg_slot)` from `registry`, returning `None`
-/// for dynamic, unknown, or multi-typed fields so queries degrade gracefully.
+/// for un-narrowed, dynamic, unknown, `AnyScalar`, or multi-typed fields so queries degrade
+/// gracefully.
 fn resolve_field_primitive_type(
     registry: &CompiledRegistry,
     target: QueryTarget,
@@ -1378,78 +1458,86 @@ fn resolve_field_primitive_type(
     field_name: &str,
     arg_slot: Option<usize>,
 ) -> Option<PrimitiveType> {
-    let slot_index = arg_slot.unwrap_or(0);
     let is_block_field = target == QueryTarget::Blocks || explicit_block_directive.is_some();
     if is_block_field {
-        let block_dir = explicit_block_directive.or(narrowed.block_directive);
-        if let Some(directive) = block_dir {
-            if let Some(entity_dir) = narrowed.entity_directive {
-                if let Some(rule) = registry.resolve_block_rule(entity_dir, directive, true) {
-                    return resolve_slot_type(
-                        rule.field_by_name(field_name),
-                        rule.any_field(),
-                        slot_index,
-                    );
-                }
-            }
-            return consensus_type(
-                registry
-                    .all_block_rules()
-                    .iter()
-                    .filter(|rule| rule.directive() == directive)
-                    .filter_map(|rule| {
-                        resolve_slot_type(
-                            rule.field_by_name(field_name),
-                            rule.any_field(),
-                            slot_index,
-                        )
-                    }),
-            );
+        let block_directive = explicit_block_directive.or(narrowed.block_directive)?;
+        if let Some(entity_directive) = narrowed.entity_directive {
+            let rule = resolve_effective_block_rule(registry, entity_directive, block_directive)?;
+            return resolve_slot_type(rule.field_by_name(field_name), rule.any_field(), arg_slot);
         }
-        return consensus_type(registry.all_block_rules().iter().filter_map(|rule| {
-            resolve_slot_type(rule.field_by_name(field_name), None, slot_index)
-        }));
+        return resolve_global_block_field_type(registry, block_directive, field_name, arg_slot);
     }
 
-    if let Some(entity_dir) = narrowed.entity_directive {
-        let rule = registry.entity_rule(entity_dir)?;
-        return resolve_slot_type(rule.field_by_name(field_name), rule.any_field(), slot_index);
-    }
-    consensus_type(
-        registry
-            .entity_rules()
-            .iter()
-            .filter_map(|rule| resolve_slot_type(rule.field_by_name(field_name), None, slot_index)),
-    )
+    let entity_directive = narrowed.entity_directive?;
+    let rule = registry.entity_rule(entity_directive)?;
+    resolve_slot_type(rule.field_by_name(field_name), rule.any_field(), arg_slot)
 }
 
-/// Returns `Some(pt)` iff an iterator yields at least one type and every yielded type equals `pt`.
-fn consensus_type(mut types: impl Iterator<Item = PrimitiveType>) -> Option<PrimitiveType> {
-    let first = types.next()?;
-    if types.all(|other| other == first) {
-        Some(first)
-    } else {
-        None
+/// Resolves a uniform [`PrimitiveType`] for `block_directive.field_name` across all entities
+/// only when a wildcard `BlockRule` governs open/unrecognized entities, every rule for
+/// `block_directive` agrees on the same concrete type, and no `blocks closed` entity allows
+/// `block_directive` without an explicit `BlockRule`.
+fn resolve_global_block_field_type(
+    registry: &CompiledRegistry,
+    block_directive: &str,
+    field_name: &str,
+    arg_slot: Option<usize>,
+) -> Option<PrimitiveType> {
+    let mut has_wildcard = false;
+    let mut agreed: Option<PrimitiveType> = None;
+    for rule in registry
+        .all_block_rules()
+        .iter()
+        .filter(|rule| rule.directive() == block_directive)
+    {
+        if matches!(rule.applies_to(), TargetSelector::Wildcard) {
+            has_wildcard = true;
+        }
+        let primitive_type =
+            resolve_slot_type(rule.field_by_name(field_name), rule.any_field(), arg_slot)?;
+        match agreed {
+            None => agreed = Some(primitive_type),
+            Some(existing) if existing == primitive_type => {}
+            Some(_) => return None,
+        }
     }
+    if !has_wildcard || has_ungoverned_closed_entity(registry, block_directive) {
+        return None;
+    }
+    agreed
 }
 
-/// Resolves the [`PrimitiveType`] of argument `slot_index` from a named or wildcard field rule.
+/// Resolves the uniform [`PrimitiveType`] of `arg_slot` (or all declared slots when `None`)
+/// from a named or wildcard field rule, returning `None` for unmatched, `AnyScalar`, or
+/// heterogeneous slots.
 fn resolve_slot_type(
     named: Option<&FieldRule>,
     wildcard: Option<&WildcardFieldRule>,
-    slot_index: usize,
+    arg_slot: Option<usize>,
 ) -> Option<PrimitiveType> {
-    let slot: &ArgSlotRule = if let Some(rule) = named {
-        rule.fixed_args()
-            .get(slot_index)
-            .or_else(|| rule.rest_arg())?
+    let (fixed_args, rest_arg) = if let Some(rule) = named {
+        (rule.fixed_args(), rule.rest_arg())
     } else {
         let any = wildcard?;
-        any.fixed_args()
-            .get(slot_index)
-            .or_else(|| any.rest_arg())?
+        (any.fixed_args(), any.rest_arg())
     };
-    Some(slot.primitive_type())
+
+    let resolved = match arg_slot {
+        Some(slot_index) => fixed_args
+            .get(slot_index)
+            .or(rest_arg)
+            .map(ArgSlotRule::primitive_type),
+        None => consensus_type(
+            fixed_args
+                .iter()
+                .chain(rest_arg)
+                .map(ArgSlotRule::primitive_type),
+        ),
+    };
+    match resolved {
+        Some(PrimitiveType::AnyScalar) | None => None,
+        Some(primitive_type) => Some(primitive_type),
+    }
 }
 
 /// Returns whether a text comparison should use exact `BINARY` collation instead of `COLLATE NOCASE`.
@@ -1457,6 +1545,9 @@ fn should_use_binary_collation(
     resolved_type: Option<PrimitiveType>,
     case_sensitive: Option<bool>,
 ) -> bool {
+    if is_case_sensitive_identifier_type(resolved_type) {
+        return true;
+    }
     if let Some(explicit) = case_sensitive {
         return explicit;
     }
@@ -1467,8 +1558,6 @@ fn should_use_binary_collation(
                 | PrimitiveType::UtcTimestamp
                 | PrimitiveType::Enum
                 | PrimitiveType::Ident
-                | PrimitiveType::EntityId
-                | PrimitiveType::NodeAddress
                 | PrimitiveType::Semver
         )
     )
@@ -1725,5 +1814,1167 @@ ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
             "dynamic/unconstrained field ranges must not fuse across rows: {}",
             compiled_dyn.select_sql
         );
+    }
+
+    const DOCUMENT_AND_EXTENDED_RULESET: &str = r"NOM 1.0.0
+
+ruleset 9eXtRs0001 2026-12-23T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace core
+
+    entity_rule ent-doc 2026-12-23T00:00:00Z {
+        directive document
+        blocks open
+    }
+
+    entity_rule ent-widget 2026-12-23T00:00:00Z {
+        directive widget
+        blocks open
+        field meta {
+            name meta
+            cardinality 0 1
+            arg 1 {
+                type any_scalar
+            }
+        }
+        field project {
+            name project
+            cardinality 0 1
+            arg 1 {
+                type entity_id
+            }
+        }
+        field anchor {
+            name anchor
+            cardinality 0 1
+            arg 1 {
+                type node_address
+            }
+        }
+    }
+
+    entity_rule ent-closed 2026-12-23T00:00:00Z {
+        directive closed_note
+        blocks closed
+        allow_block wild_meta 0 10
+    }
+
+    block_rule blk-heading 2026-12-23T00:00:00Z {
+        directive heading
+        applies_to document
+        field level {
+            name level
+            cardinality 1 1
+            arg 1 {
+                type int
+                range 1 6
+            }
+        }
+    }
+
+    block_rule blk-properties 2026-12-23T00:00:00Z {
+        directive properties
+        applies_to document
+        any_field entry {
+            cardinality 0 256
+            unique_keys true
+            arg 1 {
+                type string
+            }
+        }
+    }
+
+    block_rule blk-checklist 2026-12-23T00:00:00Z {
+        directive checklist
+        applies_to document
+        field item {
+            name item
+            cardinality 0 256
+            arg 1 {
+                type bool
+            }
+            arg 2 {
+                type string
+            }
+        }
+    }
+
+    block_rule blk-wild-meta 2026-12-23T00:00:00Z {
+        directive wild_meta
+        applies_to *
+        field score {
+            name score
+            cardinality 0 1
+            arg 1 {
+                type int
+            }
+        }
+    }
+
+    block_rule blk-global-tag 2026-12-23T00:00:00Z {
+        directive global_badge
+        applies_to *
+        field rank {
+            name rank
+            cardinality 0 1
+            arg 1 {
+                type int
+            }
+        }
+    }
+}
+";
+
+    fn extended_registry() -> CompiledRegistry {
+        let ast = parse_nom_base_str(DOCUMENT_AND_EXTENDED_RULESET).expect("parse extended");
+        compile(&[RulesetInput {
+            file_node: &ast,
+            origin: RulesetOrigin::Core,
+            verified_namespace: "core",
+        }])
+        .expect("compile extended")
+    }
+
+    #[test]
+    fn compiler_does_not_fuse_entity_block_directive_ranges_or_ungoverned_block_ranges() {
+        let registry = extended_registry();
+
+        // Entities + explicit block_directive must NOT fuse ranges across distinct top-level blocks.
+        let entity_block_range = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "document".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: Some("heading".to_owned()),
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: Some("heading".to_owned()),
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(4)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let compiled_entity_range = compile_query(
+            &validate_query(&entity_block_range).expect("validate entity block range"),
+            &registry,
+        )
+        .expect("compile entity block range");
+        assert_eq!(
+            compiled_entity_range
+                .select_sql
+                .matches("FROM block_fields f")
+                .count(),
+            2,
+            "entities block_directive ranges must not fuse across multiple blocks: {}",
+            compiled_entity_range.select_sql
+        );
+
+        // Blocks without EntityType and without wildcard BlockRule must NOT fuse across untargeted entities.
+        let unnarrowed_explicit_block_range = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "heading".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(4)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_explicit = compile_query(
+            &validate_query(&unnarrowed_explicit_block_range).expect("validate explicit"),
+            &registry,
+        )
+        .expect("compile explicit");
+        assert_eq!(
+            compiled_explicit
+                .select_sql
+                .matches("FROM block_fields f")
+                .count(),
+            2,
+            "un-narrowed block range without wildcard rule must not fuse: {}",
+            compiled_explicit.select_sql
+        );
+
+        // Blocks without EntityType WITH wildcard BlockRule and no ungoverned closed entity CAN fuse.
+        let unnarrowed_wildcard_block_range = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "global_badge".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "rank".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "rank".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::Int(5)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_wildcard = compile_query(
+            &validate_query(&unnarrowed_wildcard_block_range).expect("validate wildcard"),
+            &registry,
+        )
+        .expect("compile wildcard");
+        assert_eq!(
+            compiled_wildcard
+                .select_sql
+                .matches("FROM block_fields f")
+                .count(),
+            1,
+            "wildcard-governed single-value block range should fuse safely: {}",
+            compiled_wildcard.select_sql
+        );
+
+        // Blocks narrowed to `closed_note` must NOT inherit wildcard `wild_meta` for range fusion.
+        let closed_block_range = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "closed_note".to_owned(),
+                    },
+                    QueryFilter::BlockType {
+                        directive: "wild_meta".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "score".to_owned(),
+                        op: FieldFilterOp::Lte,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "score".to_owned(),
+                        op: FieldFilterOp::Gte,
+                        value: Some(QueryValue::Int(4)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_closed = compile_query(
+            &validate_query(&closed_block_range).expect("validate closed"),
+            &registry,
+        )
+        .expect("compile closed");
+        assert_eq!(
+            compiled_closed
+                .select_sql
+                .matches("FROM block_fields f")
+                .count(),
+            2,
+            "closed entity must not inherit wildcard block rule for range fusion: {}",
+            compiled_closed.select_sql
+        );
+    }
+
+    #[test]
+    fn compiler_handles_heterogeneous_multi_arg_fields_without_arg_index() {
+        let registry = extended_registry();
+
+        let contains_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "checklist".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "item".to_owned(),
+                        op: FieldFilterOp::Contains,
+                        value: Some(QueryValue::String("milk".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled = compile_query(
+            &validate_query(&contains_query).expect("validate checklist contains"),
+            &registry,
+        )
+        .expect("heterogeneous checklist.item must accept string contains without arg_index");
+        assert!(
+            compiled.select_sql.contains("unicode_lower(f.value_plain)"),
+            "expected string contains predicate: {}",
+            compiled.select_sql
+        );
+
+        // Explicit arg_index 0 enforces Bool schema type when narrowed to `document` matching `blk-checklist`.
+        let bad_slot_zero = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "document".to_owned(),
+                    },
+                    QueryFilter::BlockType {
+                        directive: "checklist".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: Some(0),
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "item".to_owned(),
+                        op: FieldFilterOp::Contains,
+                        value: Some(QueryValue::String("milk".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        assert!(matches!(
+            compile_query(
+                &validate_query(&bad_slot_zero).expect("validate slot 0"),
+                &registry
+            ),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+    }
+
+    #[test]
+    fn compiler_handles_any_scalar_filters_and_typed_sort() {
+        let registry = extended_registry();
+
+        let numeric_filter = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "widget".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "meta".to_owned(),
+                        op: FieldFilterOp::Gt,
+                        value: Some(QueryValue::Int(5)),
+                        values: None,
+                    },
+                ],
+            }),
+            sort: vec![QuerySort {
+                block_directive: None,
+                by: QuerySortBy::Field,
+                direction: super::super::model::QuerySortDirection::Asc,
+                field: Some("meta".to_owned()),
+            }],
+            ..VaultQuery::default()
+        };
+        let compiled = compile_query(
+            &validate_query(&numeric_filter).expect("validate any_scalar"),
+            &registry,
+        )
+        .expect("any_scalar must accept Int filter");
+        assert!(
+            compiled.select_sql.contains("f.value_num > ?"),
+            "any_scalar Int filter must compare value_num: {}",
+            compiled.select_sql
+        );
+        assert!(
+            compiled
+                .select_sql
+                .contains("CASE WHEN fs.value_num IS NOT NULL THEN fs.value_num"),
+            "any_scalar sort must use typed CASE expression: {}",
+            compiled.select_sql
+        );
+
+        let bool_in_filter = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "widget".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "meta".to_owned(),
+                        op: FieldFilterOp::In,
+                        value: None,
+                        values: Some(vec![QueryValue::Bool(true), QueryValue::Bool(false)]),
+                    },
+                ],
+            }),
+            ..VaultQuery::default()
+        };
+        let compiled_in = compile_query(
+            &validate_query(&bool_in_filter).expect("validate any_scalar bool in"),
+            &registry,
+        )
+        .expect("any_scalar must accept Bool In filter");
+        assert!(
+            compiled_in.select_sql.contains("f.value_bool IN (?,?)"),
+            "any_scalar Bool In filter must use value_bool: {}",
+            compiled_in.select_sql
+        );
+    }
+
+    #[test]
+    fn compiler_enforces_binary_collation_for_entity_id_and_scopes_top_level_block_fields() {
+        let registry = extended_registry();
+
+        // Defense in depth: EntityId must always use BINARY collation even with case_sensitive: Some(false).
+        let entity_id_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "widget".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: Some(false),
+                        field: "project".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("000000000A".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            ..VaultQuery::default()
+        };
+        let compiled_entity_id = compile_query(
+            &validate_query(&entity_id_query).expect("validate entity_id query"),
+            &registry,
+        )
+        .expect("compile entity_id query");
+        assert!(
+            !compiled_entity_id.count_sql.contains("COLLATE NOCASE")
+                && compiled_entity_id
+                    .select_sql
+                    .contains("AND f.value_plain = ?)"),
+            "entity_id filter must not use COLLATE NOCASE: {}",
+            compiled_entity_id.count_sql
+        );
+
+        let node_address_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "widget".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: Some(false),
+                        field: "anchor".to_owned(),
+                        op: FieldFilterOp::In,
+                        value: None,
+                        values: Some(vec![
+                            QueryValue::String("000000000A:b1".to_owned()),
+                            QueryValue::String("000000000B:b2".to_owned()),
+                        ]),
+                    },
+                ],
+            }),
+            ..VaultQuery::default()
+        };
+        let compiled_node_address = compile_query(
+            &validate_query(&node_address_query).expect("validate node_address query"),
+            &registry,
+        )
+        .expect("compile node_address query");
+        assert!(
+            !compiled_node_address.count_sql.contains("COLLATE NOCASE")
+                && compiled_node_address
+                    .select_sql
+                    .contains("AND f.value_plain IN (?,?)"),
+            "node_address filter must not use COLLATE NOCASE: {}",
+            compiled_node_address.count_sql
+        );
+
+        // Entities + block_directive filter and sort must restrict to Top-Level Blocks.
+        let top_level_only = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: Some("properties".to_owned()),
+                        case_sensitive: None,
+                        field: "status".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("open".to_owned())),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: Some("properties".to_owned()),
+                        case_sensitive: None,
+                        field: "owner".to_owned(),
+                        op: FieldFilterOp::Neq,
+                        value: Some(QueryValue::String("nobody".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            sort: vec![QuerySort {
+                block_directive: Some("properties".to_owned()),
+                by: QuerySortBy::Field,
+                direction: super::super::model::QuerySortDirection::Asc,
+                field: Some("status".to_owned()),
+            }],
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let compiled_top = compile_query(
+            &validate_query(&top_level_only).expect("validate top-level block_directive"),
+            &registry,
+        )
+        .expect("compile top-level block_directive");
+        assert!(
+            compiled_top
+                .select_sql
+                .contains("INSTR(f.block_path, ':') = 0"),
+            "entities block_directive filter must exclude nested sub-blocks: {}",
+            compiled_top.select_sql
+        );
+        assert!(
+            compiled_top
+                .select_sql
+                .contains("INSTR(fs.block_path, ':') = 0"),
+            "entities block_directive sort must exclude nested sub-blocks: {}",
+            compiled_top.select_sql
+        );
+    }
+
+    #[test]
+    fn compiler_isolates_entity_narrowed_block_rules_and_narrows_nested_and_with_any_field() {
+        let registry = extended_registry();
+
+        // Unknown entity with custom `heading` block must NOT inherit `document`'s `blk-heading`.
+        let custom_heading = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "custom_note".to_owned(),
+                    },
+                    QueryFilter::BlockType {
+                        directive: "heading".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("senior".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        compile_query(
+            &validate_query(&custom_heading).expect("validate custom heading"),
+            &registry,
+        )
+        .expect("custom_note heading must not inherit document blk-heading");
+
+        // Closed entity with `allow_block wild_meta` must NOT inherit wildcard `blk-wild-meta`.
+        let closed_wild = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "closed_note".to_owned(),
+                    },
+                    QueryFilter::BlockType {
+                        directive: "wild_meta".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "score".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("high".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        compile_query(
+            &validate_query(&closed_wild).expect("validate closed wild"),
+            &registry,
+        )
+        .expect("closed_note must not inherit wildcard block rule");
+
+        // Nested And inside Or narrows each branch AND un-narrowed query respects properties.any_field.
+        let or_nested = VaultQuery {
+            filter: Some(QueryFilter::Or {
+                filters: vec![
+                    QueryFilter::And {
+                        filters: vec![
+                            QueryFilter::BlockType {
+                                directive: "heading".to_owned(),
+                            },
+                            QueryFilter::Field {
+                                arg_index: None,
+                                block_directive: None,
+                                case_sensitive: None,
+                                field: "level".to_owned(),
+                                op: FieldFilterOp::Eq,
+                                value: Some(QueryValue::Int(1)),
+                                values: None,
+                            },
+                        ],
+                    },
+                    QueryFilter::And {
+                        filters: vec![
+                            QueryFilter::BlockType {
+                                directive: "properties".to_owned(),
+                            },
+                            QueryFilter::Field {
+                                arg_index: None,
+                                block_directive: None,
+                                case_sensitive: None,
+                                field: "level".to_owned(),
+                                op: FieldFilterOp::Eq,
+                                value: Some(QueryValue::String("senior".to_owned())),
+                                values: None,
+                            },
+                        ],
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        compile_query(
+            &validate_query(&or_nested).expect("validate nested or"),
+            &registry,
+        )
+        .expect("nested And inside Or must respect narrowed properties block rule");
+
+        let unnarrowed_level = VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: None,
+                field: "level".to_owned(),
+                op: FieldFilterOp::Eq,
+                value: Some(QueryValue::String("2".to_owned())),
+                values: None,
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_unnarrowed = compile_query(
+            &validate_query(&unnarrowed_level).expect("validate unnarrowed"),
+            &registry,
+        )
+        .expect("unnarrowed block level query must include properties.any_field in consensus");
+        assert!(
+            compiled_unnarrowed.select_sql.contains("f.value_plain = ?"),
+            "unnarrowed string level query must compare value_plain, not coerce to value_num: {}",
+            compiled_unnarrowed.select_sql
+        );
+    }
+
+    #[test]
+    fn compiler_leaves_unnarrowed_block_and_entity_fields_dynamically_typed() {
+        let extended = extended_registry();
+
+        // Un-narrowed Blocks queries (with or without EntityType) must NOT inherit blk-properties.any_field.
+        for filter_with_entity in [false, true] {
+            let score_filter = QueryFilter::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: None,
+                field: "score".to_owned(),
+                op: FieldFilterOp::Gte,
+                value: Some(QueryValue::Int(10)),
+                values: None,
+            };
+            let enabled_filter = QueryFilter::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: None,
+                field: "enabled".to_owned(),
+                op: FieldFilterOp::Eq,
+                value: Some(QueryValue::Bool(true)),
+                values: None,
+            };
+            let mut filters = vec![score_filter, enabled_filter];
+            if filter_with_entity {
+                filters.insert(
+                    0,
+                    QueryFilter::EntityType {
+                        directive: "document".to_owned(),
+                    },
+                );
+            }
+            let block_query = VaultQuery {
+                filter: Some(QueryFilter::And { filters }),
+                sort: vec![QuerySort {
+                    block_directive: None,
+                    by: QuerySortBy::Field,
+                    direction: super::super::model::QuerySortDirection::Asc,
+                    field: Some("score".to_owned()),
+                }],
+                target: QueryTarget::Blocks,
+                ..VaultQuery::default()
+            };
+            let compiled = compile_query(
+                &validate_query(&block_query).expect("validate unnarrowed block query"),
+                &extended,
+            )
+            .expect("unnarrowed block query must accept Int and Bool filters");
+            assert!(
+                compiled.select_sql.contains("f.value_num >= ?"),
+                "unnarrowed block Int filter must compare value_num: {}",
+                compiled.select_sql
+            );
+            assert!(
+                compiled.select_sql.contains("f.value_bool = ?"),
+                "unnarrowed block Bool filter must compare value_bool: {}",
+                compiled.select_sql
+            );
+            assert!(
+                compiled
+                    .select_sql
+                    .contains("CASE WHEN fs.value_num IS NOT NULL THEN fs.value_num"),
+                "unnarrowed block field sort must use numeric-aware CASE expression: {}",
+                compiled.select_sql
+            );
+        }
+
+        // Un-narrowed Entities query must NOT inherit widget.project (EntityId) and override case_sensitive: Some(false).
+        let unnarrowed_entity_project = VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: Some(false),
+                field: "project".to_owned(),
+                op: FieldFilterOp::Eq,
+                value: Some(QueryValue::String("weekly review".to_owned())),
+                values: None,
+            }),
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let compiled_project = compile_query(
+            &validate_query(&unnarrowed_entity_project).expect("validate entity project"),
+            &extended,
+        )
+        .expect("compile unnarrowed entity project");
+        assert!(
+            compiled_project
+                .select_sql
+                .contains("f.value_plain = ? COLLATE NOCASE"),
+            "unnarrowed entity query must honor case_sensitive: Some(false): {}",
+            compiled_project.select_sql
+        );
+
+        // Un-narrowed Entities query must NOT inherit acme_task.priority (Int).
+        let tasks = task_registry();
+        let unnarrowed_priority = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "priority".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("high".to_owned())),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "priority".to_owned(),
+                        op: FieldFilterOp::Contains,
+                        value: Some(QueryValue::String("hi".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            sort: vec![QuerySort {
+                block_directive: None,
+                by: QuerySortBy::Field,
+                direction: super::super::model::QuerySortDirection::Asc,
+                field: Some("priority".to_owned()),
+            }],
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let compiled_priority = compile_query(
+            &validate_query(&unnarrowed_priority).expect("validate unnarrowed priority"),
+            &tasks,
+        )
+        .expect("unnarrowed entity priority query must accept string Eq and Contains");
+        assert!(
+            compiled_priority
+                .select_sql
+                .contains("f.value_plain = ? COLLATE NOCASE"),
+            "unnarrowed entity priority Eq string must compare value_plain: {}",
+            compiled_priority.select_sql
+        );
+        assert!(
+            compiled_priority
+                .select_sql
+                .contains("CASE WHEN fs.value_num IS NOT NULL THEN fs.value_num"),
+            "unnarrowed entity priority sort must use typed CASE expression: {}",
+            compiled_priority.select_sql
+        );
+    }
+
+    #[test]
+    fn compiler_guards_block_directive_type_inference_without_entity_type() {
+        let registry = extended_registry();
+
+        // 1. Scoped block_rule (`blk-heading`, `applies_to document`) without EntityType must NOT force Int.
+        let scoped_heading_blocks = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "heading".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("2".to_owned())),
+                        values: None,
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "level".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("senior".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            sort: vec![QuerySort {
+                block_directive: None,
+                by: QuerySortBy::Field,
+                direction: super::super::model::QuerySortDirection::Asc,
+                field: Some("level".to_owned()),
+            }],
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_scoped = compile_query(
+            &validate_query(&scoped_heading_blocks).expect("validate scoped heading"),
+            &registry,
+        )
+        .expect("BlockType(heading) without EntityType must accept string values");
+        assert!(
+            compiled_scoped
+                .select_sql
+                .contains("f.value_plain = ? COLLATE NOCASE")
+                && !compiled_scoped.select_sql.contains("f.value_num"),
+            "scoped BlockType(heading) string query must compare value_plain, not value_num: {}",
+            compiled_scoped.select_sql
+        );
+        assert!(
+            compiled_scoped
+                .select_sql
+                .contains("CASE WHEN fs.value_num IS NOT NULL THEN fs.value_num"),
+            "scoped BlockType(heading) sort without EntityType must use CASE expression: {}",
+            compiled_scoped.select_sql
+        );
+
+        // 2. Wildcard block_rule (`wild_meta`, `applies_to *`) WITH ungoverned closed entity (`closed_note`)
+        //    must NOT force Int without EntityType.
+        let ungoverned_closed_block = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "wild_meta".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "score".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("high".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_closed = compile_query(
+            &validate_query(&ungoverned_closed_block).expect("validate wild_meta"),
+            &registry,
+        )
+        .expect("wild_meta allowed on closed_note without explicit rule must accept strings");
+        assert!(
+            compiled_closed
+                .select_sql
+                .contains("f.value_plain = ? COLLATE NOCASE"),
+            "ungoverned closed wild_meta must compare value_plain: {}",
+            compiled_closed.select_sql
+        );
+
+        // 3. Global wildcard block_rule (`global_badge`, `applies_to *`) with NO ungoverned closed entity
+        //    DOES enforce Int even without EntityType.
+        let global_badge_bad = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "global_badge".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "rank".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("high".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        assert!(
+            matches!(
+                compile_query(
+                    &validate_query(&global_badge_bad).expect("validate global_badge"),
+                    &registry
+                ),
+                Err(CoreError::InvalidQuery { .. })
+            ),
+            "globally governed wildcard block rule must still enforce Int type"
+        );
+
+        // 4. Entities + block_directive("heading") without EntityType must also degrade to dynamic typing.
+        let entity_scoped_heading = VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: Some("heading".to_owned()),
+                case_sensitive: None,
+                field: "level".to_owned(),
+                op: FieldFilterOp::Eq,
+                value: Some(QueryValue::String("senior".to_owned())),
+                values: None,
+            }),
+            target: QueryTarget::Entities,
+            ..VaultQuery::default()
+        };
+        let compiled_entity_heading = compile_query(
+            &validate_query(&entity_scoped_heading).expect("validate entity scoped heading"),
+            &registry,
+        )
+        .expect("Entities + block_directive(heading) without EntityType must accept strings");
+        assert!(
+            compiled_entity_heading
+                .select_sql
+                .contains("f.value_plain = ? COLLATE NOCASE"),
+            "Entities + block_directive(heading) without EntityType must compare value_plain: {}",
+            compiled_entity_heading.select_sql
+        );
+
+        // 5. Unknown field on a globally governed wildcard block rule degrades cleanly to dynamic typing.
+        let global_badge_unknown_field = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "global_badge".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: None,
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "custom_label".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::String("featured".to_owned())),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_unknown = compile_query(
+            &validate_query(&global_badge_unknown_field)
+                .expect("validate global_badge unknown field"),
+            &registry,
+        )
+        .expect("unknown field on wildcard block rule must degrade cleanly");
+        assert!(
+            compiled_unknown
+                .select_sql
+                .contains("f.value_plain = ? COLLATE NOCASE"),
+            "unknown field on wildcard block rule must compare value_plain: {}",
+            compiled_unknown.select_sql
+        );
+
+        // 6. Outer EntityType("document") + Or of nested And branches narrows each branch independently.
+        let document_or_nested = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::EntityType {
+                        directive: "document".to_owned(),
+                    },
+                    QueryFilter::Or {
+                        filters: vec![
+                            QueryFilter::And {
+                                filters: vec![
+                                    QueryFilter::BlockType {
+                                        directive: "heading".to_owned(),
+                                    },
+                                    QueryFilter::Field {
+                                        arg_index: None,
+                                        block_directive: None,
+                                        case_sensitive: None,
+                                        field: "level".to_owned(),
+                                        op: FieldFilterOp::Eq,
+                                        value: Some(QueryValue::Int(1)),
+                                        values: None,
+                                    },
+                                ],
+                            },
+                            QueryFilter::And {
+                                filters: vec![
+                                    QueryFilter::BlockType {
+                                        directive: "properties".to_owned(),
+                                    },
+                                    QueryFilter::Field {
+                                        arg_index: None,
+                                        block_directive: None,
+                                        case_sensitive: None,
+                                        field: "level".to_owned(),
+                                        op: FieldFilterOp::Eq,
+                                        value: Some(QueryValue::String("senior".to_owned())),
+                                        values: None,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let compiled_document_or = compile_query(
+            &validate_query(&document_or_nested).expect("validate document or nested"),
+            &registry,
+        )
+        .expect("document Or with heading and properties branches must compile");
+        assert!(
+            compiled_document_or.select_sql.contains("f.value_num = ?")
+                && compiled_document_or
+                    .select_sql
+                    .contains("f.value_plain = ? COLLATE NOCASE"),
+            "document Or branches must narrow heading.level to value_num and properties.level to value_plain: {}",
+            compiled_document_or.select_sql
+        );
+    }
+
+    #[test]
+    fn compiler_enforces_base62_case_sensitivity_for_contains_on_entity_id_and_node_address() {
+        let registry = extended_registry();
+
+        for field_name in ["project", "anchor"] {
+            for case_sensitive in [None, Some(false)] {
+                let query = VaultQuery {
+                    filter: Some(QueryFilter::And {
+                        filters: vec![
+                            QueryFilter::EntityType {
+                                directive: "widget".to_owned(),
+                            },
+                            QueryFilter::Field {
+                                arg_index: None,
+                                block_directive: None,
+                                case_sensitive,
+                                field: field_name.to_owned(),
+                                op: FieldFilterOp::Contains,
+                                value: Some(QueryValue::String("000000000A".to_owned())),
+                                values: None,
+                            },
+                        ],
+                    }),
+                    ..VaultQuery::default()
+                };
+                let compiled = compile_query(
+                    &validate_query(&query).expect("validate base62 contains"),
+                    &registry,
+                )
+                .expect("compile base62 contains");
+                assert!(
+                    compiled.select_sql.contains("INSTR(f.value_plain, ?) > 0")
+                        && !compiled.select_sql.contains("unicode_lower"),
+                    "field `{field_name}` (case_sensitive={case_sensitive:?}) must enforce exact Base62 INSTR matching: {}",
+                    compiled.select_sql
+                );
+            }
+        }
     }
 }

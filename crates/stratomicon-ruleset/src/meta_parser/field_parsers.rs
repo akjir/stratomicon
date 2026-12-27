@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use stratomicon_library::nom_base::model::{
-    ArgumentToken, BlockNode, FieldNode, MAX_ARGS_PER_STMT, MAX_STMTS_PER_BLOCK,
+    ArgumentToken, BlockMember, BlockNode, FieldNode, MAX_ARGS_PER_STMT, MAX_STMTS_PER_BLOCK,
 };
 
 use crate::arg_parser::{
@@ -17,9 +17,9 @@ use crate::arg_parser::{
 };
 use crate::diagnostics::{CompileError, CompileErrorCode};
 use crate::meta_parser::types::{
-    RuleCommonFields, RuleFieldContainer, RulesetContext, SubBlockContainerFields,
-    SEEN_RULE_DESCRIPTION, SEEN_RULE_DIRECTIVE, SEEN_RULE_MAX_STMTS, SEEN_RULE_SUB_BLOCKS,
-    SEEN_RULE_UNKNOWN_FIELDS, SEEN_RULE_UNKNOWN_SUB_BLOCKS,
+    PrescannedBlocksMode, RuleCommonFields, RuleFieldContainer, RulesetContext,
+    SubBlockContainerFields, SEEN_RULE_DESCRIPTION, SEEN_RULE_DIRECTIVE, SEEN_RULE_MAX_STMTS,
+    SEEN_RULE_SUB_BLOCKS, SEEN_RULE_UNKNOWN_FIELDS, SEEN_RULE_UNKNOWN_SUB_BLOCKS,
 };
 use crate::model::{
     BlockRefBound, BlocksMode, RulesetOrigin, TargetSelector, UnknownMemberPolicy,
@@ -82,13 +82,30 @@ pub(super) fn parse_block_ref_field<'a>(
         );
         return;
     };
-    let (Some(min_value), Some(max_value)) = (
-        bare_word(min_token).and_then(parse_int),
-        bare_word(max_token).and_then(parse_int),
-    ) else {
+    if !seen.insert(directive) {
+        sink.push(CompileError::new(
+            CompileErrorCode::DuplicateBlockRef,
+            field.argument_location(0),
+            Some(entity_id.to_owned()),
+            Some(rule_id.to_owned()),
+            format!("Duplicate block reference `{directive}`."),
+        ));
+        return;
+    }
+    let Some(min_value) = bare_word(min_token).and_then(parse_int) else {
         push_meta_arg_error(
             sink,
             field.argument_location(1),
+            entity_id,
+            rule_id,
+            "Block reference cardinality bounds must be valid bare integers.",
+        );
+        return;
+    };
+    let Some(max_value) = bare_word(max_token).and_then(parse_int) else {
+        push_meta_arg_error(
+            sink,
+            field.argument_location(2),
             entity_id,
             rule_id,
             "Block reference cardinality bounds must be valid bare integers.",
@@ -115,45 +132,12 @@ pub(super) fn parse_block_ref_field<'a>(
         );
         return;
     }
-    if !seen.insert(directive) {
-        sink.push(CompileError::new(
-            CompileErrorCode::DuplicateBlockRef,
-            field.argument_location(0),
-            Some(entity_id.to_owned()),
-            Some(rule_id.to_owned()),
-            format!("Duplicate block reference `{directive}`."),
-        ));
-        return;
-    }
     if let (Ok(min), Ok(max)) = (usize::try_from(min_value), usize::try_from(max_value)) {
         refs.push(BlockRefBound {
             directive: directive.to_owned(),
             max,
             min,
         });
-    }
-}
-
-/// Parses `blocks` or `sub_blocks` (`open` | `closed`).
-pub(super) fn parse_blocks_mode_field(
-    field: &FieldNode,
-    entity_id: &str,
-    rule_id: &str,
-    sink: &mut ErrorSink,
-) -> Option<BlocksMode> {
-    match extract_single_bare_word(field) {
-        Some("open") => Some(BlocksMode::Open),
-        Some("closed") => Some(BlocksMode::Closed),
-        _ => {
-            push_meta_arg_error(
-                sink,
-                single_arg_or_field_span(field),
-                entity_id,
-                rule_id,
-                "Expected bare word open or closed.",
-            );
-            None
-        }
     }
 }
 
@@ -327,8 +311,13 @@ pub(super) fn parse_sub_block_container_field<'a>(
                 push_duplicate_field(sink, field, entity_id, Some(rule_id));
                 return;
             }
-            sub_container.sub_blocks_mode =
-                parse_blocks_mode_field(field, entity_id, rule_id, sink);
+            validate_prescanned_blocks_mode(
+                field,
+                sub_container.prescanned_mode,
+                entity_id,
+                rule_id,
+                sink,
+            );
         }
         "sub_block" => parse_block_ref_field(
             field,
@@ -344,8 +333,21 @@ pub(super) fn parse_sub_block_container_field<'a>(
                 push_duplicate_field(sink, field, entity_id, Some(rule_id));
                 return;
             }
+            if matches!(
+                sub_container.prescanned_mode,
+                PrescannedBlocksMode::Omitted | PrescannedBlocksMode::Valid(BlocksMode::Closed)
+            ) {
+                push_constraint_error(
+                    sink,
+                    field.location(),
+                    entity_id,
+                    rule_id,
+                    "Field unknown_sub_blocks is forbidden when sub_blocks is closed.",
+                );
+                return;
+            }
             if let Some(policy) = parse_unknown_policy_field(field, entity_id, rule_id, sink) {
-                sub_container.unknown_sub_blocks = Some((policy, field.location()));
+                sub_container.unknown_sub_blocks = policy;
             }
         }
         _ => {}
@@ -429,6 +431,46 @@ pub(super) fn parse_unknown_policy_field(
             );
             None
         }
+    }
+}
+
+/// Silently resolves the first `field_name` (`blocks` or `sub_blocks`) direct field on a rule block.
+#[must_use]
+pub(super) fn prescan_blocks_mode(
+    children: &[BlockMember],
+    field_name: &str,
+) -> PrescannedBlocksMode {
+    for member in children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        if field.name == field_name {
+            return match extract_single_bare_word(field) {
+                Some("open") => PrescannedBlocksMode::Valid(BlocksMode::Open),
+                Some("closed") => PrescannedBlocksMode::Valid(BlocksMode::Closed),
+                _ => PrescannedBlocksMode::Invalid,
+            };
+        }
+    }
+    PrescannedBlocksMode::Omitted
+}
+
+/// Emits `InvalidMetaArgument` in source order when the first `blocks` or `sub_blocks` field failed pre-scan.
+pub(super) fn validate_prescanned_blocks_mode(
+    field: &FieldNode,
+    prescanned_mode: PrescannedBlocksMode,
+    entity_id: &str,
+    rule_id: &str,
+    sink: &mut ErrorSink,
+) {
+    if prescanned_mode == PrescannedBlocksMode::Invalid {
+        push_meta_arg_error(
+            sink,
+            single_arg_or_field_span(field),
+            entity_id,
+            rule_id,
+            "Expected bare word open or closed.",
+        );
     }
 }
 
@@ -546,29 +588,129 @@ mod tests {
     };
 
     #[test]
-    fn exact_cap_boundaries_succeed_for_rules_fields_and_block_refs() {
-        let mut exact_allow_blocks = String::from(
-            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks closed\n",
+    fn duplicate_block_ref_is_detected_even_when_earlier_or_later_entry_has_invalid_bounds() {
+        let earlier_invalid_bounds = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    entity_rule r1 2026-12-05T12:00:00Z {
+        directive doc
+        blocks closed
+        allow_block sec 5 1
+        allow_block sec 0 2
+    }
+}
+";
+        let earlier_ast = parse_nom_base_str(earlier_invalid_bounds).expect("valid L1");
+        let earlier_errors = check_ruleset(&earlier_ast, Some((RulesetOrigin::Core, "core")))
+            .expect_err("must fail");
+        let earlier_pairs: Vec<(CompileErrorCode, usize)> = earlier_errors
+            .iter()
+            .map(|error| (error.code, error.line))
+            .collect();
+        assert_eq!(
+            earlier_pairs,
+            vec![
+                (CompileErrorCode::InvalidRuleConstraint, 9),
+                (CompileErrorCode::DuplicateBlockRef, 10),
+            ],
+            "duplicate allow_block directive after invalid bounds must still emit DuplicateBlockRef; got {earlier_errors:?}"
         );
-        for index in 0..MAX_SUB_BLOCK_REFS_PER_RULE {
-            let _ = writeln!(exact_allow_blocks, "        allow_block b{index} 0 1");
-        }
-        exact_allow_blocks.push_str("    }\n}\n");
-        let allow_ast = parse_nom_base_str(&exact_allow_blocks).expect("valid L1");
-        assert!(check_ruleset(&allow_ast, Some((RulesetOrigin::Core, "core"))).is_ok());
 
-        let mut exact_fields = String::from(
-            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks open\n",
+        let later_invalid_bounds = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive sec
+        applies_to doc
+        sub_blocks closed
+        sub_block item 0 1
+        sub_block item 5 1
+    }
+}
+";
+        let later_ast = parse_nom_base_str(later_invalid_bounds).expect("valid L1");
+        let later_errors =
+            check_ruleset(&later_ast, Some((RulesetOrigin::Core, "core"))).expect_err("must fail");
+        let later_pairs: Vec<(CompileErrorCode, usize)> = later_errors
+            .iter()
+            .map(|error| (error.code, error.line))
+            .collect();
+        assert_eq!(
+            later_pairs,
+            vec![(CompileErrorCode::DuplicateBlockRef, 11)],
+            "duplicate sub_block directive with invalid bounds must emit DuplicateBlockRef; got {later_errors:?}"
         );
-        for index in 0..MAX_FIELDS_PER_RULE {
-            let _ = write!(
-                exact_fields,
-                "        field f{index} {{\n            name k{index}\n            cardinality 0 1\n            arg 1 {{\n                type int\n            }}\n        }}\n"
-            );
-        }
-        exact_fields.push_str("    }\n}\n");
-        let fields_ast = parse_nom_base_str(&exact_fields).expect("valid L1");
-        assert!(check_ruleset(&fields_ast, Some((RulesetOrigin::Core, "core"))).is_ok());
+
+        let invalid_max_token = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    entity_rule r1 2026-12-05T12:00:00Z {
+        directive doc
+        blocks closed
+        allow_block sec 0 bogus
+        allow_block sec 0 2
+    }
+}
+";
+        let invalid_max_ast = parse_nom_base_str(invalid_max_token).expect("valid L1");
+        let invalid_max_errors =
+            check_ruleset(&invalid_max_ast, Some((RulesetOrigin::Core, "core")))
+                .expect_err("must fail");
+        let invalid_max_triples: Vec<(CompileErrorCode, usize, usize)> = invalid_max_errors
+            .iter()
+            .map(|error| (error.code, error.line, error.column))
+            .collect();
+        assert_eq!(
+            invalid_max_triples,
+            vec![
+                (CompileErrorCode::InvalidMetaArgument, 9, 27),
+                (CompileErrorCode::DuplicateBlockRef, 10, 21),
+            ],
+            "invalid max_token must anchor at argument 2 column and still track directive for DuplicateBlockRef; got {invalid_max_errors:?}"
+        );
+
+        let invalid_min_and_limit = "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    entity_rule r1 2026-12-05T12:00:00Z {
+        directive doc
+        blocks closed
+        allow_block alpha bad 1
+        allow_block alpha 0 1
+        allow_block beta 0 9999
+        allow_block beta 0 1
+    }
+}
+";
+        let min_limit_ast = parse_nom_base_str(invalid_min_and_limit).expect("valid L1");
+        let min_limit_errors = check_ruleset(&min_limit_ast, Some((RulesetOrigin::Core, "core")))
+            .expect_err("must fail");
+        let min_limit_triples: Vec<(CompileErrorCode, usize, usize)> = min_limit_errors
+            .iter()
+            .map(|error| (error.code, error.line, error.column))
+            .collect();
+        assert_eq!(
+            min_limit_triples,
+            vec![
+                (CompileErrorCode::InvalidMetaArgument, 9, 27),
+                (CompileErrorCode::DuplicateBlockRef, 10, 21),
+                (CompileErrorCode::LimitExceeded, 11, 28),
+                (CompileErrorCode::DuplicateBlockRef, 12, 21),
+            ],
+            "invalid min_token and over-ceiling max_token must anchor accurately and still track DuplicateBlockRef; got {min_limit_errors:?}"
+        );
     }
 
     #[test]
@@ -656,5 +798,31 @@ mod tests {
                 .any(|error| error.code == CompileErrorCode::LimitExceeded),
             "invalid rules must count toward MAX_RULES_PER_RULESET; got {rule_errors:?}"
         );
+    }
+
+    #[test]
+    fn exact_cap_boundaries_succeed_for_rules_fields_and_block_refs() {
+        let mut exact_allow_blocks = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks closed\n",
+        );
+        for index in 0..MAX_SUB_BLOCK_REFS_PER_RULE {
+            let _ = writeln!(exact_allow_blocks, "        allow_block b{index} 0 1");
+        }
+        exact_allow_blocks.push_str("    }\n}\n");
+        let allow_ast = parse_nom_base_str(&exact_allow_blocks).expect("valid L1");
+        assert!(check_ruleset(&allow_ast, Some((RulesetOrigin::Core, "core"))).is_ok());
+
+        let mut exact_fields = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks open\n",
+        );
+        for index in 0..MAX_FIELDS_PER_RULE {
+            let _ = write!(
+                exact_fields,
+                "        field f{index} {{\n            name k{index}\n            cardinality 0 1\n            arg 1 {{\n                type int\n            }}\n        }}\n"
+            );
+        }
+        exact_fields.push_str("    }\n}\n");
+        let fields_ast = parse_nom_base_str(&exact_fields).expect("valid L1");
+        assert!(check_ruleset(&fields_ast, Some((RulesetOrigin::Core, "core"))).is_ok());
     }
 }

@@ -13,6 +13,18 @@ use crate::events::{
 use crate::mutation::MutationOrigin;
 use crate::services::DocumentService;
 
+/// Stack-local RAII guard restoring [`CoreApi::active_source`] on normal return or panic unwind.
+struct ActiveSourceGuard<'a> {
+    api: &'a mut CoreApi,
+    previous: MutationSource,
+}
+
+impl Drop for ActiveSourceGuard<'_> {
+    fn drop(&mut self) {
+        self.api.active_source = self.previous;
+    }
+}
+
 impl CoreApi {
     /// Returns the sequence number of the latest committed domain event (`0` if none emitted yet).
     #[must_use]
@@ -87,8 +99,10 @@ impl CoreApi {
     ) -> T {
         let previous = self.active_source;
         self.active_source = source;
-        let outcome = operation(self);
-        self.active_source = previous;
-        outcome
+        let guard = ActiveSourceGuard {
+            api: self,
+            previous,
+        };
+        operation(guard.api)
     }
 }

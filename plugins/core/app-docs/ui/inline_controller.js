@@ -22,6 +22,7 @@ import {
     handleCapturePointerDown,
     handleCapturePointerUp,
     handleInlineFocusOut,
+    handleInputBlock,
     handleInputFile,
     startInlineEdit,
 } from "./inline_edit_session.js";
@@ -51,10 +52,12 @@ export function createInlineController(runtime, controllers) {
             handleDisplayAddBlock(runtime, controllers, blockDirective, insertAfterIndex, paneId),
         handleInlineFocusOut: (editorRoot, event, commitAction, paneId) =>
             handleInlineFocusOut(runtime, editorRoot, event, commitAction, paneId),
+        handleInputBlock: (blockIndex, updatedBlock, paneId, expectedBlockId = null) =>
+            handleInputBlock(runtime, controllers, blockIndex, updatedBlock, paneId, expectedBlockId),
         handleInputFile: (updatedFile, paneId) =>
             handleInputFile(runtime, controllers, updatedFile, paneId),
-        handleMutateBlock: (blockIndex, updatedBlock, paneId) =>
-            handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId),
+        handleMutateBlock: (blockIndex, updatedBlock, paneId, expectedBlockId = null) =>
+            handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId, expectedBlockId),
         handleMutateFile: (updatedFile, paneId) =>
             handleMutateFile(runtime, controllers, updatedFile, paneId),
         handleQuickDuplicateBlock: (blockIndex, paneId) =>

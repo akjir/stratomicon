@@ -63,9 +63,7 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onCancelInline: () => {
             controllers.inline.cancelInlineEdit(paneId);
         },
-        onCommitInline: () => {
-            void controllers.inline.commitInlineEdit(paneId);
-        },
+        onCommitInline: () => controllers.inline.commitInlineEdit(paneId),
         onCommitInlineTags: (rawTags, fromBlur = false) => {
             void controllers.inline.commitInlineTags(rawTags, fromBlur, paneId);
         },
@@ -101,14 +99,15 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onInlineFocusOut: (editorRoot, event, commitAction) => {
             controllers.inline.handleInlineFocusOut(editorRoot, event, commitAction, paneId);
         },
+        onInputBlock: (blockIndex, updatedBlock, expectedBlockId = null) => {
+            controllers.inline.handleInputBlock(blockIndex, updatedBlock, paneId, expectedBlockId);
+        },
         onInputFile: (updatedFile) => {
             controllers.inline.handleInputFile(updatedFile, paneId);
         },
-        onMutateBlock: (blockIndex, updatedBlock) =>
-            controllers.inline.handleMutateBlock(blockIndex, updatedBlock, paneId),
-        onMutateFile: (updatedFile) => {
-            void controllers.inline.handleMutateFile(updatedFile, paneId);
-        },
+        onMutateBlock: (blockIndex, updatedBlock, expectedBlockId = null) =>
+            controllers.inline.handleMutateBlock(blockIndex, updatedBlock, paneId, expectedBlockId),
+        onMutateFile: (updatedFile) => controllers.inline.handleMutateFile(updatedFile, paneId),
         onNavigateLink: (targetId, blockId) => {
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId);
         },

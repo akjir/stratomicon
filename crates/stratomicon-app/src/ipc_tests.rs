@@ -1645,3 +1645,217 @@ fn ipc_error_propagates_structured_revision_conflict_details_for_modified_and_de
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn revoking_host_permissions_disabling_plugin_or_closing_vault_cancels_active_system_fs_jobs() {
+    let root = unique_temp_vault("job-revocation");
+    let vault_dir = root.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsJb01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config.nom");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:write".to_owned()])
+        .expect("approve system_fs:write");
+
+    // 1. Revoking host permissions via AppState must cancel active job immediately.
+    let perm_lease = state
+        .system_fs_runtime()
+        .register_job("files-host", Some("delete-job-1"))
+        .expect("register job 1");
+    let _ = state
+        .set_plugin_host_permissions("files-host", &[])
+        .expect("revoke host permissions");
+    assert!(
+        perm_lease.cancel_flag().load(Ordering::SeqCst),
+        "revoking host permissions must immediately cancel active system_fs jobs"
+    );
+    drop(perm_lease);
+
+    // 2. Disabling plugin via AppState must cancel active job immediately.
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:write".to_owned()])
+        .expect("re-approve system_fs:write");
+    let disable_lease = state
+        .system_fs_runtime()
+        .register_job("files-host", Some("delete-job-2"))
+        .expect("register job 2");
+    let _ = state
+        .set_plugin_enabled("files-host", false)
+        .expect("disable plugin");
+    assert!(
+        disable_lease.cancel_flag().load(Ordering::SeqCst),
+        "disabling plugin must immediately cancel active system_fs jobs"
+    );
+    drop(disable_lease);
+
+    // 3. Disabling external plugins globally must cancel active job immediately.
+    let _ = state
+        .set_plugin_enabled("files-host", true)
+        .expect("re-enable plugin");
+    let external_lease = state
+        .system_fs_runtime()
+        .register_job("files-host", Some("delete-job-3"))
+        .expect("register job 3");
+    let _ = state
+        .set_allow_external_plugins(false)
+        .expect("disable external plugins");
+    assert!(
+        external_lease.cancel_flag().load(Ordering::SeqCst),
+        "disabling external plugins must immediately cancel active system_fs jobs"
+    );
+    drop(external_lease);
+
+    // 4. Revoking via CoreApi directly (emitting CoreEvent::PluginsChanged without active watches)
+    // must reconcile and cancel active jobs off-lock.
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("re-allow external");
+    let core_event_lease = state
+        .system_fs_runtime()
+        .register_job("files-host", Some("delete-job-4"))
+        .expect("register job 4");
+    let _ = state
+        .core()
+        .set_plugin_host_permissions("files-host", &[])
+        .expect("revoke via core directly");
+    let mut cancelled_on_event = false;
+    for _ in 0..40 {
+        if core_event_lease.cancel_flag().load(Ordering::SeqCst) {
+            cancelled_on_event = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        cancelled_on_event,
+        "CoreEvent::PluginsChanged must cancel active system_fs jobs even with zero active watches"
+    );
+    drop(core_event_lease);
+
+    // 5. Closing the vault must cancel active jobs immediately.
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:write".to_owned()])
+        .expect("re-approve for vault close");
+    let close_lease = state
+        .system_fs_runtime()
+        .register_job("files-host", Some("delete-job-5"))
+        .expect("register job 5");
+    let _ = state.close_vault().expect("close vault");
+    assert!(
+        close_lease.cancel_flag().load(Ordering::SeqCst),
+        "closing the vault must immediately cancel active system_fs jobs"
+    );
+    drop(close_lease);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn permission_scoped_system_fs_jobs_cancel_selectively_and_reject_stale_vault_epoch() {
+    let root = unique_temp_vault("job-perm-scoped");
+    let vault_dir = root.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsJb02 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let _ = state
+        .set_plugin_host_permissions(
+            "files-host",
+            &["system_fs:read".to_owned(), "system_fs:write".to_owned()],
+        )
+        .expect("approve read and write");
+
+    let read_lease = state
+        .register_verified_system_fs_job(
+            "files-host",
+            PluginPermission::SystemFsRead,
+            Some("search-job-1"),
+        )
+        .expect("register verified read job");
+    let write_lease = state
+        .register_verified_system_fs_job(
+            "files-host",
+            PluginPermission::SystemFsWrite,
+            Some("delete-job-1"),
+        )
+        .expect("register verified write job");
+
+    // Revoking only system_fs:write must cancel the write job while preserving the read job.
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+        .expect("revoke write only");
+    assert!(
+        write_lease.cancel_flag().load(Ordering::SeqCst),
+        "revoking system_fs:write must cancel active SystemFsWrite job"
+    );
+    assert!(
+        !read_lease.cancel_flag().load(Ordering::SeqCst),
+        "retaining system_fs:read must preserve active SystemFsRead job"
+    );
+
+    // Batch helper cancels remaining read job cleanly.
+    state
+        .system_fs_runtime()
+        .cancel_all_jobs_for_plugins(&["files-host".to_owned()]);
+    assert!(read_lease.cancel_flag().load(Ordering::SeqCst));
+
+    // Postcondition check rejects stale vault epoch.
+    let current_epoch = state
+        .core()
+        .get_runtime_status()
+        .expect("status")
+        .vault_epoch;
+    assert!(matches!(
+        state.verify_system_fs_job_postcondition(
+            "files-host",
+            PluginPermission::SystemFsRead,
+            current_epoch.saturating_add(1),
+        ),
+        Err(IpcError::Core(CoreError::StaleVaultEpoch))
+    ));
+
+    drop(read_lease);
+    drop(write_lease);
+    let _ = fs::remove_dir_all(&root);
+}

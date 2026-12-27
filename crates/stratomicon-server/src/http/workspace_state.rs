@@ -14,7 +14,7 @@ use stratomicon_protocol::WorkspaceStateBatchUpdateDto;
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::BoundedJson;
+use super::middleware::{BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/plugins/workspace-state/clear`.
 #[derive(Deserialize)]
@@ -86,6 +86,7 @@ pub(super) fn router() -> Router<ServerState> {
 /// Handles `POST /api/workspace-state/clear`.
 async fn handle_clear_workspace_state(
     State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let response = run_blocking(move || {
         state

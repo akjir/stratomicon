@@ -5,8 +5,10 @@
 //! ([`SyncCycleSummaryDto`]), deletion resolutions ([`DeletionResolutionDto`]), and unresolved
 //! conflict reports ([`SyncConflictReportDto`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
@@ -395,7 +397,7 @@ impl Debug for ConfigureWebDavSyncRequestDto {
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("sync_interval_seconds", &self.sync_interval_seconds)
             .field("sync_mode", &self.sync_mode)
-            .field("url", &self.url)
+            .field("url", &redact_url_for_debug(&self.url))
             .field("username", &self.username)
             .finish()
     }
@@ -453,7 +455,7 @@ impl Debug for TestWebDavConnectionRequestDto {
                 &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
-            .field("url", &self.url)
+            .field("url", &self.url.as_deref().map(redact_url_for_debug))
             .field("username", &self.username)
             .finish()
     }
@@ -793,7 +795,7 @@ pub struct ResolveSyncConflictResultDto {
     /// Stable 10-character Base62 `<entity_id>` when a `.nom` entity was updated or preserved.
     pub entity_id: Option<String>,
     /// Post-commit `SQLite` index health status (`current`, `dirty`, `rebuilding`, `degraded`).
-    pub index_status: &'static str,
+    pub index_status: String,
     /// Effective normalized local vault-relative path after resolution.
     pub relative_path: String,
     /// Number of unresolved conflicts remaining in `.stratomicon/sync/conflicts.json`.
@@ -810,11 +812,549 @@ impl From<SyncConflictResolutionResult> for ResolveSyncConflictResultDto {
             conflict_copy_path: result.conflict_copy_path,
             conflict_id: result.conflict_id,
             entity_id: result.entity_id,
-            index_status: result.index_status.as_str(),
+            index_status: result.index_status.as_str().to_owned(),
             relative_path: result.relative_path,
             remaining_conflict_count: result.remaining_conflict_count,
             revision: result.revision,
             strategy: SyncConflictResolutionStrategyDto::from(result.strategy),
         }
+    }
+}
+
+/// Appends `[REDACTED]@<after_at>` or fail-closed `[REDACTED]` when the post-`@` host is invalid.
+///
+/// Returns `true` when the post-`@` host segment is safe to preserve alongside any trailing path,
+/// or `false` when redaction failed closed.
+fn append_redacted_at_suffix(redacted: &mut String, after_at: &str) -> bool {
+    let host_segment = after_at.split('/').next().unwrap_or(after_at);
+    if is_safe_host_segment(host_segment) {
+        redacted.push_str("[REDACTED]@");
+        redacted.push_str(after_at);
+        true
+    } else {
+        redacted.push_str("[REDACTED]");
+        false
+    }
+}
+
+/// Returns `true` when a URL authority contains an invalid bracketed `IPv6` literal or a `:` that
+/// is not a valid numeric port suffix.
+fn authority_has_non_port_colon(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        let Some(close_bracket) = authority.find(']') else {
+            return true;
+        };
+        let host_body = &authority[1..close_bracket];
+        if host_body.parse::<Ipv6Addr>().is_err() {
+            return true;
+        }
+        let suffix = &authority[close_bracket + 1..];
+        if suffix.is_empty() {
+            return false;
+        }
+        return !suffix.strip_prefix(':').is_some_and(is_valid_port_number);
+    }
+    let Some((host, after_colon)) = authority.split_once(':') else {
+        return false;
+    };
+    host.is_empty() || has_invalid_host_bytes(host) || !is_valid_port_number(after_colon)
+}
+
+/// Returns `true` when a non-bracketed host contains control, whitespace, bracket, or backslash
+/// bytes.
+fn has_invalid_host_bytes(host: &str) -> bool {
+    host.bytes().any(|byte| {
+        byte.is_ascii_control() || byte.is_ascii_whitespace() || matches!(byte, b'[' | b']' | b'\\')
+    })
+}
+
+/// Returns `true` when a post-`@` host segment is a non-empty host or valid `IPv6` authority.
+fn is_safe_host_segment(host_segment: &str) -> bool {
+    if host_segment.is_empty() || authority_has_non_port_colon(host_segment) {
+        return false;
+    }
+    if host_segment.starts_with('[') {
+        return true;
+    }
+    !has_invalid_host_bytes(host_segment)
+}
+
+/// Returns `true` when `port` is a valid decimal TCP port (`0..=65535`) without sign or padding.
+fn is_valid_port_number(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && !(port.len() > 1 && port.starts_with('0'))
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+/// Returns `true` when `scheme` matches RFC 3986 Section 3.1
+/// (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")`).
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+/// Fail-closed redaction for inputs without a valid RFC 3986 `scheme://` prefix.
+fn redact_schemeless_url<'a>(raw: &'a str, trimmed: &str) -> Cow<'a, str> {
+    let (leading_segment, remainder) = match trimmed.split_once('/') {
+        Some((leading, rest)) => (leading, Some(rest)),
+        None => (trimmed, None),
+    };
+    let remainder_has_colon = remainder.is_some_and(|rest| rest.contains(':'));
+    if trimmed.contains(['@', '?', '#'])
+        || authority_has_non_port_colon(leading_segment)
+        || remainder_has_colon
+    {
+        return Cow::Borrowed("[REDACTED]");
+    }
+    Cow::Borrowed(raw)
+}
+
+/// Fail-closed redaction when `@` appears after the first `/`, `?`, or `#` delimiter.
+fn redact_tail_with_at(
+    scheme_prefix: &str,
+    tail: &str,
+    query_or_fragment: Option<usize>,
+    capacity: usize,
+) -> String {
+    let mut redacted = String::with_capacity(capacity);
+    redacted.push_str(scheme_prefix);
+    if let Some(delimiter_index) = query_or_fragment {
+        if tail[delimiter_index..].contains('@') {
+            redacted.push_str("[REDACTED]");
+        } else if let Some(at_in_path) = tail[..delimiter_index].rfind('@') {
+            let _ =
+                append_redacted_at_suffix(&mut redacted, &tail[at_in_path + 1..delimiter_index]);
+        } else {
+            redacted.push_str("[REDACTED]");
+        }
+        if let Some(delimiter) = tail.as_bytes().get(delimiter_index).copied() {
+            redacted.push(char::from(delimiter));
+        }
+        redacted.push_str("[REDACTED]");
+        return redacted;
+    }
+
+    if let Some(at_in_tail) = tail.rfind('@') {
+        let _ = append_redacted_at_suffix(&mut redacted, &tail[at_in_tail + 1..]);
+    } else {
+        redacted.push_str("[REDACTED]");
+    }
+    redacted
+}
+
+/// Redacts embedded URL authority userinfo, query strings, and fragments before `Debug` output.
+fn redact_url_for_debug(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let Some(scheme_separator) = trimmed
+        .find("://")
+        .filter(|&separator| is_valid_url_scheme(&trimmed[..separator]))
+    else {
+        return redact_schemeless_url(raw, trimmed);
+    };
+    let authority_start = scheme_separator + 3;
+    let after_scheme = &trimmed[authority_start..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let tail = &after_scheme[authority_end..];
+    let query_or_fragment = tail.find(['?', '#']);
+
+    if tail.contains('@') {
+        return Cow::Owned(redact_tail_with_at(
+            &trimmed[..authority_start],
+            tail,
+            query_or_fragment,
+            trimmed.len(),
+        ));
+    }
+
+    let userinfo_at = authority.rfind('@');
+    let ambiguous_userinfo = userinfo_at.is_none() && authority_has_non_port_colon(authority);
+    if userinfo_at.is_none() && !ambiguous_userinfo && query_or_fragment.is_none() {
+        return Cow::Borrowed(raw);
+    }
+
+    let mut redacted = String::with_capacity(trimmed.len());
+    redacted.push_str(&trimmed[..authority_start]);
+    let host_preserved = if let Some(at_index) = userinfo_at {
+        append_redacted_at_suffix(&mut redacted, &authority[at_index + 1..])
+    } else if ambiguous_userinfo {
+        redacted.push_str("[REDACTED]");
+        false
+    } else {
+        redacted.push_str(authority);
+        true
+    };
+    if let Some(delimiter_index) = query_or_fragment {
+        if host_preserved {
+            redacted.push_str(&tail[..delimiter_index]);
+        }
+        if let Some(delimiter) = tail.as_bytes().get(delimiter_index).copied() {
+            redacted.push(char::from(delimiter));
+        }
+        redacted.push_str("[REDACTED]");
+    } else if host_preserved {
+        redacted.push_str(tail);
+    }
+    Cow::Owned(redacted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webdav_request_dtos_redact_url_userinfo_query_and_fragment_secrets_in_debug() {
+        let configure = ConfigureWebDavSyncRequestDto {
+            allow_insecure_local_http: false,
+            base_path: String::new(),
+            bearer_token: Some("bearer-secret".to_owned()),
+            clear_credentials: false,
+            enabled: true,
+            password: Some("basic-secret".to_owned()),
+            sync_interval_seconds: 300,
+            sync_mode: WebDavSyncModeDto::Manual,
+            url: "https://alice:hunter2@dav.example.com/vault?token=tok_secret123#frag_secret"
+                .to_owned(),
+            username: "alice".to_owned(),
+        };
+        let configure_debug = format!("{configure:?}");
+        assert!(!configure_debug.contains("basic-secret"));
+        assert!(!configure_debug.contains("bearer-secret"));
+        assert!(
+            !configure_debug.contains("hunter2"),
+            "URL password leaked: {configure_debug}"
+        );
+        assert!(
+            !configure_debug.contains("tok_secret123"),
+            "URL query secret leaked: {configure_debug}"
+        );
+        assert!(
+            !configure_debug.contains("frag_secret"),
+            "URL fragment secret leaked: {configure_debug}"
+        );
+        assert!(configure_debug.contains("https://[REDACTED]@dav.example.com/vault?[REDACTED]"));
+
+        let probe = TestWebDavConnectionRequestDto {
+            url: Some(
+                "https://bob:topsecret99@dav.example.com/vault?api_key=key_secret456".to_owned(),
+            ),
+            ..TestWebDavConnectionRequestDto::default()
+        };
+        let probe_debug = format!("{probe:?}");
+        assert!(
+            !probe_debug.contains("topsecret99"),
+            "URL password leaked: {probe_debug}"
+        );
+        assert!(
+            !probe_debug.contains("key_secret456"),
+            "URL query secret leaked: {probe_debug}"
+        );
+
+        let token_only = TestWebDavConnectionRequestDto {
+            url: Some("https://api_secret_token@dav.example.com/vault#secret_frag".to_owned()),
+            ..TestWebDavConnectionRequestDto::default()
+        };
+        let token_debug = format!("{token_only:?}");
+        assert!(
+            !token_debug.contains("api_secret_token"),
+            "URL token userinfo leaked: {token_debug}"
+        );
+        assert!(
+            !token_debug.contains("secret_frag"),
+            "URL fragment secret leaked: {token_debug}"
+        );
+
+        let schemeless = TestWebDavConnectionRequestDto {
+            url: Some("alice:rawsecret@dav.example.com/vault".to_owned()),
+            ..TestWebDavConnectionRequestDto::default()
+        };
+        let schemeless_debug = format!("{schemeless:?}");
+        assert!(
+            !schemeless_debug.contains("rawsecret"),
+            "schemeless URL userinfo leaked: {schemeless_debug}"
+        );
+
+        let clean = ConfigureWebDavSyncRequestDto {
+            allow_insecure_local_http: false,
+            base_path: "vault".to_owned(),
+            bearer_token: None,
+            clear_credentials: false,
+            enabled: true,
+            password: None,
+            sync_interval_seconds: 300,
+            sync_mode: WebDavSyncModeDto::Manual,
+            url: "https://dav.example.com:8443/remote.php/dav".to_owned(),
+            username: "alice".to_owned(),
+        };
+        let clean_debug = format!("{clean:?}");
+        assert!(clean_debug.contains("https://dav.example.com:8443/remote.php/dav"));
+
+        let ipv6 = TestWebDavConnectionRequestDto {
+            url: Some("https://[::1]:8443/dav".to_owned()),
+            ..TestWebDavConnectionRequestDto::default()
+        };
+        assert!(format!("{ipv6:?}").contains("https://[::1]:8443/dav"));
+
+        let tricky_password = TestWebDavConnectionRequestDto {
+            url: Some("https://alice:pw_part1?pw_part2@dav.example.com/vault".to_owned()),
+            ..TestWebDavConnectionRequestDto::default()
+        };
+        let tricky_debug = format!("{tricky_password:?}");
+        assert!(
+            !tricky_debug.contains("pw_part1") && !tricky_debug.contains("pw_part2"),
+            "password containing `?` leaked: {tricky_debug}"
+        );
+        assert!(tricky_debug.contains("https://[REDACTED]?[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_url_for_debug_blocks_slash_at_token_and_schemeless_credential_leaks() {
+        let cases = [
+            (
+                "https://alice:pw_part1/pw_part2@dav.example.com/vault",
+                "pw_part2",
+            ),
+            (
+                "https://alice:pw_part1/pw_part2?pw_part3@dav.example.com/vault",
+                "pw_part2",
+            ),
+            (
+                "https://alice:p@ss_secret?pw2@dav.example.com/vault",
+                "ss_secret",
+            ),
+            (
+                "https://alice:p@ss_secret/pw2@dav.example.com/vault",
+                "ss_secret",
+            ),
+            (
+                "https://tok_part1/tok_part2@dav.example.com/vault",
+                "tok_part1",
+            ),
+            (
+                "https://tok_part1?tok_part2@dav.example.com/vault",
+                "tok_part1",
+            ),
+            (
+                "https://tok_part1#tok_part2@dav.example.com/vault",
+                "tok_part1",
+            ),
+            (
+                "https://alice:pw_part1/pw_part2@dav.example.com/vault?token=query_secret",
+                "query_secret",
+            ),
+            (
+                "https://alice:pw_part1/pw_part2@host:secret/vault",
+                "secret",
+            ),
+            ("https://alice:p@ss:secret/vault", "secret"),
+            ("alice:hunter2/vault", "hunter2"),
+            ("alice:hunter2", "hunter2"),
+        ];
+        for (url, leaked_secret) in cases {
+            let probe = TestWebDavConnectionRequestDto {
+                url: Some(url.to_owned()),
+                ..TestWebDavConnectionRequestDto::default()
+            };
+            let probe_debug = format!("{probe:?}");
+            assert!(
+                !probe_debug.contains(leaked_secret),
+                "credential fragment `{leaked_secret}` leaked from `{url}` in TestWebDavConnectionRequestDto Debug output: {probe_debug}"
+            );
+
+            let configure = ConfigureWebDavSyncRequestDto {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncModeDto::Manual,
+                url: url.to_owned(),
+                username: String::new(),
+            };
+            let configure_debug = format!("{configure:?}");
+            assert!(
+                !configure_debug.contains(leaked_secret),
+                "credential fragment `{leaked_secret}` leaked from `{url}` in ConfigureWebDavSyncRequestDto Debug output: {configure_debug}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_url_for_debug_blocks_embedded_scheme_ipv6_spoof_and_ambiguous_tail_leaks() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "alice:hunter2@dav.example.com/vault?next=https://example.com",
+                &["hunter2", "next="],
+            ),
+            (
+                "dav.example.com/vault?token=secret_123&next=https://example.com",
+                &["secret_123", "next="],
+            ),
+            (
+                "alice:hunter2@dav.example.com/proxy/https://example.com/dav?k=v",
+                &["hunter2", "k=v"],
+            ),
+            ("alice:hunter2://dav.example.com/vault", &["hunter2"]),
+            ("https://alice:p@[ss:secret]/vault", &["secret"]),
+            ("[alice:hunter2]/vault", &["hunter2"]),
+            (
+                "https://alice:p@ss:secret/pw_part2",
+                &["secret", "pw_part2"],
+            ),
+            ("https://alice:pw_part1/pw_part2", &["pw_part1", "pw_part2"]),
+            (
+                "https://alice:pw_part1/pw_part2?token=tok_secret",
+                &["pw_part1", "pw_part2", "tok_secret"],
+            ),
+            (
+                "https://alice:p@ss:secret/pw_part2?token=tok_secret",
+                &["secret", "pw_part2", "tok_secret"],
+            ),
+            (
+                "https://alice:p@[dead:beef]/pw_part2",
+                &["dead:beef", "pw_part2"],
+            ),
+            ("[dead:beef]/vault", &["dead:beef"]),
+            ("https://[alice:hunter2]/pw_part2", &["hunter2", "pw_part2"]),
+            (
+                "dav.example.com/proxy/https://alice:hunter2/vault",
+                &["hunter2"],
+            ),
+            ("dav.example.com/alice:hunter2", &["hunter2"]),
+            ("//alice:hunter2/vault", &["hunter2"]),
+            (
+                "https://alice:pw_part1@/pw_part2",
+                &["pw_part1", "pw_part2"],
+            ),
+            (
+                "https://alice:pw_part1/pw_part2@/pw_part3",
+                &["pw_part1", "pw_part2", "pw_part3"],
+            ),
+            (
+                "https://alice:p@ss\\secret/pw_part2",
+                &["secret", "pw_part2"],
+            ),
+            ("https://alice:123456/pw_part2", &["123456", "pw_part2"]),
+            ("https://alice:00123/pw_part2", &["00123", "pw_part2"]),
+            ("://alice:hunter2/vault", &["hunter2"]),
+            ("123://alice:hunter2/vault", &["hunter2"]),
+            (
+                "  https://alice:hunter2@dav.example.com/vault  ",
+                &["hunter2"],
+            ),
+            (
+                "  alice:hunter2@dav.example.com/vault?next=https://example.com  ",
+                &["hunter2", "next="],
+            ),
+            ("https://:hunter2/pw_part2", &["hunter2", "pw_part2"]),
+            (
+                "https://alice:pw_part1/pw_part2@[ss:secret]/pw_part3?token=tok_secret",
+                &["pw_part1", "pw_part2", "secret", "pw_part3", "tok_secret"],
+            ),
+        ];
+
+        for (url, forbidden_fragments) in cases {
+            let probe = TestWebDavConnectionRequestDto {
+                url: Some((*url).to_owned()),
+                ..TestWebDavConnectionRequestDto::default()
+            };
+            let probe_debug = format!("{probe:?}");
+
+            let configure = ConfigureWebDavSyncRequestDto {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncModeDto::Manual,
+                url: (*url).to_owned(),
+                username: String::new(),
+            };
+            let configure_debug = format!("{configure:?}");
+
+            for secret in *forbidden_fragments {
+                assert!(
+                    !probe_debug.contains(secret),
+                    "secret `{secret}` leaked from `{url}` in TestWebDavConnectionRequestDto Debug: {probe_debug}"
+                );
+                assert!(
+                    !configure_debug.contains(secret),
+                    "secret `{secret}` leaked from `{url}` in ConfigureWebDavSyncRequestDto Debug: {configure_debug}"
+                );
+            }
+        }
+
+        assert_eq!(
+            redact_url_for_debug("https://alice:pw_part1/pw_part2?token=tok"),
+            "https://[REDACTED]?[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_for_debug("https://alice:p@ss:secret/pw_part2"),
+            "https://[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_for_debug("https://alice:hunter2@[2001:db8::1]:8443/dav"),
+            "https://[REDACTED]@[2001:db8::1]:8443/dav"
+        );
+        assert_eq!(
+            redact_url_for_debug("https://[2001:db8::1]:8443/dav"),
+            "https://[2001:db8::1]:8443/dav"
+        );
+        assert_eq!(
+            redact_url_for_debug("https://alice:hunter2@[::1]/dav?k=v"),
+            "https://[REDACTED]@[::1]/dav?[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_for_debug("dav.example.com:8443/vault"),
+            "dav.example.com:8443/vault"
+        );
+        assert_eq!(
+            redact_url_for_debug("https://dav.example.com/vault/2026:notes"),
+            "https://dav.example.com/vault/2026:notes"
+        );
+        assert_eq!(
+            redact_url_for_debug("HTTPS://alice:hunter2@dav.example.com/vault"),
+            "HTTPS://[REDACTED]@dav.example.com/vault"
+        );
+    }
+
+    #[test]
+    fn resolve_sync_conflict_result_dto_deserializes_escaped_rfc8259_index_status() {
+        let payload = r#"{
+            "conflictCopyPath": null,
+            "conflictId": "sc-0123456789abcdef",
+            "entityId": null,
+            "indexStatus": "cur\u0072ent",
+            "relativePath": "Notes/Plan.nom",
+            "remainingConflictCount": 0,
+            "revision": null,
+            "strategy": "keep_local"
+        }"#;
+        let parsed: ResolveSyncConflictResultDto =
+            serde_json::from_str(payload).expect("valid RFC 8259 JSON must deserialize");
+        assert_eq!(parsed.index_status, "current");
+
+        // Also verify DeserializeOwned works via owned String buffers and serde_json::Value.
+        let owned_payload = payload.to_owned();
+        let parsed_owned: ResolveSyncConflictResultDto =
+            serde_json::from_str(&owned_payload).expect("owned JSON buffer must deserialize");
+        assert_eq!(parsed_owned, parsed);
+
+        let value = serde_json::to_value(&parsed).expect("serialize result dto");
+        let parsed_value: ResolveSyncConflictResultDto =
+            serde_json::from_value(value).expect("from_value requires DeserializeOwned");
+        assert_eq!(parsed_value, parsed);
     }
 }

@@ -319,6 +319,15 @@ pub(crate) trait IndexHealthObserver {
     /// Called immediately after Stage 3 (`FileStore`) commits a physical write or path mutation to disk.
     fn on_disk_committed(&mut self, kind: MutationKind, target_path: &str);
 
+    /// Called after Stage 4 (`IndexService`) completes cleanly for an external reconciliation,
+    /// healing only already-dirty entries in `scope` without touching clean recovery-ledger state.
+    fn on_external_reconcile_synced(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        target_path: &str,
+        scope: &DirtyLedgerScope,
+    ) -> Option<IndexHealthSnapshot>;
+
     /// Called when Stage 4 (`IndexService`) fails after Stage 3 committed (or during reconciliation),
     /// returning `Some(snapshot)` whenever observable index health changed.
     fn on_index_update_failed(
@@ -365,6 +374,15 @@ impl IndexHealthObserver for VaultIndexHealthObserver {
 
     fn on_disk_committed(&mut self, _kind: MutationKind, _target_path: &str) {}
 
+    fn on_external_reconcile_synced(
+        &mut self,
+        tracker: &mut IndexHealthTracker,
+        _target_path: &str,
+        scope: &DirtyLedgerScope,
+    ) -> Option<IndexHealthSnapshot> {
+        tracker.clear_synced_scope(scope)
+    }
+
     fn on_index_update_failed(
         &mut self,
         tracker: &mut IndexHealthTracker,
@@ -374,6 +392,9 @@ impl IndexHealthObserver for VaultIndexHealthObserver {
         error: &CoreError,
     ) -> Option<IndexHealthSnapshot> {
         let structural = is_structural_sqlite_error(error);
+        if token.is_empty() && !structural {
+            return None;
+        }
         let sanitized = sanitize_index_error(error);
         tracker.record_commit_index_failure(token, structural, sanitized)
     }
@@ -411,6 +432,8 @@ pub(crate) struct PreparedHistoryCapture {
 pub(crate) struct PreparedStage<T> {
     /// Vault-relative `.nom` file path(s) or folder prefix(es) tracked across the Stage 3->4 bracket.
     pub(crate) dirty_scope: DirtyLedgerScope,
+    /// Optional narrowed recovery-ledger scope healed when Stage 4 external reconciliation succeeds.
+    pub(crate) heal_scope: Option<DirtyLedgerScope>,
     /// Optional pre-write file bytes to record into local version history after Stage 3 commits.
     pub(crate) history_capture: Option<PreparedHistoryCapture>,
     /// Observed target revision captured before persistence for Stage 2 verification.
@@ -431,6 +454,7 @@ impl<T> PreparedStage<T> {
     ) -> Self {
         Self {
             dirty_scope: DirtyLedgerScope::None,
+            heal_scope: None,
             history_capture: None,
             observed_revision,
             payload,
@@ -442,6 +466,13 @@ impl<T> PreparedStage<T> {
     #[must_use]
     pub(crate) fn with_dirty_scope(mut self, dirty_scope: DirtyLedgerScope) -> Self {
         self.dirty_scope = dirty_scope;
+        self
+    }
+
+    /// Attaches a narrower recovery-ledger heal scope applied when external reconciliation succeeds.
+    #[must_use]
+    pub(crate) fn with_heal_scope(mut self, heal_scope: DirtyLedgerScope) -> Self {
+        self.heal_scope = Some(heal_scope);
         self
     }
 

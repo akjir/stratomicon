@@ -414,7 +414,7 @@ mod tests {
         assert_no_null_or_empty_array_values(&plugins_parsed, "stratomicon://plugins");
 
         // T1-T5: Byte-budget regression guards against MCP token bloat.
-        // Compact schema resource covers all 8 bundled Core block rules (6 app-docs + image + mermaid_diagram).
+        // Compact schema resource covers all 7 bundled Core block rules (6 app-docs + image).
         assert!(
             tools_list_bytes < 21_000,
             "expected compact tools/list (< 21000 bytes), got {tools_list_bytes}"
@@ -507,6 +507,263 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn patch_tools_reject_unknown_keys_in_nested_field_and_arg_token_schemas() {
+        let vault_dir = unique_temp_vault("nested-additional-properties");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let _ = state
+            .open_vault(Some(vault_dir.to_str().expect("utf8")), true)
+            .expect("open seeded vault");
+
+        let entity_response =
+            call_tool_sync(&state, 1, "get_entity", json!({ "entityId": "4wElC0mE1a" }));
+        assert_eq!(entity_response["result"]["isError"], json!(false));
+        let initial_revision = entity_response["result"]["structuredContent"]["revision"]
+            .as_str()
+            .expect("initial revision")
+            .to_owned();
+        let relative_path = entity_response["result"]["structuredContent"]["relativePath"]
+            .as_str()
+            .expect("relativePath")
+            .to_owned();
+        let entity_file_path = vault_dir.join(&relative_path);
+        let initial_bytes = fs::read(&entity_file_path).expect("read initial entity file");
+
+        // 1. set_entity_field must reject unknown keys on argument token objects in `value[*]`.
+        let set_field_first_extra = call_tool_sync(
+            &state,
+            2,
+            "set_entity_field",
+            json!({
+                "entityId": "4wElC0mE1a",
+                "expectedRevision": initial_revision,
+                "field": "tags",
+                "value": [{ "kind": "quoted", "value": "guide", "unexpected": true }]
+            }),
+        );
+        assert_eq!(
+            set_field_first_extra["result"]["isError"],
+            json!(true),
+            "set_entity_field must fail closed on unknown arg token key: {set_field_first_extra}"
+        );
+        assert_eq!(
+            set_field_first_extra["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments"),
+            "set_entity_field must report invalid_tool_arguments: {set_field_first_extra}"
+        );
+        assert_eq!(
+            fs::read(&entity_file_path).expect("read after rejected set_entity_field"),
+            initial_bytes,
+            "rejected set_entity_field must not modify disk"
+        );
+
+        let set_field_second_extra = call_tool_sync(
+            &state,
+            3,
+            "set_entity_field",
+            json!({
+                "entityId": "4wElC0mE1a",
+                "expectedRevision": initial_revision,
+                "field": "tags",
+                "value": [
+                    { "kind": "quoted", "value": "guide" },
+                    { "kind": "quoted", "value": "extra", "unexpected": 1 }
+                ]
+            }),
+        );
+        assert_eq!(set_field_second_extra["result"]["isError"], json!(true));
+        assert_eq!(
+            set_field_second_extra["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+        assert_eq!(
+            fs::read(&entity_file_path).expect("read after second rejected set_entity_field"),
+            initial_bytes,
+            "rejected multi-token set_entity_field must not modify disk"
+        );
+
+        // 2. update_block must reject unknown keys on `changes.setFields[*]` and `changes.setFields[*].arguments[*]`.
+        let update_cases = [
+            (
+                "extra key on setFields item",
+                json!({
+                    "entityId": "4wElC0mE1a",
+                    "blockId": "b3tXt1",
+                    "expectedRevision": initial_revision,
+                    "changes": {
+                        "setFields": [{
+                            "name": "body",
+                            "arguments": [{ "kind": "quoted", "value": "Updated" }],
+                            "extraField": "append"
+                        }]
+                    }
+                }),
+            ),
+            (
+                "extra key on setFields argument token",
+                json!({
+                    "entityId": "4wElC0mE1a",
+                    "blockId": "b3tXt1",
+                    "expectedRevision": initial_revision,
+                    "changes": {
+                        "setFields": [{
+                            "name": "body",
+                            "arguments": [{ "kind": "quoted", "value": "Updated", "extraArg": 1 }]
+                        }]
+                    }
+                }),
+            ),
+            (
+                "extra keys on both setFields item and argument token",
+                json!({
+                    "entityId": "4wElC0mE1a",
+                    "blockId": "b3tXt1",
+                    "expectedRevision": initial_revision,
+                    "changes": {
+                        "setFields": [{
+                            "name": "body",
+                            "arguments": [{ "kind": "quoted", "value": "Updated", "extraArg": 1 }],
+                            "extraField": "append"
+                        }]
+                    }
+                }),
+            ),
+        ];
+
+        for (index, (label, arguments)) in update_cases.into_iter().enumerate() {
+            let reply = call_tool_sync(
+                &state,
+                i64::try_from(10 + index).expect("id"),
+                "update_block",
+                arguments,
+            );
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "update_block ({label}) must fail closed: {reply}"
+            );
+            assert_eq!(
+                reply["result"]["structuredContent"]["code"],
+                json!("invalid_tool_arguments"),
+                "update_block ({label}) must report invalid_tool_arguments: {reply}"
+            );
+            assert_eq!(
+                fs::read(&entity_file_path).expect("read after rejected update_block"),
+                initial_bytes,
+                "rejected update_block ({label}) must not modify disk"
+            );
+        }
+
+        // Valid strict payloads continue to succeed.
+        let valid_set_field = call_tool_sync(
+            &state,
+            20,
+            "set_entity_field",
+            json!({
+                "entityId": "4wElC0mE1a",
+                "expectedRevision": initial_revision,
+                "field": "tags",
+                "value": [{ "kind": "quoted", "value": "guide" }]
+            }),
+        );
+        assert_eq!(valid_set_field["result"]["isError"], json!(false));
+        let updated_revision = valid_set_field["result"]["structuredContent"]["revision"]
+            .as_str()
+            .expect("updated revision")
+            .to_owned();
+
+        let valid_update_block = call_tool_sync(
+            &state,
+            21,
+            "update_block",
+            json!({
+                "entityId": "4wElC0mE1a",
+                "blockId": "b3tXt1",
+                "expectedRevision": updated_revision,
+                "changes": {
+                    "setFields": [{
+                        "name": "body",
+                        "arguments": [{ "kind": "quoted", "value": "Strictly valid update" }]
+                    }]
+                }
+            }),
+        );
+        assert_eq!(valid_update_block["result"]["isError"], json!(false));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn open_vault_rejects_explicit_null_seed_if_empty_instead_of_seeding_disk() {
+        let vault_dir = unique_temp_vault("open-vault-null-seed");
+        let unseeded_vault_dir = unique_temp_vault("open-vault-false-seed");
+        fs::create_dir_all(&vault_dir).expect("create empty temp vault");
+        fs::create_dir_all(&unseeded_vault_dir).expect("create second empty temp vault");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+
+        let vault_path = vault_dir.to_str().expect("utf8 vault path");
+        let null_seed_reply = call_tool_sync(
+            &state,
+            1,
+            "open_vault",
+            json!({ "rawPath": vault_path, "seedIfEmpty": null }),
+        );
+        assert_eq!(
+            null_seed_reply["result"]["isError"],
+            json!(true),
+            "open_vault must reject explicit seedIfEmpty: null, got: {null_seed_reply}"
+        );
+        assert_eq!(
+            null_seed_reply["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments"),
+            "open_vault must report invalid_tool_arguments for seedIfEmpty: null: {null_seed_reply}"
+        );
+        let remaining_entries: Vec<_> = fs::read_dir(&vault_dir)
+            .expect("read empty vault dir")
+            .collect();
+        assert!(
+            remaining_entries.is_empty(),
+            "rejected open_vault must leave target directory completely unseeded"
+        );
+
+        // Omitting seedIfEmpty retains the default true behavior and seeds starter documents.
+        let omitted_seed_reply =
+            call_tool_sync(&state, 2, "open_vault", json!({ "rawPath": vault_path }));
+        assert_eq!(omitted_seed_reply["result"]["isError"], json!(false));
+        assert!(
+            omitted_seed_reply["result"]["structuredContent"]["entityCount"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 6,
+            "omitting seedIfEmpty should still seed an empty vault: {omitted_seed_reply}"
+        );
+
+        // Explicit seedIfEmpty: false opens an empty vault without seeding.
+        let unseeded_path = unseeded_vault_dir.to_str().expect("utf8 unseeded path");
+        let false_seed_reply = call_tool_sync(
+            &state,
+            3,
+            "open_vault",
+            json!({ "rawPath": unseeded_path, "seedIfEmpty": false }),
+        );
+        assert_eq!(false_seed_reply["result"]["isError"], json!(false));
+        assert_eq!(
+            false_seed_reply["result"]["structuredContent"]["entityCount"],
+            json!(0),
+            "explicit seedIfEmpty: false must not seed starter entities"
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+        let _ = fs::remove_dir_all(&unseeded_vault_dir);
     }
 
     /// Holds a `CoreApi` mutex on a dedicated OS thread so async tests never hold a `MutexGuard` across `.await`.
@@ -671,5 +928,392 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn mutating_mcp_ast_tools_reject_unknown_nested_keys_without_mutating_disk() {
+        let vault_directory = unique_temp_vault("nested-ast-strict");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let _ = state
+            .open_vault(Some(vault_directory.to_str().expect("utf8")), true)
+            .expect("open seeded vault");
+
+        // Verify save_entity schema declares additionalProperties: false on file and file.entity.
+        let tools_list = call_mcp_sync(&state, 1, "tools/list", JsonMap::new());
+        let save_entity_tool = tools_list["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == "save_entity")
+            .expect("save_entity tool");
+        assert_eq!(
+            save_entity_tool["inputSchema"]["properties"]["file"]["additionalProperties"],
+            json!(false)
+        );
+        assert_eq!(
+            save_entity_tool["inputSchema"]["properties"]["file"]["properties"]["entity"]
+                ["additionalProperties"],
+            json!(false)
+        );
+
+        let entity_response =
+            call_tool_sync(&state, 2, "get_entity", json!({ "entityId": "4wElC0mE1a" }));
+        assert_eq!(entity_response["result"]["isError"], json!(false));
+        let initial_revision = entity_response["result"]["structuredContent"]["revision"]
+            .as_str()
+            .expect("initial revision")
+            .to_owned();
+        let relative_path = entity_response["result"]["structuredContent"]["relativePath"]
+            .as_str()
+            .expect("relativePath")
+            .to_owned();
+        let entity_file_path = vault_directory.join(&relative_path);
+        let initial_bytes = fs::read(&entity_file_path).expect("read initial Welcome.nom");
+
+        // 1. save_entity with mistyped nom_version / entity.children must fail closed and never wipe blocks.
+        let bad_save = call_tool_sync(
+            &state,
+            3,
+            "save_entity",
+            json!({
+                "expectedRevision": initial_revision,
+                "file": {
+                    "nom_version": "2.0.0",
+                    "entity": {
+                        "id": "4wElC0mE1a",
+                        "directive": "document",
+                        "fields": [{
+                            "name": "doc_spec",
+                            "arguments": [{ "kind": "bare", "value": "0.1.0" }]
+                        }],
+                        "children": [{
+                            "directive": "text",
+                            "id": "b3tXt1",
+                            "children": [{
+                                "kind": "field",
+                                "name": "body",
+                                "arguments": [{ "kind": "quoted", "value": "Kept" }]
+                            }]
+                        }]
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            bad_save["result"]["isError"],
+            json!(true),
+            "save_entity must fail closed on unknown nested keys: {bad_save}"
+        );
+        assert_eq!(
+            bad_save["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+        assert_eq!(
+            fs::read(&entity_file_path).expect("read Welcome.nom after rejected save_entity"),
+            initial_bytes,
+            "rejected save_entity must leave disk untouched"
+        );
+
+        // 2. update_block with unknown keys inside changes.children[*] (field and argument).
+        let bad_update = call_tool_sync(
+            &state,
+            4,
+            "update_block",
+            json!({
+                "entityId": "4wElC0mE1a",
+                "blockId": "b3tXt1",
+                "expectedRevision": initial_revision,
+                "changes": {
+                    "children": [{
+                        "kind": "field",
+                        "name": "body",
+                        "arguments": [{ "kind": "quoted", "value": "Updated", "extraArg": 1 }],
+                        "extraField": true
+                    }]
+                }
+            }),
+        );
+        assert_eq!(bad_update["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_update["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+        assert_eq!(
+            fs::read(&entity_file_path).expect("read Welcome.nom after rejected update_block"),
+            initial_bytes
+        );
+
+        // 3. append_block with unknown keys inside block.children[*] and nested sub_block.
+        let bad_append = call_tool_sync(
+            &state,
+            5,
+            "append_block",
+            json!({
+                "entityId": "4wElC0mE1a",
+                "expectedRevision": initial_revision,
+                "block": {
+                    "directive": "text",
+                    "children": [{
+                        "kind": "field",
+                        "name": "body",
+                        "arguments": [{ "kind": "quoted", "value": "Hi", "extraArg": 1 }]
+                    }]
+                }
+            }),
+        );
+        assert_eq!(bad_append["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_append["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+        assert_eq!(
+            fs::read(&entity_file_path).expect("read Welcome.nom after rejected append_block"),
+            initial_bytes
+        );
+
+        // 4. insert_block_after with unknown keys inside nested sub_block.
+        let bad_insert = call_tool_sync(
+            &state,
+            6,
+            "insert_block_after",
+            json!({
+                "entityId": "4wElC0mE1a",
+                "afterBlockId": "b3tXt1",
+                "expectedRevision": initial_revision,
+                "block": {
+                    "directive": "properties",
+                    "children": [{
+                        "kind": "sub_block",
+                        "directive": "entry",
+                        "id": "e1",
+                        "fields": []
+                    }]
+                }
+            }),
+        );
+        assert_eq!(bad_insert["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_insert["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+        assert_eq!(
+            fs::read(&entity_file_path)
+                .expect("read Welcome.nom after rejected insert_block_after"),
+            initial_bytes
+        );
+
+        // 5. create_entity with mistyped `fields` key inside `blocks[*]`.
+        let bad_create = call_tool_sync(
+            &state,
+            7,
+            "create_entity",
+            json!({
+                "directive": "document",
+                "title": "BadCreateAst",
+                "fields": [{
+                    "name": "doc_spec",
+                    "arguments": [{ "kind": "bare", "value": "0.1.0" }]
+                }],
+                "blocks": [{ "directive": "properties", "id": "p1", "fields": [] }]
+            }),
+        );
+        assert_eq!(bad_create["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_create["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+        assert!(
+            !vault_directory.join("BadCreateAst.nom").exists(),
+            "rejected create_entity must not write file to disk"
+        );
+
+        let _ = fs::remove_dir_all(&vault_directory);
+    }
+
+    #[test]
+    fn query_vault_rejects_unknown_keys_in_filter_and_nested_logical_filters() {
+        let vault_directory = unique_temp_vault("query-filter-strict");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let _ = state
+            .open_vault(Some(vault_directory.to_str().expect("utf8")), true)
+            .expect("open seeded vault");
+
+        let invalid_filters = [
+            json!({
+                "target": "entities",
+                "filter": {
+                    "kind": "field",
+                    "field": "body",
+                    "op": "contains",
+                    "value": "WELCOME",
+                    "blockDirective": "text",
+                    "case_sensitive": true
+                }
+            }),
+            json!({
+                "target": "entities",
+                "filter": {
+                    "kind": "entity_type",
+                    "directive": "document",
+                    "pathPrefix": "nonexistent"
+                }
+            }),
+            json!({
+                "target": "entities",
+                "filter": {
+                    "kind": "and",
+                    "filters": [{
+                        "kind": "entity_type",
+                        "directive": "document",
+                        "extra": 1
+                    }]
+                }
+            }),
+            json!({
+                "target": "entities",
+                "filter": {
+                    "kind": "not",
+                    "filter": {
+                        "kind": "or",
+                        "filters": [{
+                            "kind": "path_prefix",
+                            "prefix": "guides",
+                            "unknownKey": true
+                        }]
+                    }
+                }
+            }),
+        ];
+
+        for (index, arguments) in invalid_filters.into_iter().enumerate() {
+            let reply = call_tool_sync(
+                &state,
+                i64::try_from(index + 1).expect("id"),
+                "query_vault",
+                arguments,
+            );
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "query_vault must fail closed on unknown filter key: {reply}"
+            );
+            assert_eq!(
+                reply["result"]["structuredContent"]["code"],
+                json!("invalid_tool_arguments"),
+                "query_vault must report invalid_tool_arguments: {reply}"
+            );
+        }
+
+        // Valid camelCase filter continues to succeed.
+        let valid_reply = call_tool_sync(
+            &state,
+            99,
+            "query_vault",
+            json!({
+                "target": "entities",
+                "filter": {
+                    "kind": "and",
+                    "filters": [{
+                        "kind": "field",
+                        "field": "body",
+                        "op": "contains",
+                        "value": "Welcome",
+                        "blockDirective": "text",
+                        "caseSensitive": true
+                    }]
+                }
+            }),
+        );
+        assert_eq!(valid_reply["result"]["isError"], json!(false));
+
+        let _ = fs::remove_dir_all(&vault_directory);
+    }
+
+    #[test]
+    fn mcp_tools_reject_explicit_null_for_non_nullable_schema_fields() {
+        let vault_directory = unique_temp_vault("non-nullable-null-reject");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let _ = state
+            .open_vault(Some(vault_directory.to_str().expect("utf8")), true)
+            .expect("open seeded vault");
+
+        // 1. create_entity.relativePath: null must fail closed without creating a file on disk.
+        let create_null_path = call_tool_sync(
+            &state,
+            1,
+            "create_entity",
+            json!({
+                "directive": "document",
+                "title": "ShouldNotCreate",
+                "fields": [{
+                    "name": "doc_spec",
+                    "arguments": [{ "kind": "bare", "value": "0.1.0" }]
+                }],
+                "relativePath": null
+            }),
+        );
+        assert_eq!(
+            create_null_path["result"]["isError"],
+            json!(true),
+            "create_entity must reject relativePath: null: {create_null_path}"
+        );
+        assert_eq!(
+            create_null_path["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+        assert!(
+            !vault_directory.join("ShouldNotCreate.nom").exists(),
+            "rejected create_entity must not write ShouldNotCreate.nom to disk"
+        );
+
+        // 2. list_vault_files non-nullable keys must reject explicit null.
+        for key in ["cursor", "folderPrefix", "limit", "offset", "recursive"] {
+            let reply = call_tool_sync(&state, 2, "list_vault_files", json!({ key: null }));
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "list_vault_files must reject `{key}: null`: {reply}"
+            );
+            assert_eq!(
+                reply["result"]["structuredContent"]["code"],
+                json!("invalid_tool_arguments")
+            );
+        }
+
+        // 3. list_entities non-nullable keys must reject explicit null.
+        for key in [
+            "blockDirective",
+            "blockFieldName",
+            "blockFieldValue",
+            "cursor",
+            "directive",
+            "entityFieldName",
+            "entityFieldValue",
+            "limit",
+            "offset",
+            "searchQuery",
+        ] {
+            let reply = call_tool_sync(&state, 3, "list_entities", json!({ key: null }));
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "list_entities must reject `{key}: null`: {reply}"
+            );
+            assert_eq!(
+                reply["result"]["structuredContent"]["code"],
+                json!("invalid_tool_arguments")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&vault_directory);
     }
 }

@@ -1,105 +1,59 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Deferred raw `arg` Sub-Block field capture preserving source declaration order before `type`
-//! constraint evaluation (`STRAT-RULESET-006`, `STRAT-RULESET-009`).
+//! Read-only `arg` Sub-Block pre-scan and singleton field bitflags supporting single-pass
+//! source-order validation (`STRAT-RULESET-006`, `STRAT-RULESET-009`, `STRAT-RULESET-011`).
 
-use stratomicon_library::nom_base::model::FieldNode;
+use std::collections::BTreeSet;
 
-use crate::arg_parser::sink::{
-    extract_single_bare_word, parse_description_field, push_duplicate_field, push_meta_arg_error,
-    push_unknown_field, single_arg_or_field_span, ErrorSink,
+use stratomicon_library::nom_base::model::{BlockMember, FieldNode};
+
+use crate::arg_parser::sink::extract_single_bare_word;
+use crate::model::{
+    FloatRange, IntRange, LengthRange, PrimitiveType, MAX_ENUM_VALUES, MAX_IDENT_LENGTH_BYTES,
+    MAX_STRING_LENGTH_SCALARS, MAX_URL_BYTES,
 };
-use crate::model::PrimitiveType;
-
-/// Bitflag indicating `max_args` was encountered inside an `arg` Sub-Block.
-pub(super) const SEEN_ARG_MAX_ARGS: u16 = 1 << 0;
-
-/// Bitflag indicating `min_args` was encountered inside an `arg` Sub-Block.
-pub(super) const SEEN_ARG_MIN_ARGS: u16 = 1 << 1;
-
-/// Bitflag indicating `type` was encountered inside an `arg` Sub-Block.
-pub(super) const SEEN_ARG_TYPE: u16 = 1 << 2;
-
-/// Bitflag indicating `values` was encountered inside an `arg` Sub-Block.
-pub(super) const SEEN_ARG_VALUES: u16 = 1 << 3;
-
-/// Maximum number of distinct deferred singleton fields inside one `arg` Sub-Block.
-const MAX_DEFERRED_ARG_FIELDS: usize = 7;
+use crate::primitives::{bare_word, parse_float, parse_int};
 
 /// Bitflag indicating `default` was encountered inside an `arg` Sub-Block.
-const SEEN_ARG_DEFAULT: u16 = 1 << 4;
+pub(super) const SEEN_ARG_DEFAULT: u16 = 1 << 0;
 
 /// Bitflag indicating `description` was encountered inside an `arg` Sub-Block.
-const SEEN_ARG_DESCRIPTION: u16 = 1 << 5;
+pub(super) const SEEN_ARG_DESCRIPTION: u16 = 1 << 1;
+
+/// Bitflag indicating `length` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_LENGTH: u16 = 1 << 2;
+
+/// Bitflag indicating `max_args` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_MAX_ARGS: u16 = 1 << 3;
+
+/// Bitflag indicating `min_args` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_MIN_ARGS: u16 = 1 << 4;
+
+/// Bitflag indicating `optional` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_OPTIONAL: u16 = 1 << 5;
+
+/// Bitflag indicating `range` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_RANGE: u16 = 1 << 6;
+
+/// Bitflag indicating `type` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_TYPE: u16 = 1 << 7;
+
+/// Bitflag indicating `values` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_VALUES: u16 = 1 << 8;
 
 /// Total distinct singleton `SEEN_ARG_*` bitflags tracked in `u16`.
 const SEEN_ARG_FLAG_COUNT: u32 = 9;
 
-/// Bitflag indicating `length` was encountered inside an `arg` Sub-Block.
-const SEEN_ARG_LENGTH: u16 = 1 << 6;
-
-/// Bitflag indicating `optional` was encountered inside an `arg` Sub-Block.
-const SEEN_ARG_OPTIONAL: u16 = 1 << 7;
-
-/// Bitflag indicating `range` was encountered inside an `arg` Sub-Block.
-const SEEN_ARG_RANGE: u16 = 1 << 8;
-
 const _: () = assert!(SEEN_ARG_FLAG_COUNT <= u16::BITS);
 
-/// Deferred `arg` field category tracked in source declaration order.
-#[derive(Clone, Copy, Default)]
-pub(super) enum ArgFieldKind {
-    /// Deferred `default` value constraint.
-    #[default]
-    Default,
-    /// Deferred `length` bound constraint.
-    Length,
-    /// Deferred `max_args` variadic tail ceiling.
-    MaxArgs,
-    /// Deferred `min_args` variadic tail floor.
-    MinArgs,
-    /// Deferred `optional` fixed-slot flag.
-    Optional,
-    /// Deferred `range` numeric bound constraint.
-    Range,
-    /// Deferred `values` closed enum set.
-    Values,
-}
-
-/// Raw deferred fields captured while scanning an `arg` Sub-Block before `type` is resolved.
+/// Singleton field bitmask tracking seen directives during single-pass `arg` Sub-Block parsing.
 #[derive(Default)]
-pub(super) struct RawArgFields<'a> {
-    /// Captured `default` constraint field, evaluated after all value constraints resolve.
-    pub(super) default_field: Option<&'a FieldNode>,
-    /// Optional plain-text `description` parsed during the initial field scan.
-    pub(super) description: Option<String>,
-    /// Captured `length` constraint field.
-    pub(super) length_field: Option<&'a FieldNode>,
-    /// Captured `max_args` field for `arg rest` span reporting.
-    pub(super) max_args_field: Option<&'a FieldNode>,
-    /// Captured `min_args` field for `arg rest` span reporting.
-    pub(super) min_args_field: Option<&'a FieldNode>,
-    /// Captured `optional` field for fixed positional slots.
-    pub(super) optional_field: Option<&'a FieldNode>,
-    /// Resolved primitive slot type from `type <primitive>`.
-    pub(super) primitive_type: Option<PrimitiveType>,
-    /// Captured `range` numeric constraint field.
-    pub(super) range_field: Option<&'a FieldNode>,
-    /// Captured `values` enum set field.
-    pub(super) values_field: Option<&'a FieldNode>,
-    order: [ArgFieldKind; MAX_DEFERRED_ARG_FIELDS],
-    order_len: usize,
+pub(super) struct ArgSeenFlags {
     seen_flags: u16,
 }
 
-impl RawArgFields<'_> {
-    /// Returns deferred constraint field kinds in declared source order.
-    #[must_use]
-    pub(super) fn deferred_order(&self) -> &[ArgFieldKind] {
-        self.order.get(..self.order_len).unwrap_or(&[])
-    }
-
+impl ArgSeenFlags {
     /// Returns true when the given `SEEN_ARG_*` singleton bitflag was already recorded.
     #[must_use]
     pub(super) const fn has_seen(&self, flag: u16) -> bool {
@@ -107,105 +61,154 @@ impl RawArgFields<'_> {
     }
 
     /// Marks `flag` as seen and returns `true` when it was not previously set.
-    fn mark_seen(&mut self, flag: u16) -> bool {
+    pub(super) fn mark_seen(&mut self, flag: u16) -> bool {
         if (self.seen_flags & flag) != 0 {
             return false;
         }
         self.seen_flags |= flag;
         true
     }
+}
 
-    /// Appends one deferred constraint kind onto the fixed-capacity stack order buffer.
-    fn push_deferred(&mut self, kind: ArgFieldKind) {
-        if let Some(slot) = self.order.get_mut(self.order_len) {
-            *slot = kind;
-            self.order_len = self.order_len.saturating_add(1);
-        }
+/// Forward-referenced `arg` metadata resolved silently before single-pass source-order validation.
+#[derive(Default)]
+pub(super) struct PreScannedArgFields<'a> {
+    /// Borrowed valid `values` tokens when `primitive_type == Some(Enum)` and `default` is present.
+    pub(super) enum_values: Option<Vec<&'a str>>,
+    /// Pre-parsed valid `float` range when `primitive_type == Some(Float)` and `default` is present.
+    pub(super) float_range: Option<FloatRange>,
+    /// Pre-parsed valid `int` range when `primitive_type == Some(Int)` and `default` is present.
+    pub(super) int_range: Option<IntRange>,
+    /// Pre-parsed valid `length` range when `primitive_type` supports `length` and `default` is present.
+    pub(super) length_range: Option<LengthRange>,
+    /// Resolved primitive slot type from the first declared `type` field, if valid.
+    pub(super) primitive_type: Option<PrimitiveType>,
+}
+
+/// Returns `(lower_bound, upper_ceiling)` for primitive types that allow `length`, or `None`.
+#[must_use]
+pub(super) const fn length_bounds_for_type(primitive_type: PrimitiveType) -> Option<(i64, usize)> {
+    match primitive_type {
+        PrimitiveType::String => Some((0, MAX_STRING_LENGTH_SCALARS)),
+        PrimitiveType::Ident => Some((1, MAX_IDENT_LENGTH_BYTES)),
+        PrimitiveType::Url => Some((1, MAX_URL_BYTES)),
+        _ => None,
     }
 }
 
-/// Captures one direct field inside an `arg` Sub-Block, checking unknown/duplicate fields immediately.
-pub(super) fn record_raw_arg_field<'a>(
-    field: &'a FieldNode,
-    entity_id: &str,
-    rule_id: &str,
-    raw: &mut RawArgFields<'a>,
-    sink: &mut ErrorSink,
-) {
-    let (flag, kind) = match field.name.as_str() {
-        "type" => {
-            record_type_field(field, entity_id, rule_id, raw, sink);
-            return;
+/// Silently resolves the first `type` and any active value constraint needed to validate `default`
+/// inline during the single source-order pass over `arg` Sub-Block children.
+#[must_use]
+pub(super) fn prescan_arg_fields<'a>(
+    children: &'a [BlockMember],
+    is_rest: bool,
+) -> PreScannedArgFields<'a> {
+    let mut first_type: Option<&'a FieldNode> = None;
+    let mut first_range: Option<&'a FieldNode> = None;
+    let mut first_length: Option<&'a FieldNode> = None;
+    let mut first_values: Option<&'a FieldNode> = None;
+    let mut has_default = false;
+
+    for member in children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        match field.name.as_str() {
+            "type" if first_type.is_none() => first_type = Some(field),
+            "range" if first_range.is_none() => first_range = Some(field),
+            "length" if first_length.is_none() => first_length = Some(field),
+            "values" if first_values.is_none() => first_values = Some(field),
+            "default" => has_default = true,
+            _ => {}
         }
-        "description" => {
-            if !raw.mark_seen(SEEN_ARG_DESCRIPTION) {
-                push_duplicate_field(sink, field, entity_id, Some(rule_id));
-                return;
-            }
-            raw.description = parse_description_field(field, entity_id, Some(rule_id), sink);
-            return;
-        }
-        "optional" => (SEEN_ARG_OPTIONAL, ArgFieldKind::Optional),
-        "min_args" => (SEEN_ARG_MIN_ARGS, ArgFieldKind::MinArgs),
-        "max_args" => (SEEN_ARG_MAX_ARGS, ArgFieldKind::MaxArgs),
-        "range" => (SEEN_ARG_RANGE, ArgFieldKind::Range),
-        "length" => (SEEN_ARG_LENGTH, ArgFieldKind::Length),
-        "values" => (SEEN_ARG_VALUES, ArgFieldKind::Values),
-        "default" => (SEEN_ARG_DEFAULT, ArgFieldKind::Default),
-        _ => {
-            push_unknown_field(sink, field, entity_id, Some(rule_id));
-            return;
-        }
+    }
+
+    let primitive_type = first_type
+        .and_then(extract_single_bare_word)
+        .and_then(PrimitiveType::from_token);
+    let mut prescanned = PreScannedArgFields {
+        primitive_type,
+        ..PreScannedArgFields::default()
     };
-    defer_arg_field(field, flag, kind, raw, entity_id, rule_id, sink);
+    if !has_default || is_rest {
+        return prescanned;
+    }
+
+    let Some(slot_type) = primitive_type else {
+        return prescanned;
+    };
+    match slot_type {
+        PrimitiveType::Int => {
+            prescanned.int_range = first_range.and_then(prescan_int_range);
+        }
+        PrimitiveType::Float => {
+            prescanned.float_range = first_range.and_then(prescan_float_range);
+        }
+        PrimitiveType::String | PrimitiveType::Ident | PrimitiveType::Url => {
+            prescanned.length_range =
+                first_length.and_then(|field| prescan_length_range(field, slot_type));
+        }
+        PrimitiveType::Enum => {
+            prescanned.enum_values = first_values.and_then(prescan_enum_values);
+        }
+        _ => {}
+    }
+    prescanned
 }
 
-/// Records a deferred singleton constraint field inside [`RawArgFields`].
-fn defer_arg_field<'a>(
-    field: &'a FieldNode,
-    flag: u16,
-    kind: ArgFieldKind,
-    raw: &mut RawArgFields<'a>,
-    entity_id: &str,
-    rule_id: &str,
-    sink: &mut ErrorSink,
-) {
-    if !raw.mark_seen(flag) {
-        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-        return;
+/// Silently validates `values <v1> [<v2> ...]` into borrowed tokens for `default` membership checks.
+fn prescan_enum_values(field: &FieldNode) -> Option<Vec<&str>> {
+    if field.arguments.is_empty() || field.arguments.len() > MAX_ENUM_VALUES {
+        return None;
     }
-    match kind {
-        ArgFieldKind::Default => raw.default_field = Some(field),
-        ArgFieldKind::Length => raw.length_field = Some(field),
-        ArgFieldKind::MaxArgs => raw.max_args_field = Some(field),
-        ArgFieldKind::MinArgs => raw.min_args_field = Some(field),
-        ArgFieldKind::Optional => raw.optional_field = Some(field),
-        ArgFieldKind::Range => raw.range_field = Some(field),
-        ArgFieldKind::Values => raw.values_field = Some(field),
+    let mut seen = BTreeSet::new();
+    let mut values = Vec::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let raw = bare_word(token)?;
+        if !seen.insert(raw) {
+            return None;
+        }
+        values.push(raw);
     }
-    raw.push_deferred(kind);
+    Some(values)
 }
 
-/// Parses and deduplicates the required `type <primitive>` directive on an `arg` Sub-Block.
-fn record_type_field(
-    field: &FieldNode,
-    entity_id: &str,
-    rule_id: &str,
-    raw: &mut RawArgFields<'_>,
-    sink: &mut ErrorSink,
-) {
-    if !raw.mark_seen(SEEN_ARG_TYPE) {
-        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-        return;
+/// Silently parses valid `float` `range <min> <max>` bounds for inline `default` validation.
+fn prescan_float_range(field: &FieldNode) -> Option<FloatRange> {
+    let [min_token, max_token] = field.arguments.as_slice() else {
+        return None;
+    };
+    let min = bare_word(min_token).and_then(parse_float)?;
+    let max = bare_word(max_token).and_then(parse_float)?;
+    (min <= max).then_some(FloatRange { max, min })
+}
+
+/// Silently parses valid `int` `range <min> <max>` bounds for inline `default` validation.
+fn prescan_int_range(field: &FieldNode) -> Option<IntRange> {
+    let [min_token, max_token] = field.arguments.as_slice() else {
+        return None;
+    };
+    let min = bare_word(min_token).and_then(parse_int)?;
+    let max = bare_word(max_token).and_then(parse_int)?;
+    (min <= max).then_some(IntRange { max, min })
+}
+
+/// Silently parses valid `length <min> <max>` bounds for inline `default` validation.
+fn prescan_length_range(field: &FieldNode, primitive_type: PrimitiveType) -> Option<LengthRange> {
+    let (lower_bound, upper_ceiling) = length_bounds_for_type(primitive_type)?;
+    let [min_token, max_token] = field.arguments.as_slice() else {
+        return None;
+    };
+    let min_value = bare_word(min_token).and_then(parse_int)?;
+    let max_value = bare_word(max_token).and_then(parse_int)?;
+    if max_value > i64::try_from(upper_ceiling).unwrap_or(i64::MAX)
+        || min_value < lower_bound
+        || max_value < lower_bound
+        || min_value > max_value
+    {
+        return None;
     }
-    match extract_single_bare_word(field).and_then(PrimitiveType::from_token) {
-        Some(parsed) => raw.primitive_type = Some(parsed),
-        None => push_meta_arg_error(
-            sink,
-            single_arg_or_field_span(field),
-            entity_id,
-            rule_id,
-            "Field type must be one of the 13 STRAT-RULESET primitive types.",
-        ),
-    }
+    let min = usize::try_from(min_value).ok()?;
+    let max = usize::try_from(max_value).ok()?;
+    Some(LengthRange { max, min })
 }

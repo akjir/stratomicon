@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 
 use stratomicon_library::nom_base::model::SourceSpan;
 
-use crate::arg_parser::{push_constraint_error, ErrorSink};
 use crate::model::{
     BlockRefBound, BlocksMode, FieldRule, RulesetOrigin, UnknownMemberPolicy, WildcardFieldRule,
 };
@@ -120,16 +119,40 @@ impl PendingSubBlockRule {
 pub(super) struct EntityBlockFields<'a> {
     /// Explicit `allow_block` references in declaration order.
     pub(super) allow_blocks: Vec<BlockRefBound>,
-    /// Declared Top-Level Block openness mode (`open` or `closed`).
-    pub(super) blocks_mode: Option<BlocksMode>,
     /// Total encountered `allow_block` fields (valid or invalid) for `MAX_SUB_BLOCK_REFS_PER_RULE`.
     pub(super) encountered_allow_blocks: usize,
     /// Optional tightened live block count limit.
     pub(super) max_blocks: Option<usize>,
+    /// Pre-scanned outcome of the rule's first `blocks` field for inline `unknown_blocks` checks.
+    pub(super) prescanned_mode: PrescannedBlocksMode,
     /// Borrowed deduplication set for `allow_block` directives.
     pub(super) seen_allow_blocks: BTreeSet<&'a str>,
-    /// Optional unknown Top-Level Block policy with declaration span.
-    pub(super) unknown_blocks: Option<(UnknownMemberPolicy, SourceSpan)>,
+    /// Effective unknown Top-Level Block policy (defaults to `Preserve`).
+    pub(super) unknown_blocks: UnknownMemberPolicy,
+}
+
+impl EntityBlockFields<'_> {
+    /// Creates entity block fields initialized with the pre-scanned `blocks` mode.
+    #[must_use]
+    pub(super) fn new(prescanned_mode: PrescannedBlocksMode) -> Self {
+        Self {
+            prescanned_mode,
+            ..Self::default()
+        }
+    }
+
+    /// Finalizes accumulated fields, returning `None` when `blocks` was omitted or invalid.
+    #[must_use]
+    pub(super) fn into_parts(self) -> Option<SubBlockContainerParts> {
+        let PrescannedBlocksMode::Valid(mode) = self.prescanned_mode else {
+            return None;
+        };
+        Some(SubBlockContainerParts {
+            mode,
+            refs: self.allow_blocks,
+            unknown_policy: self.unknown_blocks,
+        })
+    }
 }
 
 /// Parsed direct header fields of a `ruleset` root Entity.
@@ -161,6 +184,18 @@ impl ParsedHeader {
         self.seen_flags |= flag;
         true
     }
+}
+
+/// Pre-scanned outcome of a rule block's first `blocks` or `sub_blocks` direct field.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum PrescannedBlocksMode {
+    /// First field was present on the rule block, but its argument failed validation.
+    Invalid,
+    /// Field did not appear among the rule block's direct fields.
+    #[default]
+    Omitted,
+    /// First field parsed cleanly to `open` or `closed`.
+    Valid(BlocksMode),
 }
 
 /// Parsed common direct fields shared by `entity_rule`, `block_rule`, and `sub_block_rule`.
@@ -224,43 +259,38 @@ pub(super) struct RulesetContext<'a> {
 pub(super) struct SubBlockContainerFields<'a> {
     /// Total encountered `sub_block` fields (valid or invalid) for `MAX_SUB_BLOCK_REFS_PER_RULE`.
     pub(super) encountered_refs: usize,
+    /// Pre-scanned outcome of the rule's first `sub_blocks` field.
+    pub(super) prescanned_mode: PrescannedBlocksMode,
     /// Borrowed deduplication set for `sub_block` directives.
     pub(super) seen_refs: BTreeSet<&'a str>,
     /// Explicit `sub_block` references in declaration order.
     pub(super) sub_block_refs: Vec<BlockRefBound>,
-    /// Declared nested sub-block openness mode (`open` or `closed`).
-    pub(super) sub_blocks_mode: Option<BlocksMode>,
-    /// Optional unknown nested sub-block policy with declaration span.
-    pub(super) unknown_sub_blocks: Option<(UnknownMemberPolicy, SourceSpan)>,
+    /// Effective unknown nested sub-block policy (defaults to `Preserve`).
+    pub(super) unknown_sub_blocks: UnknownMemberPolicy,
 }
 
 impl SubBlockContainerFields<'_> {
-    /// Validates `unknown_sub_blocks` compatibility with effective `sub_blocks` mode.
-    pub(super) fn finish(
-        self,
-        entity_id: &str,
-        rule_id: &str,
-        sink: &mut ErrorSink,
-    ) -> SubBlockContainerParts {
-        let mode = self.sub_blocks_mode.unwrap_or(BlocksMode::Closed);
-        if mode == BlocksMode::Closed {
-            if let Some((_, policy_span)) = self.unknown_sub_blocks {
-                push_constraint_error(
-                    sink,
-                    policy_span,
-                    entity_id,
-                    rule_id,
-                    "Field unknown_sub_blocks is forbidden when sub_blocks is closed.",
-                );
-            }
+    /// Creates a container initialized with the pre-scanned `sub_blocks` mode.
+    #[must_use]
+    pub(super) fn new(prescanned_mode: PrescannedBlocksMode) -> Self {
+        Self {
+            prescanned_mode,
+            ..Self::default()
         }
-        let unknown_policy = self
-            .unknown_sub_blocks
-            .map_or(UnknownMemberPolicy::Preserve, |(value, _)| value);
-        SubBlockContainerParts {
+    }
+
+    /// Finalizes accumulated fields, returning `None` when an explicit `sub_blocks` field was invalid.
+    #[must_use]
+    pub(super) fn into_parts(self) -> Option<SubBlockContainerParts> {
+        let mode = match self.prescanned_mode {
+            PrescannedBlocksMode::Invalid => return None,
+            PrescannedBlocksMode::Omitted => BlocksMode::Closed,
+            PrescannedBlocksMode::Valid(mode) => mode,
+        };
+        Some(SubBlockContainerParts {
             mode,
             refs: self.sub_block_refs,
-            unknown_policy,
-        }
+            unknown_policy: self.unknown_sub_blocks,
+        })
     }
 }

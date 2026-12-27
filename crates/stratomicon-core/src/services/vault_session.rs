@@ -4,7 +4,9 @@
 //! Single-vault lifecycle coordinator ([`VaultSession`]) managing vault open/close teardown,
 //! epoch progression, known-vault registry operations, off-lock index rebuilds, and memory trim.
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use stratomicon_library::is_valid_entity_id;
@@ -12,6 +14,9 @@ use stratomicon_library::is_valid_entity_id;
 use crate::config::{delete_regular_config_file, CONFIG_FILE_NAME};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
+use crate::fs_util::{
+    is_symlink_or_reparse_point, strip_path_prefix_with_case, verify_existing_non_symlink_directory,
+};
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::IndexStats;
@@ -39,6 +44,9 @@ use super::read_service::CoreReadHandle;
 use super::telemetry::EventLogSink;
 use super::workspace::WorkspaceService;
 
+/// Error message returned when vault relocation targets a symlinked source directory.
+const SYMLINK_SOURCE_DIRECTORY_MESSAGE: &str = "Source directory must not be a symbolic link.";
+
 /// Subdirectory name storing per-vault device-local state and `vault_local` overrides.
 const VAULTS_LOCAL_SUBDIRECTORY: &str = "vaults";
 
@@ -65,6 +73,9 @@ pub(crate) struct VaultLifecycleDeps<'a> {
 /// Owns Stratomicon's single-vault state machine (`CoreSession`) and active [`OpenVault`] resources.
 pub(crate) struct VaultSession {
     active: Option<OpenVault>,
+    committed_rebuild_watermark: u64,
+    in_flight_rebuilds: BTreeSet<u64>,
+    next_rebuild_id: u64,
     read_handle: CoreReadHandle,
     session: CoreSession,
 }
@@ -75,6 +86,9 @@ impl VaultSession {
     pub(crate) const fn new(mode: RuntimeMode, read_handle: CoreReadHandle) -> Self {
         Self {
             active: None,
+            committed_rebuild_watermark: 0,
+            in_flight_rebuilds: BTreeSet::new(),
+            next_rebuild_id: 0,
             read_handle,
             session: CoreSession::new(mode),
         }
@@ -95,17 +109,21 @@ impl VaultSession {
         active_source: MutationSource,
     ) -> Result<PreparedIndexRebuild, CoreError> {
         let vault_epoch = self.session.vault_epoch();
+        let next_rebuild_id = self.next_rebuild_id.wrapping_add(1).max(1);
         let (prepared, transition) = {
             let vault = self.open_vault_mut()?;
             let transition = vault.index_mut().begin_rebuilding();
             let prepared = vault.index().prepare_rebuild(
                 vault_epoch,
                 content_revision,
+                Some(next_rebuild_id),
                 vault.files().root_directory().to_path_buf(),
                 plugins.rulesets_arc(),
             );
             (prepared, transition)
         };
+        self.next_rebuild_id = next_rebuild_id;
+        self.in_flight_rebuilds.insert(next_rebuild_id);
         if let Some(health) = transition {
             let mut sink =
                 EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
@@ -140,6 +158,8 @@ impl VaultSession {
         let had_external_plugins = deps.plugins.clear_external_plugins();
         self.read_handle.clear_active_vault();
         self.active = None;
+        self.in_flight_rebuilds.clear();
+        self.committed_rebuild_watermark = 0;
         deps.config.detach_vault_local();
         let policy_changed = deps.plugins.sync_policy_from_config(deps.config);
         if had_external_plugins || policy_changed {
@@ -200,6 +220,16 @@ impl VaultSession {
             return Err(CoreError::StaleVaultEpoch);
         }
         let content_changed = events.content_revision() != built.content_revision();
+        let rebuild_id = built.rebuild_id();
+        if let Some(token) = rebuild_id {
+            if token <= self.committed_rebuild_watermark && !content_changed {
+                if let Some(vault) = self.active.as_ref() {
+                    if vault.index().health_status() == IndexHealthStatus::Current {
+                        return vault.index().get_stats();
+                    }
+                }
+            }
+        }
         let commit_result = {
             let vault = self.active.as_mut().ok_or(CoreError::VaultNotOpen)?;
             let (files, index, _history) = vault.parts_mut();
@@ -223,10 +253,21 @@ impl VaultSession {
             match swap_result {
                 Ok((mut stats, health_change)) => {
                     stats.index_status = index.health_status();
+                    self.in_flight_rebuilds.clear();
+                    self.committed_rebuild_watermark = self.next_rebuild_id;
                     Ok((stats, health_change))
                 }
                 Err(error) => {
-                    let health_change = if index.has_live_connection() {
+                    if let Some(token) = rebuild_id {
+                        if token > self.committed_rebuild_watermark
+                            && !self.in_flight_rebuilds.remove(&token)
+                        {
+                            let _ = self.in_flight_rebuilds.pop_first();
+                        }
+                    }
+                    let health_change = if !self.in_flight_rebuilds.is_empty() {
+                        None
+                    } else if index.has_live_connection() {
                         index.finish_aborted_rebuild_with_live_index()
                     } else {
                         index.mark_degraded(sanitize_index_error(&error))
@@ -286,13 +327,53 @@ impl VaultSession {
         logging: &mut LogService,
         active_source: MutationSource,
     ) {
-        if self.session.vault_epoch() != vault_epoch {
+        self.fail_index_rebuild_for_token(vault_epoch, None, error, events, logging, active_source);
+    }
+
+    /// Transitions the active vault index to [`IndexHealthStatus::Degraded`] when an off-lock
+    /// staging rebuild identified by `(vault_epoch, rebuild_id)` fails and no peer rebuild
+    /// remains in flight or has already committed cleanly in this epoch.
+    pub(crate) fn fail_index_rebuild_for_token(
+        &mut self,
+        vault_epoch: u64,
+        rebuild_id: Option<u64>,
+        error: &CoreError,
+        events: &mut EventBus,
+        logging: &mut LogService,
+        active_source: MutationSource,
+    ) {
+        if self.session.vault_epoch() != vault_epoch || self.active.is_none() {
             return;
         }
-        let Some(vault) = self.active.as_mut() else {
-            return;
+        let should_degrade = match rebuild_id {
+            Some(token) => {
+                if token <= self.committed_rebuild_watermark
+                    || !self.in_flight_rebuilds.remove(&token)
+                {
+                    return;
+                }
+                self.in_flight_rebuilds.is_empty()
+            }
+            None => {
+                if self.in_flight_rebuilds.is_empty() {
+                    if self.committed_rebuild_watermark > 0 {
+                        return;
+                    }
+                    true
+                } else {
+                    let _ = self.in_flight_rebuilds.pop_first();
+                    self.in_flight_rebuilds.is_empty()
+                }
+            }
         };
-        let transition = vault.index_mut().mark_degraded(sanitize_index_error(error));
+
+        let transition = if should_degrade {
+            self.active
+                .as_mut()
+                .and_then(|vault| vault.index_mut().mark_degraded(sanitize_index_error(error)))
+        } else {
+            None
+        };
         let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
         sink.record_log_lazy(
             LogLevel::Error,
@@ -333,11 +414,16 @@ impl VaultSession {
         let validated_name = registry::validate_vault_name(vault_name)?;
         let target_vault_path = registry::join_parent_and_name(&validated_parent, &validated_name)?;
         let target_fs_path = PathBuf::from(target_vault_path.as_str());
-        if target_fs_path.exists() {
-            return Err(CoreError::TargetPathExists);
-        }
+        ensure_target_path_absent(&target_fs_path)?;
+        let _ = registry::plan_vault_registration(deps.config.store(), target_vault_path.as_str())?;
 
-        let snapshot = self.open_vault(target_vault_path.as_str(), seed_if_empty, deps)?;
+        let snapshot = match self.open_vault(target_vault_path.as_str(), seed_if_empty, deps) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                remove_created_vault_dir_if_present(&target_fs_path);
+                return Err(error);
+            }
+        };
         let registry_snapshot = self.list_vaults(deps.config);
         let vault = registry_snapshot
             .vaults
@@ -383,12 +469,26 @@ impl VaultSession {
     ) -> Result<VaultMutationResult, CoreError> {
         let (registry_snapshot, entry) =
             self.find_registered_vault_with_snapshot(deps.config, vault_id)?;
+        if registry::is_windows_drive_root(&entry.path) || entry.name.contains(':') {
+            return Err(CoreError::InvalidVaultName);
+        }
         let validated_parent = VaultPath::parse(new_parent_path)?;
         let destination_parent = PathBuf::from(validated_parent.as_str());
         if !destination_parent.is_dir() {
             return Err(CoreError::VaultNotFound);
         }
         if registry::is_same_or_descendant_path(validated_parent.as_str(), &entry.path) {
+            return Err(CoreError::VaultMoveIntoSelf);
+        }
+        let source_path = Path::new(&entry.path);
+        if !source_path.is_dir() {
+            return Err(CoreError::VaultNotFound);
+        }
+        let canonical_source = fs::canonicalize(source_path)?;
+        let canonical_destination = fs::canonicalize(&destination_parent)?;
+        if strip_path_prefix_with_case(&canonical_destination, &canonical_source, cfg!(windows))
+            .is_some()
+        {
             return Err(CoreError::VaultMoveIntoSelf);
         }
         let target_vault_path = registry::join_parent_and_name(&validated_parent, &entry.name)?;
@@ -430,6 +530,7 @@ impl VaultSession {
         deps: &mut VaultLifecycleDeps<'_>,
     ) -> Result<VaultSnapshot, CoreError> {
         let validated = VaultPath::parse(raw_path)?;
+        let planned = registry::plan_vault_registration(deps.config.store(), validated.as_str())?;
         let _ = self.close_vault(deps);
 
         let root_directory = PathBuf::from(validated.as_str());
@@ -438,8 +539,6 @@ impl VaultSession {
         let vault_config_path = internal_dir.join(CONFIG_FILE_NAME);
 
         deps.config.attach_default_if_unset(&vault_config_path)?;
-        let registered =
-            registry::register_active_vault(deps.config.store_mut(), validated.as_str())?;
         let log_root = deps
             .config
             .config_path()
@@ -448,11 +547,20 @@ impl VaultSession {
         deps.logging.configure_default_directory_under(log_root);
         let _ = deps
             .logging
-            .set_vault_context_with_id(Some(validated.as_str()), Some(registered.id.as_str()));
+            .set_vault_context_with_id(Some(validated.as_str()), Some(planned.id.as_str()));
         deps.logging.sync_from_config(deps.config.document());
 
         let (snapshot, external_count, recovery) =
-            self.mount_vault_subsystems(&validated, Some(&registered.id), seed_if_empty, deps)?;
+            self.mount_vault_subsystems(&validated, Some(&planned.id), seed_if_empty, deps)?;
+
+        let registered =
+            match registry::commit_planned_vault_registration(deps.config.store_mut(), &planned) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.rollback_mounted_vault(deps);
+                    return Err(error);
+                }
+            };
 
         let open_epoch = self.session.vault_epoch();
         let mut sink = EventLogSink::new(
@@ -546,6 +654,7 @@ impl VaultSession {
         Ok(vault.index().prepare_rebuild(
             self.session.vault_epoch(),
             content_revision,
+            None,
             vault.files().root_directory().to_path_buf(),
             plugins.rulesets_arc(),
         ))
@@ -583,6 +692,10 @@ impl VaultSession {
         }
         match result {
             Ok(report) => {
+                if report.health.status == IndexHealthStatus::Current {
+                    self.in_flight_rebuilds.clear();
+                    self.committed_rebuild_watermark = self.next_rebuild_id;
+                }
                 sink.record_log_lazy(
                     LogLevel::Info,
                     &LogSource::CoreSubsystem(LogSubsystem::Index),
@@ -629,7 +742,7 @@ impl VaultSession {
     ///
     /// Returns [`CoreError::VaultNotFound`] or persistence error.
     pub(crate) fn remove_vault_from_list(
-        &self,
+        &mut self,
         vault_id: &str,
         deps: &mut VaultLifecycleDeps<'_>,
     ) -> Result<VaultRegistrySnapshot, CoreError> {
@@ -642,8 +755,10 @@ impl VaultSession {
         if deps.workspace.active_vault_id() == Some(vault_id) {
             deps.workspace.detach_vault();
         }
+        let mut plugin_policy_changed = false;
         if deps.config.vault_local_id() == Some(vault_id) {
             deps.config.detach_vault_local();
+            plugin_policy_changed = deps.plugins.sync_policy_from_config(deps.config);
         }
         let mut sink = EventLogSink::new(
             deps.events,
@@ -651,6 +766,11 @@ impl VaultSession {
             self.session.vault_epoch(),
             deps.active_source,
         );
+        if plugin_policy_changed {
+            deps.plugins
+                .sync_active_rulesets(self.active.as_mut(), &mut sink);
+            sink.emit(CoreEvent::PluginsChanged);
+        }
         cleanup_removed_vault_local_storage(deps.config, vault_id, &mut sink);
         sink.emit(CoreEvent::VaultRegistryChanged);
         Ok(snapshot)
@@ -669,6 +789,9 @@ impl VaultSession {
     ) -> Result<VaultMutationResult, CoreError> {
         let (registry_snapshot, entry) =
             self.find_registered_vault_with_snapshot(deps.config, vault_id)?;
+        if registry::is_windows_drive_root(&entry.path) || entry.name.contains(':') {
+            return Err(CoreError::InvalidVaultName);
+        }
         let validated_name = registry::validate_vault_name(new_name)?;
         let target_vault_path = if entry.parent_path.is_empty() {
             VaultPath::parse(&validated_name)?
@@ -834,21 +957,45 @@ impl VaultSession {
         if !source_dir.is_dir() {
             return Err(CoreError::VaultNotFound);
         }
-        if target_dir.exists() {
-            return Err(CoreError::TargetPathExists);
-        }
+        ensure_target_path_absent(&target_dir)?;
+        verify_existing_non_symlink_directory(&source_dir, SYMLINK_SOURCE_DIRECTORY_MESSAGE)?;
+        let canonical_source = fs::canonicalize(&source_dir)?;
+        let active_relocation = classify_active_vault_relocation(
+            self.active.as_ref(),
+            &initial_registry,
+            &entry,
+            &canonical_source,
+            target_str,
+        )?;
 
-        let is_active = self.active.as_ref().is_some_and(|vault| {
-            registry::is_same_vault_path(vault.files().vault_path().as_str(), &entry.path)
-        });
-        if is_active {
+        let active_affected = !matches!(active_relocation, ActiveVaultRelocation::NotAffected);
+        if active_affected {
             let _ = self.close_vault(deps);
         }
 
         deps.logging.flush_and_close_active_file();
         if let Err(move_error) = registry::move_directory_with_fallback(&source_dir, &target_dir) {
-            if is_active {
-                let _ = self.reopen_moved_active_vault(&entry.path, Some(entry.id.clone()), deps);
+            match &active_relocation {
+                ActiveVaultRelocation::ExactActive => {
+                    let _ =
+                        self.reopen_moved_active_vault(&entry.path, Some(entry.id.clone()), deps);
+                }
+                ActiveVaultRelocation::CanonicalAlias {
+                    original_path,
+                    original_vault_id,
+                }
+                | ActiveVaultRelocation::NestedActive {
+                    original_path,
+                    original_vault_id,
+                    ..
+                } => {
+                    let _ = self.reopen_moved_active_vault(
+                        original_path,
+                        original_vault_id.clone(),
+                        deps,
+                    );
+                }
+                ActiveVaultRelocation::NotAffected => {}
             }
             return Err(move_error);
         }
@@ -857,28 +1004,54 @@ impl VaultSession {
             .remap_config_path_prefix(&source_dir, &target_dir);
         deps.logging
             .remap_log_directory_prefix(&source_dir, &target_dir);
-        let open_path_after = if is_active {
-            Some(target_str.to_owned())
-        } else {
-            self.active
+        let open_path_after = match &active_relocation {
+            ActiveVaultRelocation::ExactActive | ActiveVaultRelocation::CanonicalAlias { .. } => {
+                Some(target_str.to_owned())
+            }
+            ActiveVaultRelocation::NestedActive { relocated_path, .. } => {
+                Some(relocated_path.clone())
+            }
+            ActiveVaultRelocation::NotAffected => self
+                .active
                 .as_ref()
-                .map(|vault| vault.files().vault_path().as_str().to_owned())
+                .map(|vault| vault.files().vault_path().as_str().to_owned()),
         };
-        let (updated_entry, refreshed_registry) = registry::update_vault_entry_path(
+        let (updated_entry, mut refreshed_registry) = registry::update_vault_entry_path(
             deps.config.store_mut(),
             &entry.id,
             target_str,
             open_path_after.as_deref(),
         )?;
 
-        let snapshot = if is_active {
-            Some(self.reopen_moved_active_vault(
-                target_str,
-                Some(updated_entry.id.clone()),
-                deps,
-            )?)
-        } else {
-            None
+        let snapshot = match active_relocation {
+            ActiveVaultRelocation::NotAffected => None,
+            ActiveVaultRelocation::ExactActive | ActiveVaultRelocation::CanonicalAlias { .. } => {
+                Some(self.reopen_moved_active_vault(
+                    target_str,
+                    Some(updated_entry.id.clone()),
+                    deps,
+                )?)
+            }
+            ActiveVaultRelocation::NestedActive {
+                original_vault_id,
+                relocated_path,
+                ..
+            } => {
+                let reopen_vault_id = match original_vault_id {
+                    Some(nested_id) if nested_id != entry.id => {
+                        let (_, updated_registry) = registry::update_vault_entry_path(
+                            deps.config.store_mut(),
+                            &nested_id,
+                            &relocated_path,
+                            Some(relocated_path.as_str()),
+                        )?;
+                        refreshed_registry = updated_registry;
+                        Some(nested_id)
+                    }
+                    other => other,
+                };
+                Some(self.reopen_moved_active_vault(&relocated_path, reopen_vault_id, deps)?)
+            }
         };
 
         let mut sink = EventLogSink::new(
@@ -899,7 +1072,7 @@ impl VaultSession {
         sink.emit(CoreEvent::VaultRegistryChanged);
 
         Ok(VaultMutationResult {
-            active_vault_changed: is_active,
+            active_vault_changed: active_affected,
             registry: refreshed_registry,
             snapshot,
             vault: updated_entry,
@@ -962,7 +1135,13 @@ impl VaultSession {
         }
 
         let seeds = if seed_if_empty {
-            deps.plugins.read_active_core_vault_seeds()?
+            match deps.plugins.read_active_core_vault_seeds() {
+                Ok(seeds) => seeds,
+                Err(error) => {
+                    rollback_failed_vault_open(deps, pre_open_epoch);
+                    return Err(error);
+                }
+            }
         } else {
             Vec::new()
         };
@@ -974,7 +1153,14 @@ impl VaultSession {
                     return Err(error);
                 }
             };
-        let snapshot = QueryService::new(&opened).snapshot()?;
+        let snapshot = match QueryService::new(&opened).snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                drop(opened);
+                rollback_failed_vault_open(deps, pre_open_epoch);
+                return Err(error);
+            }
+        };
         let opened_vault_path = opened.files().vault_path().clone();
         let _ = deps
             .logging
@@ -982,6 +1168,8 @@ impl VaultSession {
         let files_arc = opened.files_arc();
         let read_pool_arc = opened.index().read_pool_arc();
         self.active = Some(opened);
+        self.in_flight_rebuilds.clear();
+        self.committed_rebuild_watermark = 0;
 
         if let Some(id) = vault_id {
             let state_path = resolve_vault_local_dir(deps.config, id)
@@ -1007,7 +1195,7 @@ impl VaultSession {
         Ok((snapshot, external_count, recovery))
     }
 
-    /// Reopens a relocated active vault and refreshes session, logger, `vault_local`, and plugins.
+    /// Reopens a relocated active vault and refreshes session, logger, `vault_shared`, `vault_local`, and plugins.
     fn reopen_moved_active_vault(
         &mut self,
         new_vault_path: &str,
@@ -1018,6 +1206,8 @@ impl VaultSession {
         let root_directory = PathBuf::from(validated.as_str());
         ensure_vault_directories(&root_directory)?;
         let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
+        deps.config
+            .attach_default_if_unset(&internal_dir.join(CONFIG_FILE_NAME))?;
 
         let log_root = deps
             .config
@@ -1047,6 +1237,18 @@ impl VaultSession {
         sink.emit(CoreEvent::PluginsChanged);
         Ok(snapshot)
     }
+
+    /// Rolls back an already-mounted [`OpenVault`] if persisting registration into `config.nom` fails.
+    fn rollback_mounted_vault(&mut self, deps: &mut VaultLifecycleDeps<'_>) {
+        let outgoing_epoch = self.session.vault_epoch();
+        self.read_handle.clear_active_vault();
+        self.active = None;
+        self.in_flight_rebuilds.clear();
+        self.committed_rebuild_watermark = 0;
+        deps.workspace.detach_vault();
+        self.session.mark_vault_closed();
+        rollback_failed_vault_open(deps, outgoing_epoch);
+    }
 }
 
 impl Drop for VaultSession {
@@ -1055,32 +1257,91 @@ impl Drop for VaultSession {
     }
 }
 
-/// Logs and publishes startup crash-recovery or degradation transitions when opening a vault.
-fn record_startup_recovery_outcome(sink: &mut EventLogSink<'_>, recovery: &StartupRecoveryOutcome) {
-    if !recovery.had_recovery_or_degradation {
-        return;
-    }
-    let level = if recovery.health.status == IndexHealthStatus::Degraded {
-        LogLevel::Error
-    } else {
-        LogLevel::Warn
+/// Relationship between the currently open vault and a registered vault being relocated on disk.
+enum ActiveVaultRelocation {
+    /// Active vault aliases the same canonical directory as `source_dir` through a symlink or alternate spelling.
+    CanonicalAlias {
+        original_path: String,
+        original_vault_id: Option<String>,
+    },
+    /// Active vault matches the relocated entry's exact normalized lexical path.
+    ExactActive,
+    /// Active vault resides lexically or canonically nested inside the relocated directory tree.
+    NestedActive {
+        original_path: String,
+        original_vault_id: Option<String>,
+        relocated_path: String,
+    },
+    /// Active vault is absent or physically disjoint from the relocated directory tree.
+    NotAffected,
+}
+
+/// Outcome of verifying one optional subdirectory beneath a canonical parent directory.
+enum SubdirVerification {
+    Missing,
+    Rejected,
+    Valid(PathBuf),
+}
+
+/// Classifies how the currently open vault relates lexically and canonically to a vault being relocated.
+fn classify_active_vault_relocation(
+    active: Option<&OpenVault>,
+    registry_snapshot: &VaultRegistrySnapshot,
+    entry: &VaultEntry,
+    canonical_source: &Path,
+    target_str: &str,
+) -> Result<ActiveVaultRelocation, CoreError> {
+    let Some(vault) = active else {
+        return Ok(ActiveVaultRelocation::NotAffected);
     };
-    sink.record_log_lazy(
-        level,
-        &LogSource::CoreSubsystem(LogSubsystem::Index),
-        "index.startup_recovery",
-        recovery.diagnostic.as_deref(),
-        |fields| {
-            fields.insert("action".to_owned(), recovery.action.as_str().to_owned());
-            fields.insert(
-                "index_status".to_owned(),
-                recovery.health.status.as_str().to_owned(),
-            );
-        },
-    );
-    sink.emit(CoreEvent::IndexHealthChanged {
-        health: recovery.health.clone(),
-    });
+    let active_path = vault.files().vault_path().as_str();
+    if registry::is_same_vault_path(active_path, &entry.path) {
+        return Ok(ActiveVaultRelocation::ExactActive);
+    }
+
+    let original_vault_id = registry_snapshot
+        .vaults
+        .iter()
+        .find(|candidate| registry::is_same_vault_path(&candidate.path, active_path))
+        .map(|candidate| candidate.id.clone());
+
+    if let Some(canonical_suffix) = strip_path_prefix_with_case(
+        vault.files().canonical_root(),
+        canonical_source,
+        cfg!(windows),
+    ) {
+        if canonical_suffix.as_os_str().is_empty() {
+            return Ok(ActiveVaultRelocation::CanonicalAlias {
+                original_path: active_path.to_owned(),
+                original_vault_id,
+            });
+        }
+        let relocated_path = join_vault_path_suffix(target_str, &canonical_suffix)?;
+        return Ok(ActiveVaultRelocation::NestedActive {
+            original_path: active_path.to_owned(),
+            original_vault_id,
+            relocated_path,
+        });
+    }
+
+    if registry::is_same_or_descendant_path(active_path, &entry.path) {
+        if let Some(lexical_suffix) = strip_path_prefix_with_case(
+            Path::new(active_path),
+            Path::new(&entry.path),
+            cfg!(windows),
+        ) {
+            if !lexical_suffix.as_os_str().is_empty() {
+                let relocated_path = join_vault_path_suffix(target_str, &lexical_suffix)?;
+                return Ok(ActiveVaultRelocation::NestedActive {
+                    original_path: active_path.to_owned(),
+                    original_vault_id,
+                    relocated_path,
+                });
+            }
+        }
+    }
+
+    Ok(ActiveVaultRelocation::NotAffected)
 }
 
 /// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `config.nom`.
@@ -1119,13 +1380,86 @@ fn cleanup_removed_vault_local_storage(
     let _ = fs::remove_dir(&local_dir);
 }
 
-/// Resolves `<state_root>/vaults/<vault_id>` for a validated 10-character Base62 `vault_id`.
+/// Verifies via `symlink_metadata` that `path` does not exist on disk (catching dangling symlinks).
+fn ensure_target_path_absent(path: &Path) -> Result<(), CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(CoreError::TargetPathExists),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+/// Joins a normalized vault prefix and relative path suffix into a validated [`VaultPath`] string.
+fn join_vault_path_suffix(base_vault_path: &str, suffix: &Path) -> Result<String, CoreError> {
+    let mut combined = base_vault_path.trim_end_matches('/').to_owned();
+    for component in suffix.components() {
+        let segment = component
+            .as_os_str()
+            .to_str()
+            .ok_or(CoreError::InvalidVaultPathSegment)?;
+        combined.push('/');
+        combined.push_str(segment);
+    }
+    Ok(VaultPath::parse(&combined)?.as_str().to_owned())
+}
+
+/// Logs and publishes startup crash-recovery or degradation transitions when opening a vault.
+fn record_startup_recovery_outcome(sink: &mut EventLogSink<'_>, recovery: &StartupRecoveryOutcome) {
+    if !recovery.had_recovery_or_degradation {
+        return;
+    }
+    let level = if recovery.health.status == IndexHealthStatus::Degraded {
+        LogLevel::Error
+    } else {
+        LogLevel::Warn
+    };
+    sink.record_log_lazy(
+        level,
+        &LogSource::CoreSubsystem(LogSubsystem::Index),
+        "index.startup_recovery",
+        recovery.diagnostic.as_deref(),
+        |fields| {
+            fields.insert("action".to_owned(), recovery.action.as_str().to_owned());
+            fields.insert(
+                "index_status".to_owned(),
+                recovery.health.status.as_str().to_owned(),
+            );
+        },
+    );
+    sink.emit(CoreEvent::IndexHealthChanged {
+        health: recovery.health.clone(),
+    });
+}
+
+/// Best-effort removes a newly created non-symlink vault directory after `create_vault` fails.
+fn remove_created_vault_dir_if_present(path: &Path) {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if !is_symlink_or_reparse_point(&metadata) && metadata.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Resolves `<state_root>/vaults/<vault_id>` for a validated 10-character Base62 `vault_id`,
+/// rejecting symlinked, reparse-point, non-directory, or escaping `vaults/` or `<vault_id>/` paths.
 fn resolve_vault_local_dir(config: &ConfigService, vault_id: &str) -> Option<PathBuf> {
     if !is_valid_entity_id(vault_id) {
         return None;
     }
     let parent = config.config_path()?.parent()?;
-    Some(parent.join(VAULTS_LOCAL_SUBDIRECTORY).join(vault_id))
+    let canonical_parent = fs::canonicalize(parent).ok()?;
+    let vaults_dir = parent.join(VAULTS_LOCAL_SUBDIRECTORY);
+    let local_dir = vaults_dir.join(vault_id);
+
+    let canonical_vaults = match verify_non_symlink_subdir(&canonical_parent, &vaults_dir) {
+        SubdirVerification::Missing => return Some(local_dir),
+        SubdirVerification::Rejected => return None,
+        SubdirVerification::Valid(path) => path,
+    };
+    match verify_non_symlink_subdir(&canonical_vaults, &local_dir) {
+        SubdirVerification::Missing | SubdirVerification::Valid(_) => Some(local_dir),
+        SubdirVerification::Rejected => None,
+    }
 }
 
 /// Cleans up partial external plugin, `vault_local`, ruleset, and logger state after a failed vault open.
@@ -1141,4 +1475,27 @@ fn rollback_failed_vault_open(deps: &mut VaultLifecycleDeps<'_>, vault_epoch: u6
     );
     deps.plugins.sync_active_rulesets(None, &mut sink);
     let _ = deps.logging.set_vault_context_with_id(None, None);
+}
+
+/// Verifies that `child`, when present under `canonical_parent`, is a real non-symlink directory
+/// canonically contained beneath `canonical_parent`.
+fn verify_non_symlink_subdir(canonical_parent: &Path, child: &Path) -> SubdirVerification {
+    match fs::symlink_metadata(child) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+                return SubdirVerification::Rejected;
+            }
+            let Ok(canonical_child) = fs::canonicalize(child) else {
+                return SubdirVerification::Rejected;
+            };
+            if strip_path_prefix_with_case(&canonical_child, canonical_parent, cfg!(windows))
+                .is_none()
+            {
+                return SubdirVerification::Rejected;
+            }
+            SubdirVerification::Valid(canonical_child)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => SubdirVerification::Missing,
+        Err(_) => SubdirVerification::Rejected,
+    }
 }

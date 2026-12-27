@@ -14,7 +14,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
-use stratomicon_library::{generate_base62_id, NomUtcTimestamp, NOM_ENTITY_ID_LEN};
+use stratomicon_library::{
+    generate_base62_id, is_forbidden_control_or_bidi, is_valid_entity_id,
+    sanitize_single_line_label, NomUtcTimestamp, NOM_ENTITY_ID_LEN,
+};
 
 use crate::change_group::{
     BeginChangeGroupRequest, ChangeGroupEntry, ChangeGroupStatus, ChangeGroupStepOutcome,
@@ -25,14 +28,25 @@ use crate::change_group::{
 use crate::error::CoreError;
 use crate::events::{CoreEvent, MutationSource};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::runtime::MAX_RELATIVE_PATH_BYTES;
 
 use super::telemetry::EventLogSink;
 
-/// Maximum retry attempts when generating a unique change group ID.
-const MAX_ID_ATTEMPTS: usize = 64;
+/// Maximum UTF-8 byte length retained for identifier tokens (`entity_id`, `block_id`, `field_name`,
+/// `operation`, `error_code`) inside a [`ChangeGroupEntry`].
+pub(crate) const MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length retained for sanitized error messages inside a [`ChangeGroupEntry`].
+pub(crate) const MAX_CHANGE_GROUP_ENTRY_MESSAGE_BYTES: usize = 512;
 
 /// Prefix distinguishing change group IDs from 10-character Base62 entity IDs.
 const CHANGE_GROUP_ID_PREFIX: &str = "cg-";
+
+/// Maximum UTF-8 byte length retained for revision tokens inside a [`ChangeGroupEntry`].
+const MAX_CHANGE_GROUP_ENTRY_REVISION_BYTES: usize = 128;
+
+/// Maximum retry attempts when generating a unique change group ID.
+const MAX_ID_ATTEMPTS: usize = 64;
 
 /// Input payload describing one completed, previewed, or failed step recorded into a change group.
 pub(crate) struct RecordedChangeGroupStep {
@@ -47,6 +61,7 @@ pub(crate) struct RecordedChangeGroupStep {
     pub(crate) operation: String,
     pub(crate) outcome: ChangeGroupStepOutcome,
     pub(crate) relative_path: Option<String>,
+    pub(crate) track_affected_entity: bool,
 }
 
 /// Bounded in-memory registry of active and recently finished change groups for the open vault.
@@ -121,9 +136,6 @@ impl ChangeGroupService {
             vault_epoch,
         };
         let summary = record.to_summary();
-        self.groups.insert(change_group_id.clone(), record);
-        self.insertion_order.push_back(change_group_id);
-
         sink.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -139,7 +151,9 @@ impl ChangeGroupService {
                 }
             },
         );
-        emit_change_group_updated(sink, &summary);
+        emit_change_group_updated(sink, &record);
+        self.groups.insert(change_group_id.clone(), record);
+        self.insertion_order.push_back(change_group_id);
         Ok(summary)
     }
 
@@ -191,7 +205,7 @@ impl ChangeGroupService {
             source,
             &summary,
         );
-        emit_change_group_updated(sink, &summary);
+        emit_change_group_updated(sink, record);
         Ok(summary)
     }
 
@@ -238,7 +252,7 @@ impl ChangeGroupService {
             LogLevel::Info
         };
         log_terminal_change_group(sink, "change_group.finish", level, source, &summary);
-        emit_change_group_updated(sink, &summary);
+        emit_change_group_updated(sink, record);
         Ok(summary)
     }
 
@@ -290,7 +304,7 @@ impl ChangeGroupService {
     }
 
     /// Appends one completed, previewed, or failed step to `change_group_id` and emits
-    /// [`CoreEvent::ChangeGroupUpdated`].
+    /// [`CoreEvent::ChangeGroupUpdated`] in `O(1)` without cloning prior entries.
     pub(crate) fn record_step(
         &mut self,
         change_group_id: &str,
@@ -300,11 +314,15 @@ impl ChangeGroupService {
         let Some(record) = self.groups.get_mut(change_group_id) else {
             return;
         };
-        if record.entries.len() >= MAX_ENTRIES_PER_CHANGE_GROUP {
+        if record.status != ChangeGroupStatus::Active
+            || record.entries.len() >= MAX_ENTRIES_PER_CHANGE_GROUP
+        {
             return;
         }
         let step_index = record.entries.len() + 1;
-        record.affected_entity_ids.insert(step.entity_id.clone());
+        if step.track_affected_entity && is_valid_entity_id(&step.entity_id) {
+            record.affected_entity_ids.insert(step.entity_id.clone());
+        }
         match step.outcome {
             ChangeGroupStepOutcome::Committed => {
                 record.succeeded_count = record.succeeded_count.saturating_add(1);
@@ -317,22 +335,51 @@ impl ChangeGroupService {
             }
         }
         record.entries.push(ChangeGroupEntry {
-            after_revision: step.after_revision,
-            before_revision: step.before_revision,
-            block_id: step.block_id,
-            conflict_current_revision: step.conflict_current_revision,
-            entity_id: step.entity_id,
-            error_code: step.error_code,
-            error_message: step.error_message,
-            field_name: step.field_name,
-            operation: step.operation,
+            after_revision: sanitize_and_bound_optional_text(
+                step.after_revision,
+                MAX_CHANGE_GROUP_ENTRY_REVISION_BYTES,
+            ),
+            before_revision: sanitize_and_bound_optional_text(
+                step.before_revision,
+                MAX_CHANGE_GROUP_ENTRY_REVISION_BYTES,
+            ),
+            block_id: sanitize_and_bound_optional_text(
+                step.block_id,
+                MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES,
+            ),
+            conflict_current_revision: sanitize_and_bound_optional_text(
+                step.conflict_current_revision,
+                MAX_CHANGE_GROUP_ENTRY_REVISION_BYTES,
+            ),
+            entity_id: sanitize_and_bound_text(
+                step.entity_id,
+                MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES,
+            ),
+            error_code: sanitize_and_bound_optional_text(
+                step.error_code,
+                MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES,
+            ),
+            error_message: sanitize_and_bound_optional_text(
+                step.error_message,
+                MAX_CHANGE_GROUP_ENTRY_MESSAGE_BYTES,
+            ),
+            field_name: sanitize_and_bound_optional_text(
+                step.field_name,
+                MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES,
+            ),
+            operation: sanitize_and_bound_text(
+                step.operation,
+                MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES,
+            ),
             outcome: step.outcome,
-            relative_path: step.relative_path,
+            relative_path: sanitize_and_bound_optional_text(
+                step.relative_path,
+                MAX_RELATIVE_PATH_BYTES,
+            ),
             step_index,
             timestamp: NomUtcTimestamp::now(),
         });
-        let summary = record.to_summary();
-        emit_change_group_updated(sink, &summary);
+        emit_change_group_updated(sink, record);
     }
 
     /// Allocates a unique `cg-<10-base62>` identifier not currently stored in `self.groups`.
@@ -419,17 +466,17 @@ impl ChangeGroupRecord {
     }
 }
 
-/// Emits a [`CoreEvent::ChangeGroupUpdated`] notification summarizing `summary`.
-fn emit_change_group_updated(sink: &mut EventLogSink<'_>, summary: &ChangeGroupSummary) {
+/// Emits a [`CoreEvent::ChangeGroupUpdated`] notification directly from `record` header/counter fields.
+fn emit_change_group_updated(sink: &mut EventLogSink<'_>, record: &ChangeGroupRecord) {
     sink.emit(CoreEvent::ChangeGroupUpdated {
-        change_group_id: summary.change_group_id.clone(),
-        dry_run: summary.dry_run,
-        failed_count: summary.failed_count,
-        planned_count: summary.planned_count,
-        previewed_count: summary.previewed_count,
-        status: summary.status,
-        succeeded_count: summary.succeeded_count,
-        title: summary.title.clone(),
+        change_group_id: record.change_group_id.clone(),
+        dry_run: record.dry_run,
+        failed_count: record.failed_count,
+        planned_count: record.planned_count,
+        previewed_count: record.previewed_count,
+        status: record.status,
+        succeeded_count: record.succeeded_count,
+        title: record.title.clone(),
     });
 }
 
@@ -466,13 +513,36 @@ fn log_terminal_change_group(
     );
 }
 
+/// Sanitizes control/`BiDi`/line-break scalars and clamps an optional string to `max_bytes`.
+fn sanitize_and_bound_optional_text(value: Option<String>, max_bytes: usize) -> Option<String> {
+    value.map(|text| sanitize_and_bound_text(text, max_bytes))
+}
+
+/// Sanitizes control/`BiDi`/line-break scalars and clamps `text` on a valid UTF-8 boundary to at
+/// most `max_bytes`, avoiding reallocation when `text` is already clean and within bounds.
+fn sanitize_and_bound_text(text: String, max_bytes: usize) -> String {
+    let needs_sanitization = text.len() > max_bytes
+        || text.trim() != text
+        || text.chars().any(|character| {
+            matches!(character, '\n' | '\r' | '\t') || is_forbidden_control_or_bidi(character)
+        });
+    if needs_sanitization {
+        sanitize_single_line_label(&text, max_bytes)
+    } else {
+        text
+    }
+}
+
 /// Validates a bounded optional multi-line description string rejecting NUL and forbidden control/BiDi scalars.
 fn validate_multiline_text(raw: &str, max_bytes: usize) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.len() > max_bytes {
         return Err(CoreError::ChangeGroupInvalidInput);
     }
-    if trimmed.chars().any(is_forbidden_nom_scalar) {
+    if trimmed.chars().any(|scalar| {
+        is_forbidden_nom_scalar(scalar)
+            || (is_forbidden_control_or_bidi(scalar) && !matches!(scalar, '\n' | '\r' | '\t'))
+    }) {
         return Err(CoreError::ChangeGroupInvalidInput);
     }
     Ok(trimmed.to_owned())
@@ -493,7 +563,8 @@ fn validate_origin_label(raw: &str, max_bytes: usize) -> Result<String, CoreErro
     Ok(trimmed.to_owned())
 }
 
-/// Validates a bounded single-line text value rejecting newlines, NUL, and forbidden control/BiDi scalars.
+/// Validates a bounded single-line text value rejecting newlines, tabs, Unicode line separators,
+/// NUL, and forbidden control/BiDi scalars.
 fn validate_single_line_text(
     raw: &str,
     max_bytes: usize,
@@ -503,11 +574,187 @@ fn validate_single_line_text(
     if (!allow_empty && trimmed.is_empty()) || trimmed.len() > max_bytes {
         return Err(CoreError::ChangeGroupInvalidInput);
     }
-    if trimmed
-        .chars()
-        .any(|scalar| scalar == '\n' || scalar == '\r' || is_forbidden_nom_scalar(scalar))
-    {
+    if trimmed.chars().any(|scalar| {
+        matches!(scalar, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}')
+            || is_forbidden_control_or_bidi(scalar)
+            || is_forbidden_nom_scalar(scalar)
+    }) {
         return Err(CoreError::ChangeGroupInvalidInput);
     }
     Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::events::EventBus;
+    use crate::logging::LogStore;
+
+    use super::*;
+
+    #[test]
+    fn record_step_ignores_non_active_groups_and_bounds_caller_fields() {
+        let mut service = ChangeGroupService::new();
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+        let mut sink = EventLogSink::new(&mut events, &mut logger, 1, MutationSource::Api);
+
+        let started = service
+            .begin(
+                &BeginChangeGroupRequest {
+                    title: "Guard test".to_owned(),
+                    ..BeginChangeGroupRequest::default()
+                },
+                1,
+                MutationSource::Api,
+                &mut sink,
+            )
+            .expect("begin group");
+
+        service.record_step(
+            &started.change_group_id,
+            RecordedChangeGroupStep {
+                after_revision: None,
+                before_revision: None,
+                block_id: Some("é".repeat(100)),
+                conflict_current_revision: None,
+                entity_id: "not-valid-entity-id-".repeat(20),
+                error_code: Some("e".repeat(120)),
+                error_message: Some("m".repeat(2_048)),
+                field_name: Some("f".repeat(120)),
+                operation: "op".repeat(100),
+                outcome: ChangeGroupStepOutcome::Failed,
+                relative_path: Some("p".repeat(2_048)),
+                track_affected_entity: true,
+            },
+            &mut sink,
+        );
+
+        let active_summary = service
+            .get(&started.change_group_id)
+            .expect("active summary");
+        assert_eq!(active_summary.entries.len(), 1);
+        assert_eq!(active_summary.affected_entity_ids, Vec::<String>::new());
+        let entry = &active_summary.entries[0];
+        assert!(entry.entity_id.len() <= 64);
+        assert!(entry.block_id.as_deref().map_or(0, str::len) <= 64);
+        assert!(entry.field_name.as_deref().map_or(0, str::len) <= 64);
+        assert!(entry.error_code.as_deref().map_or(0, str::len) <= 64);
+        assert!(entry.operation.len() <= 64);
+        assert!(entry.error_message.as_deref().map_or(0, str::len) <= 512);
+        assert!(entry.relative_path.as_deref().map_or(0, str::len) <= 1_024);
+
+        let _ = service
+            .finish(&started.change_group_id, MutationSource::Api, &mut sink)
+            .expect("finish group");
+        service.record_step(
+            &started.change_group_id,
+            RecordedChangeGroupStep {
+                after_revision: None,
+                before_revision: None,
+                block_id: None,
+                conflict_current_revision: None,
+                entity_id: "4vAlIdId01".to_owned(),
+                error_code: None,
+                error_message: None,
+                field_name: None,
+                operation: "save_entity".to_owned(),
+                outcome: ChangeGroupStepOutcome::Committed,
+                relative_path: Some("Alpha.nom".to_owned()),
+                track_affected_entity: true,
+            },
+            &mut sink,
+        );
+        let finished_summary = service
+            .get(&started.change_group_id)
+            .expect("finished summary");
+        assert_eq!(
+            finished_summary.entries.len(),
+            1,
+            "record_step must ignore steps targeting non-Active change groups"
+        );
+        assert_eq!(finished_summary.succeeded_count, 0);
+    }
+
+    #[test]
+    fn change_group_metadata_rejects_bidi_marks_tabs_and_unicode_line_separators() {
+        let mut service = ChangeGroupService::new();
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+        let mut sink = EventLogSink::new(&mut events, &mut logger, 1, MutationSource::Api);
+
+        for invalid_title in [
+            "Spoof \u{200F}title",
+            "Spoof \u{200E}title",
+            "Spoof \u{061C}title",
+            "Line1\u{2028}Line2",
+            "Line1\u{2029}Line2",
+            "Col1\tCol2",
+        ] {
+            let result = service.begin(
+                &BeginChangeGroupRequest {
+                    title: invalid_title.to_owned(),
+                    ..BeginChangeGroupRequest::default()
+                },
+                1,
+                MutationSource::Api,
+                &mut sink,
+            );
+            assert!(
+                matches!(result, Err(CoreError::ChangeGroupInvalidInput)),
+                "begin must reject invalid title `{invalid_title:?}`, got {result:?}"
+            );
+        }
+
+        for invalid_description in [
+            "Desc \u{200F}spoof",
+            "Desc \u{200E}spoof",
+            "Desc \u{061C}spoof",
+        ] {
+            let result = service.begin(
+                &BeginChangeGroupRequest {
+                    description: Some(invalid_description.to_owned()),
+                    title: "Clean title".to_owned(),
+                    ..BeginChangeGroupRequest::default()
+                },
+                1,
+                MutationSource::Api,
+                &mut sink,
+            );
+            assert!(
+                matches!(result, Err(CoreError::ChangeGroupInvalidInput)),
+                "begin must reject BiDi description `{invalid_description:?}`, got {result:?}"
+            );
+        }
+
+        let valid_group = service
+            .begin(
+                &BeginChangeGroupRequest {
+                    description: Some("Line one\n\tLine two".to_owned()),
+                    title: "Clean title".to_owned(),
+                    ..BeginChangeGroupRequest::default()
+                },
+                1,
+                MutationSource::Api,
+                &mut sink,
+            )
+            .expect("begin with clean multiline description");
+
+        for invalid_reason in [
+            "Reason \u{200F}spoof",
+            "Reason \u{061C}spoof",
+            "Reason\u{2029}break",
+            "Reason\ttab",
+        ] {
+            let cancel_result = service.cancel(
+                &valid_group.change_group_id,
+                Some(invalid_reason),
+                MutationSource::Api,
+                &mut sink,
+            );
+            assert!(
+                matches!(cancel_result, Err(CoreError::ChangeGroupInvalidInput)),
+                "cancel must reject invalid reason `{invalid_reason:?}`, got {cancel_result:?}"
+            );
+        }
+    }
 }

@@ -9,6 +9,10 @@
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, nomFilesEqual, parseTagsInput } from "./editor_model.js";
 import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
+import {
+    isValidNomBlockChildren,
+    sanitizeIncomingEntityFile,
+} from "./nom_draft_validation.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -343,7 +347,96 @@ export function handleInlineFocusOut(runtime, editorRoot, event, commitAction, p
 }
 
 /**
+ * Updates one Top-Level Block in `paneId`'s working draft `NomFile` on live input from a block
+ * view (such as an isolated external block handler) without re-rendering and schedules autosave.
+ * Enforces strict block ownership via `expectedBlockId` (or `blockIndex`) and preserves the owned
+ * block's stable `id` and `directive`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {number} blockIndex Zero-based block index.
+ * @param {NomBlock} updatedBlock Updated block AST node.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @param {string | null} [expectedBlockId] Trusted host-captured block ID bound to the mounted block card.
+ */
+export function handleInputBlock(
+    runtime,
+    controllers,
+    blockIndex,
+    updatedBlock,
+    paneId,
+    expectedBlockId = null
+) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || pane.activeDetail === null || !pane.editMode || pane.rawMode) {
+        return;
+    }
+    if (!updatedBlock || typeof updatedBlock !== "object") {
+        return;
+    }
+    if (pane.draftFile === null) {
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
+    }
+    const blocks = pane.draftFile.entity.blocks;
+    const pinnedBlockId =
+        typeof expectedBlockId === "string" && expectedBlockId.length > 0 ? expectedBlockId : null;
+    const activeInlineBlockId =
+        pane.inlineTarget?.kind === "block" && typeof pane.inlineTarget.blockId === "string"
+            ? pane.inlineTarget.blockId
+            : null;
+    let targetIndex = -1;
+    if (pinnedBlockId !== null) {
+        targetIndex = blocks.findIndex((candidate) => candidate.id === pinnedBlockId);
+    } else if (activeInlineBlockId !== null) {
+        targetIndex = blocks.findIndex((candidate) => candidate.id === activeInlineBlockId);
+    }
+    if (
+        pinnedBlockId === null &&
+        targetIndex < 0 &&
+        Number.isInteger(blockIndex) &&
+        blockIndex >= 0 &&
+        blockIndex < blocks.length
+    ) {
+        targetIndex = blockIndex;
+    }
+    if (targetIndex < 0 || targetIndex >= blocks.length) {
+        return;
+    }
+    const existingBlock = blocks[targetIndex];
+    if (
+        typeof updatedBlock.id === "string" &&
+        updatedBlock.id.length > 0 &&
+        updatedBlock.id !== existingBlock.id
+    ) {
+        return;
+    }
+    if (
+        updatedBlock.children !== undefined &&
+        !isValidNomBlockChildren(updatedBlock.children)
+    ) {
+        return;
+    }
+    blocks[targetIndex] = {
+        ...existingBlock,
+        children:
+            updatedBlock.children !== undefined
+                ? cloneNomFile(updatedBlock.children)
+                : existingBlock.children,
+        directive: existingBlock.directive,
+        id: existingBlock.id,
+    };
+    pane.document?.transition({
+        draftFile: pane.draftFile,
+        sourceViewId: pane.viewId,
+        type: DOCUMENT_EVENTS.LOCAL_EDIT,
+        vaultGeneration: runtime.state.vaultGeneration,
+    });
+    controllers.save.scheduleAutoSave(pane.paneId);
+    controllers.navigation.syncWindowShellMeta(pane.paneId);
+}
+
+/**
  * Updates `paneId`'s working draft `NomFile` on live input from an entity view and schedules autosave.
+ * Enforces structural validity, strict entity ownership, and rejects writes while `pane.rawMode` is active.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {NomFile} updatedFile Updated working draft `NomFile`.
@@ -351,17 +444,22 @@ export function handleInlineFocusOut(runtime, editorRoot, event, commitAction, p
  */
 export function handleInputFile(runtime, controllers, updatedFile, paneId) {
     const pane = runtime.getPane(paneId);
-    if (pane === null || pane.activeDetail === null || !pane.editMode) {
+    if (pane === null || pane.activeDetail === null || !pane.editMode || pane.rawMode) {
         return;
     }
-    pane.draftFile = updatedFile;
+    const sanitizedFile = sanitizeIncomingEntityFile(pane.activeDetail.file, updatedFile);
+    if (sanitizedFile === null) {
+        return;
+    }
+    pane.draftFile = sanitizedFile;
     pane.document?.transition({
-        draftFile: updatedFile,
+        draftFile: sanitizedFile,
         sourceViewId: pane.viewId,
         type: DOCUMENT_EVENTS.LOCAL_EDIT,
         vaultGeneration: runtime.state.vaultGeneration,
     });
     controllers.save.scheduleAutoSave(pane.paneId);
+    controllers.navigation?.syncWindowShellMeta?.(pane.paneId);
 }
 
 /**

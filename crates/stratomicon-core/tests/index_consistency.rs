@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
-    CreateEntityRequest, EntityDetail, EntityFilter, FieldNode, FileNode, IndexHealthStatus,
-    IndexRepairAction, OpenedVaultFile, RawNomSaveResult, Revision,
-    INDEX_RECOVERY_LEDGER_FILE_NAME,
+    CreateEntityRequest, EntityDetail, EntityFilter, EventReplay, FieldNode, FileNode,
+    IndexHealthStatus, IndexRepairAction, OpenedVaultFile, RawNomSaveResult, Revision, RuntimeMode,
+    VaultQuery, INDEX_RECOVERY_LEDGER_FILE_NAME,
 };
 
 type CapturedEvents = Arc<Mutex<Vec<CoreEventEnvelope>>>;
@@ -606,5 +606,708 @@ fn unrecoverable_index_error_enters_degraded_without_panic_preserving_nom_files(
     assert_eq!(indexed_after_recovery[0].id, entity_id);
 
     let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[test]
+fn concurrent_mutation_during_off_lock_rebuild_preserves_rebuilding_status_and_query_barriers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (vault_dir, mut core, _events) = open_test_vault("rebuilding-clobber")?;
+    let read_handle = core.read_handle();
+    let query = VaultQuery::default();
+
+    let prepared = core.begin_index_rebuild()?;
+    assert_eq!(
+        core.get_index_health()?.status,
+        IndexHealthStatus::Rebuilding
+    );
+    assert!(matches!(
+        core.query_vault(&query),
+        Err(CoreError::IndexDegraded)
+    ));
+    assert!(matches!(
+        read_handle.query_vault(&query),
+        Err(CoreError::IndexDegraded)
+    ));
+
+    // Concurrent .nom mutation while prepared.build_staging() runs off-lock.
+    let _ = create_document(&mut core, "Concurrent.nom")?;
+
+    assert_eq!(
+        core.get_index_health()?.status,
+        IndexHealthStatus::Rebuilding,
+        "concurrent commit during off-lock rebuild must not clobber Rebuilding into Dirty"
+    );
+    assert!(
+        matches!(core.query_vault(&query), Err(CoreError::IndexDegraded)),
+        "CoreApi::query_vault must remain blocked while Rebuilding"
+    );
+    assert!(
+        matches!(
+            read_handle.query_vault(&query),
+            Err(CoreError::IndexDegraded)
+        ),
+        "CoreReadHandle::query_vault must remain blocked while Rebuilding"
+    );
+
+    let built = prepared.build_staging()?;
+    let _ = core.commit_index_rebuild(built)?;
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
+    assert!(core.query_vault(&query).is_ok());
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[test]
+fn aborted_rebuild_does_not_downgrade_degraded_index_to_dirty_or_unblock_queries(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_dir = common::unique_temp_vault("degraded-downgrade");
+    fs::create_dir_all(&vault_dir)?;
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )?;
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core.open_vault(vault_dir.to_str().ok_or("utf8 path")?, false)?;
+
+    let first_prepared = core.begin_index_rebuild()?;
+    core.fail_index_rebuild(first_prepared.vault_epoch(), &CoreError::IndexDegraded);
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Degraded);
+    assert!(matches!(
+        core.list_entities(&EntityFilter::default()),
+        Err(CoreError::IndexDegraded)
+    ));
+
+    // Start a second rebuild and remove its staging file so commit_index_rebuild fails during swap.
+    let second_prepared = core.begin_index_rebuild()?;
+    let built = second_prepared.build_staging()?;
+    for entry in fs::read_dir(vault_dir.join(".stratomicon"))? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rebuild-staging-"))
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    assert!(core.commit_index_rebuild(built).is_err());
+
+    assert_eq!(
+        core.get_index_health()?.status,
+        IndexHealthStatus::Degraded,
+        "aborted rebuild must never downgrade Degraded to Dirty"
+    );
+    assert!(matches!(
+        core.list_entities(&EntityFilter::default()),
+        Err(CoreError::IndexDegraded)
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[test]
+fn commit_index_rebuild_recovers_from_degraded_when_concurrent_write_occurs_during_staging(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (vault_dir, mut core, _events) = open_test_vault("degraded-concurrent-write-rebuild")?;
+    let created = create_document(&mut core, "Resilient.nom")?;
+    let entity_id = created.file.entity.id.clone();
+    let _ = core.close_vault();
+
+    // Force Degraded with self.index = None by obstructing index.sqlite3 with a directory.
+    let db_path = sqlite_path(&vault_dir);
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
+    let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
+    fs::create_dir_all(db_path.join("blocker"))?;
+
+    let vault_str = vault_dir.to_str().ok_or("utf8 path")?;
+    let mut degraded_core = common::core_with_app_plugins();
+    let snapshot = degraded_core.open_vault(vault_str, false)?;
+    assert_eq!(snapshot.index_health.status, IndexHealthStatus::Degraded);
+
+    // Clear the blocker and start an off-lock rebuild.
+    fs::remove_dir_all(&db_path)?;
+    let prepared = degraded_core.begin_index_rebuild()?;
+    let built = prepared.build_staging()?;
+
+    // Commit a raw .nom edit on disk while staging ran off-lock -> Stage 4 returns IndexDegraded
+    // and content_revision increments.
+    let current_rev = match degraded_core.open_vault_file("Resilient.nom", None)? {
+        OpenedVaultFile::NomEntity { detail, .. } => detail.revision,
+        other => return Err(format!("expected NomEntity, got {other:?}").into()),
+    };
+    let updated_raw = format!(
+        "NOM 1.0.0\n\ndocument {entity_id} 2026-12-23T09:30:00Z {{\n    doc_spec 0.1.0\n\n    text b1CoNc 2026-12-23T09:30:00Z {{\n        body \"Concurrent raw edit during degraded staging\"\n    }}\n}}\n"
+    );
+    let _ = degraded_core.save_raw_nom_file("Resilient.nom", &updated_raw, &current_rev)?;
+
+    let stats = degraded_core.commit_index_rebuild(built);
+    assert!(
+        stats.is_ok(),
+        "commit_index_rebuild must catch up and mark Current: {stats:?}"
+    );
+    assert_eq!(
+        degraded_core.get_index_health()?.status,
+        IndexHealthStatus::Current
+    );
+    let hits = degraded_core.list_entities(&EntityFilter {
+        search_query: Some("Concurrent raw edit during degraded staging".to_owned()),
+        ..EntityFilter::default()
+    })?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, entity_id);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[test]
+fn degraded_index_blocks_queries_across_writer_and_readers_when_rebuild_begins(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_dir = common::unique_temp_vault("degraded-rebuild-escape");
+    fs::create_dir_all(&vault_dir)?;
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )?;
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core.open_vault(vault_dir.to_str().ok_or("utf8 path")?, false)?;
+    let read_handle = core.read_handle();
+    let epoch = core.vault_epoch();
+
+    core.fail_index_rebuild(epoch, &CoreError::IndexDegraded);
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Degraded);
+    assert!(matches!(
+        core.list_entities(&EntityFilter::default()),
+        Err(CoreError::IndexDegraded)
+    ));
+    assert!(matches!(
+        read_handle.list_entities(&EntityFilter::default()),
+        Err(CoreError::IndexDegraded)
+    ));
+
+    let _prepared = core.begin_index_rebuild()?;
+    assert_eq!(
+        core.get_index_health()?.status,
+        IndexHealthStatus::Rebuilding
+    );
+    assert!(
+        matches!(
+            core.list_entities(&EntityFilter::default()),
+            Err(CoreError::IndexDegraded)
+        ),
+        "CoreApi must continue returning IndexDegraded while rebuilding a degraded index"
+    );
+    assert!(
+        matches!(
+            read_handle.list_entities(&EntityFilter::default()),
+            Err(CoreError::IndexDegraded)
+        ),
+        "CoreReadHandle must continue returning IndexDegraded while rebuilding a degraded index"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[test]
+fn relocate_folder_while_dirty_reconciles_subtrees_without_dropping_or_orphaning_entities(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Case 1: Dirty source prefix (`projects -> initiatives` fails Stage 4, then `initiatives -> shipped`).
+    let (source_vault_dir, mut source_core, _source_events) =
+        open_test_vault("relocate-dirty-source")?;
+    let plan_document = create_document(&mut source_core, "projects/Plan.nom")?;
+    let plan_entity_id = plan_document.file.entity.id.clone();
+
+    exec_sqlite_batch(
+        &source_vault_dir,
+        "CREATE TRIGGER fail_upd BEFORE UPDATE ON entities \
+         BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+    )?;
+    let first_rename = source_core.rename_folder("projects", "initiatives")?;
+    assert_eq!(first_rename.index_status, IndexHealthStatus::Dirty);
+
+    exec_sqlite_batch(&source_vault_dir, "DROP TRIGGER fail_upd;")?;
+    let _second_rename = source_core.rename_folder("initiatives", "shipped")?;
+    assert!(source_vault_dir.join("shipped/Plan.nom").is_file());
+
+    let source_repair = source_core.repair_index(false)?;
+    assert_eq!(source_repair.health.status, IndexHealthStatus::Current);
+    let resolved_plan = source_core
+        .get_entity(&plan_entity_id)
+        .expect("moved entity must survive targeted repair after dirty source rename");
+    assert_eq!(resolved_plan.relative_path, "shipped/Plan.nom");
+    let _ = fs::remove_dir_all(&source_vault_dir);
+
+    // Case 2: Dirty target prefix (`delete_folder("archive")` fails Stage 4, then `rename_folder("drafts", "archive")`).
+    let (vault_dir_2, mut core_2, _events_2) = open_test_vault("relocate-dirty-target")?;
+    let ghost_doc = create_document(&mut core_2, "archive/Ghost.nom")?;
+    let keep_doc = create_document(&mut core_2, "drafts/Keep.nom")?;
+    exec_sqlite_batch(
+        &vault_dir_2,
+        "CREATE TRIGGER fail_del BEFORE DELETE ON entities \
+         BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+    )?;
+    let deleted_archive = core_2.delete_folder("archive", true)?;
+    assert_eq!(deleted_archive.index_status, IndexHealthStatus::Dirty);
+
+    exec_sqlite_batch(&vault_dir_2, "DROP TRIGGER fail_del;")?;
+    let renamed_into_archive = core_2.rename_folder("drafts", "archive")?;
+    if renamed_into_archive.index_status != IndexHealthStatus::Current {
+        let _ = core_2.repair_index(false)?;
+    }
+    assert_eq!(
+        core_2.get_index_health()?.status,
+        IndexHealthStatus::Current
+    );
+    assert!(
+        matches!(
+            core_2.get_entity(&ghost_doc.file.entity.id),
+            Err(CoreError::EntityNotFound)
+        ),
+        "deleted ghost entity in dirty target prefix must not survive under Current status"
+    );
+    assert_eq!(
+        core_2.get_entity(&keep_doc.file.entity.id)?.relative_path,
+        "archive/Keep.nom"
+    );
+    let _ = fs::remove_dir_all(&vault_dir_2);
+
+    // Case 3: Dirty descendant dirty_paths (`projects/Alpha.nom` stale + `projects/Beta.nom` unindexed)
+    // before `rename_folder("projects", "archive")`.
+    let (vault_dir_3, mut core_3, _events_3) = open_test_vault("relocate-dirty-descendants")?;
+    let alpha = create_document(&mut core_3, "projects/Alpha.nom")?;
+    exec_sqlite_batch(
+        &vault_dir_3,
+        "CREATE TRIGGER fail_ins BEFORE INSERT ON entities \
+         BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+    )?;
+    let mut alpha_v2 = alpha.file.clone();
+    append_text_block(&mut alpha_v2, "b1AlPh", "UpdatedAlphaTokenV2");
+    let saved_alpha = core_3.save_entity(&alpha_v2, &alpha.revision)?;
+    assert_eq!(saved_alpha.index_status, IndexHealthStatus::Dirty);
+    let beta = create_document(&mut core_3, "projects/Beta.nom")?;
+    assert_eq!(beta.index_status, IndexHealthStatus::Dirty);
+
+    exec_sqlite_batch(&vault_dir_3, "DROP TRIGGER fail_ins;")?;
+    let renamed_3 = core_3.rename_folder("projects", "archive")?;
+    if renamed_3.index_status != IndexHealthStatus::Current {
+        let _ = core_3.repair_index(false)?;
+    }
+    assert_eq!(
+        core_3.get_index_health()?.status,
+        IndexHealthStatus::Current
+    );
+    let alpha_hits = core_3.list_entities(&EntityFilter {
+        search_query: Some("UpdatedAlphaTokenV2".to_owned()),
+        ..EntityFilter::default()
+    })?;
+    assert_eq!(
+        alpha_hits.len(),
+        1,
+        "renamed dirty descendant Alpha.nom must have refreshed FTS content"
+    );
+    assert_eq!(alpha_hits[0].relative_path, "archive/Alpha.nom");
+    assert_eq!(
+        core_3.get_entity(&beta.file.entity.id)?.relative_path,
+        "archive/Beta.nom",
+        "renamed unindexed dirty descendant Beta.nom must be indexed"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir_3);
+    Ok(())
+}
+
+#[test]
+fn move_vault_file_on_dirty_unindexed_nom_reconciles_sqlite_and_clears_target_ghost(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (vault_dir, mut core, _events) = open_test_vault("move-dirty-unindexed-nom")?;
+
+    // Inject transient Stage 4 failure during create_entity so notes/Alpha.nom is on disk,
+    // missing from SQLite, and tracked in dirty_paths.
+    exec_sqlite_batch(
+        &vault_dir,
+        "CREATE TRIGGER fail_ins BEFORE INSERT ON entities \
+         BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+    )?;
+    let created = create_document(&mut core, "notes/Alpha.nom")?;
+    let entity_id = created.file.entity.id.clone();
+    assert_eq!(created.index_status, IndexHealthStatus::Dirty);
+    assert_eq!(
+        core.get_index_health()?.dirty_paths,
+        vec!["notes/Alpha.nom".to_owned()]
+    );
+
+    // Transient fault clears; move notes/Alpha.nom -> notes/Beta.nom via move_vault_file.
+    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_ins;")?;
+    let moved = core.move_vault_file("notes/Alpha.nom", "notes/Beta.nom", None)?;
+    assert!(vault_dir.join("notes/Beta.nom").is_file());
+    if moved.index_status != IndexHealthStatus::Current {
+        let report = core.repair_index(false)?;
+        assert_eq!(report.health.status, IndexHealthStatus::Current);
+    }
+    let fetched = core
+        .get_entity(&entity_id)
+        .expect("moved dirty unindexed .nom entity must be indexed in SQLite");
+    assert_eq!(fetched.relative_path, "notes/Beta.nom");
+
+    // Symmetric case: target holds a dirty ghost row from a failed delete; moving an invalid .nom
+    // file onto that target must delete the stale ghost row instead of leaving it under Current.
+    let ghost = create_document(&mut core, "notes/Ghost.nom")?;
+    let ghost_id = ghost.file.entity.id.clone();
+    fs::write(vault_dir.join("notes/broken.nom"), "BROKEN SYNTAX\n")?;
+    exec_sqlite_batch(
+        &vault_dir,
+        "CREATE TRIGGER fail_del BEFORE DELETE ON entities \
+         BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+    )?;
+    let deleted_ghost = core.delete_entity(&ghost_id, None)?;
+    assert_eq!(deleted_ghost.index_status, IndexHealthStatus::Dirty);
+
+    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_del;")?;
+    let moved_broken = core.move_vault_file("notes/broken.nom", "notes/Ghost.nom", None)?;
+    assert_eq!(moved_broken.index_status, IndexHealthStatus::Current);
+    assert!(
+        matches!(core.get_entity(&ghost_id), Err(CoreError::EntityNotFound)),
+        "stale ghost row at destination must be removed when moving invalid .nom onto it"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_delete_and_create_do_not_fail_or_poison_index_on_unrelated_unreadable_dir(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (vault_dir, mut core, _events) = open_test_vault("stage4-discover-folders")?;
+    let doc = create_document(&mut core, "target/Doc.nom")?;
+    let locked_dir = vault_dir.join("unrelated_locked");
+    fs::create_dir_all(&locked_dir)?;
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))?;
+
+    let delete_result = core.delete_folder("target", true);
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))?;
+    assert!(!vault_dir.join("target").exists());
+    assert!(
+        delete_result.is_ok(),
+        "committed Stage 3 folder delete must not return Err: {delete_result:?}"
+    );
+    assert!(
+        core.get_entity(&doc.file.entity.id).is_err(),
+        "deleted entity must be removed from SQLite"
+    );
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
+
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))?;
+    let create_result = core.create_folder("created_dir");
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))?;
+    assert!(vault_dir.join("created_dir").is_dir());
+    assert_eq!(
+        core.get_index_health()?.status,
+        IndexHealthStatus::Current,
+        "create_folder must not poison healthy index health to Dirty"
+    );
+    let created_folders = create_result
+        .expect("committed Stage 3 folder create must not return Err on unrelated unreadable dir");
+    assert!(created_folders.contains(&"created_dir".to_owned()));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn case_mismatched_delete_move_and_sync_write_keep_sqlite_synced_on_windows(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (vault_dir, mut core, _events) = open_test_vault("case-mismatch-file-ops")?;
+    let created = create_document(&mut core, "Notes/Alpha.nom")?;
+    let entity_id = created.file.entity.id.clone();
+
+    let _ = core.delete_vault_file("notes/alpha.nom", None)?;
+    assert!(!vault_dir.join("Notes/Alpha.nom").exists());
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
+    assert!(
+        matches!(core.get_entity(&entity_id), Err(CoreError::EntityNotFound)),
+        "deleted entity must not remain orphaned in SQLite after case-mismatched delete_vault_file"
+    );
+
+    let created_move = create_document(&mut core, "Notes/Beta.nom")?;
+    let move_id = created_move.file.entity.id.clone();
+    let _ = core.move_vault_file("notes/beta.nom", "notes/gamma.nom", None)?;
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
+    assert_eq!(core.get_entity(&move_id)?.relative_path, "notes/gamma.nom");
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[test]
+fn delete_folder_heals_dirty_descendant_entries_to_current(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (vault_dir, mut core, _events) = open_test_vault("delete-folder-heals-dirty-descendants")?;
+    let mut created = create_document(&mut core, "notes/sub/Alpha.nom")?;
+    append_text_block(&mut created.file, "b1", "Updated before Stage 4 failure");
+
+    exec_sqlite_batch(
+        &vault_dir,
+        "CREATE TRIGGER fail_upsert_notes BEFORE INSERT ON entities BEGIN SELECT RAISE(FAIL, 'simulated busy'); END;",
+    )?;
+    let saved = core.save_entity(&created.file, &created.revision)?;
+    assert_eq!(saved.index_status, IndexHealthStatus::Dirty);
+    let dirty_health = core.get_index_health()?;
+    assert_eq!(dirty_health.status, IndexHealthStatus::Dirty);
+    assert_eq!(
+        dirty_health.dirty_paths,
+        vec!["notes/sub/Alpha.nom".to_owned()]
+    );
+    assert!(ledger_path(&vault_dir).is_file());
+
+    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_upsert_notes;")?;
+    let deleted = core.delete_folder("notes", true)?;
+    assert_eq!(
+        deleted.index_status,
+        IndexHealthStatus::Current,
+        "deleting parent folder cleanly must heal descendant dirty entries to Current"
+    );
+    let healed_health = core.get_index_health()?;
+    assert_eq!(healed_health.status, IndexHealthStatus::Current);
+    assert_eq!(healed_health.dirty_paths, Vec::<String>::new());
+    assert_eq!(healed_health.dirty_prefixes, Vec::<String>::new());
+    assert!(!ledger_path(&vault_dir).exists());
+
+    let _ = fs::remove_dir_all(&vault_dir);
+    Ok(())
+}
+
+#[test]
+fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_crash_marker() {
+    let workspace = common::unique_temp_vault("ruleset-during-rebuild");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let ext_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-rules");
+    fs::create_dir_all(ext_dir.join("rulesets")).expect("create ext ruleset dir");
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )
+    .expect("write Alpha.nom");
+    fs::write(
+        ext_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7eXtRuLe01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id ext-rules\n",
+            "    name \"External rules\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    ruleset_file rs-main 2026-12-06T00:00:00Z {\n",
+            "        path \"rulesets/schema.nom\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        ext_dir.join("rulesets").join("schema.nom"),
+        "NOM 1.0.0\n\nruleset 7rUlEeXt01 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace ext-rules\n    version 0.1.0\n}\n",
+    )
+    .expect("write schema.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("init config");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8"), false)
+        .expect("open vault");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    let prepared = core.begin_index_rebuild().expect("begin off-lock rebuild");
+    let recovery_ledger = ledger_path(&vault_dir);
+    assert_eq!(
+        core.get_index_health().expect("health").status,
+        IndexHealthStatus::Rebuilding
+    );
+    assert!(
+        recovery_ledger.is_file(),
+        "rebuilding crash marker must exist on disk"
+    );
+    let cursor = core.current_event_seq();
+
+    // Concurrent plugin ruleset change while prepared.build_staging() runs off-lock.
+    let _ = core
+        .set_allow_external_plugins(false)
+        .expect("disable external plugins");
+
+    let mid_health = core.get_index_health().expect("mid-rebuild health");
+    assert_eq!(
+        mid_health.status,
+        IndexHealthStatus::Rebuilding,
+        "ruleset refresh must not clobber an active off-lock Rebuilding session"
+    );
+    assert!(
+        mid_health.full_rebuild_required,
+        "ruleset change during rebuild must record full_rebuild_required in the recovery ledger"
+    );
+    assert!(
+        recovery_ledger.is_file(),
+        "rebuilding crash-recovery marker must remain on disk until the off-lock rebuild finishes"
+    );
+    let ledger_json = fs::read_to_string(&recovery_ledger).expect("read recovery ledger");
+    let compact_ledger = ledger_json.replace([' ', '\n', '\r', '\t'], "");
+    assert!(
+        compact_ledger.contains("\"rebuilding\":true")
+            && compact_ledger.contains("\"full_rebuild_required\":true"),
+        "recovery ledger must preserve rebuilding=true and full_rebuild_required=true: {ledger_json}"
+    );
+    if let EventReplay::Events(events) = core.events_since(cursor) {
+        assert!(
+            !events.iter().any(|envelope| matches!(
+                envelope.event,
+                CoreEvent::IndexHealthChanged { ref health } if health.status == IndexHealthStatus::Current
+            )),
+            "must not silently flip to Current mid-rebuild"
+        );
+    }
+
+    // Committing the off-lock build must catch up via post-swap sync and return to Current cleanly.
+    let built = prepared.build_staging().expect("build staging off-lock");
+    let commit_cursor = core.current_event_seq();
+    let _ = core
+        .commit_index_rebuild(built)
+        .expect("commit off-lock rebuild");
+    assert_eq!(
+        core.get_index_health().expect("post-commit health").status,
+        IndexHealthStatus::Current
+    );
+    assert!(
+        !recovery_ledger.exists(),
+        "clean commit must remove the recovery ledger"
+    );
+    if let EventReplay::Events(events) = core.events_since(commit_cursor) {
+        assert!(
+            events.iter().any(|envelope| matches!(
+                envelope.event,
+                CoreEvent::IndexHealthChanged { ref health } if health.status == IndexHealthStatus::Current
+            )),
+            "commit must emit IndexHealthChanged(Current)"
+        );
+    }
+
+    // Verify Degraded root-cause error preservation on ruleset toggle.
+    let prepared_fail = core
+        .begin_index_rebuild()
+        .expect("begin second off-lock rebuild");
+    core.fail_index_rebuild_for_token(
+        prepared_fail.vault_epoch(),
+        prepared_fail.rebuild_id(),
+        &CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )),
+    );
+    let degraded_before = core.get_index_health().expect("degraded health");
+    assert_eq!(degraded_before.status, IndexHealthStatus::Degraded);
+    let degraded_cursor = core.current_event_seq();
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("re-enable external plugins while degraded");
+    let degraded_after = core.get_index_health().expect("still degraded health");
+    assert_eq!(degraded_after.status, IndexHealthStatus::Degraded);
+    assert_eq!(
+        degraded_after.last_error, degraded_before.last_error,
+        "ruleset toggle must not overwrite the root-cause Degraded diagnostic with generic IndexDegraded"
+    );
+    if let EventReplay::Events(events) = core.events_since(degraded_cursor) {
+        assert!(
+            !events
+                .iter()
+                .any(|envelope| matches!(envelope.event, CoreEvent::IndexHealthChanged { .. })),
+            "ruleset toggle while Degraded must not emit a spurious IndexHealthChanged event"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = common::unique_temp_vault("ruleset-dirty-transition");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let ext_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-rules");
+    fs::create_dir_all(ext_dir.join("rulesets"))?;
+    fs::write(
+        ext_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7eXtRuLe02 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id ext-rules\n",
+            "    name \"External rules\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    ruleset_file rs-main 2026-12-06T00:00:00Z {\n",
+            "        path \"rulesets/schema.nom\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    fs::write(
+        ext_dir.join("rulesets").join("schema.nom"),
+        "NOM 1.0.0\n\nruleset 7rUlEeXt02 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace ext-rules\n    version 0.1.0\n}\n",
+    )?;
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core.configure_config_path(&config_file)?;
+    let _ = core.open_vault(vault_dir.to_str().ok_or("utf8 vault")?, false)?;
+    let created = core.create_entity(&CreateEntityRequest {
+        blocks: Vec::new(),
+        directive: "record".into(),
+        fields: Vec::new(),
+        relative_path: Some("Alpha.nom".into()),
+        title: "Alpha".into(),
+    })?;
+
+    exec_sqlite_batch(
+        &vault_dir,
+        "CREATE TRIGGER fail_upsert_dirty BEFORE INSERT ON entities BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )?;
+    let saved = core.save_entity(&created.file, &created.revision)?;
+    assert_eq!(saved.index_status, IndexHealthStatus::Dirty);
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Dirty);
+
+    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_upsert_dirty;")?;
+    let cursor = core.current_event_seq();
+    let _ = core.set_allow_external_plugins(true)?;
+    assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
+    let EventReplay::Events(events) = core.events_since(cursor) else {
+        return Err("expected retained events".into());
+    };
+    assert!(
+        events.iter().any(|envelope| matches!(
+            envelope.event,
+            CoreEvent::IndexHealthChanged { ref health } if health.status == IndexHealthStatus::Current
+        )),
+        "in-place ruleset rebuild transitioning Dirty -> Current must emit IndexHealthChanged(Current)"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
     Ok(())
 }

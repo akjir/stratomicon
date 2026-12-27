@@ -3,7 +3,7 @@
 
 //! Pure-Rust streaming PKWARE `.zip` archive writer for `context.systemFs.compressEntries`.
 
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -48,18 +48,13 @@ struct ZipCentralRecord {
 ///
 /// # Errors
 ///
-/// Returns [`IpcError`] when creating the output file, streaming payloads, exceeding bounds, or cancelling fails.
+/// Returns [`IpcError`] when streaming payloads, exceeding bounds, flushing, or cancelling fails.
 pub(super) fn write_zip_archive(
-    output_path: &Path,
+    output_file: File,
     entries: &[CollectedArchiveEntry],
     cancel_flag: &AtomicBool,
 ) -> Result<(), IpcError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output_path)
-        .map_sysfs_io()?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::new(output_file);
     let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES].into_boxed_slice();
     let mut remaining_budget = MAX_ARCHIVE_INPUT_BYTES;
     let mut offset = 0_u64;

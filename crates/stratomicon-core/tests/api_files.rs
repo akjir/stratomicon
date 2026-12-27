@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use stratomicon_core::{
     ConfigScope, ConfigValue, ConflictResolutionPolicy, CoreApi, CoreError, CoreEvent,
     ExternalFileReconcileOutcome, FileDispatchResult, FileHandlerPreferenceEntry, MutationSource,
-    OpenedVaultFile, PluginError, Revision, RuntimeMode, SyncStrategy,
+    OpenedVaultFile, PluginError, Revision, RuntimeMode, SyncStrategy, MAX_VAULT_BINARY_BYTES,
 };
 
 fn assert_invalid_move_targets_rejected(core: &mut CoreApi) {
@@ -980,4 +980,355 @@ fn create_binary_vault_file_enforces_base64_paths_permissions_and_non_overwrite(
     ));
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn vault_file_mutations_with_expected_revision_reject_oversized_sparse_files_in_o1() {
+    let vault_dir = common::unique_temp_vault("oversized-sparse-occ-dos");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let oversized_binary = vault_dir.join("oversized.bin");
+    let binary_file = fs::File::create(&oversized_binary).expect("create sparse binary");
+    binary_file
+        .set_len((stratomicon_core::MAX_VAULT_BINARY_BYTES as u64) * 2)
+        .expect("set sparse binary length");
+    drop(binary_file);
+
+    let oversized_text = vault_dir.join("oversized.txt");
+    let text_file = fs::File::create(&oversized_text).expect("create sparse text");
+    text_file
+        .set_len(4 * 1024 * 1024)
+        .expect("set sparse text length");
+    drop(text_file);
+
+    let dummy_revision = Revision::from_bytes(b"dummy");
+    assert!(matches!(
+        core.delete_vault_file("oversized.bin", Some(dummy_revision.as_str())),
+        Err(CoreError::BinaryFileTooLarge { .. })
+    ));
+    assert!(matches!(
+        core.move_vault_file("oversized.bin", "moved.bin", Some(dummy_revision.as_str())),
+        Err(CoreError::BinaryFileTooLarge { .. })
+    ));
+    assert!(matches!(
+        core.save_raw_text_file(
+            "oversized.txt",
+            "short replacement",
+            dummy_revision.as_str()
+        ),
+        Err(CoreError::RawTextFileTooLarge { .. })
+    ));
+    // Deleting without expected_revision still skips hashing and succeeds cleanly.
+    let _ = core
+        .delete_vault_file("oversized.bin", None)
+        .expect("unchecked delete of oversized file must still succeed");
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn resolved_vault_file_handle_rejects_swapped_symlinked_parent_directory_across_all_off_lock_ops() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("handle-parent-symlink-escape");
+    let vault_dir = workspace.join("vault");
+    let outside_dir = workspace.join("outside");
+    fs::create_dir_all(vault_dir.join("sub")).expect("create vault/sub");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    fs::write(vault_dir.join("sub").join("data.bin"), b"IN_VAULT").expect("write vault file");
+    fs::write(outside_dir.join("data.bin"), b"OUTSIDE_SECRET").expect("write outside secret");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    let handle = core
+        .resolve_vault_file_handle("sub/data.bin")
+        .expect("resolve initial contained handle");
+
+    // Replace `<vault>/sub` with a symlink pointing outside the vault before off-lock operations.
+    fs::remove_dir_all(vault_dir.join("sub")).expect("remove vault/sub");
+    symlink(&outside_dir, vault_dir.join("sub")).expect("symlink sub -> outside");
+
+    let read_bytes = handle.read_bounded_bytes();
+    assert!(
+        read_bytes.is_err(),
+        "read_bounded_bytes must reject symlinked parent escaping vault, got {read_bytes:?}"
+    );
+    let read_b64 = handle.read_base64();
+    assert!(
+        read_b64.is_err(),
+        "read_base64 must reject symlinked parent escaping vault, got {read_b64:?}"
+    );
+    let read_rng = handle.read_range(0, 64);
+    assert!(
+        read_rng.is_err(),
+        "read_range must reject symlinked parent escaping vault, got {read_rng:?}"
+    );
+    let computed_rev = handle.compute_bounded_revision();
+    assert!(
+        computed_rev.is_err(),
+        "compute_bounded_revision must reject symlinked parent escaping vault, got {computed_rev:?}"
+    );
+    let etag = handle.stat_etag();
+    assert!(
+        etag.is_err(),
+        "stat_etag must reject symlinked parent escaping vault, got {etag:?}"
+    );
+    let conditional_full = handle.read_conditional(None, None);
+    assert!(
+        conditional_full.is_err(),
+        "read_conditional(full) must reject symlinked parent escaping vault, got {conditional_full:?}"
+    );
+    let conditional_range = handle.read_conditional(None, Some("bytes=0-3"));
+    assert!(
+        conditional_range.is_err(),
+        "read_conditional(range) must reject symlinked parent escaping vault, got {conditional_range:?}"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn resolved_vault_file_handle_read_range_enforces_max_vault_binary_bytes_cap() {
+    let vault_dir = common::unique_temp_vault("handle-read-range-cap");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(vault_dir.join("sample.bin"), b"0123456789").expect("write sample.bin");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let handle = core
+        .resolve_vault_file_handle("sample.bin")
+        .expect("resolve handle");
+
+    let capped = handle.read_range(0, MAX_VAULT_BINARY_BYTES + 1);
+    assert!(
+        matches!(
+            capped,
+            Err(CoreError::BinaryFileTooLarge {
+                length,
+                max_length: MAX_VAULT_BINARY_BYTES
+            }) if length == MAX_VAULT_BINARY_BYTES + 1
+        ),
+        "read_range must reject requests exceeding MAX_VAULT_BINARY_BYTES, got {capped:?}"
+    );
+    assert_eq!(
+        handle.read_range(2, 4).expect("valid bounded range"),
+        b"2345"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn open_vault_file_falls_back_to_binary_unsupported_for_non_utf8_or_nul_after_8kib() {
+    let vault_dir = common::unique_temp_vault("raw-text-post-sniff-binary");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // Case A: 8 KiB ASCII prefix followed by invalid UTF-8 bytes.
+    let mut invalid_utf8 = vec![b'a'; 8_192];
+    invalid_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+    fs::write(vault_dir.join("latin1.txt"), &invalid_utf8).expect("write latin1.txt");
+
+    let opened_invalid = core.open_vault_file("latin1.txt", None);
+    assert!(
+        matches!(
+            opened_invalid,
+            Ok(OpenedVaultFile::BinaryUnsupported { size_bytes, .. })
+                if size_bytes == invalid_utf8.len() as u64
+        ),
+        "non-UTF-8 file after 8 KiB sniff window must fall back to BinaryUnsupported, got {opened_invalid:?}"
+    );
+
+    // Case B: 8 KiB ASCII prefix followed by a NUL byte.
+    let mut with_nul = vec![b'b'; 8_192];
+    with_nul.push(0x00);
+    with_nul.extend_from_slice(b"tail");
+    fs::write(vault_dir.join("nul_tail.txt"), &with_nul).expect("write nul_tail.txt");
+
+    let opened_nul = core.open_vault_file("nul_tail.txt", None);
+    assert!(
+        matches!(
+            opened_nul,
+            Ok(OpenedVaultFile::BinaryUnsupported { size_bytes, .. })
+                if size_bytes == with_nul.len() as u64
+        ),
+        "file with NUL byte after 8 KiB sniff window must fall back to BinaryUnsupported, got {opened_nul:?}"
+    );
+
+    // Valid UTF-8 text larger than 8 KiB must still open as RawText with exact size_bytes.
+    let valid_large = "x".repeat(9_000);
+    fs::write(vault_dir.join("large_valid.txt"), &valid_large).expect("write valid text");
+    let opened_valid = core
+        .open_vault_file("large_valid.txt", None)
+        .expect("valid >8KiB UTF-8 must open");
+    assert!(
+        matches!(
+            opened_valid,
+            OpenedVaultFile::RawText { ref content, size_bytes, .. }
+                if content.len() == 9_000 && size_bytes == 9_000
+        ),
+        "expected RawText with exact size_bytes, got {opened_valid:?}"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn plugin_create_binary_vault_file_for_epoch_reports_stale_epoch_after_vault_close_for_external_plugin(
+) {
+    let (workspace, _vault_dir, mut core) =
+        seed_move_permission_workspace("binary-epoch-race").expect("seed workspace");
+    core.set_allow_external_plugins(true)
+        .expect("allow external plugins");
+
+    let expected_epoch = core
+        .preflight_plugin_binary_vault_file("ext-writer", "img/pic.bin", false)
+        .expect("preflight external plugin binary write");
+    assert!(core.close_vault());
+
+    let after_close = core.plugin_create_binary_vault_file_bytes_for_epoch(
+        expected_epoch,
+        "ext-writer",
+        false,
+        "img/pic.bin",
+        b"payload",
+    );
+    assert!(
+        matches!(after_close, Err(CoreError::StaleVaultEpoch)),
+        "expected StaleVaultEpoch after vault close unloaded ext-writer, got {after_close:?}"
+    );
+
+    let second_vault = workspace.join("vault-b");
+    fs::create_dir_all(&second_vault).expect("create vault-b");
+    let _ = core
+        .open_vault(second_vault.to_str().expect("utf8 vault-b"), false)
+        .expect("open vault-b");
+    let after_switch = core.plugin_create_binary_vault_file_bytes_for_epoch(
+        expected_epoch,
+        "ext-writer",
+        false,
+        "img/pic.bin",
+        b"payload",
+    );
+    assert!(
+        matches!(after_switch, Err(CoreError::StaleVaultEpoch)),
+        "expected StaleVaultEpoch after vault switch unloaded ext-writer, got {after_switch:?}"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn copy_vault_file_rejects_oversized_binary_with_binary_file_too_large() {
+    let vault_directory = common::unique_temp_vault("copy-oversized-binary");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let oversized_length = MAX_VAULT_BINARY_BYTES + 1;
+    let oversized_binary = vault_directory.join("oversized.bin");
+    let binary_file = fs::File::create(&oversized_binary).expect("create sparse binary");
+    binary_file
+        .set_len(u64::try_from(oversized_length).expect("u64 length"))
+        .expect("set sparse binary length");
+    drop(binary_file);
+
+    let result = core.copy_vault_file("oversized.bin", "copied.bin");
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::BinaryFileTooLarge { length, max_length })
+                if length == oversized_length && max_length == MAX_VAULT_BINARY_BYTES
+        ),
+        "copy_vault_file must report BinaryFileTooLarge for oversized binary, got {result:?}"
+    );
+    assert!(!vault_directory.join("copied.bin").exists());
+
+    let _ = fs::remove_dir_all(&vault_directory);
+}
+
+#[cfg(windows)]
+#[test]
+fn case_mismatched_delete_rename_and_move_folder_keep_sqlite_index_consistent() {
+    use stratomicon_core::{CreateEntityRequest, IndexHealthStatus};
+
+    let vault_directory = common::unique_temp_vault("case-folder-ops");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let first = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            relative_path: Some("Notes/Alpha.nom".to_owned()),
+            title: "Alpha".to_owned(),
+        })
+        .expect("create Notes/Alpha.nom");
+    let first_id = first.file.entity.id;
+
+    let moved = core
+        .move_folder("notes", "Archive")
+        .expect("move folder via lowercase alias");
+    assert_eq!(moved.old_relative_path, "Notes");
+    assert_eq!(moved.new_relative_path, "Archive");
+    assert_eq!(moved.moved_entity_count, 1);
+    assert_eq!(moved.index_status, IndexHealthStatus::Current);
+    assert_eq!(
+        core.get_entity(&first_id)
+            .expect("lookup moved entity")
+            .relative_path,
+        "Archive/Alpha.nom"
+    );
+
+    let renamed = core
+        .rename_folder("archive", "archive")
+        .expect("case-only rename via lowercase alias");
+    assert_eq!(renamed.old_relative_path, "Archive");
+    assert_eq!(renamed.new_relative_path, "archive");
+    assert_eq!(renamed.moved_entity_count, 1);
+    assert_eq!(
+        core.get_entity(&first_id)
+            .expect("lookup renamed entity")
+            .relative_path,
+        "archive/Alpha.nom"
+    );
+
+    let second = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            relative_path: Some("Projects/Beta.nom".to_owned()),
+            title: "Beta".to_owned(),
+        })
+        .expect("create Projects/Beta.nom");
+    let second_id = second.file.entity.id;
+
+    let deleted = core
+        .delete_folder("projects", true)
+        .expect("delete folder via lowercase alias");
+    assert_eq!(deleted.relative_path, "Projects");
+    assert_eq!(deleted.deleted_entity_count, 1);
+    assert_eq!(deleted.index_status, IndexHealthStatus::Current);
+    assert!(matches!(
+        core.get_entity(&second_id),
+        Err(CoreError::EntityNotFound)
+    ));
+
+    let _ = fs::remove_dir_all(&vault_directory);
 }

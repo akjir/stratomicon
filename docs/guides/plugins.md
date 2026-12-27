@@ -2,7 +2,7 @@
 
 This practical guide walks through Stratomicon's **Tile App Shell** from a plugin's viewpoint: how plugins are isolated, how they interact with Shell abstractions and `context.ui`, how to build **single-window** and **multi-window** Tile Window plugins with opt-in drawers, how to author `.nom` block handlers and zero-code declarative views, and how to package `.nomp` archives.
 
-For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and mobile layouts, see the [Tile Shell Visual Architecture Guide](tile-shell-architecture.md). For an exact function-by-function specification of every `context.*`, `shell.*`, `windowShell.*`, `context.ui.*`, handler, event, and `plugin-bridge/1` contract, see the [Shell and Plugin API Reference](shell-and-plugin-api-reference.md). Normative contracts live in the authoritative specifications:
+For a complete visual map of every capability a plugin can use and how each runtime delivers it, see the [Plugin Capabilities and Delivery Guide](plugin-capabilities-overview.md). For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and mobile layouts, see the [Tile Shell Visual Architecture Guide](tile-shell-architecture.md). For an exact function-by-function specification of every `context.*`, `shell.*`, `windowShell.*`, `context.ui.*`, handler, event, and `plugin-bridge/1` contract, see the [Shell and Plugin API Reference](shell-and-plugin-api-reference.md). Normative contracts live in the authoritative specifications:
 
 - [UI Framework `0.2.0`](../specs/strat-ui-framework-spec-0.2.0.md) (3-region Tile Shell, flat BSP projection, `WindowShell`, `context.shell`, shortcuts, `version: 2` session state)
 - [Plugin Runtime `0.4.0`](../specs/strat-plugin-spec-0.4.0.md) (`plugin_spec 0.4.0`, 4 Tile Shell regions, `window_mode single | multi`, permissions, `<iframe sandbox="allow-scripts">` + `plugin-bridge/1` RPC, WASM ABI v2, `.nom` handlers)
@@ -27,7 +27,7 @@ Every plugin (including mandatory Core `app-docs`, `app-images`, `app-sync`, and
 | **Declarative-Only** | `task-tracker` | Host built-in renderer (0 JS, 0 WASM) | `DataModelOnly` (`Low` risk) | Multi-window (`table`, `list`, `board`) |
 | **External JS UI** | `mock-external` | Dedicated `<iframe sandbox="allow-scripts">` per window | `IframeSandbox` (`Medium (Sandboxed UI)`): opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC | `window_mode single` or `multi` + in-frame `windowShell` drawers + all 7 `context.ui` namespaces |
 | **Sandboxed WASM** | `pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
-| **Verified Core** | `app-docs`, `app-images`, `app-sync`, `app-log`, `mermaid`, `pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-images` (`multi` + file/block handlers), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `mermaid` (lazy `.nom` block handler), `pdf` (lazy file handler) |
+| **Verified Core** | `app-docs`, `app-images`, `app-sync`, `app-log`, `pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-images` (`multi` + file/block handlers), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `pdf` (lazy file handler) |
 
 ### Window Cardinality, Drag Zones, and Entity-Blind Routing
 
@@ -72,7 +72,7 @@ sequenceDiagram
 Choose the manifest shape matching your plugin:
 
 - **Tile Window plugin** (Windows, Top Bar status pills, Ribbon actions, Settings): export `activate(context)` from `ui.entry` and declare `ui_slot` blocks using the four Tile Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`).
-- **Handler-only Web Component plugin** (lazy `file_handler` like `pdf`, or `.nom` `entity_handler`/`block_handler` like `mermaid`): omit `ui_slot` blocks so the Shell loads the module lazily with `?v=<sha12>` only when a matching file, entity, or block opens.
+- **Handler-only Web Component plugin** (lazy `file_handler` like `pdf`, or `.nom` `entity_handler`/`block_handler` like `stratomicon-mermaid`): omit `ui_slot` blocks so the Shell loads the module lazily with `?v=<sha12>` only when a matching file, entity, or block opens.
 - **Declarative-only plugin** (`task-tracker`): ship only `ruleset_file` and `view_file` blocks (zero JS, zero WASM). Every view automatically becomes a `window_mode multi` Tile Window!
 
 Example `NOM 1.0.0` (`STRAT-PLUGIN 0.4.0`, `plugin_spec 0.4.0`) manifest for a multi-window Board plugin with Top Bar status, Settings, a `STRAT-RULESET 0.5.0` schema, and device-local config:
@@ -317,7 +317,7 @@ Call `context.state.markDirty()` on restorable UI changes (debounced `450 ms` an
 
 Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when adding custom `.nom` building blocks without extending `STRAT-DOC`:
 
-1. **Three-Tier Naming:** Only mandatory Core plugins own unprefixed `STRAT-DOC` directives (`app-docs`: `document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`; `app-images`: `image`). Every Optional Core (`mermaid`, `pdf`) and External plugin MUST use `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`).
+1. **Three-Tier Naming:** Only mandatory Core plugins own unprefixed `STRAT-DOC` directives (`app-docs`: `document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`; `app-images`: `image`). Every Optional Core (`pdf`) and External plugin (`stratomicon-mermaid`) MUST use `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`).
 2. **Offline Vendored Assets (`vendor/`):** Place verbatim upstream ESM chunks under `<plugin-root>/vendor/` with upstream license files and `vendor/THIRD_PARTY_NOTICES.json` pinning lowercase SHA-256 digests and GPL-3.0-compatible SPDX licenses (`0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`), checked automatically by `python3 scripts/check-rules.py`.
 3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>`, exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point, and mounting output inside an open `ShadowRoot`.
 4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, and rely on `app-docs`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
@@ -343,11 +343,6 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 
 - Declares `version 0.10.0`, `required true`, `config_modules logging`, `config_section cfg-config` (`tier_policy device_only`), `region window` (`id log-viewer`, `window_mode single`, `placement bottom`, `mobileLabel "Logs"`), `region top_bar` (`id log-alerts`), and `region settings` (`id diagnostics`).
 - Mounts its virtualized diagnostic console in the central surface (with incremental delta updates, retained file switching, Prev/Next error jumps, and `.log`/JSON export), a Left filter drawer (`Filter` with structured `event:`/`source:`/`level:`/`-exclude` search), a Bottom event detail drawer (`Event detail` with structured fields and copy actions), and a Right diagnostics drawer (`Diagnostics` with logger runtime telemetry, SQLite index health, and `CoreBridge` lock metrics). Clicking the bottom Ribbon button or Top Bar alert pill focuses the single live instance across all workspaces.
-
-### Optional Core `.nom` Block Handler: `mermaid` (`plugins/core/mermaid/`)
-
-- Zero permissions, zero WASM, zero `ui_slot`s. Ships `rulesets/mermaid.nom`, `<stratomicon-mermaid-block>`, hidden zero-exfiltration render iframe, SVG/CSS sanitizers, and vendored `mermaid@12.4.1` chunks in `vendor/`.
-- Package with `./scripts/pack-plugin.sh plugins/core/mermaid`.
 
 ### Optional Core File-Handler + WASM ABI v2: `pdf` (`plugins/core/pdf/`)
 

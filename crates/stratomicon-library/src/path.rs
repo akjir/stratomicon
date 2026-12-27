@@ -15,16 +15,17 @@ pub fn compose_moved_relative_path(source_relative_path: &str, destination_folde
     join_relative_path(destination_folder, file_name)
 }
 
-/// Composes a renamed folder relative path preserving the parent folder.
+/// Composes a renamed folder relative path preserving the validated parent folder.
 ///
-/// Returns `None` when `source_relative_path` is empty or `next_folder_name` fails folder-name safety.
+/// Returns `None` when `source_relative_path` has an empty name or unsafe parent segments, or
+/// `next_folder_name` fails folder-name safety.
 #[must_use]
 pub fn compose_renamed_folder_relative_path(
     source_relative_path: &str,
     next_folder_name: &str,
 ) -> Option<String> {
     let trimmed_name = next_folder_name.trim();
-    if !is_valid_folder_name(trimmed_name) {
+    if !is_valid_folder_name(trimmed_name) || !has_valid_parent_folder(source_relative_path) {
         return None;
     }
 
@@ -37,16 +38,19 @@ pub fn compose_renamed_folder_relative_path(
     Some(join_relative_path(parent_folder, trimmed_name))
 }
 
-/// Composes a renamed relative path preserving the parent folder and hidden file extension.
+/// Composes a renamed relative path preserving the validated parent folder and hidden file extension.
 ///
-/// Returns `None` when `source_relative_path` has no file name or `next_stem` fails segment safety.
+/// Returns `None` when `source_relative_path` has an empty file name or unsafe parent segments, or
+/// the composed file name fails segment safety.
 #[must_use]
 pub fn compose_renamed_relative_path(
     source_relative_path: &str,
     next_stem: &str,
 ) -> Option<String> {
     let trimmed_stem = next_stem.trim();
-    if !is_valid_relative_path_segment(trimmed_stem) {
+    if !is_valid_relative_path_segment(trimmed_stem)
+        || !has_valid_parent_folder(source_relative_path)
+    {
         return None;
     }
 
@@ -56,25 +60,18 @@ pub fn compose_renamed_relative_path(
     }
 
     let (_, extension) = split_file_name_stem_extension(file_name);
-    if extension.chars().any(is_forbidden_segment_character) {
+    let mut next_file_name = String::with_capacity(trimmed_stem.len() + extension.len());
+    next_file_name.push_str(trimmed_stem);
+    next_file_name.push_str(extension);
+    if !is_valid_relative_path_segment(&next_file_name) {
         return None;
     }
 
-    let trimmed_parent = extract_relative_parent_folder(source_relative_path).trim_matches('/');
-    if trimmed_parent.is_empty() {
-        let mut renamed = String::with_capacity(trimmed_stem.len() + extension.len());
-        renamed.push_str(trimmed_stem);
-        renamed.push_str(extension);
-        return Some(renamed);
+    let parent_folder = extract_relative_parent_folder(source_relative_path);
+    if parent_folder.is_empty() {
+        return Some(next_file_name);
     }
-
-    let mut renamed =
-        String::with_capacity(trimmed_parent.len() + 1 + trimmed_stem.len() + extension.len());
-    renamed.push_str(trimmed_parent);
-    renamed.push('/');
-    renamed.push_str(trimmed_stem);
-    renamed.push_str(extension);
-    Some(renamed)
+    Some(join_relative_path(parent_folder, &next_file_name))
 }
 
 /// Extracts the base file name segment from a normalized forward-slash relative path.
@@ -248,6 +245,16 @@ pub fn split_file_name_stem_extension(file_name: &str) -> (&str, &str) {
     )
 }
 
+/// Returns true when `source_relative_path` is not root-anchored and every parent folder segment
+/// satisfies [`is_valid_relative_path_segment`].
+fn has_valid_parent_folder(source_relative_path: &str) -> bool {
+    if source_relative_path.starts_with('/') {
+        return false;
+    }
+    let parent = extract_relative_parent_folder(source_relative_path);
+    parent.is_empty() || parent.split('/').all(is_valid_relative_path_segment)
+}
+
 /// Returns true when `character` is forbidden in a portable relative filename segment.
 const fn is_forbidden_segment_character(character: char) -> bool {
     is_forbidden_control_or_bidi(character)
@@ -267,7 +274,8 @@ fn is_unsafe_relative_segment(segment: &str) -> bool {
 }
 
 /// Returns true when `segment` matches a Windows reserved DOS device name (with or without extension
-/// or space-before-dot suffix such as `CON .png`).
+/// or space-before-dot suffix such as `CON .png`), including Latin-1 superscript `COM¹`-`COM³` and
+/// `LPT¹`-`LPT³`.
 fn is_windows_reserved_name(segment: &str) -> bool {
     let base = segment.split('.').next().unwrap_or(segment).trim_end();
     if base.eq_ignore_ascii_case("CON")
@@ -277,10 +285,23 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     {
         return true;
     }
-    if let Some((&last_byte, prefix_bytes)) = base.as_bytes().split_last() {
-        if prefix_bytes.len() == 3 && matches!(last_byte, b'1'..=b'9') {
-            return prefix_bytes.eq_ignore_ascii_case(b"COM")
-                || prefix_bytes.eq_ignore_ascii_case(b"LPT");
+    if let Some(prefix) = base.get(..3) {
+        if prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT") {
+            let suffix = base.get(3..).unwrap_or_default();
+            return matches!(
+                suffix,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{00B9}"
+                    | "\u{00B2}"
+                    | "\u{00B3}"
+            );
         }
     }
     false
@@ -601,5 +622,71 @@ mod tests {
             mime_type_for_path("archive.bin"),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn segment_and_folder_validators_reject_windows_superscript_device_names() {
+        for reserved in [
+            "COM\u{00B9}",
+            "COM\u{00B2}.nom",
+            "com\u{00B3} .png",
+            "LPT\u{00B9}",
+            "lpt\u{00B2}.pdf",
+            "LPT\u{00B3}.txt",
+        ] {
+            assert!(
+                !is_valid_relative_path_segment(reserved),
+                "expected reserved Windows DOS device segment `{reserved}` to be rejected"
+            );
+            assert!(
+                !is_valid_folder_name(reserved),
+                "expected reserved Windows DOS device folder `{reserved}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_composers_reject_unsafe_parents_and_trailing_space_extensions() {
+        assert_eq!(
+            compose_renamed_relative_path("docs/report.pdf ", "Clean"),
+            None,
+            "trailing whitespace in preserved extension must be rejected"
+        );
+        for unsafe_source in [
+            "../escape/manual.pdf",
+            "docs/../escape/manual.pdf",
+            ".stratomicon/config.nom",
+            "docs//sub/manual.pdf",
+            "docs/a\0b/manual.pdf",
+            "docs\\sub/manual.pdf",
+            "CON/manual.pdf",
+            "COM\u{00B9}/manual.pdf",
+            "/etc/manual.pdf",
+            "/manual.pdf",
+        ] {
+            assert_eq!(
+                compose_renamed_relative_path(unsafe_source, "Clean"),
+                None,
+                "expected None for unsafe file rename source `{unsafe_source:?}`"
+            );
+        }
+        for unsafe_folder in [
+            "../escape/old",
+            "docs/../escape/old",
+            ".stratomicon/old",
+            "docs//sub/old",
+            "docs/a\0b/old",
+            "docs\\sub/old",
+            "CON/old",
+            "LPT\u{00B2}/old",
+            "/etc/old",
+            "/old",
+        ] {
+            assert_eq!(
+                compose_renamed_folder_relative_path(unsafe_folder, "Work"),
+                None,
+                "expected None for unsafe folder rename source `{unsafe_folder:?}`"
+            );
+        }
     }
 }

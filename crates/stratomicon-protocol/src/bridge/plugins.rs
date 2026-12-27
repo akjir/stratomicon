@@ -7,9 +7,8 @@ use std::path::Path;
 
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreError,
-    CorePluginLoadReport, CorePluginWhitelist, PluginError, PluginOrigin, PluginPermission,
-    ResolvedPluginAsset, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_PLUGIN_ASSET_BYTES,
+    ConditionalPluginAssetRead, CoreError, CorePluginLoadReport, CorePluginWhitelist, PluginError,
+    PluginPermission, ResolvedPluginAsset, MAX_PLUGIN_ASSET_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -67,25 +66,27 @@ impl CoreBridge {
         })
     }
 
-    /// Resolves a validated plugin asset off-lock for `HEAD` requests without reading or
-    /// decompressing the asset body, returning both the response metadata and verified [`PluginOrigin`].
+    /// Resolves a validated plugin asset off-lock for `HEAD` requests with zero body reads,
+    /// RFC 9110 Section 13.1.5 `If-Range` strong comparison, and bounded `304` / `206` / `416`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] when the plugin is missing or disabled, or the asset is missing,
     /// escapes containment, or exceeds size bounds.
-    pub fn head_plugin_asset_conditional_with_origin(
+    pub fn head_plugin_asset_conditional_with_if_range(
         &self,
         plugin_id: &str,
         asset_path: &str,
         if_none_match: Option<&str>,
+        if_range: Option<&str>,
         range_header: Option<&str>,
-    ) -> Result<(ConditionalBinaryResponse, PluginOrigin), CoreBridgeError> {
+    ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
         self.resolve_plugin_asset_conditional(
             plugin_id,
             asset_path,
             AssetReadMode::Head,
             if_none_match,
+            if_range,
             range_header,
         )
     }
@@ -104,13 +105,13 @@ impl CoreBridge {
         if_none_match: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
-        self.head_plugin_asset_conditional_with_origin(
+        self.head_plugin_asset_conditional_with_if_range(
             plugin_id,
             asset_path,
             if_none_match,
+            None,
             range_header,
         )
-        .map(|(response, _)| response)
     }
 
     /// Executes a declared WASM plugin command under trust policy and sandbox limits without
@@ -184,24 +185,26 @@ impl CoreBridge {
     }
 
     /// Reads a validated plugin asset off-lock with zero-read `304 Not Modified`, zero-read `416`,
-    /// bounded HTTP `Range` (`206 Partial Content`), and verified [`PluginOrigin`].
+    /// RFC 9110 Section 13.1.5 `If-Range` strong comparison, and bounded HTTP `Range` support.
     ///
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] when the plugin is missing or disabled, or the asset is missing,
     /// escapes containment, or exceeds size bounds.
-    pub fn read_plugin_asset_conditional_with_origin(
+    pub fn read_plugin_asset_conditional_with_if_range(
         &self,
         plugin_id: &str,
         asset_path: &str,
         if_none_match: Option<&str>,
+        if_range: Option<&str>,
         range_header: Option<&str>,
-    ) -> Result<(ConditionalBinaryResponse, PluginOrigin), CoreBridgeError> {
+    ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
         self.resolve_plugin_asset_conditional(
             plugin_id,
             asset_path,
             AssetReadMode::Get,
             if_none_match,
+            if_range,
             range_header,
         )
     }
@@ -220,13 +223,13 @@ impl CoreBridge {
         if_none_match: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
-        self.read_plugin_asset_conditional_with_origin(
+        self.read_plugin_asset_conditional_with_if_range(
             plugin_id,
             asset_path,
             if_none_match,
+            None,
             range_header,
         )
-        .map(|(response, _)| response)
     }
 
     /// Verifies that `plugin_id` is active and holds an explicit hash-pinned approval for `permission`.
@@ -339,94 +342,89 @@ impl CoreBridge {
         asset_path: &str,
         mode: AssetReadMode,
         if_none_match: Option<&str>,
+        if_range: Option<&str>,
         range_header: Option<&str>,
-    ) -> Result<(ConditionalBinaryResponse, PluginOrigin), CoreBridgeError> {
+    ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
         let (resolved, content_type) = self.read_core("resolve_plugin_asset", |core| {
             core.resolve_plugin_asset(plugin_id, asset_path)
         })?;
-        let origin = resolved.origin();
-        let response = evaluate_plugin_asset_conditional(
+        evaluate_plugin_asset_conditional(
             &resolved,
             content_type,
             mode,
             if_none_match,
+            if_range,
             range_header,
-        )?;
-        Ok((response, origin))
+        )
     }
 }
 
-/// Evaluates `If-None-Match`, `Range`, and `HEAD`/`GET` against a resolved plugin asset off-lock.
+/// Evaluates `If-None-Match`, `If-Range`, `Range`, and `HEAD`/`GET` against a resolved plugin asset off-lock.
 fn evaluate_plugin_asset_conditional(
     resolved: &ResolvedPluginAsset,
     content_type: &'static str,
     mode: AssetReadMode,
     if_none_match: Option<&str>,
+    if_range: Option<&str>,
     range_header: Option<&str>,
 ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
-    let (etag, total_size) = resolved
-        .stat_etag_and_size(MAX_PLUGIN_ASSET_BYTES)
+    let outcome = resolved
+        .read_conditional_with_if_range(
+            mode == AssetReadMode::Head,
+            if_none_match,
+            if_range,
+            range_header,
+            MAX_PLUGIN_ASSET_BYTES,
+        )
         .map_err(CoreError::from)?;
-    if if_none_match_matches(if_none_match, &etag) {
-        return Ok(ConditionalBinaryResponse::NotModified { etag });
-    }
-
-    if let Some(raw_range) = range_header {
-        let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
-        match parse_single_byte_range(raw_range, total_size, max_chunk) {
-            ByteRangeResult::Ignore => {}
-            ByteRangeResult::Unsatisfiable => {
-                return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
-            }
-            ByteRangeResult::Satisfied { end, start } => {
-                if mode == AssetReadMode::Head {
-                    return Ok(ConditionalBinaryResponse::PartialHead {
-                        content_type,
-                        end,
-                        etag,
-                        start,
-                        total_size,
-                    });
-                }
-                let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
-                    .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES);
-                let body = resolved
-                    .read_range(start, expected_len, MAX_PLUGIN_ASSET_BYTES)
-                    .map_err(CoreError::from)?;
-                if body.is_empty() {
-                    return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
-                }
-                let actual_end =
-                    start.saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
-                return Ok(ConditionalBinaryResponse::Partial {
-                    body,
-                    content_type,
-                    end: actual_end,
-                    etag,
-                    start,
-                    total_size,
-                });
-            }
-        }
-    }
-
-    if mode == AssetReadMode::Head {
-        return Ok(ConditionalBinaryResponse::Head {
+    match outcome {
+        ConditionalPluginAssetRead::Full { body, etag } => Ok(ConditionalBinaryResponse::Full {
+            body,
             content_type,
             etag,
             supports_ranges: true,
+        }),
+        ConditionalPluginAssetRead::Head { etag, total_size } => {
+            Ok(ConditionalBinaryResponse::Head {
+                content_type,
+                etag,
+                supports_ranges: true,
+                total_size,
+            })
+        }
+        ConditionalPluginAssetRead::NotModified { etag } => {
+            Ok(ConditionalBinaryResponse::NotModified { etag })
+        }
+        ConditionalPluginAssetRead::Partial {
+            body,
+            end,
+            etag,
+            start,
             total_size,
-        });
+        } => Ok(ConditionalBinaryResponse::Partial {
+            body,
+            content_type,
+            end,
+            etag,
+            start,
+            total_size,
+        }),
+        ConditionalPluginAssetRead::PartialHead {
+            end,
+            etag,
+            start,
+            total_size,
+        } => Ok(ConditionalBinaryResponse::PartialHead {
+            content_type,
+            end,
+            etag,
+            start,
+            total_size,
+        }),
+        ConditionalPluginAssetRead::RangeNotSatisfiable { total_size } => {
+            Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size })
+        }
     }
-    let body = resolved
-        .read_bytes(MAX_PLUGIN_ASSET_BYTES)
-        .map_err(CoreError::from)?;
-    Ok(ConditionalBinaryResponse::Full {
-        body,
-        content_type,
-        etag,
-        supports_ranges: true,
-    })
 }
 
 /// Validates request bounds and parses raw host permission names before locking core state.
@@ -458,9 +456,12 @@ fn parse_host_permissions(
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
 
-    use stratomicon_core::{MutationSource, RuntimeMode};
+    use stratomicon_core::{MutationSource, RuntimeMode, MAX_HTTP_RANGE_CHUNK_BYTES};
 
     use super::*;
 
@@ -749,5 +750,235 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_plugin_asset_conditional_keeps_etag_total_size_and_body_consistent_under_concurrent_replaces(
+    ) {
+        let (root, bridge) = setup_plugin_asset_fixture();
+        let asset_path = root.join("range-core").join("ui").join("alphabet.js");
+        fs::write(&asset_path, b"AAAA").expect("seed short asset");
+
+        #[cfg(unix)]
+        let (expected_short_etag, expected_long_etag) = {
+            let source_short = root.join("immutable-short.js");
+            let source_long = root.join("immutable-long.js");
+            let staging_short = root.join("stage-short.tmp");
+            let staging_long = root.join("stage-long.tmp");
+            fs::write(&source_short, b"AAAA").expect("write immutable short");
+            fs::write(&source_long, b"BBBBBBBB").expect("write immutable long");
+
+            fs::hard_link(&source_short, &staging_short).expect("link short");
+            fs::rename(&staging_short, &asset_path).expect("install short");
+            let short_etag = extract_full_etag(
+                bridge
+                    .read_plugin_asset_conditional("range-core", "ui/alphabet.js", None)
+                    .expect("read short etag"),
+                b"AAAA",
+            );
+
+            fs::hard_link(&source_long, &staging_long).expect("link long");
+            fs::rename(&staging_long, &asset_path).expect("install long");
+            let long_etag = extract_full_etag(
+                bridge
+                    .read_plugin_asset_conditional("range-core", "ui/alphabet.js", None)
+                    .expect("read long etag"),
+                b"BBBBBBBB",
+            );
+            (short_etag, long_etag)
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let writer_asset = asset_path.clone();
+        let writer_root = root.clone();
+        let writer = thread::spawn(move || {
+            let mut use_long = false;
+            while !stop_writer.load(Ordering::Relaxed) {
+                let staging = if use_long {
+                    writer_root.join("stage-long.tmp")
+                } else {
+                    writer_root.join("stage-short.tmp")
+                };
+                #[cfg(unix)]
+                {
+                    let source = if use_long {
+                        writer_root.join("immutable-long.js")
+                    } else {
+                        writer_root.join("immutable-short.js")
+                    };
+                    let _ = fs::remove_file(&staging);
+                    if fs::hard_link(&source, &staging).is_ok() {
+                        let _ = fs::rename(&staging, &writer_asset);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let content: &[u8] = if use_long { b"BBBBBBBB" } else { b"AAAA" };
+                    if fs::write(&staging, content).is_ok() {
+                        let _ = fs::rename(&staging, &writer_asset);
+                    }
+                }
+                use_long = !use_long;
+                thread::sleep(Duration::from_micros(50));
+            }
+        });
+
+        let mut saw_short_full = false;
+        let mut saw_long_full = false;
+        let mut saw_unsatisfiable_tail = false;
+        let mut saw_partial_tail = false;
+
+        for iteration in 0..4_000 {
+            let full = bridge
+                .read_plugin_asset_conditional_with_range(
+                    "range-core",
+                    "ui/alphabet.js",
+                    None,
+                    None,
+                )
+                .expect("conditional full plugin asset read");
+            match full {
+                ConditionalBinaryResponse::Full { body, etag, .. } => {
+                    assert!(
+                        body.as_slice() == b"AAAA" || body.as_slice() == b"BBBBBBBB",
+                        "iteration {iteration}: torn plugin asset body observed"
+                    );
+                    if body.len() == 4 {
+                        saw_short_full = true;
+                    } else {
+                        saw_long_full = true;
+                    }
+                    #[cfg(unix)]
+                    {
+                        let expected_etag = if body.len() == 4 {
+                            &expected_short_etag
+                        } else {
+                            &expected_long_etag
+                        };
+                        assert_eq!(
+                            &etag,
+                            expected_etag,
+                            "iteration {iteration}: plugin asset ETag `{etag}` disagrees with body len {}",
+                            body.len()
+                        );
+                    }
+                    #[cfg(not(unix))]
+                    let _ = etag;
+                }
+                other => {
+                    assert!(
+                        matches!(other, ConditionalBinaryResponse::Full { .. }),
+                        "iteration {iteration}: expected Full response, got {other:?}"
+                    );
+                }
+            }
+
+            let ranged_tail = bridge
+                .read_plugin_asset_conditional_with_range(
+                    "range-core",
+                    "ui/alphabet.js",
+                    None,
+                    Some("bytes=6-7"),
+                )
+                .expect("conditional ranged plugin asset read");
+            match ranged_tail {
+                ConditionalBinaryResponse::RangeNotSatisfiable { total_size } => {
+                    saw_unsatisfiable_tail = true;
+                    assert!(
+                        total_size <= 6,
+                        "iteration {iteration}: contradictory 416 with total_size {total_size} for bytes=6-7"
+                    );
+                }
+                ConditionalBinaryResponse::Partial {
+                    body,
+                    end,
+                    etag,
+                    start,
+                    total_size,
+                    ..
+                } => {
+                    saw_partial_tail = true;
+                    assert_eq!(start, 6);
+                    assert_eq!(end, 7);
+                    assert_eq!(total_size, 8);
+                    assert_eq!(body.as_slice(), b"BB");
+                    #[cfg(unix)]
+                    assert_eq!(
+                        etag, expected_long_etag,
+                        "iteration {iteration}: partial plugin asset ETag mismatch"
+                    );
+                    #[cfg(not(unix))]
+                    let _ = etag;
+                }
+                other => {
+                    assert!(
+                        matches!(
+                            other,
+                            ConditionalBinaryResponse::Partial { .. }
+                                | ConditionalBinaryResponse::RangeNotSatisfiable { .. }
+                        ),
+                        "iteration {iteration}: unexpected ranged response {other:?}"
+                    );
+                }
+            }
+
+            let ranged_prefix = bridge
+                .read_plugin_asset_conditional_with_range(
+                    "range-core",
+                    "ui/alphabet.js",
+                    None,
+                    Some("bytes=0-7"),
+                )
+                .expect("conditional prefix plugin asset read");
+            match ranged_prefix {
+                ConditionalBinaryResponse::Partial {
+                    body,
+                    end,
+                    etag,
+                    start,
+                    total_size,
+                    ..
+                } => {
+                    assert_eq!(start, 0);
+                    let expected_len = usize::try_from(total_size).expect("small size fits usize");
+                    assert_eq!(
+                        body.len(),
+                        expected_len,
+                        "iteration {iteration}: plugin asset body len {} disagrees with total_size {total_size}",
+                        body.len()
+                    );
+                    assert_eq!(end, total_size - 1);
+                    #[cfg(unix)]
+                    {
+                        let expected_etag = if total_size == 4 {
+                            &expected_short_etag
+                        } else {
+                            &expected_long_etag
+                        };
+                        assert_eq!(
+                            &etag, expected_etag,
+                            "iteration {iteration}: prefix plugin asset ETag mismatch"
+                        );
+                    }
+                    #[cfg(not(unix))]
+                    let _ = etag;
+                }
+                other => {
+                    assert!(
+                        matches!(other, ConditionalBinaryResponse::Partial { .. }),
+                        "iteration {iteration}: unexpected prefix response {other:?}"
+                    );
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("join plugin asset writer");
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            saw_short_full && saw_long_full && saw_unsatisfiable_tail && saw_partial_tail,
+            "concurrent writer must have swapped both short and long asset versions during test"
+        );
     }
 }

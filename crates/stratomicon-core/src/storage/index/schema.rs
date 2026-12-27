@@ -4,15 +4,26 @@
 //! Universal `SQLite` v6 index schema (`FTS5` trigram search, typed field values, revision,
 //! Layer 2 validation diagnostics), DDL, filter/record types, and `.nom` directory discovery helpers.
 
-use std::fs::{self, DirEntry};
-use std::path::{Path, PathBuf};
+use std::fs::{self, DirEntry, FileType, Metadata};
+use std::io::{Error as IoError, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, Statement, Transaction};
+use stratomicon_library::is_valid_relative_path_segment;
 
 use crate::error::CoreError;
-use crate::fs_util::FileStatSignature;
+#[cfg(unix)]
+use crate::fs_util::segments_eq_case_insensitive;
+use crate::fs_util::{
+    ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
+    strip_path_prefix_with_case, FileStatSignature,
+};
 use crate::nom::{EntityLink, EntitySummary};
 use crate::runtime::{strip_nom_extension, RelativeNomPath};
 
@@ -47,6 +58,10 @@ pub(super) const INDEX_BATCH_SIZE: usize = 256;
 
 /// Maximum UTF-8 bytes concatenated into one entity's `entity_search_fts.body_text` column.
 pub(super) const MAX_FTS_BODY_BYTES: usize = 128 * 1024;
+
+/// Maximum UTF-8 byte length permitted for [`EntityFilter::search_query`] (aligned with
+/// `MAX_QUERY_VALUE_BYTES` and safely below `SQLite`'s `SQLITE_MAX_LIKE_PATTERN_LENGTH`).
+pub(super) const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
 
 /// Disposable `SQLite` cache connection pragmas applied immediately after opening on Android.
 #[cfg(target_os = "android")]
@@ -667,22 +682,204 @@ pub(super) fn discover_nom_files(vault_root: &Path) -> Result<Vec<DiscoveredNomF
     discover_nom_files_under(vault_root, vault_root)
 }
 
-/// Discovers all non-hidden regular `.nom` files under `start_directory` relative to `vault_root`.
+/// Discovers all non-hidden regular `.nom` files under `start_directory` relative to `vault_root`,
+/// rejecting symlinked or escaped ancestor directories and deduplicating canonical paths.
 pub(super) fn discover_nom_files_under(
     vault_root: &Path,
     start_directory: &Path,
 ) -> Result<Vec<DiscoveredNomFile>, CoreError> {
-    let mut pending = vec![start_directory.to_path_buf()];
+    let canonical_root = fs::canonicalize(vault_root)?;
+    let validated_start =
+        verify_contained_start_directory(&canonical_root, vault_root, start_directory)?;
+
+    let mut pending = vec![validated_start];
     let mut discovered = Vec::new();
     while let Some(directory) = pending.pop() {
-        scan_dir_for_nom_files(vault_root, &directory, &mut pending, &mut discovered)?;
+        scan_dir_for_nom_files(
+            vault_root,
+            &canonical_root,
+            &directory,
+            &mut pending,
+            &mut discovered,
+        )?;
     }
     discovered.sort_unstable_by(|left, right| {
         left.relative_path
             .as_str()
             .cmp(right.relative_path.as_str())
     });
+    discovered.dedup_by(|right, left| left.relative_path == right.relative_path);
     Ok(discovered)
+}
+
+/// Verifies that an internal metadata directory (such as `<vault_root>/.stratomicon`) is a real
+/// non-symlink, non-reparse directory canonically contained inside its parent directory.
+///
+/// When `allow_create` is true, creates a missing metadata directory safely without following
+/// existing symlinks. When `allow_create` is false, a missing directory returns `Ok(())`.
+pub(super) fn ensure_safe_internal_metadata_dir(
+    metadata_dir: &Path,
+    allow_create: bool,
+) -> Result<(), CoreError> {
+    const MESSAGE: &str = "Vault metadata directory must be a non-symlink directory.";
+
+    ensure_dir_not_symlinked(metadata_dir, MESSAGE)?;
+    match fs::symlink_metadata(metadata_dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if !allow_create {
+                return Ok(());
+            }
+            if let Some(parent) = metadata_dir
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                if !parent.exists() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            ensure_non_symlink_directory(metadata_dir, MESSAGE)?;
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    }
+
+    if let Some(parent) = metadata_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        let canonical_parent = fs::canonicalize(parent)?;
+        let canonical_metadata = fs::canonicalize(metadata_dir)?;
+        if canonical_metadata == canonical_parent
+            || !canonical_metadata.starts_with(&canonical_parent)
+        {
+            return Err(CoreError::Io(IoError::new(
+                ErrorKind::InvalidInput,
+                "Vault metadata directory must remain contained inside its parent directory.",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves an existing vault-relative folder path, verifying every ancestor segment is a real
+/// non-symlink directory canonically contained inside `canonical_root`, and returns the path
+/// beneath `vault_root` reconstructed with true on-disk segment casing.
+///
+/// Returns `Ok(None)` when the folder does not exist on disk, or
+/// [`CoreError::InvalidRelativeVaultPath`] when any component is symlinked, non-directory, or
+/// escapes `canonical_root`.
+pub(super) fn resolve_contained_vault_directory(
+    canonical_root: &Path,
+    vault_root: &Path,
+    relative_folder: &str,
+) -> Result<Option<PathBuf>, CoreError> {
+    if relative_folder.is_empty() {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+
+    let mut current = vault_root.to_path_buf();
+    for segment in relative_folder.split('/') {
+        if !is_valid_relative_path_segment(segment) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        current.push(segment);
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_dir() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    }
+
+    let canonical_dir = fs::canonicalize(&current)?;
+    if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_dir)
+        || !canonical_dir.is_dir()
+    {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+    let initial_segments =
+        canonical_relative_segments(canonical_root, &canonical_dir, cfg!(windows))
+            .ok_or(CoreError::InvalidRelativeVaultPath)?;
+    #[cfg(unix)]
+    let resolved_segments =
+        resolve_unix_relative_segments_casing(vault_root, initial_segments, true)?;
+    #[cfg(not(unix))]
+    let resolved_segments = initial_segments;
+
+    let mut resolved_path = vault_root.to_path_buf();
+    for segment in &resolved_segments {
+        resolved_path.push(segment);
+    }
+    Ok(Some(resolved_path))
+}
+
+/// Resolves an existing regular vault-relative `.nom` file, verifying every ancestor directory and
+/// the final file entry are non-symlinked and canonically contained inside `canonical_root`, and
+/// returns `(resolved_absolute_path, canonical_relative_path, leaf_metadata)` with true on-disk
+/// segment casing.
+///
+/// Returns `Ok(None)` when any segment is missing on disk, or
+/// [`CoreError::InvalidRelativeVaultPath`] on symlink, reparse point, wrong file type, or escape.
+pub(super) fn resolve_contained_vault_nom_file(
+    canonical_root: &Path,
+    vault_root: &Path,
+    relative_path: &RelativeNomPath,
+) -> Result<Option<(PathBuf, RelativeNomPath, Metadata)>, CoreError> {
+    let mut current = vault_root.to_path_buf();
+    let mut segments = relative_path.as_str().split('/').peekable();
+    let mut leaf_metadata: Option<Metadata> = None;
+
+    while let Some(segment) = segments.next() {
+        if !is_valid_relative_path_segment(segment) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        current.push(segment);
+        let is_leaf = segments.peek().is_none();
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_or_reparse_point(&metadata) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        if is_leaf {
+            if !metadata.file_type().is_file() {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            leaf_metadata = Some(metadata);
+        } else if !metadata.file_type().is_dir() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    }
+
+    let Some(metadata) = leaf_metadata else {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    };
+    let canonical_target = fs::canonicalize(&current)?;
+    if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_target)
+        || !canonical_target.is_file()
+    {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+    let initial_segments =
+        canonical_relative_segments(canonical_root, &canonical_target, cfg!(windows))
+            .ok_or(CoreError::InvalidRelativeVaultPath)?;
+    #[cfg(unix)]
+    let resolved_segments =
+        resolve_unix_relative_segments_casing(vault_root, initial_segments, false)?;
+    #[cfg(not(unix))]
+    let resolved_segments = initial_segments;
+
+    let resolved_relative = RelativeNomPath::parse(&resolved_segments.join("/"))
+        .map_err(|_| CoreError::InvalidRelativeVaultPath)?;
+    let mut resolved_path = vault_root.to_path_buf();
+    for segment in &resolved_segments {
+        resolved_path.push(segment);
+    }
+    Ok(Some((resolved_path, resolved_relative, metadata)))
 }
 
 /// RAII guard pinning a `SQLite` WAL connection to a single consistent read-only snapshot via
@@ -767,6 +964,86 @@ pub(super) fn wrap_sqlite_error(error: rusqlite::Error) -> CoreError {
     CoreError::IndexFailure(Box::new(error))
 }
 
+/// Extracts validated non-hidden relative path segments from `canonical_target` relative to
+/// `canonical_root`, preserving `canonical_target`'s on-disk casing and optionally folding case
+/// on Windows canonical roots.
+fn canonical_relative_segments(
+    canonical_root: &Path,
+    canonical_target: &Path,
+    ignore_case: bool,
+) -> Option<Vec<String>> {
+    let stripped = strip_path_prefix_with_case(canonical_target, canonical_root, ignore_case)?;
+    let mut segments = Vec::new();
+    for component in stripped.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        let text = part.to_str()?;
+        if !is_valid_relative_path_segment(text) {
+            return None;
+        }
+        segments.push(text.to_owned());
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Returns true when `canonical_path` lies strictly beneath `canonical_root` with normal,
+/// valid UTF-8, non-hidden components.
+fn is_strictly_contained_non_hidden_path(canonical_root: &Path, canonical_path: &Path) -> bool {
+    let Some(relative) = strip_path_prefix_with_case(canonical_path, canonical_root, cfg!(windows))
+    else {
+        return false;
+    };
+    let mut component_count: usize = 0;
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                let Some(text) = part.to_str() else {
+                    return false;
+                };
+                if text.starts_with('.') {
+                    return false;
+                }
+                component_count += 1;
+            }
+            _ => return false,
+        }
+    }
+    component_count > 0
+}
+
+/// Returns true when `file_type` represents a symbolic link or Windows directory/file reparse link.
+fn is_symlink_file_type(file_type: FileType) -> bool {
+    #[cfg(windows)]
+    {
+        file_type.is_symlink() || file_type.is_symlink_dir() || file_type.is_symlink_file()
+    }
+    #[cfg(not(windows))]
+    {
+        file_type.is_symlink()
+    }
+}
+
+/// Returns true when the exact OS path components of `relative` match `normalized.split('/')` 1-to-1.
+fn os_relative_path_matches_normalized(relative: &Path, normalized: &str) -> bool {
+    let mut normalized_segments = normalized.split('/');
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        let Some(segment) = part.to_str() else {
+            return false;
+        };
+        if normalized_segments.next() != Some(segment) {
+            return false;
+        }
+    }
+    normalized_segments.next().is_none()
+}
+
 /// Validates and records one discovered `.nom` file candidate enforcing [`MAX_VAULT_FILES`].
 fn record_nom_file_candidate(
     vault_root: &Path,
@@ -785,38 +1062,166 @@ fn record_nom_file_candidate(
     let Some(relative_str) = relative.to_str() else {
         return Ok(());
     };
-    if let Ok(validated) = RelativeNomPath::parse(relative_str) {
-        let stat = entry.metadata().map_or_else(
-            |_| FileStatSignature::default(),
-            |meta| FileStatSignature::from_metadata(&meta),
-        );
-        discovered.push(DiscoveredNomFile {
-            absolute_path: entry_path,
-            relative_path: validated,
-            stat,
-        });
+    let Ok(validated) = RelativeNomPath::parse(relative_str) else {
+        return Ok(());
+    };
+    if !os_relative_path_matches_normalized(relative, validated.as_str()) {
+        return Ok(());
     }
+    let Ok(metadata) = entry.metadata() else {
+        return Ok(());
+    };
+    if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+        return Ok(());
+    }
+    discovered.push(DiscoveredNomFile {
+        absolute_path: entry_path,
+        relative_path: validated,
+        stat: FileStatSignature::from_metadata(&metadata),
+    });
     Ok(())
 }
 
-/// Scans one directory for non-hidden `.nom` files and subdirectories while enforcing [`MAX_VAULT_FILES`].
+/// Resolves true on-disk casing for each segment beneath `vault_root` on Unix mounts where
+/// `realpath` preserves caller casing (such as Android `FUSE`/`sdcardfs`/`vfat`/`exFAT` or
+/// `ext4 +F` casefold) without scanning directories on case-sensitive filesystems.
+#[cfg(unix)]
+fn resolve_unix_relative_segments_casing(
+    vault_root: &Path,
+    segments: Vec<String>,
+    expect_dir_leaf: bool,
+) -> Result<Vec<String>, CoreError> {
+    let mut current_dir = vault_root.to_path_buf();
+    let mut resolved_segments = Vec::with_capacity(segments.len());
+    let last_index = segments.len().saturating_sub(1);
+
+    for (index, segment) in segments.into_iter().enumerate() {
+        let expect_dir = expect_dir_leaf || index < last_index;
+        let candidate_path = current_dir.join(&segment);
+        let segment_meta = fs::symlink_metadata(&candidate_path)?;
+        if is_symlink_or_reparse_point(&segment_meta)
+            || (expect_dir && !segment_meta.file_type().is_dir())
+            || (!expect_dir && !segment_meta.file_type().is_file())
+        {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        let resolved =
+            resolve_unix_segment_casing(&current_dir, &segment, &segment_meta, expect_dir);
+        if !is_valid_relative_path_segment(&resolved) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        current_dir.push(&resolved);
+        resolved_segments.push(resolved);
+    }
+    Ok(resolved_segments)
+}
+
+/// Probes whether `parent_dir` resolves a case-toggled spelling of `segment` to the exact same
+/// `(dev, ino)`; only then inspects `parent_dir` with `fs::read_dir` to recover true on-disk casing.
+#[cfg(unix)]
+fn resolve_unix_segment_casing(
+    parent_dir: &Path,
+    segment: &str,
+    segment_meta: &Metadata,
+    expect_dir: bool,
+) -> String {
+    let Some(probe_name) = toggle_first_cased_char(segment) else {
+        return segment.to_owned();
+    };
+    let Ok(probe_meta) = fs::symlink_metadata(parent_dir.join(&probe_name)) else {
+        return segment.to_owned();
+    };
+    if is_symlink_or_reparse_point(&probe_meta)
+        || probe_meta.dev() != segment_meta.dev()
+        || probe_meta.ino() != segment_meta.ino()
+    {
+        return segment.to_owned();
+    }
+    resolve_unix_segment_casing_in_directory(parent_dir, segment, segment_meta, expect_dir)
+}
+
+/// Scans `parent_dir` for the true on-disk entry spelling matching `segment`, preferring an exact
+/// match (protecting coexisting hard links on case-sensitive filesystems) and falling back to a
+/// case-folded non-symlink entry sharing `(dev, ino)` with `segment_meta`.
+#[cfg(unix)]
+fn resolve_unix_segment_casing_in_directory(
+    parent_dir: &Path,
+    segment: &str,
+    segment_meta: &Metadata,
+    expect_dir: bool,
+) -> String {
+    let Ok(entries) = fs::read_dir(parent_dir) else {
+        return segment.to_owned();
+    };
+    let mut case_match: Option<String> = None;
+    for entry_result in entries {
+        let Ok(entry) = entry_result else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(entry_name) = file_name.to_str() else {
+            continue;
+        };
+        let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&entry_meta)
+            || (expect_dir && !entry_meta.file_type().is_dir())
+            || (!expect_dir && !entry_meta.file_type().is_file())
+        {
+            continue;
+        }
+        if entry_name == segment {
+            return segment.to_owned();
+        }
+        if case_match.is_none()
+            && segments_eq_case_insensitive(entry_name, segment)
+            && entry_meta.dev() == segment_meta.dev()
+            && entry_meta.ino() == segment_meta.ino()
+        {
+            case_match = Some(entry_name.to_owned());
+        }
+    }
+    case_match.unwrap_or_else(|| segment.to_owned())
+}
+
+/// Scans one verified contained directory for non-hidden `.nom` files and subdirectories while
+/// enforcing [`MAX_VAULT_FILES`] and re-checking non-root directories against TOCTOU symlink swaps.
 fn scan_dir_for_nom_files(
     vault_root: &Path,
+    canonical_root: &Path,
     directory: &Path,
     pending: &mut Vec<PathBuf>,
     discovered: &mut Vec<DiscoveredNomFile>,
 ) -> Result<(), CoreError> {
+    if directory != vault_root {
+        let Ok(directory_metadata) = fs::symlink_metadata(directory) else {
+            return Ok(());
+        };
+        if is_symlink_or_reparse_point(&directory_metadata)
+            || !directory_metadata.file_type().is_dir()
+        {
+            return Ok(());
+        }
+        let Ok(canonical_directory) = fs::canonicalize(directory) else {
+            return Ok(());
+        };
+        if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_directory) {
+            return Ok(());
+        }
+    }
+
     for entry_result in fs::read_dir(directory)? {
         let entry = entry_result?;
         let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        if is_symlink_file_type(file_type) {
             continue;
         }
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if name_str.starts_with('.') {
+        if !is_valid_relative_path_segment(name_str) {
             continue;
         }
         let path = entry.path();
@@ -827,4 +1232,258 @@ fn scan_dir_for_nom_files(
         }
     }
     Ok(())
+}
+
+/// Flips the case of the first cased Unicode scalar in `segment` to produce a single sibling probe,
+/// returning `None` when `segment` contains no cased characters.
+#[cfg(any(test, unix))]
+fn toggle_first_cased_char(segment: &str) -> Option<String> {
+    for (byte_index, character) in segment.char_indices() {
+        let toggled = if character.is_lowercase() {
+            character.to_uppercase().to_string()
+        } else if character.is_uppercase() {
+            character.to_lowercase().to_string()
+        } else {
+            continue;
+        };
+        let char_end = byte_index + character.len_utf8();
+        if toggled != segment[byte_index..char_end] {
+            let mut candidate = String::with_capacity(segment.len() + toggled.len());
+            candidate.push_str(&segment[..byte_index]);
+            candidate.push_str(&toggled);
+            candidate.push_str(&segment[char_end..]);
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Validates that `start_directory` is either `vault_root` or a non-symlinked subdirectory whose
+/// every intermediate component passes segment validation and canonical containment inside `canonical_root`.
+fn verify_contained_start_directory(
+    canonical_root: &Path,
+    vault_root: &Path,
+    start_directory: &Path,
+) -> Result<PathBuf, CoreError> {
+    let relative_start = start_directory
+        .strip_prefix(vault_root)
+        .map_err(|_| CoreError::InvalidRelativeVaultPath)?;
+    let mut current = vault_root.to_path_buf();
+    let mut has_relative_segments = false;
+
+    for component in relative_start.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let Some(segment) = part.to_str() else {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                };
+                if !is_valid_relative_path_segment(segment) {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                current.push(part);
+                let metadata = fs::symlink_metadata(&current)?;
+                if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_dir() {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                has_relative_segments = true;
+            }
+            _ => return Err(CoreError::InvalidRelativeVaultPath),
+        }
+    }
+
+    if has_relative_segments {
+        let canonical_start = fs::canonicalize(&current)?;
+        if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_start)
+            || !canonical_start.is_dir()
+        {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    } else if !canonical_root.is_dir() {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+
+    Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static SCHEMA_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = SCHEMA_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "stratomicon-schema-{tag}-{}-{nanos}-{sequence}",
+            process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create temp dir");
+        directory
+    }
+
+    #[test]
+    fn discover_nom_files_skips_invalid_segments_and_aliases() {
+        let vault_root = unique_temp_dir("discover-alias");
+        let valid_content = "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n";
+        let alias_content = "NOM 1.0.0\n\nrecord 5bEtA00002 2026-12-23T09:00:00Z {\n}\n";
+        fs::write(vault_root.join("alpha.nom"), valid_content).expect("write alpha.nom");
+        fs::write(vault_root.join(" alpha.nom"), alias_content).expect("write leading space file");
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(vault_root.join(" spaced ")).expect("create spaced dir");
+            fs::write(vault_root.join(" spaced ").join("ghost.nom"), alias_content)
+                .expect("write nested spaced file");
+            fs::write(vault_root.join("notes\\alpha.nom"), alias_content)
+                .expect("write posix backslash file");
+        }
+
+        let discovered = discover_nom_files(&vault_root).expect("discover nom files");
+        let paths: Vec<&str> = discovered
+            .iter()
+            .map(|item| item.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["alpha.nom"],
+            "discover_nom_files must ignore invalid segments and aliased paths"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_nom_files_under_rejects_intermediate_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_dir("symlink-escape");
+        let vault_root = base.join("vault");
+        let outside_sub = base.join("outside").join("sub");
+        fs::create_dir_all(&vault_root).expect("create vault");
+        fs::create_dir_all(&outside_sub).expect("create outside sub");
+        fs::write(
+            outside_sub.join("secret.nom"),
+            "NOM 1.0.0\n\nrecord 9sEcReT001 2026-12-23T09:00:00Z {\n    note n1 2026-12-23T09:00:00Z {\n        body \"outside secret\"\n    }\n}\n",
+        )
+        .expect("write outside secret");
+        symlink(base.join("outside"), vault_root.join("notes")).expect("create notes symlink");
+
+        let discovered = discover_nom_files_under(&vault_root, &vault_root.join("notes/sub"));
+        assert!(
+            discovered.is_err() || discovered.as_ref().is_ok_and(Vec::is_empty),
+            "discover_nom_files_under must never traverse or return files across a symlinked ancestor"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_relative_segments_folds_windows_unicode_roots_and_preserves_target_casing() {
+        assert_eq!(
+            canonical_relative_segments(
+                Path::new(r"\\?\C:\Vaults\büro"),
+                Path::new(r"\\?\C:\Vaults\BÜRO\Notes\Alpha.nom"),
+                true,
+            ),
+            Some(vec!["Notes".to_owned(), "Alpha.nom".to_owned()])
+        );
+        assert_eq!(
+            canonical_relative_segments(
+                Path::new(r"\\?\C:\Vaults\Büro"),
+                Path::new(r"\\?\C:\Vaults\Büro\.stratomicon\Alpha.nom"),
+                true,
+            ),
+            None,
+            "hidden .stratomicon segments must be rejected"
+        );
+        assert_eq!(
+            toggle_first_cased_char("alpha.nom"),
+            Some("Alpha.nom".to_owned())
+        );
+        assert_eq!(
+            toggle_first_cased_char("Alpha.nom"),
+            Some("alpha.nom".to_owned())
+        );
+        assert_eq!(
+            toggle_first_cased_char("2026_notes"),
+            Some("2026_Notes".to_owned())
+        );
+        assert_eq!(toggle_first_cased_char("büro"), Some("Büro".to_owned()));
+        assert_eq!(toggle_first_cased_char("2026-12"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_unix_segment_casing_in_directory_recovers_disk_case_and_preserves_hard_links() {
+        let vault_root = unique_temp_dir("unix-segment-casing");
+        let alpha_path = vault_root.join("Alpha.nom");
+        let notes_dir = vault_root.join("Notes");
+        fs::write(&alpha_path, "NOM 1.0.0\n").expect("write Alpha.nom");
+        fs::create_dir_all(&notes_dir).expect("create Notes dir");
+
+        let alpha_meta = fs::symlink_metadata(&alpha_path).expect("stat Alpha.nom");
+        let notes_meta = fs::symlink_metadata(&notes_dir).expect("stat Notes");
+
+        assert_eq!(
+            resolve_unix_segment_casing_in_directory(&vault_root, "alpha.nom", &alpha_meta, false),
+            "Alpha.nom",
+            "case-insensitive resolution must recover on-disk file casing"
+        );
+        assert_eq!(
+            resolve_unix_segment_casing_in_directory(&vault_root, "notes", &notes_meta, true),
+            "Notes",
+            "case-insensitive resolution must recover on-disk folder casing"
+        );
+
+        // When both hard links coexist on case-sensitive Unix, exact match must always win.
+        let lower_alpha = vault_root.join("alpha.nom");
+        fs::hard_link(&alpha_path, &lower_alpha).expect("hard link alpha.nom");
+        let lower_meta = fs::symlink_metadata(&lower_alpha).expect("stat lower alpha.nom");
+        assert_eq!(
+            resolve_unix_segment_casing_in_directory(&vault_root, "alpha.nom", &lower_meta, false),
+            "alpha.nom",
+            "exact match must win when case-differing hard links coexist"
+        );
+        assert_eq!(
+            resolve_unix_segment_casing_in_directory(&vault_root, "Alpha.nom", &alpha_meta, false),
+            "Alpha.nom",
+            "exact uppercase match must remain stable when hard links coexist"
+        );
+
+        // Symlinked vault_root must still return paths prefixed by vault_root for discover_nom_files_under.
+        {
+            use std::os::unix::fs::symlink;
+
+            let wrapper = unique_temp_dir("symlinked-vault-root");
+            let linked_vault = wrapper.join("vault-link");
+            symlink(&vault_root, &linked_vault).expect("symlink vault root");
+            let canonical_root = fs::canonicalize(&linked_vault).expect("canonical linked root");
+
+            let resolved_dir =
+                resolve_contained_vault_directory(&canonical_root, &linked_vault, "Notes")
+                    .expect("resolve dir under symlinked vault root")
+                    .expect("Notes dir exists");
+            assert_eq!(resolved_dir, linked_vault.join("Notes"));
+
+            let alpha_rel = RelativeNomPath::parse("Alpha.nom").expect("Alpha.nom");
+            let (resolved_file, resolved_rel, _) =
+                resolve_contained_vault_nom_file(&canonical_root, &linked_vault, &alpha_rel)
+                    .expect("resolve nom under symlinked vault root")
+                    .expect("Alpha.nom exists");
+            assert_eq!(resolved_file, linked_vault.join("Alpha.nom"));
+            assert_eq!(resolved_rel.as_str(), "Alpha.nom");
+
+            let _ = fs::remove_dir_all(&wrapper);
+        }
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
 }

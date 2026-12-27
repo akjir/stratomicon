@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson, BoundedOptionalJson};
+use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/vaults/create`.
 #[derive(Deserialize)]
@@ -82,7 +82,10 @@ pub(super) fn router() -> Router<ServerState> {
 }
 
 /// Handles `POST /api/vault/close`.
-async fn handle_close_vault(State(state): State<ServerState>) -> Result<Response, ServerError> {
+async fn handle_close_vault(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.close_vault()).await?;
     middleware::log_debug("transport", "Handled POST /api/vault/close.");
     Ok(Json(status).into_response())
@@ -170,8 +173,7 @@ async fn handle_remove_vault(
     State(state): State<ServerState>,
     BoundedJson(payload): BoundedJson<VaultIdOnlyBody>,
 ) -> Result<Response, ServerError> {
-    let registry =
-        run_blocking(move || Ok(state.core().remove_vault_from_list(&payload.vault_id)?)).await?;
+    let registry = run_blocking(move || state.remove_vault_from_list(&payload.vault_id)).await?;
     middleware::log_debug("transport", "Handled POST /api/vaults/remove.");
     Ok(Json(registry).into_response())
 }
@@ -202,7 +204,9 @@ async fn handle_reveal_vault(
 }
 
 /// Handles `POST /api/server/start` and `POST /api/server/stop` in non-managed HTTP mode.
-async fn handle_server_control_unavailable() -> Result<Response, ServerError> {
+async fn handle_server_control_unavailable(
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Result<Response, ServerError> {
     Err(ServerError::BadRequest {
         code: "server_control_unavailable",
         message: "Server start and stop controls are managed only by the desktop application.",
@@ -220,7 +224,10 @@ async fn handle_set_vault_path(
 }
 
 /// Handles `POST /api/runtime/trim-memory`.
-async fn handle_trim_memory(State(state): State<ServerState>) -> Result<Response, ServerError> {
+async fn handle_trim_memory(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Result<Response, ServerError> {
     let report = run_blocking(move || Ok(state.core().trim_memory()?)).await?;
     middleware::log_debug("transport", "Handled POST /api/runtime/trim-memory.");
     Ok(Json(report).into_response())

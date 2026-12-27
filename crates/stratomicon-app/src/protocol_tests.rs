@@ -3,13 +3,13 @@
 
 //! Unit tests for the `stratomicon-plugin://` custom protocol parser and HTTP response builder.
 
-#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{CoreError, RuntimeMode};
 use stratomicon_plugin::PluginError;
+use tauri::http::header::HeaderValue;
 
 use super::*;
 
@@ -31,6 +31,33 @@ struct TestProtocolResponse {
     body: Vec<u8>,
     content_type: String,
     status_code: u16,
+}
+
+fn build_plugin_protocol_http_response(
+    state: &AppState,
+    method: &HttpMethod,
+    uri_path: &str,
+    raw_origin: Option<&str>,
+    raw_if_none_match: Option<&str>,
+    raw_range: Option<&str>,
+) -> HttpResponse<Vec<u8>> {
+    let mut headers = HeaderMap::new();
+    if let Some(origin) = raw_origin {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            headers.insert(ORIGIN, value);
+        }
+    }
+    if let Some(if_none_match) = raw_if_none_match {
+        if let Ok(value) = HeaderValue::from_str(if_none_match) {
+            headers.insert(IF_NONE_MATCH, value);
+        }
+    }
+    if let Some(range) = raw_range {
+        if let Ok(value) = HeaderValue::from_str(range) {
+            headers.insert(RANGE, value);
+        }
+    }
+    build_plugin_protocol_http_response_from_headers(state, method, uri_path, &headers)
 }
 
 fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> TestProtocolResponse {
@@ -253,7 +280,7 @@ fn protocol_http_response_handles_options_preflight_without_file_reads() {
             .headers()
             .get("Access-Control-Allow-Headers")
             .and_then(|value| value.to_str().ok()),
-        Some("Range, If-None-Match")
+        Some("Range, If-None-Match, If-Range")
     );
 
     let untrusted = build_plugin_protocol_http_response(
@@ -641,7 +668,6 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     let plugins = state.core().list_plugins().expect("list plugins");
     assert!(!plugins.iter().any(|entry| entry.required));
     assert!(plugins.iter().any(|entry| entry.id == "pdf"));
-    assert!(plugins.iter().any(|entry| entry.id == "mermaid"));
 
     let excluded_docs = resolve_protocol_response(&state, "/plugins/app-docs/ui/app-docs.js");
     assert_eq!(excluded_docs.status_code, 404);
@@ -731,7 +757,7 @@ fn plugin_protocol_cors_allows_only_tauri_webview_and_plugin_self_origins() {
 }
 
 #[test]
-fn plugin_protocol_serves_mermaid_sandbox_module_with_plugin_self_origin_cors() {
+fn plugin_protocol_serves_core_plugin_module_with_plugin_self_origin_cors() {
     let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -751,7 +777,7 @@ fn plugin_protocol_serves_mermaid_sandbox_module_with_plugin_self_origin_cors() 
         let response = build_plugin_protocol_http_response(
             &state,
             &HttpMethod::GET,
-            "/plugins/mermaid/ui/mermaid-sandbox.js",
+            "/plugins/pdf/ui/pdf-viewer.js",
             Some(iframe_origin),
             None,
             None,
@@ -763,7 +789,7 @@ fn plugin_protocol_serves_mermaid_sandbox_module_with_plugin_self_origin_cors() 
                 .get("Access-Control-Allow-Origin")
                 .and_then(|value| value.to_str().ok()),
             Some(iframe_origin),
-            "sandbox iframe origin `{iframe_origin}` must receive CORS header for ES modules"
+            "plugin origin `{iframe_origin}` must receive CORS header for ES modules"
         );
     }
 }
@@ -803,8 +829,7 @@ fn tauri_csp_allows_all_three_plugin_protocol_origins_across_asset_directives() 
 }
 
 #[test]
-fn protocol_emits_sandbox_csp_on_active_docs_exempts_core_mermaid_sandbox_and_isolates_vault_cors()
-{
+fn protocol_emits_sandbox_csp_on_active_docs_and_isolates_vault_cors() {
     let workspace = unique_temp_dir("csp-cors");
     let _ = std::fs::remove_dir_all(&workspace);
     let vault_dir = workspace.join("vault");
@@ -920,7 +945,7 @@ fn protocol_emits_sandbox_csp_on_active_docs_exempts_core_mermaid_sandbox_and_is
         "PDF response must not emit sandbox CSP"
     );
 
-    // 2. External plugin HTML/SVG assets must emit sandbox CSP; Core mermaid sandbox HTML stays exempt.
+    // 2. External plugin HTML/SVG assets must always emit sandbox CSP.
     for ext_uri in [
         "/plugins/ext-active/ui/evil.html",
         "/plugins/ext-active/ui/icon.svg",
@@ -943,76 +968,6 @@ fn protocol_emits_sandbox_csp_on_active_docs_exempts_core_mermaid_sandbox_and_is
             "external plugin active document `{ext_uri}` must emit sandbox CSP"
         );
     }
-
-    let mermaid_sandbox = build_plugin_protocol_http_response(
-        &state,
-        &HttpMethod::GET,
-        "/plugins/mermaid/ui/mermaid-sandbox.html",
-        Some("tauri://localhost"),
-        None,
-        None,
-    );
-    assert_eq!(mermaid_sandbox.status().as_u16(), 200);
-    assert!(
-        mermaid_sandbox
-            .headers()
-            .get("Content-Security-Policy")
-            .is_none(),
-        "verified Core mermaid sandbox HTML must remain exempt so its module script can run"
-    );
-
-    // An external plugin claiming id `mermaid` must NEVER inherit Core mermaid's CSP exemption.
-    let spoof_vault = workspace.join("spoof-vault");
-    let spoof_mermaid = spoof_vault
-        .join(".stratomicon")
-        .join("plugins")
-        .join("mermaid");
-    std::fs::create_dir_all(spoof_mermaid.join("ui")).expect("create spoof mermaid dir");
-    std::fs::write(
-        spoof_mermaid.join("plugin.nom"),
-        concat!(
-            "NOM 1.0.0\n\n",
-            "plugin 7sPoOfM001 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
-            "    id mermaid\n",
-            "    name \"Spoofed Mermaid\"\n",
-            "    version 0.1.0\n",
-            "    origin external\n",
-            "}\n",
-        ),
-    )
-    .expect("write spoof manifest");
-    std::fs::write(
-        spoof_mermaid.join("ui").join("mermaid-sandbox.html"),
-        "<!doctype html><script>alert(1)</script>",
-    )
-    .expect("write spoof html");
-    let spoof_state = AppState::new(RuntimeMode::LocalVault);
-    let _ = spoof_state
-        .core()
-        .open_vault(spoof_vault.to_str().expect("utf8 path"), false)
-        .expect("open spoof vault");
-    let _ = spoof_state
-        .core()
-        .set_allow_external_plugins(true)
-        .expect("allow external in spoof state");
-    let spoof_response = build_plugin_protocol_http_response(
-        &spoof_state,
-        &HttpMethod::GET,
-        "/plugins/mermaid/ui/mermaid-sandbox.html",
-        Some("tauri://localhost"),
-        None,
-        None,
-    );
-    assert_eq!(spoof_response.status().as_u16(), 200);
-    assert_eq!(
-        spoof_response
-            .headers()
-            .get("Content-Security-Policy")
-            .and_then(|value| value.to_str().ok()),
-        Some("sandbox; default-src 'none'"),
-        "external plugin spoofing id `mermaid` must NOT be exempt from sandbox CSP"
-    );
 
     // 3. /vault/* CORS must allow ONLY Tauri WebView origins, NEVER stratomicon-plugin:// origins.
     for webview_origin in [
@@ -1250,4 +1205,513 @@ fn preflight_helper_restricts_vault_routes_to_tauri_webview_origins_only() {
             .and_then(|value| value.to_str().ok()),
         Some("stratomicon-plugin://localhost")
     );
+}
+
+#[test]
+fn protocol_head_invalid_routes_return_http_400_with_empty_body() {
+    let state = AppState::new(RuntimeMode::LocalVault);
+    for invalid_uri in ["/vault/../escape", "/unknown", "/plugins/../ui/a.js"] {
+        let response = build_plugin_protocol_http_response(
+            &state,
+            &HttpMethod::HEAD,
+            invalid_uri,
+            Some("tauri://localhost"),
+            None,
+            None,
+        );
+        assert_eq!(
+            response.status().as_u16(),
+            400,
+            "HEAD `{invalid_uri}` must return HTTP 400"
+        );
+        assert!(
+            response.body().is_empty(),
+            "HEAD `{invalid_uri}` must return empty body per RFC 9110 Section 9.3.2"
+        );
+    }
+}
+
+#[test]
+fn protocol_preflight_allows_if_range_header_per_rfc9110() {
+    let preflight = build_plugin_protocol_preflight_response(
+        "/plugins/pdf/ui/pdf-viewer.js",
+        Some("tauri://localhost"),
+    );
+    let allow_headers = preflight
+        .headers()
+        .get("Access-Control-Allow-Headers")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        allow_headers
+            .split(',')
+            .any(|header| header.trim().eq_ignore_ascii_case("If-Range")),
+        "CORS preflight must allow If-Range header, got `{allow_headers}`"
+    );
+
+    let mut duplicate_origin_headers = HeaderMap::new();
+    duplicate_origin_headers.append(ORIGIN, HeaderValue::from_static("tauri://localhost"));
+    duplicate_origin_headers.append(ORIGIN, HeaderValue::from_static("https://evil.example"));
+    let duplicate_preflight = build_plugin_protocol_preflight_response_from_headers(
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &duplicate_origin_headers,
+    );
+    assert_eq!(duplicate_preflight.status().as_u16(), 204);
+    assert!(
+        duplicate_preflight
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .is_none(),
+        "duplicate Origin headers must not receive Access-Control-Allow-Origin"
+    );
+}
+
+#[test]
+fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
+    let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    state
+        .core()
+        .configure_core_plugins_dir(&core_plugins)
+        .expect("core plugins must load");
+
+    let initial_headers = HeaderMap::new();
+    let full = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &initial_headers,
+    );
+    assert_eq!(full.status().as_u16(), 200);
+    let full_body = full.body().clone();
+    let total_length = full_body.len();
+    assert!(total_length > 32);
+    let etag = full
+        .headers()
+        .get("ETag")
+        .and_then(|value| value.to_str().ok())
+        .expect("plugin asset must emit strong ETag")
+        .to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+    // 1. Matching strong If-Range (with RFC 9110 OWS) permits 206 Partial Content on GET and HEAD.
+    let mut matching_headers = HeaderMap::new();
+    matching_headers.insert(
+        IF_RANGE,
+        HeaderValue::from_str(&format!(" \t{etag}\t ")).expect("valid strong If-Range"),
+    );
+    matching_headers.insert(RANGE, HeaderValue::from_static("bytes=0-15"));
+    let matching_get = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &matching_headers,
+    );
+    assert_eq!(matching_get.status().as_u16(), 206);
+    assert_eq!(matching_get.body().as_slice(), &full_body[0..=15]);
+
+    let matching_head = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::HEAD,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &matching_headers,
+    );
+    assert_eq!(matching_head.status().as_u16(), 206);
+    assert_eq!(matching_head.body().as_slice(), b"");
+    assert_eq!(
+        matching_head
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some("16")
+    );
+
+    // 2. Matching strong If-Range with unsatisfiable Range still returns 416.
+    let mut matching_unsatisfiable = HeaderMap::new();
+    matching_unsatisfiable.insert(IF_RANGE, HeaderValue::from_str(&etag).expect("valid ETag"));
+    matching_unsatisfiable.insert(
+        RANGE,
+        HeaderValue::from_str(&format!(
+            "bytes={}-{}",
+            total_length + 10,
+            total_length + 20
+        ))
+        .expect("valid range"),
+    );
+    let response_416 = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &matching_unsatisfiable,
+    );
+    assert_eq!(response_416.status().as_u16(), 416);
+
+    // 3. Stale, weak, HTTP-date, malformed, oversized, or duplicate If-Range MUST suppress Range
+    // and return 200 OK full content (never 206 or 416).
+    let weak_current = format!("W/{etag}");
+    let oversized_tag = format!("\"{}\"", "a".repeat(MAX_IF_RANGE_HEADER_BYTES));
+    let rejecting_values = [
+        "\"00000000000000000000000000000000\"",
+        weak_current.as_str(),
+        "Wed, 21 Oct 2026 07:28:00 GMT",
+        "*",
+        "",
+        "   ",
+        "unquoted-etag",
+        oversized_tag.as_str(),
+    ];
+    for candidate in rejecting_values {
+        for range_value in [
+            "bytes=0-15".to_owned(),
+            format!("bytes={}-{}", total_length + 10, total_length + 20),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                IF_RANGE,
+                HeaderValue::from_str(candidate).expect("valid header bytes"),
+            );
+            headers.insert(
+                RANGE,
+                HeaderValue::from_str(&range_value).expect("valid range header"),
+            );
+
+            let get_response = build_plugin_protocol_http_response_from_headers(
+                &state,
+                &HttpMethod::GET,
+                "/plugins/pdf/ui/pdf-viewer.js",
+                &headers,
+            );
+            assert_eq!(
+                get_response.status().as_u16(),
+                200,
+                "GET must ignore Range and return 200 OK for If-Range `{candidate}` with `{range_value}`"
+            );
+            assert_eq!(get_response.body().as_slice(), full_body.as_slice());
+
+            let head_response = build_plugin_protocol_http_response_from_headers(
+                &state,
+                &HttpMethod::HEAD,
+                "/plugins/pdf/ui/pdf-viewer.js",
+                &headers,
+            );
+            assert_eq!(
+                head_response.status().as_u16(),
+                200,
+                "HEAD must ignore Range and return 200 OK for If-Range `{candidate}` with `{range_value}`"
+            );
+            assert_eq!(head_response.body().as_slice(), b"");
+            assert_eq!(
+                head_response
+                    .headers()
+                    .get("Content-Length")
+                    .and_then(|value| value.to_str().ok()),
+                Some(total_length.to_string().as_str())
+            );
+        }
+    }
+
+    let mut duplicate_if_range = HeaderMap::new();
+    duplicate_if_range.append(IF_RANGE, HeaderValue::from_str(&etag).expect("valid ETag"));
+    duplicate_if_range.append(IF_RANGE, HeaderValue::from_str(&etag).expect("valid ETag"));
+    duplicate_if_range.insert(RANGE, HeaderValue::from_static("bytes=0-15"));
+    let duplicate_response = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &duplicate_if_range,
+    );
+    assert_eq!(
+        duplicate_response.status().as_u16(),
+        200,
+        "duplicate If-Range headers must suppress Range and return 200 OK"
+    );
+    assert_eq!(duplicate_response.body().as_slice(), full_body.as_slice());
+
+    // 4. If-None-Match takes precedence over If-Range / Range per RFC 9110 Section 13.2.2.
+    let mut precedence_headers = HeaderMap::new();
+    precedence_headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&etag).expect("ETag"));
+    precedence_headers.insert(
+        IF_RANGE,
+        HeaderValue::from_static("\"00000000000000000000000000000000\""),
+    );
+    precedence_headers.insert(RANGE, HeaderValue::from_static("bytes=0-15"));
+    let not_modified = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &precedence_headers,
+    );
+    assert_eq!(not_modified.status().as_u16(), 304);
+    assert_eq!(not_modified.body().as_slice(), b"");
+}
+
+#[test]
+fn protocol_vault_file_ignores_range_whenever_if_range_is_present() {
+    let vault_dir = unique_temp_dir("if-range-vault");
+    let _ = std::fs::remove_dir_all(&vault_dir);
+    std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+    let payload = b"%PDF-1.7\n0123456789ABCDEF";
+    std::fs::write(vault_dir.join("sample.pdf"), payload).expect("write vault pdf");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let initial = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/vault/sample.pdf",
+        &HeaderMap::new(),
+    );
+    assert_eq!(initial.status().as_u16(), 200);
+    let weak_etag = initial
+        .headers()
+        .get("ETag")
+        .and_then(|value| value.to_str().ok())
+        .expect("vault file must emit weak ETag")
+        .to_owned();
+    assert!(weak_etag.starts_with("W/\""));
+    let stripped_strong = weak_etag
+        .strip_prefix("W/")
+        .expect("weak ETag carries W/ prefix");
+
+    // Because vault files emit only weak ETags and no Last-Modified, ANY If-Range fails strong
+    // comparison per RFC 9110 Sections 8.8.3.2 and 13.1.5 and must suppress Range.
+    for if_range_value in [
+        weak_etag.as_str(),
+        stripped_strong,
+        "\"00000000000000000000000000000000\"",
+        "Wed, 21 Oct 2026 07:28:00 GMT",
+        "",
+    ] {
+        for range_value in ["bytes=0-7", "bytes=100-200"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(ORIGIN, HeaderValue::from_static("tauri://localhost"));
+            headers.insert(
+                IF_RANGE,
+                HeaderValue::from_str(if_range_value).expect("valid If-Range header"),
+            );
+            headers.insert(
+                RANGE,
+                HeaderValue::from_str(range_value).expect("valid Range header"),
+            );
+
+            let get_response = build_plugin_protocol_http_response_from_headers(
+                &state,
+                &HttpMethod::GET,
+                "/vault/sample.pdf",
+                &headers,
+            );
+            assert_eq!(
+                get_response.status().as_u16(),
+                200,
+                "GET /vault/* with If-Range `{if_range_value}` and `{range_value}` must return 200 OK"
+            );
+            assert_eq!(get_response.body().as_slice(), payload);
+
+            let head_response = build_plugin_protocol_http_response_from_headers(
+                &state,
+                &HttpMethod::HEAD,
+                "/vault/sample.pdf",
+                &headers,
+            );
+            assert_eq!(
+                head_response.status().as_u16(),
+                200,
+                "HEAD /vault/* with If-Range `{if_range_value}` and `{range_value}` must return 200 OK"
+            );
+            assert_eq!(head_response.body().as_slice(), b"");
+            assert_eq!(
+                head_response
+                    .headers()
+                    .get("Content-Length")
+                    .and_then(|value| value.to_str().ok()),
+                Some(payload.len().to_string().as_str())
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn protocol_combines_multiple_if_none_match_and_ignores_duplicate_range_or_origin() {
+    let vault_dir = unique_temp_dir("multi-headers");
+    let _ = std::fs::remove_dir_all(&vault_dir);
+    std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+    let vault_payload = b"%PDF-1.7\n0123456789ABCDEF";
+    std::fs::write(vault_dir.join("sample.pdf"), vault_payload).expect("write vault pdf");
+
+    let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    state
+        .core()
+        .configure_core_plugins_dir(&core_plugins)
+        .expect("core plugins must load");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let plugin_full = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &HeaderMap::new(),
+    );
+    let plugin_etag = plugin_full
+        .headers()
+        .get("ETag")
+        .and_then(|value| value.to_str().ok())
+        .expect("plugin ETag")
+        .to_owned();
+    let vault_full = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/vault/sample.pdf",
+        &HeaderMap::new(),
+    );
+    let vault_etag = vault_full
+        .headers()
+        .get("ETag")
+        .and_then(|value| value.to_str().ok())
+        .expect("vault ETag")
+        .to_owned();
+
+    // 1. Multiple If-None-Match header lines combine per RFC 9110 Section 5.3.
+    for (uri_path, current_etag) in [
+        ("/plugins/pdf/ui/pdf-viewer.js", plugin_etag.as_str()),
+        ("/vault/sample.pdf", vault_etag.as_str()),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.append(IF_NONE_MATCH, HeaderValue::from_static("\"stale-first\""));
+        headers.append(IF_NONE_MATCH, HeaderValue::from_static("   "));
+        headers.append(
+            IF_NONE_MATCH,
+            HeaderValue::from_str(current_etag).expect("valid ETag"),
+        );
+        let response = build_plugin_protocol_http_response_from_headers(
+            &state,
+            &HttpMethod::GET,
+            uri_path,
+            &headers,
+        );
+        assert_eq!(
+            response.status().as_u16(),
+            304,
+            "combined multi-line If-None-Match must return 304 for `{uri_path}`"
+        );
+        assert_eq!(response.body().as_slice(), b"");
+    }
+
+    // 2. Exceeding MAX_IF_NONE_MATCH_HEADER_VALUES falls back safely to 200 OK.
+    let mut excess_headers = HeaderMap::new();
+    for _ in 0..MAX_IF_NONE_MATCH_HEADER_VALUES {
+        excess_headers.append(IF_NONE_MATCH, HeaderValue::from_static("\"stale\""));
+    }
+    excess_headers.append(
+        IF_NONE_MATCH,
+        HeaderValue::from_str(&plugin_etag).expect("valid ETag"),
+    );
+    let excess_response = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &excess_headers,
+    );
+    assert_eq!(excess_response.status().as_u16(), 200);
+
+    // 2b. Exceeding MAX_IF_NONE_MATCH_BYTES across combined lines falls back safely to 200 OK.
+    let mut oversized_if_none_match = HeaderMap::new();
+    let long_stale = format!("\"{}\"", "x".repeat(MAX_IF_NONE_MATCH_BYTES));
+    oversized_if_none_match.append(
+        IF_NONE_MATCH,
+        HeaderValue::from_str(&long_stale).expect("valid long ETag"),
+    );
+    oversized_if_none_match.append(
+        IF_NONE_MATCH,
+        HeaderValue::from_str(&plugin_etag).expect("valid ETag"),
+    );
+    let oversized_if_none_match_response = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/pdf/ui/pdf-viewer.js",
+        &oversized_if_none_match,
+    );
+    assert_eq!(oversized_if_none_match_response.status().as_u16(), 200);
+
+    // 3. Duplicate Range headers and oversized Range headers must be ignored (200 OK full content).
+    for (uri_path, expected_body) in [
+        (
+            "/plugins/pdf/ui/pdf-viewer.js",
+            plugin_full.body().as_slice(),
+        ),
+        ("/vault/sample.pdf", vault_payload.as_slice()),
+    ] {
+        let mut duplicate_range = HeaderMap::new();
+        duplicate_range.append(RANGE, HeaderValue::from_static("bytes=0-3"));
+        duplicate_range.append(RANGE, HeaderValue::from_static("bytes=4-7"));
+        let response = build_plugin_protocol_http_response_from_headers(
+            &state,
+            &HttpMethod::GET,
+            uri_path,
+            &duplicate_range,
+        );
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "duplicate Range headers must fall back to 200 OK for `{uri_path}`"
+        );
+        assert_eq!(response.body().as_slice(), expected_body);
+
+        let oversized_range_value = format!("bytes=0-{}", "9".repeat(MAX_RANGE_HEADER_BYTES));
+        let mut oversized_range = HeaderMap::new();
+        oversized_range.insert(
+            RANGE,
+            HeaderValue::from_str(&oversized_range_value).expect("valid header"),
+        );
+        let oversized_response = build_plugin_protocol_http_response_from_headers(
+            &state,
+            &HttpMethod::GET,
+            uri_path,
+            &oversized_range,
+        );
+        assert_eq!(
+            oversized_response.status().as_u16(),
+            200,
+            "oversized Range header must fall back to 200 OK for `{uri_path}`"
+        );
+        assert_eq!(oversized_response.body().as_slice(), expected_body);
+    }
+
+    // 4. Duplicate Origin headers on GET must omit Access-Control-Allow-Origin.
+    let mut duplicate_origin = HeaderMap::new();
+    duplicate_origin.append(ORIGIN, HeaderValue::from_static("tauri://localhost"));
+    duplicate_origin.append(ORIGIN, HeaderValue::from_static("https://evil.example"));
+    let origin_response = build_plugin_protocol_http_response_from_headers(
+        &state,
+        &HttpMethod::GET,
+        "/vault/sample.pdf",
+        &duplicate_origin,
+    );
+    assert_eq!(origin_response.status().as_u16(), 200);
+    assert!(
+        origin_response
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .is_none(),
+        "duplicate Origin headers on GET must omit Access-Control-Allow-Origin"
+    );
+
+    let _ = std::fs::remove_dir_all(&vault_dir);
 }

@@ -3,7 +3,6 @@
 
 //! Thread-safe server state composing [`CoreBridge`] with HTTP/MCP host policies and SSE fan-out.
 
-use std::env;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::fs;
 use std::net::SocketAddr;
@@ -12,11 +11,13 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use stratomicon_core::{ConfigScope, CoreApi, EventSubscriptionId, MutationSource, RuntimeMode};
+use stratomicon_core::{
+    ConfigScope, CoreApi, CoreError, EventSubscriptionId, MutationSource, RuntimeMode,
+};
 use stratomicon_library::constant_time_eq_bytes;
 use stratomicon_protocol::{
     ConfigScopeDto, ConfigSnapshotDto, CoreBridge, RuntimeStatusDto, ServerStatusDto,
-    VaultMutationResultDto, VaultSnapshotDto,
+    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -26,9 +27,6 @@ use crate::security;
 
 /// Maximum concurrent Server-Sent Events (`/api/events`) client streams permitted per server.
 pub const MAX_SSE_CONNECTIONS: usize = 64;
-
-/// Default fallback vault subfolder under the temporary directory when no path is supplied.
-const DEFAULT_FALLBACK_VAULT_DIR: &str = "stratomicon-server-vault";
 
 /// Capacity of the internal Tokio broadcast channel fanning out core events to SSE subscribers.
 const EVENT_BROADCAST_CAPACITY: usize = 512;
@@ -86,6 +84,7 @@ pub struct ServerState {
     default_vault_path: Option<Arc<PathBuf>>,
     frontend_dir: Option<Arc<PathBuf>>,
     inner: Arc<ServerStateInner>,
+    shutdown_sender: watch::Sender<bool>,
 }
 
 impl ServerState {
@@ -106,19 +105,24 @@ impl ServerState {
     #[must_use]
     pub fn from_shared_bridge(bridge: &CoreBridge, host_mode: ServerHostMode) -> Self {
         let core = bridge.shared_core();
+        let api_bridge = bridge.with_source(MutationSource::Api);
         let (event_broadcast, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (shutdown_sender, _) = watch::channel(false);
         let latest_event_sequence = Arc::new(AtomicU64::new(0));
         let latest_vault_epoch = Arc::new(AtomicU64::new(0));
-        let subscription_id = events::subscribe_core_event_bus(
-            &core,
-            &event_broadcast,
-            &latest_event_sequence,
-            &latest_vault_epoch,
-        );
-        let api_bridge = bridge.with_source(MutationSource::Api);
-        // Eagerly populate cached lock-free gates (non-blocking try_lock probe) when core is unlocked.
-        let _ = api_bridge.is_mcp_enabled();
+        // Acquire CoreBridge::lock_core once so lock-free gates (mcp_enabled_gate,
+        // log_filter_gate, read_handle) and event bus subscription initialize atomically.
+        let subscription_id = if let Ok(mut guard) = api_bridge.lock_core() {
+            events::subscribe_core_event_bus(
+                &mut guard,
+                &event_broadcast,
+                &latest_event_sequence,
+                &latest_vault_epoch,
+            )
+        } else {
+            eprintln!("[warn][transport] Failed to lock core while subscribing to core event bus.");
+            None
+        };
 
         Self {
             auth_token: None,
@@ -134,9 +138,13 @@ impl ServerState {
                 host_mode,
                 latest_event_sequence,
                 latest_vault_epoch,
-                listen_address: Mutex::new(None),
-                shutdown_sender,
+                listener_slot: Mutex::new(ListenerSlot {
+                    address: None,
+                    generation: 0,
+                }),
+                shutdown_sender: shutdown_sender.clone(),
             }),
+            shutdown_sender,
         }
     }
 
@@ -249,11 +257,12 @@ impl ServerState {
     ///
     /// Returns [`ServerError::StateUnavailable`] if internal locks are poisoned.
     pub fn get_server_status(&self) -> Result<ServerStatusDto, ServerError> {
-        let listen_address = *self
+        let listen_address = self
             .inner
-            .listen_address
+            .listener_slot
             .lock()
-            .map_err(|_| ServerError::StateUnavailable)?;
+            .map_err(|_| ServerError::StateUnavailable)?
+            .address;
         Ok(self.bridge.build_server_status_from_core(
             listen_address,
             self.inner.host_mode.as_str(),
@@ -324,15 +333,17 @@ impl ServerState {
         seed_if_empty: bool,
     ) -> Result<VaultSnapshotDto, ServerError> {
         let default_path = self.default_vault_path.as_deref().map(PathBuf::as_path);
+        let has_default = default_path
+            .is_some_and(|path| path.to_str().is_none_or(|text| !text.trim().is_empty()));
         if self.inner.host_mode == ServerHostMode::Standalone {
-            let current_path =
-                if raw_path.is_some_and(|raw| !raw.trim().is_empty()) || default_path.is_some() {
-                    None
-                } else {
-                    self.bridge.get_runtime_status()?.vault_path
-                };
+            let current_path = if raw_path.is_some_and(|raw| !raw.trim().is_empty()) || has_default
+            {
+                None
+            } else {
+                self.bridge.get_runtime_status()?.vault_path
+            };
             let target_path =
-                resolve_target_vault_path(raw_path, default_path, current_path.as_deref());
+                resolve_target_vault_path(raw_path, default_path, current_path.as_deref())?;
             return Ok(self.bridge.open_vault(&target_path, seed_if_empty)?);
         }
         self.with_embedded_vault_switch_guard(|api| {
@@ -340,10 +351,27 @@ impl ServerState {
                 raw_path,
                 default_path,
                 api.get_runtime_status().vault_path.as_deref(),
-            );
+            )?;
             Ok(api.open_vault(&target_path, seed_if_empty)?)
         })
         .map(VaultSnapshotDto::from)
+    }
+
+    /// Removes a vault entry from the saved vault list when permitted by host mode policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when remote switching is locked, the vault ID is missing, or
+    /// persistence fails.
+    pub fn remove_vault_from_list(
+        &self,
+        vault_id: &str,
+    ) -> Result<VaultRegistrySnapshotDto, ServerError> {
+        if self.inner.host_mode == ServerHostMode::Standalone {
+            return Ok(self.bridge.remove_vault_from_list(vault_id)?);
+        }
+        self.with_embedded_vault_switch_guard(|api| Ok(api.remove_vault_from_list(vault_id)?))
+            .map(VaultRegistrySnapshotDto::from)
     }
 
     /// Renames a registered vault directory on disk while preserving its stable vault ID.
@@ -371,8 +399,9 @@ impl ServerState {
 
     /// Records the active bound TCP listener address for `/api/server/status` reporting.
     pub fn set_listen_address(&self, address: Option<SocketAddr>) {
-        if let Ok(mut guard) = self.inner.listen_address.lock() {
-            *guard = address;
+        if let Ok(mut guard) = self.inner.listener_slot.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.address = address;
         }
     }
 
@@ -442,6 +471,7 @@ impl ServerState {
             default_vault_path: self.default_vault_path.clone(),
             frontend_dir: self.frontend_dir.clone(),
             inner: Arc::clone(&self.inner),
+            shutdown_sender: self.shutdown_sender.clone(),
         }
     }
 
@@ -449,6 +479,15 @@ impl ServerState {
     #[must_use]
     pub(crate) fn canonical_frontend_dir(&self) -> Option<Arc<PathBuf>> {
         self.canonical_frontend_dir.as_ref().map(Arc::clone)
+    }
+
+    /// Clears the recorded listen address only when `generation` still matches the active listener.
+    pub(crate) fn clear_listen_address_for_generation(&self, generation: u64) {
+        if let Ok(mut guard) = self.inner.listener_slot.lock() {
+            if guard.generation == generation {
+                guard.address = None;
+            }
+        }
     }
 
     /// Rejects HTTP mutations targeting `server.allow_remote_vault_switch` in embedded mode.
@@ -499,9 +538,16 @@ impl ServerState {
         })
     }
 
-    /// Resets the shutdown signal to `false` when starting a server listener on this state.
-    pub(crate) fn reset_shutdown(&self) {
-        let _ = self.inner.shutdown_sender.send_replace(false);
+    /// Registers a newly bound TCP listener address and returns its monotonic generation ID.
+    #[must_use]
+    pub(crate) fn register_listener(&self, address: SocketAddr) -> u64 {
+        if let Ok(mut guard) = self.inner.listener_slot.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.address = Some(address);
+            guard.generation
+        } else {
+            0
+        }
     }
 
     /// Saves raw `config.nom` text while blocking changes to `server.allow_remote_vault_switch`
@@ -530,15 +576,10 @@ impl ServerState {
         Ok(ConfigSnapshotDto::from(snapshot))
     }
 
-    /// Signals all active SSE streams backed by this state to terminate immediately.
-    pub(crate) fn signal_shutdown(&self) {
-        let _ = self.inner.shutdown_sender.send_replace(true);
-    }
-
-    /// Subscribes a watch receiver that flips to `true` when the server begins shutting down.
+    /// Subscribes a watch receiver that flips to `true` when this server instance shuts down.
     #[must_use]
     pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
-        self.inner.shutdown_sender.subscribe()
+        self.shutdown_sender.subscribe()
     }
 
     /// Reserves one concurrent SSE connection slot up to [`MAX_SSE_CONNECTIONS`].
@@ -555,6 +596,21 @@ impl ServerState {
             return Err(ServerError::SseConnectionLimitExceeded);
         }
         Ok(SseConnectionGuard::new(Arc::clone(counter)))
+    }
+
+    /// Returns a lightweight clone bound to a per-listener shutdown watch channel so stopping a
+    /// superseded listener never cancels a restarted server sharing this state.
+    #[must_use]
+    pub(crate) fn with_listener_shutdown(&self, shutdown_sender: watch::Sender<bool>) -> Self {
+        Self {
+            auth_token: self.auth_token.clone(),
+            bridge: self.bridge.clone(),
+            canonical_frontend_dir: self.canonical_frontend_dir.clone(),
+            default_vault_path: self.default_vault_path.clone(),
+            frontend_dir: self.frontend_dir.clone(),
+            inner: Arc::clone(&self.inner),
+            shutdown_sender,
+        }
     }
 
     /// Enforces the host-mode active-vault switching policy (allowed standalone; opt-in embedded).
@@ -593,6 +649,12 @@ impl ServerState {
     }
 }
 
+/// Tracks the active bound HTTP listener address and monotonic generation counter.
+struct ListenerSlot {
+    address: Option<SocketAddr>,
+    generation: u64,
+}
+
 /// Internal heap-allocated server state shared across concurrent HTTP handlers and SSE streams.
 struct ServerStateInner {
     active_sse_connections: Arc<AtomicUsize>,
@@ -602,7 +664,7 @@ struct ServerStateInner {
     host_mode: ServerHostMode,
     latest_event_sequence: Arc<AtomicU64>,
     latest_vault_epoch: Arc<AtomicU64>,
-    listen_address: Mutex<Option<SocketAddr>>,
+    listener_slot: Mutex<ListenerSlot>,
     shutdown_sender: watch::Sender<bool>,
 }
 
@@ -633,33 +695,37 @@ where
         .map_err(|_| ServerError::StateUnavailable)?
 }
 
-/// Resolves an explicit vault path or falls back to configured default, active path, or temp vault.
+/// Resolves an explicit vault path or falls back to configured default or active vault path.
 fn resolve_target_vault_path(
     explicit_path: Option<&str>,
     default_vault_path: Option<&Path>,
     current_vault_path: Option<&str>,
-) -> String {
+) -> Result<String, ServerError> {
     if let Some(raw) = explicit_path {
         if !raw.trim().is_empty() {
-            return raw.to_owned();
+            return Ok(raw.to_owned());
         }
     }
     if let Some(default_path) = default_vault_path {
-        return default_path.to_string_lossy().into_owned();
+        let Some(default_text) = default_path.to_str() else {
+            return Err(ServerError::Core(CoreError::InvalidVaultPathSegment));
+        };
+        if !default_text.trim().is_empty() {
+            return Ok(default_text.to_owned());
+        }
     }
     if let Some(active) = current_vault_path {
         if !active.trim().is_empty() {
-            return active.to_owned();
+            return Ok(active.to_owned());
         }
     }
-    env::temp_dir()
-        .join(DEFAULT_FALLBACK_VAULT_DIR)
-        .to_string_lossy()
-        .into_owned()
+    Err(ServerError::Core(CoreError::EmptyVaultPath))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use super::*;
 
     #[test]
@@ -718,5 +784,139 @@ mod tests {
             Some(ServerHostMode::Standalone)
         );
         assert!("remote".parse::<ServerHostMode>().is_err());
+    }
+
+    #[test]
+    fn open_vault_fails_closed_when_no_explicit_default_or_active_path_is_configured() {
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        for blank_path in [None, Some(""), Some("   ")] {
+            let outcome = state.open_vault(blank_path, false);
+            assert!(
+                matches!(
+                    outcome,
+                    Err(ServerError::Core(stratomicon_core::CoreError::EmptyVaultPath))
+                ),
+                "expected EmptyVaultPath for open_vault({blank_path:?}) without default/active vault, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_shared_bridge_populates_lock_free_gates_atomically_under_core_contention() {
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let keep_running = Arc::new(AtomicBool::new(true));
+        let mut contenders = Vec::new();
+        for _ in 0..2 {
+            let worker_core = Arc::clone(&shared_core);
+            let worker_flag = Arc::clone(&keep_running);
+            contenders.push(thread::spawn(move || {
+                while worker_flag.load(Ordering::Acquire) {
+                    if let Ok(_guard) = worker_core.lock() {
+                        for _ in 0..256 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut observed_unpopulated = false;
+        let mut attempts: usize = 0;
+        while attempts < 500 && Instant::now() < deadline {
+            let state = ServerState::from_shared_core(Arc::clone(&shared_core));
+            let held_guard = shared_core.lock().expect("lock core after construction");
+            if !state.is_mcp_enabled().expect("core lock not poisoned") {
+                observed_unpopulated = true;
+                drop(held_guard);
+                drop(state);
+                break;
+            }
+            drop(held_guard);
+            drop(state);
+            attempts += 1;
+        }
+
+        keep_running.store(false, Ordering::Release);
+        for contender in contenders {
+            contender.join().expect("contender thread must exit");
+        }
+
+        assert!(
+            !observed_unpopulated,
+            "from_shared_bridge must populate mcp_enabled_gate atomically under single lock without try_lock race"
+        );
+
+        // Verify disabled server.mcp_enabled also observes false deterministically while locked.
+        let mut disabled_api = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = disabled_api
+            .set_config_option(
+                ConfigScope::module("server").expect("server scope"),
+                "mcp_enabled",
+                stratomicon_core::ConfigValue::Bool(false),
+            )
+            .expect("disable mcp");
+        let disabled_core = Arc::new(Mutex::new(disabled_api));
+        let disabled_state = ServerState::from_shared_core(Arc::clone(&disabled_core));
+        let held_disabled = disabled_core.lock().expect("lock disabled core");
+        assert!(
+            !disabled_state
+                .is_mcp_enabled()
+                .expect("disabled core not poisoned"),
+            "disabled server.mcp_enabled must remain false while core lock is held"
+        );
+        drop(held_disabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_vault_rejects_non_utf8_default_vault_path_instead_of_creating_mangled_directory() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let base = env::temp_dir().join(format!(
+            "stratomicon-nonutf8-vault-repro-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let mut raw_vault = base.as_os_str().to_os_string();
+        raw_vault.push("/vault-");
+        raw_vault.push(OsString::from_vec(vec![0xFF]));
+        let real_vault = PathBuf::from(&raw_vault);
+        fs::create_dir_all(&real_vault).expect("create real non-utf8 vault directory");
+        fs::write(real_vault.join("note.txt"), "real data").expect("seed real file");
+
+        let mangled_vault = base.join("vault-\u{FFFD}");
+        let state =
+            ServerState::new(RuntimeMode::LocalVault).with_default_vault_path(Some(real_vault));
+
+        for implicit_argument in [None, Some("   ")] {
+            let outcome = state.open_vault(implicit_argument, false);
+            assert!(
+                outcome.is_err(),
+                "non-UTF-8 default vault path must fail closed for open_vault({implicit_argument:?}): {outcome:?}"
+            );
+        }
+        let mangled_created = mangled_vault.exists();
+
+        // Explicit valid UTF-8 path must still override an unused non-UTF-8 default path.
+        let explicit_vault = base.join("explicit-utf8");
+        let explicit_outcome =
+            state.open_vault(Some(explicit_vault.to_str().expect("utf8 path")), false);
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            !mangled_created,
+            "open_vault must not create a corrupted U+FFFD directory on disk"
+        );
+        assert!(
+            explicit_outcome.is_ok(),
+            "explicit valid UTF-8 raw_path must still open: {explicit_outcome:?}"
+        );
     }
 }

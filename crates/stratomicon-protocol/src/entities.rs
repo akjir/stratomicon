@@ -76,6 +76,7 @@ impl CreateEntityRequestDto {
     ///
     /// Returns [`CoreError`] when nested blocks, fields, arguments, or timestamps violate bounds.
     pub fn try_into_core(self) -> Result<CreateEntityRequest, CoreError> {
+        nom_ast::validate_wire_entity_statement_count(self.fields.len(), self.blocks.len())?;
         let fields = nom_ast::convert_wire_fields(self.fields)?;
         let blocks = nom_ast::convert_wire_blocks(self.blocks)?;
         Ok(CreateEntityRequest {
@@ -530,7 +531,7 @@ impl From<RawNomValidation> for RawNomValidationDto {
 mod tests {
     use stratomicon_core::NomBaseErrorCode;
 
-    use crate::nom_ast::NomBlockMemberDto;
+    use crate::nom_ast::{NomArgTokenDto, NomBlockMemberDto};
 
     use super::*;
 
@@ -578,5 +579,57 @@ mod tests {
             Err(CoreError::NomBase(error))
                 if error.code == NomBaseErrorCode::MissingDirectiveArgument
         ));
+    }
+
+    #[test]
+    fn create_entity_request_dto_enforces_nom_val_002_entity_direct_statement_limit() {
+        let too_many_blocks = CreateEntityRequestDto {
+            blocks: (0..=2_048)
+                .map(|index| NomBlockDto {
+                    children: Vec::new(),
+                    directive: "text".to_owned(),
+                    id: format!("b{index}"),
+                    modified: None,
+                })
+                .collect(),
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            relative_path: None,
+            title: "Too many blocks".to_owned(),
+        };
+        assert!(
+            matches!(
+                too_many_blocks.try_into_core(),
+                Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+            ),
+            "CreateEntityRequestDto with > 2048 Top-Level Blocks must fail with LimitExceeded"
+        );
+
+        let combined_overflow = CreateEntityRequestDto {
+            blocks: (0..1_025)
+                .map(|index| NomBlockDto {
+                    children: Vec::new(),
+                    directive: "text".to_owned(),
+                    id: format!("b{index}"),
+                    modified: None,
+                })
+                .collect(),
+            directive: "document".to_owned(),
+            fields: (0..1_025)
+                .map(|index| NomFieldDto {
+                    arguments: vec![NomArgTokenDto::Bare("1".to_owned())],
+                    name: format!("f{index}"),
+                })
+                .collect(),
+            relative_path: None,
+            title: "Combined overflow".to_owned(),
+        };
+        assert!(
+            matches!(
+                combined_overflow.try_into_core(),
+                Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+            ),
+            "CreateEntityRequestDto with combined fields + blocks > 2048 must fail with LimitExceeded"
+        );
     }
 }

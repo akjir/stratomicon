@@ -195,7 +195,7 @@ view 7vIwCor002 2026-12-23T00:00:00Z {
                     QueryFilter::Field {
                         arg_index: None,
                         block_directive: None,
-                        case_sensitive: Some(false),
+                        case_sensitive: None,
                         field: "archived".to_owned(),
                         op: FieldFilterOp::Eq,
                         value: Some(QueryValue::Bool(false)),

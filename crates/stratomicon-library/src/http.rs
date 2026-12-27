@@ -6,6 +6,7 @@
 //! `stratomicon-protocol`, `stratomicon-app`, and `stratomicon-server`.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
@@ -86,7 +87,8 @@ impl AcceptMatchState {
 /// is acceptable (`q > 0`).
 ///
 /// An empty slice represents an omitted `Accept` header, which accepts any representation per
-/// RFC 9110 Section 12.5.1. More-specific ranges (`application/json`) override wildcards
+/// RFC 9110 Section 12.5.1. Any header value containing forbidden RFC 9110 field bytes causes
+/// immediate rejection. More-specific ranges (`application/json`) override wildcards
 /// (`application/*`, `*/*`), including explicit `q=0` exclusions.
 #[must_use]
 pub fn accepts_json_media_type(accept_headers: &[&str]) -> bool {
@@ -96,6 +98,9 @@ pub fn accepts_json_media_type(accept_headers: &[&str]) -> bool {
 
     let mut matched = AcceptMatchState::default();
     for &header_value in accept_headers {
+        if !is_valid_http_field_value(header_value.as_bytes()) {
+            return false;
+        }
         evaluate_accept_header_value(header_value, &mut matched);
     }
     matched.specificity > 0 && matched.quality > 0
@@ -135,7 +140,7 @@ pub fn decode_base64_header_sentinel(
 }
 
 /// Evaluates an RFC 9110 `If-None-Match` header against `current_etag` using weak comparison
-/// (stripping optional `W/` prefixes from both sides and honoring `*`).
+/// (stripping optional `W/` prefixes from both sides and honoring standalone `*`).
 #[must_use]
 pub fn if_none_match_matches(raw_header: Option<&str>, current_etag: &str) -> bool {
     let Some(header_value) = raw_header
@@ -151,24 +156,41 @@ pub fn if_none_match_matches(raw_header: Option<&str>, current_etag: &str) -> bo
     let current_opaque = current_trimmed
         .strip_prefix("W/")
         .unwrap_or(current_trimmed);
-    if current_opaque.is_empty() {
+    if !is_valid_opaque_etag(current_opaque) {
         return false;
+    }
+    if header_value == "*" {
+        return true;
     }
 
     let mut remainder = Some(header_value);
     while let Some(current) = remainder {
-        let (candidate, next) = split_unquoted_delimiter(current, b',');
+        let (candidate, next) = split_etag_list_item(current);
         remainder = next;
         let trimmed = trim_http_ows(candidate);
-        if trimmed == "*" {
-            return true;
-        }
         let candidate_opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-        if candidate_opaque == current_opaque {
+        if is_valid_opaque_etag(candidate_opaque) && candidate_opaque == current_opaque {
             return true;
         }
     }
     false
+}
+
+/// Evaluates an RFC 9110 Section 13.1.5 `If-Range` entity-tag against `current_etag` using
+/// strong comparison (Section 8.8.3.2), returning `true` only when both validators are valid
+/// strong quoted entity-tags (no `W/` prefix) with identical bytes.
+#[must_use]
+pub fn if_range_matches_strong(raw_header: &str, current_etag: &str) -> bool {
+    if !is_valid_http_field_value(raw_header.as_bytes())
+        || !is_valid_http_field_value(current_etag.as_bytes())
+    {
+        return false;
+    }
+    let header_trimmed = trim_http_ows(raw_header);
+    let current_trimmed = trim_http_ows(current_etag);
+    is_valid_opaque_etag(header_trimmed)
+        && is_valid_opaque_etag(current_trimmed)
+        && header_trimmed == current_trimmed
 }
 
 /// Returns true when `raw_content_type` is an RFC 9110 `application/json` media type with
@@ -202,6 +224,14 @@ pub fn is_json_content_type(raw_content_type: &str) -> bool {
 pub fn is_valid_http_field_value(raw: &[u8]) -> bool {
     raw.iter()
         .all(|&byte| byte == b'\t' || (0x20..=0x7E).contains(&byte))
+}
+
+/// Returns true when `raw_value` is a well-formed RFC 9110 Section 8.8.3 strong entity-tag
+/// (`"..."` without a `W/` weak indicator) after trimming optional whitespace.
+#[must_use]
+pub fn is_valid_strong_etag(raw_value: &str) -> bool {
+    is_valid_http_field_value(raw_value.as_bytes())
+        && is_valid_opaque_etag(trim_http_ows(raw_value))
 }
 
 /// Parses a single RFC 9110 `Range: bytes=...` header against a resource of `total_size` bytes,
@@ -253,6 +283,16 @@ pub fn trim_http_ows(raw: &str) -> &str {
     raw.trim_matches([' ', '\t'])
 }
 
+/// Compares two non-empty ASCII unsigned decimal strings numerically without `u64` overflow.
+fn compare_ascii_decimals(left: &str, right: &str) -> Ordering {
+    let left_trimmed = left.trim_start_matches('0');
+    let right_trimmed = right.trim_start_matches('0');
+    left_trimmed
+        .len()
+        .cmp(&right_trimmed.len())
+        .then_with(|| left_trimmed.as_bytes().cmp(right_trimmed.as_bytes()))
+}
+
 /// Evaluates all comma-separated media ranges in a single `Accept` header value.
 fn evaluate_accept_header_value(header_value: &str, matched: &mut AcceptMatchState) {
     let mut remainder = Some(header_value);
@@ -282,6 +322,11 @@ fn evaluate_accept_media_range(raw_entry: &str, matched: &mut AcceptMatchState) 
     matched.record(specificity, quality);
 }
 
+/// Returns true when `raw` is a non-empty RFC 9110 `1*DIGIT` ASCII decimal integer.
+fn is_ascii_digits(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Returns true when `raw` is a non-empty RFC 9110 HTTP token (`1*tchar`).
 fn is_rfc9110_token(raw: &str) -> bool {
     !raw.is_empty()
@@ -307,6 +352,19 @@ fn is_rfc9110_token(raw: &str) -> bool {
         })
 }
 
+/// Returns true when `opaque` is a well-formed RFC 9110 Section 8.8.3 quoted `opaque-tag`.
+fn is_valid_opaque_etag(opaque: &str) -> bool {
+    let Some(inner) = opaque
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return false;
+    };
+    inner
+        .bytes()
+        .all(|byte| byte == 0x21 || (0x23..=0x7E).contains(&byte))
+}
+
 /// Returns RFC 9110 specificity for `application/json` (`3` exact, `2` `application/*`, `1` `*/*`, `0` none).
 fn match_json_media_range_specificity(media_range: &str) -> u8 {
     let Some((media_type, media_subtype)) = media_range.split_once('/') else {
@@ -327,7 +385,7 @@ fn match_json_media_range_specificity(media_range: &str) -> u8 {
 
 /// Validates RFC 9110 media-range parameters, single `q` weight, and `accept-ext` parameters.
 fn parse_accept_parameters(base_specificity: u8, mut remainder: Option<&str>) -> Option<(u8, u16)> {
-    let mut specificity = base_specificity;
+    let mut specificity = base_specificity * 2;
     let mut quality = MAX_ACCEPT_QUALITY_MILLIS;
     let mut seen_q = false;
     let mut seen_charset = false;
@@ -354,9 +412,7 @@ fn parse_accept_parameters(base_specificity: u8, mut remainder: Option<&str>) ->
         if !validate_accept_media_parameter(name, value, &mut seen_charset) {
             return None;
         }
-        if base_specificity == 3 {
-            specificity = 4;
-        }
+        specificity = base_specificity * 2 + 1;
     }
     Some((specificity, quality))
 }
@@ -388,14 +444,6 @@ fn parse_rfc9110_qvalue(raw: &str) -> Option<u16> {
     Some(scaled)
 }
 
-/// Parses a strict ASCII unsigned decimal integer without signs or whitespace.
-fn parse_strict_ascii_u64(raw: &str) -> Option<u64> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u64>().ok()
-}
-
 /// Resolves raw inclusive `(start, end)` bounds before chunk-size clamping.
 fn resolve_unclamped_bounds(
     raw_start: &str,
@@ -403,35 +451,67 @@ fn resolve_unclamped_bounds(
     total_size: u64,
 ) -> Result<(u64, u64), ByteRangeResult> {
     if raw_start.is_empty() {
-        let Some(suffix_len) = parse_strict_ascii_u64(raw_end) else {
+        if !is_ascii_digits(raw_end) {
             return Err(ByteRangeResult::Ignore);
-        };
-        if total_size == 0 || suffix_len == 0 {
+        }
+        let normalized_suffix = raw_end.trim_start_matches('0');
+        if total_size == 0 || normalized_suffix.is_empty() {
             return Err(ByteRangeResult::Unsatisfiable);
         }
-        return Ok((total_size.saturating_sub(suffix_len), total_size - 1));
+        let start = normalized_suffix
+            .parse::<u64>()
+            .map_or(0, |suffix_length| total_size.saturating_sub(suffix_length));
+        return Ok((start, total_size - 1));
     }
 
-    let Some(start) = parse_strict_ascii_u64(raw_start) else {
+    if !is_ascii_digits(raw_start) {
         return Err(ByteRangeResult::Ignore);
-    };
+    }
     if raw_end.is_empty() {
+        let Ok(start) = raw_start.parse::<u64>() else {
+            return Err(ByteRangeResult::Unsatisfiable);
+        };
         if total_size == 0 || start >= total_size {
             return Err(ByteRangeResult::Unsatisfiable);
         }
         return Ok((start, total_size - 1));
     }
 
-    let Some(requested_end) = parse_strict_ascii_u64(raw_end) else {
-        return Err(ByteRangeResult::Ignore);
-    };
-    if start > requested_end {
+    if !is_ascii_digits(raw_end) || compare_ascii_decimals(raw_start, raw_end) == Ordering::Greater
+    {
         return Err(ByteRangeResult::Ignore);
     }
+    let Ok(start) = raw_start.parse::<u64>() else {
+        return Err(ByteRangeResult::Unsatisfiable);
+    };
     if total_size == 0 || start >= total_size {
         return Err(ByteRangeResult::Unsatisfiable);
     }
-    Ok((start, requested_end.min(total_size - 1)))
+    let end = raw_end
+        .parse::<u64>()
+        .map_or(total_size - 1, |requested_end| {
+            requested_end.min(total_size - 1)
+        });
+    Ok((start, end))
+}
+
+/// Splits an RFC 9110 `#entity-tag` list at the first `,` outside `DQUOTE` opaque-tags.
+///
+/// Per RFC 9110 Section 8.8.3, `\` inside `opaque-tag` is an ordinary `etagc` byte with no
+/// escape semantics.
+fn split_etag_list_item(input: &str) -> (&str, Option<&str>) {
+    let bytes = input.as_bytes();
+    let mut in_quotes = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && byte == b',' {
+            let head = input.get(..index).unwrap_or(input);
+            let tail = input.get(index + 1..).unwrap_or_default();
+            return (head, Some(tail));
+        }
+    }
+    (input, None)
 }
 
 /// Splits `input` at the first occurrence of ASCII `delimiter` outside RFC 9110 quoted strings.
@@ -603,6 +683,29 @@ mod tests {
                 "expected rejection for If-None-Match `{bad_header:?}`"
             );
         }
+    }
+
+    #[test]
+    fn if_range_matches_strong_enforces_rfc9110_strong_comparison() {
+        assert!(is_valid_strong_etag("\"abc\""));
+        assert!(is_valid_strong_etag(" \t\"abc\"\t "));
+        assert!(!is_valid_strong_etag("W/\"abc\""));
+        assert!(!is_valid_strong_etag("*"));
+        assert!(!is_valid_strong_etag("Wed, 21 Oct 2026 07:28:00 GMT"));
+        assert!(!is_valid_strong_etag("\"abc\"\r\n"));
+
+        assert!(if_range_matches_strong("\"abc\"", "\"abc\""));
+        assert!(if_range_matches_strong(" \t\"abc\"\t ", "\"abc\""));
+        assert!(!if_range_matches_strong("\"def\"", "\"abc\""));
+        assert!(!if_range_matches_strong("W/\"abc\"", "\"abc\""));
+        assert!(!if_range_matches_strong("\"abc\"", "W/\"abc\""));
+        assert!(!if_range_matches_strong("W/\"abc\"", "W/\"abc\""));
+        assert!(!if_range_matches_strong("*", "\"abc\""));
+        assert!(!if_range_matches_strong(
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "\"abc\""
+        ));
+        assert!(!if_range_matches_strong("\"abc\"\r\n", "\"abc\""));
     }
 
     #[test]
@@ -852,5 +955,168 @@ mod tests {
             decode_base64_header_sentinel(b"0123456789", 9),
             Err(HeaderSentinelError::ValueTooLarge)
         );
+    }
+
+    #[test]
+    fn if_none_match_handles_backslash_in_etag_and_rejects_list_wildcard() {
+        assert!(
+            !if_none_match_matches(Some("\"a\\\",\"b,*,c\""), "\"unrelated\""),
+            "backslash inside RFC 9110 ETag must not escape closing quote or expose comma-wrapped *"
+        );
+        assert!(
+            if_none_match_matches(Some("\"a\\\",\"abc\""), "\"abc\""),
+            "backslash before closing quote must still split subsequent ETag list entries"
+        );
+        assert!(
+            if_none_match_matches(Some("\"a\\\""), "\"a\\\""),
+            "identical ETag ending in backslash must match"
+        );
+        assert!(
+            !if_none_match_matches(Some("\"other\", *"), "\"abc\""),
+            "wildcard '*' inside a comma-separated list violates RFC 9110 Section 13.1.2"
+        );
+        assert!(
+            !if_none_match_matches(Some("*, \"other\""), "\"abc\""),
+            "leading wildcard '*' inside a comma-separated list must be rejected"
+        );
+        assert!(
+            if_none_match_matches(Some(" \t*\t "), "\"abc\""),
+            "standalone OWS-trimmed wildcard '*' must match valid current ETag"
+        );
+        assert!(
+            !if_none_match_matches(Some("*"), "unquoted"),
+            "malformed unquoted current_etag must not match"
+        );
+        assert!(
+            !if_none_match_matches(Some("unquoted"), "unquoted"),
+            "malformed unquoted ETags must not match"
+        );
+        assert!(
+            !if_none_match_matches(Some("\"a\"b\""), "\"a\"b\""),
+            "opaque-tag with interior double quote must be rejected"
+        );
+        assert!(
+            if_none_match_matches(Some("\"\""), "\"\""),
+            "empty quoted opaque-tag is valid per RFC 9110 Section 8.8.3"
+        );
+    }
+
+    #[test]
+    fn accepts_json_media_type_ranks_parameterized_wildcards_above_bare_wildcards() {
+        assert!(
+            !accepts_json_media_type(&["application/*; charset=utf-8; q=0, application/*; q=1"]),
+            "parameterized application/*; charset=utf-8; q=0 must override bare application/*; q=1"
+        );
+        assert!(
+            !accepts_json_media_type(&["*/*; charset=utf-8; q=0, */*; q=1"]),
+            "parameterized */*; charset=utf-8; q=0 must override bare */*; q=1"
+        );
+        assert!(
+            accepts_json_media_type(&["application/*; q=0, application/*; charset=utf-8; q=1"]),
+            "parameterized application/*; charset=utf-8; q=1 must override bare application/*; q=0"
+        );
+        assert!(
+            accepts_json_media_type(&["*/*; q=0, */*; charset=utf-8; q=1"]),
+            "parameterized */*; charset=utf-8; q=1 must override bare */*; q=0"
+        );
+        assert!(
+            !accepts_json_media_type(&["*/*; charset=utf-8; q=1, application/*; q=0"]),
+            "more specific application/* must still override parameterized */*"
+        );
+        assert!(
+            !accepts_json_media_type(&["application/*; charset=utf-8; q=1, application/json; q=0"]),
+            "exact application/json must still override parameterized application/*"
+        );
+    }
+
+    #[test]
+    fn parse_single_byte_range_handles_valid_rfc9110_offsets_above_u64_max() {
+        assert_eq!(
+            parse_single_byte_range("bytes=0-99999999999999999999", 1_000, 256),
+            ByteRangeResult::Satisfied { start: 0, end: 255 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=99999999999999999999-", 1_000, 256),
+            ByteRangeResult::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-99999999999999999999", 1_000, 256),
+            ByteRangeResult::Satisfied { start: 0, end: 255 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-99999999999999999999", 0, 256),
+            ByteRangeResult::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=99999999999999999999-10", 1_000, 256),
+            ByteRangeResult::Ignore
+        );
+        assert_eq!(
+            parse_single_byte_range(
+                "bytes=99999999999999999999-99999999999999999998",
+                1_000,
+                256
+            ),
+            ByteRangeResult::Ignore
+        );
+        assert_eq!(
+            parse_single_byte_range(
+                "bytes=99999999999999999998-99999999999999999999",
+                1_000,
+                256
+            ),
+            ByteRangeResult::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range(
+                "bytes=99999999999999999999-99999999999999999999",
+                1_000,
+                256
+            ),
+            ByteRangeResult::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range(
+                "bytes=00000000000000000000000000-00000000000000000000000005",
+                1_000,
+                256
+            ),
+            ByteRangeResult::Satisfied { start: 0, end: 5 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-0000000000000000000000000", 1_000, 256),
+            ByteRangeResult::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range(
+                "bytes=18446744073709551614-18446744073709551616",
+                u64::MAX,
+                256
+            ),
+            ByteRangeResult::Satisfied {
+                start: u64::MAX - 1,
+                end: u64::MAX - 1
+            }
+        );
+    }
+
+    #[test]
+    fn accepts_json_media_type_rejects_invalid_rfc9110_field_bytes() {
+        assert!(accepts_json_media_type(&[" \tapplication/json\t "]));
+        for invalid_headers in [
+            vec!["application/json, bad\r\n"],
+            vec!["\r\n, application/json"],
+            vec!["application/json", "text/plain\0"],
+            vec!["application/json", "text/plain\x7f"],
+            vec!["*/*; q=1, application/json; q=0\r\n"],
+            vec!["application/json, text/plain-ü"],
+            vec!["application/json; charset=\"utf-8\"\x0b"],
+            vec!["application/json\n"],
+        ] {
+            assert!(
+                !accepts_json_media_type(&invalid_headers),
+                "expected rejection for Accept header containing forbidden RFC 9110 bytes: {invalid_headers:?}"
+            );
+        }
     }
 }

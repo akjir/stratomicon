@@ -347,6 +347,7 @@
         "method": "copy_vault_file"
       },
       "errorCodes": [
+        "binary_file_too_large",
         "file_not_found",
         "invalid_relative_vault_path",
         "io_error",

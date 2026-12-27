@@ -4,10 +4,12 @@
 //! Thin [`CoreApi`] facade delegating vault lifecycle, registry management, and runtime status
 //! methods to [`crate::services::VaultSession`].
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::api::{CoreApi, RuntimeStatus};
 use crate::error::CoreError;
+use crate::logging::LogLevel;
 use crate::runtime::CoreVaultPhase;
 use crate::services::{MemoryTrimReport, VaultSession};
 use crate::storage::vault::{VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot};
@@ -119,9 +121,42 @@ impl CoreApi {
         &mut self,
         vault_id: &str,
     ) -> Result<VaultRegistrySnapshot, CoreError> {
-        self.with_vault_lifecycle(|vault_session, deps| {
+        let removed_active_vault_local = self.config.vault_local_id() == Some(vault_id);
+        let previous_webdav = self.capture_active_webdav_origin_state();
+        let snapshot = self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.remove_vault_from_list(vault_id, deps)
-        })
+        })?;
+        if let Err(sync_error) = self.sync_credentials.clear(vault_id) {
+            let core_error = sync_error.into_core_error();
+            let mut fields = BTreeMap::new();
+            fields.insert("error_code".to_owned(), core_error.code().to_owned());
+            fields.insert("vault_id".to_owned(), vault_id.to_owned());
+            self.record_sync_log(
+                LogLevel::Warn,
+                "sync.credentials.cleanup_failed",
+                None,
+                &fields,
+            );
+        }
+        if let Some((previous_key, previous_config)) = previous_webdav {
+            if previous_key != vault_id {
+                self.clear_webdav_credentials_if_origin_changed(Some((
+                    previous_key,
+                    previous_config,
+                )));
+            } else if let Ok(next_key) = self.active_vault_credential_key() {
+                if next_key != vault_id {
+                    self.clear_webdav_credentials_if_origin_changed(Some((
+                        next_key,
+                        previous_config,
+                    )));
+                }
+            }
+        }
+        if removed_active_vault_local && !self.sync_in_progress {
+            self.sync_last_error = None;
+        }
+        Ok(snapshot)
     }
 
     /// Renames a registered vault folder on disk while preserving its stable vault ID.

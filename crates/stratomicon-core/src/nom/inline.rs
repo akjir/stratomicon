@@ -123,6 +123,28 @@ impl<'a> InlineScanner<'a> {
         self.offset = run_end;
     }
 
+    /// Consumes a non-empty `**bold**` span at the current offset, or consumes `**` as literal
+    /// plain text when unclosed or empty (`****`) so the second `*` cannot open an italic span.
+    fn consume_bold(&mut self) {
+        let content_start = self.offset + 2;
+        let Some(close_position) =
+            self.bold_cache
+                .find_at_or_after(self.input, "**", content_start)
+        else {
+            self.text_buffer.push_str("**");
+            self.offset = content_start;
+            return;
+        };
+        if close_position == content_start {
+            self.text_buffer.push_str("**");
+            self.offset = content_start;
+            return;
+        }
+        let content = &self.input[content_start..close_position];
+        self.push_structured_span(InlineSpan::Bold(content.to_owned()));
+        self.offset = close_position + 2;
+    }
+
     /// Consumes the remainder of the input as a single plain-text span once span limits are reached.
     fn finish_remaining_as_text(&mut self) {
         if let Some(tail) = self.input.get(self.offset..) {
@@ -169,33 +191,14 @@ impl<'a> InlineScanner<'a> {
         if remaining.starts_with('`') && self.try_parse_code() {
             return;
         }
-        if remaining.starts_with("**") && self.try_parse_bold() {
+        if remaining.starts_with("**") {
+            self.consume_bold();
             return;
         }
-        if remaining.starts_with('*') && !remaining.starts_with("**") && self.try_parse_italic() {
+        if remaining.starts_with('*') && self.try_parse_italic() {
             return;
         }
         self.advance_plain_run();
-    }
-
-    /// Attempts to consume a non-empty `**bold**` span at the current offset.
-    fn try_parse_bold(&mut self) -> bool {
-        let content_start = self.offset + 2;
-        let Some(close_position) =
-            self.bold_cache
-                .find_at_or_after(self.input, "**", content_start)
-        else {
-            return false;
-        };
-        if close_position == content_start {
-            self.text_buffer.push_str("**");
-            self.offset = content_start;
-            return true;
-        }
-        let content = &self.input[content_start..close_position];
-        self.push_structured_span(InlineSpan::Bold(content.to_owned()));
-        self.offset = close_position + 2;
-        true
     }
 
     /// Attempts to consume a non-empty `` `code` `` span at the current offset.
@@ -524,5 +527,49 @@ mod tests {
                 "combined links diverged for input `{input}`"
             );
         }
+    }
+
+    #[test]
+    fn unclosed_bold_stays_literal_and_does_not_swallow_following_links_as_italic() {
+        let input = "**Note: see [[4wElC0mE1a]] *urgent*";
+        let spans = parse_inline(input);
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Text("**Note: see ".into()),
+                InlineSpan::Link(InlineLink {
+                    label: None,
+                    target_block_path: None,
+                    target_entity_id: "4wElC0mE1a".into(),
+                }),
+                InlineSpan::Text(" ".into()),
+                InlineSpan::Italic("urgent".into()),
+            ]
+        );
+
+        let (plain_text, links) = extract_plain_text_and_links(input);
+        assert_eq!(plain_text, "**Note: see 4wElC0mE1a urgent");
+        assert_eq!(
+            links,
+            vec![InlineLink {
+                label: None,
+                target_block_path: None,
+                target_entity_id: "4wElC0mE1a".into(),
+            }]
+        );
+
+        let unclosed = "unclosed **bold and *italic and `code";
+        assert_eq!(
+            parse_inline(unclosed),
+            vec![InlineSpan::Text(unclosed.into())]
+        );
+        assert_eq!(parse_inline("***"), vec![InlineSpan::Text("***".into())]);
+        assert_eq!(
+            parse_inline("***italic*"),
+            vec![
+                InlineSpan::Text("**".into()),
+                InlineSpan::Italic("italic".into()),
+            ]
+        );
     }
 }

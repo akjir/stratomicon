@@ -11,6 +11,7 @@
 //! All reads reject symlinks and special files and enforce bounded limits. All writes use atomic
 //! sibling temporary files via [`crate::fs_util`].
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Error as IoError, ErrorKind};
@@ -23,8 +24,9 @@ use stratomicon_library::{
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically,
-    write_utf8_atomically,
+    ensure_dir_not_symlinked, ensure_non_symlink_directory, hash_regular_file_bounded_revision,
+    is_symlink_or_reparse_point, read_regular_file_bounded_bytes, remove_file_if_exists,
+    write_bytes_atomically, write_utf8_atomically,
 };
 use crate::revision::{Revision, CONTENT_REVISION_PREFIX};
 use crate::runtime::{HISTORY_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY};
@@ -43,6 +45,14 @@ const BLOB_EXTENSION: &str = ".blob";
 
 /// Random Base62 suffix length appended to each generated history `entry_id`.
 const ENTRY_ID_RANDOM_LEN: usize = 6;
+
+/// Standardized error message when `manifest.json` is a symlink or non-regular file.
+const HISTORY_MANIFEST_FILE_ERROR: &str =
+    "History manifest path must be a regular non-symlink file.";
+
+/// Standardized error message when any history storage directory is symlinked or not a directory.
+const HISTORY_STORAGE_DIR_ERROR: &str =
+    "History storage directory must be a non-symlink directory.";
 
 /// Canonical manifest filename inside `<vault_root>/.stratomicon/history/`.
 const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -66,6 +76,531 @@ pub(crate) struct HistoryCaptureInput {
     pub(crate) previous_revision: String,
     /// Canonical `sha256:<64-lowercase-hex>` revision committed to disk, or `None` on deletion.
     pub(crate) resulting_revision: Option<String>,
+}
+
+/// Encapsulated local version history store bound to `<vault_root>/.stratomicon/history/`.
+pub(crate) struct HistoryStore {
+    blobs_dir: PathBuf,
+    history_dir: PathBuf,
+    manifest_path: PathBuf,
+}
+
+impl HistoryStore {
+    /// Creates a lazy [`HistoryStore`] handle rooted under `<vault_root>/.stratomicon/history/`.
+    ///
+    /// Does not create directories or files until the first snapshot is captured.
+    #[must_use]
+    pub(crate) fn new(vault_root: &Path) -> Self {
+        let history_dir = vault_root
+            .join(INTERNAL_METADATA_DIRECTORY)
+            .join(HISTORY_SUBDIRECTORY);
+        let blobs_dir = history_dir.join(BLOBS_SUBDIRECTORY);
+        let manifest_path = history_dir.join(MANIFEST_FILE_NAME);
+        Self {
+            blobs_dir,
+            history_dir,
+            manifest_path,
+        }
+    }
+
+    /// Reads one historical snapshot by `entry_id`, verifying its on-disk SHA-256 integrity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::HistoryInvalidInput`], [`CoreError::HistoryEntryNotFound`],
+    /// [`CoreError::HistorySnapshotCorrupt`], or [`CoreError::Io`].
+    pub(crate) fn get_snapshot(&self, entry_id: &str) -> Result<HistorySnapshot, CoreError> {
+        let validated_id = validate_history_entry_id(entry_id)?;
+        let (entries, _) = self.load_manifest()?;
+        let entry = entries
+            .into_iter()
+            .find(|item| item.entry_id == validated_id)
+            .ok_or(CoreError::HistoryEntryNotFound)?;
+        let blob_hex = extract_revision_hex(&entry.previous_revision)
+            .ok_or(CoreError::HistorySnapshotCorrupt)?;
+        let blob_path = self.blob_path(blob_hex);
+        self.ensure_ancestors_not_symlinked(true)?;
+        let bytes =
+            read_regular_file_bounded_bytes(&blob_path, MAX_HISTORY_SNAPSHOT_BYTES, |_, _| {
+                CoreError::HistorySnapshotCorrupt
+            })
+            .map_err(|_| CoreError::HistorySnapshotCorrupt)?;
+        let actual_revision = Revision::from_bytes(&bytes);
+        if actual_revision.as_str() != entry.previous_revision {
+            return Err(CoreError::HistorySnapshotCorrupt);
+        }
+        Ok(HistorySnapshot { bytes, entry })
+    }
+
+    /// Lists retained history entries matching optional `entity_id`, `relative_path`, and
+    /// `change_group_id` filters, sorted newest-first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] if reading the manifest fails unexpectedly.
+    pub(crate) fn list_entries(
+        &self,
+        entity_id: Option<&str>,
+        relative_path: Option<&str>,
+        change_group_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<HistoryEntryMeta>, usize, u64), CoreError> {
+        let (entries, _) = self.load_manifest()?;
+        let total_bytes = compute_unique_blob_bytes(&entries);
+        let mut matched: Vec<HistoryEntryMeta> = entries
+            .into_iter()
+            .filter(|entry| {
+                let entity_matches = (entity_id.is_none() && relative_path.is_none())
+                    || matches_document_target(entry, entity_id, relative_path);
+                let group_matches = change_group_id.is_none_or(|target_group| {
+                    entry.change_group_id.as_deref() == Some(target_group)
+                });
+                entity_matches && group_matches
+            })
+            .collect();
+        matched.sort_unstable_by(|left, right| compare_entries_chronologically(right, left));
+        let total_count = matched.len();
+        matched.truncate(limit);
+        Ok((matched, total_count, total_bytes))
+    }
+
+    /// Permanently deletes all history entries and orphaned blobs matching `entity_id` and/or `relative_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] when removing files or persisting the updated manifest fails.
+    pub(crate) fn purge_document(
+        &mut self,
+        entity_id: Option<&str>,
+        relative_path: Option<&str>,
+    ) -> Result<HistoryPurgeResult, CoreError> {
+        let (entries, next_sequence) = self.load_manifest()?;
+        if entries.is_empty() {
+            return Ok(HistoryPurgeResult::default());
+        }
+        let original_count = entries.len();
+        let mut surviving = Vec::with_capacity(original_count);
+        for entry in entries {
+            if matches_document_target(&entry, entity_id, relative_path) {
+                continue;
+            }
+            surviving.push(entry);
+        }
+        let deleted_entries = original_count.saturating_sub(surviving.len());
+        if deleted_entries == 0 {
+            return Ok(HistoryPurgeResult::default());
+        }
+        if surviving.is_empty() {
+            let (deleted_blobs, reclaimed_bytes) = self.remove_all_storage_files()?;
+            return Ok(HistoryPurgeResult {
+                deleted_blobs,
+                deleted_entries,
+                reclaimed_bytes,
+            });
+        }
+        self.save_manifest(&surviving, next_sequence)?;
+        let (deleted_blobs, reclaimed_bytes) = self.prune_orphan_blobs(&surviving)?;
+        Ok(HistoryPurgeResult {
+            deleted_blobs,
+            deleted_entries,
+            reclaimed_bytes,
+        })
+    }
+
+    /// Permanently removes every history manifest entry and snapshot blob for the active vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] when deleting stored files fails.
+    pub(crate) fn purge_vault(&mut self) -> Result<HistoryPurgeResult, CoreError> {
+        let deleted_entries = match self.load_manifest() {
+            Ok((entries, _)) => entries.len(),
+            Err(CoreError::HistorySnapshotCorrupt) => 0,
+            Err(error) => return Err(error),
+        };
+        let (deleted_blobs, reclaimed_bytes) = self.remove_all_storage_files()?;
+        Ok(HistoryPurgeResult {
+            deleted_blobs,
+            deleted_entries,
+            reclaimed_bytes,
+        })
+    }
+
+    /// Captures one pre-write snapshot at explicit UTC instant `now` and enforces `policy` retention.
+    ///
+    /// Returns `Ok(None)` when disabled, excluded by `policy.excluded_paths`, larger than
+    /// `policy.max_total_bytes` / `MAX_HISTORY_SNAPSHOT_BYTES`, or immediately evicted by retention.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when loading/serializing the manifest or writing the blob/manifest fails.
+    pub(crate) fn record_snapshot_at(
+        &mut self,
+        input: HistoryCaptureInput,
+        policy: &HistoryRetentionPolicy,
+        now: NomUtcTimestamp,
+    ) -> Result<Option<HistoryEntryMeta>, CoreError> {
+        if !policy.enabled || policy.is_path_excluded(&input.path) {
+            return Ok(None);
+        }
+        if input.bytes.len() > MAX_HISTORY_SNAPSHOT_BYTES {
+            return Ok(None);
+        }
+        let byte_size = u64::try_from(input.bytes.len()).unwrap_or(u64::MAX);
+        if byte_size > policy.max_total_bytes {
+            return Ok(None);
+        }
+        let blob_hex = extract_revision_hex(&input.previous_revision)
+            .ok_or(CoreError::InvalidRevision)?
+            .to_owned();
+
+        let (mut entries, mut next_sequence) = self.load_manifest()?;
+        let entry_id = format_entry_id(now, next_sequence);
+        next_sequence = next_sequence.saturating_add(1);
+
+        let entry = HistoryEntryMeta {
+            byte_size,
+            captured_at: now,
+            change_group_id: input.change_group_id,
+            entity_id: input.entity_id,
+            entry_id,
+            operation: input.operation,
+            origin: input.origin,
+            path: input.path,
+            previous_revision: input.previous_revision,
+            resulting_revision: input.resulting_revision,
+        };
+        entries.push(entry.clone());
+        let evicted_count = prune_entries_deterministic(&mut entries, policy, now);
+        let entry_survived = entries.iter().any(|item| item.entry_id == entry.entry_id);
+
+        if entries.is_empty() {
+            let _ = self.remove_all_storage_files()?;
+            return Ok(None);
+        }
+        let serialized_manifest = serialize_manifest(&entries, next_sequence)?;
+
+        self.ensure_storage_directories()?;
+        let wrote_new_blob =
+            entry_survived && self.write_blob_if_absent(&blob_hex, &input.bytes)?;
+        if let Err(error) = self.write_serialized_manifest(&serialized_manifest) {
+            if wrote_new_blob {
+                let _ = remove_file_if_exists(&self.blob_path(&blob_hex));
+            }
+            return Err(error);
+        }
+        if evicted_count > 0 {
+            let _ = self.prune_orphan_blobs(&entries)?;
+        }
+        Ok(if entry_survived { Some(entry) } else { None })
+    }
+
+    /// Returns the on-disk path for one content-addressed blob digest.
+    fn blob_path(&self, sha256_hex: &str) -> PathBuf {
+        self.blobs_dir.join(format!("{sha256_hex}{BLOB_EXTENSION}"))
+    }
+
+    /// Verifies that `<vault_root>/.stratomicon`, `history/`, and optionally `blobs/` are real
+    /// non-symlink directories whenever present on disk.
+    fn ensure_ancestors_not_symlinked(&self, include_blobs_dir: bool) -> Result<(), CoreError> {
+        if let Some(internal_dir) = self.history_dir.parent() {
+            ensure_dir_not_symlinked(internal_dir, HISTORY_STORAGE_DIR_ERROR)?;
+        }
+        ensure_dir_not_symlinked(&self.history_dir, HISTORY_STORAGE_DIR_ERROR)?;
+        if include_blobs_dir {
+            ensure_dir_not_symlinked(&self.blobs_dir, HISTORY_STORAGE_DIR_ERROR)?;
+        }
+        Ok(())
+    }
+
+    /// Ensures `<vault_root>/.stratomicon/history/blobs/` exists without traversing symlinks.
+    fn ensure_storage_directories(&self) -> Result<(), CoreError> {
+        if let Some(internal_dir) = self.history_dir.parent() {
+            if let Some(vault_root) = internal_dir.parent() {
+                if !vault_root.as_os_str().is_empty() {
+                    fs::create_dir_all(vault_root)?;
+                }
+            }
+            ensure_non_symlink_directory(internal_dir, HISTORY_STORAGE_DIR_ERROR)?;
+        }
+        ensure_non_symlink_directory(&self.history_dir, HISTORY_STORAGE_DIR_ERROR)?;
+        ensure_non_symlink_directory(&self.blobs_dir, HISTORY_STORAGE_DIR_ERROR)?;
+        Ok(())
+    }
+
+    /// Loads and validates `manifest.json`, returning empty state when absent on disk.
+    fn load_manifest(&self) -> Result<(Vec<HistoryEntryMeta>, u64), CoreError> {
+        self.ensure_ancestors_not_symlinked(false)?;
+        let bytes = match read_regular_file_bounded_bytes(
+            &self.manifest_path,
+            MAX_HISTORY_MANIFEST_BYTES,
+            |_, _| CoreError::HistorySnapshotCorrupt,
+        ) {
+            Ok(data) => data,
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                return Ok((Vec::new(), 1));
+            }
+            Err(error) => return Err(error),
+        };
+
+        let parsed: JsonValue =
+            serde_json::from_slice(&bytes).map_err(|_| CoreError::HistorySnapshotCorrupt)?;
+        let root = parsed
+            .as_object()
+            .ok_or(CoreError::HistorySnapshotCorrupt)?;
+        let schema_version = root
+            .get("schema_version")
+            .and_then(JsonValue::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or(CoreError::HistorySnapshotCorrupt)?;
+        if schema_version != HISTORY_MANIFEST_SCHEMA_VERSION {
+            return Err(CoreError::HistorySnapshotCorrupt);
+        }
+        let raw_entries = root
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .ok_or(CoreError::HistorySnapshotCorrupt)?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for raw_entry in raw_entries {
+            if let Some(meta) = entry_meta_from_json(raw_entry) {
+                entries.push(meta);
+            }
+        }
+        let next_sequence = root
+            .get("next_sequence")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        Ok((entries, next_sequence))
+    }
+
+    /// Removes any `.blob` files in `blobs/` not referenced by surviving `entries`.
+    fn prune_orphan_blobs(&self, entries: &[HistoryEntryMeta]) -> Result<(usize, u64), CoreError> {
+        self.ensure_ancestors_not_symlinked(true)?;
+        let dir_entries = match fs::read_dir(&self.blobs_dir) {
+            Ok(reader) => reader,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+
+        let referenced: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|entry| extract_revision_hex(&entry.previous_revision))
+            .collect();
+
+        let mut deleted_blobs = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        for dir_entry_result in dir_entries {
+            let dir_entry = dir_entry_result?;
+            let path = dir_entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = file_name.strip_suffix(BLOB_EXTENSION) else {
+                continue;
+            };
+            if !referenced.contains(stem) {
+                let len = metadata.len();
+                remove_file_if_exists(&path)?;
+                deleted_blobs = deleted_blobs.saturating_add(1);
+                reclaimed_bytes = reclaimed_bytes.saturating_add(len);
+            }
+        }
+        Ok((deleted_blobs, reclaimed_bytes))
+    }
+
+    /// Deletes `manifest.json`, all `.blob` files, and empty `blobs/` and `history/` directories.
+    fn remove_all_storage_files(&self) -> Result<(usize, u64), CoreError> {
+        self.ensure_ancestors_not_symlinked(true)?;
+        let manifest_exists = match fs::symlink_metadata(&self.manifest_path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                    return Err(CoreError::Io(IoError::new(
+                        ErrorKind::InvalidInput,
+                        HISTORY_MANIFEST_FILE_ERROR,
+                    )));
+                }
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if manifest_exists {
+            remove_file_if_exists(&self.manifest_path)?;
+        }
+        let (deleted_blobs, reclaimed_bytes) = self.prune_orphan_blobs(&[])?;
+        let _ = fs::remove_dir(&self.blobs_dir);
+        let _ = fs::remove_dir(&self.history_dir);
+        Ok((deleted_blobs, reclaimed_bytes))
+    }
+
+    /// Persists `entries` and `next_sequence` atomically to `manifest.json`.
+    fn save_manifest(
+        &self,
+        entries: &[HistoryEntryMeta],
+        next_sequence: u64,
+    ) -> Result<(), CoreError> {
+        let serialized = serialize_manifest(entries, next_sequence)?;
+        self.write_serialized_manifest(&serialized)
+    }
+
+    /// Persists content-addressed `bytes` to `blobs/<sha256_hex>.blob` only when not already
+    /// present with matching SHA-256 content, returning `Ok(true)` when a brand-new blob file was
+    /// created.
+    fn write_blob_if_absent(&self, sha256_hex: &str, bytes: &[u8]) -> Result<bool, CoreError> {
+        self.ensure_ancestors_not_symlinked(true)?;
+        let target = self.blob_path(sha256_hex);
+        let existing_metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        let mut existed_before = false;
+        if let Some(metadata) = existing_metadata {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                return Err(CoreError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "History blob path must be a regular non-symlink file.",
+                )));
+            }
+            existed_before = true;
+            if metadata.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
+                let expected_revision = Revision::from_sha256_hex(sha256_hex);
+                match hash_regular_file_bounded_revision(
+                    &target,
+                    MAX_HISTORY_SNAPSHOT_BYTES,
+                    |_, _| CoreError::HistorySnapshotCorrupt,
+                ) {
+                    Ok(Some(existing_revision)) if existing_revision == expected_revision => {
+                        return Ok(false);
+                    }
+                    Ok(None) => existed_before = false,
+                    Ok(Some(_)) | Err(CoreError::HistorySnapshotCorrupt) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        write_bytes_atomically(
+            &target,
+            "history-blob",
+            ".tmp",
+            bytes,
+            false,
+            CoreError::InvalidVaultPathSegment,
+        )?;
+        Ok(!existed_before)
+    }
+
+    /// Persists already-serialized manifest JSON atomically after verifying non-symlink ancestors
+    /// and target file status.
+    fn write_serialized_manifest(&self, serialized: &str) -> Result<(), CoreError> {
+        self.ensure_ancestors_not_symlinked(false)?;
+        match fs::symlink_metadata(&self.manifest_path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                    return Err(CoreError::Io(IoError::new(
+                        ErrorKind::InvalidInput,
+                        HISTORY_MANIFEST_FILE_ERROR,
+                    )));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+        write_utf8_atomically(
+            &self.manifest_path,
+            MANIFEST_FILE_NAME,
+            ".tmp",
+            serialized,
+            false,
+            CoreError::InvalidVaultPathSegment,
+        )
+    }
+}
+
+/// Compares two history entries chronologically (oldest-first), breaking same-second ties
+/// numerically by sequence number before falling back to deterministic `entry_id` order.
+fn compare_entries_chronologically(left: &HistoryEntryMeta, right: &HistoryEntryMeta) -> Ordering {
+    left.captured_at
+        .cmp(&right.captured_at)
+        .then_with(|| {
+            parse_entry_id_sequence(&left.entry_id).cmp(&parse_entry_id_sequence(&right.entry_id))
+        })
+        .then_with(|| left.entry_id.cmp(&right.entry_id))
+}
+
+/// Computes total unique content-addressed blob bytes referenced by `entries`.
+fn compute_unique_blob_bytes(entries: &[HistoryEntryMeta]) -> u64 {
+    let mut seen_revisions: BTreeMap<&str, u64> = BTreeMap::new();
+    for entry in entries {
+        seen_revisions
+            .entry(entry.previous_revision.as_str())
+            .or_insert(entry.byte_size);
+    }
+    seen_revisions
+        .values()
+        .fold(0_u64, |acc, size| acc.saturating_add(*size))
+}
+
+/// Returns the grouping key for per-document retention limits (`id:<entity_id>` or `path:<path>`).
+fn document_group_key(entry: &HistoryEntryMeta) -> String {
+    if let Some(ref entity_id) = entry.entity_id {
+        format!("id:{entity_id}")
+    } else {
+        format!("path:{}", entry.path)
+    }
+}
+
+/// Decodes one JSON entry object from `manifest.json` into a validated [`HistoryEntryMeta`].
+fn entry_meta_from_json(value: &JsonValue) -> Option<HistoryEntryMeta> {
+    let object = value.as_object()?;
+    let byte_size = object.get("byte_size")?.as_u64()?;
+    let captured_at = object
+        .get("captured_at")?
+        .as_str()?
+        .parse::<NomUtcTimestamp>()
+        .ok()?;
+    let change_group_id = match object.get("change_group_id") {
+        Some(JsonValue::String(text)) => Some(text.clone()),
+        Some(JsonValue::Null) | None => None,
+        _ => return None,
+    };
+    let entity_id = match object.get("entity_id") {
+        Some(JsonValue::String(text)) => Some(text.clone()),
+        Some(JsonValue::Null) | None => None,
+        _ => return None,
+    };
+    let entry_id = object.get("entry_id")?.as_str()?;
+    let _ = validate_history_entry_id(entry_id).ok()?;
+    let operation = object.get("operation")?.as_str()?.to_owned();
+    let origin = HistoryOrigin::from_wire_str(object.get("origin")?.as_str()?)?;
+    let path = object.get("path")?.as_str()?.to_owned();
+    let previous_revision = object.get("previous_revision")?.as_str()?;
+    let _ = Revision::parse(previous_revision).ok()?;
+    let resulting_revision = match object.get("resulting_revision") {
+        Some(JsonValue::String(text)) => {
+            let _ = Revision::parse(text).ok()?;
+            Some(text.clone())
+        }
+        Some(JsonValue::Null) | None => None,
+        _ => return None,
+    };
+    Some(HistoryEntryMeta {
+        byte_size,
+        captured_at,
+        change_group_id,
+        entity_id,
+        entry_id: entry_id.to_owned(),
+        operation,
+        origin,
+        path,
+        previous_revision: previous_revision.to_owned(),
+        resulting_revision,
+    })
 }
 
 /// Converts one [`HistoryEntryMeta`] into a canonical [`JsonValue`] object for `manifest.json`.
@@ -117,500 +652,6 @@ fn entry_meta_to_json(meta: &HistoryEntryMeta) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// Decodes one JSON entry object from `manifest.json` into a validated [`HistoryEntryMeta`].
-fn entry_meta_from_json(value: &JsonValue) -> Option<HistoryEntryMeta> {
-    let object = value.as_object()?;
-    let byte_size = object.get("byte_size")?.as_u64()?;
-    let captured_at = object
-        .get("captured_at")?
-        .as_str()?
-        .parse::<NomUtcTimestamp>()
-        .ok()?;
-    let change_group_id = match object.get("change_group_id") {
-        Some(JsonValue::String(text)) => Some(text.clone()),
-        Some(JsonValue::Null) | None => None,
-        _ => return None,
-    };
-    let entity_id = match object.get("entity_id") {
-        Some(JsonValue::String(text)) => Some(text.clone()),
-        Some(JsonValue::Null) | None => None,
-        _ => return None,
-    };
-    let entry_id = object.get("entry_id")?.as_str()?;
-    let _ = validate_history_entry_id(entry_id).ok()?;
-    let operation = object.get("operation")?.as_str()?.to_owned();
-    let origin = HistoryOrigin::from_wire_str(object.get("origin")?.as_str()?)?;
-    let path = object.get("path")?.as_str()?.to_owned();
-    let previous_revision = object.get("previous_revision")?.as_str()?;
-    let _ = Revision::parse(previous_revision).ok()?;
-    let resulting_revision = match object.get("resulting_revision") {
-        Some(JsonValue::String(text)) => {
-            let _ = Revision::parse(text).ok()?;
-            Some(text.clone())
-        }
-        Some(JsonValue::Null) | None => None,
-        _ => return None,
-    };
-    Some(HistoryEntryMeta {
-        byte_size,
-        captured_at,
-        change_group_id,
-        entity_id,
-        entry_id: entry_id.to_owned(),
-        operation,
-        origin,
-        path,
-        previous_revision: previous_revision.to_owned(),
-        resulting_revision,
-    })
-}
-
-/// Encapsulated local version history store bound to `<vault_root>/.stratomicon/history/`.
-pub(crate) struct HistoryStore {
-    blobs_dir: PathBuf,
-    history_dir: PathBuf,
-    manifest_path: PathBuf,
-}
-
-impl HistoryStore {
-    /// Creates a lazy [`HistoryStore`] handle rooted under `<vault_root>/.stratomicon/history/`.
-    ///
-    /// Does not create directories or files until the first snapshot is captured.
-    #[must_use]
-    pub(crate) fn new(vault_root: &Path) -> Self {
-        let history_dir = vault_root
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(HISTORY_SUBDIRECTORY);
-        let blobs_dir = history_dir.join(BLOBS_SUBDIRECTORY);
-        let manifest_path = history_dir.join(MANIFEST_FILE_NAME);
-        Self {
-            blobs_dir,
-            history_dir,
-            manifest_path,
-        }
-    }
-
-    /// Reads one historical snapshot by `entry_id`, verifying its on-disk SHA-256 integrity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::HistoryInvalidInput`], [`CoreError::HistoryEntryNotFound`],
-    /// [`CoreError::HistorySnapshotCorrupt`], or [`CoreError::Io`].
-    pub(crate) fn get_snapshot(&self, entry_id: &str) -> Result<HistorySnapshot, CoreError> {
-        let validated_id = validate_history_entry_id(entry_id)?;
-        let (entries, _) = self.load_manifest()?;
-        let entry = entries
-            .into_iter()
-            .find(|item| item.entry_id == validated_id)
-            .ok_or(CoreError::HistoryEntryNotFound)?;
-        let blob_hex = extract_revision_hex(&entry.previous_revision)
-            .ok_or(CoreError::HistorySnapshotCorrupt)?;
-        let blob_path = self.blob_path(blob_hex);
-        Self::ensure_dir_not_symlinked(&self.history_dir)?;
-        Self::ensure_dir_not_symlinked(&self.blobs_dir)?;
-        let bytes =
-            read_regular_file_bounded_bytes(&blob_path, MAX_HISTORY_SNAPSHOT_BYTES, |_, _| {
-                CoreError::HistorySnapshotCorrupt
-            })
-            .map_err(|_| CoreError::HistorySnapshotCorrupt)?;
-        let actual_revision = Revision::from_bytes(&bytes);
-        if actual_revision.as_str() != entry.previous_revision {
-            return Err(CoreError::HistorySnapshotCorrupt);
-        }
-        Ok(HistorySnapshot { bytes, entry })
-    }
-
-    /// Lists retained history entries matching optional `entity_id`, `relative_path`, and
-    /// `change_group_id` filters, sorted newest-first.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Io`] if reading the manifest fails unexpectedly.
-    pub(crate) fn list_entries(
-        &self,
-        entity_id: Option<&str>,
-        relative_path: Option<&str>,
-        change_group_id: Option<&str>,
-        limit: usize,
-    ) -> Result<(Vec<HistoryEntryMeta>, usize, u64), CoreError> {
-        let (entries, _) = self.load_manifest()?;
-        let total_bytes = compute_unique_blob_bytes(&entries);
-        let mut matched: Vec<HistoryEntryMeta> = entries
-            .into_iter()
-            .filter(|entry| {
-                let entity_matches = match (entity_id, relative_path) {
-                    (Some(target_entity), Some(target_path)) => {
-                        entry.entity_id.as_deref() == Some(target_entity)
-                            || entry.path == target_path
-                    }
-                    (Some(target_entity), None) => {
-                        entry.entity_id.as_deref() == Some(target_entity)
-                    }
-                    (None, Some(target_path)) => entry.path == target_path,
-                    (None, None) => true,
-                };
-                let group_matches = change_group_id.is_none_or(|target_group| {
-                    entry.change_group_id.as_deref() == Some(target_group)
-                });
-                entity_matches && group_matches
-            })
-            .collect();
-        matched.sort_unstable_by(|left, right| {
-            right
-                .captured_at
-                .cmp(&left.captured_at)
-                .then_with(|| right.entry_id.cmp(&left.entry_id))
-        });
-        let total_count = matched.len();
-        matched.truncate(limit);
-        Ok((matched, total_count, total_bytes))
-    }
-
-    /// Permanently deletes all history entries and orphaned blobs matching `entity_id` and/or `relative_path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Io`] when removing files or persisting the updated manifest fails.
-    pub(crate) fn purge_document(
-        &mut self,
-        entity_id: Option<&str>,
-        relative_path: Option<&str>,
-    ) -> Result<HistoryPurgeResult, CoreError> {
-        let (entries, next_sequence) = self.load_manifest()?;
-        if entries.is_empty() {
-            return Ok(HistoryPurgeResult::default());
-        }
-        let original_count = entries.len();
-        let mut surviving = Vec::with_capacity(original_count);
-        for entry in entries {
-            let matches_entity =
-                entity_id.is_some_and(|target| entry.entity_id.as_deref() == Some(target));
-            let matches_path = relative_path.is_some_and(|target| entry.path == target);
-            if matches_entity || matches_path {
-                continue;
-            }
-            surviving.push(entry);
-        }
-        let deleted_entries = original_count.saturating_sub(surviving.len());
-        if deleted_entries == 0 {
-            return Ok(HistoryPurgeResult::default());
-        }
-        if surviving.is_empty() {
-            let (deleted_blobs, reclaimed_bytes) = self.remove_all_storage_files()?;
-            return Ok(HistoryPurgeResult {
-                deleted_blobs,
-                deleted_entries,
-                reclaimed_bytes,
-            });
-        }
-        self.save_manifest(&surviving, next_sequence)?;
-        let (deleted_blobs, reclaimed_bytes) = self.prune_orphan_blobs(&surviving)?;
-        Ok(HistoryPurgeResult {
-            deleted_blobs,
-            deleted_entries,
-            reclaimed_bytes,
-        })
-    }
-
-    /// Permanently removes every history manifest entry and snapshot blob for the active vault.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Io`] when deleting stored files fails.
-    pub(crate) fn purge_vault(&mut self) -> Result<HistoryPurgeResult, CoreError> {
-        let (entries, _) = self.load_manifest()?;
-        let deleted_entries = entries.len();
-        let (deleted_blobs, reclaimed_bytes) = self.remove_all_storage_files()?;
-        Ok(HistoryPurgeResult {
-            deleted_blobs,
-            deleted_entries,
-            reclaimed_bytes,
-        })
-    }
-
-    /// Captures one pre-write snapshot at explicit UTC instant `now` and enforces `policy` retention.
-    ///
-    /// Returns `Ok(None)` when disabled, excluded by `policy.excluded_paths`, or larger than
-    /// `policy.max_total_bytes` / `MAX_HISTORY_SNAPSHOT_BYTES`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when writing the blob or manifest fails.
-    pub(crate) fn record_snapshot_at(
-        &mut self,
-        input: HistoryCaptureInput,
-        policy: &HistoryRetentionPolicy,
-        now: NomUtcTimestamp,
-    ) -> Result<Option<HistoryEntryMeta>, CoreError> {
-        if !policy.enabled || policy.is_path_excluded(&input.path) {
-            return Ok(None);
-        }
-        if input.bytes.len() > MAX_HISTORY_SNAPSHOT_BYTES {
-            return Ok(None);
-        }
-        let byte_size = u64::try_from(input.bytes.len()).unwrap_or(u64::MAX);
-        if byte_size > policy.max_total_bytes {
-            return Ok(None);
-        }
-        let blob_hex = extract_revision_hex(&input.previous_revision)
-            .ok_or(CoreError::InvalidRevision)?
-            .to_owned();
-
-        self.ensure_storage_directories()?;
-        self.write_blob_if_absent(&blob_hex, &input.bytes)?;
-
-        let (mut entries, mut next_sequence) = self.load_manifest()?;
-        let entry_id = format_entry_id(now, next_sequence);
-        next_sequence = next_sequence.saturating_add(1);
-
-        let entry = HistoryEntryMeta {
-            byte_size,
-            captured_at: now,
-            change_group_id: input.change_group_id,
-            entity_id: input.entity_id,
-            entry_id,
-            operation: input.operation,
-            origin: input.origin,
-            path: input.path,
-            previous_revision: input.previous_revision,
-            resulting_revision: input.resulting_revision,
-        };
-        entries.push(entry.clone());
-        let evicted_count = prune_entries_deterministic(&mut entries, policy, now);
-
-        if entries.is_empty() {
-            let _ = self.remove_all_storage_files()?;
-            return Ok(None);
-        }
-        self.save_manifest(&entries, next_sequence)?;
-        if evicted_count > 0 {
-            let _ = self.prune_orphan_blobs(&entries)?;
-        }
-        Ok(Some(entry))
-    }
-
-    /// Returns the on-disk path for one content-addressed blob digest.
-    fn blob_path(&self, sha256_hex: &str) -> PathBuf {
-        self.blobs_dir.join(format!("{sha256_hex}{BLOB_EXTENSION}"))
-    }
-
-    /// Verifies that an existing directory path is a real non-symlink directory.
-    fn ensure_dir_not_symlinked(path: &Path) -> Result<(), CoreError> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(CoreError::Io(IoError::new(
-                        ErrorKind::InvalidInput,
-                        "History storage directory must be a non-symlink directory.",
-                    )));
-                }
-                Ok(())
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(CoreError::Io(error)),
-        }
-    }
-
-    /// Ensures `<vault_root>/.stratomicon/history/blobs/` exists without traversing symlinks.
-    fn ensure_storage_directories(&self) -> Result<(), CoreError> {
-        if let Some(internal_dir) = self.history_dir.parent() {
-            Self::ensure_dir_not_symlinked(internal_dir)?;
-            if fs::symlink_metadata(internal_dir).is_err() {
-                fs::create_dir_all(internal_dir)?;
-            }
-        }
-        Self::ensure_dir_not_symlinked(&self.history_dir)?;
-        if fs::symlink_metadata(&self.history_dir).is_err() {
-            fs::create_dir(&self.history_dir)?;
-        }
-        Self::ensure_dir_not_symlinked(&self.blobs_dir)?;
-        if fs::symlink_metadata(&self.blobs_dir).is_err() {
-            fs::create_dir(&self.blobs_dir)?;
-        }
-        Ok(())
-    }
-
-    /// Loads and validates `manifest.json`, returning empty state when absent on disk.
-    fn load_manifest(&self) -> Result<(Vec<HistoryEntryMeta>, u64), CoreError> {
-        Self::ensure_dir_not_symlinked(&self.history_dir)?;
-        let bytes = match read_regular_file_bounded_bytes(
-            &self.manifest_path,
-            MAX_HISTORY_MANIFEST_BYTES,
-            |_, _| CoreError::HistorySnapshotCorrupt,
-        ) {
-            Ok(data) => data,
-            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                return Ok((Vec::new(), 1));
-            }
-            Err(error) => return Err(error),
-        };
-
-        let parsed: JsonValue =
-            serde_json::from_slice(&bytes).map_err(|_| CoreError::HistorySnapshotCorrupt)?;
-        let root = parsed
-            .as_object()
-            .ok_or(CoreError::HistorySnapshotCorrupt)?;
-        let schema_version = root
-            .get("schema_version")
-            .and_then(JsonValue::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .ok_or(CoreError::HistorySnapshotCorrupt)?;
-        if schema_version != HISTORY_MANIFEST_SCHEMA_VERSION {
-            return Err(CoreError::HistorySnapshotCorrupt);
-        }
-        let raw_entries = root
-            .get("entries")
-            .and_then(JsonValue::as_array)
-            .ok_or(CoreError::HistorySnapshotCorrupt)?;
-        let mut entries = Vec::with_capacity(raw_entries.len());
-        for raw_entry in raw_entries {
-            if let Some(meta) = entry_meta_from_json(raw_entry) {
-                entries.push(meta);
-            }
-        }
-        let next_sequence = root
-            .get("next_sequence")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(1)
-            .max(1);
-        Ok((entries, next_sequence))
-    }
-
-    /// Removes any `.blob` files in `blobs/` not referenced by surviving `entries`.
-    fn prune_orphan_blobs(&self, entries: &[HistoryEntryMeta]) -> Result<(usize, u64), CoreError> {
-        Self::ensure_dir_not_symlinked(&self.blobs_dir)?;
-        let dir_entries = match fs::read_dir(&self.blobs_dir) {
-            Ok(reader) => reader,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
-            Err(error) => return Err(CoreError::Io(error)),
-        };
-
-        let referenced: BTreeSet<&str> = entries
-            .iter()
-            .filter_map(|entry| extract_revision_hex(&entry.previous_revision))
-            .collect();
-
-        let mut deleted_blobs = 0usize;
-        let mut reclaimed_bytes = 0u64;
-        for dir_entry_result in dir_entries {
-            let dir_entry = dir_entry_result?;
-            let path = dir_entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                continue;
-            }
-            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Some(stem) = file_name.strip_suffix(BLOB_EXTENSION) else {
-                continue;
-            };
-            if !referenced.contains(stem) {
-                let len = metadata.len();
-                remove_file_if_exists(&path)?;
-                deleted_blobs = deleted_blobs.saturating_add(1);
-                reclaimed_bytes = reclaimed_bytes.saturating_add(len);
-            }
-        }
-        Ok((deleted_blobs, reclaimed_bytes))
-    }
-
-    /// Deletes `manifest.json`, all `.blob` files, and empty `blobs/` and `history/` directories.
-    fn remove_all_storage_files(&self) -> Result<(usize, u64), CoreError> {
-        Self::ensure_dir_not_symlinked(&self.history_dir)?;
-        let (deleted_blobs, reclaimed_bytes) = self.prune_orphan_blobs(&[])?;
-        if let Ok(meta) = fs::symlink_metadata(&self.manifest_path) {
-            if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-                remove_file_if_exists(&self.manifest_path)?;
-            }
-        }
-        let _ = fs::remove_dir(&self.blobs_dir);
-        let _ = fs::remove_dir(&self.history_dir);
-        Ok((deleted_blobs, reclaimed_bytes))
-    }
-
-    /// Persists `entries` and `next_sequence` atomically to `manifest.json`.
-    fn save_manifest(
-        &self,
-        entries: &[HistoryEntryMeta],
-        next_sequence: u64,
-    ) -> Result<(), CoreError> {
-        let mut root = JsonMap::new();
-        root.insert(
-            "entries".to_owned(),
-            JsonValue::Array(entries.iter().map(entry_meta_to_json).collect()),
-        );
-        root.insert("next_sequence".to_owned(), JsonValue::from(next_sequence));
-        root.insert(
-            "schema_version".to_owned(),
-            JsonValue::from(HISTORY_MANIFEST_SCHEMA_VERSION),
-        );
-        let serialized = serde_json::to_string_pretty(&JsonValue::Object(root))
-            .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))?;
-        if serialized.len() > MAX_HISTORY_MANIFEST_BYTES {
-            return Err(CoreError::HistorySnapshotCorrupt);
-        }
-        write_utf8_atomically(
-            &self.manifest_path,
-            MANIFEST_FILE_NAME,
-            ".tmp",
-            &serialized,
-            true,
-            CoreError::InvalidVaultPathSegment,
-        )
-    }
-
-    /// Persists content-addressed `bytes` to `blobs/<sha256_hex>.blob` only when not already present.
-    fn write_blob_if_absent(&self, sha256_hex: &str, bytes: &[u8]) -> Result<(), CoreError> {
-        let target = self.blob_path(sha256_hex);
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                    return Err(CoreError::Io(IoError::new(
-                        ErrorKind::InvalidInput,
-                        "History blob path must be a regular non-symlink file.",
-                    )));
-                }
-                if metadata.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
-                    return Ok(());
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(CoreError::Io(error)),
-        }
-        write_bytes_atomically(
-            &target,
-            "history-blob",
-            ".tmp",
-            bytes,
-            true,
-            CoreError::InvalidVaultPathSegment,
-        )
-    }
-}
-
-/// Computes total unique content-addressed blob bytes referenced by `entries`.
-fn compute_unique_blob_bytes(entries: &[HistoryEntryMeta]) -> u64 {
-    let mut seen_revisions: BTreeMap<&str, u64> = BTreeMap::new();
-    for entry in entries {
-        seen_revisions
-            .entry(entry.previous_revision.as_str())
-            .or_insert(entry.byte_size);
-    }
-    seen_revisions
-        .values()
-        .fold(0_u64, |acc, size| acc.saturating_add(*size))
-}
-
-/// Returns the grouping key for per-document retention limits (`id:<entity_id>` or `path:<path>`).
-fn document_group_key(entry: &HistoryEntryMeta) -> String {
-    if let Some(ref entity_id) = entry.entity_id {
-        format!("id:{entity_id}")
-    } else {
-        format!("path:{}", entry.path)
-    }
-}
-
 /// Extracts the validated 64-character lowercase SHA-256 hex digest from `sha256:<hex>`.
 fn extract_revision_hex(revision: &str) -> Option<&str> {
     let hex = revision.strip_prefix(CONTENT_REVISION_PREFIX)?;
@@ -621,11 +662,12 @@ fn extract_revision_hex(revision: &str) -> Option<&str> {
     }
 }
 
-/// Builds a chronologically sortable unique `entry_id` (`hv-YYYYMMDDTHHMMSSZ-<seq>-<base62>`).
+/// Builds a chronologically sortable unique `entry_id`
+/// (`hv-YYYYMMDDTHHMMSSZ-<20-digit-seq>-<base62>`).
 fn format_entry_id(timestamp: NomUtcTimestamp, sequence: u64) -> String {
     let suffix = generate_base62_id(ENTRY_ID_RANDOM_LEN);
     format!(
-        "{HISTORY_ENTRY_ID_PREFIX}{:04}{:02}{:02}T{:02}{:02}{:02}Z-{sequence:06}-{suffix}",
+        "{HISTORY_ENTRY_ID_PREFIX}{:04}{:02}{:02}T{:02}{:02}{:02}Z-{sequence:020}-{suffix}",
         timestamp.year,
         timestamp.month,
         timestamp.day,
@@ -633,6 +675,44 @@ fn format_entry_id(timestamp: NomUtcTimestamp, sequence: u64) -> String {
         timestamp.minute,
         timestamp.second,
     )
+}
+
+/// Returns `true` when `entry` belongs to the target document identified by `entity_id` and/or
+/// `relative_path`.
+///
+/// When `entity_id` is supplied alongside `relative_path`, path-based matching is restricted
+/// strictly to legacy/unindexed entries (`entry.entity_id.is_none()`) so entries owned by a
+/// different entity that previously occupied the same path are never matched.
+fn matches_document_target(
+    entry: &HistoryEntryMeta,
+    entity_id: Option<&str>,
+    relative_path: Option<&str>,
+) -> bool {
+    match (entity_id, relative_path) {
+        (Some(target_entity), Some(target_path)) => {
+            entry.entity_id.as_deref() == Some(target_entity)
+                || (entry.entity_id.is_none() && entry.path == target_path)
+        }
+        (Some(target_entity), None) => entry.entity_id.as_deref() == Some(target_entity),
+        (None, Some(target_path)) => entry.path == target_path,
+        (None, None) => false,
+    }
+}
+
+/// Extracts the numeric monotonic sequence from a canonical `hv-<utc>-<seq>-<base62>` identifier.
+fn parse_entry_id_sequence(entry_id: &str) -> Option<u64> {
+    let remainder = entry_id.strip_prefix(HISTORY_ENTRY_ID_PREFIX)?;
+    let mut parts = remainder.split('-');
+    let _timestamp_part = parts.next()?;
+    let sequence_part = parts.next()?;
+    let _random_suffix = parts.next()?;
+    if parts.next().is_some()
+        || sequence_part.is_empty()
+        || !sequence_part.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    sequence_part.parse::<u64>().ok()
 }
 
 /// Applies deterministic retention pruning in three ordered passes, returning the total number
@@ -648,11 +728,7 @@ fn prune_entries_deterministic(
 ) -> usize {
     let initial_len = entries.len();
     // Keep entries sorted oldest-first so index 0 is always the oldest entry.
-    entries.sort_unstable_by(|left, right| {
-        left.captured_at
-            .cmp(&right.captured_at)
-            .then_with(|| left.entry_id.cmp(&right.entry_id))
-    });
+    entries.sort_unstable_by(compare_entries_chronologically);
 
     // Pass 1: age limit.
     let age_seconds = i64::from(policy.max_age_days).saturating_mul(SECONDS_PER_DAY);
@@ -708,9 +784,33 @@ fn prune_entries_deterministic(
     initial_len.saturating_sub(entries.len())
 }
 
+/// Serializes `entries` and `next_sequence` into pretty JSON while enforcing
+/// [`MAX_HISTORY_MANIFEST_BYTES`].
+fn serialize_manifest(
+    entries: &[HistoryEntryMeta],
+    next_sequence: u64,
+) -> Result<String, CoreError> {
+    let mut root = JsonMap::new();
+    root.insert(
+        "entries".to_owned(),
+        JsonValue::Array(entries.iter().map(entry_meta_to_json).collect()),
+    );
+    root.insert("next_sequence".to_owned(), JsonValue::from(next_sequence));
+    root.insert(
+        "schema_version".to_owned(),
+        JsonValue::from(HISTORY_MANIFEST_SCHEMA_VERSION),
+    );
+    let serialized = serde_json::to_string_pretty(&JsonValue::Object(root))
+        .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))?;
+    if serialized.len() > MAX_HISTORY_MANIFEST_BYTES {
+        return Err(CoreError::HistorySnapshotCorrupt);
+    }
+    Ok(serialized)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -721,7 +821,7 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "stratomicon-history-unit-{label}-{}-{nanos}-{sequence}",
             std::process::id()
@@ -934,5 +1034,583 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dot_stratomicon_must_not_read_write_or_delete_external_history() {
+        use std::os::unix::fs::symlink;
+
+        let vault_root = unique_temp_dir("vault-symlink-dot-stratomicon");
+        let outside = unique_temp_dir("outside-target");
+        let mut external_store = HistoryStore::new(&outside);
+        let timestamp = "2026-12-26T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("parse timestamp");
+        let entry = external_store
+            .record_snapshot_at(
+                make_input("secret.nom", Some("ent0000001"), b"external-secret"),
+                &HistoryRetentionPolicy::default(),
+                timestamp,
+            )
+            .expect("seed external history")
+            .expect("captured external entry");
+
+        // Link <vault_root>/.stratomicon -> <outside>/.stratomicon.
+        symlink(
+            outside.join(INTERNAL_METADATA_DIRECTORY),
+            vault_root.join(INTERNAL_METADATA_DIRECTORY),
+        )
+        .expect("create internal metadata symlink");
+
+        let mut store = HistoryStore::new(&vault_root);
+        assert!(
+            matches!(
+                store.list_entries(None, None, None, 10),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "list_entries must reject symlinked .stratomicon"
+        );
+        assert!(
+            matches!(
+                store.get_snapshot(&entry.entry_id),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "get_snapshot must reject symlinked .stratomicon"
+        );
+        assert!(
+            matches!(
+                store.record_snapshot_at(
+                    make_input("local.nom", Some("ent0000002"), b"local-bytes"),
+                    &HistoryRetentionPolicy::default(),
+                    timestamp,
+                ),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "record_snapshot_at must reject symlinked .stratomicon"
+        );
+        assert!(
+            matches!(
+                store.purge_document(Some("ent0000001"), None),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "purge_document must reject symlinked .stratomicon"
+        );
+        assert!(
+            matches!(
+                store.purge_vault(),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "purge_vault must reject symlinked .stratomicon"
+        );
+        assert!(
+            matches!(
+                store.save_manifest(&[], 1),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "save_manifest must reject symlinked .stratomicon"
+        );
+        assert!(
+            matches!(
+                store.prune_orphan_blobs(&[]),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "prune_orphan_blobs must reject symlinked .stratomicon"
+        );
+        assert!(
+            outside
+                .join(INTERNAL_METADATA_DIRECTORY)
+                .join(HISTORY_SUBDIRECTORY)
+                .join(MANIFEST_FILE_NAME)
+                .is_file(),
+            "external history manifest must remain intact"
+        );
+        let external_blob_hex =
+            extract_revision_hex(&entry.previous_revision).expect("external blob hex");
+        assert!(
+            external_store.blob_path(external_blob_hex).is_file(),
+            "external history blob must remain intact"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn record_snapshot_at_must_not_return_entry_id_when_new_entry_was_evicted() {
+        let directory = unique_temp_dir("evicted-new-entry");
+        let mut store = HistoryStore::new(&directory);
+        let count_policy = HistoryRetentionPolicy {
+            enabled: true,
+            excluded_paths: Vec::new(),
+            max_age_days: 30,
+            max_entries_per_document: 1,
+            max_total_bytes: 1024,
+        };
+        let later_timestamp = "2026-12-26T12:00:05Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("later timestamp");
+        let earlier_timestamp = "2026-12-26T12:00:04Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("earlier timestamp");
+
+        let first = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"newer-ts"),
+                &count_policy,
+                later_timestamp,
+            )
+            .expect("record first")
+            .expect("first captured");
+        // Simulate a 1-second backward NTP clock step hitting per-document count cap.
+        let second = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"older-ts"),
+                &count_policy,
+                earlier_timestamp,
+            )
+            .expect("record second");
+
+        assert!(
+            second.is_none(),
+            "evicted snapshot must return Ok(None) instead of phantom entry_id (first={})",
+            first.entry_id
+        );
+        let evicted_revision = Revision::from_bytes(b"older-ts");
+        let evicted_hex = extract_revision_hex(evicted_revision.as_str()).expect("evicted hex");
+        assert!(
+            !store.blob_path(evicted_hex).exists(),
+            "evicted snapshot blob must not remain on disk"
+        );
+
+        // Also verify byte-budget eviction of an older-timestamped capture returns Ok(None).
+        let byte_policy = HistoryRetentionPolicy {
+            enabled: true,
+            excluded_paths: Vec::new(),
+            max_age_days: 30,
+            max_entries_per_document: 10,
+            max_total_bytes: 8,
+        };
+        let third = store
+            .record_snapshot_at(
+                make_input("b.nom", Some("ent0000002"), b"12345678"),
+                &byte_policy,
+                earlier_timestamp,
+            )
+            .expect("record third");
+        assert!(
+            third.is_none(),
+            "byte-budget-evicted snapshot must return Ok(None)"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn sequence_crossing_one_million_in_same_second_preserves_chronology_and_pruning() {
+        let directory = unique_temp_dir("seq-1m-order");
+        let history_dir = directory
+            .join(INTERNAL_METADATA_DIRECTORY)
+            .join(HISTORY_SUBDIRECTORY);
+        fs::create_dir_all(&history_dir).expect("create history dir");
+        fs::write(
+            history_dir.join(MANIFEST_FILE_NAME),
+            r#"{"schema_version":1,"next_sequence":999999,"entries":[]}"#,
+        )
+        .expect("seed manifest at sequence 999999");
+
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy {
+            enabled: true,
+            excluded_paths: Vec::new(),
+            max_age_days: 30,
+            max_entries_per_document: 2,
+            max_total_bytes: 1024 * 1024,
+        };
+        let timestamp = "2026-12-26T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("timestamp");
+
+        let entry_999999 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"older"),
+                &policy,
+                timestamp,
+            )
+            .expect("record 999999")
+            .expect("captured 999999");
+        let entry_1000000 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"newer"),
+                &policy,
+                timestamp,
+            )
+            .expect("record 1000000")
+            .expect("captured 1000000");
+
+        let (listed, _, _) = store
+            .list_entries(Some("ent0000001"), None, None, 10)
+            .expect("list");
+        assert_eq!(
+            listed[0].entry_id, entry_1000000.entry_id,
+            "sequence 1,000,000 must sort newer than 999,999 in the same second"
+        );
+        assert_eq!(listed[1].entry_id, entry_999999.entry_id);
+
+        // With max_entries_per_document = 1, the newest snapshot must survive pruning.
+        let tight_policy = HistoryRetentionPolicy {
+            max_entries_per_document: 1,
+            ..policy.clone()
+        };
+        let entry_1000001 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"newest"),
+                &tight_policy,
+                timestamp,
+            )
+            .expect("record 1000001")
+            .expect("captured 1000001");
+        let (after_prune, total, _) = store
+            .list_entries(Some("ent0000001"), None, None, 10)
+            .expect("list after prune");
+        assert_eq!(total, 1);
+        assert_eq!(after_prune[0].entry_id, entry_1000001.entry_id);
+
+        // Also verify legacy 6-digit sequence entry sorts older than newly formatted 20-digit entry.
+        let legacy_directory = unique_temp_dir("seq-legacy-6digit");
+        let legacy_history_dir = legacy_directory
+            .join(INTERNAL_METADATA_DIRECTORY)
+            .join(HISTORY_SUBDIRECTORY);
+        let legacy_blobs_dir = legacy_history_dir.join(BLOBS_SUBDIRECTORY);
+        fs::create_dir_all(&legacy_blobs_dir).expect("create legacy blobs dir");
+        let legacy_revision = Revision::from_bytes(b"legacy-v1");
+        let legacy_hex = extract_revision_hex(legacy_revision.as_str()).expect("legacy hex");
+        fs::write(
+            legacy_blobs_dir.join(format!("{legacy_hex}{BLOB_EXTENSION}")),
+            b"legacy-v1",
+        )
+        .expect("write legacy blob");
+        let legacy_manifest = format!(
+            r#"{{"schema_version":1,"next_sequence":1000000,"entries":[{{"byte_size":9,"captured_at":"2026-12-26T12:00:00Z","change_group_id":null,"entity_id":"ent0000001","entry_id":"hv-20261226T120000Z-999999-Ab12Cd","operation":"save_entity","origin":"user","path":"a.nom","previous_revision":"{}","resulting_revision":null}}]}}"#,
+            legacy_revision.as_str()
+        );
+        fs::write(legacy_history_dir.join(MANIFEST_FILE_NAME), legacy_manifest)
+            .expect("write legacy manifest");
+
+        let mut legacy_store = HistoryStore::new(&legacy_directory);
+        let mixed_new = legacy_store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"new-v2"),
+                &policy,
+                timestamp,
+            )
+            .expect("record mixed new")
+            .expect("captured mixed new");
+        let (mixed_listed, _, _) = legacy_store
+            .list_entries(Some("ent0000001"), None, None, 10)
+            .expect("list mixed");
+        assert_eq!(
+            mixed_listed[0].entry_id, mixed_new.entry_id,
+            "new sequence 1,000,000 must sort newer than legacy 6-digit 999,999"
+        );
+        assert_eq!(
+            mixed_listed[1].entry_id,
+            "hv-20261226T120000Z-999999-Ab12Cd"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+        let _ = fs::remove_dir_all(&legacy_directory);
+
+        // Verify maximum u64 sequence ID stays within MAX_HISTORY_ENTRY_ID_BYTES and parses back.
+        let max_id = format_entry_id(timestamp, u64::MAX);
+        assert!(validate_history_entry_id(&max_id).is_ok());
+        assert_eq!(parse_entry_id_sequence(&max_id), Some(u64::MAX));
+    }
+
+    #[test]
+    fn purge_vault_recovers_corrupt_manifest_and_failed_capture_does_not_leak_orphan_blobs() {
+        let directory = unique_temp_dir("corrupt-manifest-purge");
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy::default();
+        let timestamp = "2026-12-26T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("timestamp");
+
+        let _ = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"initial"),
+                &policy,
+                timestamp,
+            )
+            .expect("record initial");
+
+        // Corrupt manifest.json as a regular file.
+        fs::write(&store.manifest_path, "{truncated-json").expect("corrupt manifest");
+
+        // Failed record_snapshot_at must NOT write an orphan blob before failing on load_manifest.
+        let new_bytes = b"leaked-orphan-blob-bytes";
+        let leaked_hex = extract_revision_hex(Revision::from_bytes(new_bytes).as_str())
+            .expect("hex")
+            .to_owned();
+        assert!(matches!(
+            store.record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), new_bytes),
+                &policy,
+                timestamp,
+            ),
+            Err(CoreError::HistorySnapshotCorrupt)
+        ));
+        assert!(
+            !store.blob_path(&leaked_hex).exists(),
+            "failed record_snapshot_at must not leak an orphan blob"
+        );
+
+        // purge_vault must erase corrupt manifest and existing blobs cleanly.
+        let purged = store
+            .purge_vault()
+            .expect("purge_vault must wipe corrupt manifest and blobs");
+        assert!(purged.deleted_blobs >= 1);
+        assert_eq!(purged.deleted_entries, 0);
+        assert!(!store.manifest_path.exists());
+        assert!(!store.history_dir.exists());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_vault_rejects_symlinked_manifest_file_without_deleting_external_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = unique_temp_dir("symlink-manifest-purge");
+        let outside_file = directory.join("outside-keep.json");
+        fs::write(&outside_file, b"keep-me").expect("write outside target");
+
+        let vault_root = directory.join("vault");
+        let history_dir = vault_root
+            .join(INTERNAL_METADATA_DIRECTORY)
+            .join(HISTORY_SUBDIRECTORY);
+        fs::create_dir_all(&history_dir).expect("create history dir");
+        symlink(&outside_file, history_dir.join(MANIFEST_FILE_NAME))
+            .expect("create manifest symlink");
+
+        let mut store = HistoryStore::new(&vault_root);
+        assert!(
+            matches!(
+                store.purge_vault(),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "purge_vault must reject symlinked manifest.json"
+        );
+        assert!(
+            matches!(
+                store.remove_all_storage_files(),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "remove_all_storage_files must directly reject symlinked manifest.json"
+        );
+        assert!(
+            matches!(
+                store.save_manifest(&[], 1),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "save_manifest must directly reject symlinked manifest.json"
+        );
+        assert!(
+            outside_file.is_file(),
+            "external symlink target must never be deleted"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn list_and_purge_with_entity_id_and_path_preserve_other_entity_while_matching_legacy_none() {
+        let directory = unique_temp_dir("reused-path-legacy-match");
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy::default();
+        let timestamp =
+            NomUtcTimestamp::parse_strict("2026-06-15T12:00:00Z").expect("valid timestamp");
+
+        let rev_one = Revision::from_bytes(b"entity-one").into_string();
+        let rev_legacy = Revision::from_bytes(b"legacy-unindexed").into_string();
+        let rev_two = Revision::from_bytes(b"entity-two").into_string();
+
+        let _ = store
+            .record_snapshot_at(
+                HistoryCaptureInput {
+                    bytes: b"entity-one".to_vec(),
+                    change_group_id: None,
+                    entity_id: Some("1eNtItY001".to_owned()),
+                    operation: "save_entity".to_owned(),
+                    origin: HistoryOrigin::User,
+                    path: "notes/shared.nom".to_owned(),
+                    previous_revision: rev_one,
+                    resulting_revision: None,
+                },
+                &policy,
+                timestamp,
+            )
+            .expect("record E1");
+        let _ = store
+            .record_snapshot_at(
+                HistoryCaptureInput {
+                    bytes: b"legacy-unindexed".to_vec(),
+                    change_group_id: None,
+                    entity_id: None,
+                    operation: "save_raw_nom_file".to_owned(),
+                    origin: HistoryOrigin::User,
+                    path: "notes/shared.nom".to_owned(),
+                    previous_revision: rev_legacy,
+                    resulting_revision: None,
+                },
+                &policy,
+                timestamp,
+            )
+            .expect("record legacy None entry");
+        let _ = store
+            .record_snapshot_at(
+                HistoryCaptureInput {
+                    bytes: b"entity-two".to_vec(),
+                    change_group_id: None,
+                    entity_id: Some("2eNtItY002".to_owned()),
+                    operation: "save_entity".to_owned(),
+                    origin: HistoryOrigin::User,
+                    path: "notes/shared.nom".to_owned(),
+                    previous_revision: rev_two,
+                    resulting_revision: None,
+                },
+                &policy,
+                timestamp,
+            )
+            .expect("record E2");
+
+        let (listed, total_count, _) = store
+            .list_entries(Some("2eNtItY002"), Some("notes/shared.nom"), None, 50)
+            .expect("list E2 + path");
+        assert_eq!(
+            total_count, 2,
+            "listing (Some(E2), Some(path)) must match E2 and legacy entity_id=None, not E1"
+        );
+        assert!(listed
+            .iter()
+            .all(|entry| entry.entity_id.as_deref() != Some("1eNtItY001")));
+
+        let purged = store
+            .purge_document(Some("2eNtItY002"), Some("notes/shared.nom"))
+            .expect("purge E2 + path");
+        assert_eq!(
+            purged.deleted_entries, 2,
+            "purging (Some(E2), Some(path)) must purge E2 and legacy entity_id=None while preserving E1"
+        );
+        let (remaining, remaining_count, _) = store
+            .list_entries(None, None, None, 50)
+            .expect("list remaining");
+        assert_eq!(remaining_count, 1);
+        assert_eq!(remaining[0].entity_id.as_deref(), Some("1eNtItY001"));
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_manifest_unlink_during_purge_must_not_destroy_referenced_blobs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = unique_temp_dir("purge-order-atomicity");
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy::default();
+        let timestamp = "2026-12-26T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("timestamp");
+
+        let entry = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"important-snapshot"),
+                &policy,
+                timestamp,
+            )
+            .expect("record snapshot")
+            .expect("captured entry");
+
+        // Make history/ read-only while blobs/ remains writable so manifest unlink fails.
+        fs::set_permissions(&store.history_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod history dir 555");
+        let vault_purge_result = store.purge_vault();
+        let document_purge_result = store.purge_document(Some("ent0000001"), None);
+        fs::set_permissions(&store.history_dir, fs::Permissions::from_mode(0o755))
+            .expect("restore history dir perms");
+
+        assert!(
+            vault_purge_result.is_err(),
+            "purge_vault must fail when manifest cannot be unlinked"
+        );
+        assert!(
+            document_purge_result.is_err(),
+            "purge_document must fail when manifest cannot be unlinked"
+        );
+        assert!(
+            store.manifest_path.is_file(),
+            "manifest still exists after failed purge"
+        );
+        let snapshot = store
+            .get_snapshot(&entry.entry_id)
+            .expect("snapshot blob must remain readable when purge failed to remove manifest");
+        assert_eq!(snapshot.bytes, b"important-snapshot");
+
+        let purged = store
+            .purge_vault()
+            .expect("retry purge_vault after restoring perms must succeed");
+        assert_eq!(purged.deleted_entries, 1);
+        assert_eq!(purged.deleted_blobs, 1);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn record_snapshot_at_heals_same_length_corrupt_existing_blob() {
+        let directory = unique_temp_dir("heal-same-len-corrupt-blob");
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy::default();
+        let first_timestamp = "2026-12-26T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("first timestamp");
+        let second_timestamp = "2026-12-26T12:01:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("second timestamp");
+
+        let valid_bytes = b"hello world";
+        let first = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), valid_bytes),
+                &policy,
+                first_timestamp,
+            )
+            .expect("record first")
+            .expect("captured first");
+        let hex = extract_revision_hex(&first.previous_revision).expect("hex");
+        let blob_path = store.blob_path(hex);
+
+        // Corrupt blob in place while keeping identical byte length (11 bytes).
+        fs::write(&blob_path, b"hello worlX").expect("corrupt existing blob");
+
+        let second = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), valid_bytes),
+                &policy,
+                second_timestamp,
+            )
+            .expect("record second")
+            .expect("captured second");
+        let loaded = store
+            .get_snapshot(&second.entry_id)
+            .expect("newly recorded snapshot must be readable and heal same-length corrupt blob");
+        assert_eq!(loaded.bytes, valid_bytes);
+        let first_loaded = store
+            .get_snapshot(&first.entry_id)
+            .expect("previously recorded snapshot sharing digest must also be healed");
+        assert_eq!(first_loaded.bytes, valid_bytes);
+
+        let _ = fs::remove_dir_all(&directory);
     }
 }

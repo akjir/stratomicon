@@ -10,12 +10,14 @@ import { UI_TOKENS, getActiveTheme } from "../stratomicon-ui/theme_helpers.js";
 import { fetchPluginAssetText, fetchUiKitStylesText } from "../transport/plugin_assets.js";
 import { appendPackageVersionQuery } from "./helpers.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
+import { loadPluginModuleGraph, normalizeContainedModulePath } from "./sandbox_modules.js";
 
 const ALL_SANDBOX_THEME_VARS = Object.freeze(Object.values(UI_TOKENS));
 const HOST_BOUND_FETCH_CACHE = new WeakMap();
-const MAX_CACHED_PLUGIN_ASSETS = 64;
+const MAX_CACHED_PLUGIN_ASSETS = 256;
 const PLUGIN_ASSET_INFLIGHT_CACHE = new WeakMap();
 const PLUGIN_ASSET_TEXT_CACHE = new WeakMap();
+const PLUGIN_REWRITTEN_MODULE_CACHE = new WeakMap();
 const THEME_PAYLOAD_CACHE = new WeakMap();
 
 /**
@@ -95,6 +97,65 @@ export function buildThemePayload(
 }
 
 /**
+ * Creates a package-contained, hash-cached text fetcher for external plugin ES module assets.
+ * @param {{
+ *   baseHref: string | null,
+ *   fetchAsset?: ((rawAssetUrl: string, options?: { baseHref?: string | null, signal?: AbortSignal | null }) => Promise<string>) | null,
+ *   plugin: Record<string, any>,
+ *   signal: AbortSignal | null,
+ *   transport: StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined,
+ * }} options Fetcher bindings.
+ * @returns {(relativePath: string) => Promise<string>}
+ */
+export function createPluginModuleFetcher(options) {
+    const { baseHref, plugin, signal, transport } = options;
+    const fetchAsset = options.fetchAsset ?? fetchPluginAssetText;
+    return (relativePath) => {
+        const normalizedPath = normalizeContainedModulePath(relativePath);
+        const rawUrl =
+            typeof transport?.resolvePluginAssetUrl === "function"
+                ? transport.resolvePluginAssetUrl(plugin.id, normalizedPath)
+                : null;
+        const moduleUrl = appendPackageVersionQuery(rawUrl, plugin?.packageSha256);
+        if (moduleUrl === null) {
+            return Promise.reject(
+                new Error(`Plugin module asset URL could not be resolved for ${normalizedPath}.`)
+            );
+        }
+        return fetchCachedPluginAssetText(fetchAsset, plugin, normalizedPath, moduleUrl, {
+            baseHref,
+            signal,
+        });
+    };
+}
+
+/**
+ * Returns a hash-scoped rewrite cache binding for verified external plugin packages so repeated
+ * block mounts and window opens reuse frozen rewritten ES modules without re-lexing vendor bundles.
+ * @param {Record<string, any>} plugin Verified plugin descriptor.
+ * @param {Function} fetchAsset Asset fetch implementation key.
+ * @returns {{ rewriteCache: Map<string, import("./sandbox_modules.js").RewrittenPluginModule> | null, rewriteCacheKeyPrefix: string | null }}
+ */
+export function getPluginModuleRewriteCache(plugin, fetchAsset) {
+    const packageSha256 =
+        typeof plugin?.packageSha256 === "string" && plugin.packageSha256.length > 0
+            ? plugin.packageSha256
+            : null;
+    if (packageSha256 === null || typeof fetchAsset !== "function") {
+        return { rewriteCache: null, rewriteCacheKeyPrefix: null };
+    }
+    let cacheForFetcher = PLUGIN_REWRITTEN_MODULE_CACHE.get(fetchAsset);
+    if (!cacheForFetcher) {
+        cacheForFetcher = new Map();
+        PLUGIN_REWRITTEN_MODULE_CACHE.set(fetchAsset, cacheForFetcher);
+    }
+    return {
+        rewriteCache: cacheForFetcher,
+        rewriteCacheKeyPrefix: `${String(plugin?.id ?? "")}\u0000${packageSha256}`,
+    };
+}
+
+/**
  * Fetches plugin script/CSS and UI-kit assets, generates a CSPRNG handshake nonce, navigates the
  * sandbox iframe to its blob document, and transfers a `MessageChannel` port on authenticated
  * `sandbox:ready`.
@@ -122,6 +183,8 @@ export async function initializeSandboxSession(context) {
         renderLocalPluginError,
         revokeFrameBlob,
         scopedSystemFs,
+        sessionModuleBudget = null,
+        sessionModuleFetcher = null,
         setFrameBlobUrl,
         setHandshakeTimer,
         setLastSentTheme,
@@ -148,32 +211,94 @@ export async function initializeSandboxSession(context) {
     const stylesPath =
         options.stylesPath !== undefined ? options.stylesPath : (plugin?.ui?.styles ?? null);
 
-    let entrySource = typeof options.entrySource === "string" ? options.entrySource : null;
+    const hasExplicitEntrySource = typeof options.entrySource === "string";
+    let entrySource = hasExplicitEntrySource ? options.entrySource : null;
+    /** @type {Array<import("./sandbox_modules.js").RewrittenPluginModule> | null} */
+    let entryModules = null;
+    /** @type {string | null} */
+    let resolvedEntryPath = null;
     let stylesSource = typeof options.stylesSource === "string" ? options.stylesSource : null;
     let uiKitStylesSource =
         typeof options.uiKitStylesSource === "string" ? options.uiKitStylesSource : null;
 
-    /** @type {Promise<{ error: unknown, text: string | null }>} */
+    const moduleFetcher =
+        typeof sessionModuleFetcher === "function"
+            ? sessionModuleFetcher
+            : createPluginModuleFetcher({
+                  baseHref,
+                  fetchAsset,
+                  plugin,
+                  signal: fetchAbortController.signal,
+                  transport: options.transport ?? null,
+              });
+
+    const { rewriteCache, rewriteCacheKeyPrefix } = getPluginModuleRewriteCache(plugin, fetchAsset);
+
+    /** @type {Promise<{ entryPath: string | null, error: unknown, modules: Array<import("./sandbox_modules.js").RewrittenPluginModule> | null, text: string | null }>} */
     let entryFetchPromise;
-    if (entrySource !== null) {
-        entryFetchPromise = Promise.resolve({ error: null, text: entrySource });
+    if (hasExplicitEntrySource) {
+        let effectiveEntryPath = "ui/entry.js";
+        if (typeof entryPath === "string" && entryPath.length > 0) {
+            try {
+                effectiveEntryPath = normalizeContainedModulePath(entryPath);
+            } catch {
+                effectiveEntryPath = "ui/entry.js";
+            }
+        }
+        entryFetchPromise = loadPluginModuleGraph({
+            entryPath: effectiveEntryPath,
+            entrySource,
+            fetchModuleText: moduleFetcher,
+            sessionBudget: sessionModuleBudget,
+            signal: fetchAbortController.signal,
+        })
+            .then((graph) => ({
+                entryPath: graph.entryPath,
+                error: null,
+                modules: graph.modules,
+                text: graph.modules.at(-1)?.source ?? entrySource,
+            }))
+            .catch((error) => ({ entryPath: null, error, modules: null, text: null }));
     } else {
+        /** @type {string | null} */
+        let normalizedEntryPath = null;
+        if (typeof entryPath === "string") {
+            try {
+                normalizedEntryPath = normalizeContainedModulePath(entryPath);
+            } catch (error) {
+                renderLocalPluginError(
+                    error instanceof Error
+                        ? error.message
+                        : "Plugin UI entry asset path is invalid."
+                );
+                return false;
+            }
+        }
         const rawEntryUrl =
-            typeof entryPath === "string" &&
+            normalizedEntryPath !== null &&
             typeof options.transport?.resolvePluginAssetUrl === "function"
-                ? options.transport.resolvePluginAssetUrl(plugin.id, entryPath)
+                ? options.transport.resolvePluginAssetUrl(plugin.id, normalizedEntryPath)
                 : null;
         const entryUrl = appendPackageVersionQuery(rawEntryUrl, plugin?.packageSha256);
-        if (entryUrl === null) {
+        if (entryUrl === null || normalizedEntryPath === null) {
             renderLocalPluginError("Plugin UI entry asset URL could not be resolved.");
             return false;
         }
-        entryFetchPromise = fetchCachedPluginAssetText(fetchAsset, plugin, entryPath, entryUrl, {
-            baseHref,
+        entryFetchPromise = loadPluginModuleGraph({
+            entryPath: normalizedEntryPath,
+            fetchModuleText: moduleFetcher,
+            rewriteCache,
+            rewriteCacheKeyPrefix,
+            sessionBudget: sessionModuleBudget,
             signal: fetchAbortController.signal,
         })
-            .then((text) => ({ error: null, text }))
-            .catch((error) => ({ error, text: null }));
+            .then((graph) => ({
+                entryPath: graph.entryPath,
+                error: null,
+                modules: graph.modules,
+                text: null,
+            }))
+            .catch((error) => ({ entryPath: null, error, modules: null, text: null }));
     }
 
     /** @type {Promise<string | null>} */
@@ -229,6 +354,8 @@ export async function initializeSandboxSession(context) {
     }
 
     entrySource = entryResult.text;
+    entryModules = entryResult.modules;
+    resolvedEntryPath = entryResult.entryPath;
     stylesSource = resolvedStyles;
     uiKitStylesSource = resolvedUiKitStyles;
 
@@ -262,6 +389,8 @@ export async function initializeSandboxSession(context) {
                 ? options.getVaultEpoch()
                 : options.vaultEpoch;
         return {
+            entryModules,
+            entryPath: resolvedEntryPath,
             entrySource,
             fileContext: options.fileContext ?? null,
             handler: options.handler ?? null,
@@ -310,6 +439,7 @@ export async function initializeSandboxSession(context) {
                 }
                 handshakeCleanup = null;
             }
+            entryModules = null;
             entrySource = null;
             stylesSource = null;
             uiKitStylesSource = null;

@@ -7,14 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use stratomicon_library::is_valid_identifier;
 use stratomicon_plugin::{
     FileClassifier, FileDispatchResult, PluginPermission, PluginRegistry, KNOWN_HANDLED_EXTENSIONS,
 };
 
 use crate::config::{
-    ConfigDocument, ConfigScope, ConfigSnapshot, ConfigStore, ConfigValue, McpEnabledGate,
-    NomFormatOptions, StoredPluginPolicy,
+    is_valid_option_key_for_scope, ConfigDocument, ConfigScope, ConfigSnapshot, ConfigStore,
+    ConfigValue, McpEnabledGate, NomFormatOptions, StoredPluginPolicy,
+    VaultLocalPluginPolicyRevocation,
 };
 use crate::error::CoreError;
 use crate::events::CoreEvent;
@@ -39,6 +39,17 @@ const FILE_HANDLER_PLUGIN_PREFIX: &str = "plugin:";
 
 /// `config.nom` module section storing local non-synced file handling overrides per extension (`STRAT-CONFIG 0.8.0`).
 const FILE_HANDLING_CONFIG_SECTION: &str = "file-handling";
+
+/// Ordered `sync` module configuration keys persisted for vault-local `WebDAV` sync settings.
+const WEBDAV_SYNC_CONFIG_KEYS: &[&str] = &[
+    "webdav_allow_insecure_local_http",
+    "webdav_base_path",
+    "webdav_enabled",
+    "webdav_sync_interval_seconds",
+    "webdav_sync_mode",
+    "webdav_url",
+    "webdav_username",
+];
 
 /// Encapsulates persisted `config.nom` state, plugin config mediation, and `file-handling` overrides.
 pub(crate) struct ConfigService {
@@ -179,6 +190,17 @@ impl ConfigService {
         self.store.document().editor_format_options()
     }
 
+    /// Emits [`CoreEvent::ConfigChanged`] covering all vault-local `WebDAV` sync settings keys.
+    pub(crate) fn emit_webdav_sync_config_changed(sink: &mut EventLogSink<'_>) {
+        sink.emit(CoreEvent::ConfigChanged {
+            keys: WEBDAV_SYNC_CONFIG_KEYS
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect(),
+            scope: ConfigScope::Module("sync".to_owned()),
+        });
+    }
+
     /// Reads one typed configuration option from `scope`.
     ///
     /// # Errors
@@ -190,7 +212,7 @@ impl ConfigService {
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreError> {
         scope.validate()?;
-        if !is_valid_identifier(key) {
+        if !is_valid_option_key_for_scope(scope, key) {
             return Err(CoreError::ConfigInvalidKey);
         }
         Ok(self.store.document().get(scope, key).cloned())
@@ -222,7 +244,9 @@ impl ConfigService {
             known_extensions.insert((*extension).to_owned());
         }
         for extension in plugins.active_file_handler_extensions() {
-            known_extensions.insert(extension);
+            if stratomicon_plugin::extension_to_config_key(&extension).is_some() {
+                known_extensions.insert(extension);
+            }
         }
 
         let configured_section = self
@@ -246,7 +270,8 @@ impl ConfigService {
         self.store.mcp_enabled_gate()
     }
 
-    /// Persists resolved plugin policies to `config.nom` and emits [`CoreEvent::ConfigChanged`].
+    /// Persists resolved plugin policies to `config.nom` (optionally revoking a conflicting
+    /// `vault_local` grant) and emits [`CoreEvent::ConfigChanged`].
     ///
     /// # Errors
     ///
@@ -256,21 +281,76 @@ impl ConfigService {
         allow_external: bool,
         wasm_enabled: bool,
         next_policies: &BTreeMap<String, StoredPluginPolicy>,
+        vault_local_revocation: Option<VaultLocalPluginPolicyRevocation<'_>>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<(), CoreError> {
-        self.store
-            .set_plugin_policies_quiet(allow_external, wasm_enabled, next_policies)?;
-        sink.emit(CoreEvent::ConfigChanged {
-            keys: vec![
-                "allow_external".to_owned(),
-                "approved_external_wasm".to_owned(),
-                "approved_host_permissions".to_owned(),
-                "disabled".to_owned(),
-                "wasm_enabled".to_owned(),
-            ],
-            scope: ConfigScope::Module("plugins".to_owned()),
-        });
-        Ok(())
+        let previous_document = self.store.document().clone();
+        let previous_policies = self.store.read_effective_plugin_policies();
+        let persist_result = self.store.set_plugin_policies_quiet(
+            allow_external,
+            wasm_enabled,
+            next_policies,
+            vault_local_revocation,
+        );
+        if persist_result.is_ok()
+            || self.store.document() != &previous_document
+            || self.store.read_effective_plugin_policies() != previous_policies
+        {
+            sink.emit(CoreEvent::ConfigChanged {
+                keys: vec![
+                    "allow_external".to_owned(),
+                    "approved_external_wasm".to_owned(),
+                    "approved_host_permissions".to_owned(),
+                    "disabled".to_owned(),
+                    "wasm_enabled".to_owned(),
+                ],
+                scope: ConfigScope::Module("plugins".to_owned()),
+            });
+        }
+        persist_result
+    }
+
+    /// Atomically persists non-secret `WebDAV` sync settings into the active vault's `vault_local`
+    /// `config.nom` without emitting [`CoreEvent::ConfigChanged`] yet so callers can commit or roll
+    /// back sibling runtime credentials before publishing events.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or atomic persistence fails.
+    pub(crate) fn persist_webdav_sync_config_quiet(
+        &mut self,
+        config: &WebDavConfig,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let scope = ConfigScope::Module("sync".to_owned());
+        let interval_i64 = i64::try_from(config.sync_interval_seconds).unwrap_or(300);
+        let entries = [
+            (
+                "webdav_allow_insecure_local_http",
+                ConfigValue::Bool(config.allow_insecure_local_http),
+            ),
+            (
+                "webdav_base_path",
+                ConfigValue::String(config.base_path.clone()),
+            ),
+            ("webdav_enabled", ConfigValue::Bool(config.enabled)),
+            (
+                "webdav_sync_interval_seconds",
+                ConfigValue::Integer(interval_i64),
+            ),
+            (
+                "webdav_sync_mode",
+                ConfigValue::String(config.sync_mode.as_str().to_owned()),
+            ),
+            (
+                "webdav_url",
+                ConfigValue::String(config.endpoint_url.clone()),
+            ),
+            (
+                "webdav_username",
+                ConfigValue::String(config.username.clone().unwrap_or_default()),
+            ),
+        ];
+        self.store.set_vault_local_options_batch(&scope, &entries)
     }
 
     /// Reads one configuration option on behalf of `plugin_id` enforcing `config:read` and scope rules.
@@ -320,7 +400,11 @@ impl ConfigService {
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
-        let _ = self.store.remove_option(scope, key)?;
+        if self.targets_vault_local(scope, key) {
+            let _ = self.store.remove_vault_local_option(scope, key)?;
+        } else {
+            let _ = self.store.remove_option(scope, key)?;
+        }
         Ok(self.store.document().get_section(scope))
     }
 
@@ -340,9 +424,13 @@ impl ConfigService {
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
-        let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
-        self.store
-            .set_option_with_quota_quiet(scope, key, value, enforce_external_quota)?;
+        if self.targets_vault_local(scope, key) {
+            let _ = self.store.set_vault_local_option(scope, key, value)?;
+        } else {
+            let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
+            self.store
+                .set_option_with_quota_quiet(scope, key, value, enforce_external_quota)?;
+        }
         Ok(self.store.document().get_section(scope))
     }
 
@@ -373,14 +461,7 @@ impl ConfigService {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
-            && key == "restore_workspace_state";
-        let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
-            && self.store.vault_local_id().is_some();
-        let is_vault_local_webdav = matches!(scope, ConfigScope::Module(name) if name == "sync")
-            && key.starts_with("webdav_")
-            && self.store.vault_local_id().is_some();
-        if is_vault_local_restore || is_vault_local_history || is_vault_local_webdav {
+        if self.targets_vault_local(scope, key) {
             self.store.remove_vault_local_option(scope, key)
         } else {
             self.store.remove_option(scope, key)
@@ -471,14 +552,7 @@ impl ConfigService {
         key: &str,
         value: ConfigValue,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
-            && key == "restore_workspace_state";
-        let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
-            && self.store.vault_local_id().is_some();
-        let is_vault_local_webdav = matches!(scope, ConfigScope::Module(name) if name == "sync")
-            && key.starts_with("webdav_")
-            && self.store.vault_local_id().is_some();
-        if is_vault_local_restore || is_vault_local_history || is_vault_local_webdav {
+        if self.targets_vault_local(scope, key) {
             self.store.set_vault_local_option(scope, key, value)
         } else {
             self.store.set_option(scope, key, value)
@@ -515,58 +589,22 @@ impl ConfigService {
         self.store.vault_local_id()
     }
 
-    /// Atomically persists non-secret `WebDAV` sync settings into the active vault's `vault_local`
-    /// `config.nom` and emits [`CoreEvent::ConfigChanged`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when validation or atomic persistence fails.
-    pub(crate) fn persist_webdav_sync_config(
-        &mut self,
-        config: &WebDavConfig,
-        sink: &mut EventLogSink<'_>,
-    ) -> Result<ConfigSnapshot, CoreError> {
-        let scope = ConfigScope::Module("sync".to_owned());
-        let interval_i64 = i64::try_from(config.sync_interval_seconds).unwrap_or(300);
-        let entries = [
-            (
-                "webdav_allow_insecure_local_http",
-                ConfigValue::Bool(config.allow_insecure_local_http),
-            ),
-            (
-                "webdav_base_path",
-                ConfigValue::String(config.base_path.clone()),
-            ),
-            ("webdav_enabled", ConfigValue::Bool(config.enabled)),
-            (
-                "webdav_sync_interval_seconds",
-                ConfigValue::Integer(interval_i64),
-            ),
-            (
-                "webdav_sync_mode",
-                ConfigValue::String(config.sync_mode.as_str().to_owned()),
-            ),
-            (
-                "webdav_url",
-                ConfigValue::String(config.endpoint_url.clone()),
-            ),
-            (
-                "webdav_username",
-                ConfigValue::String(config.username.clone().unwrap_or_default()),
-            ),
-        ];
-        let snapshot = self.store.set_vault_local_options_batch(&scope, &entries)?;
-        sink.emit(CoreEvent::ConfigChanged {
-            keys: entries.iter().map(|(key, _)| (*key).to_owned()).collect(),
-            scope,
-        });
-        Ok(snapshot)
-    }
-
     /// Resolves effective vault-local `WebDAV` synchronization settings (never containing secrets).
     #[must_use]
     pub(crate) fn webdav_sync_config(&self) -> WebDavConfig {
         self.store.document().webdav_sync_config()
+    }
+
+    /// Returns true when `(scope, key)` targets per-vault `vault_local` `config.nom` storage.
+    fn targets_vault_local(&self, scope: &ConfigScope, key: &str) -> bool {
+        let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
+            && key == "restore_workspace_state";
+        let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
+            && self.store.vault_local_id().is_some();
+        let is_vault_local_webdav = matches!(scope, ConfigScope::Module(name) if name == "sync")
+            && key.starts_with("webdav_")
+            && self.store.vault_local_id().is_some();
+        is_vault_local_restore || is_vault_local_history || is_vault_local_webdav
     }
 }
 
@@ -713,5 +751,43 @@ fn validate_file_handler_selection(
         Ok(Some(format!("{FILE_HANDLER_PLUGIN_PREFIX}{plugin_id}")))
     } else {
         Err(CoreError::InvalidFileHandlerSelection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_option_accepts_base62_vault_id_under_vaults_scope_and_rejects_elsewhere() {
+        let mut service = ConfigService::new();
+        let raw_config = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-05T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    vaults 3xN9rT 2026-12-05T12:00:00Z {\n",
+            "        active_id 8pQr2mK4nV\n",
+            "        vault 8pQr2mK4nV {\n",
+            "            path \"/tmp/sample-vault\"\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let _ = service.save_raw_nom(raw_config).expect("load config");
+        let vaults_scope = ConfigScope::module("vaults").expect("vaults scope");
+        let value = service
+            .get_option(&vaults_scope, "8pQr2mK4nV")
+            .expect("vaults scope must accept mixed-case Base62 vault IDs");
+        assert_eq!(
+            value,
+            Some(ConfigValue::String("/tmp/sample-vault".to_owned()))
+        );
+
+        let global_scope = ConfigScope::module("global").expect("global scope");
+        assert!(matches!(
+            service.get_option(&global_scope, "8pQr2mK4nV"),
+            Err(CoreError::ConfigInvalidKey)
+        ));
     }
 }

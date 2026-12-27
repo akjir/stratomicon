@@ -321,7 +321,7 @@ impl QueryFilterDto {
     ///
     /// Returns [`CoreError::InvalidQuery`] when logical nesting exceeds [`MAX_QUERY_FILTER_DEPTH`].
     pub fn try_into_core(self) -> Result<QueryFilter, CoreError> {
-        self.try_into_core_bounded(0)
+        self.try_into_core_bounded(1)
     }
 
     /// Recursively converts wire filter nodes with an explicit nesting depth guard.
@@ -716,5 +716,44 @@ mod tests {
             deep_dto.try_into_core(),
             Err(CoreError::InvalidQuery { .. })
         ));
+    }
+
+    #[test]
+    fn query_filter_dto_rejects_exact_max_query_filter_depth_overflow_matching_core() {
+        // 7 Not wrappers around a leaf = depth 8 (exact MAX_QUERY_FILTER_DEPTH) must succeed.
+        let mut at_limit = QueryFilterDto::EntityType {
+            directive: "document".to_owned(),
+        };
+        for _ in 0..(MAX_QUERY_FILTER_DEPTH - 1) {
+            at_limit = QueryFilterDto::Not {
+                filter: Box::new(at_limit),
+            };
+        }
+        let at_limit_dto = VaultQueryDto {
+            filter: Some(at_limit),
+            ..VaultQueryDto::default()
+        };
+        assert!(
+            at_limit_dto.try_into_core().is_ok(),
+            "depth MAX_QUERY_FILTER_DEPTH (7 Not wrappers around leaf) must succeed"
+        );
+
+        // 8 Not wrappers around a leaf = depth 9 (exceeds MAX_QUERY_FILTER_DEPTH) must fail.
+        let mut deep = QueryFilterDto::EntityType {
+            directive: "document".to_owned(),
+        };
+        for _ in 0..MAX_QUERY_FILTER_DEPTH {
+            deep = QueryFilterDto::Not {
+                filter: Box::new(deep),
+            };
+        }
+        let query_dto = VaultQueryDto {
+            filter: Some(deep),
+            ..VaultQueryDto::default()
+        };
+        assert!(
+            matches!(query_dto.try_into_core(), Err(CoreError::InvalidQuery { .. })),
+            "8 Not wrappers around a leaf (depth 9) must be rejected by QueryFilterDto::try_into_core to match core validate_query"
+        );
     }
 }

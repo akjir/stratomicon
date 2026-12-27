@@ -4,7 +4,9 @@
 //! Bounded archive entry collection and atomic `.zip` / `.tar.gz` orchestration
 //! for `context.systemFs.compressEntries` (`system_fs:write`).
 
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -14,13 +16,27 @@ use super::archive_tar;
 use super::archive_zip;
 use super::dto::SystemFsEntryDto;
 use super::shared::{
-    build_system_fs_entry, check_not_cancelled, map_io_error, path_exists_no_follow,
-    validate_system_path, CollectedArchiveEntry, CollectedEntryKind, MapSystemFsIo,
-    MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_INPUT_BYTES, MAX_BATCH_PATHS,
+    build_system_fs_entry, check_not_cancelled, generate_temp_entropy_token, map_io_error,
+    open_verified_directory, path_exists_no_follow, validate_single_segment, validate_system_path,
+    CollectedArchiveEntry, CollectedEntryKind, MapSystemFsIo, MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_INPUT_BYTES, MAX_BATCH_PATHS,
 };
+
+/// Maximum atomic temporary archive allocation attempts before returning a conflict error.
+const MAX_TEMP_ARCHIVE_ATTEMPTS: usize = 64;
 
 /// Monotonic counter keeping sibling temporary archive filenames unique across threads.
 static TEMP_ARCHIVE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Mutable traversal state bounded by entry count, uncompressed bytes, and duplicate name tracking.
+struct ArchiveCollectionState<'a> {
+    cancel_flag: &'a AtomicBool,
+    collected: Vec<CollectedArchiveEntry>,
+    max_entries: usize,
+    seen_archive_names: BTreeSet<String>,
+    stack: Vec<(PathBuf, String)>,
+    total_bytes: u64,
+}
 
 /// Supported archive output formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +63,11 @@ pub(super) fn compress_entries(
         return Err(IpcError::SystemFsInvalidPath);
     }
     let target_path = validate_system_path(target_archive_path)?;
+    let target_file_name = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(IpcError::SystemFsInvalidPath)?;
+    let _ = validate_single_segment(target_file_name)?;
     if path_exists_no_follow(&target_path) {
         return Err(IpcError::SystemFsConflict);
     }
@@ -57,13 +78,11 @@ pub(super) fn compress_entries(
     let format = resolve_archive_format(&target_path, raw_format)?;
     let entries = collect_archive_entries(source_paths, cancel_flag)?;
 
-    let temporary_path = allocate_temp_archive_path(parent_directory);
+    let (temporary_path, temporary_file) = create_temp_archive_file(parent_directory)?;
     let write_result = match format {
-        ArchiveFormat::Zip => {
-            archive_zip::write_zip_archive(&temporary_path, &entries, cancel_flag)
-        }
+        ArchiveFormat::Zip => archive_zip::write_zip_archive(temporary_file, &entries, cancel_flag),
         ArchiveFormat::TarGz => {
-            archive_tar::write_tar_gz_archive(&temporary_path, &entries, cancel_flag)
+            archive_tar::write_tar_gz_archive(temporary_file, &entries, cancel_flag)
         }
     };
 
@@ -82,11 +101,17 @@ pub(super) fn compress_entries(
     build_system_fs_entry(&target_path, false)
 }
 
-/// Allocates a unique hidden temporary filename inside `parent_directory` for atomic archive writes.
-fn allocate_temp_archive_path(parent_directory: &Path) -> PathBuf {
-    let sequence = TEMP_ARCHIVE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let process_id = std::process::id();
-    parent_directory.join(format!(".stratomicon-archive-{process_id}-{sequence}.tmp"))
+/// Normalizes an archive entry path for collision detection (case-folded on Windows).
+fn archive_collision_key(archive_name: &str) -> String {
+    let trimmed = archive_name.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
 }
 
 /// Collects regular files, directories, and symlink records iteratively without following symlinks.
@@ -94,43 +119,80 @@ fn collect_archive_entries(
     source_paths: &[String],
     cancel_flag: &AtomicBool,
 ) -> Result<Vec<CollectedArchiveEntry>, IpcError> {
-    let mut stack: Vec<(PathBuf, String)> = Vec::with_capacity(source_paths.len());
-    for raw_source in source_paths.iter().rev() {
+    collect_archive_entries_with_limit(source_paths, cancel_flag, MAX_ARCHIVE_ENTRIES)
+}
+
+/// Collects regular files, directories, and symlink records up to `max_entries` without following symlinks.
+fn collect_archive_entries_with_limit(
+    source_paths: &[String],
+    cancel_flag: &AtomicBool,
+    max_entries: usize,
+) -> Result<Vec<CollectedArchiveEntry>, IpcError> {
+    if source_paths.len() > max_entries {
+        return Err(IpcError::SystemFsOperationFailed);
+    }
+    let mut seen_archive_names = BTreeSet::new();
+    let mut root_items: Vec<(PathBuf, String)> = Vec::with_capacity(source_paths.len());
+    for raw_source in source_paths {
+        check_not_cancelled(cancel_flag)?;
         let path = validate_system_path(raw_source)?;
         let base_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(IpcError::SystemFsInvalidPath)?
             .to_owned();
-        stack.push((path, base_name));
+        if !seen_archive_names.insert(archive_collision_key(&base_name)) {
+            return Err(IpcError::SystemFsConflict);
+        }
+        root_items.push((path, base_name));
     }
 
-    let mut collected = Vec::new();
-    let mut total_bytes = 0_u64;
+    let mut state = ArchiveCollectionState {
+        cancel_flag,
+        collected: Vec::new(),
+        max_entries,
+        seen_archive_names,
+        stack: root_items.into_iter().rev().collect(),
+        total_bytes: 0,
+    };
 
-    while let Some((current_path, archive_name)) = stack.pop() {
-        check_not_cancelled(cancel_flag)?;
-        if collected.len() >= MAX_ARCHIVE_ENTRIES {
+    while let Some((current_path, archive_name)) = state.stack.pop() {
+        check_not_cancelled(state.cancel_flag)?;
+        if state.collected.len() >= state.max_entries {
             return Err(IpcError::SystemFsOperationFailed);
         }
-        process_archive_node(
-            &current_path,
-            archive_name,
-            &mut stack,
-            &mut collected,
-            &mut total_bytes,
-        )?;
+        process_archive_node(&current_path, archive_name, &mut state)?;
     }
-    Ok(collected)
+    Ok(state.collected)
 }
 
-/// Inspects one filesystem node without following symlinks and appends it to `collected` or `stack`.
+/// Atomically creates a new unpredictable hidden sibling temporary archive file via `create_new(true)`.
+fn create_temp_archive_file(parent_directory: &Path) -> Result<(PathBuf, File), IpcError> {
+    let process_id = std::process::id();
+    for _ in 0..MAX_TEMP_ARCHIVE_ATTEMPTS {
+        let sequence = TEMP_ARCHIVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let entropy = generate_temp_entropy_token(sequence);
+        let candidate = parent_directory.join(format!(
+            ".stratomicon-archive-{process_id}-{entropy:016x}-{sequence}.tmp"
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(io_error) if io_error.kind() == ErrorKind::AlreadyExists => {}
+            Err(io_error) => return Err(map_io_error(&io_error)),
+        }
+    }
+    Err(IpcError::SystemFsConflict)
+}
+
+/// Inspects one filesystem node without following symlinks and appends it to `state`.
 fn process_archive_node(
     current_path: &Path,
     archive_name: String,
-    stack: &mut Vec<(PathBuf, String)>,
-    collected: &mut Vec<CollectedArchiveEntry>,
-    total_bytes: &mut u64,
+    state: &mut ArchiveCollectionState<'_>,
 ) -> Result<(), IpcError> {
     let metadata = fs::symlink_metadata(current_path).map_sysfs_io()?;
     let file_type = metadata.file_type();
@@ -139,7 +201,7 @@ fn process_archive_node(
             .map_sysfs_io()?
             .to_string_lossy()
             .into_owned();
-        collected.push(CollectedArchiveEntry {
+        state.collected.push(CollectedArchiveEntry {
             archive_name,
             kind: CollectedEntryKind::Symlink { target_text },
         });
@@ -147,13 +209,14 @@ fn process_archive_node(
     }
     if file_type.is_file() {
         let size_bytes = metadata.len();
-        *total_bytes = total_bytes
+        state.total_bytes = state
+            .total_bytes
             .checked_add(size_bytes)
             .ok_or(IpcError::SystemFsOperationFailed)?;
-        if *total_bytes > MAX_ARCHIVE_INPUT_BYTES {
+        if state.total_bytes > MAX_ARCHIVE_INPUT_BYTES {
             return Err(IpcError::SystemFsOperationFailed);
         }
-        collected.push(CollectedArchiveEntry {
+        state.collected.push(CollectedArchiveEntry {
             archive_name,
             kind: CollectedEntryKind::File {
                 size_bytes,
@@ -164,30 +227,53 @@ fn process_archive_node(
     }
     if file_type.is_dir() {
         let directory_name = format!("{archive_name}/");
-        collected.push(CollectedArchiveEntry {
+        state.collected.push(CollectedArchiveEntry {
             archive_name: directory_name,
             kind: CollectedEntryKind::Directory,
         });
-        push_directory_archive_children(current_path, &archive_name, stack)?;
+        push_directory_archive_children(current_path, &archive_name, state)?;
     }
     Ok(())
 }
 
-/// Pushes sorted immediate children of `directory` onto the iterative archival stack.
+/// Pushes sorted immediate children of `directory` onto the iterative archival stack while
+/// enforcing cancellation, entry-cap budget, verified directory identity, and archive collisions.
 fn push_directory_archive_children(
     directory: &Path,
     archive_prefix: &str,
-    stack: &mut Vec<(PathBuf, String)>,
+    state: &mut ArchiveCollectionState<'_>,
 ) -> Result<(), IpcError> {
-    let read_dir = fs::read_dir(directory).map_sysfs_io()?;
+    check_not_cancelled(state.cancel_flag)?;
+    let remaining_budget = state
+        .max_entries
+        .saturating_sub(state.collected.len())
+        .saturating_sub(state.stack.len());
+    let verified_directory = open_verified_directory(directory)?;
+    let read_dir = verified_directory.read_dir()?;
     let mut children = Vec::new();
     for item_result in read_dir {
+        check_not_cancelled(state.cancel_flag)?;
+        verified_directory.verify_path_unchanged()?;
+        if children.len() >= remaining_budget {
+            return Err(IpcError::SystemFsOperationFailed);
+        }
         let item = item_result.map_sysfs_io()?;
-        let child_name = item.file_name().to_string_lossy().into_owned();
-        children.push((item.path(), format!("{archive_prefix}/{child_name}")));
+        let file_name = item.file_name();
+        let child_name = file_name.to_string_lossy().into_owned();
+        let child_archive_name = format!("{archive_prefix}/{child_name}");
+        if !state
+            .seen_archive_names
+            .insert(archive_collision_key(&child_archive_name))
+        {
+            return Err(IpcError::SystemFsConflict);
+        }
+        children.push((
+            verified_directory.child_logical_path(&file_name),
+            child_archive_name,
+        ));
     }
     children.sort_unstable_by(|left, right| right.1.cmp(&left.1));
-    stack.extend(children);
+    state.stack.extend(children);
     Ok(())
 }
 
@@ -213,5 +299,246 @@ fn resolve_archive_format(
         Ok(ArchiveFormat::TarGz)
     } else {
         Ok(ArchiveFormat::Zip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static ARCHIVE_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_archive_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = ARCHIVE_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "stratomicon-archive-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    #[test]
+    fn compress_entries_rejects_duplicate_basenames_for_zip_and_tar_gz() {
+        let root = unique_archive_temp_dir("dup-basenames");
+        let directory_a = root.join("a");
+        let directory_b = root.join("b");
+        fs::create_dir_all(&directory_a).expect("create a");
+        fs::create_dir_all(&directory_b).expect("create b");
+
+        let file_a = directory_a.join("notes.txt");
+        let file_b = directory_b.join("notes.txt");
+        fs::write(&file_a, "from-a").expect("write a/notes.txt");
+        fs::write(&file_b, "from-b").expect("write b/notes.txt");
+
+        let cancel = AtomicBool::new(false);
+        let zip_target = root.join("dup.zip");
+        let zip_result = compress_entries(
+            &[
+                file_a.to_string_lossy().into_owned(),
+                file_b.to_string_lossy().into_owned(),
+            ],
+            zip_target.to_str().expect("utf8 zip"),
+            Some("zip"),
+            &cancel,
+        );
+        assert!(
+            matches!(zip_result, Err(IpcError::SystemFsConflict)),
+            "duplicate basenames in zip must fail with SystemFsConflict, got: {zip_result:?}"
+        );
+        assert!(
+            !path_exists_no_follow(&zip_target),
+            "failed zip must not create output archive"
+        );
+
+        let tar_target = root.join("dup.tar.gz");
+        let tar_result = compress_entries(
+            &[
+                file_a.to_string_lossy().into_owned(),
+                file_b.to_string_lossy().into_owned(),
+            ],
+            tar_target.to_str().expect("utf8 tar.gz"),
+            Some("tar.gz"),
+            &cancel,
+        );
+        assert!(
+            matches!(tar_result, Err(IpcError::SystemFsConflict)),
+            "duplicate basenames in tar.gz must fail with SystemFsConflict, got: {tar_result:?}"
+        );
+        assert!(
+            !path_exists_no_follow(&tar_target),
+            "failed tar.gz must not create output archive"
+        );
+
+        let same_path_result = compress_entries(
+            &[
+                file_a.to_string_lossy().into_owned(),
+                file_a.to_string_lossy().into_owned(),
+            ],
+            zip_target.to_str().expect("utf8 zip"),
+            Some("zip"),
+            &cancel,
+        );
+        assert!(
+            matches!(same_path_result, Err(IpcError::SystemFsConflict)),
+            "repeated source path must fail with SystemFsConflict"
+        );
+
+        let item_dir = directory_a.join("shared");
+        let item_file = directory_b.join("shared");
+        fs::create_dir_all(&item_dir).expect("create colliding dir");
+        fs::write(&item_file, "file").expect("create colliding file");
+        let dir_file_collision = compress_entries(
+            &[
+                item_dir.to_string_lossy().into_owned(),
+                item_file.to_string_lossy().into_owned(),
+            ],
+            zip_target.to_str().expect("utf8 zip"),
+            Some("zip"),
+            &cancel,
+        );
+        assert!(
+            matches!(dir_file_collision, Err(IpcError::SystemFsConflict)),
+            "directory and file sharing root basename must fail with SystemFsConflict"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_archive_entries_enforces_directory_entry_cap_and_cancellation() {
+        let root = unique_archive_temp_dir("bounded-dir");
+        let source_dir = root.join("folder");
+        fs::create_dir_all(&source_dir).expect("create folder");
+        for index in 0..4_usize {
+            fs::write(source_dir.join(format!("file-{index}.txt")), "payload")
+                .expect("write fixture file");
+        }
+
+        let cancel = AtomicBool::new(false);
+        let source_arg = vec![source_dir.to_string_lossy().into_owned()];
+
+        let exact_fit = collect_archive_entries_with_limit(&source_arg, &cancel, 5)
+            .expect("1 directory + 4 files fits exact limit of 5");
+        assert_eq!(exact_fit.len(), 5);
+
+        fs::write(source_dir.join("file-4.txt"), "overflow").expect("write 5th file");
+        let overflow = collect_archive_entries_with_limit(&source_arg, &cancel, 5);
+        assert!(
+            matches!(overflow, Err(IpcError::SystemFsOperationFailed)),
+            "1 directory + 5 files must fail immediately against limit 5"
+        );
+
+        let cancelled = AtomicBool::new(true);
+        let mut state = ArchiveCollectionState {
+            cancel_flag: &cancelled,
+            collected: Vec::new(),
+            max_entries: 10,
+            seen_archive_names: BTreeSet::new(),
+            stack: Vec::new(),
+            total_bytes: 0,
+        };
+        let cancel_result = push_directory_archive_children(&source_dir, "folder", &mut state);
+        assert!(
+            matches!(cancel_result, Err(IpcError::SystemFsJobCancelled)),
+            "push_directory_archive_children must honor cancel_flag"
+        );
+        assert!(
+            state.stack.is_empty(),
+            "cancelled directory scan must not enqueue children"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_entries_must_not_delete_or_fail_on_colliding_temp_archive_name() {
+        let root = unique_archive_temp_dir("temp-collision");
+        let source = root.join("note.txt");
+        fs::write(&source, "hello").expect("write source");
+
+        let process_id = std::process::id();
+        let start = TEMP_ARCHIVE_COUNTER.load(Ordering::Relaxed);
+        let mut planted = Vec::new();
+        for sequence in start..start + 16 {
+            let pre_existing =
+                root.join(format!(".stratomicon-archive-{process_id}-{sequence}.tmp"));
+            fs::write(&pre_existing, "precious-existing").expect("plant colliding file");
+            planted.push(pre_existing);
+        }
+
+        let target = root.join("out.zip");
+        let cancel = AtomicBool::new(false);
+        let result = compress_entries(
+            &[source.to_string_lossy().into_owned()],
+            target.to_str().expect("utf8 target"),
+            Some("zip"),
+            &cancel,
+        );
+        assert!(
+            result.is_ok(),
+            "compress_entries must allocate a non-colliding temp file: {result:?}"
+        );
+        let tar_target = root.join("out.tar.gz");
+        let tar_result = compress_entries(
+            &[source.to_string_lossy().into_owned()],
+            tar_target.to_str().expect("utf8 tar target"),
+            Some("tar.gz"),
+            &cancel,
+        );
+        assert!(
+            tar_result.is_ok(),
+            "tar.gz compress_entries must also allocate a non-colliding temp file: {tar_result:?}"
+        );
+        assert!(
+            planted.iter().all(|path| path.is_file()),
+            "compress_entries must never delete a pre-existing file it did not create"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_entries_rejects_invalid_target_archive_filename_segment_up_front() {
+        let root = unique_archive_temp_dir("invalid-target-segment");
+        let source = root.join("note.txt");
+        fs::write(&source, "hello").expect("write source");
+
+        let oversized_name = format!("{}.zip", "a".repeat(260));
+        let oversized_target = root.join(oversized_name);
+        let cancel = AtomicBool::new(false);
+        let result = compress_entries(
+            &[source.to_string_lossy().into_owned()],
+            oversized_target.to_str().expect("utf8 target"),
+            Some("zip"),
+            &cancel,
+        );
+        assert!(
+            matches!(result, Err(IpcError::SystemFsInvalidPath)),
+            "oversized target filename must fail up-front with SystemFsInvalidPath, got: {result:?}"
+        );
+
+        #[cfg(windows)]
+        for forbidden_name in ["CON", "out.zip ", "out.zip:ads"] {
+            let forbidden_target = root.join(forbidden_name);
+            let forbidden_result = compress_entries(
+                &[source.to_string_lossy().into_owned()],
+                forbidden_target.to_str().expect("utf8 target"),
+                Some("zip"),
+                &cancel,
+            );
+            assert!(
+                matches!(forbidden_result, Err(IpcError::SystemFsInvalidPath)),
+                "forbidden Windows archive name `{forbidden_name}` must fail with SystemFsInvalidPath, got: {forbidden_result:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

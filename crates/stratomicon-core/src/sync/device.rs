@@ -7,7 +7,8 @@
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
-use std::io::Error as IoError;
+use std::fs;
+use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use stratomicon_library::nom_base::FileNode;
@@ -18,17 +19,18 @@ use crate::clock::SimulatedClock;
 use crate::config::{ConfigScope, ConfigValue};
 use crate::error::CoreError;
 use crate::events::{ExternalFileReconcileOutcome, MutationSource};
-use crate::fs_util::write_bytes_atomically;
+use crate::fs_util::{is_symlink_or_reparse_point, write_bytes_atomically};
 use crate::nom::{
     AppendBlockRequest, ArgumentToken, BlockMoveTarget, BlockUpdatePatch, CreateEntityRequest,
     DeleteBlockRequest, EntityDetail, EntityMutationResult, EntitySummary, IndexStats,
     MoveBlockRequest, NewBlockInput, SetEntityFieldRequest, UpdateBlockRequest,
 };
-use crate::storage::index::EntityFilter;
+use crate::runtime::RelativeVaultPath;
+use crate::storage::files::ensure_contained_target_parent;
 use crate::sync::conflict::{SyncConflictReport, SyncStatusSnapshot};
 use crate::sync::engine::{SyncCycleSummary, SyncEngine, SyncEngineConfig};
 use crate::sync::error::SyncError;
-use crate::sync::remote::{validate_remote_path, RemoteError};
+use crate::sync::remote::RemoteError;
 use crate::sync::simulated_remote::SimulatedDeviceRemote;
 
 /// Configuration for registering one simulated device inside [`crate::SyncSimulator`].
@@ -110,6 +112,8 @@ pub enum SimulatorError {
     DeviceAlreadyExists(String),
     /// Requested device identifier is not registered in the simulator.
     DeviceNotFound(String),
+    /// Caller supplied a malformed, traversal-bearing, or unsafe device identifier.
+    InvalidDeviceId(String),
     /// Filesystem setup or staging I/O failed.
     Io(IoError),
     /// Remote [`crate::SyncRemote`] transport operation failed (offline, CAS, injected fault, etc.).
@@ -128,6 +132,12 @@ impl Display for SimulatorError {
             Self::DeviceNotFound(device_id) => {
                 write!(formatter, "simulated device '{device_id}' was not found")
             }
+            Self::InvalidDeviceId(device_id) => {
+                write!(
+                    formatter,
+                    "invalid simulated device identifier '{device_id}'"
+                )
+            }
             Self::Io(error) => write!(formatter, "simulator I/O error: {error}"),
             Self::Remote(error) => write!(formatter, "remote error: {error}"),
             Self::Sync(error) => write!(formatter, "sync error: {error}"),
@@ -142,7 +152,9 @@ impl Error for SimulatorError {
             Self::Io(error) => Some(error),
             Self::Remote(error) => Some(error),
             Self::Sync(error) => Some(error),
-            Self::DeviceAlreadyExists(_) | Self::DeviceNotFound(_) => None,
+            Self::DeviceAlreadyExists(_) | Self::DeviceNotFound(_) | Self::InvalidDeviceId(_) => {
+                None
+            }
         }
     }
 }
@@ -328,7 +340,7 @@ impl SimulatedDevice {
     ///
     /// Returns [`CoreError`] when the index query fails.
     pub fn list_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
-        self.core.list_entities(&EntityFilter::default())
+        self.core.list_all_entities()
     }
 
     /// Lists all unresolved sync conflict reports persisted in `.stratomicon/sync/conflicts.json`.
@@ -515,19 +527,30 @@ impl SimulatedDevice {
         relative_path: &str,
         bytes: &[u8],
     ) -> Result<ExternalFileReconcileOutcome, SimulatorError> {
-        let normalized = validate_remote_path(relative_path)?;
-        let target_path = join_validated_vault_path(&self.vault_dir, &normalized);
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let canonical_vault_root = fs::canonicalize(&self.vault_dir)?;
+        ensure_contained_target_parent(&canonical_vault_root, &self.vault_dir, validated.as_str())?;
+        let target_path = join_validated_vault_path(&self.vault_dir, validated.as_str());
+        match fs::symlink_metadata(&target_path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                    return Err(SimulatorError::Core(CoreError::InvalidRelativeVaultPath));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(SimulatorError::Io(error)),
+        }
         write_bytes_atomically(
             &target_path,
             ".stratomicon-sync-",
             ".tmp",
             bytes,
-            true,
+            false,
             CoreError::InvalidRelativeVaultPath,
         )?;
         Ok(self
             .core
-            .reconcile_external_file_change(&normalized, MutationSource::Sync)?)
+            .reconcile_external_file_change(validated.as_str(), MutationSource::Sync)?)
     }
 }
 
@@ -538,4 +561,105 @@ fn join_validated_vault_path(vault_dir: &Path, normalized_relative_path: &str) -
         joined.push(segment);
     }
     joined
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::process;
+
+    use stratomicon_library::NomUtcTimestamp;
+
+    use crate::sync::simulator::SyncSimulator;
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn write_raw_vault_file_and_reconcile_rejects_symlinked_parent_without_escaping_vault() {
+        use std::os::unix::fs::symlink;
+
+        let base = env::temp_dir().join(format!("sim-symlink-audit-{}", process::id()));
+        let sim_root = base.join("sim");
+        let outside_dir = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let utc = NomUtcTimestamp::parse_strict("2026-06-01T10:00:00Z").expect("valid utc");
+        let mut simulator = SyncSimulator::new(&sim_root, utc).expect("create simulator");
+        let device = simulator
+            .add_device(DeviceConfig::new("vault-a"))
+            .expect("add device");
+        symlink(&outside_dir, device.vault_dir().join("linked")).expect("create dir symlink");
+
+        let result = device.write_raw_vault_file_and_reconcile("linked/pwned.nom", b"escaped");
+        assert!(result.is_err());
+        assert!(!outside_dir.join("pwned.nom").exists());
+
+        let outside_file = outside_dir.join("target.nom");
+        fs::write(&outside_file, b"original").expect("write outside target");
+        symlink(&outside_file, device.vault_dir().join("linked-file.nom"))
+            .expect("create file symlink");
+        let file_result =
+            device.write_raw_vault_file_and_reconcile("linked-file.nom", b"overwritten");
+        assert!(file_result.is_err());
+        assert_eq!(
+            fs::read(&outside_file).expect("read outside target"),
+            b"original"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_raw_vault_file_and_reconcile_does_not_overwrite_internal_config_before_erroring() {
+        let base = env::temp_dir().join(format!("sim-config-audit-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let utc = NomUtcTimestamp::parse_strict("2026-06-01T10:00:00Z").expect("valid utc");
+        let mut simulator = SyncSimulator::new(&base, utc).expect("create simulator");
+        let device = simulator
+            .add_device(DeviceConfig::new("vault-a"))
+            .expect("add device");
+        let vault_config_path = device.vault_dir().join(".stratomicon").join("config.nom");
+        assert!(!vault_config_path.exists());
+
+        let result =
+            device.write_raw_vault_file_and_reconcile(".stratomicon/config.nom", b"corrupt");
+        assert!(matches!(
+            result,
+            Err(SimulatorError::Core(CoreError::InvalidRelativeVaultPath))
+        ));
+        assert!(!vault_config_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_entities_returns_all_indexed_entities_above_max_search_results() {
+        let base = env::temp_dir().join(format!("sim-list-entities-over-200-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let utc = NomUtcTimestamp::parse_strict("2026-06-01T12:00:00Z").expect("valid utc");
+        let mut simulator = SyncSimulator::new(&base, utc).expect("create simulator");
+        let device = simulator
+            .add_device(DeviceConfig::new("vault-a"))
+            .expect("add device");
+
+        for index in 0..201 {
+            let _ = device
+                .create_entity(&CreateEntityRequest {
+                    blocks: Vec::new(),
+                    directive: "document".to_owned(),
+                    fields: Vec::new(),
+                    relative_path: Some(format!("Note-{index:03}.nom")),
+                    title: String::new(),
+                })
+                .expect("create entity");
+        }
+
+        let entities = device.list_entities().expect("list all entities");
+        assert_eq!(entities.len(), 201);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

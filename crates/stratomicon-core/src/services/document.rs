@@ -5,18 +5,28 @@
 //! validation, file dispatch, off-lock file handles ([`ResolvedVaultFileHandle`]), and routing
 //! every vault content mutation strictly through [`MutationCoordinator`].
 
+use std::fs::{self, File, Metadata};
+use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use stratomicon_library::nom_base::FileNode;
-use stratomicon_library::{encode_base64, mime_type_for_path};
-use stratomicon_plugin::{FileDispatchResult, PluginRegistry, ResolvedSyncRules};
+use stratomicon_library::{
+    encode_base64, if_none_match_matches, mime_type_for_path, parse_single_byte_range,
+    ByteRangeResult, MAX_HTTP_RANGE_CHUNK_BYTES,
+};
+use stratomicon_plugin::{
+    FileDispatchResult, PluginRegistry, ResolvedSyncRules, MAX_RAW_TEXT_FILE_BYTES,
+};
 use stratomicon_ruleset::{validate, CompiledRegistry};
 
 use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::events::{EventBus, ExternalFileReconcileOutcome};
 use crate::fs_util::{
-    hash_regular_file_bounded_revision, read_regular_file_range, stat_regular_file_etag,
+    format_weak_etag_from_metadata, hash_opened_regular_file_bounded, is_symlink_or_reparse_point,
+    open_regular_file_nofollow_checked, read_opened_regular_file_bounded,
+    read_opened_regular_file_range, OpenRegularFileOutcome,
 };
 use crate::history::{HistoryRestoreRequest, HistoryRestoreResult};
 use crate::logging::LogStore;
@@ -31,18 +41,58 @@ use crate::nom::{
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::{
-    extract_file_name, extract_folder_path, read_bounded_bytes, DeletedFolder, FileStore,
-    MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile,
+    extract_file_name, extract_folder_path, is_strictly_contained_non_hidden_path, DeletedFolder,
+    FileStore, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile,
     VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
 use crate::storage::vault::OpenVault;
 
 use super::config::{ConfigService, FILE_HANDLER_EXTERNAL};
 
+/// Maximum bounded retries when a concurrent atomic vault save swaps a regular file inode between
+/// containment walking and no-follow opening.
+const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 16;
+
+/// Result of a single-fd conditional vault file read (`304`, `416`, `206`, or `200`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConditionalFileRead {
+    /// Complete regular file payload (`200 OK`) consistent with `etag`.
+    Full {
+        /// Exact bytes read from the opened regular file descriptor.
+        body: Vec<u8>,
+        /// Weak HTTP `ETag` validator derived from the same file descriptor metadata.
+        etag: String,
+    },
+    /// Client validator matched without reading file bytes (`304 Not Modified`).
+    NotModified {
+        /// Matching weak HTTP `ETag` validator derived from the opened file descriptor metadata.
+        etag: String,
+    },
+    /// Bounded byte slice (`206 Partial Content`) consistent with `etag` and `total_size`.
+    Partial {
+        /// Slice bytes read from the opened regular file descriptor.
+        body: Vec<u8>,
+        /// Inclusive zero-based byte end offset.
+        end: u64,
+        /// Weak HTTP `ETag` validator derived from the same file descriptor metadata.
+        etag: String,
+        /// Inclusive zero-based byte start offset.
+        start: u64,
+        /// Exact total file size derived from the same file descriptor metadata.
+        total_size: u64,
+    },
+    /// Requested byte range fell outside the file size (`416 Range Not Satisfiable`).
+    RangeNotSatisfiable {
+        /// Exact total file size derived from the opened file descriptor metadata.
+        total_size: u64,
+    },
+}
+
 /// Self-contained validated handle to an existing regular vault file for off-lock reads.
 #[derive(Clone, Debug)]
 pub struct ResolvedVaultFileHandle {
     canonical_path: PathBuf,
+    canonical_root: PathBuf,
     content_type: &'static str,
     file_name: String,
     relative_path: String,
@@ -62,6 +112,7 @@ impl ResolvedVaultFileHandle {
         let canonical_path = files.resolve_contained_file(&validated)?;
         Ok(Self {
             canonical_path,
+            canonical_root: files.canonical_root().to_path_buf(),
             content_type: mime_type_for_path(validated.as_str()),
             file_name: extract_file_name(validated.as_str()),
             relative_path: validated.as_str().to_owned(),
@@ -75,19 +126,27 @@ impl ResolvedVaultFileHandle {
     }
 
     /// Computes the canonical SHA-256 [`Revision`] by streaming file bytes in `8 KiB` chunks
-    /// off-lock while enforcing [`MAX_VAULT_BINARY_BYTES`].
+    /// off-lock while re-verifying ancestor containment and enforcing [`MAX_VAULT_BINARY_BYTES`].
     ///
     /// Returns `Ok(None)` when the file was removed before hashing.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the file is symlinked, exceeds bounds, or fails I/O.
+    /// Returns [`CoreError`] when the file or any ancestor is symlinked, escapes containment,
+    /// exceeds bounds, or fails I/O.
     pub fn compute_bounded_revision(&self) -> Result<Option<Revision>, CoreError> {
-        hash_regular_file_bounded_revision(
-            &self.canonical_path,
+        let (mut file, open_metadata) = match self.open_contained_regular_file() {
+            Ok(opened) => opened,
+            Err(CoreError::FileNotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        hash_opened_regular_file_bounded(
+            &mut file,
+            &open_metadata,
             MAX_VAULT_BINARY_BYTES,
             |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
         )
+        .map(Some)
     }
 
     /// Returns the inferred static MIME content type for this vault file.
@@ -121,22 +180,103 @@ impl ResolvedVaultFileHandle {
         })
     }
 
-    /// Reads the bounded raw file bytes off-lock enforcing [`MAX_VAULT_BINARY_BYTES`].
+    /// Reads the bounded raw file bytes off-lock while re-verifying ancestor containment and
+    /// enforcing [`MAX_VAULT_BINARY_BYTES`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, exceeds bounds, or fails I/O.
+    /// Returns [`CoreError`] when the file or any ancestor is missing, symlinked, escapes
+    /// containment, exceeds bounds, or fails I/O.
     pub fn read_bounded_bytes(&self) -> Result<Vec<u8>, CoreError> {
-        read_bounded_bytes(&self.canonical_path, MAX_VAULT_BINARY_BYTES)
+        let (file, open_metadata) = self.open_contained_regular_file()?;
+        read_opened_regular_file_bounded(
+            file,
+            &open_metadata,
+            MAX_VAULT_BINARY_BYTES,
+            |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+        )
     }
 
-    /// Reads at most `length` bytes starting at `start` from this regular vault file off-lock.
+    /// Evaluates `If-None-Match`, `Range`, and full `GET` off-lock against a single opened regular
+    /// file descriptor so `ETag`, `total_size`, and body bytes always describe the same file version.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, or seeking/reading fails.
+    /// Returns [`CoreError`] when the file or any ancestor is missing, symlinked, escapes
+    /// containment, exceeds bounds on a full read, or fails I/O.
+    pub fn read_conditional(
+        &self,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<ConditionalFileRead, CoreError> {
+        let (mut file, open_metadata) = self.open_contained_regular_file()?;
+        let (etag, total_size) = format_weak_etag_from_metadata(&open_metadata);
+        if if_none_match_matches(if_none_match, &etag) {
+            return Ok(ConditionalFileRead::NotModified { etag });
+        }
+
+        if let Some(raw_range) = range_header {
+            let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+            match parse_single_byte_range(raw_range, total_size, max_chunk) {
+                ByteRangeResult::Ignore => {}
+                ByteRangeResult::Unsatisfiable => {
+                    return Ok(ConditionalFileRead::RangeNotSatisfiable { total_size });
+                }
+                ByteRangeResult::Satisfied { end, start } => {
+                    let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+                        .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES);
+                    if expected_len > MAX_VAULT_BINARY_BYTES {
+                        return Err(CoreError::BinaryFileTooLarge {
+                            length: expected_len,
+                            max_length: MAX_VAULT_BINARY_BYTES,
+                        });
+                    }
+                    let body = read_opened_regular_file_range(&mut file, start, expected_len)?;
+                    if body.is_empty() {
+                        let actual_size = file.metadata().map_or(total_size, |meta| meta.len());
+                        return Ok(ConditionalFileRead::RangeNotSatisfiable {
+                            total_size: actual_size,
+                        });
+                    }
+                    let actual_end = start
+                        .saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
+                    return Ok(ConditionalFileRead::Partial {
+                        body,
+                        end: actual_end,
+                        etag,
+                        start,
+                        total_size,
+                    });
+                }
+            }
+        }
+
+        let body = read_opened_regular_file_bounded(
+            file,
+            &open_metadata,
+            MAX_VAULT_BINARY_BYTES,
+            |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+        )?;
+        Ok(ConditionalFileRead::Full { body, etag })
+    }
+
+    /// Reads at most `length` bytes (capped at [`MAX_VAULT_BINARY_BYTES`]) starting at `start`
+    /// from this regular vault file off-lock while re-verifying ancestor containment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::BinaryFileTooLarge`] when `length` exceeds [`MAX_VAULT_BINARY_BYTES`],
+    /// or [`CoreError`] when the file or any ancestor is missing, symlinked, escapes containment,
+    /// or seeking/reading fails.
     pub fn read_range(&self, start: u64, length: usize) -> Result<Vec<u8>, CoreError> {
-        read_regular_file_range(&self.canonical_path, start, length)
+        if length > MAX_VAULT_BINARY_BYTES {
+            return Err(CoreError::BinaryFileTooLarge {
+                length,
+                max_length: MAX_VAULT_BINARY_BYTES,
+            });
+        }
+        let (mut file, _) = self.open_contained_regular_file()?;
+        read_opened_regular_file_range(&mut file, start, length)
     }
 
     /// Returns the normalized vault-relative path of this file.
@@ -145,14 +285,184 @@ impl ResolvedVaultFileHandle {
         self.relative_path.as_str()
     }
 
-    /// Computes a lightweight weak HTTP `ETag` validator and total byte size from a single `lstat`
-    /// without reading or hashing the file body.
+    /// Computes a lightweight weak HTTP `ETag` validator and total byte size after verifying
+    /// every ancestor directory and leaf segment remain non-symlinked inside the vault root.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, or unreadable.
+    /// Returns [`CoreError`] when the file or any ancestor is missing, symlinked, escapes
+    /// containment, or is unreadable.
     pub fn stat_etag(&self) -> Result<(String, u64), CoreError> {
-        stat_regular_file_etag(&self.canonical_path)
+        let (_, metadata) = self.verify_contained_path_with_metadata()?;
+        Ok(format_weak_etag_from_metadata(&metadata))
+    }
+
+    /// Opens the contained regular file once with no-follow flags, `(dev, ino)` pinning, and
+    /// post-open ancestor verification, retrying briefly only when a concurrent atomic save swaps
+    /// one contained regular file for another.
+    fn open_contained_regular_file(&self) -> Result<(File, Metadata), CoreError> {
+        let target_path = self.verify_parent_and_build_leaf_path()?;
+        for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+            let link_metadata = match fs::symlink_metadata(&target_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FileNotFound);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.file_type().is_file() {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            match open_regular_file_nofollow_checked(&target_path, &link_metadata) {
+                Ok(OpenRegularFileOutcome::Opened(file, open_metadata)) => {
+                    self.verify_ancestors_still_contained()?;
+                    return Ok((file, open_metadata));
+                }
+                Ok(OpenRegularFileOutcome::IdentityChanged) => {
+                    if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                        thread::yield_now();
+                    }
+                }
+                Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FileNotFound);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Target path must be a regular non-symlink file.",
+        )))
+    }
+
+    /// Re-verifies after open that every ancestor segment beneath `canonical_root` remains a real
+    /// non-symlink directory contained inside `canonical_root`.
+    fn verify_ancestors_still_contained(&self) -> Result<(), CoreError> {
+        let mut current = self.canonical_root.clone();
+        let mut segments = self.relative_path.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            if segments.peek().is_none() {
+                break;
+            }
+            current.push(segment);
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+        }
+        if current != self.canonical_root {
+            let canonical_parent = fs::canonicalize(&current)?;
+            if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_parent)
+                || !canonical_parent.is_dir()
+            {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+        }
+        Ok(())
+    }
+
+    /// Walks every segment beneath `canonical_root`, rejecting symlinked/reparse-point ancestors
+    /// or leaves and verifying canonical containment before returning `(canonical_target, leaf_meta)`.
+    fn verify_contained_path_with_metadata(&self) -> Result<(PathBuf, Metadata), CoreError> {
+        let mut current = self.canonical_root.clone();
+        let mut segments = self.relative_path.split('/').peekable();
+        let mut leaf_metadata: Option<Metadata> = None;
+
+        while let Some(segment) = segments.next() {
+            current.push(segment);
+            let is_leaf = segments.peek().is_none();
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FileNotFound);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if is_symlink_or_reparse_point(&metadata) {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            if is_leaf {
+                if !metadata.file_type().is_file() {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                leaf_metadata = Some(metadata);
+            } else if !metadata.is_dir() {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+        }
+
+        let Some(metadata) = leaf_metadata else {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        };
+        let canonical_target = match fs::canonicalize(&current) {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(CoreError::FileNotFound);
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_target)
+            || !canonical_target.is_file()
+        {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        Ok((canonical_target, metadata))
+    }
+
+    /// Walks and canonicalizes parent directories beneath `canonical_root` and returns the
+    /// contained target leaf path before calling `symlink_metadata` + `open` back-to-back.
+    fn verify_parent_and_build_leaf_path(&self) -> Result<PathBuf, CoreError> {
+        let mut current = self.canonical_root.clone();
+        let mut segments = self.relative_path.split('/').peekable();
+        let mut leaf_segment: Option<&str> = None;
+        while let Some(segment) = segments.next() {
+            if segments.peek().is_none() {
+                leaf_segment = Some(segment);
+                break;
+            }
+            current.push(segment);
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FileNotFound);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+        }
+        let Some(leaf_name) = leaf_segment else {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        };
+        let canonical_parent = if current == self.canonical_root {
+            self.canonical_root.clone()
+        } else {
+            let resolved_parent = match fs::canonicalize(&current) {
+                Ok(path) => path,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FileNotFound);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if !is_strictly_contained_non_hidden_path(&self.canonical_root, &resolved_parent)
+                || !resolved_parent.is_dir()
+            {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            resolved_parent
+        };
+        let target_path = canonical_parent.join(leaf_name);
+        if !is_strictly_contained_non_hidden_path(&self.canonical_root, &target_path) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        Ok(target_path)
     }
 }
 
@@ -180,6 +490,9 @@ impl DocumentService {
             .resolve_contained_nom_file(&relative_path)?;
         let raw_nom = FileStore::read_bounded_nom_at(&absolute_path)?;
         let file = stratomicon_library::nom_base::parse_nom_base_str(&raw_nom)?;
+        if file.entity.id != entity_id {
+            return Err(CoreError::EntityIdMismatch);
+        }
         assemble_entity_detail(open_vault.index(), &relative_path, raw_nom, file, rulesets)
     }
 
@@ -248,31 +561,35 @@ impl DocumentService {
                 size_bytes,
                 sync_rules: plugins.sync_rules_for(normalized),
             }),
-            FileDispatchResult::RawText { size_bytes } => {
-                let content = FileStore::read_bounded_raw_text(&absolute_path)?;
-                let revision = Revision::from_bytes(content.as_bytes()).into_string();
-                Ok(OpenedVaultFile::RawText {
-                    content,
-                    file_name: extract_file_name(normalized),
-                    relative_path: normalized.to_owned(),
-                    revision,
-                    size_bytes,
-                    sync_rules: plugins.sync_rules_for(normalized),
-                })
-            }
+            FileDispatchResult::RawText { size_bytes } => open_raw_text_or_binary_fallback(
+                &absolute_path,
+                size_bytes,
+                VaultFileFallbackContext {
+                    extension,
+                    folder_path,
+                    is_known_extension,
+                    mime_type,
+                    normalized,
+                    plugins,
+                    sample: &sample,
+                },
+            ),
             FileDispatchResult::BinaryUnsupported {
                 detected_type,
                 size_bytes,
-            } => Ok(OpenedVaultFile::BinaryUnsupported {
+            } => Ok(build_binary_unsupported(
+                VaultFileFallbackContext {
+                    extension,
+                    folder_path,
+                    is_known_extension,
+                    mime_type,
+                    normalized,
+                    plugins,
+                    sample: &sample,
+                },
                 detected_type,
-                extension,
-                file_name: extract_file_name(normalized),
-                folder_path,
-                is_known_extension,
-                relative_path: normalized.to_owned(),
                 size_bytes,
-                sync_rules: plugins.sync_rules_for(normalized),
-            }),
+            )),
         }
     }
 
@@ -303,7 +620,12 @@ impl DocumentService {
             Some(raw_path) => Some(RelativeNomPath::parse(raw_path)?),
             None => None,
         };
-        match validate_layer1_for_path(open_vault.index(), validated_path.as_ref(), raw_source)? {
+        match validate_layer1_for_path(
+            open_vault.files(),
+            open_vault.index(),
+            validated_path.as_ref(),
+            raw_source,
+        )? {
             Ok(file) => {
                 let validation = validate(&file, rulesets);
                 let ruleset_errors = collect_ruleset_authoring_errors(&file);
@@ -595,6 +917,35 @@ impl DocumentService {
     }
 }
 
+/// Shared metadata passed to non-`.nom` raw-text and binary-fallback builders.
+struct VaultFileFallbackContext<'a> {
+    extension: Option<String>,
+    folder_path: String,
+    is_known_extension: bool,
+    mime_type: Option<&'a str>,
+    normalized: &'a str,
+    plugins: &'a PluginRegistry,
+    sample: &'a [u8],
+}
+
+/// Builds an [`OpenedVaultFile::BinaryUnsupported`] response with resolved sync rules.
+fn build_binary_unsupported(
+    fallback: VaultFileFallbackContext<'_>,
+    detected_type: String,
+    size_bytes: u64,
+) -> OpenedVaultFile {
+    OpenedVaultFile::BinaryUnsupported {
+        detected_type,
+        extension: fallback.extension,
+        file_name: extract_file_name(fallback.normalized),
+        folder_path: fallback.folder_path,
+        is_known_extension: fallback.is_known_extension,
+        relative_path: fallback.normalized.to_owned(),
+        size_bytes,
+        sync_rules: fallback.plugins.sync_rules_for(fallback.normalized),
+    }
+}
+
 /// Loads any `.nom` file (Layer-1-valid or invalid) from `open_vault` for `open_vault_file`.
 fn open_native_nom_file(
     open_vault: &OpenVault,
@@ -608,7 +959,12 @@ fn open_native_nom_file(
     let raw_nom = FileStore::read_bounded_nom_at(&absolute_path)?;
     let size_bytes = u64::try_from(raw_nom.len()).unwrap_or(u64::MAX);
 
-    match validate_layer1_for_path(open_vault.index(), Some(&relative_path), &raw_nom)? {
+    match validate_layer1_for_path(
+        open_vault.files(),
+        open_vault.index(),
+        Some(&relative_path),
+        &raw_nom,
+    )? {
         Ok(file) => {
             let detail = if open_vault.index().is_degraded() {
                 let validation = validate(&file, rulesets);
@@ -639,5 +995,182 @@ fn open_native_nom_file(
                 title: relative_path.title().to_owned(),
             })
         }
+    }
+}
+
+/// Reads a sniff-classified raw-text candidate in full under [`MAX_RAW_TEXT_FILE_BYTES`], falling
+/// back to [`OpenedVaultFile::BinaryUnsupported`] if the file exceeds bounds, contains NUL bytes,
+/// or fails full-file UTF-8 validation.
+fn open_raw_text_or_binary_fallback(
+    absolute_path: &Path,
+    sniff_size_bytes: u64,
+    fallback: VaultFileFallbackContext<'_>,
+) -> Result<OpenedVaultFile, CoreError> {
+    let max_raw_text_bytes = usize::try_from(MAX_RAW_TEXT_FILE_BYTES).unwrap_or(2 * 1024 * 1024);
+    let raw_bytes = match FileStore::read_bounded_bytes(absolute_path, max_raw_text_bytes) {
+        Ok(bytes) => bytes,
+        Err(CoreError::RawTextFileTooLarge { length, .. }) => {
+            let actual_size = u64::try_from(length).unwrap_or(sniff_size_bytes);
+            let detected_type = stratomicon_plugin::detect_binary_label(
+                fallback.normalized,
+                fallback.mime_type,
+                fallback.sample,
+            );
+            return Ok(build_binary_unsupported(
+                fallback,
+                detected_type,
+                actual_size,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+
+    let actual_size_bytes = u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX);
+    let decoded_text = if raw_bytes.contains(&0) {
+        None
+    } else {
+        String::from_utf8(raw_bytes).ok()
+    };
+    let Some(content) = decoded_text else {
+        let detected_type = stratomicon_plugin::detect_binary_label(
+            fallback.normalized,
+            fallback.mime_type,
+            fallback.sample,
+        );
+        return Ok(build_binary_unsupported(
+            fallback,
+            detected_type,
+            actual_size_bytes,
+        ));
+    };
+
+    let revision = Revision::from_bytes(content.as_bytes()).into_string();
+    Ok(OpenedVaultFile::RawText {
+        content,
+        file_name: extract_file_name(fallback.normalized),
+        relative_path: fallback.normalized.to_owned(),
+        revision,
+        size_bytes: actual_size_bytes,
+        sync_rules: fallback.plugins.sync_rules_for(fallback.normalized),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static DOC_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_vault(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = DOC_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "stratomicon-doc-svc-{label}-{}-{nanos}-{sequence}",
+            process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create temp dir");
+        directory
+    }
+
+    #[test]
+    fn resolved_vault_file_handle_reads_survive_concurrent_atomic_saves() {
+        let vault_dir = unique_temp_vault("handle-concurrent-atomic-save");
+        let file_store =
+            FileStore::open(vault_dir.to_str().expect("utf8 path"), &[]).expect("open file store");
+        let target = vault_dir.join("live.txt");
+        fs::write(&target, b"initial-payload").expect("write live.txt");
+        let handle =
+            ResolvedVaultFileHandle::resolve_from_files(&file_store, "live.txt").expect("resolve");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let writer_target = target.clone();
+        let writer_temp = vault_dir.join(".tmp-atomic-save");
+        let writer = thread::spawn(move || {
+            let mut sequence: u64 = 0;
+            while !writer_stop.load(Ordering::Acquire) {
+                let payload = format!("revision-{sequence:08}");
+                if fs::write(&writer_temp, payload.as_bytes()).is_ok() {
+                    let _ = fs::rename(&writer_temp, &writer_target);
+                }
+                sequence = sequence.wrapping_add(1);
+            }
+        });
+
+        let mut failure: Option<(&str, CoreError)> = None;
+        for iteration in 0..4_000usize {
+            match iteration % 4 {
+                0 => {
+                    if let Err(error) = handle.read_bounded_bytes() {
+                        failure = Some(("read_bounded_bytes", error));
+                        break;
+                    }
+                }
+                1 => {
+                    if let Err(error) = handle.read_base64() {
+                        failure = Some(("read_base64", error));
+                        break;
+                    }
+                }
+                2 => {
+                    if let Err(error) = handle.read_range(0, 8) {
+                        failure = Some(("read_range", error));
+                        break;
+                    }
+                }
+                _ => {
+                    if let Err(error) = handle.compute_bounded_revision() {
+                        failure = Some(("compute_bounded_revision", error));
+                        break;
+                    }
+                }
+            }
+        }
+        stop.store(true, Ordering::Release);
+        writer.join().expect("join writer thread");
+        assert!(
+            failure.is_none(),
+            "ResolvedVaultFileHandle read failed under concurrent atomic rename: {failure:?}"
+        );
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn resolved_vault_file_handle_maps_deleted_file_to_file_not_found_and_none_revision() {
+        let vault_dir = unique_temp_vault("handle-deleted-not-found");
+        let file_store =
+            FileStore::open(vault_dir.to_str().expect("utf8 path"), &[]).expect("open file store");
+        let target = vault_dir.join("ephemeral.txt");
+        fs::write(&target, b"gone-soon").expect("write ephemeral.txt");
+        let handle = ResolvedVaultFileHandle::resolve_from_files(&file_store, "ephemeral.txt")
+            .expect("resolve");
+        fs::remove_file(&target).expect("delete ephemeral.txt");
+
+        assert!(matches!(
+            handle.read_bounded_bytes(),
+            Err(CoreError::FileNotFound)
+        ));
+        assert!(matches!(
+            handle.read_range(0, 4),
+            Err(CoreError::FileNotFound)
+        ));
+        assert!(matches!(
+            handle.read_conditional(None, None),
+            Err(CoreError::FileNotFound)
+        ));
+        assert_eq!(
+            handle
+                .compute_bounded_revision()
+                .expect("missing file revision returns Ok(None)"),
+            None
+        );
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 }

@@ -3,9 +3,11 @@
 
 //! Pure, I/O-free data model, defaults, bounds, and validation for scoped `config.nom` files.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
 use stratomicon_library::{is_valid_entity_id, is_valid_identifier, NomUtcTimestamp};
 
 use crate::error::CoreError;
@@ -49,6 +51,19 @@ pub const MAX_EDITOR_TAB_WIDTH: usize = 8;
 
 /// Minimum permitted indentation width in spaces for `.nom` editing and formatting.
 pub const MIN_EDITOR_TAB_WIDTH: usize = 1;
+
+/// Maximum number of registered vaults stored inside `config.nom` (`STRAT-CONFIG-008`).
+pub(crate) const MAX_KNOWN_VAULTS: usize = 64;
+
+/// Maximum scopes permitted inside a resolved multi-tier [`ConfigDocument`] (defaults plus 3 tiers).
+const MAX_RESOLVED_CONFIG_SCOPES: usize = 512;
+
+/// Maximum options permitted inside one scope of a resolved multi-tier [`ConfigDocument`].
+const MAX_RESOLVED_OPTIONS_PER_SCOPE: usize = 2_048;
+
+/// Maximum elements inside a synthesized list projection (`plugins.disabled`,
+/// `plugins.approved_external_wasm`, `vaults.vault_ids`).
+const MAX_RESOLVED_SYNTHESIZED_LIST_ITEMS: usize = 2_048;
 
 /// Validated, scoped plain-text configuration document pairing module and plugin sections.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -194,7 +209,10 @@ impl ConfigDocument {
     /// Looks up one option inside `scope`.
     #[must_use]
     pub fn get(&self, scope: &ConfigScope, key: &str) -> Option<&ConfigValue> {
-        self.sections.get(scope).and_then(|map| map.get(key))
+        let normalized = normalize_scope_ref(scope);
+        self.sections
+            .get(normalized.as_ref())
+            .and_then(|map| map.get(key))
     }
 
     /// Reads a boolean option value from `scope` when present and typed as [`ConfigValue::Bool`].
@@ -272,7 +290,11 @@ impl ConfigDocument {
     /// Returns a cloned map of all options stored under `scope` (empty when absent).
     #[must_use]
     pub fn get_section(&self, scope: &ConfigScope) -> BTreeMap<String, ConfigValue> {
-        self.sections.get(scope).cloned().unwrap_or_default()
+        let normalized = normalize_scope_ref(scope);
+        self.sections
+            .get(normalized.as_ref())
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Reads a string option value from `scope` when present and typed as [`ConfigValue::String`].
@@ -308,21 +330,25 @@ impl ConfigDocument {
     ///
     /// Returns [`CoreError`] when `scope` or `key` fails identifier validation.
     pub fn remove(&mut self, scope: &ConfigScope, key: &str) -> Result<bool, CoreError> {
-        scope.validate()?;
-        if !is_valid_option_key_for_scope(scope, key) {
+        let normalized = normalize_scope_ref(scope);
+        normalized.validate()?;
+        if !is_valid_option_key_for_scope(normalized.as_ref(), key) {
             return Err(CoreError::ConfigInvalidKey);
         }
 
         let removed = self
             .sections
-            .get_mut(scope)
+            .get_mut(normalized.as_ref())
             .and_then(|options| options.remove(key))
             .is_some();
 
-        let should_prune = matches!(scope, ConfigScope::Plugin(_))
-            && self.sections.get(scope).is_some_and(BTreeMap::is_empty);
+        let should_prune = matches!(normalized.as_ref(), ConfigScope::Plugin(_))
+            && self
+                .sections
+                .get(normalized.as_ref())
+                .is_some_and(BTreeMap::is_empty);
         if should_prune {
-            self.sections.remove(scope);
+            self.sections.remove(normalized.as_ref());
         }
         Ok(removed)
     }
@@ -330,8 +356,9 @@ impl ConfigDocument {
     /// Converts all options stored under `scope` into a canonical JSON object map.
     #[must_use]
     pub fn section_to_json(&self, scope: &ConfigScope) -> JsonMap<String, JsonValue> {
+        let normalized = normalize_scope_ref(scope);
         self.sections
-            .get(scope)
+            .get(normalized.as_ref())
             .map_or_else(JsonMap::new, config_section_to_json)
     }
 
@@ -352,6 +379,7 @@ impl ConfigDocument {
         key: &str,
         value: ConfigValue,
     ) -> Result<(), CoreError> {
+        let scope = normalize_scope_owned(scope);
         scope.validate()?;
         if !is_valid_option_key_for_scope(&scope, key) {
             return Err(CoreError::ConfigInvalidKey);
@@ -379,16 +407,16 @@ impl ConfigDocument {
     ///
     /// Returns [`CoreError`] when any structural or size constraint is violated.
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.sections.len() > MAX_CONFIG_SCOPES {
+        if self.sections.len() > MAX_RESOLVED_CONFIG_SCOPES {
             return Err(CoreError::ConfigMaxScopesExceeded {
-                max_scopes: MAX_CONFIG_SCOPES,
+                max_scopes: MAX_RESOLVED_CONFIG_SCOPES,
             });
         }
         for (scope, options) in &self.sections {
             scope.validate()?;
-            if options.len() > MAX_CONFIG_OPTIONS_PER_SCOPE {
+            if options.len() > MAX_RESOLVED_OPTIONS_PER_SCOPE {
                 return Err(CoreError::ConfigMaxOptionsExceeded {
-                    max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
+                    max_options: MAX_RESOLVED_OPTIONS_PER_SCOPE,
                 });
             }
             validate_section_options(scope, options)?;
@@ -396,17 +424,41 @@ impl ConfigDocument {
         Ok(())
     }
 
-    /// Constructs a validated [`ConfigDocument`] from parsed scoped sections.
+    /// Constructs a validated single-tier [`ConfigDocument`] from parsed scoped sections.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when any scope, key, value, or bound fails validation.
+    /// Returns [`CoreError`] when any scope, key, value, or single-tier bound fails validation.
     pub(crate) fn from_sections(
         sections: BTreeMap<ConfigScope, BTreeMap<String, ConfigValue>>,
     ) -> Result<Self, CoreError> {
-        let document = Self { sections };
-        document.validate()?;
-        Ok(document)
+        if sections.len() > MAX_CONFIG_SCOPES {
+            return Err(CoreError::ConfigMaxScopesExceeded {
+                max_scopes: MAX_CONFIG_SCOPES,
+            });
+        }
+        let mut normalized_sections = BTreeMap::new();
+        for (raw_scope, options) in sections {
+            let scope = normalize_scope_owned(raw_scope);
+            scope.validate()?;
+            if options.len() > MAX_CONFIG_OPTIONS_PER_SCOPE {
+                return Err(CoreError::ConfigMaxOptionsExceeded {
+                    max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
+                });
+            }
+            for (key, value) in &options {
+                if !is_valid_option_key_for_scope(&scope, key) {
+                    return Err(CoreError::ConfigInvalidKey);
+                }
+                value.validate()?;
+            }
+            if normalized_sections.insert(scope, options).is_some() {
+                return Err(CoreError::ConfigInvalidScope);
+            }
+        }
+        Ok(Self {
+            sections: normalized_sections,
+        })
     }
 
     /// Resolves normalized raw `.nom` auto-formatting and tab-width options from `editor`.
@@ -470,11 +522,14 @@ impl ConfigDocument {
         }
     }
 
-    /// Resolves the configured `sync.tombstone_retention_days` clamped to `1..=3650` (default `30`).
+    /// Resolves the configured `sync.tombstone_retention_days` clamped to `1..=3650`
+    /// (falling back to default `30` when absent or `< 1`).
     #[must_use]
     pub(crate) fn tombstone_retention_days(&self) -> i64 {
-        self.get_module_i64("sync", "tombstone_retention_days")
-            .map_or(30, |days| days.clamp(1, 3_650))
+        match self.get_module_i64("sync", "tombstone_retention_days") {
+            Some(days) if days >= 1 => days.clamp(1, 3_650),
+            _ => 30,
+        }
     }
 
     /// Resolves effective vault-local `WebDAV` sync configuration from `section "sync"` (never containing secrets).
@@ -496,7 +551,7 @@ impl ConfigDocument {
             .to_owned();
         let sync_interval_seconds =
             match self.get_module_i64("sync", "webdav_sync_interval_seconds") {
-                Some(seconds) if seconds >= 0 => u64::try_from(seconds)
+                Some(seconds) if seconds >= 1 => u64::try_from(seconds)
                     .unwrap_or(MAX_WEBDAV_SYNC_INTERVAL_SECONDS)
                     .clamp(
                         MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
@@ -523,6 +578,38 @@ impl ConfigDocument {
             username,
             ..WebDavConfig::default()
         }
+    }
+
+    /// Inserts or updates a resolved option projected from validated `STRAT-CONFIG` tier files,
+    /// validating scope, key, and scalar strings without applying single-tier scope or list caps
+    /// to multi-tier unions and synthesized projections.
+    pub(super) fn upsert_resolved_option(
+        &mut self,
+        scope: ConfigScope,
+        key: &str,
+        value: ConfigValue,
+    ) -> Result<(), CoreError> {
+        let scope = normalize_scope_owned(scope);
+        scope.validate()?;
+        if !is_valid_option_key_for_scope(&scope, key) {
+            return Err(CoreError::ConfigInvalidKey);
+        }
+        validate_option_value_for_scope(&scope, key, &value)?;
+
+        if !self.sections.contains_key(&scope) && self.sections.len() >= MAX_RESOLVED_CONFIG_SCOPES
+        {
+            return Err(CoreError::ConfigMaxScopesExceeded {
+                max_scopes: MAX_RESOLVED_CONFIG_SCOPES,
+            });
+        }
+        let section = self.sections.entry(scope).or_default();
+        if !section.contains_key(key) && section.len() >= MAX_RESOLVED_OPTIONS_PER_SCOPE {
+            return Err(CoreError::ConfigMaxOptionsExceeded {
+                max_options: MAX_RESOLVED_OPTIONS_PER_SCOPE,
+            });
+        }
+        section.insert(key.to_owned(), value);
+        Ok(())
     }
 }
 
@@ -804,11 +891,26 @@ pub(crate) fn config_section_to_json(
 }
 
 /// Returns true when `key` is a valid option key inside `scope` (accepting Base62 vault IDs in `vaults`).
-fn is_valid_option_key_for_scope(scope: &ConfigScope, key: &str) -> bool {
+#[must_use]
+pub(crate) fn is_valid_option_key_for_scope(scope: &ConfigScope, key: &str) -> bool {
     if matches!(scope, ConfigScope::Module(name) if name == "vaults") && is_valid_entity_id(key) {
         return true;
     }
     is_valid_identifier(key)
+}
+
+/// Returns true when `(scope, key)` is a synthesized list projection derived from nested sub-blocks.
+fn is_synthesized_list_projection(scope: &ConfigScope, key: &str) -> bool {
+    matches!(
+        (scope, key),
+        (
+            ConfigScope::Module(module),
+            "approved_external_wasm" | "disabled"
+        ) if module == "plugins"
+    ) || matches!(
+        (scope, key),
+        (ConfigScope::Module(module), "vault_ids") if module == "vaults"
+    )
 }
 
 /// Inserts missing default options from `defaults` into `target` without overwriting existing keys.
@@ -821,7 +923,27 @@ fn merge_section_defaults(
     }
 }
 
-/// Validates a single config string value against byte bounds and forbidden control characters.
+/// Normalizes legacy `ConfigScope::Module("file_handling")` to canonical `"file-handling"`.
+fn normalize_scope_owned(scope: ConfigScope) -> ConfigScope {
+    match scope {
+        ConfigScope::Module(name) if name == "file_handling" => {
+            ConfigScope::Module("file-handling".to_owned())
+        }
+        other => other,
+    }
+}
+
+/// Borrows `scope` without allocation unless normalizing legacy `ConfigScope::Module("file_handling")`.
+fn normalize_scope_ref(scope: &ConfigScope) -> Cow<'_, ConfigScope> {
+    match scope {
+        ConfigScope::Module(name) if name == "file_handling" => {
+            Cow::Owned(ConfigScope::Module("file-handling".to_owned()))
+        }
+        other => Cow::Borrowed(other),
+    }
+}
+
+/// Validates a single config string value against byte bounds and `NOM-LEX-001` forbidden scalars.
 fn validate_config_string(text: &str) -> Result<(), CoreError> {
     if text.len() > MAX_CONFIG_STRING_BYTES {
         return Err(CoreError::ConfigValueTooLarge {
@@ -829,13 +951,37 @@ fn validate_config_string(text: &str) -> Result<(), CoreError> {
             max_length: MAX_CONFIG_STRING_BYTES,
         });
     }
-    let has_forbidden_control = text
-        .bytes()
-        .any(|byte| (byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t')) || byte == 0x7F);
-    if has_forbidden_control {
+    let has_forbidden_scalar = text
+        .chars()
+        .any(|scalar| !matches!(scalar, '\n' | '\r' | '\t') && is_forbidden_nom_scalar(scalar));
+    if has_forbidden_scalar {
         return Err(CoreError::ConfigControlCharacter { line: 1 });
     }
     Ok(())
+}
+
+/// Validates `value` for `(scope, key)`, allowing synthesized multi-tier list projections up to
+/// [`MAX_RESOLVED_SYNTHESIZED_LIST_ITEMS`] while enforcing standard single-field bounds elsewhere.
+fn validate_option_value_for_scope(
+    scope: &ConfigScope,
+    key: &str,
+    value: &ConfigValue,
+) -> Result<(), CoreError> {
+    if let ConfigValue::StringList(items) = value {
+        if is_synthesized_list_projection(scope, key) {
+            if items.len() > MAX_RESOLVED_SYNTHESIZED_LIST_ITEMS {
+                return Err(CoreError::ConfigValueTooLarge {
+                    length: items.len(),
+                    max_length: MAX_RESOLVED_SYNTHESIZED_LIST_ITEMS,
+                });
+            }
+            for item in items {
+                validate_config_string(item)?;
+            }
+            return Ok(());
+        }
+    }
+    value.validate()
 }
 
 /// Validates every option key and value inside a single scope map.
@@ -847,7 +993,7 @@ fn validate_section_options(
         if !is_valid_option_key_for_scope(scope, key) {
             return Err(CoreError::ConfigInvalidKey);
         }
-        value.validate()?;
+        validate_option_value_for_scope(scope, key, value)?;
     }
     Ok(())
 }
@@ -1033,5 +1179,110 @@ mod tests {
             Some(&ConfigValue::String("pinned".to_owned()))
         );
         assert_eq!(document.get_module_str("global", "theme"), Some("dark"));
+    }
+
+    #[test]
+    fn config_string_validation_must_reject_c1_bidi_and_bom_scalars() {
+        for forbidden in [
+            "csi\u{009B}31m",
+            "nel\u{0085}x",
+            "rlo\u{202E}txt",
+            "iso\u{2066}x",
+            "\u{FEFF}bom",
+        ] {
+            let json_value = JsonValue::String(forbidden.to_owned());
+            assert!(
+                matches!(
+                    json_to_config_value(&json_value),
+                    Err(CoreError::ConfigControlCharacter { .. })
+                ),
+                "must reject forbidden scalar in {forbidden:?}"
+            );
+            assert!(
+                matches!(
+                    ConfigValue::String(forbidden.to_owned()).validate(),
+                    Err(CoreError::ConfigControlCharacter { .. })
+                ),
+                "ConfigValue::validate must reject forbidden scalar in {forbidden:?}"
+            );
+        }
+        assert!(json_to_config_value(&JsonValue::String("line1\n\tline2\r".to_owned())).is_ok());
+    }
+
+    #[test]
+    fn config_document_scoped_accessors_normalize_legacy_file_handling_variant() {
+        let legacy_scope = ConfigScope::Module("file_handling".to_owned());
+        let canonical_scope = ConfigScope::Module("file-handling".to_owned());
+
+        let mut document = ConfigDocument::with_defaults();
+        document
+            .set(
+                legacy_scope.clone(),
+                "pdf",
+                ConfigValue::String("external".to_owned()),
+            )
+            .expect("set with legacy Module variant");
+        assert_eq!(
+            document.get_module_str("file_handling", "pdf"),
+            Some("external")
+        );
+        assert_eq!(
+            document.get_module_str("file-handling", "pdf"),
+            Some("external")
+        );
+        assert_eq!(document.get_str(&canonical_scope, "pdf"), Some("external"));
+        assert_eq!(
+            document.get_section(&legacy_scope).get("pdf"),
+            Some(&ConfigValue::String("external".to_owned()))
+        );
+        assert_eq!(
+            document.section_to_json(&legacy_scope).get("pdf"),
+            Some(&JsonValue::String("external".to_owned()))
+        );
+        assert!(document
+            .remove(&legacy_scope, "pdf")
+            .expect("remove with legacy Module variant"));
+        assert_eq!(document.get_str(&canonical_scope, "pdf"), None);
+
+        let mut canonical_doc = ConfigDocument::with_defaults();
+        canonical_doc
+            .set(
+                canonical_scope,
+                "pdf",
+                ConfigValue::String("external".to_owned()),
+            )
+            .expect("set with canonical Module variant");
+        assert_eq!(
+            canonical_doc.get_str(&legacy_scope, "pdf"),
+            Some("external")
+        );
+    }
+
+    #[test]
+    fn direct_config_document_non_positive_tombstone_and_webdav_interval_fall_back_to_defaults() {
+        let mut document = ConfigDocument::with_defaults();
+        let sync_scope = ConfigScope::module("sync").expect("sync scope");
+        for invalid in [0_i64, -5] {
+            document
+                .set(
+                    sync_scope.clone(),
+                    "tombstone_retention_days",
+                    ConfigValue::Integer(invalid),
+                )
+                .expect("set non-positive tombstone_retention_days");
+            assert_eq!(document.tombstone_retention_days(), 30);
+
+            document
+                .set(
+                    sync_scope.clone(),
+                    "webdav_sync_interval_seconds",
+                    ConfigValue::Integer(invalid),
+                )
+                .expect("set non-positive webdav_sync_interval_seconds");
+            assert_eq!(
+                document.webdav_sync_config().sync_interval_seconds,
+                DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS
+            );
+        }
     }
 }

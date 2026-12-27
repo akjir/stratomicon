@@ -5,6 +5,7 @@
 //! `@meta` header serializer, and structured line parser (zero disk I/O).
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use stratomicon_library::{is_forbidden_control_or_bidi, sanitize_slug_token, truncate_utf8};
@@ -20,6 +21,18 @@ const INITIAL_LOG_LINE_CAPACITY: usize = 128;
 
 /// Maximum permitted byte length of a sanitized structured field key.
 const MAX_LOG_FIELD_KEY_BYTES: usize = 64;
+
+/// Minimum extra lookahead bytes sanitized past `max_bytes` so boundary-straddling secrets redact cleanly.
+const MAX_LOG_PRE_SANITIZE_SLACK_BYTES: usize = 4_096;
+
+/// Multiplier bounding raw bytes scanned before pre-collapsing ANSI/control padding.
+const MAX_LOG_RAW_SCAN_MULTIPLIER: usize = 4;
+
+/// Maximum per-secret lookahead extension added to the pre-sanitize window.
+const MAX_LOG_SECRET_LOOKAHEAD_BYTES: usize = 8_192;
+
+/// Minimum unterminated URL authority length on a pre-truncated buffer treated as an oversized credential.
+const MAX_TRUNCATED_AUTHORITY_BYTES: usize = 1_024;
 
 /// Maximum ASCII byte length scanned for an RFC 3986 URI scheme prefix.
 const MAX_URI_SCHEME_BYTES: usize = 32;
@@ -60,14 +73,6 @@ const SECRET_KV_PREFIXES: &[&str] = &[
     "token",
 ];
 
-/// Single-pass scanner state for stripping ANSI and 8-bit CSI escape sequences.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ControlScanState {
-    AfterEscape,
-    InCsi,
-    Normal,
-}
-
 /// Borrowed parameters describing one diagnostic event formatted by [`build_formatted_log_entry`].
 pub(super) struct LogEntryFormatInput<'a> {
     pub(super) event: &'a str,
@@ -78,6 +83,30 @@ pub(super) struct LogEntryFormatInput<'a> {
     pub(super) seq: u64,
     pub(super) source: &'a LogSource,
     pub(super) timestamp_iso: &'a str,
+}
+
+/// Output of [`collapse_control_chars_bounded`], preserving truncation status and remapped
+/// Pass-1 protected marker ranges.
+struct CollapsedControlOutput {
+    hit_limit: bool,
+    protected_ranges: Vec<(usize, usize)>,
+    text: String,
+}
+
+/// Single-pass scanner state for stripping ANSI and 8-bit CSI escape sequences.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ControlScanState {
+    AfterEscape,
+    InCsi,
+    Normal,
+}
+
+/// Output of [`redact_registered_secrets`], preserving emitted marker spans and the remapped
+/// lookahead emission limit.
+struct SecretRedactionOutcome<'a> {
+    mapped_limit: Option<usize>,
+    protected_ranges: Vec<(usize, usize)>,
+    text: Cow<'a, str>,
 }
 
 /// Formats and builds a pre-parsed [`LogLineEntry`] directly without a second parse pass.
@@ -108,8 +137,8 @@ pub(super) fn build_formatted_log_entry(input: &LogEntryFormatInput<'_>) -> LogL
     if let Some(raw_message) = message {
         let trimmed_message = raw_message.trim();
         if !trimmed_message.is_empty() {
-            let truncated = truncate_utf8(trimmed_message, MAX_LOG_MESSAGE_BYTES);
-            let cleaned_message = collapse_control_chars(&sanitize_log_text(truncated, secrets));
+            let cleaned_message =
+                sanitize_bounded_log_value(trimmed_message, MAX_LOG_MESSAGE_BYTES, secrets);
             let formatted = quote_cleaned_value(&cleaned_message, true);
             line.push_str(" | message=");
             line.push_str(&formatted);
@@ -132,8 +161,8 @@ pub(super) fn build_formatted_log_entry(input: &LogEntryFormatInput<'_>) -> LogL
             line.push_str(REDACTED_MARKER);
             sanitized_fields.insert(safe_key, REDACTED_MARKER.to_owned());
         } else {
-            let truncated = truncate_utf8(value, MAX_LOG_FIELD_VALUE_BYTES);
-            let cleaned_value = collapse_control_chars(&sanitize_log_text(truncated, secrets));
+            let cleaned_value =
+                sanitize_bounded_log_value(value, MAX_LOG_FIELD_VALUE_BYTES, secrets);
             line.push_str(&quote_cleaned_value(&cleaned_value, false));
             sanitized_fields.insert(safe_key, cleaned_value);
         }
@@ -232,33 +261,116 @@ pub(super) fn parse_log_line_entry(line: &str, seq: u64) -> LogLineEntry {
     }
 }
 
-/// Redacts registered secrets, credentials, tokens, and URL userinfo in a single `O(N)` pass.
+/// Redacts registered secrets, control/ANSI/`BiDi` characters, credentials, tokens, and URL
+/// userinfo in a single `O(N)` pass.
 #[must_use]
 pub(crate) fn sanitize_log_text(input: &str, secrets: &[String]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-
-    let mut stage = Cow::Borrowed(input);
-    for secret in secrets {
-        if !secret.is_empty() && stage.contains(secret.as_str()) {
-            stage = Cow::Owned(stage.replace(secret.as_str(), REDACTED_MARKER));
-        }
-    }
-
-    redact_patterns_single_pass(stage.as_ref())
+    sanitize_log_text_with_truncation_flag(input, secrets, false)
 }
 
-/// Replaces control characters with collapsed spaces and strips ANSI CSI, C1, and `BiDi` overrides.
-fn collapse_control_chars(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+/// Advances past an HTTP `Bearer`/`Basic` credential token starting at `start`, treating
+/// Pass-1 [`REDACTED_MARKER`] placeholders as atomic token units.
+fn advance_auth_token(bytes: &[u8], start: usize) -> usize {
+    let marker = REDACTED_MARKER.as_bytes();
+    let mut index = start;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(marker) {
+            index += marker.len();
+        } else if is_token_byte(bytes[index]) {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+/// Advances past an unquoted secret or `Authorization` header value starting at `start`,
+/// treating Pass-1 [`REDACTED_MARKER`] placeholders as atomic non-delimiter units.
+fn advance_unquoted_secret_value(bytes: &[u8], start: usize) -> usize {
+    let marker = REDACTED_MARKER.as_bytes();
+    let mut index = start;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(marker) {
+            index += marker.len();
+        } else if !is_secret_value_delimiter(bytes[index]) {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+/// Collapses control, ANSI CSI, C1, and `BiDi` characters while bounding output to `max_bytes`
+/// and remapping Pass-1 `protected` marker spans into output byte coordinates.
+fn collapse_control_chars_bounded(
+    input: &str,
+    max_bytes: usize,
+    protected: &[(usize, usize)],
+) -> CollapsedControlOutput {
+    let mut output = String::with_capacity(input.len().min(max_bytes));
+    let mut output_protected = Vec::with_capacity(protected.len());
     let mut previous_was_space = false;
+    let mut protected_index = 0usize;
     let mut state = ControlScanState::Normal;
 
-    for character in input.chars() {
+    for (byte_index, character) in input.char_indices() {
+        while protected_index < protected.len() && protected[protected_index].1 <= byte_index {
+            protected_index += 1;
+        }
+        let in_protected =
+            protected_index < protected.len() && byte_index >= protected[protected_index].0;
+        if in_protected {
+            state = ControlScanState::Normal;
+        }
+        let length_before = output.len();
         state = process_control_char(character, state, &mut previous_was_space, &mut output);
+        if output.len() > max_bytes {
+            output.truncate(length_before);
+            return CollapsedControlOutput {
+                hit_limit: true,
+                protected_ranges: output_protected,
+                text: output,
+            };
+        }
+        if in_protected && output.len() > length_before {
+            if let Some(last_range) = output_protected.last_mut() {
+                if last_range.1 == length_before {
+                    last_range.1 = output.len();
+                    continue;
+                }
+            }
+            output_protected.push((length_before, output.len()));
+        }
     }
-    output
+    CollapsedControlOutput {
+        hit_limit: false,
+        protected_ranges: output_protected,
+        text: output,
+    }
+}
+
+/// Returns true when `text` contains any ANSI escape, CSI, C0/C1 control, or `BiDi` character.
+fn contains_control_or_escape(text: &str) -> bool {
+    text.chars().any(|character| {
+        character == '\x1b' || character == '\u{009B}' || is_forbidden_control_or_bidi(character)
+    })
+}
+
+/// Detects an odd-length backslash-escaped quote prefix (`\"`, `\'`, `\\\"`, ...) at `index`.
+fn detect_escaped_quote(bytes: &[u8], index: usize) -> Option<(usize, u8)> {
+    let mut slash_count = 0usize;
+    while bytes.get(index.saturating_add(slash_count)) == Some(&b'\\') {
+        slash_count += 1;
+    }
+    if slash_count == 0 || slash_count % 2 == 0 {
+        return None;
+    }
+    let &quote_byte = bytes
+        .get(index.saturating_add(slash_count))
+        .filter(|byte| matches!(byte, b'"' | b'\''))?;
+    Some((slash_count, quote_byte))
 }
 
 /// Extracts the first `[TOKEN]` bracketed slice and returns `(inner_token, remainder)`.
@@ -278,10 +390,59 @@ fn extract_bracket_token_with_prefix(input: &str) -> Option<(&str, &str, &str)> 
     Some((prefix, token, remainder))
 }
 
+/// Finds the earliest occurrence of `secret` in `input` at or after `start` that does not overlap
+/// any sorted, non-overlapping byte span in `protected`.
+fn find_next_unprotected_secret(
+    input: &str,
+    secret: &str,
+    start: usize,
+    protected: &[(usize, usize)],
+) -> Option<usize> {
+    let mut search_from = start;
+    while search_from <= input.len() {
+        let offset = input.get(search_from..)?.find(secret)?;
+        let match_start = search_from + offset;
+        let match_end = match_start + secret.len();
+        if protected.is_empty() {
+            return Some(match_start);
+        }
+        let range_index = protected.partition_point(|&(_, range_end)| range_end <= match_start);
+        if let Some(&(range_start, range_end)) = protected.get(range_index) {
+            if range_start < match_end {
+                search_from = range_end;
+                continue;
+            }
+        }
+        return Some(match_start);
+    }
+    None
+}
+
 /// Formats and optionally quotes a sanitized structured field value.
 fn format_field_value(raw: &str, secrets: &[String], always_quote: bool) -> String {
-    let cleaned = collapse_control_chars(&sanitize_log_text(raw, secrets));
+    let cleaned = sanitize_log_text(raw, secrets);
     quote_cleaned_value(&cleaned, always_quote)
+}
+
+/// Returns true when `bytes[..scheme_end]` ends with RFC 3986 scheme bytes containing an ASCII letter.
+fn has_preceding_rfc3986_scheme(bytes: &[u8], scheme_end: usize) -> bool {
+    if scheme_end == 0 || !is_rfc3986_scheme_char(bytes[scheme_end - 1]) {
+        return false;
+    }
+    let scan_start = scheme_end.saturating_sub(MAX_URI_SCHEME_BYTES);
+    let mut index = scheme_end;
+    let mut has_ascii_alpha = false;
+    while index > scan_start {
+        index -= 1;
+        let byte = bytes[index];
+        if !is_rfc3986_scheme_char(byte) {
+            break;
+        }
+        if byte.is_ascii_alphabetic() {
+            has_ascii_alpha = true;
+        }
+    }
+    has_ascii_alpha
 }
 
 /// Returns true when `byte` is permitted inside an RFC 3986 URI scheme after the initial letter.
@@ -330,10 +491,23 @@ fn match_auth_scheme(input: &str, cursor: usize, output: &mut String) -> Option<
     while token_start < bytes.len() && bytes[token_start].is_ascii_whitespace() {
         token_start += 1;
     }
-    let mut token_end = token_start;
-    while token_end < bytes.len() && is_token_byte(bytes[token_end]) {
-        token_end += 1;
+    if let Some(&quote_byte) = bytes
+        .get(token_start)
+        .filter(|byte| matches!(byte, b'"' | b'\''))
+    {
+        return match_quoted_auth_token(input, cursor, token_start, quote_byte, output);
     }
+    if let Some((slash_count, quote_byte)) = detect_escaped_quote(bytes, token_start) {
+        return match_escaped_quoted_auth_token(
+            input,
+            cursor,
+            token_start,
+            slash_count,
+            quote_byte,
+            output,
+        );
+    }
+    let token_end = advance_auth_token(bytes, token_start);
     if token_end.saturating_sub(token_start) < MIN_AUTH_TOKEN_BYTES {
         return None;
     }
@@ -364,10 +538,23 @@ fn match_authorization_header_value(
     while token_start < bytes.len() && bytes[token_start].is_ascii_whitespace() {
         token_start += 1;
     }
-    let mut token_end = token_start;
-    while token_end < bytes.len() && !is_secret_value_delimiter(bytes[token_end]) {
-        token_end += 1;
+    if let Some(&quote_byte) = bytes
+        .get(token_start)
+        .filter(|byte| matches!(byte, b'"' | b'\''))
+    {
+        return match_quoted_secret_value(input, header_start, token_start, quote_byte, output);
     }
+    if let Some((slash_count, quote_byte)) = detect_escaped_quote(bytes, token_start) {
+        return match_escaped_quoted_secret_value(
+            input,
+            header_start,
+            token_start,
+            slash_count,
+            quote_byte,
+            output,
+        );
+    }
+    let token_end = advance_unquoted_secret_value(bytes, token_start);
     if token_end == token_start {
         return None;
     }
@@ -394,6 +581,139 @@ fn match_bearer_or_basic_prefix(tail_bytes: &[u8]) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Redacts a backslash-escaped quoted `Bearer`/`Basic` token (`\"...\"`, `\'...\'`, `\\\"...\\\"`)
+/// when closed by matching escaped quotes, an outer closing quote, or truncated at end-of-input.
+fn match_escaped_quoted_auth_token(
+    input: &str,
+    cursor: usize,
+    escape_start: usize,
+    slash_count: usize,
+    quote_byte: u8,
+    output: &mut String,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let inner_start = escape_start.saturating_add(slash_count).saturating_add(1);
+    let inner_end = advance_auth_token(bytes, inner_start);
+    if inner_end.saturating_sub(inner_start) < MIN_AUTH_TOKEN_BYTES {
+        return None;
+    }
+    let closing_quote_index = inner_end.saturating_add(slash_count);
+    let has_matching_closing = bytes
+        .get(inner_end..closing_quote_index)
+        .is_some_and(|slice| slice.iter().all(|byte| *byte == b'\\'))
+        && bytes.get(closing_quote_index) == Some(&quote_byte);
+    if has_matching_closing {
+        let after_closing = closing_quote_index.saturating_add(1);
+        output.push_str(&input[cursor..inner_start]);
+        output.push_str(REDACTED_MARKER);
+        output.push_str(&input[inner_end..after_closing]);
+        return Some(after_closing);
+    }
+    let truncated_at_boundary = bytes.get(inner_end) == Some(&quote_byte)
+        || bytes
+            .get(inner_end..)
+            .is_some_and(|tail| tail.iter().all(|byte| *byte == b'\\'));
+    if truncated_at_boundary {
+        output.push_str(&input[cursor..inner_start]);
+        output.push_str(REDACTED_MARKER);
+        return Some(inner_end);
+    }
+    None
+}
+
+/// Redacts a backslash-escaped quoted secret value (`\"...\"`, `\'...\'`, `\\\"...\\\"`)
+/// starting at `escape_start` while preserving outer delimiters.
+fn match_escaped_quoted_secret_value(
+    input: &str,
+    cursor: usize,
+    escape_start: usize,
+    slash_count: usize,
+    quote_byte: u8,
+    output: &mut String,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let value_start = escape_start + slash_count + 1;
+    let mut scan_index = value_start;
+    let mut closing_end: Option<usize> = None;
+
+    while scan_index < bytes.len() {
+        let byte = bytes[scan_index];
+        if byte == quote_byte {
+            break;
+        }
+        if byte == b'\\' {
+            let mut run = 0usize;
+            while bytes.get(scan_index.saturating_add(run)) == Some(&b'\\') {
+                run += 1;
+            }
+            let after_run = scan_index + run;
+            if bytes.get(after_run) == Some(&quote_byte) {
+                if run == slash_count {
+                    closing_end = Some(after_run + 1);
+                    break;
+                }
+                if run > slash_count && run % 2 == 1 {
+                    scan_index = after_run + 1;
+                    continue;
+                }
+                scan_index = if run % 2 == 0 { after_run } else { scan_index };
+                break;
+            }
+            if run % 2 == 1 && after_run < bytes.len() {
+                let char_length = input
+                    .get(after_run..)
+                    .and_then(|tail| tail.chars().next())
+                    .map_or(1, char::len_utf8);
+                scan_index = after_run + char_length;
+            } else {
+                scan_index = after_run;
+            }
+            continue;
+        }
+        scan_index += 1;
+    }
+
+    if scan_index == value_start {
+        return None;
+    }
+    output.push_str(&input[cursor..value_start]);
+    output.push_str(REDACTED_MARKER);
+    if let Some(after_closing) = closing_end {
+        output.push_str(&input[scan_index..after_closing]);
+        Some(after_closing)
+    } else {
+        Some(scan_index)
+    }
+}
+
+/// Redacts a single- or double-quoted `Bearer`/`Basic` token when closed or truncated at end-of-input.
+fn match_quoted_auth_token(
+    input: &str,
+    cursor: usize,
+    quote_start: usize,
+    quote_byte: u8,
+    output: &mut String,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let inner_start = quote_start + 1;
+    let inner_end = advance_auth_token(bytes, inner_start);
+    if inner_end.saturating_sub(inner_start) < MIN_AUTH_TOKEN_BYTES {
+        return None;
+    }
+    if bytes.get(inner_end) == Some(&quote_byte) {
+        output.push_str(&input[cursor..inner_start]);
+        output.push_str(REDACTED_MARKER);
+        output.push(char::from(quote_byte));
+        return Some(inner_end + 1);
+    }
+    if inner_end == bytes.len() {
+        output.push_str(&input[cursor..inner_start]);
+        output.push_str(REDACTED_MARKER);
+        return Some(inner_end);
+    }
+    None
 }
 
 /// Redacts a single- or double-quoted secret value starting at `quote_index` while preserving quotes.
@@ -460,12 +780,25 @@ fn match_secret_kv(input: &str, cursor: usize, output: &mut String) -> Option<us
     })?;
 
     let mut scan_index = cursor + matched_key.len();
-    // Consume matching closing quote on JSON/quoted keys such as `"password": "val"`.
-    if cursor > 0
-        && matches!(bytes[cursor - 1], b'"' | b'\'')
-        && bytes.get(scan_index) == Some(&bytes[cursor - 1])
-    {
-        scan_index += 1;
+    // Consume matching closing quote on JSON/quoted or backslash-escaped keys (`"password":`, `\"password\":`).
+    if cursor > 0 && matches!(bytes[cursor - 1], b'"' | b'\'') {
+        let quote_byte = bytes[cursor - 1];
+        if bytes.get(scan_index) == Some(&quote_byte) {
+            scan_index += 1;
+        } else {
+            let mut opening_slashes = 0usize;
+            while cursor >= 2 + opening_slashes && bytes[cursor - 2 - opening_slashes] == b'\\' {
+                opening_slashes += 1;
+            }
+            if opening_slashes % 2 == 1
+                && bytes
+                    .get(scan_index..scan_index.saturating_add(opening_slashes))
+                    .is_some_and(|slice| slice.iter().all(|byte| *byte == b'\\'))
+                && bytes.get(scan_index.saturating_add(opening_slashes)) == Some(&quote_byte)
+            {
+                scan_index += opening_slashes + 1;
+            }
+        }
     }
     while scan_index < bytes.len() && bytes[scan_index].is_ascii_whitespace() {
         scan_index += 1;
@@ -478,8 +811,21 @@ fn match_secret_kv(input: &str, cursor: usize, output: &mut String) -> Option<us
         scan_index += 1;
     }
 
-    if let Some(&quote_byte) = bytes.get(scan_index).filter(|b| matches!(b, b'"' | b'\'')) {
+    if let Some(&quote_byte) = bytes
+        .get(scan_index)
+        .filter(|byte| matches!(byte, b'"' | b'\''))
+    {
         return match_quoted_secret_value(input, cursor, scan_index, quote_byte, output);
+    }
+    if let Some((slash_count, quote_byte)) = detect_escaped_quote(bytes, scan_index) {
+        return match_escaped_quoted_secret_value(
+            input,
+            cursor,
+            scan_index,
+            slash_count,
+            quote_byte,
+            output,
+        );
     }
 
     if matched_key.eq_ignore_ascii_case("authorization") {
@@ -491,38 +837,33 @@ fn match_secret_kv(input: &str, cursor: usize, output: &mut String) -> Option<us
     }
 
     let value_start = scan_index;
-    while scan_index < bytes.len() && !is_secret_value_delimiter(bytes[scan_index]) {
-        scan_index += 1;
-    }
-    if scan_index == value_start {
+    let value_end = advance_unquoted_secret_value(bytes, value_start);
+    if value_end == value_start {
         return None;
     }
 
     output.push_str(&input[cursor..value_start]);
     output.push_str(REDACTED_MARKER);
-    Some(scan_index)
+    Some(value_end)
 }
 
-/// Attempts to match and redact `<scheme>://user:password@` for any RFC 3986 scheme at `cursor`.
-fn match_url_userinfo(input: &str, cursor: usize, output: &mut String) -> Option<usize> {
+/// Attempts to match and redact `://user:password@` anchored on `"://"` at `cursor` when
+/// immediately preceded by an RFC 3986 ASCII scheme containing at least one ASCII letter.
+fn match_url_userinfo(
+    input: &str,
+    cursor: usize,
+    was_pre_truncated: bool,
+    output: &mut String,
+) -> Option<usize> {
     let bytes = input.as_bytes();
-    if cursor > 0 && is_rfc3986_scheme_char(bytes[cursor - 1]) {
+    if cursor == 0 || bytes.get(cursor..cursor + 3) != Some(b"://") {
         return None;
     }
-    if !bytes.get(cursor).is_some_and(u8::is_ascii_alphabetic) {
-        return None;
-    }
-
-    let mut scheme_end = cursor + 1;
-    let scheme_limit = bytes.len().min(cursor + MAX_URI_SCHEME_BYTES);
-    while scheme_end < scheme_limit && is_rfc3986_scheme_char(bytes[scheme_end]) {
-        scheme_end += 1;
-    }
-    if bytes.get(scheme_end..scheme_end + 3) != Some(b"://") {
+    if !has_preceding_rfc3986_scheme(bytes, cursor) {
         return None;
     }
 
-    let authority_start = scheme_end + 3;
+    let authority_start = cursor + 3;
     let authority_tail = input.get(authority_start..)?;
     let stop = authority_tail
         .bytes()
@@ -531,14 +872,27 @@ fn match_url_userinfo(input: &str, cursor: usize, output: &mut String) -> Option
         })
         .unwrap_or(authority_tail.len());
     let authority = &authority_tail[..stop];
-    let at_index = authority.rfind('@')?;
-    let userinfo = &authority[..at_index];
-    let colon_index = userinfo.find(':')?;
 
-    output.push_str(&input[cursor..=(authority_start + colon_index)]);
-    output.push_str(REDACTED_MARKER);
-    output.push('@');
-    Some(authority_start + at_index + 1)
+    if let Some(at_index) = authority.rfind('@') {
+        let userinfo = &authority[..at_index];
+        let colon_index = userinfo.find(':')?;
+        output.push_str(&input[cursor..=(authority_start + colon_index)]);
+        output.push_str(REDACTED_MARKER);
+        output.push('@');
+        return Some(authority_start + at_index + 1);
+    }
+
+    if was_pre_truncated
+        && authority_start + stop == bytes.len()
+        && (authority.len() >= MAX_TRUNCATED_AUTHORITY_BYTES || authority.contains(REDACTED_MARKER))
+    {
+        let colon_index = authority.find(':')?;
+        output.push_str(&input[cursor..=(authority_start + colon_index)]);
+        output.push_str(REDACTED_MARKER);
+        return Some(bytes.len());
+    }
+
+    None
 }
 
 /// Parses `<event>[ | [message="..."] [key=value ...]]` after the `[SOURCE]` bracket.
@@ -634,7 +988,7 @@ fn parse_payload_value(payload: &str, start: usize) -> (String, usize) {
     (payload[start..cursor].to_owned(), cursor)
 }
 
-/// Advances [`collapse_control_chars`] by one Unicode scalar value and returns the next scan state.
+/// Advances [`collapse_control_chars_bounded`] by one Unicode scalar value and returns the next scan state.
 fn process_control_char(
     character: char,
     state: ControlScanState,
@@ -695,12 +1049,20 @@ fn quote_cleaned_value(cleaned: &str, always_quote: bool) -> String {
 }
 
 /// Scans `input` once in `O(N)` time, redacting URL userinfo, auth headers/tokens, and secret keys.
-fn redact_patterns_single_pass(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
+///
+/// When `emit_limit` is `Some(limit)`, stops starting new matches or emitting literal characters once
+/// `cursor >= limit` while still allowing patterns starting before `limit` to inspect the full tail.
+fn redact_patterns_single_pass(
+    input: &str,
+    was_pre_truncated: bool,
+    emit_limit: Option<usize>,
+) -> String {
+    let stop_at = emit_limit.map_or(input.len(), |limit| limit.min(input.len()));
+    let mut output = String::with_capacity(stop_at);
     let mut cursor = 0;
 
-    while cursor < input.len() {
-        if let Some(next) = match_url_userinfo(input, cursor, &mut output) {
+    while cursor < stop_at {
+        if let Some(next) = match_url_userinfo(input, cursor, was_pre_truncated, &mut output) {
             cursor = next;
             continue;
         }
@@ -721,9 +1083,162 @@ fn redact_patterns_single_pass(input: &str) -> String {
     output
 }
 
+/// Replaces all non-empty registered secrets in `stage` in a single left-to-right pass (preferring
+/// the longest match at each offset) without re-scanning emitted [`REDACTED_MARKER`] placeholders
+/// or matching inside `protected` spans. Maps an optional `source_limit` byte offset forward.
+fn redact_registered_secrets<'a>(
+    stage: Cow<'a, str>,
+    secrets: &[String],
+    protected: &[(usize, usize)],
+    source_limit: Option<usize>,
+) -> SecretRedactionOutcome<'a> {
+    if secrets.is_empty() || stage.is_empty() {
+        return SecretRedactionOutcome {
+            mapped_limit: source_limit,
+            protected_ranges: Vec::new(),
+            text: stage,
+        };
+    }
+
+    let input = stage.as_ref();
+    let mut candidates: Vec<(&str, usize)> = Vec::new();
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        if let Some(position) = find_next_unprotected_secret(input, secret, 0, protected) {
+            candidates.push((secret.as_str(), position));
+        }
+    }
+    if candidates.is_empty() {
+        return SecretRedactionOutcome {
+            mapped_limit: source_limit,
+            protected_ranges: Vec::new(),
+            text: stage,
+        };
+    }
+
+    let mut output = String::with_capacity(input.len());
+    let mut emitted_protected = Vec::new();
+    let mut cursor = 0usize;
+    let mut mapped_limit: Option<usize> = None;
+
+    while let Some(&(matched_secret, match_start)) = candidates
+        .iter()
+        .min_by_key(|&&(secret, position)| (position, Reverse(secret.len())))
+    {
+        if let Some(limit) = source_limit {
+            if mapped_limit.is_none() && limit <= match_start {
+                mapped_limit = Some(output.len().saturating_add(limit.saturating_sub(cursor)));
+            }
+        }
+        output.push_str(&input[cursor..match_start]);
+        let marker_start = output.len();
+        output.push_str(REDACTED_MARKER);
+        emitted_protected.push((marker_start, output.len()));
+        cursor = match_start + matched_secret.len();
+
+        if let Some(limit) = source_limit {
+            if mapped_limit.is_none() && limit <= cursor {
+                mapped_limit = Some(output.len());
+            }
+        }
+
+        let mut candidate_index = 0usize;
+        while candidate_index < candidates.len() {
+            let (secret, position) = candidates[candidate_index];
+            if position >= cursor {
+                candidate_index += 1;
+                continue;
+            }
+            if let Some(next_position) =
+                find_next_unprotected_secret(input, secret, cursor, protected)
+            {
+                candidates[candidate_index].1 = next_position;
+                candidate_index += 1;
+            } else {
+                candidates.swap_remove(candidate_index);
+            }
+        }
+    }
+
+    if let Some(limit) = source_limit {
+        if mapped_limit.is_none() {
+            mapped_limit = Some(output.len().saturating_add(limit.saturating_sub(cursor)));
+        }
+    }
+    output.push_str(&input[cursor..]);
+    SecretRedactionOutcome {
+        mapped_limit,
+        protected_ranges: emitted_protected,
+        text: Cow::Owned(output),
+    }
+}
+
+/// Sanitizes `raw` using a bounded lookahead window so secrets and URL credentials straddling
+/// `max_bytes` are redacted before clamping the final output to `max_bytes`.
+fn sanitize_bounded_log_value(raw: &str, max_bytes: usize, secrets: &[String]) -> String {
+    if raw.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+
+    let max_secret_bytes = secrets
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_LOG_SECRET_LOOKAHEAD_BYTES);
+    let lookahead_bytes =
+        MAX_LOG_PRE_SANITIZE_SLACK_BYTES.max(max_secret_bytes.saturating_add(256));
+    let cleaned_limit = max_bytes.saturating_add(lookahead_bytes);
+
+    if raw.len() <= cleaned_limit {
+        let sanitized = sanitize_log_text_with_truncation_flag(raw, secrets, false);
+        return truncate_utf8(&sanitized, max_bytes).to_owned();
+    }
+
+    let raw_scan_limit = cleaned_limit.saturating_mul(MAX_LOG_RAW_SCAN_MULTIPLIER);
+    let raw_window = truncate_utf8(raw, raw_scan_limit);
+    let hit_raw_limit = raw_window.len() < raw.len();
+    let pass_one = redact_registered_secrets(Cow::Borrowed(raw_window), secrets, &[], None);
+    let collapsed = collapse_control_chars_bounded(
+        pass_one.text.as_ref(),
+        cleaned_limit,
+        &pass_one.protected_ranges,
+    );
+
+    let was_pre_truncated = hit_raw_limit || collapsed.hit_limit;
+    let safe_source_limit = if was_pre_truncated {
+        let limit = truncate_utf8(
+            &collapsed.text,
+            collapsed.text.len().saturating_sub(lookahead_bytes),
+        )
+        .len();
+        if limit == 0 {
+            return String::new();
+        }
+        Some(limit)
+    } else {
+        None
+    };
+
+    let pass_two = redact_registered_secrets(
+        Cow::Owned(collapsed.text),
+        secrets,
+        &collapsed.protected_ranges,
+        safe_source_limit,
+    );
+    let sanitized = redact_patterns_single_pass(
+        pass_two.text.as_ref(),
+        was_pre_truncated,
+        pass_two.mapped_limit,
+    );
+    truncate_utf8(&sanitized, max_bytes).to_owned()
+}
+
 /// Sanitizes an event name into a single-line bounded token (`<domain>.<action>`).
 fn sanitize_event_token(raw_event: &str, secrets: &[String]) -> String {
-    let sanitized = collapse_control_chars(&sanitize_log_text(raw_event.trim(), secrets));
+    let sanitized = sanitize_bounded_log_value(raw_event.trim(), MAX_LOG_EVENT_BYTES, secrets);
     let mut token = String::with_capacity(sanitized.len().min(MAX_LOG_EVENT_BYTES));
     for byte in sanitized.bytes() {
         if token.len() >= MAX_LOG_EVENT_BYTES {
@@ -755,6 +1270,38 @@ fn sanitize_field_key(raw_key: &str) -> String {
         }
     }
     key
+}
+
+/// Redacts raw secrets, collapses control/ANSI/`BiDi` characters, re-runs secret redaction, and
+/// applies single-pass credential pattern redaction.
+fn sanitize_log_text_with_truncation_flag(
+    input: &str,
+    secrets: &[String],
+    was_pre_truncated: bool,
+) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+
+    let pass_one = redact_registered_secrets(Cow::Borrowed(input), secrets, &[], None);
+    let stage = if contains_control_or_escape(pass_one.text.as_ref()) {
+        let collapsed = collapse_control_chars_bounded(
+            pass_one.text.as_ref(),
+            usize::MAX,
+            &pass_one.protected_ranges,
+        );
+        redact_registered_secrets(
+            Cow::Owned(collapsed.text),
+            secrets,
+            &collapsed.protected_ranges,
+            None,
+        )
+        .text
+    } else {
+        pass_one.text
+    };
+
+    redact_patterns_single_pass(stage.as_ref(), was_pre_truncated, None)
 }
 
 #[cfg(test)]
@@ -942,9 +1489,435 @@ mod tests {
         assert!(!line.contains('\u{009B}'));
         assert!(!line.contains('\u{202E}'));
 
-        let collapsed = collapse_control_chars(
+        let collapsed = collapse_control_chars_bounded(
             "alpha\u{0085}beta\u{0080}\u{061C}\u{200E}\u{200F}\u{2066}gamma\u{2069}\x1b[1;33m!\x1b[31",
-        );
+            usize::MAX,
+            &[],
+        )
+        .text;
         assert_eq!(collapsed, "alpha betagamma!");
+    }
+
+    #[test]
+    fn secrets_and_url_credentials_straddling_truncation_boundary_must_not_leak() {
+        let secret = "super-secret-webdav-password-2026".to_owned();
+        let secrets = vec![secret.clone()];
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "secret_boundary".to_owned(),
+            format!("{}{secret}", "a".repeat(MAX_LOG_FIELD_VALUE_BYTES - 27)),
+        );
+        fields.insert(
+            "url_boundary".to_owned(),
+            format!(
+                "{}https://alice:MyRealPassword99@dav.example.com/vault",
+                "a".repeat(MAX_LOG_FIELD_VALUE_BYTES - 30)
+            ),
+        );
+        fields.insert(
+            "long_url_password".to_owned(),
+            format!(
+                "{}https://alice:{}@dav.example.com/vault",
+                "a".repeat(MAX_LOG_FIELD_VALUE_BYTES - 22),
+                "S".repeat(5_000)
+            ),
+        );
+        fields.insert("expanded_tokens".to_owned(), "token=a ".repeat(64));
+        fields.insert(
+            "bidi_smuggled_secret".to_owned(),
+            format!("{}{secret}", "\u{200E}".repeat(6_140)),
+        );
+
+        let message = format!(
+            "{}https://alice:MsgPassword99@dav.example.com/vault",
+            "b".repeat(MAX_LOG_MESSAGE_BYTES - 27)
+        );
+
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "sync.error",
+            fields: &fields,
+            level: LogLevel::Error,
+            message: Some(&message),
+            secrets: &secrets,
+            seq: 1,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            timestamp_iso: "2026-12-26T10:00:00.000Z",
+        });
+
+        assert!(
+            !entry.text.contains("super-secret-webdav"),
+            "partial registered secret leaked: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("MyRealPassword99"),
+            "field URL password leaked: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("MsgPassword99"),
+            "message URL password leaked: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("SSSS"),
+            "oversized URL password leaked: {}",
+            entry.text
+        );
+        assert!(
+            entry
+                .fields
+                .get("expanded_tokens")
+                .is_some_and(|value| value.len() <= MAX_LOG_FIELD_VALUE_BYTES),
+            "post-redaction field value must stay within MAX_LOG_FIELD_VALUE_BYTES"
+        );
+        assert!(
+            entry
+                .message
+                .as_ref()
+                .is_some_and(|value| value.len() <= MAX_LOG_MESSAGE_BYTES),
+            "post-redaction message must stay within MAX_LOG_MESSAGE_BYTES"
+        );
+    }
+
+    #[test]
+    fn ansi_and_bidi_sequences_cannot_bypass_secret_redaction() {
+        let secrets = vec!["my-secret-42".to_owned()];
+        let raw = "\x1b[31mpassword\x1b[0m=hunter2 Authorization: \x1b[33mBearer tok_secret_123456 https\u{200E}://alice:urlpass99@dav.example.com/vault my-secret\u{200E}-42";
+
+        let direct = sanitize_log_text(raw, &secrets);
+        assert!(!direct.contains("hunter2"), "direct got: {direct}");
+        assert!(
+            !direct.contains("tok_secret_123456"),
+            "direct got: {direct}"
+        );
+        assert!(!direct.contains("urlpass99"), "direct got: {direct}");
+        assert!(!direct.contains("my-secret-42"), "direct got: {direct}");
+
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "sync.diag",
+            fields: &BTreeMap::new(),
+            level: LogLevel::Warn,
+            message: Some(raw),
+            secrets: &secrets,
+            seq: 1,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            timestamp_iso: "2026-12-26T10:00:00.000Z",
+        });
+
+        assert!(!entry.text.contains("hunter2"), "entry got: {}", entry.text);
+        assert!(
+            !entry.text.contains("tok_secret_123456"),
+            "entry got: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("urlpass99"),
+            "entry got: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("my-secret-42"),
+            "entry got: {}",
+            entry.text
+        );
+    }
+
+    #[test]
+    fn url_userinfo_redaction_is_not_bypassed_by_preceding_scheme_chars_or_long_prefix() {
+        let cases = [
+            "401-https://alice:hunter2@dav.example.com/vault",
+            "...https://alice:hunter2@dav.example.com/vault",
+            "-https://alice:hunter2@dav.example.com/vault",
+            "+https://alice:hunter2@dav.example.com/vault",
+            "failed-webdav-sync-request-target-https://alice:hunter2@dav.example.com/vault",
+        ];
+        for raw in cases {
+            let sanitized = sanitize_log_text(raw, &[]);
+            assert!(
+                !sanitized.contains("hunter2"),
+                "password leaked for `{raw}` -> `{sanitized}`"
+            );
+            assert!(
+                sanitized.contains("alice:[REDACTED]@dav.example.com/vault"),
+                "expected redacted userinfo for `{raw}` -> `{sanitized}`"
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_json_secrets_and_quoted_authorization_tokens_are_redacted() {
+        let cases = [
+            r#"{"body":"{\"password\":\"hunter2\"}"}"#,
+            r#"{\"body\":\"{\\\"password\\\":\\\"hunter2\\\"}\"}"#,
+            r#"password=\"hunter2\""#,
+            r#"password=\"with \\\"inner\\\" hunter2\" ok"#,
+            r#"Authorization: Bearer "tok_abc123456""#,
+            "Authorization: Basic 'dXNlcjpwYXNz'",
+            r#"Authorization: Bearer \"tok_abc123456\""#,
+            r#"Bearer "tok_abc123456" Basic 'dXNlcjpwYXNz'"#,
+            r#"{"raw":"password=\"hunter2"}"#,
+        ];
+        for raw in cases {
+            let sanitized = sanitize_log_text(raw, &[]);
+            assert!(!sanitized.contains("hunter2"), "leaked in `{sanitized}`");
+            assert!(
+                !sanitized.contains("tok_abc123456"),
+                "leaked in `{sanitized}`"
+            );
+            assert!(
+                !sanitized.contains("dXNlcjpwYXNz"),
+                "leaked in `{sanitized}`"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_bounded_log_value_must_not_leak_secrets_across_safe_length_or_redaction_shrinkage()
+    {
+        let secret = "super-secret-webdav-password-2026".to_owned();
+        let secrets = vec![secret];
+        let mut fields = BTreeMap::new();
+
+        // Flaw 1a: pure ASCII newline padding hits hit_raw_limit && !hit_cleaned_limit,
+        // truncating `@dav.example.com/vault` before pattern redaction runs.
+        fields.insert(
+            "newline_url_leak".to_owned(),
+            format!(
+                "x{}{}https://alice:TopSecretPass99@dav.example.com/vault{}",
+                "\n".repeat(13_831),
+                "a".repeat(475),
+                "b".repeat(4_090)
+            ),
+        );
+
+        // Flaw 1b: BiDi-obfuscated registered secret straddling safe_length.
+        fields.insert(
+            "bidi_secret_leak".to_owned(),
+            format!(
+                "{}{}super-secret-webdav-\u{200E}password-2026{}",
+                "\u{200E}".repeat(4_610),
+                "a".repeat(475),
+                "b".repeat(4_100)
+            ),
+        );
+
+        // Flaw 2: pure ASCII redaction shrinkage pulls URL sliced at cleaned_limit into 0..512.
+        fields.insert(
+            "shrinkage_url_leak".to_owned(),
+            format!(
+                "password={} https://alice:RealPassword99@dav.example.com/vault",
+                "X".repeat(4_570)
+            ),
+        );
+
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "sync.error",
+            fields: &fields,
+            level: LogLevel::Error,
+            message: None,
+            secrets: &secrets,
+            seq: 1,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            timestamp_iso: "2026-12-27T00:00:00.000Z",
+        });
+
+        assert!(
+            !entry.text.contains("TopSecretPass99"),
+            "leaked newline URL password: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("super-secret-webdav-password"),
+            "leaked BiDi-obfuscated secret: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("RealPassword99"),
+            "leaked shrinkage URL password: {}",
+            entry.text
+        );
+
+        // Bonus edge case: large registered secret shrinking inside a truncated URL authority.
+        let long_secret = "S".repeat(4_000);
+        let long_secrets = vec![long_secret.clone()];
+        let mut long_fields = BTreeMap::new();
+        long_fields.insert(
+            "shrunk_url_authority_leak".to_owned(),
+            format!(
+                "{}https://alice:{long_secret}{}@dav.example.com/vault",
+                "a".repeat(500),
+                "TailSecret99".repeat(25)
+            ),
+        );
+        let long_entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "sync.error",
+            fields: &long_fields,
+            level: LogLevel::Error,
+            message: None,
+            secrets: &long_secrets,
+            seq: 2,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            timestamp_iso: "2026-12-27T00:00:00.000Z",
+        });
+        assert!(
+            !long_entry.text.contains("TailSecret99"),
+            "leaked truncated shrunk-authority URL password: {}",
+            long_entry.text
+        );
+    }
+
+    #[test]
+    fn standalone_bearer_and_basic_escaped_or_truncated_quoted_tokens_must_be_redacted() {
+        let escaped_json = r#"{"error":"rejected Bearer \"tok_abc123456\" and Basic \'dXNlcjpwYXNz\' and Bearer \\\"tok_nested99\\\""}"#;
+        let sanitized_escaped = sanitize_log_text(escaped_json, &[]);
+        assert!(
+            !sanitized_escaped.contains("tok_abc123456"),
+            "escaped quoted Bearer leaked: {sanitized_escaped}"
+        );
+        assert!(
+            !sanitized_escaped.contains("dXNlcjpwYXNz"),
+            "escaped quoted Basic leaked: {sanitized_escaped}"
+        );
+        assert!(
+            !sanitized_escaped.contains("tok_nested99"),
+            "triple-escaped quoted Bearer leaked: {sanitized_escaped}"
+        );
+
+        let truncated_quote = r#"upstream rejected Bearer "tok_abc123456"#;
+        let sanitized_truncated = sanitize_log_text(truncated_quote, &[]);
+        assert!(
+            !sanitized_truncated.contains("tok_abc123456"),
+            "unterminated quoted Bearer leaked: {sanitized_truncated}"
+        );
+
+        let truncated_escaped_json = r#"{"raw":"Bearer \"tok_json_cut99"}"#;
+        let sanitized_escaped_truncated = sanitize_log_text(truncated_escaped_json, &[]);
+        assert!(
+            !sanitized_escaped_truncated.contains("tok_json_cut99"),
+            "unterminated escaped-quote Bearer in JSON leaked: {sanitized_escaped_truncated}"
+        );
+
+        // Multi-word quoted phrases must not be falsely redacted.
+        assert_eq!(
+            sanitize_log_text(r#"Basic "authentication failed""#, &[]),
+            r#"Basic "authentication failed""#
+        );
+        assert_eq!(
+            sanitize_log_text(r#"Basic \"authentication failed\""#, &[]),
+            r#"Basic \"authentication failed\""#
+        );
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "long_quoted_bearer".to_owned(),
+            format!("{} Bearer \"{}\"", "a".repeat(489), "T".repeat(4_500)),
+        );
+        fields.insert(
+            "long_escaped_bearer".to_owned(),
+            format!("{} Bearer \\\"{}\\\"", "a".repeat(489), "E".repeat(4_500)),
+        );
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "sync.error",
+            fields: &fields,
+            level: LogLevel::Error,
+            message: None,
+            secrets: &[],
+            seq: 1,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            timestamp_iso: "2026-12-27T00:00:00.000Z",
+        });
+        assert!(
+            !entry.text.contains("TTTTTTTTTT"),
+            "long quoted Bearer leaked across cleaned_limit truncation: {}",
+            entry.text
+        );
+        assert!(
+            !entry.text.contains("EEEEEEEEEE"),
+            "long escaped quoted Bearer leaked across cleaned_limit truncation: {}",
+            entry.text
+        );
+    }
+
+    #[test]
+    fn redact_registered_secrets_must_not_rematch_redacted_marker_or_amplify_exponentially() {
+        let two_secrets = vec!["my-webdav-password-2026".to_owned(), "ACT".to_owned()];
+        assert_eq!(
+            sanitize_log_text("my-webdav-password-2026", &two_secrets),
+            "[REDACTED]",
+            "shorter secrets must not re-redact inside already emitted [REDACTED] markers"
+        );
+        assert_eq!(
+            sanitize_log_text("my-webdav-password-2026\nnext", &two_secrets),
+            "[REDACTED] next",
+            "pass 2 must not re-redact inside pass 1 [REDACTED] markers"
+        );
+
+        // Unsorted secret order must still prefer longest match without re-matching markers.
+        let unsorted_secrets = vec!["ACT".to_owned(), "my-webdav-password-2026".to_owned()];
+        assert_eq!(
+            sanitize_log_text("my-webdav-password-2026", &unsorted_secrets),
+            "[REDACTED]"
+        );
+
+        let substrings_17: Vec<String> = [
+            "REDACTED", "AC", "CT", "DA", "D]", "ED", "RE", "TE", "[R", "A", "C", "D", "E", "R",
+            "T", "[", "]",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let sanitized = sanitize_log_text("REDACTED", &substrings_17);
+        assert_eq!(
+            sanitized,
+            "[REDACTED]",
+            "8-byte input amplified to {} bytes under 17 registered secrets",
+            sanitized.len()
+        );
+        let sanitized_with_newline = sanitize_log_text("REDACTED\n", &substrings_17);
+        assert_eq!(
+            sanitized_with_newline,
+            "[REDACTED] ",
+            "newline pass amplified input to {} bytes under 17 registered secrets",
+            sanitized_with_newline.len()
+        );
+    }
+
+    #[test]
+    fn registered_secret_substring_inside_credential_must_not_break_pattern_redaction() {
+        let secrets = vec!["MyPass99".to_owned()];
+
+        let cases = [
+            ("password=MyPass99-rotated2026", "rotated2026"),
+            (
+                "Authorization: Bearer tok_MyPass99_secret_tail",
+                "secret_tail",
+            ),
+            ("Bearer MyPass99_secret_tail", "secret_tail"),
+            ("Bearer \"MyPass99_secret_tail\"", "secret_tail"),
+            (r#"Bearer \"MyPass99_secret_tail\""#, "secret_tail"),
+            ("password=\x1bMyPass99-rotated2026", "rotated2026"),
+            ("password=\x1b[31MyPass99-rotated2026", "rotated2026"),
+        ];
+
+        for (raw, leaked_suffix) in cases {
+            let sanitized = sanitize_log_text(raw, &secrets);
+            assert!(
+                !sanitized.contains(leaked_suffix),
+                "registering substring secret leaked `{leaked_suffix}` for `{raw}` -> `{sanitized}`"
+            );
+        }
+
+        assert_eq!(
+            sanitize_log_text("[password=MyPass99]", &secrets),
+            "[password=[REDACTED]]",
+            "outer bracket delimiter around secret kv must remain intact"
+        );
+        assert_eq!(
+            sanitize_log_text("Bearer MyPass99_secret_tail trailing text", &secrets),
+            "Bearer [REDACTED] trailing text",
+            "trailing prose after redacted auth token must remain intact"
+        );
     }
 }

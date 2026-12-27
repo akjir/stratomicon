@@ -13,8 +13,8 @@ use crate::common;
 use std::fs;
 
 use stratomicon_core::{
-    ArgumentToken, BlockMember, BlockNode, CoreError, CreateEntityRequest, FieldNode,
-    MutationSource, OpenedVaultFile, RawNomSaveResult, Revision,
+    ArgumentToken, BlockMember, BlockNode, CoreError, CreateEntityRequest, DeleteBlockRequest,
+    FieldNode, MutationSource, OpenedVaultFile, RawNomSaveResult, Revision,
 };
 
 fn assert_revision_conflict<T: std::fmt::Debug>(
@@ -394,4 +394,131 @@ fn invalid_revision_format_must_not_exist_and_optional_structural_guards_enforce
         .expect("delete_vault_file with None revision must succeed");
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn save_entity_save_raw_nom_and_move_entity_return_revision_conflict_on_divergent_disk_state() {
+    let vault_dir = common::unique_temp_vault("occ-divergent-disk");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // 1. save_entity with stale revision after concurrent block deletion (tombstone written)
+    // must report RevisionConflict instead of NomBase(DuplicateIdentifier).
+    let created = core
+        .create_entity(&sample_document_request(
+            "notes/Shared.nom",
+            vec![
+                text_block("b1BlKa", "First block"),
+                text_block("b2BlKb", "Second block"),
+            ],
+        ))
+        .expect("create shared entity");
+    let entity_id = created.file.entity.id.clone();
+    let rev1 = created.revision.clone();
+
+    let deleted = core
+        .delete_block(&DeleteBlockRequest {
+            block_id: "b2BlKb".to_owned(),
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.clone(),
+            expected_revision: rev1.clone(),
+        })
+        .expect("concurrent delete_block");
+    let rev2 = deleted.revision;
+
+    let mut stale_file = created.file;
+    if let Some(BlockMember::Field(field)) = stale_file.entity.blocks[0].children.first_mut() {
+        field.arguments = vec![ArgumentToken::QuotedString("Stale edit".to_owned())];
+    }
+    assert_revision_conflict(
+        core.save_entity(&stale_file, &rev1),
+        "notes/Shared.nom",
+        &rev1,
+        Some(&rev2),
+    );
+
+    // 2. save_raw_nom with stale revision after concurrent directive change via save_raw_nom_file
+    // must report RevisionConflict instead of EntityDirectiveMismatch.
+    let created_two = core
+        .create_entity(&sample_document_request(
+            "notes/Directive.nom",
+            vec![text_block("b1DrC1", "Directive body")],
+        ))
+        .expect("create directive entity");
+    let entity_two_id = created_two.file.entity.id.clone();
+    let rev_a = created_two.revision.clone();
+    let changed_directive_raw =
+        format!("NOM 1.0.0\n\nnote {entity_two_id} 2026-12-06T00:00:05Z {{\n}}\n");
+    let saved_changed = core
+        .save_raw_nom_file("notes/Directive.nom", &changed_directive_raw, &rev_a)
+        .expect("raw save changing directive");
+    let rev_b = match saved_changed {
+        RawNomSaveResult::Valid { detail } => Some(detail.revision),
+        RawNomSaveResult::Invalid { .. } => None,
+    }
+    .expect("expected valid raw save");
+    assert_revision_conflict(
+        core.save_raw_nom(&entity_two_id, &created_two.raw_nom, &rev_a),
+        "notes/Directive.nom",
+        &rev_a,
+        Some(&rev_b),
+    );
+
+    // 3. move_entity with stale Some(revision) after disk was externally overwritten with broken
+    // `.nom` syntax or non-UTF-8 bytes must report RevisionConflict instead of NomBase/Io.
+    let broken_bytes = b"BROKEN\n";
+    fs::write(vault_dir.join("notes/Directive.nom"), broken_bytes).expect("write broken nom");
+    let rev_broken = Revision::from_bytes(broken_bytes).into_string();
+    assert_revision_conflict(
+        core.move_entity(&entity_two_id, "notes/Moved.nom", Some(&rev_b)),
+        "notes/Directive.nom",
+        &rev_b,
+        Some(&rev_broken),
+    );
+
+    let non_utf8_bytes: &[u8] = &[0xFF, 0xFE, 0xFD];
+    fs::write(vault_dir.join("notes/Directive.nom"), non_utf8_bytes).expect("write non-utf8");
+    let rev_non_utf8 = Revision::from_bytes(non_utf8_bytes).into_string();
+    assert_revision_conflict(
+        core.move_entity(&entity_two_id, "notes/Moved.nom", Some(&rev_b)),
+        "notes/Directive.nom",
+        &rev_b,
+        Some(&rev_non_utf8),
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn save_raw_nom_rejects_on_disk_entity_id_mismatch_when_index_is_stale() {
+    let vault_directory = common::unique_temp_vault("save-raw-nom-id-mismatch");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let created = core
+        .create_entity(&sample_document_request("notes/Target.nom", Vec::new()))
+        .expect("create E1");
+    let entity_one_id = created.file.entity.id.clone();
+
+    // Externally overwrite notes/Target.nom with a different entity E2 (same directive "document").
+    let foreign_raw =
+        "NOM 1.0.0\n\ndocument 2fOrEiGn02 2026-12-06T00:00:05Z {\n    doc_spec 0.1.0\n}\n";
+    fs::write(vault_directory.join("notes/Target.nom"), foreign_raw).expect("write foreign entity");
+    let foreign_revision = Revision::from_bytes(foreign_raw.as_bytes()).into_string();
+
+    let result = core.save_raw_nom(&entity_one_id, &created.raw_nom, &foreign_revision);
+    assert!(
+        matches!(result, Err(CoreError::EntityIdMismatch)),
+        "save_raw_nom must reject overwriting a foreign entity on disk, got {result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(vault_directory.join("notes/Target.nom")).expect("read untouched file"),
+        foreign_raw
+    );
+    let _ = fs::remove_dir_all(&vault_directory);
 }

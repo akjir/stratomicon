@@ -58,7 +58,8 @@ pub use self::remote::{
     SyncRemote, MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES,
 };
 pub use self::resolution::{
-    allowed_strategies_for_conflict, apply_nom_block_resolutions, build_side_snapshot,
+    allowed_strategies_for_conflict, apply_nom_block_resolutions,
+    apply_nom_block_resolutions_with_baseline, build_side_snapshot,
     build_unique_conflict_copy_path, compute_nom_block_diffs, is_valid_conflict_id,
     revision_matches_bytes, stamp_nom_monotonically, ResolveSyncConflictRequest,
     SyncBlockMergeChoice, SyncConflictBlockDiff, SyncConflictBlockStatus, SyncConflictDetail,
@@ -73,7 +74,8 @@ pub use self::simulator::SyncSimulator;
 pub use self::store::{
     PersistentBaselineEntry, PersistentBaselineState, MAX_PREVIOUS_REMOTE_ETAGS,
     MAX_STORED_SYNC_CONFLICTS, MAX_SYNC_BASELINE_BLOB_BYTES, MAX_SYNC_BASELINE_ENTRIES,
-    MAX_SYNC_BASELINE_FILE_BYTES, MAX_SYNC_CONFLICT_FILE_BYTES, SYNC_STORE_SCHEMA_VERSION,
+    MAX_SYNC_BASELINE_FILE_BYTES, MAX_SYNC_CONFLICT_BLOCK_IDS, MAX_SYNC_CONFLICT_FILE_BYTES,
+    SYNC_STORE_SCHEMA_VERSION,
 };
 pub use self::verify::{
     ConvergenceViolation, IntegrityViolation, VaultConvergenceReport, VaultIntegrityReport,

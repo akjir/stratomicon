@@ -3,13 +3,13 @@
 
 //! Public and internal data types and capacity bounds for [`crate::registry::PluginRegistry`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use stratomicon_library::semver::SemVer;
-use stratomicon_library::{sha256_bytes, SHA256_DIGEST_BYTES};
+use stratomicon_library::{constant_time_eq_bytes, sha256_bytes, SHA256_DIGEST_BYTES};
 
 use crate::error::PluginError;
 use crate::manifest::types::{
@@ -17,7 +17,10 @@ use crate::manifest::types::{
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
     ViewDeclSpec, WasmMode,
 };
-use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
+use crate::package::directory::{
+    ConditionalAssetRequest, ConditionalPluginAssetRead, PluginPackageFormat, PluginPackageSource,
+};
+use crate::package::safe_fs::{AssetIntegrityCheck, PackageHashSummary, VerifiedPackageFile};
 use crate::security::{
     PluginCodeAuditability, PluginExecutionModel, PluginIsolationLevel, PluginStatus,
     PluginTrustRequirement, RiskLevel, WasmSandboxLimits,
@@ -28,6 +31,9 @@ use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey};
 
 /// Maximum number of plugins loaded into a single registry.
 pub const MAX_REGISTERED_PLUGINS: usize = 128;
+
+/// Maximum cumulative active `STRAT-RULESET` files read across active plugins (`MAX_ACTIVE_RULESETS`).
+pub(crate) const MAX_ACTIVE_PLUGIN_RULESETS: usize = 256;
 
 /// Maximum number of candidate plugin packages scanned in a single plugin directory.
 pub(crate) const MAX_DISCOVERED_PACKAGES: usize = MAX_REGISTERED_PLUGINS * 4;
@@ -170,9 +176,11 @@ pub struct PreparedWasmInvocation {
     pub(crate) engine: Arc<dyn WasmEngine>,
     pub(crate) inline_wasm_bytes: Option<Arc<[u8]>>,
     pub(crate) limits: WasmSandboxLimits,
+    pub(crate) origin: PluginOrigin,
     pub(crate) package_sha256: Option<String>,
     pub(crate) package_source: PluginPackageSource,
     pub(crate) plugin_id: String,
+    pub(crate) verified_wasm_sha256: Option<[u8; SHA256_DIGEST_BYTES]>,
     pub(crate) wasm_path: String,
 }
 
@@ -199,6 +207,8 @@ impl PreparedWasmInvocation {
                 self.inline_wasm_bytes.as_deref(),
                 &self.package_source,
                 &self.wasm_path,
+                self.origin,
+                self.verified_wasm_sha256,
                 self.limits.max_module_bytes,
             )
         };
@@ -235,6 +245,7 @@ impl PreparedWasmInvocation {
 #[derive(Clone, Debug)]
 pub struct ResolvedPluginAsset {
     pub(crate) asset_path: String,
+    pub(crate) integrity: AssetIntegrityCheck,
     pub(crate) origin: PluginOrigin,
     pub(crate) package_sha256: Option<String>,
     pub(crate) package_source: PluginPackageSource,
@@ -251,12 +262,14 @@ impl ResolvedPluginAsset {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the asset is missing, invalid, exceeds `max_bytes`, or fails
+    /// load-time integrity verification.
     pub fn compute_etag(&self, max_bytes: usize) -> Result<String, PluginError> {
         self.package_source.compute_asset_etag(
             &self.asset_path,
             self.package_sha256.as_deref(),
             max_bytes,
+            self.integrity,
         )
     }
 
@@ -266,28 +279,84 @@ impl ResolvedPluginAsset {
         self.origin
     }
 
-    /// Reads the contained asset bytes off-lock while enforcing `max_bytes`.
+    /// Reads the contained asset bytes off-lock while enforcing `max_bytes` and load-time pinning.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the asset is missing, invalid, exceeds `max_bytes`, or fails
+    /// load-time SHA-256 verification.
     pub fn read_bytes(&self, max_bytes: usize) -> Result<Vec<u8>, PluginError> {
-        self.package_source.read_file(&self.asset_path, max_bytes)
+        self.package_source
+            .read_file_verified(&self.asset_path, max_bytes, self.integrity)
     }
 
-    /// Reads at most `length` bytes starting at `start` off-lock while enforcing `max_bytes`.
+    /// Evaluates `If-None-Match`, `Range`, and `GET`/`HEAD` off-lock against a single opened file
+    /// descriptor (for directory packages) or verified archive entry (for `.nomp` packages) so
+    /// `ETag`, `total_size`, and returned bytes always describe the exact same verified asset version.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the asset is missing, invalid, escapes containment, exceeds
+    /// `max_bytes`, or fails load-time SHA-256 verification.
+    pub fn read_conditional(
+        &self,
+        head_only: bool,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<ConditionalPluginAssetRead, PluginError> {
+        self.read_conditional_with_if_range(head_only, if_none_match, None, range_header, max_bytes)
+    }
+
+    /// Evaluates `If-None-Match`, `If-Range` (strong comparison per RFC 9110 Section 13.1.5),
+    /// `Range`, and `GET`/`HEAD` off-lock against a single opened file descriptor (for directory
+    /// packages) or verified archive entry (for `.nomp` packages).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the asset is missing, invalid, escapes containment, exceeds
+    /// `max_bytes`, or fails load-time SHA-256 verification.
+    pub fn read_conditional_with_if_range(
+        &self,
+        head_only: bool,
+        if_none_match: Option<&str>,
+        if_range: Option<&str>,
+        range_header: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<ConditionalPluginAssetRead, PluginError> {
+        let request = ConditionalAssetRequest {
+            head_only,
+            if_none_match,
+            if_range,
+            integrity: self.integrity,
+            max_bytes,
+            package_sha256: self.package_sha256.as_deref(),
+            range_header,
+            raw_relative_path: &self.asset_path,
+        };
+        self.package_source.read_asset_conditional(&request)
+    }
+
+    /// Reads at most `length` bytes starting at `start` off-lock while enforcing `max_bytes` and
+    /// load-time SHA-256 verification when pinned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the asset is missing, invalid, exceeds `max_bytes`, or fails
+    /// load-time SHA-256 verification.
     pub fn read_range(
         &self,
         start: u64,
         length: usize,
         max_bytes: usize,
     ) -> Result<Vec<u8>, PluginError> {
-        self.package_source
-            .read_file_range(&self.asset_path, start, length, max_bytes)
+        self.package_source.read_file_range(
+            &self.asset_path,
+            start,
+            length,
+            max_bytes,
+            self.integrity,
+        )
     }
 
     /// Computes both the quoted HTTP `ETag` validator and exact byte size without reading or
@@ -295,12 +364,14 @@ impl ResolvedPluginAsset {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the asset is missing, invalid, exceeds `max_bytes`, or fails
+    /// load-time integrity verification.
     pub fn stat_etag_and_size(&self, max_bytes: usize) -> Result<(String, u64), PluginError> {
         self.package_source.compute_asset_etag_and_size(
             &self.asset_path,
             self.package_sha256.as_deref(),
             max_bytes,
+            self.integrity,
         )
     }
 
@@ -308,37 +379,11 @@ impl ResolvedPluginAsset {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the asset is missing, invalid, exceeds `max_bytes`, or fails
+    /// load-time integrity verification.
     pub fn stat_size(&self, max_bytes: usize) -> Result<u64, PluginError> {
         self.stat_etag_and_size(max_bytes).map(|(_, size)| size)
     }
-}
-
-/// Loads `.wasm` bytes from inline memory or backing package on compiled-module cache miss.
-pub(crate) fn load_wasm_bytes_for_plan(
-    inline_wasm_bytes: Option<&[u8]>,
-    package_source: &PluginPackageSource,
-    wasm_path: &str,
-    max_module_bytes: usize,
-) -> Result<Vec<u8>, PluginError> {
-    if let Some(inline_bytes) = inline_wasm_bytes {
-        if inline_bytes.len() > max_module_bytes {
-            return Err(PluginError::WasmModuleTooLarge {
-                length: inline_bytes.len(),
-                max_length: max_module_bytes,
-            });
-        }
-        return Ok(inline_bytes.to_vec());
-    }
-    package_source
-        .read_file(wasm_path, max_module_bytes)
-        .map_err(|error| match error {
-            PluginError::AssetNotFound => PluginError::WasmArtifactMissing,
-            PluginError::AssetTooLarge { length, max_length } => {
-                PluginError::WasmModuleTooLarge { length, max_length }
-            }
-            other => other,
-        })
 }
 
 /// Validated external plugin entries staged prior to atomic replacement in `PluginRegistry`.
@@ -357,6 +402,8 @@ pub(crate) struct DiscoveredPlugin {
     pub(crate) manifest: PluginManifest,
     /// Unified read-only directory or `.nomp` archive backend.
     pub(crate) package_source: PluginPackageSource,
+    /// Load-time digests of `plugin.nom`, rulesets, seeds, and views parsed prior to package hashing.
+    pub(crate) parsed_file_digests: BTreeMap<String, VerifiedPackageFile>,
     /// Parsed `SemVer` 2.0.0 version for precedence ranking.
     pub(crate) version: SemVer,
 }
@@ -371,6 +418,8 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) inline_rulesets: BTreeMap<String, String>,
     /// In-memory starter vault seed sources registered for synthetic inline Core plugins.
     pub(crate) inline_vault_seeds: BTreeMap<String, String>,
+    /// In-memory declarative `.nom` views keyed by normalized declared `view_file.path`.
+    pub(crate) inline_views: BTreeMap<String, DeclarativeViewSpec>,
     /// Optional shared in-memory WebAssembly bytes attached to an inline plugin registration.
     pub(crate) inline_wasm_bytes: Option<Arc<[u8]>>,
     /// Precomputed SHA-256 digest of `inline_wasm_bytes`, computed once at registration.
@@ -383,40 +432,165 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) package_sha256: Option<String>,
     /// Backing read-only package source.
     pub(crate) package_source: PluginPackageSource,
+    /// Bounded per-file load-time digests captured during canonical package hashing.
+    pub(crate) verified_file_digests: BTreeMap<String, VerifiedPackageFile>,
+    /// Verified load-time SHA-256 digest of the packaged `.wasm` artifact captured during hashing.
+    pub(crate) verified_wasm_sha256: Option<[u8; SHA256_DIGEST_BYTES]>,
     /// Cached `.wasm` artifact availability computed at registration, discovery, or reload time.
     pub(crate) wasm_artifact_available: bool,
+    /// True when this Core plugin passed [`crate::package::CorePluginWhitelist`] verification.
+    pub(crate) whitelist_verified: bool,
+}
+
+/// Owned initialization payload used to construct a [`RegisteredPlugin`].
+pub(crate) struct RegisteredPluginInit {
+    pub(crate) declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
+    pub(crate) declarative_views: Vec<DeclarativeViewSpec>,
+    pub(crate) hash_summary: Option<PackageHashSummary>,
+    pub(crate) inline_wasm_bytes: Option<Vec<u8>>,
+    pub(crate) manifest: PluginManifest,
+    pub(crate) origin: PluginOrigin,
+    pub(crate) package_source: PluginPackageSource,
+    pub(crate) whitelist_verified: bool,
 }
 
 impl RegisteredPlugin {
-    /// Constructs a [`RegisteredPlugin`], precomputes any inline WASM SHA-256, and caches
-    /// `.wasm` artifact availability once.
+    /// Constructs a [`RegisteredPlugin`], precomputes any inline WASM SHA-256, pins per-file and
+    /// `.wasm` digests captured during canonical hashing, and caches `.wasm` availability once.
     #[must_use]
-    pub(crate) fn new(
-        manifest: PluginManifest,
-        origin: PluginOrigin,
-        package_source: PluginPackageSource,
-        package_sha256: Option<String>,
-        inline_wasm_bytes: Option<Vec<u8>>,
-        declarative_views: Vec<DeclarativeViewSpec>,
-        declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
-    ) -> Self {
-        let inline_wasm_bytes: Option<Arc<[u8]>> = inline_wasm_bytes.map(Arc::from);
+    pub(crate) fn new(init: RegisteredPluginInit) -> Self {
+        let (package_sha256, verified_file_digests) = match init.hash_summary {
+            Some(summary) => (Some(summary.package_sha256), summary.file_digests),
+            None => (None, BTreeMap::new()),
+        };
+        let verified_wasm_sha256 = init.manifest.wasm.as_ref().and_then(|wasm_spec| {
+            verified_file_digests
+                .get(&wasm_spec.path)
+                .map(|file| file.sha256)
+        });
+        let inline_wasm_bytes: Option<Arc<[u8]>> = init.inline_wasm_bytes.map(Arc::from);
         let inline_wasm_sha256 = inline_wasm_bytes.as_deref().map(sha256_bytes);
-        let wasm_artifact_available = manifest.wasm.as_ref().is_some_and(|wasm_spec| {
-            inline_wasm_bytes.is_some() || package_source.has_file(&wasm_spec.path)
+        let wasm_artifact_available = init.manifest.wasm.as_ref().is_some_and(|wasm_spec| {
+            inline_wasm_bytes.is_some()
+                || verified_wasm_sha256.is_some()
+                || (package_sha256.is_none() && init.package_source.has_file(&wasm_spec.path))
         });
         Self {
-            declarative_view_diagnostics,
-            declarative_views,
+            declarative_view_diagnostics: init.declarative_view_diagnostics,
+            declarative_views: init.declarative_views,
             inline_rulesets: BTreeMap::new(),
             inline_vault_seeds: BTreeMap::new(),
+            inline_views: BTreeMap::new(),
             inline_wasm_bytes,
             inline_wasm_sha256,
-            manifest,
-            origin,
+            manifest: init.manifest,
+            origin: init.origin,
             package_sha256,
-            package_source,
+            package_source: init.package_source,
+            verified_file_digests,
+            verified_wasm_sha256,
             wasm_artifact_available,
+            whitelist_verified: init.whitelist_verified,
         }
+    }
+
+    /// Returns the asset integrity verification policy for `normalized_relative_path`.
+    ///
+    /// Enforces load-time SHA-256 pinning for whitelist-verified Core plugins and all packaged
+    /// External plugins while preserving live dev-mode UI asset reads for unverified Core loads.
+    #[must_use]
+    pub(crate) fn asset_integrity_for(
+        &self,
+        normalized_relative_path: &str,
+    ) -> AssetIntegrityCheck {
+        if self.package_sha256.is_none() {
+            return AssetIntegrityCheck::Unpinned;
+        }
+        if self.origin == PluginOrigin::Core && !self.whitelist_verified {
+            return AssetIntegrityCheck::Unpinned;
+        }
+        AssetIntegrityCheck::Pinned {
+            expected: self
+                .verified_file_digests
+                .get(normalized_relative_path)
+                .copied(),
+            origin: self.origin,
+        }
+    }
+
+    /// Returns strict load-time SHA-256 pinning for declared ruleset and vault-seed reads on any
+    /// packaged plugin (Core or External).
+    #[must_use]
+    pub(crate) fn declared_artifact_integrity_for(
+        &self,
+        normalized_relative_path: &str,
+    ) -> AssetIntegrityCheck {
+        if self.package_sha256.is_none() {
+            return AssetIntegrityCheck::Unpinned;
+        }
+        AssetIntegrityCheck::Pinned {
+            expected: self
+                .verified_file_digests
+                .get(normalized_relative_path)
+                .copied(),
+            origin: self.origin,
+        }
+    }
+}
+
+/// Validated Core plugin entries and startup-exclusion IDs staged prior to atomic replacement.
+pub(crate) struct StagedCorePlugins {
+    /// Staged Core plugin entries ready to commit atomically.
+    pub(crate) entries: Vec<(String, RegisteredPlugin)>,
+    /// Core plugin identifiers skipped by active startup exclusions during this scan.
+    pub(crate) excluded_core_ids: BTreeSet<String>,
+}
+
+/// Loads `.wasm` bytes from inline memory or backing package on compiled-module cache miss and
+/// verifies packaged bytes against the load-time `verified_wasm_sha256` digest in constant time.
+pub(crate) fn load_wasm_bytes_for_plan(
+    inline_wasm_bytes: Option<&[u8]>,
+    package_source: &PluginPackageSource,
+    wasm_path: &str,
+    origin: PluginOrigin,
+    verified_wasm_sha256: Option<[u8; SHA256_DIGEST_BYTES]>,
+    max_module_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
+    if let Some(inline_bytes) = inline_wasm_bytes {
+        if inline_bytes.len() > max_module_bytes {
+            return Err(PluginError::WasmModuleTooLarge {
+                length: inline_bytes.len(),
+                max_length: max_module_bytes,
+            });
+        }
+        return Ok(inline_bytes.to_vec());
+    }
+    let loaded = package_source
+        .read_file(wasm_path, max_module_bytes)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::WasmArtifactMissing,
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::WasmModuleTooLarge { length, max_length }
+            }
+            other => other,
+        })?;
+    let Some(expected_digest) = verified_wasm_sha256 else {
+        return Err(wasm_integrity_mismatch_error(origin));
+    };
+    let actual_digest = sha256_bytes(&loaded);
+    if !constant_time_eq_bytes(&actual_digest, &expected_digest) {
+        return Err(wasm_integrity_mismatch_error(origin));
+    }
+    Ok(loaded)
+}
+
+/// Returns the fail-closed integrity error used when a lazily loaded `.wasm` binary diverges
+/// from the verified load-time digest.
+fn wasm_integrity_mismatch_error(origin: PluginOrigin) -> PluginError {
+    match origin {
+        PluginOrigin::Core => PluginError::CorePluginHashMismatch,
+        PluginOrigin::External => PluginError::WasmExecutionFailed {
+            reason: "plugin WASM binary digest does not match verified package".into(),
+        },
     }
 }

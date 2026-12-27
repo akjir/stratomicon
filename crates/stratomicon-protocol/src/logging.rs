@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
     LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogLevel, LogLineEntry,
-    LogMetadata, LogSnapshot, MAX_LOG_FIELD_COUNT, MAX_LOG_FIELD_VALUE_BYTES,
+    LogMetadata, LogSnapshot, MAX_LOG_FIELD_COUNT,
 };
 
 /// Maximum UTF-8 byte length accepted for a single normalized log field key.
@@ -366,9 +366,13 @@ pub struct PluginLogBatchEntryDto {
     pub message: Option<String>,
 }
 
-/// Normalizes an optional JSON field map into bounded single-line `String` key-value pairs,
+/// Normalizes an optional JSON field map into sanitized keys and single-line `String` values,
 /// matching WASM guest scalar coercion (`[array len=N]`, `{object keys=N}`) so numbers, booleans,
 /// and nulls never fail wire deserialization across IPC or HTTP.
+///
+/// Field keys are filtered to ASCII identifier characters `[A-Za-z0-9_.-]` before enforcing
+/// [`MAX_LOG_FIELD_KEY_BYTES`], and string values are preserved untruncated so `stratomicon-core`
+/// completes secret and URL-credential redaction before applying its final field value cap.
 #[must_use]
 pub fn normalize_json_log_fields(
     raw: Option<&BTreeMap<String, JsonValue>>,
@@ -378,42 +382,50 @@ pub fn normalize_json_log_fields(
         return normalized;
     };
     for (raw_key, value) in map.iter().take(MAX_LOG_FIELD_COUNT) {
-        let key = truncate_utf8_bytes(raw_key.trim(), MAX_LOG_FIELD_KEY_BYTES);
+        let key = sanitize_log_field_key(raw_key);
         if key.is_empty() {
             continue;
         }
-        normalized.insert(key.to_owned(), stringify_json_log_value(value));
+        normalized.insert(key, stringify_json_log_value(value));
     }
     normalized
 }
 
-/// Converts a single JSON field value into a bounded string without recursive container serialization.
+/// Filters `raw_key` to safe ASCII identifier characters up to [`MAX_LOG_FIELD_KEY_BYTES`],
+/// matching `stratomicon-core`'s sanitizer so non-identifier padding cannot truncate secret keys.
+fn sanitize_log_field_key(raw_key: &str) -> String {
+    let mut key = String::with_capacity(raw_key.len().min(MAX_LOG_FIELD_KEY_BYTES));
+    for byte in raw_key.trim().bytes() {
+        if key.len() >= MAX_LOG_FIELD_KEY_BYTES {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
+            key.push(char::from(byte));
+        }
+    }
+    key
+}
+
+/// Converts a single JSON field value into a string without recursive container serialization,
+/// deferring string length truncation to `stratomicon-core` after secret redaction completes.
 fn stringify_json_log_value(value: &JsonValue) -> String {
     match value {
         JsonValue::Null => "null".to_owned(),
         JsonValue::Bool(flag) => flag.to_string(),
         JsonValue::Number(number) => number.to_string(),
-        JsonValue::String(text) => truncate_utf8_bytes(text, MAX_LOG_FIELD_VALUE_BYTES).to_owned(),
+        JsonValue::String(text) => text.clone(),
         JsonValue::Array(items) => format!("[array len={}]", items.len()),
         JsonValue::Object(entries) => format!("{{object keys={}}}", entries.len()),
     }
 }
 
-/// Truncates `text` at a valid UTF-8 character boundary no longer than `max_bytes`.
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut boundary = max_bytes;
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    &text[..boundary]
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use stratomicon_core::{MutationSource, RuntimeMode};
+
+    use crate::bridge::CoreBridge;
+    use crate::config::ConfigScopeDto;
 
     use super::*;
 
@@ -442,5 +454,69 @@ mod tests {
         );
         assert_eq!(normalized.get("text").map(String::as_str), Some("ok"));
         assert!(!normalized.contains_key(""));
+    }
+
+    #[test]
+    fn normalize_json_log_fields_does_not_bypass_core_secret_redaction() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let scope = ConfigScopeDto {
+            kind: "module".to_owned(),
+            name: "logging".to_owned(),
+        };
+        bridge
+            .set_config_option(scope.clone(), "enabled", &json!(true))
+            .expect("enable logging");
+        bridge
+            .set_config_option(scope, "level", &json!("debug"))
+            .expect("set debug log level");
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            core.register_log_secret("VaultWebDavSecret2026!");
+        }
+
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            "url_detail".to_owned(),
+            json!(format!(
+                "{} https://alice:SuperSecretPassword99@dav.example.com/vault",
+                "a".repeat(480)
+            )),
+        );
+        raw.insert(
+            "secret_detail".to_owned(),
+            json!(format!("{} VaultWebDavSecret2026!", "x".repeat(495))),
+        );
+        raw.insert(format!("{}password", "!".repeat(60)), json!("hunter2"));
+
+        let normalized = normalize_json_log_fields(Some(&raw));
+        bridge
+            .log_event("error", "transport", "sync.failed", &normalized, None)
+            .expect("log event");
+
+        let logs = bridge.get_logs().expect("read logs");
+        let line = logs
+            .lines
+            .iter()
+            .find(|entry| entry.text.contains("sync.failed"))
+            .expect("recorded sync.failed line");
+        assert!(
+            !line.text.contains("SuperSecretPass"),
+            "URL password leaked: {}",
+            line.text
+        );
+        assert!(
+            !line.text.contains("VaultWebDavSecre"),
+            "registered secret prefix leaked: {}",
+            line.text
+        );
+        assert!(
+            !line.text.contains("hunter2"),
+            "secret field value leaked via key truncation: {}",
+            line.text
+        );
+        assert_eq!(
+            line.fields.get("password").map(String::as_str),
+            Some("[REDACTED]")
+        );
     }
 }

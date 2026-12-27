@@ -7,6 +7,7 @@
  * communicating exclusively over `MessageChannel` using `plugin-bridge/1`).
  */
 
+import { ICON_DEFINITIONS } from "../shared/icons.js";
 import { createSandboxPluginContext } from "./sandbox_context.js";
 import {
     PLUGIN_BRIDGE_PROTOCOL,
@@ -32,6 +33,7 @@ export { PLUGIN_BRIDGE_PROTOCOL, computeSha256Base64 };
  * @returns {string}
  */
 export function buildSandboxBootstrapScriptSource() {
+    const serializedShellIcons = JSON.stringify(Object.fromEntries(ICON_DEFINITIONS));
     return [
         "(() => {",
         '"use strict";',
@@ -48,6 +50,7 @@ export function buildSandboxBootstrapScriptSource() {
         "    createSandboxOverlayService,",
         "    createSandboxPluginContext,",
         "    createSandboxWindowController,",
+        `    shellIcons: ${serializedShellIcons},`,
         "});",
         "})();",
     ].join("\n");
@@ -98,6 +101,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         createSandboxOverlayService,
         createSandboxPluginContext,
         createSandboxWindowController,
+        shellIcons: Object.fromEntries(ICON_DEFINITIONS),
     };
 
     const PROTOCOL = "plugin-bridge/1";
@@ -216,6 +220,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const mountedCleanups = [];
     const stateProviders = [];
     const activeLocalOverlayServices = new Set();
+    const moduleBlobUrls = new Map();
+    const activeModuleBlobUrls = new Set();
+    const inflightDynamicImports = new Map();
+    const resolvedDynamicSpecifiers = new Map();
 
     const domAndTheme = resolvedModules.createSandboxDomAndTheme({
         documentObject,
@@ -555,6 +563,16 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             const disconnect = elementToDisconnect.disconnectedCallback;
             runIsolated(() => disconnect.call(elementToDisconnect));
         }
+        for (const blobUrl of [...activeModuleBlobUrls]) {
+            runIsolated(() => URL.revokeObjectURL(blobUrl));
+        }
+        activeModuleBlobUrls.clear();
+        moduleBlobUrls.clear();
+        inflightDynamicImports.clear();
+        resolvedDynamicSpecifiers.clear();
+        runIsolated(() => {
+            delete windowObject.__stratomiconDynamicImport;
+        });
         eventListeners.clear();
         if (runtime.activePort !== null) {
             const port = runtime.activePort;
@@ -762,11 +780,188 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }
     };
 
+    const materializeModuleGraph = (modules) => {
+        if (!Array.isArray(modules)) {
+            return;
+        }
+        for (const mod of modules) {
+            if (
+                !mod ||
+                typeof mod.path !== "string" ||
+                typeof mod.source !== "string" ||
+                moduleBlobUrls.has(mod.path)
+            ) {
+                continue;
+            }
+            let finalSource = mod.source;
+            const replacements = Array.isArray(mod.staticReplacements)
+                ? mod.staticReplacements
+                : [];
+            if (replacements.length > 0) {
+                const pieces = [];
+                let cursor = 0;
+                for (const span of replacements) {
+                    const depPath = span[2];
+                    const depUrl = moduleBlobUrls.get(depPath);
+                    if (typeof depUrl !== "string") {
+                        throw makeBridgeError(
+                            `Missing materialized plugin module dependency: ${String(depPath)}.`,
+                            "module_load_error"
+                        );
+                    }
+                    pieces.push(finalSource.slice(cursor, span[0]), JSON.stringify(depUrl));
+                    cursor = span[1];
+                }
+                pieces.push(finalSource.slice(cursor));
+                finalSource = pieces.join("");
+            }
+            const blobUrl = URL.createObjectURL(
+                new Blob([finalSource], { type: "text/javascript" })
+            );
+            moduleBlobUrls.set(mod.path, blobUrl);
+            activeModuleBlobUrls.add(blobUrl);
+        }
+    };
+
+    const loadDynamicPluginModule = (fromPath, specifier) => {
+        if (runtime.disposed) {
+            return Promise.reject(
+                makeBridgeError("Plugin sandbox is disposed.", "plugin_unloaded")
+            );
+        }
+        if (typeof specifier !== "string" || specifier.length === 0) {
+            return Promise.reject(
+                makeBridgeError(
+                    "Dynamic import specifier must be a non-empty string.",
+                    "invalid_module_specifier"
+                )
+            );
+        }
+        const cacheKey = `${String(fromPath)}\0${specifier}`;
+        const cachedEntryPath = resolvedDynamicSpecifiers.get(cacheKey);
+        if (typeof cachedEntryPath === "string") {
+            const cachedBlobUrl = moduleBlobUrls.get(cachedEntryPath);
+            if (typeof cachedBlobUrl === "string") {
+                return import(cachedBlobUrl);
+            }
+        }
+        const inflight = inflightDynamicImports.get(cacheKey);
+        if (inflight !== undefined) {
+            return inflight;
+        }
+        const loadPromise = sendRpcRequest("plugin.loadModuleGraph", {
+            fromPath: String(fromPath),
+            knownPaths: Array.from(moduleBlobUrls.keys()),
+            specifier,
+        })
+            .then((graphResult) => {
+                if (runtime.disposed) {
+                    throw makeBridgeError("Plugin sandbox is disposed.", "plugin_unloaded");
+                }
+                materializeModuleGraph(graphResult?.modules);
+                const resolvedEntryPath =
+                    typeof graphResult?.entryPath === "string" ? graphResult.entryPath : null;
+                const resolvedUrl =
+                    resolvedEntryPath !== null ? moduleBlobUrls.get(resolvedEntryPath) : null;
+                if (typeof resolvedUrl !== "string" || resolvedEntryPath === null) {
+                    throw makeBridgeError(
+                        `Dynamic module could not be resolved: ${specifier}.`,
+                        "module_load_error"
+                    );
+                }
+                resolvedDynamicSpecifiers.set(cacheKey, resolvedEntryPath);
+                return import(resolvedUrl);
+            })
+            .finally(() => {
+                if (inflightDynamicImports.get(cacheKey) === loadPromise) {
+                    inflightDynamicImports.delete(cacheKey);
+                }
+            });
+        inflightDynamicImports.set(cacheKey, loadPromise);
+        return loadPromise;
+    };
+
+    const attachAutoHeightReporter = (targetElement) => {
+        if (!targetElement) {
+            return;
+        }
+        let lastReportedHeight = -1;
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timerId = null;
+        const measureAndReport = () => {
+            if (runtime.disposed) {
+                return;
+            }
+            const rectHeight =
+                typeof targetElement.getBoundingClientRect === "function"
+                    ? Number(targetElement.getBoundingClientRect()?.height ?? 0)
+                    : 0;
+            const scrollHeight = Number(targetElement.scrollHeight ?? 0);
+            const measured = Math.ceil(Math.max(rectHeight, scrollHeight));
+            if (!Number.isFinite(measured) || measured <= 0 || measured === lastReportedHeight) {
+                return;
+            }
+            lastReportedHeight = measured;
+            void sendRpcRequest("nom.reportHeight", { heightPx: measured }).catch(() => {});
+        };
+        const scheduleMeasure = () => {
+            if (runtime.disposed || timerId !== null) {
+                return;
+            }
+            // Use a short timer rather than requestAnimationFrame because Chromium throttles
+            // rAF inside out-of-viewport opaque-origin sandboxed iframes (OOPIFs).
+            timerId = setTimeout(() => {
+                timerId = null;
+                measureAndReport();
+            }, 16);
+            /** @type {any} */ (timerId)?.unref?.();
+        };
+        let hasResizeObserver = false;
+        const ResizeObserverCtor = windowObject?.ResizeObserver;
+        if (typeof ResizeObserverCtor === "function") {
+            runIsolated(() => {
+                const resizeObserver = new ResizeObserverCtor(() => scheduleMeasure());
+                resizeObserver.observe(targetElement);
+                mountedCleanups.push(() => resizeObserver.disconnect());
+                hasResizeObserver = true;
+            });
+        }
+        const MutationObserverCtor = windowObject?.MutationObserver;
+        if (!hasResizeObserver && typeof MutationObserverCtor === "function") {
+            runIsolated(() => {
+                const mutationObserver = new MutationObserverCtor(() => scheduleMeasure());
+                mutationObserver.observe(targetElement, {
+                    attributes: true,
+                    characterData: true,
+                    childList: true,
+                    subtree: true,
+                });
+                mountedCleanups.push(() => mutationObserver.disconnect());
+            });
+        }
+        mountedCleanups.push(() => {
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+        });
+        measureAndReport();
+        scheduleMeasure();
+    };
+
     const loadAndMountPlugin = async (initPayload) => {
         runtime.activeSurface = typeof initPayload.surface === "string" ? initPayload.surface : "background";
         runtime.activeSlotId = typeof initPayload.slotId === "string" ? initPayload.slotId : null;
         runtime.activeWindowId = typeof initPayload.windowId === "string" ? initPayload.windowId : null;
         runtime.activeWorkspaceId = Number.isSafeInteger(initPayload.workspaceId) ? initPayload.workspaceId : 1;
+        if (documentObject?.documentElement) {
+            applyRootDataset(
+                documentObject.documentElement,
+                "surface",
+                "data-surface",
+                runtime.activeSurface
+            );
+        }
         if (Number.isFinite(initPayload.size?.width) && initPayload.size.width > 0) {
             runtime.activeWidthPx = initPayload.size.width;
         }
@@ -783,17 +978,38 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             initPayload.stylesSource
         );
 
-        const entrySource = typeof initPayload.entrySource === "string" ? initPayload.entrySource : "";
+        runIsolated(() => {
+            Object.defineProperty(windowObject, "__stratomiconDynamicImport", {
+                configurable: true,
+                value: loadDynamicPluginModule,
+                writable: false,
+            });
+        });
+        const entryModules = Array.isArray(initPayload.entryModules) ? initPayload.entryModules : null;
+        const entryPath = typeof initPayload.entryPath === "string" ? initPayload.entryPath : null;
+        const entrySource =
+            typeof initPayload.entrySource === "string"
+                ? initPayload.entrySource
+                : entryModules !== null && entryModules.length > 0
+                  ? String(entryModules[entryModules.length - 1]?.source ?? "")
+                  : "";
         let loadedModule;
         if (typeof testOptions?.loadModule === "function") {
             loadedModule = await testOptions.loadModule(entrySource, initPayload);
+        } else if (entryModules !== null && entryModules.length > 0 && entryPath !== null) {
+            materializeModuleGraph(entryModules);
+            const entryBlobUrl = moduleBlobUrls.get(entryPath);
+            if (typeof entryBlobUrl !== "string") {
+                throw makeBridgeError(
+                    `Plugin entry module ${entryPath} was not materialized.`,
+                    "module_load_error"
+                );
+            }
+            loadedModule = await import(entryBlobUrl);
         } else {
             const moduleBlobUrl = URL.createObjectURL(new Blob([entrySource], { type: "text/javascript" }));
-            try {
-                loadedModule = await import(moduleBlobUrl);
-            } finally {
-                URL.revokeObjectURL(moduleBlobUrl);
-            }
+            activeModuleBlobUrls.add(moduleBlobUrl);
+            loadedModule = await import(moduleBlobUrl);
         }
         if (runtime.disposed) {
             return;
@@ -842,6 +1058,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                         nom: contextBuilder(initPayload.nomContext),
                     })
                 );
+                attachAutoHeightReporter(rootElement);
             }
         } else if (runtime.activeSurface === "file_handler") {
             runtime.mountedTagName = tagName;

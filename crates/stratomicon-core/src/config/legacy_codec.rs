@@ -6,13 +6,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use stratomicon_library::is_valid_identifier;
+use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
 
 use crate::error::CoreError;
 
 use super::types::{
-    ConfigDocument, ConfigScope, ConfigValue, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
-    MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
+    is_valid_option_key_for_scope, ConfigDocument, ConfigScope, ConfigValue, MAX_CONFIG_FILE_BYTES,
+    MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
 };
 
 /// Initial output buffer capacity reserved when serializing legacy `config.nom` text.
@@ -287,6 +287,7 @@ pub(crate) fn parse_config_nom(source: &str) -> Result<ConfigDocument, CoreError
             max_length: MAX_CONFIG_FILE_BYTES,
         });
     }
+    validate_legacy_source_scalars(source)?;
 
     let tokens = tokenize_config(source)?;
     let mut cursor = TokenCursor::new(&tokens);
@@ -408,6 +409,7 @@ const fn is_bare_byte(byte: u8) -> bool {
 /// Parses one `option` or `option_list` directive inside a scope block.
 fn parse_option_statement(
     cursor: &mut TokenCursor<'_>,
+    scope: &ConfigScope,
 ) -> Result<(String, ConfigValue), CoreError> {
     let keyword_token = cursor.next_token()?;
     let directive = match &keyword_token.kind {
@@ -420,7 +422,7 @@ fn parse_option_statement(
     };
 
     let key = cursor.expect_quoted()?;
-    if !is_valid_identifier(&key) {
+    if !is_valid_option_key_for_scope(scope, &key) {
         return Err(CoreError::ConfigInvalidKey);
     }
 
@@ -502,7 +504,7 @@ fn parse_scope_block(
         if token.kind == ConfigTokenKind::RightBrace {
             break;
         }
-        let (key, value) = parse_option_statement(cursor)?;
+        let (key, value) = parse_option_statement(cursor, &scope)?;
         if !options.contains_key(&key) && options.len() >= MAX_CONFIG_OPTIONS_PER_SCOPE {
             return Err(CoreError::ConfigMaxOptionsExceeded {
                 max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
@@ -592,6 +594,21 @@ fn tokenize_config(source: &str) -> Result<Vec<ConfigToken>, CoreError> {
         tokens.push(token);
     }
     Ok(tokens)
+}
+
+/// Rejects forbidden `NOM-LEX-001` control, `BiDi`, and BOM scalars anywhere in legacy source text.
+fn validate_legacy_source_scalars(source: &str) -> Result<(), CoreError> {
+    let mut line: usize = 1;
+    for scalar in source.chars() {
+        if scalar == '\n' {
+            line += 1;
+            continue;
+        }
+        if !matches!(scalar, '\r' | '\t') && is_forbidden_nom_scalar(scalar) {
+            return Err(CoreError::ConfigControlCharacter { line });
+        }
+    }
+    Ok(())
 }
 
 /// Writes one indented `option` or `option_list` directive line onto `output`.
@@ -749,5 +766,67 @@ mod tests {
             parse_config_nom(&oversized),
             Err(CoreError::ConfigFileTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn legacy_codec_rejects_c1_bidi_and_bom_scalars() {
+        for forbidden in [
+            "config { section \"global\" { option \"a\" \"csi\u{009B}31m\" } }",
+            "config { section \"global\" { option \"a\" \"rlo\u{202E}txt\" } }",
+            "config { section \"global\" { option \"a\" \"iso\u{2066}x\" } }",
+            "\u{FEFF}config { section \"global\" { option \"a\" \"ok\" } }",
+        ] {
+            assert!(
+                matches!(
+                    parse_config_nom(forbidden),
+                    Err(CoreError::ConfigControlCharacter { .. })
+                ),
+                "legacy codec must reject forbidden scalar in {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_codec_roundtrips_base62_vault_ids_and_migration_skips_active_id_in_vault_ids() {
+        use stratomicon_library::NomUtcTimestamp;
+
+        use super::super::codec::StoredConfigFile;
+
+        let mut document = ConfigDocument::with_defaults();
+        let vaults = ConfigScope::module("vaults").expect("vaults scope");
+        document
+            .set(
+                vaults.clone(),
+                "4kM9pQr2Tx",
+                ConfigValue::String("/tmp/v1".into()),
+            )
+            .expect("Base62 vault ID is valid in ConfigDocument");
+        document
+            .set(
+                vaults.clone(),
+                "active_id",
+                ConfigValue::String("4kM9pQr2Tx".into()),
+            )
+            .expect("active_id");
+        document
+            .set(
+                vaults,
+                "vault_ids",
+                ConfigValue::StringList(vec!["active_id".into(), "4kM9pQr2Tx".into()]),
+            )
+            .expect("vault_ids");
+
+        let legacy_text = document.to_nom_string();
+        let reparsed =
+            parse_config_nom(&legacy_text).expect("must round-trip valid ConfigDocument");
+        assert_eq!(reparsed, document);
+
+        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("timestamp");
+        let migrated = StoredConfigFile::from_legacy_document(&document, now).expect("migrate");
+        let (active_id, entries) = migrated.read_vault_entries();
+        assert_eq!(active_id.as_deref(), Some("4kM9pQr2Tx"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "4kM9pQr2Tx");
+        assert_eq!(entries[0].path, "/tmp/v1");
     }
 }

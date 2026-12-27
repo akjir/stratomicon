@@ -7,21 +7,28 @@
 use std::path::PathBuf;
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
-use stratomicon_library::nom_base::FileNode;
+use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_plugin::has_nom_extension;
 
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
-use crate::history::{HistoryRestoreRequest, HistoryRestoreResult, MAX_HISTORY_SNAPSHOT_BYTES};
+use crate::history::{
+    HistoryRestoreRequest, HistoryRestoreResult, HistoryRetentionPolicy, MAX_HISTORY_SNAPSHOT_BYTES,
+};
 use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::FileStore;
+use crate::storage::index::IndexService;
 
 use super::coordinator::MutationCoordinator;
-use super::helpers::{enforce_structured_ruleset_validation, validate_layer1_for_path};
+use super::helpers::{
+    canonicalize_target_vault_parent, enforce_structured_ruleset_validation,
+    has_live_duplicate_nom_on_disk, resolve_effective_physical_path,
+    resolve_live_nom_identity_path,
+};
 use super::types::{
     IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedHistoryCapture,
     PreparedStage, RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
@@ -46,9 +53,11 @@ enum RestoredContentKind {
 
 /// Stage 1 inspection result describing the current on-disk state of a restore target.
 struct InspectedRestoreTarget {
+    effective_relative: String,
     existing_absolute: Option<PathBuf>,
     history_capture: Option<PreparedHistoryCapture>,
     observed_revision: ObservedRevision,
+    previous_entity_id: Option<String>,
     previous_revision: Option<String>,
 }
 
@@ -56,6 +65,7 @@ struct InspectedRestoreTarget {
 struct PreparedHistoryRestore {
     content: RestoredContentKind,
     existing_absolute: Option<PathBuf>,
+    previous_entity_id: Option<String>,
     previous_revision: Option<String>,
     target_relative: String,
 }
@@ -64,6 +74,7 @@ struct PreparedHistoryRestore {
 struct PersistedHistoryRestore {
     content: RestoredContentKind,
     existed_before: bool,
+    previous_entity_id: Option<String>,
     previous_revision: Option<String>,
     restored_revision: String,
     stat: FileStatSignature,
@@ -77,12 +88,14 @@ struct RestoredEventOutput {
     result: HistoryRestoreResult,
 }
 
-/// Metadata required to emit `EntityCreated` or `EntityUpdated` in Stage 5.
+/// Metadata required to emit `EntityDeleted`, `EntityCreated`, or `EntityUpdated` in Stage 5.
 struct RestoredEntityEventMeta {
     block_count: usize,
     entity_directive: String,
     entity_id: String,
     modified: String,
+    replaced_entity_id: Option<String>,
+    same_entity_updated: bool,
     title: String,
 }
 
@@ -119,45 +132,81 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         let restored_from_entry_id = snapshot.entry.entry_id.clone();
 
         // If the entity is currently indexed at a moved/renamed path, restore at its live path to
-        // preserve entity identity without creating a duplicate ID; otherwise restore at snapshot path.
-        let resolved_target_path = match snapshot.entry.entity_id.as_deref() {
+        // preserve entity identity without creating a duplicate ID; only fall back to the snapshot
+        // path when the entity was genuinely deleted (`EntityNotFound`). When persisted snapshot
+        // metadata lacks `entity_id` (for example captured while degraded or for an unindexed
+        // duplicate copy), inspect valid `.nom` bytes so `IndexDegraded` still fails closed, while
+        // preventing unindexed duplicate snapshots from hijacking an unrelated live entity.
+        let (snapshot_entity_id, entity_id_from_bytes) =
+            if let Some(entity_id) = snapshot.entry.entity_id.clone() {
+                (Some(entity_id), false)
+            } else {
+                let fallback_id = if has_nom_extension(&snapshot.entry.path)
+                    && snapshot.bytes.len() <= MAX_FILE_BYTES
+                {
+                    std::str::from_utf8(&snapshot.bytes)
+                        .ok()
+                        .and_then(|source| parse_nom_base_str(source).ok())
+                        .map(|file| file.entity.id)
+                } else {
+                    None
+                };
+                (fallback_id, true)
+            };
+        let resolved_target_path = match snapshot_entity_id.as_deref() {
             Some(entity_id) => match self.index().require_relative_path(entity_id) {
-                Ok(live_path) => live_path.as_str().to_owned(),
-                Err(_) => snapshot.entry.path.clone(),
+                Ok(live_path) => {
+                    let can_redirect = !entity_id_from_bytes
+                        || live_path.as_str() == snapshot.entry.path
+                        || should_redirect_fallback_entity_restore(
+                            self.files(),
+                            &snapshot.entry.path,
+                            &live_path,
+                            parsed_expected.as_ref(),
+                        );
+                    if can_redirect {
+                        live_path.as_str().to_owned()
+                    } else {
+                        snapshot.entry.path.clone()
+                    }
+                }
+                Err(CoreError::EntityNotFound) => snapshot.entry.path.clone(),
+                Err(error) => return Err(error),
             },
             None => snapshot.entry.path.clone(),
         };
 
-        let capture_enabled = self.should_capture_history(&resolved_target_path);
-        let max_capture_bytes = usize::try_from(self.history_policy().max_total_bytes)
+        let history_policy = self.history_policy().clone();
+        let max_capture_bytes = usize::try_from(history_policy.max_total_bytes)
             .unwrap_or(MAX_HISTORY_SNAPSHOT_BYTES)
             .min(MAX_HISTORY_SNAPSHOT_BYTES);
         let check = RevisionCheck::ExactOrMustNotExist(parsed_expected.clone());
         let snapshot_bytes = snapshot.bytes;
-        let snapshot_entity_id = snapshot.entry.entity_id;
 
         let output = self.run_five_stage_pipeline(
             MutationKind::HistoryRestore,
             &check,
             |files, index, rulesets| {
                 let validated_vault_path = RelativeVaultPath::parse(&resolved_target_path)?;
-                let target_relative = validated_vault_path.as_str().to_owned();
-                let is_nom = has_nom_extension(&target_relative);
+                let is_nom = has_nom_extension(validated_vault_path.as_str());
 
                 let inspected = inspect_existing_restore_target(
                     files,
                     index,
                     &validated_vault_path,
                     is_nom,
-                    capture_enabled,
+                    &history_policy,
                     max_capture_bytes,
                 )?;
+                let target_relative = inspected.effective_relative;
 
                 let content = prepare_restored_content(
+                    files,
                     index,
                     rulesets,
                     &target_relative,
                     is_nom,
+                    inspected.previous_entity_id.clone(),
                     snapshot_bytes,
                 )?;
 
@@ -172,6 +221,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     PreparedHistoryRestore {
                         content,
                         existing_absolute: inspected.existing_absolute,
+                        previous_entity_id: inspected.previous_entity_id,
                         previous_revision: inspected.previous_revision,
                         target_relative,
                     },
@@ -183,6 +233,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 let PreparedHistoryRestore {
                     content,
                     existing_absolute,
+                    previous_entity_id,
                     previous_revision,
                     target_relative,
                 } = prepared;
@@ -239,6 +290,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 Ok(PersistedStage::committed(PersistedHistoryRestore {
                     content,
                     existed_before,
+                    previous_entity_id,
                     previous_revision,
                     restored_revision: restored_revision.clone(),
                     stat,
@@ -250,6 +302,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 let PersistedHistoryRestore {
                     content,
                     existed_before,
+                    previous_entity_id,
                     previous_revision,
                     restored_revision,
                     stat,
@@ -260,11 +313,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         file, relative_nom, ..
                     } => {
                         let entity_id = file.entity.id.clone();
+                        let same_entity_updated =
+                            previous_entity_id.as_deref() == Some(entity_id.as_str());
+                        let replaced_entity_id =
+                            previous_entity_id.filter(|previous_id| previous_id != &entity_id);
                         let meta = RestoredEntityEventMeta {
                             block_count: file.entity.blocks.len(),
                             entity_directive: file.entity.directive.clone(),
                             entity_id: entity_id.clone(),
                             modified: file.entity.modified.to_string(),
+                            replaced_entity_id,
+                            same_entity_updated,
                             title: relative_nom.title().to_owned(),
                         };
                         let write_result = index.upsert_entity(
@@ -308,7 +367,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             existed_before,
                             result: HistoryRestoreResult {
                                 backup_entry_id: None,
-                                entity_id: snapshot_entity_id.clone(),
+                                entity_id: None,
                                 index_status: index.health_status(),
                                 previous_revision,
                                 relative_path: target_relative,
@@ -360,7 +419,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     },
                 );
                 if let Some(meta) = &event_output.entity_event {
-                    if event_output.existed_before {
+                    if let Some(evicted_id) = &meta.replaced_entity_id {
+                        sink.emit(CoreEvent::EntityDeleted {
+                            entity_id: evicted_id.clone(),
+                            relative_path: result.relative_path.clone(),
+                        });
+                    }
+                    if meta.same_entity_updated {
                         sink.emit(CoreEvent::EntityUpdated {
                             block_count: Some(meta.block_count),
                             entity_directive: meta.entity_directive.clone(),
@@ -402,24 +467,28 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
 /// Inspects the current on-disk state of a restore target and prepares a pre-restore backup capture.
 fn inspect_existing_restore_target(
     files: &FileStore,
-    index: &crate::storage::index::IndexService,
+    index: &IndexService,
     validated_vault_path: &RelativeVaultPath,
     is_nom: bool,
-    capture_enabled: bool,
+    history_policy: &HistoryRetentionPolicy,
     max_capture_bytes: usize,
 ) -> Result<InspectedRestoreTarget, CoreError> {
-    let target_relative = validated_vault_path.as_str();
+    let requested_relative = validated_vault_path.as_str();
     match files.resolve_contained_file(validated_vault_path) {
         Ok(absolute_path) => {
-            let current_entity_id = if is_nom {
-                match index.find_entity_id_by_path(target_relative) {
-                    Ok(id) => id,
-                    Err(CoreError::IndexDegraded) => None,
-                    Err(error) => return Err(error),
-                }
+            let (effective_relative, current_entity_id) = if is_nom {
+                resolve_live_nom_identity_path(files, index, validated_vault_path, &absolute_path)?
             } else {
-                None
+                (requested_relative.to_owned(), None)
             };
+            let target_absolute = resolve_effective_physical_path(
+                files,
+                requested_relative,
+                &effective_relative,
+                absolute_path,
+            )?;
+            let capture_enabled =
+                history_policy.enabled && !history_policy.is_path_excluded(&effective_relative);
 
             if capture_enabled {
                 let bound = if is_nom {
@@ -427,48 +496,63 @@ fn inspect_existing_restore_target(
                 } else {
                     max_capture_bytes
                 };
-                if let Ok(existing_bytes) = FileStore::read_bounded_bytes(&absolute_path, bound) {
+                if let Ok(existing_bytes) = FileStore::read_bounded_bytes(&target_absolute, bound) {
                     let revision = Revision::from_bytes(&existing_bytes);
-                    let rev_string = revision.as_str().to_owned();
+                    let revision_string = revision.as_str().to_owned();
                     let capture = PreparedHistoryCapture {
                         bytes: existing_bytes,
                         change_group_id: None,
-                        entity_id: current_entity_id,
+                        entity_id: current_entity_id.clone(),
                         operation: "restore_document_version".to_owned(),
-                        path: target_relative.to_owned(),
-                        previous_revision: rev_string.clone(),
+                        path: effective_relative.clone(),
+                        previous_revision: revision_string.clone(),
                     };
                     return Ok(InspectedRestoreTarget {
-                        existing_absolute: Some(absolute_path),
+                        effective_relative,
+                        existing_absolute: Some(target_absolute),
                         history_capture: Some(capture),
                         observed_revision: ObservedRevision::present(revision),
-                        previous_revision: Some(rev_string),
+                        previous_entity_id: current_entity_id,
+                        previous_revision: Some(revision_string),
                     });
                 }
             }
 
-            let Some(revision) = FileStore::hash_regular_file_at(&absolute_path)? else {
+            let maybe_revision = if is_nom {
+                FileStore::hash_nom_file_at(&target_absolute)?
+            } else {
+                FileStore::hash_vault_file_at(&target_absolute)?
+            };
+            let Some(revision) = maybe_revision else {
                 return Ok(InspectedRestoreTarget {
+                    effective_relative,
                     existing_absolute: None,
                     history_capture: None,
                     observed_revision: ObservedRevision::absent(),
+                    previous_entity_id: None,
                     previous_revision: None,
                 });
             };
-            let rev_string = revision.as_str().to_owned();
+            let revision_string = revision.as_str().to_owned();
             Ok(InspectedRestoreTarget {
-                existing_absolute: Some(absolute_path),
+                effective_relative,
+                existing_absolute: Some(target_absolute),
                 history_capture: None,
                 observed_revision: ObservedRevision::present(revision),
-                previous_revision: Some(rev_string),
+                previous_entity_id: current_entity_id,
+                previous_revision: Some(revision_string),
             })
         }
         Err(CoreError::FileNotFound) => {
-            let _ = files.verify_create_target_parent_and_exists(target_relative)?;
+            let effective_path = canonicalize_target_vault_parent(files, validated_vault_path)?;
+            let effective_relative = effective_path.as_str().to_owned();
+            let _ = files.verify_create_target_parent_and_exists(&effective_relative)?;
             Ok(InspectedRestoreTarget {
+                effective_relative,
                 existing_absolute: None,
                 history_capture: None,
                 observed_revision: ObservedRevision::absent(),
+                previous_entity_id: None,
                 previous_revision: None,
             })
         }
@@ -478,10 +562,12 @@ fn inspect_existing_restore_target(
 
 /// Validates restored bytes according to `.nom` vs non-`.nom` ruleset and identity invariants.
 fn prepare_restored_content(
-    index: &crate::storage::index::IndexService,
+    files: &FileStore,
+    index: &IndexService,
     rulesets: &stratomicon_ruleset::CompiledRegistry,
     target_relative: &str,
     is_nom: bool,
+    previous_entity_id: Option<String>,
     snapshot_bytes: Vec<u8>,
 ) -> Result<RestoredContentKind, CoreError> {
     if !is_nom {
@@ -498,7 +584,22 @@ fn prepare_restored_content(
     }
     let raw_source =
         String::from_utf8(snapshot_bytes).map_err(|_| CoreError::HistorySnapshotCorrupt)?;
-    if let Ok(file) = validate_layer1_for_path(index, Some(&relative_nom), &raw_source)? {
+    if let Ok(file) = parse_nom_base_str(&raw_source) {
+        match index.find_relative_path(&file.entity.id) {
+            Ok(Some(existing_path))
+                if existing_path != relative_nom
+                    && has_live_duplicate_nom_on_disk(
+                        files,
+                        &existing_path,
+                        Some(&relative_nom),
+                        &file.entity.id,
+                    ) =>
+            {
+                return Err(CoreError::DuplicateEntityId);
+            }
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
         let _ = enforce_structured_ruleset_validation(&file, rulesets)?;
         Ok(RestoredContentKind::NomValid {
             file: Box::new(file),
@@ -506,14 +607,45 @@ fn prepare_restored_content(
             relative_nom,
         })
     } else {
-        let previous_id_at_path = match index.find_entity_id_by_path(relative_nom.as_str()) {
-            Ok(id) => id,
-            Err(CoreError::IndexDegraded) => None,
-            Err(error) => return Err(error),
+        let previous_id_at_path = match previous_entity_id {
+            Some(existing_id) => Some(existing_id),
+            None => match index.find_entity_id_by_path(relative_nom.as_str()) {
+                Ok(id) => id,
+                Err(CoreError::IndexDegraded) => None,
+                Err(error) => return Err(error),
+            },
         };
         Ok(RestoredContentKind::NomInvalid {
             previous_id_at_path,
             raw_source,
         })
+    }
+}
+
+/// Determines whether a restore snapshot whose entity ID came only from fallback byte parsing
+/// (rather than persisted snapshot metadata) may redirect from `snapshot_path` to `live_path`.
+///
+/// Redirects only when the caller expects an existing file (`parsed_expected.is_some()`) and
+/// `snapshot_path` is either absent on disk (moved/deleted degraded capture) or resolves to
+/// the exact same physical file as `live_path` (case-alias normalization on Windows/Android).
+fn should_redirect_fallback_entity_restore(
+    files: &FileStore,
+    snapshot_path: &str,
+    live_path: &RelativeNomPath,
+    parsed_expected: Option<&Revision>,
+) -> bool {
+    if parsed_expected.is_none() {
+        return false;
+    }
+    let Ok(snapshot_vault_path) = RelativeVaultPath::parse(snapshot_path) else {
+        return false;
+    };
+    match files.resolve_contained_file(&snapshot_vault_path) {
+        Ok(snapshot_absolute) => matches!(
+            files.resolve_contained_nom_file_with_identity(live_path, &snapshot_absolute),
+            Ok((_, true))
+        ),
+        Err(CoreError::FileNotFound) => true,
+        Err(_) => false,
     }
 }

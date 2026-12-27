@@ -4,8 +4,14 @@
 //! Disposable desktop OS window position, size, and startup state (`normal`, `maximized`,
 //! `minimized`) persistence with multi-monitor clamping and Windows sentinel protection.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(any(test, not(target_os = "android")))]
+use std::fs::Metadata;
+use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Write};
+#[cfg(all(unix, any(test, not(target_os = "android"))))]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,13 +71,53 @@ const MIN_VISIBLE_VERTICAL_OVERLAP_PX: i64 = 40;
 #[cfg(any(test, not(target_os = "android")))]
 const STARTUP_RESTORE_GRACE_MS: u64 = 450;
 
-/// Maximum atomic rename attempts on Windows to survive brief Defender or indexer sharing locks.
-#[cfg(any(test, windows))]
-const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "arm", target_arch = "aarch64"),
+    any(test, not(target_os = "android"))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(test, not(target_os = "android"))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
+
+/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    any(test, not(target_os = "android")),
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
 #[cfg(any(test, windows))]
 const WINDOWS_RENAME_BASE_BACKOFF_MS: u64 = 10;
+
+/// Maximum atomic rename attempts on Windows to survive brief Defender or indexer sharing locks.
+#[cfg(any(test, windows))]
+const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
 
 /// Monotonic sequence counter preventing temporary filename collisions across rapid writes.
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -161,12 +207,12 @@ pub(crate) struct RestoredWindowPlacement {
 
 /// Next action returned by [`WindowStateTracker::poll_debounced_flush`] for the coalesced timer loop.
 #[cfg(any(test, not(target_os = "android")))]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DebouncedFlushAction {
     /// State is still inside the debounce window; wait for the remaining duration.
     Sleep(Duration),
-    /// Debounce window elapsed with dirty state; persist `(path, snapshot)` off the async worker.
-    Flush(PathBuf, PersistedWindowState),
+    /// Debounce window elapsed with dirty state; persist via [`WindowStateTracker::flush_now`].
+    Flush,
     /// No pending dirty state remains (or no file attached); release schedule slot and exit.
     Done,
 }
@@ -182,11 +228,14 @@ struct WindowStateTrackerInner {
     ignore_passive_events_until: Option<Instant>,
     last_dirty_at: Option<Instant>,
     last_emitted_maximized: Option<bool>,
+    persisted_generation: u64,
 }
 
-/// Thread-safe desktop window geometry and startup state tracker with debounced atomic persistence.
+/// Thread-safe desktop window geometry and startup state tracker with serialized atomic persistence.
 pub(crate) struct WindowStateTracker {
     inner: Mutex<WindowStateTrackerInner>,
+    #[cfg(any(test, not(target_os = "android")))]
+    persist_lock: Mutex<()>,
 }
 
 impl WindowStateTracker {
@@ -195,6 +244,17 @@ impl WindowStateTracker {
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(WindowStateTrackerInner::default()),
+            #[cfg(any(test, not(target_os = "android")))]
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    /// Releases the debounced flush schedule slot after a failed disk write while preserving `dirty`
+    /// so subsequent flushes (for example on window close or next move) can retry safely.
+    #[cfg(any(test, not(target_os = "android")))]
+    pub(crate) fn abort_debounced_flush(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.flush_scheduled = false;
         }
     }
 
@@ -208,6 +268,7 @@ impl WindowStateTracker {
         guard.file_path = Some(file_path);
         guard.current = loaded;
         guard.dirty = false;
+        guard.persisted_generation = guard.flush_generation;
         loaded
     }
 
@@ -222,14 +283,21 @@ impl WindowStateTracker {
         guard.last_emitted_maximized = Some(initial_maximized);
     }
 
-    /// Immediately persists the latest tracked window state to disk if dirty (used on close).
+    /// Serializes and atomically persists the latest tracked window state to disk if dirty.
+    ///
+    /// Acquires `persist_lock` before snapshotting `inner` so concurrent explicit and debounced
+    /// flushes never overwrite newer state with older snapshots, and clears `dirty` only after
+    /// persistence succeeds and no newer generation arrived during the write.
     #[cfg(any(test, not(target_os = "android")))]
     pub(crate) fn flush_now(&self) -> Result<bool, IoError> {
-        let payload = {
-            let Ok(mut guard) = self.inner.lock() else {
+        let Ok(_persist_guard) = self.persist_lock.lock() else {
+            return Ok(false);
+        };
+        let (path, snapshot, target_generation) = {
+            let Ok(guard) = self.inner.lock() else {
                 return Ok(false);
             };
-            if !guard.dirty {
+            if !guard.dirty || guard.flush_generation <= guard.persisted_generation {
                 return Ok(false);
             }
             let Some(path) = guard.file_path.clone() else {
@@ -238,18 +306,25 @@ impl WindowStateTracker {
             let Some(snapshot) = guard.current else {
                 return Ok(false);
             };
-            guard.dirty = false;
-            (path, snapshot)
+            (path, snapshot, guard.flush_generation)
         };
-        persist_window_state(&payload.0, &payload.1)?;
+
+        persist_window_state(&path, &snapshot)?;
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.persisted_generation = guard.persisted_generation.max(target_generation);
+            if guard.flush_generation <= guard.persisted_generation {
+                guard.dirty = false;
+            }
+        }
         Ok(true)
     }
 
     /// Inspects debounced flush readiness at `now` for the single coalesced async debouncer task.
     ///
-    /// Keeps `flush_scheduled` armed across [`DebouncedFlushAction::Flush`] so concurrent move
-    /// events arriving during disk persistence serialize through the same task rather than spawning
-    /// overlapping writers; clears `flush_scheduled` only on [`DebouncedFlushAction::Done`].
+    /// Keeps `flush_scheduled` armed across [`DebouncedFlushAction::Flush`] and leaves `dirty` set
+    /// until [`Self::flush_now`] succeeds so transient I/O errors remain retryable and concurrent
+    /// writes serialize cleanly.
     #[cfg(any(test, not(target_os = "android")))]
     pub(crate) fn poll_debounced_flush(&self, now: Instant) -> DebouncedFlushAction {
         let Ok(mut guard) = self.inner.lock() else {
@@ -266,33 +341,11 @@ impl WindowStateTracker {
                 return DebouncedFlushAction::Sleep(debounce_window.saturating_sub(elapsed));
             }
         }
-        let Some(path) = guard.file_path.clone() else {
+        if guard.file_path.is_none() || guard.current.is_none() {
             guard.flush_scheduled = false;
             return DebouncedFlushAction::Done;
-        };
-        let Some(snapshot) = guard.current else {
-            guard.flush_scheduled = false;
-            return DebouncedFlushAction::Done;
-        };
-        guard.dirty = false;
-        DebouncedFlushAction::Flush(path, snapshot)
-    }
-
-    /// Atomically claims the single coalesced debouncer slot when dirty state is pending.
-    ///
-    /// Returns `true` only for the first caller in a burst so rapid OS move/resize streams reuse
-    /// one async timer task instead of spawning one sleeping thread per event.
-    #[cfg(any(test, not(target_os = "android")))]
-    #[must_use]
-    pub(crate) fn try_schedule_debounced_flush(&self) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        if !guard.dirty || guard.flush_scheduled {
-            return false;
         }
-        guard.flush_scheduled = true;
-        true
+        DebouncedFlushAction::Flush
     }
 
     /// Records an explicit startup mode transition (`normal`, `maximized`, or `minimized`)
@@ -389,6 +442,23 @@ impl WindowStateTracker {
             return false;
         }
         guard.last_emitted_maximized = Some(is_maximized);
+        true
+    }
+
+    /// Atomically claims the single coalesced debouncer slot when dirty state is pending.
+    ///
+    /// Returns `true` only for the first caller in a burst so rapid OS move/resize streams reuse
+    /// one async timer task instead of spawning one sleeping thread per event.
+    #[cfg(any(test, not(target_os = "android")))]
+    #[must_use]
+    pub(crate) fn try_schedule_debounced_flush(&self) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if !guard.dirty || guard.flush_scheduled {
+            return false;
+        }
+        guard.flush_scheduled = true;
         true
     }
 }
@@ -619,16 +689,27 @@ fn is_retryable_windows_rename_error(error: &IoError) -> bool {
     error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
 }
 
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+#[cfg(any(test, not(target_os = "android")))]
+fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 /// Serializes and atomically writes `state` to `path` via a sibling temporary file.
 ///
 /// # Errors
 ///
 /// Returns [`IoError`] when serialization or atomic file replacement fails.
 #[cfg(any(test, not(target_os = "android")))]
-pub(crate) fn persist_window_state(
-    path: &Path,
-    state: &PersistedWindowState,
-) -> Result<(), IoError> {
+fn persist_window_state(path: &Path, state: &PersistedWindowState) -> Result<(), IoError> {
     let serialized = serialize_window_state(state)
         .map_err(|error| IoError::new(ErrorKind::InvalidData, error.to_string()))?;
     write_window_state_atomically(path, serialized.as_bytes())
@@ -638,20 +719,37 @@ pub(crate) fn persist_window_state(
 #[cfg(any(test, not(target_os = "android")))]
 fn read_window_state_file(path: &Path) -> Option<PersistedWindowState> {
     let metadata = fs::symlink_metadata(path).ok()?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() || !file_type.is_file() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
         return None;
     }
     let pre_open_len = usize::try_from(metadata.len()).ok()?;
     if pre_open_len == 0 || pre_open_len > MAX_WINDOW_STATE_BYTES {
         return None;
     }
-    let file = File::open(path).ok()?;
+
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(windows)]
+    open_options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+
+    let file = open_options.open(path).ok()?;
     let open_metadata = file.metadata().ok()?;
-    if !open_metadata.is_file() {
+    if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
         return None;
     }
-    let mut bytes = Vec::with_capacity(pre_open_len);
+    #[cfg(unix)]
+    if metadata.dev() != open_metadata.dev() || metadata.ino() != open_metadata.ino() {
+        return None;
+    }
+    let open_len = usize::try_from(open_metadata.len()).ok()?;
+    if open_len == 0 || open_len > MAX_WINDOW_STATE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(open_len);
     let max_read = u64::try_from(MAX_WINDOW_STATE_BYTES).unwrap_or(4_096);
     file.take(max_read.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -768,14 +866,6 @@ fn write_window_state_atomically(target_path: &Path, bytes: &[u8]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn expect_flush(action: DebouncedFlushAction) -> (PathBuf, PersistedWindowState) {
-        match action {
-            DebouncedFlushAction::Flush(path, state) => Some((path, state)),
-            DebouncedFlushAction::Sleep(_) | DebouncedFlushAction::Done => None,
-        }
-        .expect("expected Flush after debounce interval")
-    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -934,8 +1024,11 @@ mod tests {
             "second schedule in same burst must coalesce into the single active debouncer"
         );
         let ready_at = Instant::now() + Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS + 10);
-        let (path, snapshot) = expect_flush(tracker.poll_debounced_flush(ready_at));
-        persist_window_state(&path, &snapshot).expect("debounced persist");
+        assert_eq!(
+            tracker.poll_debounced_flush(ready_at),
+            DebouncedFlushAction::Flush
+        );
+        assert!(tracker.flush_now().expect("debounced persist"));
         assert_eq!(
             tracker.poll_debounced_flush(ready_at),
             DebouncedFlushAction::Done
@@ -1062,14 +1155,17 @@ mod tests {
         );
 
         let after_window = immediate + Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS + 10);
-        let (flushed_path, flushed_state) =
-            expect_flush(tracker.poll_debounced_flush(after_window));
-        assert_eq!(flushed_path, file_path);
+        assert_eq!(
+            tracker.poll_debounced_flush(after_window),
+            DebouncedFlushAction::Flush
+        );
+        assert!(tracker.flush_now().expect("debounced flush"));
+        let flushed_state = read_window_state_file(&file_path).expect("flushed state on disk");
         assert_eq!(flushed_state.x, 100 + 19 * 5);
         assert_eq!(flushed_state.y, 80 + 19 * 3);
         assert_eq!(flushed_state.width, 1200 + 19 * 10);
 
-        // New event arriving while disk write is in flight stays coalesced without double-spawning.
+        // New event arriving while debouncer is still armed stays coalesced without double-spawning.
         let follow_up = LiveWindowSample {
             inner_size: Some((1600, 900)),
             is_maximized: false,
@@ -1082,10 +1178,17 @@ mod tests {
             "in-flight flush must absorb follow-up move without spawning a second writer"
         );
         let follow_up_ready = Instant::now() + Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS + 10);
-        assert!(matches!(
+        assert_eq!(
             tracker.poll_debounced_flush(follow_up_ready),
-            DebouncedFlushAction::Flush(_, state) if state.width == 1600
-        ));
+            DebouncedFlushAction::Flush
+        );
+        assert!(tracker.flush_now().expect("follow-up flush"));
+        assert_eq!(
+            read_window_state_file(&file_path)
+                .expect("follow-up state on disk")
+                .width,
+            1600
+        );
         assert_eq!(
             tracker.poll_debounced_flush(follow_up_ready),
             DebouncedFlushAction::Done
@@ -1103,5 +1206,316 @@ mod tests {
         assert!(tracker.try_schedule_debounced_flush());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn concurrent_flush_now_during_in_flight_debounced_flush_must_not_overwrite_with_stale_state() {
+        let temp_dir = unique_temp_dir("stale-overwrite");
+        let file_path = temp_dir.join(WINDOW_STATE_FILE_NAME);
+        let tracker = WindowStateTracker::new();
+        assert_eq!(tracker.attach_and_load(file_path.clone()), None);
+
+        let initial_sample = LiveWindowSample {
+            inner_size: Some((1200, 800)),
+            is_maximized: false,
+            is_minimized: false,
+            outer_position: Some((100, 80)),
+        };
+        assert!(tracker.record_passive_sample(initial_sample).is_some());
+        assert!(tracker.try_schedule_debounced_flush());
+        let after_window = Instant::now() + Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS + 10);
+        assert_eq!(
+            tracker.poll_debounced_flush(after_window),
+            DebouncedFlushAction::Flush
+        );
+
+        // Before the debounced flush runs, user maximizes and explicit flush_now persists Maximized.
+        assert!(tracker
+            .record_explicit_mode(WindowStartupState::Maximized)
+            .is_some());
+        assert!(tracker.flush_now().expect("explicit maximize flush"));
+
+        // Debouncer now invokes serialized flush_now() and observes no stale write is needed.
+        assert!(!tracker
+            .flush_now()
+            .expect("subsequent debounced flush must no-op after newer state persisted"));
+        assert_eq!(
+            tracker.poll_debounced_flush(after_window),
+            DebouncedFlushAction::Done
+        );
+
+        let on_disk = read_window_state_file(&file_path).expect("state on disk");
+        assert_eq!(
+            on_disk.state,
+            WindowStartupState::Maximized,
+            "stale debounced snapshot must not overwrite newer Maximized state on disk"
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn flush_now_preserves_dirty_flag_for_retry_after_transient_io_failure() {
+        let temp_dir = unique_temp_dir("flush-retry");
+        let file_path = temp_dir.join(WINDOW_STATE_FILE_NAME);
+        fs::create_dir_all(&file_path).expect("create blocking directory at target path");
+
+        let tracker = WindowStateTracker::new();
+        assert_eq!(tracker.attach_and_load(file_path.clone()), None);
+        let sample = LiveWindowSample {
+            inner_size: Some((1344, 860)),
+            is_maximized: false,
+            is_minimized: false,
+            outer_position: Some((120, 80)),
+        };
+        assert!(tracker.record_explicit_sample(sample).is_some());
+
+        assert!(
+            tracker.flush_now().is_err(),
+            "first flush must fail while target path is blocked by directory"
+        );
+        // Simulate debouncer aborting after a transient flush error: slot releases while dirty stays set.
+        assert!(tracker.try_schedule_debounced_flush());
+        tracker.abort_debounced_flush();
+        assert!(
+            tracker.try_schedule_debounced_flush(),
+            "abort_debounced_flush must release schedule slot while keeping dirty state retryable"
+        );
+
+        fs::remove_dir(&file_path).expect("remove blocking directory");
+        assert!(
+            tracker.flush_now().expect("retry flush"),
+            "dirty flag must remain set after failed flush so subsequent retry persists state"
+        );
+        assert!(read_window_state_file(&file_path).is_some());
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn concurrent_explicit_flushes_must_never_persist_stale_window_state_over_newer_mode() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let temp_dir = unique_temp_dir("explicit-flush-race");
+        let file_path = temp_dir.join(WINDOW_STATE_FILE_NAME);
+        let tracker = Arc::new(WindowStateTracker::new());
+        let _ = tracker.attach_and_load(file_path.clone());
+        tracker.seed_initial_normal_bounds(Some((100, 100)), Some((1280, 800)), false);
+
+        for iteration in 0..50_usize {
+            let _ = tracker.record_explicit_mode(WindowStartupState::Maximized);
+            let first_tracker = Arc::clone(&tracker);
+            let first_handle = thread::spawn(move || {
+                let _ = first_tracker.flush_now();
+            });
+
+            let _ = tracker.record_explicit_sample(LiveWindowSample {
+                inner_size: Some((1280, 800)),
+                is_maximized: false,
+                is_minimized: false,
+                outer_position: Some((100, 100)),
+            });
+            let _ = tracker.record_explicit_mode(WindowStartupState::Normal);
+            let second_tracker = Arc::clone(&tracker);
+            let second_handle = thread::spawn(move || {
+                let _ = second_tracker.flush_now();
+            });
+
+            first_handle.join().expect("join first flush");
+            second_handle.join().expect("join second flush");
+
+            let bytes = fs::read(&file_path).expect("read window_state.json");
+            let persisted = parse_window_state_bytes(&bytes).expect("valid state");
+            assert_eq!(
+                persisted.state,
+                WindowStartupState::Normal,
+                "iteration {iteration}: older Maximized flush must never overwrite newer Normal state"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_window_state_file_must_never_follow_concurrent_symlink_swap() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let temp_dir = unique_temp_dir("toctou-symlink");
+        let app_directory = temp_dir.join("app_data");
+        fs::create_dir_all(&app_directory).expect("create app dir");
+
+        let outside_state = PersistedWindowState {
+            height: 777,
+            state: WindowStartupState::Maximized,
+            version: WINDOW_STATE_SCHEMA_VERSION,
+            width: 1111,
+            x: 777,
+            y: 333,
+        };
+        let outside_path = temp_dir.join("outside_window_state.json");
+        fs::write(
+            &outside_path,
+            serialize_window_state(&outside_state).expect("serialize outside state"),
+        )
+        .expect("write outside state");
+
+        let local_state = PersistedWindowState {
+            height: 800,
+            state: WindowStartupState::Normal,
+            version: WINDOW_STATE_SCHEMA_VERSION,
+            width: 1200,
+            x: 100,
+            y: 100,
+        };
+        let local_json = serialize_window_state(&local_state).expect("serialize local state");
+        let target = app_directory.join(WINDOW_STATE_FILE_NAME);
+        let staged_regular = app_directory.join(".stage-regular");
+        let staged_link = app_directory.join(".stage-link");
+        fs::write(&target, &local_json).expect("write initial state");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let target_swap = target.clone();
+        let outside_swap = outside_path.clone();
+        let local_json_swap = local_json.clone();
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(AtomicOrdering::Relaxed) {
+                let _ = fs::remove_file(&staged_link);
+                let _ = symlink(&outside_swap, &staged_link);
+                let _ = fs::rename(&staged_link, &target_swap);
+
+                let _ = fs::write(&staged_regular, &local_json_swap);
+                let _ = fs::rename(&staged_regular, &target_swap);
+            }
+        });
+
+        let mut followed_symlink = false;
+        for _ in 0..20_000_usize {
+            if let Some(loaded) = read_window_state_file(&target) {
+                if loaded.x == outside_state.x {
+                    followed_symlink = true;
+                    break;
+                }
+            }
+        }
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        swapper.join().expect("join swapper thread");
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            !followed_symlink,
+            "read_window_state_file must never follow a concurrent symlink swap"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_window_state_file_must_not_hang_on_concurrent_fifo_swap() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let temp_dir = unique_temp_dir("toctou-fifo");
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let local_state = PersistedWindowState {
+            height: 800,
+            state: WindowStartupState::Normal,
+            version: WINDOW_STATE_SCHEMA_VERSION,
+            width: 1200,
+            x: 100,
+            y: 100,
+        };
+        let regular_template = temp_dir.join("regular.json");
+        let fifo_anchor = temp_dir.join("fifo.anchor");
+        let target = temp_dir.join(WINDOW_STATE_FILE_NAME);
+        fs::write(
+            &regular_template,
+            serialize_window_state(&local_state).expect("serialize local state"),
+        )
+        .expect("write regular template");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo_anchor)
+                .status()
+                .expect("mkfifo")
+                .success(),
+            "mkfifo must succeed"
+        );
+        fs::hard_link(&regular_template, &target).expect("seed initial target");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let target_swap = target.clone();
+        let regular_swap = regular_template.clone();
+        let fifo_swap = fifo_anchor.clone();
+        let stage_swap = temp_dir.join(".swap-stage");
+        let swapper = thread::spawn(move || {
+            let mut use_fifo = true;
+            while !stop_swap.load(AtomicOrdering::Relaxed) {
+                let _ = fs::remove_file(&stage_swap);
+                let source = if use_fifo { &fifo_swap } else { &regular_swap };
+                if fs::hard_link(source, &stage_swap).is_ok() {
+                    let _ = fs::rename(&stage_swap, &target_swap);
+                }
+                use_fifo = !use_fifo;
+            }
+        });
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let progress_reader = Arc::clone(&progress);
+        let finished_reader = Arc::clone(&finished);
+        let stop_reader = Arc::clone(&stop);
+        let target_reader = target.clone();
+        let reader = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for _ in 0..20_000_usize {
+                if stop_reader.load(AtomicOrdering::Relaxed) || Instant::now() >= deadline {
+                    break;
+                }
+                let _ = read_window_state_file(&target_reader);
+                progress_reader.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            finished_reader.store(true, AtomicOrdering::Release);
+        });
+
+        let mut last_progress = progress.load(AtomicOrdering::Relaxed);
+        let mut last_advance = Instant::now();
+        let mut hung = false;
+        while !finished.load(AtomicOrdering::Acquire) {
+            thread::sleep(Duration::from_millis(10));
+            let current = progress.load(AtomicOrdering::Relaxed);
+            if current != last_progress {
+                last_progress = current;
+                last_advance = Instant::now();
+            } else if last_advance.elapsed() >= Duration::from_millis(500) {
+                hung = true;
+                break;
+            }
+        }
+
+        stop.store(true, AtomicOrdering::SeqCst);
+        swapper.join().expect("join swapper thread");
+        if hung {
+            // Wake any reader blocked in open(O_RDONLY) without blocking this thread if already exited.
+            const LINUX_O_NONBLOCK: i32 = 0x800;
+            let _ = OpenOptions::new()
+                .write(true)
+                .custom_flags(LINUX_O_NONBLOCK)
+                .open(&fifo_anchor);
+        }
+        reader.join().expect("join reader thread");
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            !hung,
+            "read_window_state_file hung indefinitely on concurrent FIFO swap"
+        );
     }
 }

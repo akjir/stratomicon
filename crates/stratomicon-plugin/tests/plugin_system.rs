@@ -17,12 +17,13 @@ use serde_json::{json, Value as JsonValue};
 use stratomicon_plugin::{
     detect_binary_label, extension_to_config_key, has_nom_extension, has_nomp_extension,
     is_known_binary_extension, is_known_handled_extension, normalize_handled_extension,
-    parse_plugin_manifest, validate_vault_seed_target_path, ConflictResolutionPolicy,
-    ExternalChangePolicy, FileClassifier, FileDispatchResult, MemoryAuthority, PluginError,
-    PluginOrigin, PluginPermission, PluginRegistry, PluginStatus, PluginTrustPolicy, RiskLevel,
-    SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncStrategy, WasmDependencyMode,
-    WasmEngine, WasmFileInput, WasmMode, WasmModuleCacheKey, WasmModuleLoader, WasmPluginInfo,
-    WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS, WASM_ABI_VERSION,
+    normalize_plugin_relative_path, parse_plugin_manifest, validate_manifest_runtime_path,
+    validate_vault_seed_target_path, ConflictResolutionPolicy, ExternalChangePolicy,
+    FileClassifier, FileDispatchResult, MemoryAuthority, PluginError, PluginOrigin,
+    PluginPermission, PluginRegistry, PluginStatus, PluginTrustPolicy, RiskLevel, SyncDecision,
+    SyncFileState, SyncHookContext, SyncHookKind, SyncStrategy, WasmDependencyMode, WasmEngine,
+    WasmFileInput, WasmMode, WasmModuleCacheKey, WasmModuleLoader, WasmPluginInfo,
+    WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS, MAX_MANIFEST_CONFIG_MODULES, WASM_ABI_VERSION,
 };
 
 static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -748,10 +749,10 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     use stratomicon_plugin::{SlotPlacement, UiRegion, WindowCapability, WindowMode};
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
-    let loaded = registry.load_core_plugins_dir(&core_plugins_dir()).expect(
-        "core plugins dir with app-docs, app-images, app-log, app-sync, mermaid, pdf must load",
-    );
-    assert!(loaded >= 6, "expected all 6 bundled core plugins");
+    let loaded = registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins dir with app-docs, app-images, app-log, app-sync, pdf must load");
+    assert!(loaded >= 5, "expected all 5 bundled core plugins");
 
     let plugins = registry.list_plugins();
     let app_docs = plugins
@@ -960,10 +961,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     let loaded = registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must still load optional core plugins");
-    assert!(
-        loaded >= 2,
-        "expected optional core plugins (mermaid, pdf) to load"
-    );
+    assert!(loaded >= 1, "expected optional core plugin (pdf) to load");
 
     let plugins = registry.list_plugins();
     assert!(
@@ -2650,4 +2648,397 @@ plugin 9bItMaSk01 2026-12-06T00:00:00Z {
         wasm.hooks.pop();
     }
     assert!(manifest.validate().is_ok());
+}
+
+#[test]
+fn plugin_relative_path_rejects_trailing_dots_segment_whitespace_and_windows_reserved_names() {
+    for valid_path in [
+        "ui/view.js",
+        "assets/Welcome to Stratomicon.nom",
+        "ui/café.js",
+        "docs/Meeting (Q4).pdf",
+    ] {
+        assert_eq!(
+            normalize_plugin_relative_path(valid_path).expect("valid plugin relative path"),
+            valid_path
+        );
+        assert_eq!(
+            validate_manifest_runtime_path(valid_path).expect("valid manifest runtime path"),
+            valid_path
+        );
+    }
+
+    for unsafe_path in [
+        "wasm./evil.js",
+        "wasm /evil.wasm",
+        "target./out.bin",
+        "tests /fixture.nom",
+        "node_modules./pkg/index.js",
+        "nested/inner.nomp.",
+        "ui/view.js.",
+        "a/ /b",
+        "a/ ../b",
+        "ui/CON.js",
+        "ui/NUL .wasm",
+        "AUX/view.js",
+        "ui/COM\u{00B9}.js",
+        "ui/LPT\u{00B2}.css",
+        "ui/a*b.js",
+        "ui/a?b.js",
+        "ui/a<b.js",
+        "ui/a>b.js",
+        "ui/a|b.js",
+        "ui/a\"b.js",
+    ] {
+        assert!(
+            matches!(
+                normalize_plugin_relative_path(unsafe_path),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "normalize_plugin_relative_path must reject `{unsafe_path}`"
+        );
+        assert!(
+            matches!(
+                validate_manifest_runtime_path(unsafe_path),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "validate_manifest_runtime_path must reject `{unsafe_path}`"
+        );
+    }
+
+    let bypass_manifest = r#"NOM 1.0.0
+
+plugin 1a2b3c4d5e 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id win-bypass
+    name "Win bypass"
+    version 0.1.0
+    origin external
+    permissions wasm:execute
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "wasm./evil.js"
+    }
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "wasm /evil.wasm"
+        mode optional
+        commands run
+    }
+}
+"#;
+    assert!(matches!(
+        parse_plugin_manifest(bypass_manifest),
+        Err(PluginError::InvalidRelativePath)
+    ));
+}
+
+#[test]
+fn manifest_rejects_unknown_and_host_only_config_modules_and_enforces_limit_of_8() {
+    assert_eq!(MAX_MANIFEST_CONFIG_MODULES, 8);
+
+    let valid_all_four = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 1a2b3c4d5e 2026-12-25T00:00:00Z {
+    plugin_spec 0.4.0
+    id test-core
+    name "Test core"
+    version 0.1.0
+    origin core
+    config_modules editor history logging sync
+}
+"#,
+    )
+    .expect("all four allowlisted Core config_modules must parse");
+    assert_eq!(
+        valid_all_four.config_modules,
+        vec!["editor", "history", "logging", "sync"]
+    );
+
+    for forbidden_module in [
+        "plugins",
+        "server",
+        "vaults",
+        "file-handling",
+        "app",
+        "global",
+        "core",
+        "unknown-module",
+    ] {
+        let source = format!(
+            "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {{\n    plugin_spec 0.4.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    config_modules {forbidden_module}\n}}\n"
+        );
+        assert!(
+            matches!(
+                parse_plugin_manifest(&source),
+                Err(PluginError::ManifestInvalidValue { .. })
+            ),
+            "parse_plugin_manifest must reject non-allowlisted or host-only module `{forbidden_module}`"
+        );
+
+        let mut direct_manifest = valid_all_four.clone();
+        direct_manifest.config_modules = vec![forbidden_module.to_owned()];
+        assert!(
+            matches!(
+                direct_manifest.validate(),
+                Err(PluginError::ManifestInvalidValue { .. })
+            ),
+            "PluginManifest::validate must reject non-allowlisted or host-only module `{forbidden_module}`"
+        );
+    }
+
+    let nine_modules = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.4.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    config_modules m1 m2 m3 m4 m5 m6 m7 m8 m9\n}\n";
+    assert!(matches!(
+        parse_plugin_manifest(nine_modules),
+        Err(PluginError::ManifestLimitExceeded { limit: 8 })
+    ));
+
+    let mut direct_nine = valid_all_four;
+    direct_nine.config_modules = (0..9).map(|index| format!("m{index}")).collect();
+    assert!(matches!(
+        direct_nine.validate(),
+        Err(PluginError::ManifestLimitExceeded { limit: 8 })
+    ));
+}
+
+#[test]
+fn manifest_validate_enforces_64_item_caps_on_extensions_mime_types_and_wasm_commands() {
+    let baseline = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 1a2b3c4d5e 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id cap-check
+    name "Cap check"
+    version 0.1.0
+    origin external
+
+    file_handler fh-1 2026-12-06T00:00:00Z {
+        extensions ".pdf"
+        mime_types "application/pdf"
+    }
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "mod.wasm"
+        mode optional
+        commands run
+    }
+}
+"#,
+    )
+    .expect("baseline manifest must parse");
+
+    let mut exact_limits = baseline.clone();
+    exact_limits.file_handlers[0].extensions =
+        (0..64).map(|index| format!(".ext{index}")).collect();
+    exact_limits.file_handlers[0].mime_types = (0..64)
+        .map(|index| format!("application/x-type{index}"))
+        .collect();
+    if let Some(wasm) = exact_limits.wasm.as_mut() {
+        wasm.commands = (0..64).map(|index| format!("cmd_{index}")).collect();
+        wasm.hooks = vec![
+            SyncHookKind::OnFileRead,
+            SyncHookKind::OnExternalChange,
+            SyncHookKind::OnSyncConflict,
+        ];
+    }
+    assert!(
+        exact_limits.validate().is_ok(),
+        "exact 64-item caps and 3-hook cap must validate"
+    );
+
+    let mut too_many_extensions = baseline.clone();
+    too_many_extensions.file_handlers[0].extensions =
+        (0..65).map(|index| format!(".ext{index}")).collect();
+    assert!(matches!(
+        too_many_extensions.validate(),
+        Err(PluginError::ManifestLimitExceeded { limit: 64 })
+    ));
+
+    let mut too_many_mimes = baseline.clone();
+    too_many_mimes.file_handlers[0].mime_types = (0..65)
+        .map(|index| format!("application/x-type{index}"))
+        .collect();
+    assert!(matches!(
+        too_many_mimes.validate(),
+        Err(PluginError::ManifestLimitExceeded { limit: 64 })
+    ));
+
+    let mut too_many_commands = baseline.clone();
+    too_many_commands
+        .wasm
+        .as_mut()
+        .expect("wasm present")
+        .commands = (0..65).map(|index| format!("cmd_{index}")).collect();
+    assert!(matches!(
+        too_many_commands.validate(),
+        Err(PluginError::ManifestLimitExceeded { limit: 64 })
+    ));
+
+    let mut too_many_hooks = baseline;
+    too_many_hooks.wasm.as_mut().expect("wasm present").hooks = vec![
+        SyncHookKind::OnFileRead,
+        SyncHookKind::OnExternalChange,
+        SyncHookKind::OnSyncConflict,
+        SyncHookKind::OnFileRead,
+    ];
+    assert!(matches!(
+        too_many_hooks.validate(),
+        Err(PluginError::ManifestLimitExceeded { limit: 3 })
+    ));
+
+    let parsed_too_many_hooks = r#"NOM 1.0.0
+
+plugin 1a2b3c4d5e 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id cap-hooks
+    name "Cap hooks"
+    version 0.1.0
+    origin external
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "mod.wasm"
+        mode optional
+        hooks on_file_read on_external_change on_sync_conflict on_file_read
+    }
+}
+"#;
+    assert!(matches!(
+        parse_plugin_manifest(parsed_too_many_hooks),
+        Err(PluginError::ManifestLimitExceeded { limit: 3 })
+    ));
+}
+
+#[test]
+fn resolve_file_handler_matches_parameterized_rfc9110_mime_types() {
+    let manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9jSoNvIw01 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id json-viewer
+    name "JSON viewer"
+    version 0.1.0
+    origin external
+
+    file_handler fh-json 2026-12-06T00:00:00Z {
+        mime_types "application/json"
+    }
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/viewer.js"
+        tag_name json-viewer-panel
+    }
+}
+"#,
+    )
+    .expect("manifest must parse");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .register_plugin(manifest, PluginOrigin::External, None, None)
+        .expect("register plugin");
+
+    assert!(registry
+        .resolve_file_handler("payload", Some("application/json"))
+        .is_some());
+
+    for parameterized in [
+        "application/json; charset=utf-8",
+        "  Application/JSON ; charset=UTF-8; boundary=abc ",
+    ] {
+        let resolved = registry.resolve_file_handler("payload", Some(parameterized));
+        assert_eq!(
+            resolved.as_ref().map(|item| item.plugin_id.as_str()),
+            Some("json-viewer"),
+            "resolve_file_handler must match `{parameterized}`"
+        );
+        let explicit =
+            registry.resolve_file_handler_for_plugin("json-viewer", "payload", Some(parameterized));
+        assert_eq!(
+            explicit.as_ref().map(|item| item.plugin_id.as_str()),
+            Some("json-viewer"),
+            "resolve_file_handler_for_plugin must match `{parameterized}`"
+        );
+    }
+
+    let dispatched = FileClassifier::classify(
+        &registry,
+        "payload",
+        Some("application/json; charset=utf-8"),
+        b"{}",
+        2,
+    );
+    assert!(matches!(
+        dispatched,
+        FileDispatchResult::PluginHandled { ref plugin_id, .. } if plugin_id == "json-viewer"
+    ));
+
+    assert!(registry
+        .resolve_file_handler("payload", Some("; charset=utf-8"))
+        .is_none());
+}
+
+#[test]
+fn resolve_block_handler_rejects_wildcard_and_reserved_entity_directives() {
+    let manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9bLkRoUt01 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id core-blocks
+    name "Core blocks"
+    version 0.1.0
+    origin core
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/blocks.js"
+    }
+
+    block_handler bh-text 2026-12-06T00:00:00Z {
+        directive text
+        applies_to *
+        tag_name core-text-block
+    }
+}
+"#,
+    )
+    .expect("manifest must parse");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(manifest, PluginOrigin::Core, None, None)
+        .expect("register plugin");
+
+    for rejected_entity in ["*", "", "deleted", "NOM", "ruleset", "bad directive!"] {
+        assert_eq!(
+            registry.resolve_block_handler(rejected_entity, "text"),
+            None,
+            "resolve_block_handler must reject `{rejected_entity}`"
+        );
+    }
+
+    let valid = registry
+        .resolve_block_handler("document", "text")
+        .expect("valid entity directive must still match wildcard handler");
+    assert!(!valid.explicit_match);
+}
+
+#[test]
+fn extension_to_config_key_rejects_extensions_over_32_bytes() {
+    let exact_limit = format!(".{}", "a".repeat(32));
+    assert_eq!(
+        normalize_handled_extension(&exact_limit),
+        Some(exact_limit.clone())
+    );
+    assert_eq!(extension_to_config_key(&exact_limit), Some("a".repeat(32)));
+
+    let over_limit = format!(".{}", "a".repeat(33));
+    assert_eq!(normalize_handled_extension(&over_limit), None);
+    assert_eq!(extension_to_config_key(&over_limit), None);
+
+    let max_ident_limit = format!(".{}", "a".repeat(64));
+    assert_eq!(extension_to_config_key(&max_ident_limit), None);
 }

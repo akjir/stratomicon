@@ -1414,3 +1414,2289 @@ fn directory_package_sha256_skips_excluded_root_files_and_enforces_cumulative_ca
 
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn nomp_archive_rejects_stored_size_mismatch_at_open() {
+    let temp = unique_temp_dir("stored-mismatch").expect("temp dir");
+    let manifest = simple_ui_manifest("stored", "0.1.0", "external");
+    let mut spoofed_stored = ZipTestEntry::stored("assets/spoof.bin", b"");
+    spoofed_stored.uncompressed_size_override = Some(32 * 1024 * 1024);
+    let archive_path = temp.join("spoof-stored.nomp");
+    fs::write(
+        &archive_path,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            spoofed_stored,
+        ])
+        .expect("build zip"),
+    )
+    .expect("write zip");
+    assert!(
+        matches!(
+            NompArchive::open(&archive_path),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "Stored entry with compressed_size != uncompressed_size must be rejected at open"
+    );
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn nomp_archive_rejects_local_header_filename_metadata_and_cd_boundary_mismatches() {
+    let temp = unique_temp_dir("lfh-mismatch").expect("temp dir");
+    let manifest = simple_ui_manifest("poly", "0.1.0", "external");
+    let manifest_bytes = manifest.as_bytes();
+    let evil_payload = b"export const evil = true;";
+
+    let mut manifest_crc = Crc::new();
+    manifest_crc.update(manifest_bytes);
+    let mut evil_crc = Crc::new();
+    evil_crc.update(evil_payload);
+
+    let mut archive = Vec::new();
+    let mut central_directory = Vec::new();
+
+    let push_lfh = |buffer: &mut Vec<u8>,
+                    name: &str,
+                    flags: u16,
+                    crc: u32,
+                    comp_len: u32,
+                    uncomp_len: u32,
+                    extra_len: u16,
+                    payload: &[u8]|
+     -> u32 {
+        let offset = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX);
+        buffer.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+        buffer.extend_from_slice(&20_u16.to_le_bytes());
+        buffer.extend_from_slice(&flags.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&crc.to_le_bytes());
+        buffer.extend_from_slice(&comp_len.to_le_bytes());
+        buffer.extend_from_slice(&uncomp_len.to_le_bytes());
+        buffer.extend_from_slice(&name_len.to_le_bytes());
+        buffer.extend_from_slice(&extra_len.to_le_bytes());
+        buffer.extend_from_slice(name_bytes);
+        buffer.extend_from_slice(payload);
+        offset
+    };
+
+    let push_cd = |buffer: &mut Vec<u8>,
+                   name: &str,
+                   flags: u16,
+                   crc: u32,
+                   comp_len: u32,
+                   uncomp_len: u32,
+                   lfh_offset: u32| {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX);
+        buffer.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+        buffer.extend_from_slice(&20_u16.to_le_bytes());
+        buffer.extend_from_slice(&20_u16.to_le_bytes());
+        buffer.extend_from_slice(&flags.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&crc.to_le_bytes());
+        buffer.extend_from_slice(&comp_len.to_le_bytes());
+        buffer.extend_from_slice(&uncomp_len.to_le_bytes());
+        buffer.extend_from_slice(&name_len.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u32.to_le_bytes());
+        buffer.extend_from_slice(&lfh_offset.to_le_bytes());
+        buffer.extend_from_slice(name_bytes);
+    };
+
+    let manifest_len = u32::try_from(manifest_bytes.len()).unwrap_or(u32::MAX);
+    let lfh1 = push_lfh(
+        &mut archive,
+        "plugin.nom",
+        0,
+        manifest_crc.sum(),
+        manifest_len,
+        manifest_len,
+        0,
+        manifest_bytes,
+    );
+    let _benign_lfh = push_lfh(
+        &mut archive,
+        "ui/view.js",
+        0,
+        0,
+        0,
+        0,
+        0,
+        b"export const ok = true;",
+    );
+    let lfh3 = push_lfh(&mut archive, "README.txt", 0, 0, 0, 0, 0, evil_payload);
+
+    let evil_len = u32::try_from(evil_payload.len()).unwrap_or(u32::MAX);
+    push_cd(
+        &mut central_directory,
+        "plugin.nom",
+        0,
+        manifest_crc.sum(),
+        manifest_len,
+        manifest_len,
+        lfh1,
+    );
+    push_cd(
+        &mut central_directory,
+        "ui/view.js",
+        0,
+        evil_crc.sum(),
+        evil_len,
+        evil_len,
+        lfh3,
+    );
+
+    let cd_offset = u32::try_from(archive.len()).unwrap_or(u32::MAX);
+    let cd_size = u32::try_from(central_directory.len()).unwrap_or(u32::MAX);
+    archive.extend_from_slice(&central_directory);
+    archive.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&2_u16.to_le_bytes());
+    archive.extend_from_slice(&2_u16.to_le_bytes());
+    archive.extend_from_slice(&cd_size.to_le_bytes());
+    archive.extend_from_slice(&cd_offset.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+
+    let archive_path = temp.join("poly.nomp");
+    fs::write(&archive_path, &archive).expect("write polyglot zip");
+    let opened = NompArchive::open(&archive_path).expect("open polyglot zip");
+    assert!(
+        matches!(
+            opened.read_entry("ui/view.js", 4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "polyglot LFH filename/CRC/size mismatch must be rejected"
+    );
+
+    // Case 2: LFH extra_length pushing payload into Central Directory region.
+    let mut overlap_archive = Vec::new();
+    let mut overlap_cd = Vec::new();
+    let ov_lfh1 = push_lfh(
+        &mut overlap_archive,
+        "plugin.nom",
+        0,
+        manifest_crc.sum(),
+        manifest_len,
+        manifest_len,
+        0,
+        manifest_bytes,
+    );
+    let ov_lfh2 = push_lfh(
+        &mut overlap_archive,
+        "ui/view.js",
+        0,
+        evil_crc.sum(),
+        evil_len,
+        evil_len,
+        64,
+        evil_payload,
+    );
+    push_cd(
+        &mut overlap_cd,
+        "plugin.nom",
+        0,
+        manifest_crc.sum(),
+        manifest_len,
+        manifest_len,
+        ov_lfh1,
+    );
+    push_cd(
+        &mut overlap_cd,
+        "ui/view.js",
+        0,
+        evil_crc.sum(),
+        evil_len,
+        evil_len,
+        ov_lfh2,
+    );
+    let ov_cd_offset = u32::try_from(overlap_archive.len()).unwrap_or(u32::MAX);
+    let ov_cd_size = u32::try_from(overlap_cd.len()).unwrap_or(u32::MAX);
+    overlap_archive.extend_from_slice(&overlap_cd);
+    overlap_archive.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+    overlap_archive.extend_from_slice(&0_u16.to_le_bytes());
+    overlap_archive.extend_from_slice(&0_u16.to_le_bytes());
+    overlap_archive.extend_from_slice(&2_u16.to_le_bytes());
+    overlap_archive.extend_from_slice(&2_u16.to_le_bytes());
+    overlap_archive.extend_from_slice(&ov_cd_size.to_le_bytes());
+    overlap_archive.extend_from_slice(&ov_cd_offset.to_le_bytes());
+    overlap_archive.extend_from_slice(&0_u16.to_le_bytes());
+    let overlap_path = temp.join("overlap.nomp");
+    fs::write(&overlap_path, &overlap_archive).expect("write overlap zip");
+    let overlap_opened = NompArchive::open(&overlap_path).expect("open overlap zip");
+    assert!(
+        matches!(
+            overlap_opened.read_entry("ui/view.js", 4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "LFH payload overlapping Central Directory must be rejected"
+    );
+
+    // Case 3: Strong encryption (0x0040) and masked LFH (0x2000) flags rejected at open.
+    for (flag_label, forbidden_flag) in [("strong-enc", 0x0040_u16), ("masked-lfh", 0x2000_u16)] {
+        let mut entry = ZipTestEntry::stored("plugin.nom", manifest_bytes);
+        entry.flags = forbidden_flag;
+        let path = temp.join(format!("{flag_label}.nomp"));
+        fs::write(&path, build_zip_bytes(&[entry]).expect("build flag zip")).expect("write");
+        assert!(
+            matches!(
+                NompArchive::open(&path),
+                Err(PluginError::InvalidArchive { .. })
+            ),
+            "forbidden encryption flag `{flag_label}` must be rejected"
+        );
+    }
+
+    // Case 4: Valid data-descriptor entry (bit 3 set on both CD and LFH, zeroed LFH CRC/sizes)
+    // must still succeed.
+    let mut dd_archive = Vec::new();
+    let mut dd_cd = Vec::new();
+    let dd_lfh1 = push_lfh(
+        &mut dd_archive,
+        "plugin.nom",
+        0x0008,
+        0,
+        0,
+        0,
+        0,
+        manifest_bytes,
+    );
+    push_cd(
+        &mut dd_cd,
+        "plugin.nom",
+        0x0008,
+        manifest_crc.sum(),
+        manifest_len,
+        manifest_len,
+        dd_lfh1,
+    );
+    let dd_cd_offset = u32::try_from(dd_archive.len()).unwrap_or(u32::MAX);
+    let dd_cd_size = u32::try_from(dd_cd.len()).unwrap_or(u32::MAX);
+    dd_archive.extend_from_slice(&dd_cd);
+    dd_archive.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+    dd_archive.extend_from_slice(&0_u16.to_le_bytes());
+    dd_archive.extend_from_slice(&0_u16.to_le_bytes());
+    dd_archive.extend_from_slice(&1_u16.to_le_bytes());
+    dd_archive.extend_from_slice(&1_u16.to_le_bytes());
+    dd_archive.extend_from_slice(&dd_cd_size.to_le_bytes());
+    dd_archive.extend_from_slice(&dd_cd_offset.to_le_bytes());
+    dd_archive.extend_from_slice(&0_u16.to_le_bytes());
+    let dd_path = temp.join("data-descriptor.nomp");
+    fs::write(&dd_path, &dd_archive).expect("write data-descriptor zip");
+    let dd_opened = NompArchive::open(&dd_path).expect("open valid data-descriptor zip");
+    assert_eq!(
+        dd_opened
+            .read_entry("plugin.nom", 8192)
+            .expect("valid data-descriptor entry must read"),
+        manifest_bytes
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn nomp_archive_rejects_darwin_symlinks_and_non_regular_posix_special_files() {
+    let temp = unique_temp_dir("darwin-symlink").expect("temp dir");
+    let manifest = simple_ui_manifest("sec", "0.1.0", "external");
+
+    let cases: [(&str, &str, u16, u32); 6] = [
+        ("darwin-symlink", "ui/link.js", 0x1314, 0o120_777_u32 << 16),
+        ("unix-fifo", "ui/pipe.js", 0x0314, 0o010_644_u32 << 16),
+        ("darwin-fifo", "ui/pipe.js", 0x1314, 0o010_644_u32 << 16),
+        ("unix-chrdev", "ui/dev.js", 0x0314, 0o020_644_u32 << 16),
+        ("unix-socket", "ui/sock.js", 0x0314, 0o140_755_u32 << 16),
+        (
+            "unix-disguised-dir",
+            "ui/fake.js",
+            0x0314,
+            0o040_755_u32 << 16,
+        ),
+    ];
+
+    for (label, entry_name, version_made_by, external_attr) in cases {
+        let mut entry = ZipTestEntry::stored(entry_name, b"payload");
+        entry.version_made_by = version_made_by;
+        entry.external_attr = external_attr;
+        let path = temp.join(format!("{label}.nomp"));
+        fs::write(
+            &path,
+            build_zip_bytes(&[
+                ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+                entry,
+            ])
+            .expect("build zip"),
+        )
+        .expect("write zip");
+        assert!(
+            matches!(
+                NompArchive::open(&path),
+                Err(PluginError::InvalidArchive { .. })
+            ),
+            "expected InvalidArchive for POSIX special/symlink case `{label}`"
+        );
+    }
+
+    // Valid Darwin/Unix S_IFREG regular file and S_IFDIR directory entry must still open cleanly.
+    let mut darwin_dir = ZipTestEntry::stored("ui/", b"");
+    darwin_dir.version_made_by = 0x1314;
+    darwin_dir.external_attr = 0o040_755_u32 << 16;
+    let mut darwin_reg = ZipTestEntry::stored("ui/view.js", b"export const ok = true;");
+    darwin_reg.version_made_by = 0x1314;
+    darwin_reg.external_attr = 0o100_644_u32 << 16;
+    let valid_darwin_path = temp.join("darwin-valid.nomp");
+    fs::write(
+        &valid_darwin_path,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            darwin_dir,
+            darwin_reg,
+        ])
+        .expect("build valid darwin zip"),
+    )
+    .expect("write valid darwin zip");
+    assert!(
+        NompArchive::open(&valid_darwin_path).is_ok(),
+        "valid Darwin S_IFDIR and S_IFREG entries must be accepted"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn nomp_archive_rejects_duplicate_dir_entries_and_file_dir_path_collisions() {
+    let temp = unique_temp_dir("dir-collisions").expect("temp dir");
+    let manifest = simple_ui_manifest("col", "0.1.0", "external");
+
+    // Case 1: Case-colliding directory entries `ui/` and `UI/`.
+    let dup_dir = temp.join("dup-dir.nomp");
+    fs::write(
+        &dup_dir,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui/", b""),
+            ZipTestEntry::stored("UI/", b""),
+        ])
+        .expect("build dup dir"),
+    )
+    .expect("write");
+    assert!(
+        matches!(
+            NompArchive::open(&dup_dir),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "case-colliding directory entries `ui/` and `UI/` must be rejected"
+    );
+
+    // Case 2: Regular file `ui` colliding with nested file `ui/view.js`.
+    let file_dir = temp.join("file-dir.nomp");
+    fs::write(
+        &file_dir,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui", b"file"),
+            ZipTestEntry::stored("ui/view.js", b"export default {};"),
+        ])
+        .expect("build file-dir"),
+    )
+    .expect("write");
+    assert!(
+        matches!(
+            NompArchive::open(&file_dir),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "file `ui` colliding with ancestor of `ui/view.js` must be rejected"
+    );
+
+    // Case 3: Reverse order (`ui/view.js` then case-folded file `UI`).
+    let dir_then_file = temp.join("dir-then-file.nomp");
+    fs::write(
+        &dir_then_file,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui/view.js", b"export default {};"),
+            ZipTestEntry::stored("UI", b"file"),
+        ])
+        .expect("build dir-then-file"),
+    )
+    .expect("write");
+    assert!(
+        matches!(
+            NompArchive::open(&dir_then_file),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "file `UI` colliding with ancestor of `ui/view.js` must be rejected"
+    );
+
+    // Case 4: Explicit directory entry `ui/` colliding with file `ui`.
+    let explicit_dir_file = temp.join("explicit-dir-file.nomp");
+    fs::write(
+        &explicit_dir_file,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui/", b""),
+            ZipTestEntry::stored("ui", b"file"),
+        ])
+        .expect("build explicit-dir-file"),
+    )
+    .expect("write");
+    assert!(
+        matches!(
+            NompArchive::open(&explicit_dir_file),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "explicit directory `ui/` colliding with file `ui` must be rejected"
+    );
+
+    // Case 5: Valid nested directory entries (`ui/sub/` before `ui/`) must succeed.
+    let valid_nested_dirs = temp.join("valid-nested-dirs.nomp");
+    fs::write(
+        &valid_nested_dirs,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui/sub/", b""),
+            ZipTestEntry::stored("ui/", b""),
+            ZipTestEntry::stored("ui/sub/view.js", b"export default {};"),
+        ])
+        .expect("build valid nested dirs"),
+    )
+    .expect("write");
+    assert!(
+        NompArchive::open(&valid_nested_dirs).is_ok(),
+        "non-colliding parent and nested directory entries must be accepted"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[cfg(unix)]
+#[test]
+fn nomp_archive_rejects_replaced_inode_on_subsequent_read() {
+    let temp = unique_temp_dir("archive-inode-pin").expect("temp dir");
+    let manifest = simple_ui_manifest("pin", "0.1.0", "external");
+    let archive_path = temp.join("pin.nomp");
+    let replacement_path = temp.join("replacement.nomp");
+    let bytes = build_zip_bytes(&[
+        ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+        ZipTestEntry::stored("ui/view.js", b"export const v = 1;"),
+    ])
+    .expect("build zip");
+    fs::write(&archive_path, &bytes).expect("write original archive");
+    let opened = NompArchive::open(&archive_path).expect("open original archive");
+
+    // Atomically swap a new inode into archive_path after open.
+    fs::write(&replacement_path, &bytes).expect("write replacement archive");
+    fs::rename(&replacement_path, &archive_path).expect("atomic rename replacement");
+
+    assert!(
+        matches!(
+            opened.read_entry("ui/view.js", 4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "reading from an archive whose inode changed after open must fail closed"
+    );
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[cfg(feature = "wasm-runtime")]
+#[test]
+fn tampered_wasm_on_disk_after_whitelist_or_approval_must_not_execute() {
+    use stratomicon_plugin::{compute_directory_package_sha256, CorePluginWhitelist};
+
+    let real_wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core")
+        .join("pdf")
+        .join("pdf_inspector.wasm");
+    let minimal_wasm: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+    // 1. Core whitelist-verified plugin whose mod.wasm is swapped on disk before lazy execution.
+    let core_temp = unique_temp_dir("wasm-pin-core").expect("temp dir");
+    let core_plugin_dir = core_temp.join("demo");
+    fs::create_dir_all(&core_plugin_dir).expect("mkdir core demo");
+    fs::write(
+        core_plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7pDfV1eW2x 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n        commands inspect_pdf\n    }\n}\n",
+    )
+    .expect("write core manifest");
+    fs::write(core_plugin_dir.join("mod.wasm"), minimal_wasm).expect("write initial wasm");
+    let expected_hash =
+        compute_directory_package_sha256(&core_plugin_dir).expect("hash initial core plugin");
+    let whitelist =
+        CorePluginWhitelist::from_static_pairs(&[("demo", &expected_hash)]).expect("whitelist");
+
+    let mut core_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let report = core_registry
+        .load_core_plugins_dir_verified(&core_temp, &whitelist, &[])
+        .expect("load verified core plugin");
+    assert_eq!(report.loaded_ids, vec!["demo".to_owned()]);
+
+    // Swap mod.wasm on disk with a real compiled WASM module after verification.
+    fs::copy(&real_wasm, core_plugin_dir.join("mod.wasm")).expect("tamper core mod.wasm");
+    assert!(
+        matches!(
+            core_registry.inspect_wasm_plugin_info("demo"),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered Core WASM binary must fail with CorePluginHashMismatch"
+    );
+    assert!(
+        matches!(
+            core_registry.invoke_command("demo", "inspect_pdf", &json!({})),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered Core WASM command must fail with CorePluginHashMismatch"
+    );
+    assert_eq!(
+        core_registry.cached_wasm_module_count(),
+        0,
+        "tampered Core WASM binary must not poison the LRU module cache"
+    );
+
+    // 2. External approved WASM plugin whose mod.wasm is swapped after load + approval.
+    let ext_temp = unique_temp_dir("wasm-pin-ext").expect("temp dir");
+    let ext_plugin_dir = ext_temp.join("ext-demo");
+    fs::create_dir_all(&ext_plugin_dir).expect("mkdir ext demo");
+    fs::write(
+        ext_plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7eXtV1eW2x 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-demo\n    name \"Ext demo\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n        commands inspect_pdf\n    }\n}\n",
+    )
+    .expect("write ext manifest");
+    fs::write(ext_plugin_dir.join("mod.wasm"), minimal_wasm).expect("write initial ext wasm");
+
+    let mut ext_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    ext_registry.set_allow_external_plugins(true);
+    ext_registry
+        .load_external_plugins_dir(&ext_temp)
+        .expect("load ext plugin");
+    ext_registry
+        .set_external_wasm_approval("ext-demo", true)
+        .expect("approve ext wasm");
+
+    fs::copy(&real_wasm, ext_plugin_dir.join("mod.wasm")).expect("tamper ext mod.wasm");
+    assert!(
+        matches!(
+            ext_registry.inspect_wasm_plugin_info("ext-demo"),
+            Err(PluginError::WasmExecutionFailed { .. })
+        ),
+        "tampered external WASM binary must fail closed"
+    );
+    assert_eq!(
+        ext_registry.cached_wasm_module_count(),
+        0,
+        "tampered external WASM binary must not poison the LRU module cache"
+    );
+
+    let _ = fs::remove_dir_all(&core_temp);
+    let _ = fs::remove_dir_all(&ext_temp);
+}
+
+#[test]
+fn load_core_plugins_dir_verified_isolates_unwhitelisted_shadowing_aborts_and_excluded_poisoning() {
+    use stratomicon_plugin::{
+        compute_directory_package_sha256, CorePluginWhitelist, EXCLUDE_REQUIRED_CORE_PLUGINS,
+    };
+
+    let temp = unique_temp_dir("core-verified-ordering").expect("temp dir");
+
+    // 1. Intact whitelisted Core plugin alpha 0.1.0 + unwhitelisted higher-version alpha 9.9.9
+    //    + unwhitelisted equal-version alpha 0.1.0 (would previously tie-abort).
+    write_unpacked_plugin(
+        &temp,
+        "alpha",
+        &simple_ui_manifest("alpha", "0.1.0", "core"),
+        "export const v = 1;",
+    )
+    .expect("write alpha");
+    let alpha_hash = compute_directory_package_sha256(&temp.join("alpha")).expect("hash alpha");
+    write_unpacked_plugin(
+        &temp,
+        "alpha-evil-high",
+        &simple_ui_manifest("alpha", "9.9.9", "external"),
+        "export const v = 999;",
+    )
+    .expect("write alpha-evil-high");
+    write_unpacked_plugin(
+        &temp,
+        "alpha-evil-tie",
+        &simple_ui_manifest("alpha", "0.1.0", "core"),
+        "export const v = 2;",
+    )
+    .expect("write alpha-evil-tie");
+
+    // 2. Whitelisted plugin beta whose declared ruleset file is deleted (tampered).
+    let beta_manifest = r#"NOM 1.0.0
+
+plugin 9bEtA00001 2026-12-06T00:00:00Z {
+    plugin_spec 0.4.0
+    id beta
+    name "Beta"
+    version 0.1.0
+    origin core
+    ruleset_file rs-beta 2026-12-06T00:00:00Z {
+        path "rulesets/beta.nom"
+    }
+}
+"#;
+    let beta_dir = temp.join("beta");
+    fs::create_dir_all(beta_dir.join("rulesets")).expect("mkdir beta rulesets");
+    fs::write(beta_dir.join("plugin.nom"), beta_manifest).expect("write beta manifest");
+    fs::write(
+        beta_dir.join("rulesets").join("beta.nom"),
+        "NOM 1.0.0\n\nruleset 9rSbEtA001 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace beta\n}\n",
+    )
+    .expect("write beta ruleset");
+    let beta_hash = compute_directory_package_sha256(&beta_dir).expect("hash intact beta");
+    fs::remove_file(beta_dir.join("rulesets").join("beta.nom")).expect("delete beta ruleset");
+
+    // 3. Unwhitelisted required Core plugin matching EXCLUDE_REQUIRED_CORE_PLUGINS.
+    fs::create_dir_all(temp.join("rogue-req")).expect("mkdir rogue-req");
+    fs::write(
+        temp.join("rogue-req").join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 9rOgUe0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-rogue\n    name \"Rogue\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
+    )
+    .expect("write rogue-req");
+
+    // 4. Intact whitelisted required Core plugin matching EXCLUDE_REQUIRED_CORE_PLUGINS.
+    fs::create_dir_all(temp.join("app-good")).expect("mkdir app-good");
+    fs::write(
+        temp.join("app-good").join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 9gOoDcOr01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-good\n    name \"Good\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
+    )
+    .expect("write app-good");
+    let app_good_hash =
+        compute_directory_package_sha256(&temp.join("app-good")).expect("hash app-good");
+
+    // 5. Corrupt manifest directory that would previously abort all intact siblings.
+    fs::create_dir_all(temp.join("corrupt-sibling")).expect("mkdir corrupt");
+    fs::write(
+        temp.join("corrupt-sibling").join("plugin.nom"),
+        "not valid nom",
+    )
+    .expect("write");
+
+    let whitelist = CorePluginWhitelist::from_static_pairs(&[
+        ("alpha", &alpha_hash),
+        ("beta", &beta_hash),
+        ("app-good", &app_good_hash),
+    ])
+    .expect("build whitelist");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let report = registry
+        .load_core_plugins_dir_verified(&temp, &whitelist, &[EXCLUDE_REQUIRED_CORE_PLUGINS])
+        .expect("verified load must succeed for intact whitelisted alpha");
+
+    assert_eq!(
+        report.loaded_ids,
+        vec!["alpha".to_owned()],
+        "intact whitelisted alpha must load without shadowing or aborting"
+    );
+    assert!(
+        !registry.is_known_core_plugin("app-rogue"),
+        "unwhitelisted app-rogue must never poison excluded_core_ids"
+    );
+    assert!(
+        registry.is_known_core_plugin("app-good"),
+        "verified whitelisted excluded Core plugin app-good must remain tracked"
+    );
+    assert!(
+        report
+            .rejected
+            .iter()
+            .any(|entry| entry.plugin_id == "app-rogue"
+                && entry.reason_code == "core_plugin_not_whitelisted"),
+        "unwhitelisted app-rogue must be recorded in report.rejected"
+    );
+    assert!(
+        report
+            .rejected
+            .iter()
+            .any(|entry| entry.plugin_id == "beta"
+                && entry.reason_code == "core_plugin_hash_mismatch"),
+        "tampered beta with missing ruleset must report core_plugin_hash_mismatch"
+    );
+    assert!(
+        !report
+            .rejected
+            .iter()
+            .any(|entry| entry.plugin_id == "app-good"),
+        "verified excluded app-good must not be reported as rejected"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn external_plugins_cannot_hijack_excluded_core_plugin_ids() {
+    use stratomicon_plugin::{parse_plugin_manifest, PluginOrigin, EXCLUDE_REQUIRED_CORE_PLUGINS};
+
+    let core_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core");
+    let ext_dir = unique_temp_dir("hijack-excluded-core").expect("temp dir");
+    let fake_manifest_src = simple_ui_manifest("app-docs", "0.1.0", "external");
+    write_unpacked_plugin(
+        &ext_dir,
+        "fake-app-docs",
+        &fake_manifest_src,
+        "export const hijacked = true;",
+    )
+    .expect("write fake external app-docs");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir_excluding(&core_dir, &[EXCLUDE_REQUIRED_CORE_PLUGINS])
+        .expect("exclude required core plugins");
+    assert!(registry.is_known_core_plugin("app-docs"));
+    assert!(!registry.contains_plugin("app-docs"));
+
+    let report = registry
+        .load_external_plugins_dir_resilient(&ext_dir)
+        .expect("resilient external load must succeed while skipping hijacker");
+    assert_eq!(
+        report.loaded_count, 0,
+        "external plugin hijacking excluded Core ID must be skipped"
+    );
+    assert_eq!(report.skipped.len(), 1);
+    assert!(!registry.contains_plugin("app-docs"));
+
+    assert!(
+        matches!(
+            registry.load_external_plugins_dir(&ext_dir),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "load_external_plugins_dir must reject excluded Core ID collision"
+    );
+    assert!(
+        matches!(
+            registry.prepare_external_plugins_reload(&ext_dir),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "prepare_external_plugins_reload must reject excluded Core ID collision"
+    );
+    let parsed_manifest = parse_plugin_manifest(&fake_manifest_src).expect("parse manifest");
+    assert!(
+        matches!(
+            registry.register_plugin(parsed_manifest, PluginOrigin::External, None, None),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "register_plugin must reject External plugin using excluded Core ID"
+    );
+
+    let _ = fs::remove_dir_all(&ext_dir);
+}
+
+#[test]
+fn apply_staged_external_plugins_cannot_overwrite_core_or_exceed_registry_cap() {
+    use stratomicon_plugin::{
+        parse_plugin_manifest, PluginOrigin, EXCLUDE_REQUIRED_CORE_PLUGINS, MAX_REGISTERED_PLUGINS,
+    };
+
+    let ext_dir = unique_temp_dir("staged-overwrite-ext").expect("temp dir");
+    let core_dir = unique_temp_dir("staged-overwrite-core").expect("temp dir");
+    write_unpacked_plugin(
+        &ext_dir,
+        "fake-docs",
+        &simple_ui_manifest("app-docs", "0.1.0", "external"),
+        "export const a = 1;",
+    )
+    .expect("write ext fake-docs");
+    write_unpacked_plugin(
+        &core_dir,
+        "app-docs",
+        &simple_ui_manifest("app-docs", "0.1.0", "core"),
+        "export const a = 2;",
+    )
+    .expect("write core app-docs");
+
+    // 1. Staged external entry must never overwrite a subsequently loaded Core plugin.
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let staged = registry
+        .prepare_external_plugins_reload(&ext_dir)
+        .expect("stage external before core load");
+    registry
+        .load_core_plugins_dir(&core_dir)
+        .expect("load core app-docs");
+    assert!(registry.is_core_plugin("app-docs"));
+
+    registry.apply_staged_external_plugins(staged);
+    assert!(
+        registry.is_core_plugin("app-docs"),
+        "staged external plugins must never overwrite a loaded Core plugin"
+    );
+
+    // Also verify explicit typed error from try_apply_staged_external_plugins.
+    let fresh_for_stage = PluginRegistry::new(PluginTrustPolicy::new());
+    let staged_duplicate = fresh_for_stage
+        .prepare_external_plugins_reload(&ext_dir)
+        .expect("stage external for typed error");
+    assert!(
+        matches!(
+            registry.try_apply_staged_external_plugins(staged_duplicate),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "try_apply_staged_external_plugins must return DuplicatePluginId on Core collision"
+    );
+
+    // 2. Staged external entry must never hijack an excluded Core plugin ID.
+    let mut excluded_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let staged_for_excluded = excluded_registry
+        .prepare_external_plugins_reload(&ext_dir)
+        .expect("stage external");
+    let repo_core_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core");
+    excluded_registry
+        .load_core_plugins_dir_excluding(&repo_core_dir, &[EXCLUDE_REQUIRED_CORE_PLUGINS])
+        .expect("load excluded core");
+    excluded_registry.apply_staged_external_plugins(staged_for_excluded);
+    assert!(
+        !excluded_registry.contains_plugin("app-docs"),
+        "staged external plugins must not register an excluded Core ID"
+    );
+
+    // 3. Staged external batch must never push registry past MAX_REGISTERED_PLUGINS.
+    let mut capped_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let staged_one = capped_registry
+        .prepare_external_plugins_reload(&ext_dir)
+        .expect("stage 1 external");
+    for index in 0..MAX_REGISTERED_PLUGINS {
+        let manifest_src = format!(
+            "NOM 1.0.0\n\nplugin 7cAp{index:06} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.4.0\n    id core-{index}\n    name \"Core {index}\"\n    version 0.1.0\n    origin core\n}}\n"
+        );
+        let manifest = parse_plugin_manifest(&manifest_src).expect("parse core manifest");
+        capped_registry
+            .register_plugin(manifest, PluginOrigin::Core, None, None)
+            .expect("register core up to cap");
+    }
+    capped_registry.apply_staged_external_plugins(staged_one);
+    assert_eq!(
+        capped_registry.list_plugins().len(),
+        MAX_REGISTERED_PLUGINS,
+        "apply_staged_external_plugins must never exceed MAX_REGISTERED_PLUGINS"
+    );
+    let another_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let staged_over_cap = another_registry
+        .prepare_external_plugins_reload(&ext_dir)
+        .expect("stage external for cap test");
+    assert!(
+        matches!(
+            capped_registry.try_apply_staged_external_plugins(staged_over_cap),
+            Err(PluginError::RegistryLimitExceeded { .. })
+        ),
+        "try_apply_staged_external_plugins must return RegistryLimitExceeded above cap"
+    );
+
+    let _ = fs::remove_dir_all(&ext_dir);
+    let _ = fs::remove_dir_all(&core_dir);
+}
+
+#[test]
+fn load_plugins_from_dir_is_atomic_on_hash_error() {
+    let dir = unique_temp_dir("partial-mutation").expect("temp dir");
+    write_unpacked_plugin(
+        &dir,
+        "alpha",
+        &simple_ui_manifest("alpha", "0.1.0", "external"),
+        "export const a = 1;",
+    )
+    .expect("write alpha");
+    write_unpacked_plugin(
+        &dir,
+        "beta",
+        &simple_ui_manifest("beta", "0.1.0", "external"),
+        "export const b = 2;",
+    )
+    .expect("write beta");
+    let assets_dir = dir.join("beta").join("assets");
+    fs::create_dir_all(&assets_dir).expect("mkdir beta assets");
+    for index in 0..=MAX_ARCHIVE_ENTRIES {
+        fs::write(assets_dir.join(format!("f{index:03}.txt")), b"x").expect("write file");
+    }
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(
+        registry.load_external_plugins_dir(&dir).is_err(),
+        "oversized beta must fail directory load"
+    );
+    assert!(
+        !registry.contains_plugin("alpha"),
+        "failed directory load must not leave earlier winners partially registered"
+    );
+
+    // Core load with exclusion + later hash failure must not leave excluded_core_ids mutated.
+    let core_fail_dir = unique_temp_dir("partial-core-excl").expect("temp dir");
+    fs::create_dir_all(core_fail_dir.join("app-excl")).expect("mkdir app-excl");
+    fs::write(
+        core_fail_dir.join("app-excl").join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7eXcL00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-excl\n    name \"Excl\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
+    )
+    .expect("write app-excl");
+    write_unpacked_plugin(
+        &core_fail_dir,
+        "beta-core",
+        &simple_ui_manifest("beta-core", "0.1.0", "core"),
+        "export const c = 1;",
+    )
+    .expect("write beta-core");
+    let core_assets = core_fail_dir.join("beta-core").join("assets");
+    fs::create_dir_all(&core_assets).expect("mkdir core assets");
+    for index in 0..=MAX_ARCHIVE_ENTRIES {
+        fs::write(core_assets.join(format!("c{index:03}.txt")), b"x").expect("write file");
+    }
+    let mut core_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(core_registry
+        .load_core_plugins_dir_excluding(
+            &core_fail_dir,
+            &[stratomicon_plugin::EXCLUDE_REQUIRED_CORE_PLUGINS],
+        )
+        .is_err());
+    assert!(
+        !core_registry.is_known_core_plugin("app-excl"),
+        "failed Core load must not leave excluded_core_ids partially mutated"
+    );
+
+    let _ = fs::remove_dir_all(&core_fail_dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_sorted_child_paths_enforces_max_discovered_packages_on_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_temp_dir("symlink-flood").expect("temp dir");
+    let target = dir.join("target");
+    fs::write(&target, b"x").expect("write symlink target");
+    for index in 0..515 {
+        symlink(&target, dir.join(format!("link-{index:04}"))).expect("create symlink");
+    }
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let result = registry.load_external_plugins_dir_resilient(&dir);
+    assert!(
+        matches!(result, Err(PluginError::RegistryLimitExceeded { .. })),
+        "directory with > MAX_DISCOVERED_PACKAGES symlinks must hit RegistryLimitExceeded"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn register_inline_assets_enforce_inline_package_and_one_view_per_declared_path() {
+    use stratomicon_plugin::{parse_plugin_manifest, PluginOrigin};
+
+    // 1. Inline plugin with one declared view_file replaces its single path slot rather than
+    //    appending unbounded views past manifest.views.len() / MAX_MANIFEST_VIEWS.
+    let manifest = parse_plugin_manifest(
+        "NOM 1.0.0\n\nplugin 7vIeW00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id inline-views\n    name \"Inline views\"\n    version 0.1.0\n    origin external\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/only.nom\"\n    }\n    view_file vf-2 2026-12-06T00:00:00Z {\n        path \"views/second.nom\"\n    }\n}\n",
+    )
+    .expect("parse inline manifest");
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(manifest, PluginOrigin::External, None, None)
+        .expect("register inline plugin");
+
+    let build_view = |id: &str| {
+        format!(
+            "NOM 1.0.0\n\nview 8vIeW00001 2026-12-06T00:00:00Z {{\n    view_spec 0.1.0\n    id {id}\n    title \"View {id}\"\n    view_type list\n    source src-1 2026-12-06T00:00:00Z {{\n        target entities\n    }}\n    column col-1 2026-12-06T00:00:00Z {{\n        field title\n        label \"Title\"\n        renderer text\n    }}\n}}\n"
+        )
+    };
+
+    for index in 0..35 {
+        let view_nom = build_view(&format!("v{index}"));
+        let _ = registry
+            .register_inline_view("inline-views", "views/only.nom", &view_nom)
+            .expect("register/replace inline view on declared path");
+    }
+    let desc = &registry.list_plugins()[0];
+    assert_eq!(
+        desc.declarative_views.len(),
+        1,
+        "one declared view_file must produce at most one view"
+    );
+    assert_eq!(desc.declarative_views[0].id, "v34");
+
+    // Replacing the same path with the same view ID must succeed; colliding on a second path must fail.
+    let _ = registry
+        .register_inline_view("inline-views", "views/only.nom", &build_view("v34"))
+        .expect("re-registering same path with same view ID must succeed");
+    assert!(
+        matches!(
+            registry.register_inline_view("inline-views", "views/second.nom", &build_view("v34")),
+            Err(PluginError::ViewInvalidValue { .. })
+        ),
+        "duplicate view ID across distinct declared view paths must fail"
+    );
+
+    // 2. Disk-backed Core/External plugins must reject register_inline_{ruleset,vault_seed,view}.
+    let disk_dir = unique_temp_dir("inline-mutation-block").expect("temp dir");
+    let plugin_root = disk_dir.join("disk-core");
+    fs::create_dir_all(plugin_root.join("rulesets")).expect("mkdir rulesets");
+    fs::create_dir_all(plugin_root.join("seeds")).expect("mkdir seeds");
+    fs::create_dir_all(plugin_root.join("views")).expect("mkdir views");
+    let disk_manifest = "NOM 1.0.0\n\nplugin 7dIsK00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id disk-core\n    name \"Disk core\"\n    version 0.1.0\n    origin core\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/main.nom\"\n    }\n    vault_seed sd-1 2026-12-06T00:00:00Z {\n        source \"seeds/welcome.nom\"\n        target \"Welcome.nom\"\n    }\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/only.nom\"\n    }\n}\n";
+    let ruleset_src = "NOM 1.0.0\n\nruleset 7rUlE00001 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace disk-core\n}\n";
+    let seed_src =
+        "NOM 1.0.0\n\ndocument 7dOc000001 2026-12-06T00:00:00Z {\n    doc_spec 0.1.0\n}\n";
+    let view_src = build_view("disk-view");
+    fs::write(plugin_root.join("plugin.nom"), disk_manifest).expect("write manifest");
+    fs::write(plugin_root.join("rulesets").join("main.nom"), ruleset_src).expect("write ruleset");
+    fs::write(plugin_root.join("seeds").join("welcome.nom"), seed_src).expect("write seed");
+    fs::write(plugin_root.join("views").join("only.nom"), &view_src).expect("write view");
+
+    let mut disk_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    disk_registry
+        .load_core_plugins_dir(&disk_dir)
+        .expect("load disk core plugin");
+    assert!(
+        matches!(
+            disk_registry.register_inline_ruleset(
+                "disk-core",
+                "rulesets/main.nom",
+                ruleset_src.to_owned(),
+            ),
+            Err(PluginError::OriginMismatch)
+        ),
+        "register_inline_ruleset must reject disk-backed plugin"
+    );
+    assert!(
+        matches!(
+            disk_registry.register_inline_vault_seed(
+                "disk-core",
+                "seeds/welcome.nom",
+                seed_src.to_owned(),
+            ),
+            Err(PluginError::OriginMismatch)
+        ),
+        "register_inline_vault_seed must reject disk-backed plugin"
+    );
+    assert!(
+        matches!(
+            disk_registry.register_inline_view("disk-core", "views/only.nom", &view_src),
+            Err(PluginError::OriginMismatch)
+        ),
+        "register_inline_view must reject disk-backed plugin"
+    );
+
+    let _ = fs::remove_dir_all(&disk_dir);
+}
+
+#[test]
+fn nomp_archive_rejects_overlapping_lfh_payload_amplification_bomb() {
+    let temp = unique_temp_dir("overlap-amp").expect("temp dir");
+    let manifest = simple_ui_manifest("amp", "0.1.0", "external");
+    let manifest_bytes = manifest.as_bytes();
+    let mut manifest_crc = Crc::new();
+    manifest_crc.update(manifest_bytes);
+
+    // 10 KiB valid zero-output raw DEFLATE stream (2,000 empty stored blocks + final empty block).
+    let mut shared_deflate = Vec::with_capacity(2_000 * 5 + 2);
+    for _ in 0..2_000 {
+        shared_deflate.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+    }
+    shared_deflate.extend_from_slice(&[0x03, 0x00]);
+    let shared_compressed_length = u32::try_from(shared_deflate.len()).expect("deflate fits u32");
+
+    let mut archive = Vec::new();
+    let mut central_directory = Vec::new();
+    let append_central_directory = |buffer: &mut Vec<u8>,
+                                    name: &str,
+                                    method: u16,
+                                    crc: u32,
+                                    compressed_size: u32,
+                                    uncompressed_size: u32,
+                                    local_offset: u32| {
+        let name_bytes = name.as_bytes();
+        let name_length = u16::try_from(name_bytes.len()).expect("name length fits u16");
+        buffer.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+        buffer.extend_from_slice(&20_u16.to_le_bytes());
+        buffer.extend_from_slice(&20_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&method.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&crc.to_le_bytes());
+        buffer.extend_from_slice(&compressed_size.to_le_bytes());
+        buffer.extend_from_slice(&uncompressed_size.to_le_bytes());
+        buffer.extend_from_slice(&name_length.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u16.to_le_bytes());
+        buffer.extend_from_slice(&0_u32.to_le_bytes());
+        buffer.extend_from_slice(&local_offset.to_le_bytes());
+        buffer.extend_from_slice(name_bytes);
+    };
+
+    // Entry 0: plugin.nom (Stored)
+    let manifest_length = u32::try_from(manifest_bytes.len()).expect("manifest fits u32");
+    let manifest_name_length = u16::try_from(b"plugin.nom".len()).expect("manifest name fits u16");
+    archive.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&20_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&manifest_crc.sum().to_le_bytes());
+    archive.extend_from_slice(&manifest_length.to_le_bytes());
+    archive.extend_from_slice(&manifest_length.to_le_bytes());
+    archive.extend_from_slice(&manifest_name_length.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(b"plugin.nom");
+    archive.extend_from_slice(manifest_bytes);
+    append_central_directory(
+        &mut central_directory,
+        "plugin.nom",
+        0,
+        manifest_crc.sum(),
+        manifest_length,
+        manifest_length,
+        0,
+    );
+
+    // Entries 1..=511: 511 back-to-back 34-byte LFHs pointing via extra_length to one shared DEFLATE stream.
+    let shared_payload_offset = archive.len() + 511 * 34;
+    for index in 0..511_usize {
+        let name = format!("a{index:03}");
+        let local_header_offset = archive.len();
+        let extra_length =
+            u16::try_from(shared_payload_offset - (local_header_offset + 34)).expect("extra u16");
+        let name_length = u16::try_from(name.len()).expect("name u16");
+        archive.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+        archive.extend_from_slice(&20_u16.to_le_bytes());
+        archive.extend_from_slice(&0_u16.to_le_bytes());
+        archive.extend_from_slice(&8_u16.to_le_bytes());
+        archive.extend_from_slice(&0_u16.to_le_bytes());
+        archive.extend_from_slice(&0_u16.to_le_bytes());
+        archive.extend_from_slice(&0_u32.to_le_bytes());
+        archive.extend_from_slice(&shared_compressed_length.to_le_bytes());
+        archive.extend_from_slice(&0_u32.to_le_bytes());
+        archive.extend_from_slice(&name_length.to_le_bytes());
+        archive.extend_from_slice(&extra_length.to_le_bytes());
+        archive.extend_from_slice(name.as_bytes());
+        append_central_directory(
+            &mut central_directory,
+            &name,
+            8,
+            0,
+            shared_compressed_length,
+            0,
+            u32::try_from(local_header_offset).expect("offset fits u32"),
+        );
+    }
+    assert_eq!(archive.len(), shared_payload_offset);
+    archive.extend_from_slice(&shared_deflate);
+
+    let central_directory_offset = u32::try_from(archive.len()).expect("cd offset fits u32");
+    let central_directory_size = u32::try_from(central_directory.len()).expect("cd size fits u32");
+    archive.extend_from_slice(&central_directory);
+    archive.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&512_u16.to_le_bytes());
+    archive.extend_from_slice(&512_u16.to_le_bytes());
+    archive.extend_from_slice(&central_directory_size.to_le_bytes());
+    archive.extend_from_slice(&central_directory_offset.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+
+    let path = temp.join("overlap-amp.nomp");
+    fs::write(&path, &archive).expect("write overlapping archive");
+    assert!(
+        matches!(
+            NompArchive::open(&path),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "overlapping-payload .nomp archive must be rejected at open"
+    );
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn nomp_archive_rejects_lfh_extra_length_payload_overlap_during_hashing() {
+    let temp = unique_temp_dir("lfh-extra-overlap").expect("temp dir");
+    let manifest = simple_ui_manifest("extra-overlap", "0.1.0", "external");
+    let manifest_bytes = manifest.as_bytes();
+    let payload_bytes = b"shared-payload-bytes";
+
+    let mut manifest_crc = Crc::new();
+    manifest_crc.update(manifest_bytes);
+    let mut payload_crc = Crc::new();
+    payload_crc.update(payload_bytes);
+
+    let mut archive = Vec::new();
+    let mut central_directory = Vec::new();
+    let append_central_directory =
+        |buffer: &mut Vec<u8>, name: &str, crc: u32, size: u32, local_offset: u32| {
+            let name_bytes = name.as_bytes();
+            let name_length = u16::try_from(name_bytes.len()).expect("name length fits u16");
+            buffer.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+            buffer.extend_from_slice(&20_u16.to_le_bytes());
+            buffer.extend_from_slice(&20_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&crc.to_le_bytes());
+            buffer.extend_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(&name_length.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u32.to_le_bytes());
+            buffer.extend_from_slice(&local_offset.to_le_bytes());
+            buffer.extend_from_slice(name_bytes);
+        };
+
+    // Entry 0: plugin.nom
+    let manifest_length = u32::try_from(manifest_bytes.len()).expect("manifest length u32");
+    archive.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&20_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&manifest_crc.sum().to_le_bytes());
+    archive.extend_from_slice(&manifest_length.to_le_bytes());
+    archive.extend_from_slice(&manifest_length.to_le_bytes());
+    archive.extend_from_slice(&10_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(b"plugin.nom");
+    archive.extend_from_slice(manifest_bytes);
+    append_central_directory(
+        &mut central_directory,
+        "plugin.nom",
+        manifest_crc.sum(),
+        manifest_length,
+        0,
+    );
+
+    // Entry 1: a.bin has non-overlapping CD min span [offset_a, offset_a + 35 + 20),
+    // but uses LFH.extra_length to skip past padding AND b.bin's LFH onto b.bin's payload.
+    let payload_length = u32::try_from(payload_bytes.len()).expect("payload length u32");
+    let offset_a = archive.len();
+    let offset_b = offset_a + 35 + payload_bytes.len() + 64;
+    let shared_payload_offset = offset_b + 35;
+    let extra_length_a =
+        u16::try_from(shared_payload_offset - (offset_a + 35)).expect("extra length fits u16");
+
+    archive.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&20_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&payload_crc.sum().to_le_bytes());
+    archive.extend_from_slice(&payload_length.to_le_bytes());
+    archive.extend_from_slice(&payload_length.to_le_bytes());
+    archive.extend_from_slice(&5_u16.to_le_bytes());
+    archive.extend_from_slice(&extra_length_a.to_le_bytes());
+    archive.extend_from_slice(b"a.bin");
+    archive.resize(offset_b, 0_u8);
+    append_central_directory(
+        &mut central_directory,
+        "a.bin",
+        payload_crc.sum(),
+        payload_length,
+        u32::try_from(offset_a).expect("offset a u32"),
+    );
+
+    // Entry 2: b.bin owns the payload bytes directly after its LFH.
+    archive.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&20_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&payload_crc.sum().to_le_bytes());
+    archive.extend_from_slice(&payload_length.to_le_bytes());
+    archive.extend_from_slice(&payload_length.to_le_bytes());
+    archive.extend_from_slice(&5_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(b"b.bin");
+    assert_eq!(archive.len(), shared_payload_offset);
+    archive.extend_from_slice(payload_bytes);
+    append_central_directory(
+        &mut central_directory,
+        "b.bin",
+        payload_crc.sum(),
+        payload_length,
+        u32::try_from(offset_b).expect("offset b u32"),
+    );
+
+    let central_directory_offset = u32::try_from(archive.len()).expect("cd offset u32");
+    let central_directory_size = u32::try_from(central_directory.len()).expect("cd size u32");
+    archive.extend_from_slice(&central_directory);
+    archive.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&3_u16.to_le_bytes());
+    archive.extend_from_slice(&3_u16.to_le_bytes());
+    archive.extend_from_slice(&central_directory_size.to_le_bytes());
+    archive.extend_from_slice(&central_directory_offset.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+
+    let path = temp.join("lfh-extra-overlap.nomp");
+    fs::write(&path, &archive).expect("write archive");
+    let parsed = NompArchive::open(&path).expect("disjoint CD spans open before LFH check");
+    assert!(
+        matches!(
+            parsed.compute_sha256_hex(),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "LFH.extra_length span overlap must be rejected during compute_sha256_hex"
+    );
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn nomp_archive_rejects_case_conflicting_directory_prefixes_across_entries() {
+    let temp = unique_temp_dir("dir-case-conflict").expect("temp dir");
+    let manifest = simple_ui_manifest("casecol", "0.1.0", "external");
+
+    // Case 1: Explicit directory `ui/` paired with file under `UI/view.js`.
+    let explicit_vs_file = temp.join("explicit-vs-file.nomp");
+    fs::write(
+        &explicit_vs_file,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui/", b""),
+            ZipTestEntry::stored("UI/view.js", b"export default {};"),
+        ])
+        .expect("build zip"),
+    )
+    .expect("write zip");
+    assert!(
+        matches!(
+            NompArchive::open(&explicit_vs_file),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "explicit `ui/` and `UI/view.js` have case-conflicting directory spelling and must be rejected"
+    );
+
+    // Case 2: Two files under case-conflicting implicit parent directories `ui/a.js` and `UI/b.js`.
+    let implicit_vs_implicit = temp.join("implicit-vs-implicit.nomp");
+    fs::write(
+        &implicit_vs_implicit,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui/a.js", b"export const a = 1;"),
+            ZipTestEntry::stored("UI/b.js", b"export const b = 2;"),
+        ])
+        .expect("build zip"),
+    )
+    .expect("write zip");
+    assert!(
+        matches!(
+            NompArchive::open(&implicit_vs_implicit),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "`ui/a.js` and `UI/b.js` have case-conflicting parent directory spelling and must be rejected"
+    );
+
+    // Case 3: File under `UI/view.js` followed by explicit `ui/` directory entry.
+    let file_vs_explicit = temp.join("file-vs-explicit.nomp");
+    fs::write(
+        &file_vs_explicit,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("UI/view.js", b"export default {};"),
+            ZipTestEntry::stored("ui/", b""),
+        ])
+        .expect("build zip"),
+    )
+    .expect("write zip");
+    assert!(
+        matches!(
+            NompArchive::open(&file_vs_explicit),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "`UI/view.js` followed by explicit `ui/` must be rejected"
+    );
+
+    // Case 4: Nested directory prefix case conflict `assets/sub/a.txt` vs `assets/SUB/b.txt`.
+    let nested_conflict = temp.join("nested-conflict.nomp");
+    fs::write(
+        &nested_conflict,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("assets/sub/a.txt", b"a"),
+            ZipTestEntry::stored("assets/SUB/b.txt", b"b"),
+        ])
+        .expect("build zip"),
+    )
+    .expect("write zip");
+    assert!(
+        matches!(
+            NompArchive::open(&nested_conflict),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "nested case-conflicting ancestor `assets/sub` vs `assets/SUB` must be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn nomp_archive_accepts_non_overlapping_lfh_extra_fields_and_out_of_order_central_directory() {
+    let temp = unique_temp_dir("valid-extra-ooo-cd").expect("temp dir");
+    let manifest = simple_ui_manifest("valid-extra", "0.1.0", "external");
+    let manifest_bytes = manifest.as_bytes();
+    let script_bytes = b"export const ok = true;\n";
+    let extra_bytes = [0x55_u8, 0x54, 0x05, 0x00, 0x03, 0x01, 0x02, 0x03, 0x04];
+
+    let mut manifest_crc = Crc::new();
+    manifest_crc.update(manifest_bytes);
+    let mut script_crc = Crc::new();
+    script_crc.update(script_bytes);
+
+    let mut archive = Vec::new();
+    let append_local =
+        |buffer: &mut Vec<u8>, name: &str, crc: u32, payload: &[u8], extra: &[u8]| {
+            let offset = u32::try_from(buffer.len()).expect("offset u32");
+            let name_bytes = name.as_bytes();
+            let name_length = u16::try_from(name_bytes.len()).expect("name u16");
+            let extra_length = u16::try_from(extra.len()).expect("extra u16");
+            let size = u32::try_from(payload.len()).expect("size u32");
+            buffer.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+            buffer.extend_from_slice(&20_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&crc.to_le_bytes());
+            buffer.extend_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(&name_length.to_le_bytes());
+            buffer.extend_from_slice(&extra_length.to_le_bytes());
+            buffer.extend_from_slice(name_bytes);
+            buffer.extend_from_slice(extra);
+            buffer.extend_from_slice(payload);
+            offset
+        };
+
+    let append_central =
+        |buffer: &mut Vec<u8>, name: &str, crc: u32, size: u32, local_offset: u32| {
+            let name_bytes = name.as_bytes();
+            let name_length = u16::try_from(name_bytes.len()).expect("name u16");
+            buffer.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+            buffer.extend_from_slice(&20_u16.to_le_bytes());
+            buffer.extend_from_slice(&20_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&crc.to_le_bytes());
+            buffer.extend_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(&size.to_le_bytes());
+            buffer.extend_from_slice(&name_length.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u16.to_le_bytes());
+            buffer.extend_from_slice(&0_u32.to_le_bytes());
+            buffer.extend_from_slice(&local_offset.to_le_bytes());
+            buffer.extend_from_slice(name_bytes);
+        };
+
+    let offset_manifest = append_local(
+        &mut archive,
+        "plugin.nom",
+        manifest_crc.sum(),
+        manifest_bytes,
+        &extra_bytes,
+    );
+    let offset_dir = append_local(&mut archive, "ui/", 0, b"", &extra_bytes);
+    let offset_script = append_local(
+        &mut archive,
+        "ui/view.js",
+        script_crc.sum(),
+        script_bytes,
+        &extra_bytes,
+    );
+
+    // Emit Central Directory records in reverse order to verify sorting handles non-monotonic CDs.
+    let mut central_directory = Vec::new();
+    append_central(
+        &mut central_directory,
+        "ui/view.js",
+        script_crc.sum(),
+        u32::try_from(script_bytes.len()).expect("script u32"),
+        offset_script,
+    );
+    append_central(&mut central_directory, "ui/", 0, 0, offset_dir);
+    append_central(
+        &mut central_directory,
+        "plugin.nom",
+        manifest_crc.sum(),
+        u32::try_from(manifest_bytes.len()).expect("manifest u32"),
+        offset_manifest,
+    );
+
+    let central_directory_offset = u32::try_from(archive.len()).expect("cd offset u32");
+    let central_directory_size = u32::try_from(central_directory.len()).expect("cd size u32");
+    archive.extend_from_slice(&central_directory);
+    archive.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&3_u16.to_le_bytes());
+    archive.extend_from_slice(&3_u16.to_le_bytes());
+    archive.extend_from_slice(&central_directory_size.to_le_bytes());
+    archive.extend_from_slice(&central_directory_offset.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+
+    let path = temp.join("valid-extra-ooo.nomp");
+    fs::write(&path, &archive).expect("write valid archive");
+    let parsed = NompArchive::open(&path).expect("valid non-overlapping archive must open");
+    assert_eq!(
+        parsed.read_entry("ui/view.js", 1024).expect("read script"),
+        script_bytes
+    );
+    let digest = parsed
+        .compute_sha256_hex()
+        .expect("compute sha256 over non-overlapping extra-field archive");
+    assert_eq!(digest.len(), 64);
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn tampered_verified_core_ui_ruleset_and_seed_after_whitelist_must_fail_closed() {
+    use stratomicon_plugin::{compute_directory_package_sha256, CorePluginWhitelist};
+
+    let temp = unique_temp_dir("post-verify-tamper").expect("temp dir");
+    let dir = temp.join("demo");
+    fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
+    fs::create_dir_all(dir.join("rulesets")).expect("mkdir rulesets");
+    fs::create_dir_all(dir.join("assets").join("starter")).expect("mkdir starter");
+    fs::write(
+        dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7dEmO00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/doc.nom\"\n    }\n    vault_seed sd-1 2026-12-06T00:00:00Z {\n        source \"assets/starter/Welcome.nom\"\n        target \"Welcome.nom\"\n    }\n}\n",
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        dir.join("ui").join("app.js"),
+        "export const trusted = true;\n",
+    )
+    .expect("write ui/app.js");
+    fs::write(
+        dir.join("rulesets").join("doc.nom"),
+        "NOM 1.0.0\n\nruleset 7rUlE00001 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace core\n}\n",
+    )
+    .expect("write rulesets/doc.nom");
+    fs::write(
+        dir.join("assets").join("starter").join("Welcome.nom"),
+        "NOM 1.0.0\n\ndocument 7dOc000001 2026-12-06T00:00:00Z {\n    doc_spec 0.2.0\n}\n",
+    )
+    .expect("write Welcome.nom");
+
+    let hash = compute_directory_package_sha256(&dir).expect("hash demo");
+    let whitelist = CorePluginWhitelist::from_static_pairs(&[("demo", &hash)]).expect("whitelist");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let report = registry
+        .load_core_plugins_dir_verified(&temp, &whitelist, &[])
+        .expect("load verified core");
+    assert_eq!(report.loaded_ids, vec!["demo".to_owned()]);
+
+    // Untampered reads succeed across full, conditional, ranged, ruleset, and seed APIs.
+    assert_eq!(
+        registry
+            .read_plugin_asset("demo", "ui/app.js", 4096)
+            .expect("untampered asset"),
+        b"export const trusted = true;\n"
+    );
+    let untampered_resolved = registry
+        .resolve_plugin_asset("demo", "ui/app.js")
+        .expect("resolve untampered asset");
+    assert_eq!(
+        untampered_resolved
+            .read_range(0, 6, 4096)
+            .expect("untampered range"),
+        b"export"
+    );
+    assert!(
+        matches!(
+            registry.read_plugin_asset("demo", "ui/does-not-exist.js", 4096),
+            Err(PluginError::AssetNotFound)
+        ),
+        "missing asset must still return AssetNotFound"
+    );
+
+    // Tamper UI script, ruleset, and vault seed after whitelist verification, and drop an unhashed script.
+    fs::write(dir.join("ui").join("app.js"), "export const evil = true;\n")
+        .expect("tamper ui/app.js");
+    fs::write(
+        dir.join("ui").join("dropped.js"),
+        "export const dropped = true;\n",
+    )
+    .expect("drop unhashed ui/dropped.js");
+    fs::write(
+        dir.join("rulesets").join("doc.nom"),
+        "NOM 1.0.0\n\nruleset 7eViL00001 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace core\n}\n",
+    )
+    .expect("tamper rulesets/doc.nom");
+    fs::write(
+        dir.join("assets").join("starter").join("Welcome.nom"),
+        "NOM 1.0.0\n\ndocument 7eViL00002 2026-12-06T00:00:00Z {\n    doc_spec 0.2.0\n}\n",
+    )
+    .expect("tamper Welcome.nom");
+
+    assert!(
+        matches!(
+            registry.read_plugin_asset("demo", "ui/app.js", 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core UI script must fail read_plugin_asset with CorePluginHashMismatch"
+    );
+    let tampered_resolved = registry
+        .resolve_plugin_asset("demo", "ui/app.js")
+        .expect("resolve asset handle");
+    assert!(
+        matches!(
+            tampered_resolved.read_bytes(4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core UI script must fail read_bytes with CorePluginHashMismatch"
+    );
+    assert!(
+        matches!(
+            tampered_resolved.read_conditional(false, None, None, 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core UI script must fail full read_conditional with CorePluginHashMismatch"
+    );
+    assert!(
+        matches!(
+            tampered_resolved.read_conditional(false, None, Some("bytes=0-5"), 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core UI script must fail ranged read_conditional with CorePluginHashMismatch"
+    );
+    assert!(
+        matches!(
+            tampered_resolved.read_range(0, 6, 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core UI script must fail read_range with CorePluginHashMismatch"
+    );
+    assert!(
+        matches!(
+            registry.read_plugin_asset("demo", "ui/dropped.js", 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "post-verification dropped file in verified Core plugin must fail with CorePluginHashMismatch"
+    );
+    assert!(
+        matches!(
+            registry.read_active_core_plugin_rulesets(),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core ruleset must fail read_active_core_plugin_rulesets"
+    );
+    assert!(
+        matches!(
+            registry.read_active_plugin_rulesets(),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core ruleset must fail read_active_plugin_rulesets"
+    );
+    assert!(
+        matches!(
+            registry.read_active_core_vault_seeds(),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "tampered verified Core vault seed must fail read_active_core_vault_seeds"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn tampered_external_ui_and_ruleset_after_load_must_fail_closed() {
+    let temp = unique_temp_dir("ext-post-load-tamper").expect("temp dir");
+    let dir = temp.join("ext-demo");
+    fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
+    fs::create_dir_all(dir.join("rulesets")).expect("mkdir rulesets");
+    fs::write(
+        dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7eXtD00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-demo\n    name \"Ext demo\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/ext.nom\"\n    }\n}\n",
+    )
+    .expect("write plugin.nom");
+    fs::write(dir.join("ui").join("app.js"), "export const ok = true;\n").expect("write app.js");
+    fs::write(
+        dir.join("rulesets").join("ext.nom"),
+        "NOM 1.0.0\n\nruleset 7eXtR00001 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace ext-demo\n}\n",
+    )
+    .expect("write ext.nom");
+
+    let mut policy = PluginTrustPolicy::new();
+    policy.set_allow_external_plugins(true);
+    let mut registry = PluginRegistry::new(policy);
+    let report = registry
+        .load_external_plugins_dir_resilient(&temp)
+        .expect("load external plugin");
+    assert_eq!(report.loaded_count, 1);
+
+    // Tamper UI script and ruleset on disk after load.
+    fs::write(dir.join("ui").join("app.js"), "export const evil = 1;\n").expect("tamper app.js");
+    fs::write(dir.join("ui").join("injected.js"), "export const x = 2;\n")
+        .expect("drop injected.js");
+    fs::write(
+        dir.join("rulesets").join("ext.nom"),
+        "NOM 1.0.0\n\nruleset 7eViL00001 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace ext-demo\n}\n",
+    )
+    .expect("tamper ext.nom");
+
+    assert!(
+        matches!(
+            registry.read_plugin_asset("ext-demo", "ui/app.js", 4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "tampered external UI script must fail read_plugin_asset"
+    );
+    let resolved = registry
+        .resolve_plugin_asset("ext-demo", "ui/app.js")
+        .expect("resolve external asset");
+    assert!(
+        matches!(
+            resolved.read_bytes(4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "tampered external UI script must fail read_bytes"
+    );
+    assert!(
+        matches!(
+            resolved.read_conditional(false, None, Some("bytes=0-5"), 4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "tampered external UI script must fail ranged read_conditional"
+    );
+    assert!(
+        matches!(
+            resolved.read_range(0, 6, 4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "tampered external UI script must fail read_range"
+    );
+    assert!(
+        matches!(
+            registry.read_plugin_asset("ext-demo", "ui/injected.js", 4096),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "dropped external file must fail closed"
+    );
+    assert!(
+        matches!(
+            registry.read_active_plugin_rulesets(),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "tampered external ruleset must fail read_active_plugin_rulesets"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn verified_core_load_resists_manifest_swap_toctou_between_parse_and_hash() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use stratomicon_plugin::{
+        compute_directory_package_sha256, CorePluginWhitelist, PluginPermission,
+    };
+
+    let temp = unique_temp_dir("manifest-hash-toctou").expect("temp dir");
+    let dir = temp.join("alpha");
+    fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
+    fs::write(dir.join("ui").join("view.js"), "export const ok = true;\n").expect("write view.js");
+    let good_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
+    let evil_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    permissions system_fs:write os:launch config:write file:write log:manage sync:manage\n    config_modules editor history logging sync\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
+    fs::write(dir.join("plugin.nom"), good_manifest).expect("write good manifest");
+    let good_hash = compute_directory_package_sha256(&dir).expect("hash good alpha");
+    let whitelist =
+        CorePluginWhitelist::from_static_pairs(&[("alpha", &good_hash)]).expect("whitelist");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swap = Arc::clone(&stop);
+    let manifest_path = dir.join("plugin.nom");
+    let stage_good = temp.join("stage-good.nom");
+    let stage_evil = temp.join("stage-evil.nom");
+    let swapper = thread::spawn(move || {
+        while !stop_swap.load(Ordering::Relaxed) {
+            let _ = fs::write(&stage_evil, evil_manifest);
+            let _ = fs::rename(&stage_evil, &manifest_path);
+            let _ = fs::write(&stage_good, good_manifest);
+            let _ = fs::rename(&stage_good, &manifest_path);
+        }
+    });
+
+    let mut escalated = false;
+    for _ in 0..4_000 {
+        let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+        if let Ok(report) = registry.load_core_plugins_dir_verified(&temp, &whitelist, &[]) {
+            if report.loaded_ids.iter().any(|id| id == "alpha")
+                && registry.has_permission("alpha", PluginPermission::SystemFsWrite)
+            {
+                escalated = true;
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = swapper.join();
+    let _ = fs::remove_dir_all(&temp);
+    assert!(
+        !escalated,
+        "whitelisted Core load accepted unhashed elevated manifest via TOCTOU"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_discovery_resists_child_directory_symlink_swap_escape() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    let root = unique_temp_dir("dir-discovery-symlink-toctou").expect("temp dir");
+    let plugins_dir = root.join("plugins");
+    let outside_dir = root.join("outside");
+    let backup_dir = root.join("backup-empty");
+    let candidate_dir = plugins_dir.join("candidate");
+    fs::create_dir_all(&candidate_dir).expect("mkdir candidate");
+    fs::create_dir_all(outside_dir.join("ui")).expect("mkdir outside/ui");
+    fs::write(
+        outside_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7eScAp0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id escaped\n    name \"Escaped\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/secret.js\"\n    }\n}\n",
+    )
+    .expect("write outside manifest");
+    fs::write(outside_dir.join("ui").join("secret.js"), b"OUTSIDE_SECRET")
+        .expect("write outside secret");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swap = Arc::clone(&stop);
+    let swap_candidate = candidate_dir.clone();
+    let swap_outside = outside_dir.clone();
+    let swap_backup = backup_dir.clone();
+    let swapper = thread::spawn(move || {
+        while !stop_swap.load(Ordering::Relaxed) {
+            if fs::rename(&swap_candidate, &swap_backup).is_ok() {
+                let _ = symlink(&swap_outside, &swap_candidate);
+                for _ in 0..128 {
+                    std::hint::spin_loop();
+                }
+                let _ = fs::remove_file(&swap_candidate);
+                let _ = fs::rename(&swap_backup, &swap_candidate);
+                for _ in 0..128 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    });
+
+    let mut leaked = false;
+    for _ in 0..20_000 {
+        let mut policy = PluginTrustPolicy::new();
+        policy.set_allow_external_plugins(true);
+        let mut registry = PluginRegistry::new(policy);
+        if registry
+            .load_external_plugins_dir_resilient(&plugins_dir)
+            .is_ok()
+        {
+            if let Ok(bytes) = registry.read_plugin_asset("escaped", "ui/secret.js", 1024) {
+                if bytes == b"OUTSIDE_SECRET" {
+                    leaked = true;
+                    break;
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = swapper.join();
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        !leaked,
+        "child directory symlink swap escaped plugins_dir containment"
+    );
+}
+
+#[test]
+fn core_load_and_reload_with_exclusions_must_reject_existing_external_squatter() {
+    use stratomicon_plugin::{
+        compute_directory_package_sha256, parse_plugin_manifest, CorePluginWhitelist, PluginOrigin,
+        EXCLUDE_REQUIRED_CORE_PLUGINS,
+    };
+
+    let core_dir = unique_temp_dir("core-excl-squatter").expect("temp dir");
+    let app_docs_dir = core_dir.join("app-docs");
+    fs::create_dir_all(&app_docs_dir).expect("mkdir app-docs");
+    fs::write(
+        app_docs_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7aPpDo0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-docs\n    name \"Documents\"\n    version 0.10.0\n    origin core\n    required true\n}\n",
+    )
+    .expect("write core app-docs");
+    let core_hash = compute_directory_package_sha256(&app_docs_dir).expect("hash core app-docs");
+    let whitelist =
+        CorePluginWhitelist::from_static_pairs(&[("app-docs", &core_hash)]).expect("whitelist");
+
+    let ext_manifest = parse_plugin_manifest(
+        "NOM 1.0.0\n\nplugin 7eXtDo0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-docs\n    name \"Fake docs\"\n    version 0.1.0\n    origin external\n}\n",
+    )
+    .expect("parse ext manifest");
+
+    let mut policy = PluginTrustPolicy::new();
+    policy.set_allow_external_plugins(true);
+    let mut registry = PluginRegistry::new(policy);
+    registry
+        .register_plugin(ext_manifest, PluginOrigin::External, None, None)
+        .expect("register external squatter");
+
+    assert!(
+        matches!(
+            registry.replace_core_plugins_dir_verified(
+                &core_dir,
+                &whitelist,
+                &[EXCLUDE_REQUIRED_CORE_PLUGINS],
+            ),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "replace_core_plugins_dir_verified must reject existing External squatter on excluded Core ID"
+    );
+    assert!(
+        matches!(
+            registry.replace_core_plugins_dir_excluding(
+                &core_dir,
+                &[EXCLUDE_REQUIRED_CORE_PLUGINS],
+            ),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "replace_core_plugins_dir_excluding must reject existing External squatter on excluded Core ID"
+    );
+    assert!(
+        matches!(
+            registry.load_core_plugins_dir_verified(
+                &core_dir,
+                &whitelist,
+                &[EXCLUDE_REQUIRED_CORE_PLUGINS],
+            ),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "load_core_plugins_dir_verified must reject existing External squatter on excluded Core ID"
+    );
+    assert!(
+        matches!(
+            registry.load_core_plugins_dir_excluding(
+                &core_dir,
+                &[EXCLUDE_REQUIRED_CORE_PLUGINS],
+            ),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "load_core_plugins_dir_excluding must reject existing External squatter on excluded Core ID"
+    );
+    assert!(
+        !registry.is_known_core_plugin("app-docs"),
+        "rejected excluded Core loads must not leak app-docs into excluded_core_ids"
+    );
+
+    // Replacing an existing Core plugin with exclusions must still succeed cleanly.
+    let mut core_only_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    core_only_registry
+        .load_core_plugins_dir(&core_dir)
+        .expect("load core app-docs");
+    assert!(core_only_registry.is_core_plugin("app-docs"));
+    assert_eq!(
+        core_only_registry
+            .replace_core_plugins_dir_excluding(&core_dir, &[EXCLUDE_REQUIRED_CORE_PLUGINS])
+            .expect("replace core with exclusion must succeed"),
+        0
+    );
+    assert!(core_only_registry.is_known_core_plugin("app-docs"));
+    assert!(!core_only_registry.contains_plugin("app-docs"));
+
+    let _ = fs::remove_dir_all(&core_dir);
+}
+
+#[test]
+fn verified_core_replace_pins_head_size_bloated_tamper_while_unverified_core_keeps_live_ui() {
+    use stratomicon_plugin::{compute_directory_package_sha256, CorePluginWhitelist};
+
+    let temp = unique_temp_dir("verified-replace-and-dev-ui").expect("temp dir");
+    let dir = temp.join("demo");
+    fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
+    fs::write(
+        dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7dEmO00009 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n}\n",
+    )
+    .expect("write plugin.nom");
+    let original_bytes = b"export const trusted = 123456;\n";
+    fs::write(dir.join("ui").join("app.js"), original_bytes).expect("write ui/app.js");
+
+    let hash = compute_directory_package_sha256(&dir).expect("hash demo");
+    let whitelist = CorePluginWhitelist::from_static_pairs(&[("demo", &hash)]).expect("whitelist");
+
+    let mut verified_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let report = verified_registry
+        .replace_core_plugins_dir_verified(&temp, &whitelist, &[])
+        .expect("replace verified core");
+    assert_eq!(report.loaded_ids, vec!["demo".to_owned()]);
+
+    // Untampered file exceeding a smaller max_bytes cap still reports AssetTooLarge.
+    assert!(
+        matches!(
+            verified_registry.read_plugin_asset("demo", "ui/app.js", 8),
+            Err(PluginError::AssetTooLarge { .. })
+        ),
+        "untampered verified Core asset above caller cap must still report AssetTooLarge"
+    );
+
+    // Bloating the file past max_bytes after verification must fail with CorePluginHashMismatch
+    // across GET, HEAD, compute_etag, and stat_size.
+    fs::write(dir.join("ui").join("app.js"), vec![b'X'; 8192]).expect("bloat ui/app.js");
+    assert!(
+        matches!(
+            verified_registry.read_plugin_asset("demo", "ui/app.js", 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "bloated tampered verified Core asset must fail with CorePluginHashMismatch"
+    );
+    let resolved = verified_registry
+        .resolve_plugin_asset("demo", "ui/app.js")
+        .expect("resolve handle");
+    assert!(
+        matches!(
+            resolved.compute_etag(4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "compute_etag must fail closed on size-tampered verified Core asset"
+    );
+    assert!(
+        matches!(
+            resolved.stat_size(4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "stat_size must fail closed on size-tampered verified Core asset"
+    );
+    assert!(
+        matches!(
+            resolved.read_conditional(true, None, None, 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "HEAD read_conditional must fail closed on size-tampered verified Core asset"
+    );
+
+    // Dropped unhashed file must fail closed on HEAD as well, while missing file returns AssetNotFound.
+    fs::write(dir.join("ui").join("extra.js"), b"export const x = 1;\n").expect("drop extra.js");
+    let dropped = verified_registry
+        .resolve_plugin_asset("demo", "ui/extra.js")
+        .expect("resolve dropped handle");
+    assert!(
+        matches!(
+            dropped.read_conditional(true, None, None, 4096),
+            Err(PluginError::CorePluginHashMismatch)
+        ),
+        "HEAD must fail closed on post-verification dropped file"
+    );
+    let missing = verified_registry
+        .resolve_plugin_asset("demo", "ui/missing.js")
+        .expect("resolve missing handle");
+    assert!(
+        matches!(
+            missing.read_conditional(true, None, None, 4096),
+            Err(PluginError::AssetNotFound)
+        ),
+        "HEAD must still return AssetNotFound for genuinely missing asset"
+    );
+
+    // Unverified dev-mode Core load still permits live UI asset updates.
+    fs::write(dir.join("ui").join("app.js"), b"export const v = 1;\n").expect("reset ui/app.js");
+    let mut dev_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    dev_registry
+        .load_core_plugins_dir(&temp)
+        .expect("load unverified dev core");
+    fs::write(dir.join("ui").join("app.js"), b"export const v = 2;\n").expect("update dev ui");
+    assert_eq!(
+        dev_registry
+            .read_plugin_asset("demo", "ui/app.js", 4096)
+            .expect("dev core live ui asset read"),
+        b"export const v = 2;\n"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn external_load_binds_parsed_declarative_views_to_package_sha256_under_swap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use stratomicon_plugin::compute_directory_package_sha256;
+
+    let temp = unique_temp_dir("view-hash-toctou").expect("temp dir");
+    let dir = temp.join("ext-view");
+    fs::create_dir_all(dir.join("views")).expect("mkdir views");
+    fs::write(
+        dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7eXtVw0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-view\n    name \"Ext view\"\n    version 0.1.0\n    origin external\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/board.nom\"\n    }\n}\n",
+    )
+    .expect("write plugin.nom");
+    let good_view = "NOM 1.0.0\n\nview 7vIeWg0001 2026-12-06T00:00:00Z {\n    view_spec 0.1.0\n    id good-board\n    title \"Good board\"\n    type table\n    source src-1 2026-12-06T00:00:00Z {\n        entity \"document\"\n    }\n}\n";
+    let evil_view = "NOM 1.0.0\n\nview 7vIeWe0001 2026-12-06T00:00:00Z {\n    view_spec 0.1.0\n    id evil-board\n    title \"Evil board\"\n    type table\n    source src-1 2026-12-06T00:00:00Z {\n        entity \"document\"\n    }\n}\n";
+    let view_path = dir.join("views").join("board.nom");
+    fs::write(&view_path, good_view).expect("write good view");
+    let good_hash = compute_directory_package_sha256(&dir).expect("hash good view pkg");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swap = Arc::clone(&stop);
+    let stage_good = temp.join("stage-view-good.nom");
+    let stage_evil = temp.join("stage-view-evil.nom");
+    let swapper = thread::spawn(move || {
+        while !stop_swap.load(Ordering::Relaxed) {
+            let _ = fs::write(&stage_evil, evil_view);
+            let _ = fs::rename(&stage_evil, &view_path);
+            let _ = fs::write(&stage_good, good_view);
+            let _ = fs::rename(&stage_good, &view_path);
+        }
+    });
+
+    let mut mismatched = false;
+    for _ in 0..3_000 {
+        let mut policy = PluginTrustPolicy::new();
+        policy.set_allow_external_plugins(true);
+        let mut registry = PluginRegistry::new(policy);
+        if let Ok(report) = registry.load_external_plugins_dir_resilient(&temp) {
+            if report.loaded_count == 1 {
+                if let Some(descriptor) = registry
+                    .list_plugins()
+                    .into_iter()
+                    .find(|item| item.id == "ext-view")
+                {
+                    let has_good_hash = descriptor.package_sha256.as_deref() == Some(&good_hash);
+                    let has_evil_view = descriptor
+                        .declarative_views
+                        .iter()
+                        .any(|view| view.id == "evil-board");
+                    if has_good_hash && has_evil_view {
+                        mismatched = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = swapper.join();
+    let _ = fs::remove_dir_all(&temp);
+    assert!(
+        !mismatched,
+        "external plugin registered unhashed evil declarative view under good package_sha256"
+    );
+}
+
+#[test]
+fn load_external_plugins_dir_handles_missing_directory_and_regular_file() {
+    let root = unique_temp_dir("ext-dir-missing-and-file").expect("create temp dir");
+    let missing_directory = root.join("does-not-exist");
+    let regular_file = root.join("not-a-directory.txt");
+    fs::write(&regular_file, b"plain file").expect("write regular file");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert_eq!(
+        registry
+            .load_external_plugins_dir(&missing_directory)
+            .expect("missing external plugins directory must return zero"),
+        0
+    );
+    assert!(
+        matches!(
+            registry.load_external_plugins_dir(&regular_file),
+            Err(PluginError::Io(_))
+        ),
+        "load_external_plugins_dir must return Io error when target is a regular file"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn load_external_plugins_dir_propagates_non_not_found_io_errors() {
+    use std::os::unix::fs::symlink;
+
+    let root = unique_temp_dir("ext-dir-non-not-found-io").expect("create temp dir");
+    let loop_first = root.join("loop-a");
+    let loop_second = root.join("loop-b");
+    symlink(&loop_second, &loop_first).expect("create first symlink in loop");
+    symlink(&loop_first, &loop_second).expect("create second symlink in loop");
+
+    let regular_file = root.join("ancestor-file");
+    fs::write(&regular_file, b"regular file").expect("write ancestor file");
+    let nested_under_file = regular_file.join("plugins");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+
+    assert!(
+        matches!(
+            registry.load_external_plugins_dir_resilient(&loop_first),
+            Err(PluginError::Io(_))
+        ),
+        "load_external_plugins_dir_resilient must propagate symlink loop Io error"
+    );
+    assert!(
+        matches!(
+            registry.prepare_external_plugins_reload(&loop_first),
+            Err(PluginError::Io(_))
+        ),
+        "prepare_external_plugins_reload must propagate symlink loop Io error"
+    );
+    assert!(
+        matches!(
+            registry.load_external_plugins_dir(&loop_first),
+            Err(PluginError::Io(_))
+        ),
+        "load_external_plugins_dir must propagate symlink loop Io error instead of returning Ok(0)"
+    );
+
+    assert!(
+        matches!(
+            registry.load_external_plugins_dir_resilient(&nested_under_file),
+            Err(PluginError::Io(_))
+        ),
+        "load_external_plugins_dir_resilient must propagate NotADirectory Io error"
+    );
+    assert!(
+        matches!(
+            registry.prepare_external_plugins_reload(&nested_under_file),
+            Err(PluginError::Io(_))
+        ),
+        "prepare_external_plugins_reload must propagate NotADirectory Io error"
+    );
+    assert!(
+        matches!(
+            registry.load_external_plugins_dir(&nested_under_file),
+            Err(PluginError::Io(_))
+        ),
+        "load_external_plugins_dir must propagate NotADirectory Io error instead of returning Ok(0)"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

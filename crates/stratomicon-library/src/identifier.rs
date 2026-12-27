@@ -20,7 +20,8 @@ pub fn is_valid_config_section_suffix(candidate: &str) -> bool {
     is_valid_lowercase_hyphen_identifier(candidate, MAX_CONFIG_SECTION_SUFFIX_BYTES)
 }
 
-/// Validates a custom HTML element tag name (lowercase ASCII with at least one hyphen, `3..=64` bytes).
+/// Validates a custom HTML element tag name per WHATWG HTML Section 4.13.2 (lowercase ASCII with at
+/// least one hyphen, `3..=64` bytes, excluding the eight reserved HTML/SVG/MathML hyphenated names).
 #[must_use]
 pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
     let bytes = candidate.as_bytes();
@@ -36,9 +37,23 @@ pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
     if !first.is_ascii_lowercase() || last == b'-' || !bytes.contains(&b'-') {
         return false;
     }
-    bytes
+    if !bytes
         .iter()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    {
+        return false;
+    }
+    !matches!(
+        candidate,
+        "annotation-xml"
+            | "color-profile"
+            | "font-face"
+            | "font-face-format"
+            | "font-face-name"
+            | "font-face-src"
+            | "font-face-uri"
+            | "missing-glyph"
+    )
 }
 
 /// Validates a canonical lowercase ASCII identifier (`[a-z0-9][a-z0-9_-]*`, `1..=64` bytes).
@@ -252,5 +267,24 @@ mod tests {
         assert!(is_valid_lowercase_identifier("blocks-outline"));
         assert!(!is_valid_lowercase_identifier("0invalid"));
         assert!(!is_valid_lowercase_identifier("_invalid"));
+    }
+
+    #[test]
+    fn custom_element_tag_rejects_whatwg_reserved_hyphenated_names() {
+        for reserved in [
+            "annotation-xml",
+            "color-profile",
+            "font-face",
+            "font-face-format",
+            "font-face-name",
+            "font-face-src",
+            "font-face-uri",
+            "missing-glyph",
+        ] {
+            assert!(
+                !is_valid_custom_element_tag(reserved),
+                "reserved HTML/SVG/MathML name `{reserved}` must be rejected"
+            );
+        }
     }
 }

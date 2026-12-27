@@ -9,9 +9,11 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_forbidden_control_or_bidi, is_valid_relative_path_segment,
-    NomUtcTimestamp,
+    has_unsafe_relative_path_pattern, is_valid_relative_path_segment, NomUtcTimestamp,
 };
+
+/// Maximum permitted ASCII byte length for one strong remote `ETag` validator token.
+pub const MAX_REMOTE_ETAG_BYTES: usize = 512;
 
 /// Maximum permitted byte size for one remote object payload (`16 MiB`).
 pub const MAX_REMOTE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
@@ -148,14 +150,15 @@ impl Error for RemoteError {}
 pub struct RemoteEtag(String);
 
 impl RemoteEtag {
-    /// Creates a strong [`RemoteEtag`] from a non-empty trimmed validator token.
+    /// Creates a strong [`RemoteEtag`] from a non-empty bounded printable-ASCII validator token.
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Option<Self> {
         let value = raw.into();
         let trimmed = value.trim();
         if trimmed.is_empty()
             || trimmed.len() != value.len()
-            || trimmed.chars().any(is_forbidden_control_or_bidi)
+            || value.len() > MAX_REMOTE_ETAG_BYTES
+            || !value.bytes().all(|byte| matches!(byte, 0x20..=0x7E))
         {
             return None;
         }
@@ -344,5 +347,33 @@ mod tests {
         let valid = RemoteEtag::new("sha256:abc:v1").expect("valid etag");
         assert_eq!(valid.as_str(), "sha256:abc:v1");
         assert_eq!(valid.to_string(), "sha256:abc:v1");
+    }
+
+    #[test]
+    fn remote_etag_rejects_non_ascii_and_oversized_values() {
+        assert!(
+            RemoteEtag::new("\"v1-café\"").is_none(),
+            "non-ASCII ETag must be rejected because HTTP If-Match HeaderValue::from_str requires ASCII"
+        );
+        assert!(
+            RemoteEtag::new("\"v1-\u{6f22}\"").is_none(),
+            "non-ASCII CJK ETag must be rejected"
+        );
+        assert!(
+            RemoteEtag::new("tag\twith\ttab").is_none(),
+            "control/tab bytes inside ETag must be rejected"
+        );
+        assert!(
+            RemoteEtag::new(format!("\"{}\"", "a".repeat(2_048))).is_none(),
+            "oversized ETag must be rejected to bound baseline.json and HTTP headers"
+        );
+        assert!(
+            RemoteEtag::new("a".repeat(MAX_REMOTE_ETAG_BYTES)).is_some(),
+            "exact MAX_REMOTE_ETAG_BYTES ASCII ETag must be accepted"
+        );
+        assert!(
+            RemoteEtag::new("a".repeat(MAX_REMOTE_ETAG_BYTES + 1)).is_none(),
+            "MAX_REMOTE_ETAG_BYTES + 1 ETag must be rejected"
+        );
     }
 }

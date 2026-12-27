@@ -6,7 +6,7 @@
  */
 
 import { validateNomBareToken, validateNomStringControl } from "./block_ui_helpers.js";
-import { isValidBlockId, isValidDirectiveName } from "./nom_ast_helpers.js";
+import { cloneNomAst, isValidBlockId, isValidDirectiveName } from "./nom_ast_helpers.js";
 import {
     hasInvalidPathSegmentCharacter,
     isWindowsReservedDeviceName,
@@ -14,6 +14,7 @@ import {
 
 const BACKSLASH_PATTERN = /\\/g;
 const MAX_ENTITY_FILENAME_TITLE_BYTES = 200;
+const MAX_NOM_BLOCK_NESTING_DEPTH = 16;
 const TRIM_EDGE_SLASHES_PATTERN = /^\/+|\/+$/g;
 
 /**
@@ -58,6 +59,117 @@ export function extractTitleFromRelativePath(relativePath) {
         return baseName.slice(0, -4);
     }
     return baseName;
+}
+
+/**
+ * Validates that `children` is an array of structurally well-formed `NomBlock` child members
+ * (`field` or nested `sub_block`) within a bounded recursion depth.
+ * @param {unknown} children Candidate block children list.
+ * @param {number} [depth] Current nesting depth.
+ * @returns {boolean}
+ */
+export function isValidNomBlockChildren(children, depth = 0) {
+    if (!Array.isArray(children) || depth > MAX_NOM_BLOCK_NESTING_DEPTH) {
+        return false;
+    }
+    for (const member of children) {
+        if (!member || typeof member !== "object") {
+            return false;
+        }
+        if (member.kind === "field") {
+            if (!isValidNomFieldShape(member)) {
+                return false;
+            }
+            continue;
+        }
+        if (member.kind === "sub_block") {
+            if (
+                typeof member.id !== "string" ||
+                typeof member.directive !== "string" ||
+                !isValidNomBlockChildren(member.children, depth + 1)
+            ) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Validates and clones an untrusted `NomFile` payload received from an entity view callback against
+ * `expectedFile`, rejecting malformed AST structures and forged entity IDs or directives while
+ * pinning canonical `nomVersion`, `entity.id`, and `entity.directive`.
+ * @param {NomFile} expectedFile Trusted host entity file currently open in the pane.
+ * @param {unknown} updatedFile Untrusted incoming file payload.
+ * @returns {NomFile | null}
+ */
+export function sanitizeIncomingEntityFile(expectedFile, updatedFile) {
+    if (
+        !expectedFile ||
+        typeof expectedFile !== "object" ||
+        !expectedFile.entity ||
+        typeof expectedFile.entity !== "object" ||
+        !updatedFile ||
+        typeof updatedFile !== "object"
+    ) {
+        return null;
+    }
+    const candidate = /** @type {Record<string, any>} */ (updatedFile);
+    const candidateEntity = candidate.entity;
+    if (
+        !candidateEntity ||
+        typeof candidateEntity !== "object" ||
+        !Array.isArray(candidateEntity.blocks) ||
+        !Array.isArray(candidateEntity.fields)
+    ) {
+        return null;
+    }
+    if (
+        typeof candidateEntity.id === "string" &&
+        candidateEntity.id.length > 0 &&
+        candidateEntity.id !== expectedFile.entity.id
+    ) {
+        return null;
+    }
+    if (
+        typeof candidateEntity.directive === "string" &&
+        candidateEntity.directive.length > 0 &&
+        candidateEntity.directive !== expectedFile.entity.directive
+    ) {
+        return null;
+    }
+    for (const field of candidateEntity.fields) {
+        if (!isValidNomFieldShape(field)) {
+            return null;
+        }
+    }
+    for (const block of candidateEntity.blocks) {
+        if (
+            !block ||
+            typeof block !== "object" ||
+            typeof block.id !== "string" ||
+            typeof block.directive !== "string" ||
+            !isValidNomBlockChildren(block.children)
+        ) {
+            return null;
+        }
+    }
+    const sanitizedDeleted = Array.isArray(candidate.deleted)
+        ? cloneNomAst(candidate.deleted)
+        : cloneNomAst(expectedFile.deleted ?? []);
+    return /** @type {NomFile} */ ({
+        deleted: sanitizedDeleted,
+        entity: {
+            ...cloneNomAst(expectedFile.entity),
+            blocks: cloneNomAst(candidateEntity.blocks),
+            directive: expectedFile.entity.directive,
+            fields: cloneNomAst(candidateEntity.fields),
+            id: expectedFile.entity.id,
+        },
+        nomVersion: expectedFile.nomVersion,
+    });
 }
 
 /**
@@ -193,6 +305,32 @@ function computeUtf8ByteLength(text) {
 }
 
 /**
+ * Returns true when `field` matches the structural shape of a `NomField` AST node.
+ * @param {unknown} field Candidate field node.
+ * @returns {boolean}
+ */
+function isValidNomFieldShape(field) {
+    if (!field || typeof field !== "object") {
+        return false;
+    }
+    const record = /** @type {Record<string, any>} */ (field);
+    if (typeof record.name !== "string" || !Array.isArray(record.arguments)) {
+        return false;
+    }
+    for (const token of record.arguments) {
+        if (
+            !token ||
+            typeof token !== "object" ||
+            (token.kind !== "quoted" && token.kind !== "bare") ||
+            typeof token.value !== "string"
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * Validates one `NomBlock` node and its direct children for Layer 1 well-formedness.
  * @param {NomBlock} block Block AST node.
  * @param {Set<string>} seenSiblingIds Sibling block ID set for duplicate checks.
@@ -230,6 +368,12 @@ function validateBlockNode(block, seenSiblingIds, errors) {
             validateSingleField(member, blockId || null, errors);
         } else if (member?.kind === "sub_block") {
             validateBlockNode(member, childSiblingIds, errors);
+        } else {
+            errors.push({
+                blockId: blockId || null,
+                field: "children",
+                message: `Block "${blockId}" contains an invalid child member.`,
+            });
         }
     }
 }

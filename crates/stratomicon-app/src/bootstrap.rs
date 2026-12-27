@@ -4,12 +4,10 @@
 //! Tauri v2 runtime context setup, storage isolation, Core plugin verification,
 //! event bridge wiring, and embedded desktop server startup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use stratomicon_core::{
@@ -26,7 +24,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
 
 use crate::commands;
-use crate::core_plugins::{build_core_plugin_whitelist, materialize_embedded_core_plugins};
+use crate::core_plugins::{
+    build_core_plugin_whitelist, bundle_contains_all_core_plugin_manifests,
+    materialize_embedded_core_plugins,
+};
 use crate::dto::CoreEventEnvelopeDto;
 use crate::error::IpcError;
 use crate::ipc::AppState;
@@ -83,62 +84,157 @@ impl CorePluginsSource {
     }
 }
 
-/// Lock-free lag tracker signaling overflow in the bounded Tauri IPC event bridge.
-struct EventBridgeLagState {
-    lagged: AtomicBool,
-    latest_sequence: AtomicU64,
-    latest_vault_epoch: AtomicU64,
+/// Outcome returned by [`EventBridgeReceiver::recv_batch`].
+enum EventBridgeBatchStatus {
+    /// Producer dropped and all queued envelopes and pending resync signals were delivered.
+    Closed,
+    /// Batch swapped into the caller's scratch queue, optionally followed by a synthetic resync.
+    Ready {
+        resync: Option<CoreEventEnvelopeDto>,
+    },
 }
 
-impl EventBridgeLagState {
-    /// Creates an idle event bridge lag tracker.
-    const fn new() -> Self {
-        Self {
-            lagged: AtomicBool::new(false),
-            latest_sequence: AtomicU64::new(0),
-            latest_vault_epoch: AtomicU64::new(0),
-        }
-    }
+/// Synchronized bounded queue and lag tracker decoupling core event callbacks from IPC emission.
+struct EventBridgeQueue {
+    capacity: usize,
+    state: Mutex<EventBridgeQueueInner>,
+    wakeup: Condvar,
+}
 
-    /// Builds a synthetic `resync_required` (`reason: "stream_lagged"`) envelope at the latest cursor.
-    fn build_resync_envelope(
-        &self,
-        last_sequence: u64,
-        last_vault_epoch: u64,
-    ) -> CoreEventEnvelopeDto {
-        let seq = self
-            .latest_sequence
-            .load(Ordering::Acquire)
-            .max(last_sequence);
-        let vault_epoch = self
-            .latest_vault_epoch
-            .load(Ordering::Acquire)
-            .max(last_vault_epoch);
-        CoreEventEnvelopeDto {
-            event: CoreEventDto::ResyncRequired {
-                reason: STREAM_LAGGED_RESYNC_REASON.to_owned(),
+impl EventBridgeQueue {
+    /// Creates a bounded `(EventBridgeSender, EventBridgeReceiver)` channel pair.
+    fn channel(capacity: usize) -> (EventBridgeSender, EventBridgeReceiver) {
+        let bounded_capacity = capacity.max(1);
+        let queue = Arc::new(Self {
+            capacity: bounded_capacity,
+            state: Mutex::new(EventBridgeQueueInner::with_capacity(bounded_capacity)),
+            wakeup: Condvar::new(),
+        });
+        (
+            EventBridgeSender {
+                queue: Arc::clone(&queue),
             },
-            seq,
-            source: "core",
-            vault_epoch,
+            EventBridgeReceiver { queue },
+        )
+    }
+}
+
+/// Mutex-protected queue buffer, lag flag, monotonic cursor, and disconnect marker.
+struct EventBridgeQueueInner {
+    closed: bool,
+    lagged: bool,
+    latest_sequence: u64,
+    latest_vault_epoch: u64,
+    pending: VecDeque<CoreEventEnvelopeDto>,
+}
+
+impl EventBridgeQueueInner {
+    /// Creates an empty inner event bridge queue pre-allocated to `capacity`.
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            closed: false,
+            lagged: false,
+            latest_sequence: 0,
+            latest_vault_epoch: 0,
+            pending: VecDeque::with_capacity(capacity),
         }
     }
+}
 
-    /// Flags that at least one domain event was dropped because the bounded bridge channel was full.
-    fn mark_lagged(&self) {
-        self.lagged.store(true, Ordering::Release);
+/// Consumer endpoint draining committed events and synthetic overflow resync envelopes in order.
+struct EventBridgeReceiver {
+    queue: Arc<EventBridgeQueue>,
+}
+
+impl EventBridgeReceiver {
+    /// Returns the bounded queue capacity for pre-sizing the consumer scratch buffer.
+    fn capacity(&self) -> usize {
+        self.queue.capacity
     }
 
-    /// Records the latest observed event sequence and vault epoch monotonically.
-    fn record_cursor(&self, sequence: u64, vault_epoch: u64) {
-        self.latest_sequence.fetch_max(sequence, Ordering::AcqRel);
-        self.latest_vault_epoch
-            .fetch_max(vault_epoch, Ordering::AcqRel);
-    }
+    /// Blocks until events, a lag flag, or sender closure arrives, atomically draining queued
+    /// events and capturing any synthetic `resync_required` envelope without losing wakeups.
+    fn recv_batch(
+        &self,
+        batch: &mut VecDeque<CoreEventEnvelopeDto>,
+        last_sequence: &mut u64,
+        last_vault_epoch: &mut u64,
+    ) -> EventBridgeBatchStatus {
+        let Ok(mut guard) = self.queue.state.lock() else {
+            return EventBridgeBatchStatus::Closed;
+        };
+        while guard.pending.is_empty() && !guard.lagged && !guard.closed {
+            guard = match self.queue.wakeup.wait(guard) {
+                Ok(next) => next,
+                Err(_) => return EventBridgeBatchStatus::Closed,
+            };
+        }
+        if guard.pending.is_empty() && !guard.lagged && guard.closed {
+            return EventBridgeBatchStatus::Closed;
+        }
 
-    /// Atomically consumes and clears the lag flag, returning true when a synthetic resync is required.
-    fn take_lagged(&self) -> bool {
-        self.lagged.swap(false, Ordering::AcqRel)
+        batch.clear();
+        std::mem::swap(&mut guard.pending, batch);
+        for envelope in batch.iter() {
+            *last_sequence = (*last_sequence).max(envelope.seq);
+            *last_vault_epoch = (*last_vault_epoch).max(envelope.vault_epoch);
+        }
+
+        let resync = if guard.lagged {
+            guard.lagged = false;
+            let seq = guard.latest_sequence.max(*last_sequence);
+            let vault_epoch = guard.latest_vault_epoch.max(*last_vault_epoch);
+            *last_sequence = seq;
+            *last_vault_epoch = vault_epoch;
+            Some(CoreEventEnvelopeDto {
+                event: CoreEventDto::ResyncRequired {
+                    reason: STREAM_LAGGED_RESYNC_REASON.to_owned(),
+                },
+                seq,
+                source: "core",
+                vault_epoch,
+            })
+        } else {
+            None
+        };
+        EventBridgeBatchStatus::Ready { resync }
+    }
+}
+
+/// Non-blocking producer endpoint pushing committed core events and waking the bridge consumer.
+struct EventBridgeSender {
+    queue: Arc<EventBridgeQueue>,
+}
+
+impl EventBridgeSender {
+    /// Enqueues one event DTO if below capacity and not lagged, otherwise records overflow lag,
+    /// waking the consumer atomically under the shared queue mutex.
+    fn enqueue(&self, envelope: &CoreEventEnvelope) {
+        let Ok(mut guard) = self.queue.state.lock() else {
+            return;
+        };
+        if guard.closed {
+            return;
+        }
+        guard.latest_sequence = guard.latest_sequence.max(envelope.seq);
+        guard.latest_vault_epoch = guard.latest_vault_epoch.max(envelope.vault_epoch);
+        if !guard.lagged && guard.pending.len() < self.queue.capacity {
+            guard
+                .pending
+                .push_back(CoreEventEnvelopeDto::from(envelope.clone()));
+        } else {
+            guard.lagged = true;
+        }
+        self.queue.wakeup.notify_one();
+    }
+}
+
+impl Drop for EventBridgeSender {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.queue.state.lock() {
+            guard.closed = true;
+            self.queue.wakeup.notify_one();
+        }
     }
 }
 
@@ -258,14 +354,12 @@ fn collect_available_monitors(window: &tauri::WebviewWindow) -> Vec<MonitorRect>
 pub(crate) fn initialize_core_event_bridge(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     let emitter = app_handle.clone();
-    let (sender, receiver) = mpsc::sync_channel::<CoreEventEnvelopeDto>(CORE_EVENT_BRIDGE_CAPACITY);
-    let lag_state = Arc::new(EventBridgeLagState::new());
-    let worker_lag_state = Arc::clone(&lag_state);
+    let (sender, receiver) = EventBridgeQueue::channel(CORE_EVENT_BRIDGE_CAPACITY);
 
     if let Err(error) = thread::Builder::new()
         .name("stratomicon-event-bridge".to_owned())
         .spawn(move || {
-            run_core_event_bridge_loop(&receiver, &worker_lag_state, |envelope| {
+            run_core_event_bridge_loop(&receiver, |envelope| {
                 #[cfg(not(target_os = "android"))]
                 if should_sync_window_frame_for_event(&envelope.event) {
                     let app_state = emitter.state::<AppState>();
@@ -286,7 +380,7 @@ pub(crate) fn initialize_core_event_bridge(app_handle: &AppHandle) {
     }
 
     let callback = Arc::new(move |envelope: &CoreEventEnvelope| {
-        enqueue_bridge_event(&sender, &lag_state, envelope);
+        enqueue_bridge_event(&sender, envelope);
     });
     if let Err(error) = state.core().subscribe_events(callback) {
         let sanitized_error = sanitize_stderr_text(&error.to_string());
@@ -399,39 +493,13 @@ fn configure_runtime_context(
     }
 }
 
-/// Drains up to [`CORE_EVENT_BRIDGE_CAPACITY`] immediately buffered events without blocking.
-fn drain_ready_bridge_events<F>(
-    receiver: &Receiver<CoreEventEnvelopeDto>,
-    last_sequence: &mut u64,
-    last_vault_epoch: &mut u64,
-    emit_envelope: &mut F,
-) where
-    F: FnMut(CoreEventEnvelopeDto),
-{
-    for _ in 0..CORE_EVENT_BRIDGE_CAPACITY {
-        let Ok(envelope) = receiver.try_recv() else {
-            break;
-        };
-        *last_sequence = (*last_sequence).max(envelope.seq);
-        *last_vault_epoch = (*last_vault_epoch).max(envelope.vault_epoch);
-        emit_envelope(envelope);
-    }
+/// Pushes one core event DTO onto the bounded bridge queue, setting lag on overflow.
+fn enqueue_bridge_event(sender: &EventBridgeSender, envelope: &CoreEventEnvelope) {
+    sender.enqueue(envelope);
 }
 
-/// Pushes one core event DTO onto the bounded bridge channel, flagging overflow on `Full`.
-fn enqueue_bridge_event(
-    sender: &SyncSender<CoreEventEnvelopeDto>,
-    lag_state: &EventBridgeLagState,
-    envelope: &CoreEventEnvelope,
-) {
-    lag_state.record_cursor(envelope.seq, envelope.vault_epoch);
-    let dto = CoreEventEnvelopeDto::from(envelope.clone());
-    if matches!(sender.try_send(dto), Err(TrySendError::Full(_))) {
-        lag_state.mark_lagged();
-    }
-}
-
-/// Loads Core plugins from `source`, force-rematerializing once when a cached bundle was corrupted.
+/// Loads Core plugins from `source`, force-rematerializing once when a cached bundle was corrupted
+/// or is missing any allowlisted Core plugin directory or `plugin.nom` manifest.
 fn load_verified_core_plugins(
     state: &AppState,
     source: &CorePluginsSource,
@@ -442,8 +510,15 @@ fn load_verified_core_plugins(
         .core()
         .configure_core_plugins_dir_verified(source.directory(), whitelist, excluded_plugins)
         .map_err(IpcError::from);
+    let is_materialized = matches!(source, CorePluginsSource::MaterializedBundle { .. });
     let needs_refresh = match &first_attempt {
-        Ok(report) => !report.rejected.is_empty(),
+        Ok(report) => {
+            !report.rejected.is_empty()
+                || (is_materialized
+                    && ((excluded_plugins.is_empty()
+                        && report.loaded_ids.len() != whitelist.len())
+                        || !bundle_contains_all_core_plugin_manifests(source.directory())))
+        }
         Err(_) => true,
     };
     if !needs_refresh {
@@ -571,31 +646,23 @@ fn resolve_runtime_directories_override(
 }
 
 /// Drains committed core events from `receiver` and emits a synthetic `resync_required`
-/// (`reason: "stream_lagged"`) envelope whenever `lag_state` indicates channel overflow.
-fn run_core_event_bridge_loop<F>(
-    receiver: &Receiver<CoreEventEnvelopeDto>,
-    lag_state: &EventBridgeLagState,
-    mut emit_envelope: F,
-) where
+/// (`reason: "stream_lagged"`) envelope whenever channel overflow occurs, strictly after any
+/// older buffered envelopes and before exiting on sender disconnect.
+fn run_core_event_bridge_loop<F>(receiver: &EventBridgeReceiver, mut emit_envelope: F)
+where
     F: FnMut(CoreEventEnvelopeDto),
 {
+    let mut batch = VecDeque::with_capacity(receiver.capacity());
     let mut last_sequence = 0_u64;
     let mut last_vault_epoch = 0_u64;
-    while let Ok(first_envelope) = receiver.recv() {
-        last_sequence = last_sequence.max(first_envelope.seq);
-        last_vault_epoch = last_vault_epoch.max(first_envelope.vault_epoch);
-        emit_envelope(first_envelope);
-        drain_ready_bridge_events(
-            receiver,
-            &mut last_sequence,
-            &mut last_vault_epoch,
-            &mut emit_envelope,
-        );
-        if lag_state.take_lagged() {
-            let resync = lag_state.build_resync_envelope(last_sequence, last_vault_epoch);
-            last_sequence = last_sequence.max(resync.seq);
-            last_vault_epoch = last_vault_epoch.max(resync.vault_epoch);
-            emit_envelope(resync);
+    while let EventBridgeBatchStatus::Ready { resync } =
+        receiver.recv_batch(&mut batch, &mut last_sequence, &mut last_vault_epoch)
+    {
+        for envelope in batch.drain(..) {
+            emit_envelope(envelope);
+        }
+        if let Some(resync_envelope) = resync {
+            emit_envelope(resync_envelope);
         }
     }
 }
@@ -658,6 +725,10 @@ const fn should_use_workspace_core_plugins(is_debug_build: bool, is_android: boo
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use serde_json::Value;
     use stratomicon_core::{CoreEvent, MutationSource, RuntimeMode};
     use stratomicon_protocol::ConfigScopeDto;
@@ -680,8 +751,7 @@ mod tests {
 
     #[test]
     fn event_bridge_overflow_emits_synthetic_resync_required_after_draining() {
-        let (sender, receiver) = mpsc::sync_channel::<CoreEventEnvelopeDto>(2);
-        let lag_state = EventBridgeLagState::new();
+        let (sender, receiver) = EventBridgeQueue::channel(2);
 
         for seq in 1_u64..=5_u64 {
             let envelope = CoreEventEnvelope {
@@ -690,12 +760,12 @@ mod tests {
                 source: MutationSource::Api,
                 vault_epoch: 7,
             };
-            enqueue_bridge_event(&sender, &lag_state, &envelope);
+            enqueue_bridge_event(&sender, &envelope);
         }
         drop(sender);
 
         let mut emitted = Vec::new();
-        run_core_event_bridge_loop(&receiver, &lag_state, |dto| emitted.push(dto));
+        run_core_event_bridge_loop(&receiver, |dto| emitted.push(dto));
 
         assert_eq!(emitted.len(), 3, "2 buffered events + 1 synthetic resync");
         assert_eq!(emitted[0].seq, 1);
@@ -711,6 +781,126 @@ mod tests {
                 vault_epoch: 7,
             }
         );
+    }
+
+    #[test]
+    fn event_bridge_lost_wakeup_and_disconnect_must_still_emit_synthetic_resync() {
+        let (sender, receiver) = EventBridgeQueue::channel(1);
+        let (first_started_sender, first_started_receiver) = mpsc::channel();
+        let (release_first_sender, release_first_receiver) = mpsc::channel();
+        let (emitted_sender, emitted_receiver) = mpsc::channel();
+
+        let worker = thread::spawn(move || {
+            run_core_event_bridge_loop(&receiver, |dto| {
+                if dto.seq == 1 {
+                    let _ = first_started_sender.send(());
+                    let _ = release_first_receiver.recv();
+                }
+                let _ = emitted_sender.send(dto);
+            });
+        });
+
+        // Deliver seq 1 and pause consumer while emitting so seq 2 fills queue and seq 3 overflows.
+        enqueue_bridge_event(
+            &sender,
+            &CoreEventEnvelope {
+                event: CoreEvent::PluginsChanged,
+                seq: 1,
+                source: MutationSource::Api,
+                vault_epoch: 1,
+            },
+        );
+        first_started_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker must start emitting seq 1");
+
+        enqueue_bridge_event(
+            &sender,
+            &CoreEventEnvelope {
+                event: CoreEvent::PluginsChanged,
+                seq: 2,
+                source: MutationSource::Api,
+                vault_epoch: 1,
+            },
+        );
+        enqueue_bridge_event(
+            &sender,
+            &CoreEventEnvelope {
+                event: CoreEvent::PluginsChanged,
+                seq: 3,
+                source: MutationSource::Api,
+                vault_epoch: 1,
+            },
+        );
+        // Disconnect immediately while lagged before releasing consumer.
+        drop(sender);
+        let _ = release_first_sender.send(());
+
+        let delivered_one = emitted_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("seq 1 must be delivered");
+        let delivered_two = emitted_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("seq 2 must be delivered before resync");
+        let resync = emitted_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("synthetic resync_required must be emitted even on immediate disconnect");
+        assert_eq!(delivered_one.seq, 1);
+        assert_eq!(delivered_two.seq, 2);
+        assert_eq!(
+            resync,
+            CoreEventEnvelopeDto {
+                event: CoreEventDto::ResyncRequired {
+                    reason: "stream_lagged".to_owned(),
+                },
+                seq: 3,
+                source: "core",
+                vault_epoch: 1,
+            }
+        );
+        worker.join().expect("bridge worker must exit cleanly");
+    }
+
+    #[test]
+    fn event_bridge_burst_over_capacity_never_delivers_older_events_after_resync() {
+        let (sender, receiver) = EventBridgeQueue::channel(CORE_EVENT_BRIDGE_CAPACITY);
+        let total_burst = u64::try_from(CORE_EVENT_BRIDGE_CAPACITY).unwrap_or(256) + 50;
+        for seq in 1_u64..=total_burst {
+            enqueue_bridge_event(
+                &sender,
+                &CoreEventEnvelope {
+                    event: CoreEvent::PluginsChanged,
+                    seq,
+                    source: MutationSource::Api,
+                    vault_epoch: 3,
+                },
+            );
+        }
+        drop(sender);
+
+        let mut emitted = Vec::new();
+        run_core_event_bridge_loop(&receiver, |dto| emitted.push(dto));
+
+        assert_eq!(emitted.len(), CORE_EVENT_BRIDGE_CAPACITY + 1);
+        let mut previous_seq = 0_u64;
+        for envelope in &emitted {
+            assert!(
+                envelope.seq >= previous_seq,
+                "emitted sequence {} regressed below {}",
+                envelope.seq,
+                previous_seq
+            );
+            previous_seq = envelope.seq;
+        }
+        assert!(matches!(
+            emitted.last(),
+            Some(CoreEventEnvelopeDto {
+                event: CoreEventDto::ResyncRequired { ref reason },
+                seq,
+                vault_epoch: 3,
+                ..
+            }) if reason == "stream_lagged" && *seq == total_burst
+        ));
     }
 
     #[test]
@@ -1016,6 +1206,54 @@ mod tests {
             crate::core_plugins::CORE_PLUGIN_IDS.len()
         );
         assert_eq!(report.rejected, Vec::new());
+
+        let _ = std::fs::remove_dir_all(&storage_root);
+    }
+
+    #[test]
+    fn load_verified_core_plugins_recovers_when_plugin_dir_or_manifest_is_deleted() {
+        let storage_root = unique_temp_dir("bundle-heal-deleted");
+        let directory = materialize_embedded_core_plugins(&storage_root, false)
+            .expect("materialize embedded bundle");
+
+        // Case 1: delete an entire mandatory Core plugin directory while .bundle-ready stays intact.
+        std::fs::remove_dir_all(directory.join("app-docs")).expect("remove app-docs dir");
+
+        let source = CorePluginsSource::MaterializedBundle {
+            directory: directory.clone(),
+            storage_root: storage_root.clone(),
+        };
+        let whitelist = build_core_plugin_whitelist().expect("compiled whitelist");
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let report = load_verified_core_plugins(&state, &source, &whitelist, &[])
+            .expect("self-healing materialized core plugin load must succeed");
+        assert_eq!(
+            report.loaded_ids.len(),
+            crate::core_plugins::CORE_PLUGIN_IDS.len(),
+            "all Core plugins must reload after deleting app-docs directory"
+        );
+        assert!(
+            report.loaded_ids.iter().any(|id| id == "app-docs"),
+            "app-docs must be restored and loaded"
+        );
+        assert_eq!(report.rejected, Vec::new());
+
+        // Case 2: delete only app-docs/plugin.nom while running with EXCLUDE_REQUIRED_CORE_PLUGINS.
+        std::fs::remove_file(directory.join("app-docs").join("plugin.nom"))
+            .expect("remove app-docs manifest");
+        let excluded_state = AppState::new(RuntimeMode::LocalVault);
+        let excluded_report = load_verified_core_plugins(
+            &excluded_state,
+            &source,
+            &whitelist,
+            &[EXCLUDE_REQUIRED_CORE_PLUGINS],
+        )
+        .expect("self-healing under EXCLUDE_REQUIRED_CORE_PLUGINS must succeed");
+        assert_eq!(excluded_report.rejected, Vec::new());
+        assert!(
+            directory.join("app-docs").join("plugin.nom").is_file(),
+            "deleted plugin.nom must be restored even when required plugins are excluded"
+        );
 
         let _ = std::fs::remove_dir_all(&storage_root);
     }

@@ -150,7 +150,8 @@ export async function mountDisplayBlockCard(parameters) {
         onCommitInline: callbacks.onCommitInline,
         onCopyText: callbacks.onCopyText,
         onDirtyChange: callbacks.onDirtyChange,
-        onMutateBlock: (updatedBlock) => callbacks.onMutateBlock(blockIndex, updatedBlock),
+        onInputBlock: (updatedBlock) => callbacks.onInputBlock?.(blockIndex, updatedBlock, block.id),
+        onMutateBlock: (updatedBlock) => callbacks.onMutateBlock(blockIndex, updatedBlock, block.id),
         onNavigateEntity: callbacks.onNavigateLink,
         onRegisterCardChrome: (chrome) => {
             card.classList.toggle("block-card-framed", !isBlockEditing && chrome === "framed");

@@ -12,9 +12,10 @@ use std::env;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::RwLock;
 
-use stratomicon_library::{constant_time_eq_bytes, encode_base64};
+use stratomicon_library::{constant_time_eq_bytes, encode_base64, is_forbidden_control_or_bidi};
 
 use crate::sync::error::SyncError;
+use crate::sync::webdav_config::MAX_WEBDAV_USERNAME_BYTES;
 
 /// Environment variable providing an optional `WebDAV` HTTP Bearer token for headless operation.
 pub const ENV_WEBDAV_BEARER_TOKEN: &str = "STRATOMICON_WEBDAV_BEARER_TOKEN";
@@ -28,6 +29,11 @@ pub const ENV_WEBDAV_USERNAME: &str = "STRATOMICON_WEBDAV_USERNAME";
 /// Maximum permitted UTF-8 byte length for a `WebDAV` password or bearer token (`4 KiB`).
 pub const MAX_WEBDAV_SECRET_BYTES: usize = 4_096;
 
+/// Maximum permitted UTF-8 byte length for an encoded RFC 9110 `Authorization` header value,
+/// sized to hold `Basic <base64(max_username:max_secret)>` and `Bearer <max_secret>`.
+const MAX_WEBDAV_AUTH_HEADER_BYTES: usize =
+    6 + (MAX_WEBDAV_USERNAME_BYTES + 1 + MAX_WEBDAV_SECRET_BYTES).div_ceil(3) * 4;
+
 /// Heap-owned secret string whose [`Debug`] output is always redacted and whose bytes are zeroed on drop.
 #[derive(Clone)]
 pub struct SecretString {
@@ -39,15 +45,7 @@ impl SecretString {
     /// [`MAX_WEBDAV_SECRET_BYTES`] or containing forbidden NUL/CR/LF bytes.
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Option<Self> {
-        let value = raw.into();
-        let bytes = value.into_bytes();
-        if bytes.is_empty()
-            || bytes.len() > MAX_WEBDAV_SECRET_BYTES
-            || bytes.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
-        {
-            return None;
-        }
-        Some(Self { bytes })
+        Self::new_with_limit(raw, MAX_WEBDAV_SECRET_BYTES)
     }
 
     /// Borrows the secret UTF-8 contents strictly at the transport authorization boundary.
@@ -60,6 +58,20 @@ impl SecretString {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// Creates a [`SecretString`] bounded by an explicit `max_bytes` ceiling.
+    #[must_use]
+    fn new_with_limit(raw: impl Into<String>, max_bytes: usize) -> Option<Self> {
+        let value = raw.into();
+        let bytes = value.into_bytes();
+        if bytes.is_empty()
+            || bytes.len() > max_bytes
+            || bytes.iter().any(|&byte| matches!(byte, 0 | b'\r' | b'\n'))
+        {
+            return None;
+        }
+        Some(Self { bytes })
     }
 }
 
@@ -109,6 +121,13 @@ impl WebDavAuth {
     pub fn authorization_header_value(&self) -> Option<SecretString> {
         match self {
             Self::Basic { password, username } => {
+                if password.is_empty()
+                    || username.len() > MAX_WEBDAV_USERNAME_BYTES
+                    || username.contains(':')
+                    || username.chars().any(is_forbidden_control_or_bidi)
+                {
+                    return None;
+                }
                 let mut combined = String::with_capacity(
                     username
                         .len()
@@ -122,9 +141,20 @@ impl WebDavAuth {
                 // Wipe temporary concatenated credential buffer immediately.
                 let mut combined_bytes = combined.into_bytes();
                 combined_bytes.fill(0);
-                SecretString::new(format!("Basic {encoded}"))
+                let mut header = String::with_capacity(6_usize.saturating_add(encoded.len()));
+                header.push_str("Basic ");
+                header.push_str(&encoded);
+                let mut encoded_bytes = encoded.into_bytes();
+                encoded_bytes.fill(0);
+                SecretString::new_with_limit(header, MAX_WEBDAV_AUTH_HEADER_BYTES)
             }
-            Self::Bearer { token } => SecretString::new(format!("Bearer {}", token.expose_str())),
+            Self::Bearer { token } => {
+                let raw = token.expose_str();
+                if !is_valid_bearer_token(raw) {
+                    return None;
+                }
+                SecretString::new_with_limit(format!("Bearer {raw}"), MAX_WEBDAV_AUTH_HEADER_BYTES)
+            }
             Self::None => None,
         }
     }
@@ -372,12 +402,23 @@ impl SyncCredentialProvider for DefaultSyncCredentialProvider {
     }
 }
 
+/// Returns `true` when `raw` is a bounded visible-ASCII RFC 6750 / 9110 Bearer token
+/// without whitespace, control bytes, `BiDi` overrides, or non-ASCII characters.
+#[must_use]
+fn is_valid_bearer_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_WEBDAV_SECRET_BYTES
+        && raw.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// Resolves optional `WebDAV` credentials from explicit environment variables.
 #[must_use]
 fn resolve_env_webdav_auth(configured_username: Option<&str>) -> Option<WebDavAuth> {
     if let Ok(raw_token) = env::var(ENV_WEBDAV_BEARER_TOKEN) {
-        if let Some(token) = SecretString::new(raw_token) {
-            return Some(WebDavAuth::Bearer { token });
+        if is_valid_bearer_token(&raw_token) {
+            if let Some(token) = SecretString::new(raw_token) {
+                return Some(WebDavAuth::Bearer { token });
+            }
         }
     }
     if let Ok(raw_password) = env::var(ENV_WEBDAV_PASSWORD) {
@@ -483,5 +524,65 @@ mod tests {
         assert!(store.clear("vaultA").expect("clear existing"));
         assert!(!store.clear("vaultA").expect("clear already absent"));
         assert!(!store.has_credentials("vaultA").expect("empty after clear"));
+    }
+
+    #[test]
+    fn authorization_header_value_does_not_drop_valid_max_length_credentials() {
+        let token =
+            SecretString::new("t".repeat(MAX_WEBDAV_SECRET_BYTES)).expect("valid 4096-byte token");
+        let bearer = WebDavAuth::Bearer { token };
+        let bearer_header = bearer
+            .authorization_header_value()
+            .expect("valid max-length Bearer token must produce Authorization header");
+        assert!(bearer_header.expose_str().starts_with("Bearer "));
+        assert_eq!(
+            bearer_header.expose_str().len(),
+            7 + MAX_WEBDAV_SECRET_BYTES
+        );
+
+        let password =
+            SecretString::new("p".repeat(MAX_WEBDAV_SECRET_BYTES)).expect("valid 4096-byte pw");
+        let basic = WebDavAuth::Basic {
+            password,
+            username: "a".repeat(crate::sync::webdav_config::MAX_WEBDAV_USERNAME_BYTES),
+        };
+        let basic_header = basic
+            .authorization_header_value()
+            .expect("valid max-length Basic credentials must produce Authorization header");
+        assert!(basic_header.expose_str().starts_with("Basic "));
+
+        let oversized_user = WebDavAuth::Basic {
+            password: SecretString::new("secret").expect("valid secret"),
+            username: "u".repeat(MAX_WEBDAV_USERNAME_BYTES + 1),
+        };
+        assert!(oversized_user.authorization_header_value().is_none());
+
+        let colon_user = WebDavAuth::Basic {
+            password: SecretString::new("secret").expect("valid secret"),
+            username: "alice:bob".to_owned(),
+        };
+        assert!(colon_user.authorization_header_value().is_none());
+    }
+
+    #[test]
+    fn bearer_authorization_header_rejects_control_whitespace_bidi_and_non_ascii() {
+        for bad_token in [
+            "tok\x1ben",
+            "tok\x7fen",
+            "tok\x01en",
+            "   ",
+            "tok en",
+            "tok\ten",
+            "tok\u{202E}en",
+            "töken",
+        ] {
+            if let Some(token) = SecretString::new(bad_token) {
+                let auth = WebDavAuth::Bearer { token };
+                assert!(
+                    auth.authorization_header_value().is_none(),
+                    "invalid Bearer token {bad_token:?} must return None"
+                );
+            }
+        }
     }
 }

@@ -41,6 +41,7 @@
  *     createSandboxComponents: (domHelpers: any) => any,
  *     createSandboxInteractions: (deps: any) => { pointerDrag: any, selection: any, shortcuts: any },
  *     createSandboxOverlayService: (deps: any) => any,
+ *     shellIcons?: Record<string, Array<readonly [string, Record<string, string>]>>,
  *   },
  *   sendRpcRequest: (method: string, params?: Record<string, any>) => Promise<any>,
  *   slotActionHandlers: Array<{ id: any, onClick: Function }>,
@@ -557,10 +558,25 @@ export function createSandboxPluginContext(runtimeDeps) {
     }
     const systemFs = Object.freeze(systemFsMethods);
 
+    const createShellIconInSandbox = (iconName, extraClass = "") => {
+        const iconMap = runtimeModules?.shellIcons ?? {};
+        const shapes =
+            typeof iconName === "string" && Object.hasOwn(iconMap, iconName)
+                ? iconMap[iconName]
+                : (iconMap.plug ?? []);
+        return domAndTheme.dom.createSvgIcon(documentObject, shapes, {
+            className: domAndTheme.helpers.composeClasses("ui-icon", extraClass),
+            fill: "none",
+            strokeWidth: "1.8",
+            viewBox: "0 0 24 24",
+        });
+    };
+
     const shell = Object.freeze({
         closeSettings: () => sendRpcRequest("shell.closeSettings", {}),
         closeWindow: (windowId) => sendRpcRequest("shell.closeWindow", { windowId }),
         copyText: (text) => sendRpcRequest("shell.copyText", { text }),
+        createIcon: createShellIconInSandbox,
         emit: (eventName, payload) => sendRpcRequest("shell.emit", { eventName, payload }),
         focusWindow: (windowId) => sendRpcRequest("shell.focusWindow", { windowId }),
         getFocusedWindowId: () => sendRpcRequest("shell.getFocusedWindowId", {}),
@@ -839,6 +855,7 @@ export function createSandboxPluginContext(runtimeDeps) {
     const buildNomContextProxy = (nomSnapshot) =>
         Object.freeze({
             ...(nomSnapshot ?? {}),
+            createIcon: createShellIconInSandbox,
             onCancelInline: () => sendRpcRequest("nom.cancelInline", {}),
             onCommitInline: () => sendRpcRequest("nom.commitInline", {}),
             onDirtyChange: () => sendRpcRequest("nom.dirtyChange", {}),
@@ -850,6 +867,20 @@ export function createSandboxPluginContext(runtimeDeps) {
                 sendRpcRequest("nom.navigateEntity", { blockPath, entityId }),
             onRegisterCardChrome: (chrome) => sendRpcRequest("nom.registerCardChrome", { chrome }),
             onRegisterCommitMode: (mode) => sendRpcRequest("nom.registerCommitMode", { mode }),
+            onRegisterFocusTarget: (element) => {
+                if (
+                    !runtime.disposed &&
+                    nomSnapshot?.isEditing &&
+                    element &&
+                    typeof element.focus === "function"
+                ) {
+                    queueMicrotask(() => {
+                        if (!runtime.disposed && element.isConnected !== false) {
+                            element.focus();
+                        }
+                    });
+                }
+            },
             onStartEdit: (focusHint = null) => sendRpcRequest("nom.startEdit", { focusHint }),
             reportHeight: (heightPx) => sendRpcRequest("nom.reportHeight", { heightPx }),
         });

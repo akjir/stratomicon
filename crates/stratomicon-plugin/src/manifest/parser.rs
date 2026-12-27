@@ -3,8 +3,6 @@
 
 //! Top-level `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
 
-use std::collections::HashSet;
-
 use stratomicon_library::semver::SemVer;
 use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
 
@@ -341,7 +339,8 @@ pub(crate) fn parse_plugin_manifest_with_version(
     builder.build(entity_line)
 }
 
-/// Parses a Core-only `config_modules` multi-argument `BareWord` field enforcing bounds and uniqueness.
+/// Parses a Core-only `config_modules` multi-argument `BareWord` field enforcing bounds,
+/// closed allowlist membership, and uniqueness.
 fn parse_config_modules_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
     let line = field.location().line;
     if field.arguments.is_empty() {
@@ -353,14 +352,18 @@ fn parse_config_modules_field(field: &FieldNode) -> Result<Vec<String>, PluginEr
         });
     }
     let mut parsed = Vec::with_capacity(field.arguments.len());
-    let mut seen: HashSet<&str> = HashSet::with_capacity(field.arguments.len());
+    let mut seen_mask: u8 = 0;
     for token in &field.arguments {
         let ArgumentToken::BareWord(raw) = token else {
             return Err(PluginError::ManifestInvalidValue { line });
         };
-        if !validate::is_valid_config_module_name(raw) || !seen.insert(raw.as_str()) {
+        let Some(bit) = validate::config_module_bit(raw) else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        if (seen_mask & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line });
         }
+        seen_mask |= bit;
         parsed.push(raw.clone());
     }
     Ok(parsed)

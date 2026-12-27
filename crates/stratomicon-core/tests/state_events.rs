@@ -609,3 +609,62 @@ fn logs_updated_event_reports_accurate_warning_and_error_counts() {
         log_events[1]
     );
 }
+
+#[test]
+fn with_mutation_source_restores_active_source_after_unwinding_panic() {
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let panic_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.with_mutation_source(MutationSource::Mcp, |_api| {
+            std::panic::resume_unwind(Box::new("simulated unwinding panic inside scoped mutation"));
+        });
+    }));
+    assert!(panic_outcome.is_err(), "expected simulated panic");
+
+    let vault_dir = unique_temp_dir("source-restore-after-panic");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open vault after caught panic");
+    let events = match core.events_since(0) {
+        EventReplay::Events(list) => list,
+        EventReplay::ResyncRequired { .. } => Vec::new(),
+    };
+    assert!(
+        !events.is_empty(),
+        "expected VaultOpened event after open_vault"
+    );
+    assert_eq!(
+        events[0].source,
+        MutationSource::Core,
+        "active_source must be restored to MutationSource::Core after panic unwind"
+    );
+
+    // Also verify unwind triggered by a panicking event subscriber restores active_source.
+    let sub_id = core
+        .subscribe_events(Arc::new(|_envelope| {
+            std::panic::resume_unwind(Box::new("simulated subscriber panic"));
+        }))
+        .expect("subscribe panicking callback");
+    let seq_before = core.current_event_seq();
+    let subscriber_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.emit_system_fs_changed("w1".to_owned(), "a.nom".to_owned(), "modified".to_owned());
+    }));
+    assert!(subscriber_panic.is_err(), "expected subscriber panic");
+    assert!(core.unsubscribe_events(sub_id));
+
+    assert!(core.close_vault());
+    let post_events = match core.events_since(seq_before) {
+        EventReplay::Events(list) => list,
+        EventReplay::ResyncRequired { .. } => Vec::new(),
+    };
+    let closed_event = post_events
+        .iter()
+        .find(|envelope| matches!(envelope.event, CoreEvent::VaultClosed { .. }))
+        .expect("expected VaultClosed event");
+    assert_eq!(
+        closed_event.source,
+        MutationSource::Core,
+        "active_source must not remain stuck at FileWatcher after subscriber panic"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

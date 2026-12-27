@@ -11,17 +11,20 @@ mod tests {
     use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::panic;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use stratomicon_core::{MutationSource, Revision, RuntimeMode};
+    use stratomicon_core::{
+        CoreError, CoreEvent, IndexHealthStatus, MutationSource, Revision, RuntimeMode,
+    };
     use stratomicon_protocol::{
-        ConfigureWebDavSyncRequestDto, CoreBridge, CoreBridgeError, CreateEntityRequestDto,
-        EntityFilterDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomFieldDto,
-        OpenedVaultFileDto, VaultFileFilterDto, WebDavSyncModeDto,
+        ConditionalBinaryResponse, ConfigureWebDavSyncRequestDto, CoreBridge, CoreBridgeError,
+        CreateEntityRequestDto, EntityFilterDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto,
+        NomFieldDto, OpenedVaultFileDto, VaultFileFilterDto, WebDavSyncModeDto,
     };
 
     static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -495,5 +498,405 @@ mod tests {
 
         let _ = bridge.close_vault();
         fs::remove_dir_all(&vault_dir).expect("remove temp vault dir");
+    }
+
+    #[test]
+    fn read_vault_file_conditional_keeps_etag_total_size_and_body_consistent_under_concurrent_writes(
+    ) {
+        let vault_directory = unique_temp_vault("conditional-toctou");
+        fs::create_dir_all(&vault_directory).expect("create temp vault dir");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        bridge
+            .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        let created = bridge
+            .create_raw_text_file("sample.txt", "AAAA")
+            .expect("create sample file");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let writer_bridge = bridge.clone();
+        let writer = thread::spawn(move || {
+            let mut revision = created.revision;
+            let mut use_long = true;
+            while !stop_writer.load(Ordering::Relaxed) {
+                let content = if use_long { "BBBBBBBB" } else { "AAAA" };
+                let saved = writer_bridge
+                    .save_raw_text_file("sample.txt", content, &revision)
+                    .expect("atomic save must succeed");
+                revision = saved.revision;
+                use_long = !use_long;
+            }
+        });
+
+        for iteration in 0..5_000 {
+            let full = bridge
+                .read_vault_file_conditional("sample.txt", None, None)
+                .expect("conditional full read");
+            if let ConditionalBinaryResponse::Full { body, etag, .. } = full {
+                let expected_suffix = format!("-{:x}\"", body.len());
+                assert!(
+                    etag.ends_with(&expected_suffix),
+                    "iteration {iteration}: ETag `{etag}` disagrees with body len {}",
+                    body.len()
+                );
+                assert!(
+                    body.as_slice() == b"AAAA" || body.as_slice() == b"BBBBBBBB",
+                    "iteration {iteration}: torn body observed"
+                );
+            } else {
+                assert!(
+                    matches!(full, ConditionalBinaryResponse::Full { .. }),
+                    "iteration {iteration}: expected Full response, got {full:?}"
+                );
+            }
+
+            let ranged_tail = bridge
+                .read_vault_file_conditional("sample.txt", None, Some("bytes=6-7"))
+                .expect("conditional ranged tail read");
+            match ranged_tail {
+                ConditionalBinaryResponse::RangeNotSatisfiable { total_size } => {
+                    assert!(
+                        total_size <= 6,
+                        "iteration {iteration}: contradictory 416 with Content-Range bytes */{total_size} for bytes=6-7"
+                    );
+                }
+                ConditionalBinaryResponse::Partial {
+                    body,
+                    end,
+                    etag,
+                    start,
+                    total_size,
+                    ..
+                } => {
+                    assert_eq!(start, 6);
+                    assert_eq!(end, 7);
+                    assert_eq!(total_size, 8);
+                    assert_eq!(body.as_slice(), b"BB");
+                    assert!(
+                        etag.ends_with("-8\""),
+                        "iteration {iteration}: partial ETag `{etag}` disagrees with total_size 8"
+                    );
+                }
+                other => {
+                    assert!(
+                        matches!(
+                            other,
+                            ConditionalBinaryResponse::Partial { .. }
+                                | ConditionalBinaryResponse::RangeNotSatisfiable { .. }
+                        ),
+                        "iteration {iteration}: unexpected ranged response {other:?}"
+                    );
+                }
+            }
+
+            let ranged_prefix = bridge
+                .read_vault_file_conditional("sample.txt", None, Some("bytes=0-7"))
+                .expect("conditional ranged prefix read");
+            match ranged_prefix {
+                ConditionalBinaryResponse::Partial {
+                    body,
+                    end,
+                    etag,
+                    start,
+                    total_size,
+                    ..
+                } => {
+                    assert_eq!(start, 0);
+                    let expected_len = usize::try_from(total_size).expect("small size fits usize");
+                    assert_eq!(
+                        body.len(),
+                        expected_len,
+                        "iteration {iteration}: partial body len {} disagrees with total_size {total_size}",
+                        body.len()
+                    );
+                    assert_eq!(end, total_size - 1);
+                    let expected_suffix = format!("-{total_size:x}\"");
+                    assert!(
+                        etag.ends_with(&expected_suffix),
+                        "iteration {iteration}: partial ETag `{etag}` disagrees with total_size {total_size}"
+                    );
+                }
+                other => {
+                    assert!(
+                        matches!(other, ConditionalBinaryResponse::Partial { .. }),
+                        "iteration {iteration}: unexpected prefix response {other:?}"
+                    );
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("join writer");
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_directory);
+    }
+
+    #[test]
+    fn trigger_sync_returns_state_unavailable_when_core_mutex_poisons_mid_sync() {
+        let vault_directory = unique_temp_vault("sync-poison");
+        fs::create_dir_all(&vault_directory).expect("create temp vault dir");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("local addr");
+        let (arrived_sender, arrived_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buffer = [0_u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let _ = arrived_sender.send(());
+            let _ = release_receiver.recv_timeout(Duration::from_secs(5));
+            let body = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+            let response = format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        bridge
+            .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        bridge
+            .configure_webdav_sync(ConfigureWebDavSyncRequestDto {
+                allow_insecure_local_http: true,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncModeDto::Manual,
+                url: format!("http://{address}/dav"),
+                username: String::new(),
+            })
+            .expect("configure webdav");
+
+        let sync_bridge = bridge.clone();
+        let sync_thread = thread::spawn(move || sync_bridge.trigger_sync());
+
+        arrived_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sync reached WebDAV remote");
+        let shared = bridge.shared_core();
+        let poisoner = thread::spawn(move || {
+            let _guard = shared.lock().expect("acquire mutex");
+            panic::resume_unwind(Box::new("intentional poison during off-lock WebDAV sync"));
+        });
+        assert!(poisoner.join().is_err());
+
+        let _ = release_sender.send(());
+        let outcome = sync_thread.join().expect("join sync thread");
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&vault_directory);
+
+        assert!(
+            matches!(outcome, Err(CoreBridgeError::StateUnavailable)),
+            "expected StateUnavailable on poisoned mutex, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn stale_failed_rebuild_index_preserves_subsequent_in_flight_rebuild_and_repaired_index() {
+        let vault_root = unique_temp_vault("stale-rebuild-token");
+        fs::create_dir_all(&vault_root).expect("create vault dir");
+        let vault_path_text = vault_root.to_string_lossy().into_owned();
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let _ = bridge
+            .open_vault(&vault_path_text, false)
+            .expect("open vault");
+        let _ = bridge
+            .create_entity(CreateEntityRequestDto {
+                blocks: Vec::new(),
+                directive: "note".to_owned(),
+                fields: Vec::new(),
+                relative_path: None,
+                title: "Alpha".to_owned(),
+            })
+            .expect("create Alpha");
+        let _ = bridge.close_vault().expect("close vault");
+
+        // Reopen in Degraded mode (directory at index.sqlite3) so zero open SQLite handles exist.
+        let metadata_dir = vault_root.join(".stratomicon");
+        let database_path = metadata_dir.join("index.sqlite3");
+        let _ = fs::remove_file(&database_path);
+        fs::create_dir_all(&database_path).expect("obstruct index.sqlite3");
+        let degraded_snapshot = bridge
+            .open_vault(&vault_path_text, false)
+            .expect("open degraded vault");
+        assert_eq!(degraded_snapshot.index_health.status, "degraded");
+
+        let (rebuilding_sender, rebuilding_receiver) = mpsc::channel::<()>();
+        let (obstructed_sender, obstructed_receiver) = mpsc::channel::<()>();
+        let obstructed_receiver = Arc::new(std::sync::Mutex::new(obstructed_receiver));
+        let fired = Arc::new(AtomicBool::new(false));
+        let _subscription = bridge
+            .subscribe_events(Arc::new(move |envelope| {
+                if matches!(
+                    &envelope.event,
+                    CoreEvent::IndexHealthChanged { health }
+                        if health.status == IndexHealthStatus::Rebuilding
+                ) && !fired.swap(true, Ordering::AcqRel)
+                {
+                    let _ = rebuilding_sender.send(());
+                    let _ = obstructed_receiver
+                        .lock()
+                        .expect("receiver lock")
+                        .recv_timeout(Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }))
+            .expect("subscribe");
+
+        let worker_bridge = bridge.clone();
+        let rebuild_handle = thread::spawn(move || worker_bridge.rebuild_index());
+
+        // Thread 1 is at the end of begin_index_rebuild (holding CoreApi mutex).
+        rebuilding_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rebuilding event");
+        fs::remove_dir_all(&metadata_dir).expect("remove metadata dir");
+        fs::write(&metadata_dir, b"not-a-dir").expect("replace .stratomicon with regular file");
+        obstructed_sender.send(()).expect("resume thread 1");
+
+        // Acquire CoreApi immediately after Thread 1 releases it for off-lock build_staging().
+        let mut guard = bridge.lock_core().expect("lock core");
+        thread::sleep(Duration::from_millis(50));
+
+        // Recover to Current and start a newer in-flight rebuild before Thread 1 runs fail handler.
+        fs::remove_file(&metadata_dir).expect("remove obstructing file");
+        let repair_report = guard
+            .repair_index(true)
+            .expect("repair_index(true) must recover to Current");
+        assert_eq!(repair_report.health.status, IndexHealthStatus::Current);
+        assert_eq!(repair_report.stats.entity_count, 1);
+        let next_prepared = guard
+            .begin_index_rebuild()
+            .expect("begin subsequent rebuild");
+        drop(guard);
+
+        let rebuild_outcome = rebuild_handle.join().expect("join rebuild thread");
+        assert!(
+            rebuild_outcome.is_err(),
+            "obstructed rebuild must return Err"
+        );
+
+        let health_during_next = bridge.get_index_health().expect("get index health");
+        assert_eq!(
+            health_during_next.status, "rebuilding",
+            "stale failed rebuild degraded subsequent in-flight rebuild: {health_during_next:?}"
+        );
+
+        let built_next = next_prepared.build_staging().expect("build next staging");
+        let committed_stats = bridge
+            .lock_core()
+            .expect("lock core to commit next")
+            .commit_index_rebuild(built_next)
+            .expect("commit next rebuild");
+        assert_eq!(committed_stats.entity_count, 1);
+        assert_eq!(
+            bridge.get_index_health().expect("final health").status,
+            "current"
+        );
+        let entities = bridge
+            .list_entities(EntityFilterDto::default())
+            .expect("list_entities must succeed on Current index");
+        assert_eq!(entities.len(), 1);
+        assert!(!matches!(
+            bridge.list_entities(EntityFilterDto::default()),
+            Err(CoreBridgeError::Core(CoreError::IndexDegraded))
+        ));
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn concurrent_repair_index_waits_for_active_rebuild_index_without_duplicate_full_rebuild() {
+        let vault_root = unique_temp_vault("serialize-rebuild-repair");
+        fs::create_dir_all(&vault_root).expect("create vault dir");
+        let vault_path_text = vault_root.to_string_lossy().into_owned();
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let _ = bridge
+            .open_vault(&vault_path_text, false)
+            .expect("open vault");
+        for index in 0..20 {
+            let _ = bridge
+                .create_entity(CreateEntityRequestDto {
+                    blocks: Vec::new(),
+                    directive: "note".to_owned(),
+                    fields: Vec::new(),
+                    relative_path: Some(format!("Doc{index:02}.nom")),
+                    title: format!("Doc {index}"),
+                })
+                .expect("create entity");
+        }
+        assert_eq!(
+            bridge.get_index_health().expect("initial health").status,
+            "current"
+        );
+
+        let (rebuilding_sender, rebuilding_receiver) = mpsc::channel::<()>();
+        let (repair_started_sender, repair_started_receiver) = mpsc::channel::<()>();
+        let repair_started_receiver = Arc::new(std::sync::Mutex::new(repair_started_receiver));
+        let fired = Arc::new(AtomicBool::new(false));
+        let _subscription = bridge
+            .subscribe_events(Arc::new(move |envelope| {
+                if matches!(
+                    &envelope.event,
+                    CoreEvent::IndexHealthChanged { health }
+                        if health.status == IndexHealthStatus::Rebuilding
+                ) && !fired.swap(true, Ordering::AcqRel)
+                {
+                    let _ = rebuilding_sender.send(());
+                    let _ = repair_started_receiver
+                        .lock()
+                        .expect("repair_started_receiver lock")
+                        .recv_timeout(Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(30));
+                }
+            }))
+            .expect("subscribe");
+
+        let rebuild_bridge = bridge.clone();
+        let rebuild_handle = thread::spawn(move || rebuild_bridge.rebuild_index());
+
+        rebuilding_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rebuild entered Rebuilding state");
+
+        let repair_bridge = bridge.clone();
+        let repair_handle = thread::spawn(move || {
+            let _ = repair_started_sender.send(());
+            repair_bridge.repair_index(false)
+        });
+
+        let rebuilt_stats = rebuild_handle
+            .join()
+            .expect("join rebuild thread")
+            .expect("rebuild_index must succeed");
+        let repair_report = repair_handle
+            .join()
+            .expect("join repair thread")
+            .expect("repair_index(false) must succeed");
+
+        assert_eq!(rebuilt_stats.entity_count, 20);
+        assert_eq!(repair_report.health.status, "current");
+        assert_eq!(
+            repair_report.action, "none",
+            "concurrent repair_index(false) must wait for active rebuild_index instead of running a duplicate full rebuild: {repair_report:?}"
+        );
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_root);
     }
 }

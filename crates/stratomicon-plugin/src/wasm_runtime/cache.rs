@@ -1,16 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Bounded generation-tracked LRU cache for compiled `wasmi` modules.
+//! Bounded generation-tracked LRU cache for compiled `wasmi` modules with per-module owned engines.
 
 use std::collections::BTreeMap;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::Arc;
 
-use wasmi::Module;
+use wasmi::{Engine, Linker, Module};
 
 use crate::error::PluginError;
 use crate::wasm_runtime::abi::WasmModuleCacheKey;
+use crate::wasm_runtime::host_fs::SandboxStoreState;
 
-/// Bounded `std`-only LRU cache storing compiled `wasmi` modules keyed by package metadata or digest.
+/// Compiled `wasmi` module bundled with its dedicated [`Engine`] and sandbox [`Linker`] so
+/// eviction or cache clearing immediately drops the engine and reclaims `CodeMap` memory.
+pub(crate) struct CompiledModuleEntry {
+    pub(crate) engine: Engine,
+    pub(crate) linker: Linker<SandboxStoreState>,
+    pub(crate) module: Module,
+    pub(crate) total_element_items: usize,
+}
+
+impl Debug for CompiledModuleEntry {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("CompiledModuleEntry")
+            .field("engine", &self.engine)
+            .field("module", &self.module)
+            .field("total_element_items", &self.total_element_items)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Bounded `std`-only LRU cache storing compiled `wasmi` module entries keyed by package metadata or digest.
 #[derive(Debug)]
 pub(crate) struct LruModuleCache {
     access_counter: u64,
@@ -30,7 +53,7 @@ impl LruModuleCache {
         }
     }
 
-    /// Removes all cached entries and advances the eviction generation counter.
+    /// Removes all cached entries, dropping per-module engines, and advances the generation counter.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -54,7 +77,7 @@ impl LruModuleCache {
         &mut self,
         key: &WasmModuleCacheKey,
         max_module_bytes: usize,
-    ) -> Option<Result<Module, PluginError>> {
+    ) -> Option<Result<Arc<CompiledModuleEntry>, PluginError>> {
         let entry = self.entries.get_mut(key)?;
         if entry.raw_module_len > max_module_bytes {
             return Some(Err(PluginError::WasmModuleTooLarge {
@@ -64,14 +87,14 @@ impl LruModuleCache {
         }
         self.access_counter = self.access_counter.saturating_add(1);
         entry.last_used = self.access_counter;
-        Some(Ok(entry.module.clone()))
+        Some(Ok(Arc::clone(&entry.compiled)))
     }
 
-    /// Inserts `module` and its validated `raw_module_len` under `key`, evicting the LRU entry when full.
+    /// Inserts `compiled` and its validated `raw_module_len` under `key`, evicting the LRU entry when full.
     pub(crate) fn insert(
         &mut self,
         key: WasmModuleCacheKey,
-        module: Module,
+        compiled: Arc<CompiledModuleEntry>,
         raw_module_len: usize,
     ) {
         if self.max_entries == 0 {
@@ -86,8 +109,8 @@ impl LruModuleCache {
         self.entries.insert(
             key,
             CachedWasmModule {
+                compiled,
                 last_used: tick,
-                module,
                 raw_module_len,
             },
         );
@@ -116,7 +139,7 @@ impl LruModuleCache {
 /// Single compiled module entry paired with its monotonic LRU access tick and raw binary size.
 #[derive(Debug)]
 struct CachedWasmModule {
+    compiled: Arc<CompiledModuleEntry>,
     last_used: u64,
-    module: Module,
     raw_module_len: usize,
 }

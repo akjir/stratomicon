@@ -156,8 +156,8 @@ For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin-host/sandbox_
 4. **`app-log` (100% Pure Single-Window Core Plugin):**
    - Declares `region window` (`id log-viewer`, `window_mode single`, `placement bottom`), `region settings` (`id diagnostics-settings`), and `config_modules logging`.
    - Renders its virtualized diagnostic console in the central surface, a Left filter drawer (`Filter`), and a Bottom structured event detail drawer (`Event detail`).
-5. **Optional Core Plugins (`mermaid`, `pdf`):**
-   - `mermaid` renders fenced/structured diagrams via hidden iframe + vendored `mermaid@12.4.1`; `pdf` renders PDFs with optional WASM metadata inspection.
+5. **Optional Core Plugins (`pdf`):**
+   - `pdf` renders PDFs with optional WASM metadata inspection (`mermaid` moved to the standalone external plugin `stratomicon-mermaid`).
 6. **Zero-Code Declarative `.nom` Views (`shell/declarative_views.js`, `frontend/declarative/`):**
    - Every validated `DeclarativeViewSpec` (`table`, `list`, `board`) from active plugins automatically registers as a `window_mode: "multi"` Tile Window Type (`declarative-view:<pluginId>:<viewId>`).
    - Clicking `open_entity` actions calls entity-blind `shell.openEntity(entityId, blockId)` without naming `app-docs`.

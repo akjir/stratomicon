@@ -5,7 +5,7 @@
 //! operations from index write, swap, targeted single-file repair, rebuild escalation, and startup
 //! crash-recovery transitions.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,8 @@ use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAct
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
-use crate::runtime::{RelativeNomPath, INTERNAL_METADATA_DIRECTORY};
+use crate::runtime::{RelativeFolderPath, RelativeNomPath, INTERNAL_METADATA_DIRECTORY};
+use crate::storage::files::FileStore;
 
 use super::ledger::{
     recovery_ledger_path, sanitize_index_error, IndexHealthTracker, RecoveryLedgerLoadOutcome,
@@ -35,9 +36,10 @@ use super::rebuild::{
     remove_sqlite_sidecar_files, PreparedIndexRebuild, SWAP_BACKUP_PREFIX,
 };
 use super::schema::{
-    discover_nom_files_under, EntityFilter, EntityPage, EntityPathMetadata, INDEX_FILE_NAME,
+    discover_nom_files_under, resolve_contained_vault_directory, resolve_contained_vault_nom_file,
+    EntityFilter, EntityPage, EntityPathMetadata, INDEX_FILE_NAME,
 };
-use super::store::VaultIndex;
+use super::store::{validate_sqlite_database_paths, EntityUpsertOptions, VaultIndex};
 
 /// Structured report returned by [`crate::CoreApi::repair_index`] describing the recovery strategy
 /// executed and the resulting index health and aggregate statistics.
@@ -141,9 +143,24 @@ impl IndexService {
     /// Returns [`CoreError::DuplicateEntityId`] when collision-free allocation exhausts attempts,
     /// or [`CoreError::IndexDegraded`] when the index is degraded.
     pub(crate) fn allocate_unique_entity_id(&self) -> Result<String, CoreError> {
+        self.allocate_unique_entity_id_excluding(&[])
+    }
+
+    /// Generates a vault-unique 10-character Base62 `<entity_id>` distinct from both the current
+    /// index and every identifier in `excluded_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DuplicateEntityId`] when collision-free allocation exhausts attempts,
+    /// or [`CoreError::IndexDegraded`] when the index is degraded.
+    pub(crate) fn allocate_unique_entity_id_excluding(
+        &self,
+        excluded_ids: &[&str],
+    ) -> Result<String, CoreError> {
         let index = self.require_index()?;
         generate_unique_entity_id(|candidate| {
-            index.find_relative_path(candidate).ok().flatten().is_some()
+            excluded_ids.contains(&candidate)
+                || index.find_relative_path(candidate).ok().flatten().is_some()
         })
         .ok_or(CoreError::DuplicateEntityId)
     }
@@ -170,6 +187,20 @@ impl IndexService {
         }
         self.require_index()?
             .execute_vault_query(query, registry, health_status)
+    }
+
+    /// Lists all indexed `(entity_id, relative_path)` rows whose normalized path matches
+    /// `relative_path` case-insensitively using Unicode case folding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::IndexFailure`], or path validation error.
+    pub(crate) fn find_entities_by_path_case_insensitive(
+        &self,
+        relative_path: &str,
+    ) -> Result<Vec<(String, RelativeNomPath)>, CoreError> {
+        self.require_index()?
+            .find_entities_by_path_case_insensitive(relative_path)
     }
 
     /// Looks up the stable entity ID associated with a normalized relative `.nom` path.
@@ -229,6 +260,21 @@ impl IndexService {
         let mut stats = self.require_index()?.get_stats()?;
         stats.index_status = self.health.status();
         Ok(stats)
+    }
+
+    /// Returns true when any pre-existing observable dirty path, dirty prefix, or full-rebuild
+    /// flag overlaps `source_folder` or `target_folder`.
+    #[must_use]
+    pub(crate) fn has_dirty_overlap_for_folder_relocation(
+        &self,
+        source_folder: &str,
+        target_folder: &str,
+    ) -> bool {
+        self.health
+            .has_observable_dirty_overlap_for_folder(source_folder)
+            || self
+                .health
+                .has_observable_dirty_overlap_for_folder(target_folder)
     }
 
     /// Returns true when an open `SQLite` connection handle is currently live.
@@ -317,10 +363,16 @@ impl IndexService {
         Arc::clone(&self.read_pool)
     }
 
-    /// Synchronizes current index availability and [`IndexHealthSnapshot`] into the read pool.
-    pub(crate) fn sync_read_pool_state(&self) {
+    /// Synchronizes current index availability and [`IndexHealthSnapshot`] into the read pool,
+    /// closing any open writer handle whenever the index enters [`IndexHealthStatus::Degraded`].
+    pub(crate) fn sync_read_pool_state(&mut self) {
+        if self.health.status() == IndexHealthStatus::Degraded {
+            self.index = None;
+        }
+        let index_available =
+            self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
         self.read_pool
-            .update_state(self.index.is_some(), self.health.snapshot());
+            .update_state(index_available, self.health.snapshot());
     }
 
     /// Plans and validates relative-path updates for all indexed `.nom` files under `old_folder`.
@@ -343,12 +395,14 @@ impl IndexService {
         &self,
         vault_epoch: u64,
         content_revision: u64,
+        rebuild_id: Option<u64>,
         root_directory: PathBuf,
         rulesets: Arc<CompiledRegistry>,
     ) -> PreparedIndexRebuild {
         PreparedIndexRebuild::new(
             vault_epoch,
             content_revision,
+            rebuild_id,
             root_directory,
             self.database_path.clone(),
             rulesets,
@@ -388,8 +442,14 @@ impl IndexService {
             .apply_folder_prefix_rename(updates)
     }
 
-    /// Transitions the tracker into [`IndexHealthStatus::Rebuilding`] and writes the rebuild marker.
+    /// Transitions the tracker into [`IndexHealthStatus::Rebuilding`] and writes the rebuild marker,
+    /// ensuring any degraded handle is closed so queries remain blocked throughout rebuild.
     pub(crate) fn begin_rebuilding(&mut self) -> Option<IndexHealthSnapshot> {
+        if self.health.status() == IndexHealthStatus::Degraded
+            || self.health.ledger_state().full_rebuild_required
+        {
+            self.index = None;
+        }
         let changed = self.health.begin_rebuilding();
         self.sync_read_pool_state();
         changed
@@ -418,9 +478,12 @@ impl IndexService {
     }
 
     /// Restores pre-rebuild status (`Current` or `Dirty`) after an aborted staging swap left a
-    /// verified live `SQLite` connection intact.
+    /// verified live `SQLite` connection intact, or closes the handle when transitioning to `Degraded`.
     pub(crate) fn finish_aborted_rebuild_with_live_index(&mut self) -> Option<IndexHealthSnapshot> {
         let changed = self.health.finish_aborted_rebuild_with_live_index();
+        if self.health.status() == IndexHealthStatus::Degraded {
+            self.index = None;
+        }
         self.sync_read_pool_state();
         changed
     }
@@ -431,14 +494,27 @@ impl IndexService {
         &mut self.health
     }
 
-    /// Transitions the tracker to [`IndexHealthStatus::Degraded`] with a sanitized diagnostic error.
+    /// Transitions the tracker to [`IndexHealthStatus::Degraded`] with a sanitized diagnostic error
+    /// and closes any open writer handle immediately.
     pub(crate) fn mark_degraded(&mut self, sanitized_error: String) -> Option<IndexHealthSnapshot> {
+        self.index = None;
         let changed = self.health.mark_degraded(sanitized_error);
         self.sync_read_pool_state();
         changed
     }
 
-    /// Rebuilds the disposable `SQLite` cache completely from `vault_root` in place.
+    /// Marks `full_rebuild_required = true` in the durable recovery ledger while preserving an
+    /// active [`IndexHealthStatus::Rebuilding`] session and its crash-recovery marker.
+    pub(crate) fn mark_full_rebuild_required_during_rebuild(
+        &mut self,
+    ) -> Option<IndexHealthSnapshot> {
+        let changed = self.health.mark_full_rebuild_required_during_rebuild();
+        self.sync_read_pool_state();
+        changed
+    }
+
+    /// Rebuilds the disposable `SQLite` cache completely from `vault_root` in place, returning
+    /// refreshed [`IndexStats`] alongside any observable [`IndexHealthSnapshot`] transition.
     ///
     /// # Errors
     ///
@@ -447,14 +523,72 @@ impl IndexService {
         &mut self,
         vault_root: &Path,
         registry: &CompiledRegistry,
-    ) -> Result<IndexStats, CoreError> {
+    ) -> Result<(IndexStats, Option<IndexHealthSnapshot>), CoreError> {
         let mut stats = self
             .require_index_mut()?
             .rebuild_from_vault_directory(vault_root, registry)?;
-        let _ = self.health.mark_current();
+        let health_change = self.health.mark_current();
+        if self.health.status() == IndexHealthStatus::Degraded {
+            self.index = None;
+        }
         self.sync_read_pool_state();
         stats.index_status = self.health.status();
-        Ok(stats)
+        Ok((stats, health_change))
+    }
+
+    /// Reconciles `SQLite` across both `source_folder` and `target_folder` after a committed folder
+    /// rename/move when pre-existing dirty ledger entries overlapped either subtree.
+    ///
+    /// Runs a two-pass delete-then-upsert across both prefixes and clears dirty ledger entries
+    /// strictly beneath either folder once synchronization succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::IndexFailure`], or containment/I/O errors.
+    pub(crate) fn reconcile_folder_relocation(
+        &mut self,
+        source_folder: &RelativeFolderPath,
+        target_folder: &RelativeFolderPath,
+        registry: &CompiledRegistry,
+    ) -> Result<usize, CoreError> {
+        let canonical_root = fs::canonicalize(&self.vault_root)?;
+        let discovered = match resolve_contained_vault_directory(
+            &canonical_root,
+            &self.vault_root,
+            target_folder.as_str(),
+        )? {
+            Some(target_absolute) => discover_nom_files_under(&self.vault_root, &target_absolute)?,
+            None => Vec::new(),
+        };
+
+        // Pass 1: remove every indexed entity under both old and new folder prefixes before
+        // re-indexing the live destination tree so stale ghosts or pre-dirty rows are purged.
+        let _ = self
+            .require_index_mut()?
+            .delete_entities_in_folder(source_folder.as_str())?;
+        let _ = self
+            .require_index_mut()?
+            .delete_entities_in_folder(target_folder.as_str())?;
+
+        // Pass 2: parse and upsert every live contained regular `.nom` file under `target_folder`.
+        let mut reconciled_count: usize = 0;
+        let mut seen_canonical_paths = BTreeSet::new();
+        for entry in &discovered {
+            if self.upsert_repaired_nom_path(
+                &canonical_root,
+                entry.relative_path.as_str(),
+                registry,
+                Some(&mut seen_canonical_paths),
+            )? {
+                reconciled_count = reconciled_count.saturating_add(1);
+            }
+        }
+
+        self.health
+            .clear_repaired_subtree_entries(source_folder.as_str());
+        self.health
+            .clear_repaired_subtree_entries(target_folder.as_str());
+        Ok(reconciled_count)
     }
 
     /// Executes targeted single-file/prefix repair or escalates to a full atomic staging rebuild,
@@ -535,27 +669,34 @@ impl IndexService {
         on_swapped: F,
     ) -> Result<(T, Option<IndexHealthSnapshot>), CoreError>
     where
-        F: FnOnce(&mut Self) -> Result<T, CoreError>,
+        F: FnOnce(&mut VaultIndex) -> Result<T, CoreError>,
     {
         if self.database_path != database_path {
             return Err(CoreError::StaleVaultEpoch);
         }
-        if let Ok(metadata) = fs::symlink_metadata(database_path) {
-            if !metadata.file_type().is_file() {
-                cleanup_sqlite_files(staging_path);
-                return Err(CoreError::Io(std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "SQLite index target path is not a regular file",
-                )));
-            }
+        if staging_path.parent() != database_path.parent() || staging_path == database_path {
+            return Err(CoreError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "Staging SQLite index must reside inside the vault metadata directory.",
+            )));
         }
+        if let Err(error) = validate_sqlite_database_paths(database_path, false, false) {
+            cleanup_sqlite_files(staging_path);
+            return Err(error);
+        }
+        validate_sqlite_database_paths(staging_path, false, true)?;
+
+        let mut had_live_index = self.index.is_some()
+            && self.health.status() != IndexHealthStatus::Degraded
+            && !self.health.ledger_state().full_rebuild_required;
 
         let read_pool = Arc::clone(&self.read_pool);
         let drain_guard = read_pool.begin_drain();
         if let Some(previous_index) = self.index.take() {
-            let _ = previous_index.finalize_for_rename();
+            if previous_index.finalize_for_rename().is_err() {
+                had_live_index = false;
+            }
         }
-        let _ = remove_sqlite_sidecar_files(database_path);
 
         let sequence = next_staging_sequence();
         let backup_path = database_path.with_file_name(format!(
@@ -566,42 +707,87 @@ impl IndexService {
             Ok(()) => true,
             Err(error) if error.kind() == ErrorKind::NotFound => false,
             Err(error) => {
-                if let Ok(restored) = VaultIndex::open(database_path) {
-                    self.index = Some(restored);
+                if had_live_index && remove_sqlite_sidecar_files(database_path).is_ok() {
+                    if let Ok(restored) = VaultIndex::open(database_path) {
+                        if restored.check_integrity().is_ok() {
+                            self.index = Some(restored);
+                        }
+                    }
                 }
-                drain_guard.finish(self.index.is_some(), self.health.snapshot());
+                let index_available =
+                    self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
+                drain_guard.finish(index_available, self.health.snapshot());
                 return Err(CoreError::Io(error));
             }
         };
 
         if let Err(rename_error) = rename_with_retry(staging_path, database_path) {
             cleanup_sqlite_files(staging_path);
-            self.restore_live_index_from_backup(database_path, &backup_path, had_live_db);
-            drain_guard.finish(self.index.is_some(), self.health.snapshot());
+            self.restore_live_index_from_backup(
+                database_path,
+                &backup_path,
+                had_live_db,
+                had_live_index,
+            );
+            let index_available =
+                self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
+            drain_guard.finish(index_available, self.health.snapshot());
             return Err(CoreError::Io(rename_error));
         }
 
-        let _ = remove_sqlite_sidecar_files(database_path);
+        if let Err(sidecar_error) = remove_sqlite_sidecar_files(database_path) {
+            cleanup_sqlite_files(database_path);
+            self.restore_live_index_from_backup(
+                database_path,
+                &backup_path,
+                had_live_db,
+                had_live_index,
+            );
+            let index_available =
+                self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
+            drain_guard.finish(index_available, self.health.snapshot());
+            return Err(sidecar_error);
+        }
         match VaultIndex::open(database_path) {
-            Ok(opened) => {
-                self.index = Some(opened);
-                cleanup_sqlite_files(&backup_path);
-                match on_swapped(self) {
-                    Ok(value) => {
-                        let health_change = self.health.mark_current();
-                        drain_guard.finish(true, self.health.snapshot());
-                        Ok((value, health_change))
+            Ok(mut opened) => match on_swapped(&mut opened) {
+                Ok(value) => {
+                    self.index = Some(opened);
+                    cleanup_sqlite_files(&backup_path);
+                    let health_change = self.health.mark_current();
+                    if self.health.status() == IndexHealthStatus::Degraded {
+                        self.index = None;
                     }
-                    Err(error) => {
-                        drain_guard.finish(self.index.is_some(), self.health.snapshot());
-                        Err(error)
-                    }
+                    let index_available =
+                        self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
+                    drain_guard.finish(index_available, self.health.snapshot());
+                    Ok((value, health_change))
                 }
-            }
+                Err(error) => {
+                    let _ = opened.finalize_for_rename();
+                    cleanup_sqlite_files(database_path);
+                    self.restore_live_index_from_backup(
+                        database_path,
+                        &backup_path,
+                        had_live_db,
+                        had_live_index,
+                    );
+                    let index_available =
+                        self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
+                    drain_guard.finish(index_available, self.health.snapshot());
+                    Err(error)
+                }
+            },
             Err(open_error) => {
                 cleanup_sqlite_files(database_path);
-                self.restore_live_index_from_backup(database_path, &backup_path, had_live_db);
-                drain_guard.finish(self.index.is_some(), self.health.snapshot());
+                self.restore_live_index_from_backup(
+                    database_path,
+                    &backup_path,
+                    had_live_db,
+                    had_live_index,
+                );
+                let index_available =
+                    self.index.is_some() && self.health.status() != IndexHealthStatus::Degraded;
+                drain_guard.finish(index_available, self.health.snapshot());
                 Err(open_error)
             }
         }
@@ -635,21 +821,6 @@ impl IndexService {
         self.require_index_mut()?.trim_memory()
     }
 
-    /// Updates an indexed entity's `relative_path`, `title_plain`, and file stat signature in place.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
-    pub(crate) fn update_entity_path(
-        &mut self,
-        entity_id: &str,
-        new_relative_path: &RelativeNomPath,
-        stat: FileStatSignature,
-    ) -> Result<(), CoreError> {
-        self.require_index_mut()?
-            .update_entity_path(entity_id, new_relative_path, stat)
-    }
-
     /// Inserts or replaces a single entity, its fields, block tree, and extracted links atomically.
     ///
     /// # Errors
@@ -664,6 +835,34 @@ impl IndexService {
         revision: &str,
     ) -> Result<(), CoreError> {
         self.upsert_entity_with_validation(relative_path, file, registry, stat, revision, None)
+    }
+
+    /// Inserts or replaces a single entity atomically, optionally evicting an additional
+    /// `replaced_entity_id` inside the same `SQLite` transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn upsert_entity_replacing(
+        &mut self,
+        relative_path: &RelativeNomPath,
+        file: &FileNode,
+        registry: &CompiledRegistry,
+        stat: FileStatSignature,
+        revision: &str,
+        replaced_entity_id: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.require_index_mut()?.upsert_entity_with_options(
+            relative_path,
+            file,
+            registry,
+            stat,
+            revision,
+            EntityUpsertOptions {
+                replaced_entity_id,
+                validation: None,
+            },
+        )
     }
 
     /// Inserts or replaces a single entity atomically, reusing an already-computed Layer 2
@@ -738,6 +937,13 @@ impl IndexService {
                     },
                 )
             }
+            Err(error) if is_unsafe_database_path_error(&error) => {
+                Self::open_degraded_without_rebuild(
+                    vault_root,
+                    database_path,
+                    sanitize_index_error(&error),
+                )
+            }
             Err(error) => Self::open_case_c_full_rebuild(
                 vault_root,
                 database_path,
@@ -764,6 +970,13 @@ impl IndexService {
 
         let (index, current_rulesets) = match open_result {
             Ok(pair) => pair,
+            Err(error) if is_unsafe_database_path_error(&error) => {
+                return Self::open_degraded_without_rebuild(
+                    vault_root,
+                    database_path,
+                    sanitize_index_error(&error),
+                );
+            }
             Err(error) => {
                 return Self::open_case_c_full_rebuild(
                     vault_root,
@@ -880,6 +1093,39 @@ impl IndexService {
         (service, outcome)
     }
 
+    /// Enters `Degraded` directly without touching unsafe non-regular/symlinked `SQLite` paths.
+    fn open_degraded_without_rebuild(
+        vault_root: &Path,
+        database_path: PathBuf,
+        reason: String,
+    ) -> (Self, StartupRecoveryOutcome) {
+        let mut health = IndexHealthTracker::new(vault_root);
+        let _ = health.mark_degraded(reason.clone());
+        let snapshot = health.snapshot();
+        let read_pool = Arc::new(IndexReadPool::new(
+            database_path.clone(),
+            false,
+            snapshot.clone(),
+        ));
+        (
+            Self {
+                database_path,
+                health,
+                index: None,
+                #[cfg(test)]
+                injected_fault: None,
+                read_pool,
+                vault_root: vault_root.to_path_buf(),
+            },
+            StartupRecoveryOutcome {
+                action: IndexRepairAction::FullRebuild,
+                diagnostic: Some(reason),
+                had_recovery_or_degradation: true,
+                health: snapshot,
+            },
+        )
+    }
+
     /// Executes an atomic staging rebuild (`Rebuilding -> Current | Degraded`) while emitting
     /// health transition callbacks.
     fn execute_full_rebuild_with_transitions(
@@ -887,6 +1133,11 @@ impl IndexService {
         registry: &CompiledRegistry,
         on_transition: &mut impl FnMut(&IndexHealthSnapshot),
     ) -> Result<IndexRepairReport, CoreError> {
+        if self.health.status() == IndexHealthStatus::Degraded
+            || self.health.ledger_state().full_rebuild_required
+        {
+            self.index = None;
+        }
         if let Some(rebuilding_snapshot) = self.health.begin_rebuilding() {
             on_transition(&rebuilding_snapshot);
         }
@@ -908,6 +1159,7 @@ impl IndexService {
         let staging_result = PreparedIndexRebuild::new(
             0,
             0,
+            None,
             self.vault_root.clone(),
             self.database_path.clone(),
             Arc::new(registry.clone()),
@@ -949,59 +1201,120 @@ impl IndexService {
         }
     }
 
-    /// Repairs all dirty folder prefixes and dirty file paths currently recorded in the ledger
-    /// without rebuilding unaffected vault files.
+    /// Repairs all dirty folder prefixes and dirty file paths recorded in the ledger using a
+    /// two-pass delete-then-upsert algorithm with strict vault containment checks.
     fn repair_dirty_entries(
         &mut self,
         registry: &CompiledRegistry,
     ) -> Result<Vec<String>, CoreError> {
         let ledger = self.health.ledger_state();
-        let mut prefixes: Vec<String> = ledger.dirty_prefixes.into_iter().collect();
-        // Process vanished folders before existing folders so moved subtrees drop old rows first.
-        prefixes.sort_by(|left, right| {
-            let left_exists = self.vault_root.join(left).is_dir();
-            let right_exists = self.vault_root.join(right).is_dir();
-            left_exists.cmp(&right_exists).then_with(|| left.cmp(right))
-        });
+        let canonical_root = fs::canonicalize(&self.vault_root)?;
 
-        let mut repaired_paths = Vec::new();
-        for prefix in prefixes {
-            let mut prefix_repaired = self.repair_single_prefix(&prefix, registry)?;
-            self.health.clear_repaired_prefix(&prefix);
-            repaired_paths.append(&mut prefix_repaired);
+        let mut validated_prefixes = Vec::with_capacity(ledger.dirty_prefixes.len());
+        for raw_prefix in &ledger.dirty_prefixes {
+            let parsed = RelativeFolderPath::parse(raw_prefix)?;
+            if parsed.as_str() != raw_prefix {
+                return Err(CoreError::InvalidRelativeFolderPath);
+            }
+            validated_prefixes.push(parsed);
         }
 
-        let paths: Vec<String> = ledger.dirty_paths.into_iter().collect();
-        for relative_path in paths {
-            self.repair_single_path(&relative_path, registry)?;
-            self.health.clear_repaired_path(&relative_path);
-            repaired_paths.push(relative_path);
+        let mut validated_dirty_paths = BTreeSet::new();
+        for raw_path in &ledger.dirty_paths {
+            let parsed = RelativeNomPath::parse(raw_path)?;
+            if parsed.as_str() != raw_path {
+                return Err(CoreError::InvalidRelativeNomPath);
+            }
+            validated_dirty_paths.insert(parsed.as_str().to_owned());
+        }
+
+        let mut repaired_paths = BTreeSet::new();
+        let mut target_paths = BTreeSet::new();
+        for prefix in &validated_prefixes {
+            match resolve_contained_vault_directory(
+                &canonical_root,
+                &self.vault_root,
+                prefix.as_str(),
+            ) {
+                Ok(Some(folder_absolute)) => {
+                    let discovered = discover_nom_files_under(&self.vault_root, &folder_absolute)?;
+                    if discovered.is_empty() {
+                        repaired_paths.insert(prefix.as_str().to_owned());
+                    } else {
+                        for entry in discovered {
+                            let relative = entry.relative_path.as_str().to_owned();
+                            repaired_paths.insert(relative.clone());
+                            target_paths.insert(relative);
+                        }
+                    }
+                }
+                Ok(None) | Err(CoreError::InvalidRelativeVaultPath) => {
+                    repaired_paths.insert(prefix.as_str().to_owned());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for relative_path in &validated_dirty_paths {
+            repaired_paths.insert(relative_path.clone());
+            target_paths.insert(relative_path.clone());
+        }
+
+        // Pass 1: Delete every stale indexed entity mapped under any dirty prefix or dirty path
+        // before inserting replacements so swapped or moved+recreated paths never drop entities.
+        for prefix in &validated_prefixes {
+            let _ = self
+                .require_index_mut()?
+                .delete_entities_in_folder(prefix.as_str())?;
+        }
+        for relative_path in &validated_dirty_paths {
+            self.delete_indexed_entity_at_path(relative_path)?;
+        }
+
+        // Pass 2: Parse and upsert every live, strictly contained regular `.nom` target in order.
+        let mut seen_canonical_paths = BTreeSet::new();
+        for relative_path in &target_paths {
+            let _ = self.upsert_repaired_nom_path(
+                &canonical_root,
+                relative_path,
+                registry,
+                Some(&mut seen_canonical_paths),
+            )?;
+        }
+
+        for prefix in &validated_prefixes {
+            self.health.clear_repaired_prefix(prefix.as_str());
+        }
+        for relative_path in &validated_dirty_paths {
+            self.health.clear_repaired_path(relative_path);
         }
         self.health.persist_ledger()?;
-        Ok(repaired_paths)
+        Ok(repaired_paths.into_iter().collect())
     }
 
-    /// Synchronizes one dirty vault-relative `.nom` file path against disk (upsert or orphan delete).
-    fn repair_single_path(
+    /// Parses and upserts one strictly contained regular `.nom` file during Pass 2 of targeted
+    /// repair, checking any remaining entity-ID collision against live on-disk contained files.
+    ///
+    /// Returns `Ok(true)` when the file was upserted into `SQLite`, or `Ok(false)` when skipped
+    /// (missing, invalid, oversized, or duplicate entity ID).
+    fn upsert_repaired_nom_path(
         &mut self,
+        canonical_root: &Path,
         raw_relative_path: &str,
         registry: &CompiledRegistry,
-    ) -> Result<(), CoreError> {
-        let Ok(relative_path) = RelativeNomPath::parse(raw_relative_path) else {
-            return Ok(());
-        };
-        let absolute_path = self.vault_root.join(relative_path.as_str());
-        let metadata = match fs::symlink_metadata(&absolute_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return self.delete_indexed_entity_at_path(relative_path.as_str());
+        seen_canonical_paths: Option<&mut BTreeSet<String>>,
+    ) -> Result<bool, CoreError> {
+        let relative_path = RelativeNomPath::parse(raw_relative_path)?;
+        let (absolute_path, resolved_relative_path, metadata) =
+            match resolve_contained_vault_nom_file(canonical_root, &self.vault_root, &relative_path)
+            {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) | Err(CoreError::InvalidRelativeVaultPath) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+        if let Some(seen_paths) = seen_canonical_paths {
+            if !seen_paths.insert(resolved_relative_path.as_str().to_owned()) {
+                return Ok(false);
             }
-            Err(error) => return Err(CoreError::Io(error)),
-        };
-
-        let file_type = metadata.file_type();
-        if file_type.is_symlink() || !file_type.is_file() {
-            return self.delete_indexed_entity_at_path(relative_path.as_str());
         }
 
         let raw_nom = match read_regular_file_bounded_utf8(
@@ -1010,80 +1323,75 @@ impl IndexService {
             |length, max_length| CoreError::NomFileTooLarge { length, max_length },
         ) {
             Ok(content) => content,
-            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                return self.delete_indexed_entity_at_path(relative_path.as_str());
+            Err(CoreError::Io(error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::InvalidInput | ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(false);
             }
-            Err(CoreError::NomFileTooLarge { .. }) => {
-                return self.delete_indexed_entity_at_path(relative_path.as_str());
-            }
+            Err(CoreError::NomFileTooLarge { .. }) => return Ok(false),
             Err(error) => return Err(error),
         };
 
         let Ok(file) = parse_nom_base_str(&raw_nom) else {
-            return self.delete_indexed_entity_at_path(relative_path.as_str());
+            return Ok(false);
         };
 
-        let stat = FileStatSignature::from_metadata(&metadata);
-        let duplicate_other_path = self
+        if let Some(other_path) = self
             .require_index()?
             .find_relative_path(&file.entity.id)?
-            .is_some_and(|other_path| {
-                other_path.as_str() != relative_path.as_str()
-                    && self.vault_root.join(other_path.as_str()).is_file()
-            });
-
-        let index = self.require_index_mut()?;
-        if duplicate_other_path {
-            if let Some(existing_id) = index.find_entity_id_by_path(relative_path.as_str())? {
-                index.delete_entity(&existing_id)?;
+            .filter(|existing| existing.as_str() != resolved_relative_path.as_str())
+        {
+            if self.contained_nom_file_has_entity_id(
+                canonical_root,
+                &other_path,
+                &absolute_path,
+                &file.entity.id,
+            ) {
+                return Ok(false);
             }
-            return Ok(());
         }
 
+        let stat = FileStatSignature::from_metadata(&metadata);
         let revision = Revision::from_bytes(raw_nom.as_bytes());
-        index.upsert_entity(&relative_path, &file, registry, stat, revision.as_str())
+        self.require_index_mut()?.upsert_entity(
+            &resolved_relative_path,
+            &file,
+            registry,
+            stat,
+            revision.as_str(),
+        )?;
+        Ok(true)
     }
 
-    /// Reconciles one dirty folder subtree against disk without scanning unrelated vault folders.
-    fn repair_single_prefix(
-        &mut self,
-        folder_prefix: &str,
-        registry: &CompiledRegistry,
-    ) -> Result<Vec<String>, CoreError> {
-        let folder_absolute = self.vault_root.join(folder_prefix);
-        let is_live_dir = fs::symlink_metadata(&folder_absolute)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
-        if !is_live_dir {
-            let _ = self
-                .require_index_mut()?
-                .delete_entities_in_folder(folder_prefix)?;
-            return Ok(vec![folder_prefix.to_owned()]);
+    /// Returns true when `other_path` resolves to a distinct live contained regular `.nom` file
+    /// whose parsed entity ID matches `expected_entity_id`.
+    fn contained_nom_file_has_entity_id(
+        &self,
+        canonical_root: &Path,
+        other_path: &RelativeNomPath,
+        current_absolute: &Path,
+        expected_entity_id: &str,
+    ) -> bool {
+        let Ok(Some((other_absolute, _, _))) =
+            resolve_contained_vault_nom_file(canonical_root, &self.vault_root, other_path)
+        else {
+            return false;
+        };
+        if FileStore::is_same_physical_file(&other_absolute, current_absolute) {
+            return false;
         }
-
-        let discovered = discover_nom_files_under(&self.vault_root, &folder_absolute)?;
-        let disk_paths: HashSet<String> = discovered
-            .iter()
-            .map(|entry| entry.relative_path.as_str().to_owned())
-            .collect();
-        let indexed_in_folder = self
-            .require_index()?
-            .list_entity_paths_in_folder(folder_prefix)?;
-        for (entity_id, indexed_path) in indexed_in_folder {
-            if !disk_paths.contains(&indexed_path) {
-                self.require_index_mut()?.delete_entity(&entity_id)?;
-            }
-        }
-
-        let mut repaired = Vec::with_capacity(discovered.len().max(1));
-        for entry in discovered {
-            let relative = entry.relative_path.as_str().to_owned();
-            self.repair_single_path(&relative, registry)?;
-            repaired.push(relative);
-        }
-        if repaired.is_empty() {
-            repaired.push(folder_prefix.to_owned());
-        }
-        Ok(repaired)
+        let Ok(other_raw) = read_regular_file_bounded_utf8(
+            &other_absolute,
+            MAX_FILE_BYTES,
+            |length, max_length| CoreError::NomFileTooLarge { length, max_length },
+        ) else {
+            return false;
+        };
+        parse_nom_base_str(&other_raw)
+            .is_ok_and(|other_file| other_file.entity.id == expected_entity_id)
     }
 
     /// Removes any indexed entity currently mapped to `relative_path`.
@@ -1111,19 +1419,32 @@ impl IndexService {
         self.index.as_mut().ok_or(CoreError::IndexDegraded)
     }
 
-    /// Restores the backed-up live `SQLite` database file and reopens `self.index` after a failed swap.
+    /// Restores the backed-up live `SQLite` database file and reopens `self.index` after a failed
+    /// swap only when a verified live handle existed before the swap and passes `check_integrity`.
     fn restore_live_index_from_backup(
         &mut self,
         database_path: &Path,
         backup_path: &Path,
         had_live_db: bool,
+        had_live_index: bool,
     ) {
         if !had_live_db {
             return;
         }
-        let _ = rename_with_retry(backup_path, database_path);
+        if rename_with_retry(backup_path, database_path).is_err() {
+            cleanup_sqlite_files(backup_path);
+            return;
+        }
+        if !had_live_index {
+            return;
+        }
+        if remove_sqlite_sidecar_files(database_path).is_err() {
+            return;
+        }
         if let Ok(restored) = VaultIndex::open(database_path) {
-            self.index = Some(restored);
+            if restored.check_integrity().is_ok() {
+                self.index = Some(restored);
+            }
         }
     }
 }
@@ -1132,6 +1453,11 @@ impl Drop for IndexService {
     fn drop(&mut self) {
         self.read_pool.close_and_drain();
     }
+}
+
+/// Returns true when `error` rejected a symlink, reparse point, FIFO, or non-regular `SQLite` path.
+fn is_unsafe_database_path_error(error: &CoreError) -> bool {
+    matches!(error, CoreError::Io(io_error) if io_error.kind() == ErrorKind::InvalidInput)
 }
 
 #[cfg(test)]
@@ -1258,6 +1584,774 @@ mod tests {
         );
 
         drop(rebuilt_service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn leading_space_or_posix_backslash_nom_file_does_not_brick_index_with_unique_violation() {
+        let vault_root = unique_vault_root("alias-collision");
+        fs::write(
+            vault_root.join("alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write alpha.nom");
+        fs::write(
+            vault_root.join(" alpha.nom"),
+            "NOM 1.0.0\n\nrecord 5bEtA00002 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write leading space nom");
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(vault_root.join("notes")).expect("create notes dir");
+            fs::write(
+                vault_root.join("notes").join("alpha.nom"),
+                "NOM 1.0.0\n\nrecord 6gAmMa0003 2026-12-23T09:00:00Z {\n}\n",
+            )
+            .expect("write notes/alpha.nom");
+            fs::write(
+                vault_root.join("notes\\alpha.nom"),
+                "NOM 1.0.0\n\nrecord 7dElTa0004 2026-12-23T09:00:00Z {\n}\n",
+            )
+            .expect("write posix backslash nom");
+        }
+
+        let registry = CompiledRegistry::empty();
+        let (mut service, outcome) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert_eq!(
+            outcome.health.status,
+            IndexHealthStatus::Current,
+            "aliased on-disk filenames must not brick the SQLite index into Degraded"
+        );
+        assert!(service.has_live_connection());
+        #[cfg(unix)]
+        assert_eq!(service.get_stats().expect("stats").entity_count, 2);
+        #[cfg(not(unix))]
+        assert_eq!(service.get_stats().expect("stats").entity_count, 1);
+
+        // Incremental sync after adding another aliased file must keep existing entities intact.
+        #[cfg(unix)]
+        fs::write(
+            vault_root.join("alpha.nom "),
+            "NOM 1.0.0\n\nrecord 8ePsIl0005 2026-12-23T09:05:00Z {\n}\n",
+        )
+        .expect("write trailing space nom");
+        #[cfg(not(unix))]
+        fs::write(
+            vault_root.join(" alpha.nom"),
+            "NOM 1.0.0\n\nrecord 8ePsIl0005 2026-12-23T09:05:00Z {\n}\n",
+        )
+        .expect("write leading space nom");
+        let synced_stats = service
+            .sync_from_vault_directory(&vault_root, &registry)
+            .expect("incremental sync must succeed despite aliased file");
+        #[cfg(unix)]
+        assert_eq!(synced_stats.entity_count, 2);
+        #[cfg(not(unix))]
+        assert_eq!(synced_stats.entity_count, 1);
+        assert_eq!(
+            service
+                .find_relative_path("4aLpHa0001")
+                .expect("lookup alpha")
+                .map(|path| path.as_str().to_owned()),
+            Some("alpha.nom".to_owned())
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_with_recovery_enters_degraded_without_touching_symlinked_sqlite_or_sidecar() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_vault_root("startup-symlink-sqlite");
+        let vault_root = base.join("vault");
+        let outside_dir = base.join("outside");
+        let metadata_dir = vault_root.join(".stratomicon");
+        fs::create_dir_all(&metadata_dir).expect("create metadata dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Alpha.nom");
+
+        let outside_db = outside_dir.join("external.sqlite3");
+        let database_path = metadata_dir.join(INDEX_FILE_NAME);
+        symlink(&outside_db, &database_path).expect("symlink index.sqlite3");
+
+        let registry = CompiledRegistry::empty();
+        let (service, outcome) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert_eq!(outcome.health.status, IndexHealthStatus::Degraded);
+        assert!(!service.has_live_connection());
+        assert!(
+            !outside_db.exists(),
+            "startup recovery must never follow symlinked index.sqlite3"
+        );
+        drop(service);
+
+        let outside_wal = outside_dir.join("wal-victim.txt");
+        fs::write(&outside_wal, "intact").expect("write wal victim");
+        fs::remove_file(&database_path).expect("remove db symlink");
+        symlink(&outside_wal, metadata_dir.join("index.sqlite3-wal")).expect("symlink wal");
+
+        let (wal_service, wal_outcome) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert_eq!(wal_outcome.health.status, IndexHealthStatus::Degraded);
+        assert!(!wal_service.has_live_connection());
+        assert_eq!(
+            fs::read_to_string(&outside_wal).expect("read wal victim"),
+            "intact",
+            "startup recovery must never overwrite external file via symlinked -wal sidecar"
+        );
+
+        drop(wal_service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_swap_from_degraded_does_not_reopen_unchecked_database_on_disk() {
+        let vault_root = unique_vault_root("degraded-swap-no-reopen");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Alpha.nom");
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+
+        let _ = service.mark_degraded("Simulated prior corruption.".to_owned());
+        assert!(!service.has_live_connection());
+        assert_eq!(service.health_status(), IndexHealthStatus::Degraded);
+
+        let database_path = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
+        let missing_staging = vault_root
+            .join(".stratomicon")
+            .join("rebuild-staging-missing.sqlite3");
+        let _ = service.begin_rebuilding();
+        let swap_result =
+            service.swap_built_staging_index_and_finalize(&database_path, &missing_staging, |_| {
+                Ok(())
+            });
+        assert!(swap_result.is_err());
+        assert!(
+            !service.has_live_connection(),
+            "failed swap from Degraded must never reopen a pre-existing unverified database"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_index_rejects_intermediate_parent_symlinks_for_dirty_prefixes_and_paths() {
+        use std::os::unix::fs::symlink;
+
+        let vault_root = unique_vault_root("repair-symlink-vault");
+        let outside_dir = unique_vault_root("repair-symlink-outside");
+        fs::create_dir_all(outside_dir.join("sub")).expect("create outside sub");
+        fs::write(
+            outside_dir.join("sub/Secret.nom"),
+            "NOM 1.0.0\n\nrecord 4sEcReT001 2026-12-23T09:00:00Z {\n    note n1 2026-12-23T09:00:00Z {\n        body \"TOP_SECRET_EXTERNAL\"\n    }\n}\n",
+        )
+        .expect("write outside secret");
+        symlink(&outside_dir, vault_root.join("link_dir")).expect("symlink link_dir");
+
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert_eq!(service.get_stats().expect("stats").entity_count, 0);
+
+        // Case 1: dirty prefix traversing symlinked parent directory.
+        let prefix_token = service.health_tracker_mut().mark_pending_commit(
+            &crate::index_health::DirtyLedgerScope::FolderPrefix("link_dir/sub".to_owned()),
+        );
+        service.health_tracker_mut().record_commit_index_failure(
+            prefix_token,
+            false,
+            "Simulated Stage 4 busy.".to_owned(),
+        );
+        let prefix_report = service
+            .repair_index(&registry, false, |_| {})
+            .expect("repair prefix");
+        assert_eq!(prefix_report.health.status, IndexHealthStatus::Current);
+        assert_eq!(
+            service.find_relative_path("4sEcReT001").expect("lookup"),
+            None,
+            "repair_index must never index .nom files reachable only via a symlinked prefix ancestor"
+        );
+
+        // Case 2: dirty single path traversing symlinked parent directory.
+        let path_token = service.health_tracker_mut().mark_pending_commit(
+            &crate::index_health::DirtyLedgerScope::SinglePath(
+                "link_dir/sub/Secret.nom".to_owned(),
+            ),
+        );
+        service.health_tracker_mut().record_commit_index_failure(
+            path_token,
+            false,
+            "Simulated Stage 4 busy.".to_owned(),
+        );
+        let path_report = service
+            .repair_index(&registry, false, |_| {})
+            .expect("repair path");
+        assert_eq!(path_report.health.status, IndexHealthStatus::Current);
+        assert_eq!(
+            service.find_relative_path("4sEcReT001").expect("lookup"),
+            None,
+            "repair_index must never index .nom files reachable only via a symlinked parent path"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn failed_on_swapped_restores_backup_and_never_marks_stale_staging_db_current() {
+        let vault_root = unique_vault_root("swap-on-swapped-rollback");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Alpha.nom");
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+
+        let prepared =
+            service.prepare_rebuild(1, 0, None, vault_root.clone(), Arc::new(registry.clone()));
+        let _ = service.begin_rebuilding();
+        let built = prepared.build_staging().expect("build staging");
+
+        let beta_source = "NOM 1.0.0\n\nrecord 5bEtAb0002 2026-12-23T09:01:00Z {\n}\n";
+        fs::write(vault_root.join("Beta.nom"), beta_source).expect("write Beta.nom");
+        let beta_path = RelativeNomPath::parse("Beta.nom").expect("parse Beta.nom");
+        let beta_ast = parse_nom_base_str(beta_source).expect("parse Beta ast");
+        service
+            .upsert_entity(
+                &beta_path,
+                &beta_ast,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:beta",
+            )
+            .expect("upsert Beta");
+        assert_eq!(service.get_stats().expect("stats").entity_count, 2);
+
+        let db_path = built.database_path().to_path_buf();
+        let staging_path = built.staging_path().to_path_buf();
+        let swap_error = service.swap_built_staging_index_and_finalize(
+            &db_path,
+            &staging_path,
+            |_| -> Result<(), CoreError> {
+                Err(CoreError::IndexFailure(Box::new(std::io::Error::other(
+                    "simulated catch-up sync failure",
+                ))))
+            },
+        );
+        assert!(swap_error.is_err());
+
+        if service.has_live_connection() {
+            let _ = service.finish_aborted_rebuild_with_live_index();
+        }
+        assert!(
+            service.health_status() != IndexHealthStatus::Current
+                || service
+                    .find_relative_path("5bEtAb0002")
+                    .expect("lookup Beta")
+                    .is_some(),
+            "must either restore the 2-entity backup or mark index Degraded, never Current with Beta.nom missing"
+        );
+        assert_eq!(
+            service.get_stats().expect("restored stats").entity_count,
+            2,
+            "restored live backup must preserve both Alpha.nom and Beta.nom"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn repair_index_preserves_entities_when_dirty_paths_swap_or_move_and_recreate() {
+        let vault_root = unique_vault_root("repair-swap-drop");
+        let doc_a = "NOM 1.0.0\n\nrecord 4sWaPa0001 2026-12-23T09:00:00Z {\n}\n";
+        let doc_z = "NOM 1.0.0\n\nrecord 5sWaPz0002 2026-12-23T09:00:00Z {\n}\n";
+        fs::write(vault_root.join("a.nom"), doc_a).expect("write a.nom");
+        fs::write(vault_root.join("z.nom"), doc_z).expect("write z.nom");
+
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert_eq!(service.get_stats().expect("stats").entity_count, 2);
+
+        // Swap a.nom <-> z.nom on disk and record both as dirty.
+        fs::write(vault_root.join("a.nom"), doc_z).expect("swap a.nom");
+        fs::write(vault_root.join("z.nom"), doc_a).expect("swap z.nom");
+        let token = service.health_tracker_mut().mark_pending_commit(
+            &crate::index_health::DirtyLedgerScope::PairPaths(
+                "a.nom".to_owned(),
+                "z.nom".to_owned(),
+            ),
+        );
+        service.health_tracker_mut().record_commit_index_failure(
+            token,
+            false,
+            "Simulated Stage 4 busy.".to_owned(),
+        );
+
+        let report = service
+            .repair_index(&registry, false, |_| {})
+            .expect("repair swapped dirty paths");
+        assert_eq!(report.health.status, IndexHealthStatus::Current);
+        assert_eq!(
+            report.stats.entity_count, 2,
+            "swapped dirty paths must preserve both entities"
+        );
+        assert_eq!(
+            service
+                .find_relative_path("5sWaPz0002")
+                .expect("lookup doc_z")
+                .map(|path| path.as_str().to_owned()),
+            Some("a.nom".to_owned())
+        );
+        assert_eq!(
+            service
+                .find_relative_path("4sWaPa0001")
+                .expect("lookup doc_a")
+                .map(|path| path.as_str().to_owned()),
+            Some("z.nom".to_owned())
+        );
+
+        // Move z.nom (doc_a) -> a.nom and write brand-new doc_c at z.nom while dirty.
+        let doc_c = "NOM 1.0.0\n\nrecord 6nEwCc0003 2026-12-23T09:05:00Z {\n}\n";
+        fs::write(vault_root.join("a.nom"), doc_a).expect("move doc_a to a.nom");
+        fs::write(vault_root.join("z.nom"), doc_c).expect("recreate z.nom");
+        let move_token = service.health_tracker_mut().mark_pending_commit(
+            &crate::index_health::DirtyLedgerScope::PairPaths(
+                "a.nom".to_owned(),
+                "z.nom".to_owned(),
+            ),
+        );
+        service.health_tracker_mut().record_commit_index_failure(
+            move_token,
+            false,
+            "Simulated Stage 4 busy.".to_owned(),
+        );
+
+        let move_report = service
+            .repair_index(&registry, false, |_| {})
+            .expect("repair move+recreate");
+        assert_eq!(move_report.health.status, IndexHealthStatus::Current);
+        assert_eq!(move_report.stats.entity_count, 2);
+        assert_eq!(
+            service
+                .find_relative_path("4sWaPa0001")
+                .expect("lookup moved doc_a")
+                .map(|path| path.as_str().to_owned()),
+            Some("a.nom".to_owned())
+        );
+        assert_eq!(
+            service
+                .find_relative_path("6nEwCc0003")
+                .expect("lookup new doc_c")
+                .map(|path| path.as_str().to_owned()),
+            Some("z.nom".to_owned())
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn swap_removes_stale_rollback_journal_so_rebuild_is_not_wiped_or_corrupted() {
+        let vault_root = unique_vault_root("stale-hot-journal");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Alpha.nom");
+        let registry = CompiledRegistry::empty();
+        let (mut service, outcome) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert_eq!(outcome.health.status, IndexHealthStatus::Current);
+        assert_eq!(service.get_stats().expect("stats").entity_count, 1);
+
+        // Produce a genuine SQLite hot rollback journal from an unrelated DELETE-mode DB.
+        let scratch_database = vault_root.join("scratch.sqlite3");
+        let scratch_connection =
+            rusqlite::Connection::open(&scratch_database).expect("open scratch db");
+        scratch_connection
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 PRAGMA synchronous = FULL;
+                 PRAGMA cache_size = 1;
+                 CREATE TABLE seed (id INTEGER PRIMARY KEY, pad BLOB);
+                 BEGIN IMMEDIATE;
+                 INSERT INTO seed (pad) VALUES (zeroblob(16384));",
+            )
+            .expect("spill hot rollback journal");
+        let scratch_journal = vault_root.join("scratch.sqlite3-journal");
+        assert!(scratch_journal.is_file(), "scratch hot journal must exist");
+        fs::copy(
+            &scratch_journal,
+            vault_root
+                .join(".stratomicon")
+                .join("index.sqlite3-journal"),
+        )
+        .expect("plant stale hot journal next to index.sqlite3");
+        drop(scratch_connection);
+        let _ = fs::remove_file(&scratch_database);
+        let _ = fs::remove_file(&scratch_journal);
+
+        // Simulate repair from Degraded (self.index == None), where swap must remove stale -journal.
+        let _ = service.mark_degraded("Simulated prior corruption.".to_owned());
+        let report = service
+            .repair_index(&registry, true, |_| {})
+            .expect("forced rebuild must succeed cleanly");
+        assert_eq!(report.health.status, IndexHealthStatus::Current);
+        assert_eq!(
+            report.stats.entity_count, 1,
+            "stale index.sqlite3-journal must not replay over and wipe the rebuilt index"
+        );
+        assert_eq!(
+            service
+                .find_relative_path("4aLpHa0001")
+                .expect("lookup Alpha")
+                .map(|path| path.as_str().to_owned()),
+            Some("Alpha.nom".to_owned())
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_swap_when_wal_checkpoint_is_blocked_does_not_restore_stale_backup_as_current() {
+        let vault_root = unique_vault_root("uncheckpointed-wal-loss");
+        let alpha_source = "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n";
+        fs::write(vault_root.join("Alpha.nom"), alpha_source).expect("write Alpha.nom");
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+        service.trim_memory().expect("checkpoint Alpha");
+
+        let database_path = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
+        let external_reader = rusqlite::Connection::open_with_flags(
+            &database_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open external reader");
+        external_reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM entities;")
+            .expect("pin WAL read mark");
+
+        // Upsert Beta.nom; frames remain exclusively in index.sqlite3-wal while external_reader is active.
+        let beta_source = "NOM 1.0.0\n\nrecord 5bEtAb0002 2026-12-23T09:01:00Z {\n}\n";
+        fs::write(vault_root.join("Beta.nom"), beta_source).expect("write Beta.nom");
+        let beta_path = RelativeNomPath::parse("Beta.nom").expect("parse Beta.nom");
+        let beta_ast = parse_nom_base_str(beta_source).expect("parse Beta");
+        service
+            .upsert_entity(
+                &beta_path,
+                &beta_ast,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:beta",
+            )
+            .expect("upsert Beta into WAL");
+        assert_eq!(service.get_stats().expect("stats").entity_count, 2);
+
+        // Build a genuine staging database so staging validation passes, then fail in on_swapped.
+        let prepared =
+            service.prepare_rebuild(1, 0, None, vault_root.clone(), Arc::new(registry.clone()));
+        let built = prepared.build_staging().expect("build staging");
+        let staging_path = built.staging_path().to_path_buf();
+
+        let _ = service.begin_rebuilding();
+        let mut reader_holder = Some(external_reader);
+        let swap_result = service.swap_built_staging_index_and_finalize(
+            &database_path,
+            &staging_path,
+            |_| -> Result<(), CoreError> {
+                // External reader finishes right after finalize_for_rename failed and -wal was unlinked.
+                drop(reader_holder.take());
+                Err(CoreError::IndexFailure(Box::new(std::io::Error::other(
+                    "simulated catch-up sync failure",
+                ))))
+            },
+        );
+        assert!(swap_result.is_err());
+        drop(reader_holder);
+        drop(built);
+
+        if service.has_live_connection() {
+            let _ = service.finish_aborted_rebuild_with_live_index();
+        }
+        assert!(
+            !service.has_live_connection(),
+            "failed swap after blocked WAL checkpoint must not reopen uncheckpointed backup (status={:?}, beta={:?})",
+            service.health_status(),
+            service.find_relative_path("5bEtAb0002")
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn swap_rejects_directory_or_outside_staging_path_without_corrupting_live_index() {
+        let vault_root = unique_vault_root("swap-unsafe-staging-cross-os");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Alpha.nom");
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+        let metadata_dir = vault_root.join(".stratomicon");
+        let database_path = metadata_dir.join(INDEX_FILE_NAME);
+
+        // Case 1: directory placed at staging_path must not overwrite live index.sqlite3 or destroy backup.
+        let directory_staging = metadata_dir.join("rebuild-staging-dir.sqlite3");
+        fs::create_dir_all(&directory_staging).expect("create staging dir");
+        let _ = service.begin_rebuilding();
+        let directory_error = service.swap_built_staging_index_and_finalize(
+            &database_path,
+            &directory_staging,
+            |_| Ok(()),
+        );
+        assert!(directory_error.is_err());
+        assert!(
+            database_path.is_file() && service.has_live_connection(),
+            "live index.sqlite3 and live connection must remain intact when staging_path is a directory"
+        );
+        assert_eq!(service.get_stats().expect("stats").entity_count, 1);
+
+        // Case 2: staging_path outside .stratomicon must be rejected before touching live index.
+        let outside_staging = vault_root.join("outside-staging.sqlite3");
+        fs::write(&outside_staging, b"not in metadata dir").expect("write outside staging");
+        let outside_error =
+            service.swap_built_staging_index_and_finalize(&database_path, &outside_staging, |_| {
+                Ok(())
+            });
+        assert!(outside_error.is_err());
+        assert!(
+            database_path.is_file() && service.has_live_connection(),
+            "live index.sqlite3 and live connection must remain intact when staging_path is outside metadata dir"
+        );
+        assert!(
+            outside_staging.is_file(),
+            "rejected outside staging file must not be deleted or moved"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swap_rejects_symlink_or_fifo_staging_path_without_corrupting_live_database() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let vault_root = unique_vault_root("swap-unsafe-staging-unix");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Alpha.nom");
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+        let metadata_dir = vault_root.join(".stratomicon");
+        let database_path = metadata_dir.join(INDEX_FILE_NAME);
+
+        // Case 1: FIFO at staging_path must fail immediately without blocking or closing live index.
+        let fifo_staging = metadata_dir.join("rebuild-staging-fifo.sqlite3");
+        if Command::new("mkfifo")
+            .arg(&fifo_staging)
+            .status()
+            .is_ok_and(|exit| exit.success())
+        {
+            let _ = service.begin_rebuilding();
+            let fifo_error = service.swap_built_staging_index_and_finalize(
+                &database_path,
+                &fifo_staging,
+                |_| Ok(()),
+            );
+            assert!(fifo_error.is_err());
+            assert!(
+                database_path.is_file() && service.has_live_connection(),
+                "FIFO staging_path must be rejected before closing live index"
+            );
+        }
+
+        // Case 2: symlink at staging_path when index.sqlite3 is absent must not install symlink at index.sqlite3.
+        let _ = service.mark_degraded("reset".to_owned());
+        let _ = fs::remove_file(&database_path);
+        let outside_target = vault_root.join("outside.sqlite3");
+        let symlink_staging = metadata_dir.join("rebuild-staging-symlink.sqlite3");
+        symlink(&outside_target, &symlink_staging).expect("create staging symlink");
+        let _ = service.begin_rebuilding();
+        let symlink_error =
+            service.swap_built_staging_index_and_finalize(&database_path, &symlink_staging, |_| {
+                Ok(())
+            });
+        assert!(symlink_error.is_err());
+        assert!(
+            fs::symlink_metadata(&database_path).is_err(),
+            "swap must never move a symlink from staging_path onto index.sqlite3"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn reconcile_folder_relocation_and_targeted_repair_skip_invalid_utf8_nom_files() {
+        let vault_root = unique_vault_root("invalid-utf8-repair");
+        fs::create_dir_all(vault_root.join("notes")).expect("create notes dir");
+        fs::write(vault_root.join("notes/a_corrupt.nom"), [0xFF_u8, 0xFE_u8])
+            .expect("write invalid utf8 nom");
+        fs::write(
+            vault_root.join("notes/z_valid.nom"),
+            "NOM 1.0.0\n\nrecord 4zVaLiD001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write z_valid.nom");
+
+        let registry = CompiledRegistry::empty();
+        let (mut service, outcome) = IndexService::open_with_recovery(&vault_root, &registry);
+        assert_eq!(outcome.health.status, IndexHealthStatus::Current);
+        assert_eq!(service.get_stats().expect("stats").entity_count, 1);
+
+        // Move notes -> archive on disk and reconcile via reconcile_folder_relocation.
+        fs::rename(vault_root.join("notes"), vault_root.join("archive")).expect("rename folder");
+        let source = RelativeFolderPath::parse("notes").expect("source");
+        let target = RelativeFolderPath::parse("archive").expect("target");
+        let reconciled = service
+            .reconcile_folder_relocation(&source, &target, &registry)
+            .expect(
+                "reconcile_folder_relocation must skip invalid UTF-8 sibling instead of aborting Pass 2",
+            );
+        assert_eq!(reconciled, 1);
+        assert_eq!(
+            service
+                .find_relative_path("4zVaLiD001")
+                .expect("lookup z_valid")
+                .map(|path| path.as_str().to_owned()),
+            Some("archive/z_valid.nom".to_owned())
+        );
+
+        // Targeted repair on a dirty invalid-UTF-8 file must complete as SingleFileRepair, not escalate to FullRebuild.
+        let token = service.health_tracker_mut().mark_pending_commit(
+            &crate::index_health::DirtyLedgerScope::SinglePath("archive/a_corrupt.nom".to_owned()),
+        );
+        service.health_tracker_mut().record_commit_index_failure(
+            token,
+            false,
+            "Simulated Stage 4 busy.".to_owned(),
+        );
+        let report = service
+            .repair_index(&registry, false, |_| {})
+            .expect("repair must succeed");
+        assert_eq!(
+            report.action,
+            IndexRepairAction::SingleFileRepair,
+            "dirty invalid-UTF-8 .nom file must be skipped in SingleFileRepair without escalating to FullRebuild"
+        );
+
+        drop(service);
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn repair_index_preserves_canonical_casing_after_case_only_file_and_folder_rename() {
+        let vault_root = unique_vault_root("repair-case-only-rename");
+        fs::write(
+            vault_root.join("Alpha.nom"),
+            "NOM 1.0.0\n\nrecord 4cAsErN001 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Alpha.nom");
+        fs::create_dir_all(vault_root.join("Notes")).expect("create Notes dir");
+        fs::write(
+            vault_root.join("Notes").join("Doc.nom"),
+            "NOM 1.0.0\n\nrecord 5cAsEfL002 2026-12-23T09:00:00Z {\n}\n",
+        )
+        .expect("write Notes/Doc.nom");
+
+        // Runs unconditionally on Windows NTFS and Android/macOS/Linux case-insensitive mounts.
+        #[cfg(not(windows))]
+        if fs::symlink_metadata(vault_root.join("alpha.nom")).is_err() {
+            let _ = fs::remove_dir_all(&vault_root);
+            return;
+        }
+
+        let registry = CompiledRegistry::empty();
+        let (mut service, _) = IndexService::open_with_recovery(&vault_root, &registry);
+
+        // 1. Simulate Stage 3 committed case-only file rename `alpha.nom -> Alpha.nom` + Stage 4 failure.
+        let file_token = service.health_tracker_mut().mark_pending_commit(
+            &crate::index_health::DirtyLedgerScope::PairPaths(
+                "alpha.nom".to_owned(),
+                "Alpha.nom".to_owned(),
+            ),
+        );
+        service.health_tracker_mut().record_commit_index_failure(
+            file_token,
+            false,
+            "Simulated Stage 4 busy.".to_owned(),
+        );
+        let file_report = service
+            .repair_index(&registry, false, |_| {})
+            .expect("repair case-only file rename");
+        assert_eq!(file_report.health.status, IndexHealthStatus::Current);
+        assert_eq!(
+            service
+                .find_relative_path("4cAsErN001")
+                .expect("lookup renamed file")
+                .map(|path| path.as_str().to_owned()),
+            Some("Alpha.nom".to_owned()),
+            "targeted repair must keep Alpha.nom rather than overwriting with stale alpha.nom"
+        );
+        assert_eq!(
+            service
+                .find_entity_id_by_path("Alpha.nom")
+                .expect("lookup Alpha.nom by path"),
+            Some("4cAsErN001".to_owned()),
+            "exact-case lookup must find Alpha.nom after repair"
+        );
+
+        // 2. Simulate Stage 3 committed case-only folder rename `notes -> Notes` + Stage 4 failure.
+        let folder_token = service.health_tracker_mut().mark_pending_commit(
+            &crate::index_health::DirtyLedgerScope::FolderPrefixes(
+                "notes".to_owned(),
+                "Notes".to_owned(),
+            ),
+        );
+        service.health_tracker_mut().record_commit_index_failure(
+            folder_token,
+            false,
+            "Simulated Stage 4 busy.".to_owned(),
+        );
+        let folder_report = service
+            .repair_index(&registry, false, |_| {})
+            .expect("repair case-only folder rename");
+        assert_eq!(folder_report.health.status, IndexHealthStatus::Current);
+        assert_eq!(
+            service
+                .find_relative_path("5cAsEfL002")
+                .expect("lookup renamed folder child")
+                .map(|path| path.as_str().to_owned()),
+            Some("Notes/Doc.nom".to_owned()),
+            "targeted repair must keep Notes/Doc.nom rather than overwriting with stale notes/Doc.nom"
+        );
+        assert_eq!(
+            service
+                .find_entity_id_by_path("Notes/Doc.nom")
+                .expect("lookup Notes/Doc.nom by path"),
+            Some("5cAsEfL002".to_owned()),
+            "exact-case lookup must find Notes/Doc.nom after repair"
+        );
+
+        drop(service);
         let _ = fs::remove_dir_all(&vault_root);
     }
 }

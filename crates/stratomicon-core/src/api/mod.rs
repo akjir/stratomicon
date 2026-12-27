@@ -49,6 +49,7 @@ use crate::sync::credentials::{DefaultSyncCredentialProvider, SyncCredentialProv
 /// registries, or disk services directly.
 pub struct CoreApi {
     active_source: MutationSource,
+    active_sync_run_id: Option<u64>,
     change_groups: ChangeGroupService,
     clock: Arc<dyn SyncClock>,
     config: ConfigService,
@@ -59,6 +60,7 @@ pub struct CoreApi {
     sync_credentials: Arc<dyn SyncCredentialProvider>,
     sync_in_progress: bool,
     sync_last_error: Option<String>,
+    sync_run_seq: u64,
     vault_session: VaultSession,
     workspace: WorkspaceService,
 }
@@ -76,6 +78,7 @@ impl CoreApi {
         let read_handle = CoreReadHandle::new();
         Self {
             active_source: MutationSource::Core,
+            active_sync_run_id: None,
             change_groups: ChangeGroupService::new(),
             clock,
             config: ConfigService::new(),
@@ -87,6 +90,7 @@ impl CoreApi {
             sync_credentials: Arc::new(DefaultSyncCredentialProvider::new()),
             sync_in_progress: false,
             sync_last_error: None,
+            sync_run_seq: 0,
             workspace: WorkspaceService::new(),
         }
     }
@@ -101,6 +105,7 @@ impl CoreApi {
         let read_handle = CoreReadHandle::new();
         Self {
             active_source: MutationSource::Core,
+            active_sync_run_id: None,
             change_groups: ChangeGroupService::new(),
             clock,
             config: ConfigService::new(),
@@ -112,6 +117,7 @@ impl CoreApi {
             sync_credentials: Arc::new(DefaultSyncCredentialProvider::new()),
             sync_in_progress: false,
             sync_last_error: None,
+            sync_run_seq: 0,
             workspace: WorkspaceService::new(),
         }
     }
@@ -182,6 +188,7 @@ impl CoreApi {
         };
         let result = operation(&mut self.vault_session, &mut deps);
         if self.vault_session.vault_epoch() != epoch_before {
+            self.active_sync_run_id = None;
             self.sync_in_progress = false;
             self.sync_last_error = None;
         }
@@ -235,7 +242,8 @@ impl RuntimeStatus {
         let vault_path = session.vault_path().map(|path| path.as_str().to_owned());
         let external_plugins_path = if session.vault_phase() == CoreVaultPhase::Open {
             vault_path.as_deref().map(|path| {
-                format!("{path}/{INTERNAL_METADATA_DIRECTORY}/{EXTERNAL_PLUGINS_SUBDIRECTORY}")
+                let trimmed = path.trim_end_matches('/');
+                format!("{trimmed}/{INTERNAL_METADATA_DIRECTORY}/{EXTERNAL_PLUGINS_SUBDIRECTORY}")
             })
         } else {
             None
@@ -252,5 +260,57 @@ impl RuntimeStatus {
             vault_path,
             vault_state: session.vault_phase(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::VaultPath;
+
+    use super::*;
+
+    #[test]
+    fn runtime_status_normalizes_external_plugins_path_for_windows_drive_root() {
+        let mut session = CoreSession::new(RuntimeMode::LocalVault);
+        let drive_root = VaultPath::parse("C:\\").expect("valid Windows drive root vault path");
+        assert_eq!(drive_root.as_str(), "C:/");
+        session.mark_vault_open(drive_root);
+
+        let status = RuntimeStatus::from_session(&session, 0, None);
+        assert_eq!(status.vault_path.as_deref(), Some("C:/"));
+        assert_eq!(
+            status.external_plugins_path.as_deref(),
+            Some("C:/.stratomicon/plugins"),
+            "Windows drive root must not produce a double-slash external_plugins_path"
+        );
+
+        let slash_drive_root = VaultPath::parse("D:/").expect("valid Windows slash drive root");
+        session.mark_vault_open(slash_drive_root);
+        let slash_status = RuntimeStatus::from_session(&session, 1, None);
+        assert_eq!(
+            slash_status.external_plugins_path.as_deref(),
+            Some("D:/.stratomicon/plugins")
+        );
+
+        let posix_path = VaultPath::parse("/home/alice/vault").expect("valid POSIX vault path");
+        session.mark_vault_open(posix_path);
+        let posix_status = RuntimeStatus::from_session(&session, 2, None);
+        assert_eq!(
+            posix_status.external_plugins_path.as_deref(),
+            Some("/home/alice/vault/.stratomicon/plugins")
+        );
+
+        let unc_path =
+            VaultPath::parse("\\\\fileserver\\share\\vault").expect("valid UNC vault path");
+        session.mark_vault_open(unc_path);
+        let unc_status = RuntimeStatus::from_session(&session, 3, None);
+        assert_eq!(
+            unc_status.external_plugins_path.as_deref(),
+            Some("//fileserver/share/vault/.stratomicon/plugins")
+        );
+
+        session.mark_vault_closed();
+        let closed_status = RuntimeStatus::from_session(&session, 4, None);
+        assert_eq!(closed_status.external_plugins_path, None);
     }
 }

@@ -11,7 +11,7 @@ use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_library::{constant_time_eq_bytes, truncate_utf8, NomUtcTimestamp};
 use stratomicon_plugin::{ActivePluginRuleset, PluginOrigin, PluginPermission};
 use stratomicon_ruleset::{
-    compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin,
+    compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin, MAX_ACTIVE_RULESETS,
 };
 
 use crate::config::{
@@ -26,9 +26,6 @@ const MAX_WASM_LOG_FIELD_COUNT: usize = 24;
 
 /// Maximum UTF-8 byte length retained per WASM log field key before logger sanitization.
 const MAX_WASM_LOG_FIELD_KEY_BYTES: usize = 64;
-
-/// Maximum UTF-8 byte length retained per WASM log field value (mirrors `logging::types::MAX_LOG_FIELD_VALUE_BYTES`).
-const MAX_WASM_LOG_FIELD_VALUE_BYTES: usize = 512;
 
 /// Specifies the exact targeted policy mutation to persist into `device` `config.nom` without
 /// copying `vault_local` overrides or erasing unrelated `device` entries.
@@ -164,12 +161,22 @@ pub(super) fn build_stored_plugin_policies(
     next_policies
 }
 
-/// Decodes and compiles a list of active plugin ruleset files into a [`CompiledRegistry`].
+/// Decodes and compiles a list of active plugin ruleset files into a [`CompiledRegistry`],
+/// rejecting batches exceeding [`MAX_ACTIVE_RULESETS`] before allocating or running Layer 1 parsing.
 pub(super) fn compile_active_ruleset_entries(
     entries: &[ActivePluginRuleset],
 ) -> Result<CompiledRegistry, (&'static str, String)> {
     if entries.is_empty() {
         return Ok(CompiledRegistry::empty());
+    }
+    if entries.len() > MAX_ACTIVE_RULESETS {
+        return Err((
+            "ruleset_compile_error",
+            format!(
+                "Active ruleset count ({}) exceeds MAX_ACTIVE_RULESETS ({MAX_ACTIVE_RULESETS}).",
+                entries.len()
+            ),
+        ));
     }
     let mut parsed_nodes: Vec<FileNode> = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -305,14 +312,14 @@ pub(super) fn record_single_wasm_log_entry(
     logger.record(level, source, event, &fields, message)
 }
 
-/// Converts a JSON value into a bounded single-line string for structured log fields,
-/// summarizing arrays and objects in `O(1)` without unbounded recursive serialization.
+/// Converts a JSON value into a string for structured log fields, summarizing arrays and objects
+/// in `O(1)` while passing full strings to `LogStore` for lookahead secret/URL redaction before clamping.
 fn stringify_json_scalar(value: &JsonValue) -> String {
     match value {
         JsonValue::Null => "null".to_owned(),
         JsonValue::Bool(flag) => flag.to_string(),
         JsonValue::Number(number) => number.to_string(),
-        JsonValue::String(text) => truncate_utf8(text, MAX_WASM_LOG_FIELD_VALUE_BYTES).to_owned(),
+        JsonValue::String(text) => text.clone(),
         JsonValue::Array(items) => format!("[array len={}]", items.len()),
         JsonValue::Object(entries) => format!("{{object keys={}}}", entries.len()),
     }
@@ -380,6 +387,70 @@ mod tests {
         assert!(
             !line.text.contains("field_39="),
             "field iteration must stop at MAX_LOG_FIELD_COUNT: {}",
+            line.text
+        );
+    }
+
+    #[test]
+    fn compile_active_ruleset_entries_rejects_over_max_active_rulesets_before_parsing() {
+        let oversized: Vec<ActivePluginRuleset> = (0..=stratomicon_ruleset::MAX_ACTIVE_RULESETS)
+            .map(|index| ActivePluginRuleset {
+                origin: PluginOrigin::External,
+                path: format!("rules-{index}.nom"),
+                plugin_id: "ext-flood".to_owned(),
+                raw_nom: "not valid nom {".to_owned(),
+            })
+            .collect();
+        let error = compile_active_ruleset_entries(&oversized)
+            .expect_err("over-cap rulesets must fail fast before Layer 1 parsing");
+        assert_eq!(
+            error.0, "ruleset_compile_error",
+            "must fail fast with ruleset_compile_error instead of parsing invalid syntax: {error:?}"
+        );
+        assert!(
+            error.1.contains("MAX_ACTIVE_RULESETS"),
+            "error detail must cite MAX_ACTIVE_RULESETS: {}",
+            error.1
+        );
+    }
+
+    #[test]
+    fn record_single_wasm_log_entry_redacts_secrets_and_url_userinfo_straddling_512_bytes() {
+        let mut logger = LogStore::new();
+        logger.configure_from_settings(true, LogLevel::Debug, true);
+        let secret = "SECRET_WEBDAV_TOKEN_0123456789AB";
+        logger.register_secret(secret);
+
+        let entry = json!({
+            "level": "warn",
+            "event": "wasm.boundary_leak",
+            "fields": {
+                "detail": format!("{}{secret}", "a".repeat(496)),
+                "endpoint": format!("{} https://alice:mysecretpass@dav.example/dav", "b".repeat(492)),
+            }
+        });
+        let source = LogSource::Plugin("demo".to_owned());
+        assert!(record_single_wasm_log_entry(
+            &mut logger,
+            &source,
+            &entry,
+            false
+        ));
+
+        let snapshot = logger.snapshot();
+        let line = snapshot
+            .lines
+            .iter()
+            .find(|row| row.text.contains("wasm.boundary_leak"))
+            .expect("recorded wasm log line");
+        assert!(
+            !line.text.contains("SECRET_WEBDAV_TO"),
+            "registered secret prefix straddling 512-byte boundary leaked unredacted: {}",
+            line.text
+        );
+        assert!(
+            !line.text.contains("myse"),
+            "URL password prefix straddling 512-byte boundary leaked unredacted: {}",
             line.text
         );
     }

@@ -6,7 +6,7 @@
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::response::sse::Event;
@@ -153,9 +153,9 @@ struct SseBridgeCursor {
     latest_vault_epoch: Arc<AtomicU64>,
 }
 
-/// Registers the server's pre-serializing fan-out listener on the managed [`CoreApi`] event bus.
+/// Registers the server's pre-serializing fan-out listener on an already-locked [`CoreApi`].
 pub(crate) fn subscribe_core_event_bus(
-    core: &Arc<Mutex<CoreApi>>,
+    core: &mut CoreApi,
     event_broadcast: &broadcast::Sender<Arc<PreparedSseEvent>>,
     latest_event_sequence: &Arc<AtomicU64>,
     latest_vault_epoch: &Arc<AtomicU64>,
@@ -163,29 +163,21 @@ pub(crate) fn subscribe_core_event_bus(
     let event_sender = event_broadcast.clone();
     let sequence_tracker = Arc::clone(latest_event_sequence);
     let epoch_tracker = Arc::clone(latest_vault_epoch);
-    let subscription_result = core.lock().map(|mut guard| {
-        sequence_tracker.store(guard.current_event_seq(), Ordering::Release);
-        epoch_tracker.store(guard.vault_epoch(), Ordering::Release);
-        guard.subscribe_events(Arc::new(move |envelope| {
-            sequence_tracker.store(envelope.seq, Ordering::Release);
-            epoch_tracker.store(envelope.vault_epoch, Ordering::Release);
-            if event_sender.receiver_count() == 0 {
-                return;
-            }
-            if let Some(prepared) = PreparedSseEvent::from_envelope(envelope.clone()) {
-                let _ = event_sender.send(Arc::new(prepared));
-            }
-        }))
-    });
-
-    match subscription_result {
-        Ok(Ok(subscription_id)) => Some(subscription_id),
-        Ok(Err(error)) => {
-            eprintln!("[warn][transport] Failed to subscribe server to core event bus: {error}");
-            None
+    sequence_tracker.store(core.current_event_seq(), Ordering::Release);
+    epoch_tracker.store(core.vault_epoch(), Ordering::Release);
+    match core.subscribe_events(Arc::new(move |envelope| {
+        sequence_tracker.store(envelope.seq, Ordering::Release);
+        epoch_tracker.store(envelope.vault_epoch, Ordering::Release);
+        if event_sender.receiver_count() == 0 {
+            return;
         }
-        Err(_) => {
-            eprintln!("[warn][transport] Failed to lock core while subscribing to core event bus.");
+        if let Some(prepared) = PreparedSseEvent::from_envelope(envelope.clone()) {
+            let _ = event_sender.send(Arc::new(prepared));
+        }
+    })) {
+        Ok(subscription_id) => Some(subscription_id),
+        Err(error) => {
+            eprintln!("[warn][transport] Failed to subscribe server to core event bus: {error}");
             None
         }
     }

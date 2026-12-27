@@ -380,13 +380,52 @@ fn drain_pending_revocation(revocation_signal: &RevocationSignal) {
     }
 }
 
-/// Acquires `core` once and emits every deduplicated watch event in `events`.
-fn emit_watch_event_batch(core: &Arc<Mutex<CoreApi>>, events: Vec<WatchEmitRecord>) {
-    let Ok(mut guard) = core.lock() else {
-        return;
-    };
-    for record in events {
-        guard.emit_system_fs_changed(record.watch_id, record.path, record.change_kind.to_owned());
+/// Acquires `core` once, reconciles any pending plugin revocation against `core`, filters `events`
+/// against currently active watchers while holding `core`, and emits surviving events.
+fn emit_watch_event_batch(
+    core: &Arc<Mutex<CoreApi>>,
+    events: Vec<WatchEmitRecord>,
+    watches: &Mutex<BTreeMap<String, ActiveWatch>>,
+    revocation_signal: &RevocationSignal,
+) {
+    let mut detached_watches = Vec::new();
+    let mut deferred_revocation = None;
+    {
+        let Ok(mut core_guard) = core.lock() else {
+            return;
+        };
+        if let Some(target) = revocation_signal.take_pending() {
+            if Arc::ptr_eq(&target.core, core) {
+                if let Some(target_registry) = target.registry.upgrade() {
+                    detached_watches.extend(reconcile_watches_under_core_lock(
+                        &core_guard,
+                        &target_registry.watches,
+                    ));
+                }
+            } else {
+                deferred_revocation = Some(target);
+            }
+        }
+        let surviving: Vec<WatchEmitRecord> = watches.lock().map_or_else(
+            |_| Vec::new(),
+            |watch_guard| {
+                events
+                    .into_iter()
+                    .filter(|record| watch_guard.contains_key(&record.watch_id))
+                    .collect()
+            },
+        );
+        for record in surviving {
+            core_guard.emit_system_fs_changed(
+                record.watch_id,
+                record.path,
+                record.change_kind.to_owned(),
+            );
+        }
+    }
+    drop(detached_watches);
+    if let Some(target) = deferred_revocation {
+        reconcile_plugin_watchers(&target.core, &target.registry);
     }
 }
 
@@ -413,10 +452,11 @@ fn enqueue_notify_event(
     }));
 }
 
-/// Filters `batch` against currently active watchers so revoked watches never emit buffered events,
-/// then groups remaining events by `CoreApi` instance and flushes each group under one lock.
+/// Groups `batch` by `CoreApi` instance, then verifies watcher membership and pending revocations
+/// inside each `CoreApi` lock so revoked watchers or closed vaults never emit buffered events.
 fn flush_coalesced_watch_events(
     batch: &mut WatchEventBatch,
+    revocation_signal: &RevocationSignal,
     weak_watches: &Weak<Mutex<BTreeMap<String, ActiveWatch>>>,
 ) {
     let drained = std::mem::take(batch);
@@ -426,17 +466,8 @@ fn flush_coalesced_watch_events(
     let Some(watches) = weak_watches.upgrade() else {
         return;
     };
-    let retained: Vec<(WatchBatchKey, Arc<Mutex<CoreApi>>)> = {
-        let Ok(guard) = watches.lock() else {
-            return;
-        };
-        drained
-            .into_iter()
-            .filter(|((watch_id, _, _), _)| guard.contains_key(watch_id))
-            .collect()
-    };
     let mut grouped: Vec<CoalescedCoreWatchGroup> = Vec::new();
-    for ((watch_id, change_kind, path), core) in retained {
+    for ((watch_id, change_kind, path), core) in drained {
         let record = WatchEmitRecord {
             change_kind,
             path,
@@ -455,7 +486,7 @@ fn flush_coalesced_watch_events(
         }
     }
     for group in grouped {
-        emit_watch_event_batch(&group.core, group.events);
+        emit_watch_event_batch(&group.core, group.events, &watches, revocation_signal);
     }
 }
 
@@ -481,33 +512,47 @@ fn reconcile_plugin_watchers(core: &Arc<Mutex<CoreApi>>, weak_registry: &Weak<Wa
     let Some(registry) = weak_registry.upgrade() else {
         return;
     };
-    let watched_plugin_ids: Vec<String> = {
-        let Ok(watches) = registry.watches.lock() else {
-            return;
-        };
-        let unique: BTreeSet<String> = watches
-            .values()
-            .map(|entry| entry.plugin_id.clone())
-            .collect();
-        unique.into_iter().collect()
-    };
-    if watched_plugin_ids.is_empty() {
+    if !registry.has_active_watches() {
         return;
     }
-    let revoked_plugin_ids: Vec<String> = {
-        let Ok(guard) = core.lock() else {
+    let detached = {
+        let Ok(core_guard) = core.lock() else {
             return;
         };
-        watched_plugin_ids
-            .into_iter()
-            .filter(|plugin_id| {
-                !guard
-                    .approved_host_permissions_for_active(plugin_id)
-                    .is_ok_and(|approved| approved.contains(&PluginPermission::SystemFsRead))
-            })
-            .collect()
+        reconcile_watches_under_core_lock(&core_guard, &registry.watches)
     };
-    registry.unwatch_all_for_plugins(&revoked_plugin_ids);
+    drop(detached);
+}
+
+/// Detaches watchers whose owning plugin is inactive or lacks `system_fs:read` under `core -> watches`.
+fn reconcile_watches_under_core_lock(
+    core_guard: &CoreApi,
+    watches: &Mutex<BTreeMap<String, ActiveWatch>>,
+) -> Vec<ActiveWatch> {
+    let Ok(mut watch_map) = watches.lock() else {
+        return Vec::new();
+    };
+    let mut authorized_by_plugin = BTreeMap::<String, bool>::new();
+    let mut keys_to_remove = Vec::new();
+    for (watch_id, active) in watch_map.iter() {
+        let authorized = *authorized_by_plugin
+            .entry(active.plugin_id.clone())
+            .or_insert_with(|| {
+                core_guard
+                    .approved_host_permissions_for_active(&active.plugin_id)
+                    .is_ok_and(|approved| approved.contains(&PluginPermission::SystemFsRead))
+            });
+        if !authorized {
+            keys_to_remove.push(watch_id.clone());
+        }
+    }
+    let mut detached = Vec::with_capacity(keys_to_remove.len());
+    for key in keys_to_remove {
+        if let Some(removed) = watch_map.remove(&key) {
+            detached.push(removed);
+        }
+    }
+    detached
 }
 
 /// Runs the background watcher coalescer loop until all runtime senders drop.
@@ -524,7 +569,7 @@ fn run_watch_event_coalescer(
                 insert_pending_watch_event(&mut batch, first_event);
                 collect_coalesced_watch_events(receiver, revocation_signal, &mut batch);
                 drain_pending_revocation(revocation_signal);
-                flush_coalesced_watch_events(&mut batch, weak_watches);
+                flush_coalesced_watch_events(&mut batch, revocation_signal, weak_watches);
             }
             WatchWorkerMessage::WakeReconcile => {
                 drain_pending_revocation(revocation_signal);
@@ -655,7 +700,7 @@ mod tests {
         );
 
         let weak_watches = Arc::downgrade(&registry.watches);
-        flush_coalesced_watch_events(&mut batch, &weak_watches);
+        flush_coalesced_watch_events(&mut batch, &registry.revocation_signal, &weak_watches);
 
         let emitted = captured.lock().expect("lock captured").clone();
         assert_eq!(
@@ -720,6 +765,152 @@ mod tests {
             !registry.has_active_watch(&watch_id),
             "coalescer loop must reconcile and drop revoked watcher despite saturated channel"
         );
+        drop(registry);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flush_coalesced_watch_events_does_not_emit_after_unwatch_all_under_core_lock() {
+        let root = unique_temp_dir("unwatch-race");
+        let watched_dir = root.join("watched");
+        fs::create_dir_all(&watched_dir).expect("create watched dir");
+
+        let registry = Arc::new(WatchRegistry::new());
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let _ = core
+            .lock()
+            .expect("lock core")
+            .subscribe_events(Arc::new(move |envelope| {
+                if let CoreEvent::SystemFsChanged {
+                    watch_id,
+                    change_kind,
+                    ..
+                } = &envelope.event
+                {
+                    if let Ok(mut list) = captured_clone.lock() {
+                        list.push((watch_id.clone(), change_kind.clone()));
+                    }
+                }
+            }))
+            .expect("subscribe core events");
+
+        let watch_id = registry
+            .watch_directory(
+                "plugin-revoked",
+                watched_dir.to_str().expect("utf8 path"),
+                Arc::clone(&core),
+            )
+            .expect("register watch");
+
+        let mut batch = BTreeMap::new();
+        batch.insert(
+            (
+                watch_id.clone(),
+                "modified",
+                watched_dir.to_string_lossy().into_owned(),
+            ),
+            Arc::clone(&core),
+        );
+
+        let weak_watches = Arc::downgrade(&registry.watches);
+        let revocation_signal = Arc::clone(&registry.revocation_signal);
+        let core_guard = core.lock().expect("hold core lock");
+        let flush_thread = thread::spawn(move || {
+            flush_coalesced_watch_events(&mut batch, &revocation_signal, &weak_watches);
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        registry.unwatch_all();
+        assert!(
+            !registry.has_active_watch(&watch_id),
+            "unwatch_all must clear watch before core lock releases"
+        );
+        drop(core_guard);
+        flush_thread.join().expect("flush thread joins");
+
+        let emitted = captured.lock().expect("lock captured").clone();
+        assert!(
+            emitted.is_empty(),
+            "buffered watch event must not emit after unwatch_all completed under core lock: {emitted:?}"
+        );
+
+        drop(registry);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flush_coalesced_watch_events_reconciles_pending_revocation_under_core_lock() {
+        let root = unique_temp_dir("revocation-under-core-lock");
+        let watched_dir = root.join("watched");
+        fs::create_dir_all(&watched_dir).expect("create watched dir");
+
+        let registry = Arc::new(WatchRegistry::new());
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let _ = core
+            .lock()
+            .expect("lock core")
+            .subscribe_events(Arc::new(move |envelope| {
+                if let CoreEvent::SystemFsChanged {
+                    watch_id,
+                    change_kind,
+                    ..
+                } = &envelope.event
+                {
+                    if let Ok(mut list) = captured_clone.lock() {
+                        list.push((watch_id.clone(), change_kind.clone()));
+                    }
+                }
+            }))
+            .expect("subscribe core events");
+
+        let watch_id = registry
+            .watch_directory(
+                "plugin-revoked",
+                watched_dir.to_str().expect("utf8 path"),
+                Arc::clone(&core),
+            )
+            .expect("register watch");
+
+        let mut batch = BTreeMap::new();
+        batch.insert(
+            (
+                watch_id.clone(),
+                "modified",
+                watched_dir.to_string_lossy().into_owned(),
+            ),
+            Arc::clone(&core),
+        );
+
+        let weak_watches = Arc::downgrade(&registry.watches);
+        let revocation_signal = Arc::clone(&registry.revocation_signal);
+        let core_guard = core.lock().expect("hold core lock");
+        let flush_thread = thread::spawn(move || {
+            flush_coalesced_watch_events(&mut batch, &revocation_signal, &weak_watches);
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        registry
+            .revocation_signal
+            .mark_pending(Arc::clone(&core), Arc::downgrade(&registry));
+        drop(core_guard);
+        flush_thread.join().expect("flush thread joins");
+
+        assert!(
+            !registry.has_active_watch(&watch_id),
+            "pending revocation signal must detach unauthorized watcher under core lock"
+        );
+        let emitted = captured.lock().expect("lock captured").clone();
+        assert!(
+            emitted.is_empty(),
+            "revoked plugin must never emit buffered watch events after PluginsChanged: {emitted:?}"
+        );
+
         drop(registry);
         let _ = fs::remove_dir_all(&root);
     }

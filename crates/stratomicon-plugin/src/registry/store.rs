@@ -19,6 +19,7 @@ use crate::registry::dispatch;
 use crate::registry::types::{
     ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport, PluginDescriptor,
     PreparedWasmInvocation, RegisteredPlugin, ResolvedPluginAsset, StagedExternalPlugins,
+    MAX_REGISTERED_PLUGINS,
 };
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
@@ -61,12 +62,11 @@ impl PluginRegistry {
         dispatch::active_file_handler_extensions(&self.plugins, &self.policy)
     }
 
-    /// Atomically replaces all [`PluginOrigin::External`] entries with previously staged winners.
+    /// Atomically replaces all [`PluginOrigin::External`] entries with previously staged winners,
+    /// failing closed without mutating the registry if any staged entry violates origin isolation,
+    /// collides with retained or excluded Core plugins, or exceeds [`MAX_REGISTERED_PLUGINS`].
     pub fn apply_staged_external_plugins(&mut self, staged: StagedExternalPlugins) {
-        self.clear_origin(PluginOrigin::External);
-        for entry in staged.entries {
-            self.plugins.insert(entry.manifest.id.clone(), entry);
-        }
+        let _ = self.try_apply_staged_external_plugins(staged);
     }
 
     /// Returns all declared and currently approved desktop host permissions for `plugin_id`.
@@ -240,7 +240,8 @@ impl PluginRegistry {
     /// plugin skipped by active startup exclusions (such as bare App Shell skeleton mode).
     #[must_use]
     pub fn is_known_core_plugin(&self, plugin_id: &str) -> bool {
-        self.is_core_plugin(plugin_id) || self.excluded_core_ids.contains(plugin_id)
+        self.is_core_plugin(plugin_id)
+            || (!self.plugins.contains_key(plugin_id) && self.excluded_core_ids.contains(plugin_id))
     }
 
     /// Returns true when `plugin_id` is registered and currently active under policy.
@@ -281,7 +282,7 @@ impl PluginRegistry {
     ) -> Result<usize, PluginError> {
         discovery::load_plugins_from_dir(
             &mut self.plugins,
-            Some(&mut self.excluded_core_ids),
+            &mut self.excluded_core_ids,
             directory,
             PluginOrigin::Core,
             excluded_ids,
@@ -319,14 +320,12 @@ impl PluginRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when a manifest or archive fails parsing, security validation, or registration.
+    /// Returns [`PluginError`] when scanning the directory fails with an I/O error or when a
+    /// manifest or archive fails parsing, security validation, or registration.
     pub fn load_external_plugins_dir(&mut self, directory: &Path) -> Result<usize, PluginError> {
-        if !directory.exists() {
-            return Ok(0);
-        }
         discovery::load_plugins_from_dir(
             &mut self.plugins,
-            None,
+            &mut self.excluded_core_ids,
             directory,
             PluginOrigin::External,
             &[],
@@ -345,7 +344,11 @@ impl PluginRegistry {
         &mut self,
         directory: &Path,
     ) -> Result<ExternalPluginLoadReport, PluginError> {
-        discovery::load_external_plugins_dir_resilient(&mut self.plugins, directory)
+        discovery::load_external_plugins_dir_resilient(
+            &mut self.plugins,
+            &self.excluded_core_ids,
+            directory,
+        )
     }
 
     /// Returns all currently active plugins declaring a file handler for `extension`, sorted in
@@ -430,7 +433,11 @@ impl PluginRegistry {
         &self,
         directory: &Path,
     ) -> Result<StagedExternalPlugins, PluginError> {
-        discovery::prepare_external_plugins_reload(&self.plugins, directory)
+        discovery::prepare_external_plugins_reload(
+            &self.plugins,
+            &self.excluded_core_ids,
+            directory,
+        )
     }
 
     /// Reads all `STRAT-RULESET 0.5.0` `.nom` files declared by active [`PluginOrigin::Core`] plugins.
@@ -569,11 +576,60 @@ impl PluginRegistry {
     ) -> Result<(), PluginError> {
         discovery::register_plugin(
             &mut self.plugins,
+            &self.excluded_core_ids,
             manifest,
             origin,
             root_directory,
             inline_wasm_bytes,
         )
+    }
+
+    /// Atomically stages Core plugins from `directory` (skipping `excluded_ids`) and replaces all
+    /// existing [`PluginOrigin::Core`] entries only when discovery, validation, and hashing succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] without mutating existing registered Core plugins when loading fails.
+    pub fn replace_core_plugins_dir_excluding(
+        &mut self,
+        directory: &Path,
+        excluded_ids: &[&str],
+    ) -> Result<usize, PluginError> {
+        let staged =
+            discovery::prepare_core_plugins_reload(&self.plugins, directory, excluded_ids)?;
+        let loaded_count = staged.entries.len();
+        self.clear_origin(PluginOrigin::Core);
+        self.excluded_core_ids = staged.excluded_core_ids;
+        for (plugin_id, registered) in staged.entries {
+            self.plugins.insert(plugin_id, registered);
+        }
+        Ok(loaded_count)
+    }
+
+    /// Atomically stages whitelist-verified Core plugins from `directory` and replaces all
+    /// existing [`PluginOrigin::Core`] entries only when scanning, verification, and bounds succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] without mutating existing registered Core plugins when loading fails.
+    pub fn replace_core_plugins_dir_verified(
+        &mut self,
+        directory: &Path,
+        whitelist: &CorePluginWhitelist,
+        excluded_ids: &[&str],
+    ) -> Result<CorePluginLoadReport, PluginError> {
+        let (report, staged) = discovery::prepare_core_plugins_reload_verified(
+            &self.plugins,
+            directory,
+            whitelist,
+            excluded_ids,
+        )?;
+        self.clear_origin(PluginOrigin::Core);
+        self.excluded_core_ids = staged.excluded_core_ids;
+        for (plugin_id, registered) in staged.entries {
+            self.plugins.insert(plugin_id, registered);
+        }
+        Ok(report)
     }
 
     /// Verifies that `plugin_id` is registered and currently active.
@@ -779,6 +835,56 @@ impl PluginRegistry {
     #[must_use]
     pub fn sync_rules_for(&self, relative_path: &str) -> ResolvedSyncRules {
         dispatch::sync_rules_for(&self.plugins, &self.policy, relative_path)
+    }
+
+    /// Re-verifies staged external entries against the current registry state and atomically
+    /// replaces all [`PluginOrigin::External`] entries only when every invariant holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::OriginMismatch`] if a staged entry is not external or uses Core-only
+    /// features, [`PluginError::DuplicatePluginId`] if a staged entry duplicates another staged
+    /// entry or collides with a retained or excluded Core plugin, or
+    /// [`PluginError::RegistryLimitExceeded`] when retained Core plus staged external entries
+    /// exceed [`MAX_REGISTERED_PLUGINS`].
+    pub fn try_apply_staged_external_plugins(
+        &mut self,
+        staged: StagedExternalPlugins,
+    ) -> Result<(), PluginError> {
+        let mut seen_ids = BTreeSet::new();
+        for entry in &staged.entries {
+            if entry.origin != PluginOrigin::External
+                || entry.manifest.origin != PluginOrigin::External
+                || entry.manifest.uses_core_only_features()
+            {
+                return Err(PluginError::OriginMismatch);
+            }
+            if !seen_ids.insert(entry.manifest.id.as_str())
+                || self.excluded_core_ids.contains(&entry.manifest.id)
+                || self
+                    .plugins
+                    .get(&entry.manifest.id)
+                    .is_some_and(|existing| existing.origin != PluginOrigin::External)
+            {
+                return Err(PluginError::DuplicatePluginId);
+            }
+        }
+        let retained_non_external_count = self
+            .plugins
+            .values()
+            .filter(|entry| entry.origin != PluginOrigin::External)
+            .count();
+        if retained_non_external_count.saturating_add(staged.entries.len()) > MAX_REGISTERED_PLUGINS
+        {
+            return Err(PluginError::RegistryLimitExceeded {
+                max_plugins: MAX_REGISTERED_PLUGINS,
+            });
+        }
+        self.clear_origin(PluginOrigin::External);
+        for entry in staged.entries {
+            self.plugins.insert(entry.manifest.id.clone(), entry);
+        }
+        Ok(())
     }
 
     /// Verifies without cloning that `plugin_id` remains active, permitted to execute `command`,

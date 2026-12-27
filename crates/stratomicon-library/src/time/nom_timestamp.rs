@@ -36,9 +36,13 @@ pub struct NomUtcTimestamp {
 }
 
 impl NomUtcTimestamp {
-    /// Computes `max(now, previous + 1 second)` per `NOM-SYNC-005`, returning `None` on overflow.
+    /// Computes `max(now, previous + 1 second)` per `NOM-SYNC-004` and `NOM-SYNC-005`, returning
+    /// `None` when either timestamp is invalid or advancement overflows `9999-12-31T23:59:59Z`.
     #[must_use]
     pub fn advance_for_mutation(previous: Self, now: Self) -> Option<Self> {
+        if !previous.is_valid() || !now.is_valid() {
+            return None;
+        }
         let bumped = previous.advance_one_second()?;
         if now >= bumped {
             Some(now)
@@ -47,9 +51,13 @@ impl NomUtcTimestamp {
         }
     }
 
-    /// Advances this timestamp by exactly one uniform UTC second (`NOM-SYNC-004`), returning `None` on overflow.
+    /// Advances this timestamp by exactly one uniform UTC second (`NOM-SYNC-004`), returning
+    /// `None` when `self` is invalid or advancement overflows `9999-12-31T23:59:59Z`.
     #[must_use]
     pub fn advance_one_second(self) -> Option<Self> {
+        if !self.is_valid() {
+            return None;
+        }
         let next = self.to_utc_seconds().checked_add(1)?;
         Self::from_utc_seconds(next)
     }
@@ -377,5 +385,74 @@ mod tests {
         let preserved = NomUtcTimestamp::from_utc_timestamp_clamped(in_range_leap);
         assert!(preserved.is_valid());
         assert_eq!(preserved.format_rfc3339_utc(), "2024-02-29T23:59:59Z");
+    }
+
+    #[test]
+    fn advance_rejects_invalid_nom_timestamps_per_nom_sync_004() {
+        let valid = NomUtcTimestamp::parse_strict("2026-01-01T00:00:00Z").expect("valid");
+        let invalid_leap = NomUtcTimestamp {
+            day: 29,
+            hour: 0,
+            minute: 0,
+            month: 2,
+            second: 0,
+            year: 2026,
+        };
+        let invalid_year_high = NomUtcTimestamp {
+            day: 1,
+            hour: 0,
+            minute: 0,
+            month: 1,
+            second: 0,
+            year: 10_000,
+        };
+        let invalid_year_zero = NomUtcTimestamp {
+            day: 31,
+            hour: 23,
+            minute: 59,
+            month: 12,
+            second: 59,
+            year: 0,
+        };
+        let invalid_february_30 = NomUtcTimestamp {
+            day: 30,
+            hour: 0,
+            minute: 0,
+            month: 2,
+            second: 0,
+            year: 2026,
+        };
+        let invalid_second = NomUtcTimestamp {
+            day: 1,
+            hour: 0,
+            minute: 0,
+            month: 1,
+            second: 60,
+            year: 2026,
+        };
+
+        for invalid in [
+            invalid_leap,
+            invalid_year_high,
+            invalid_year_zero,
+            invalid_february_30,
+            invalid_second,
+        ] {
+            assert_eq!(
+                NomUtcTimestamp::advance_for_mutation(valid, invalid),
+                None,
+                "advance_for_mutation must reject invalid now `{invalid:?}`"
+            );
+            assert_eq!(
+                NomUtcTimestamp::advance_for_mutation(invalid, valid),
+                None,
+                "advance_for_mutation must reject invalid previous `{invalid:?}`"
+            );
+            assert_eq!(
+                invalid.advance_one_second(),
+                None,
+                "advance_one_second must reject invalid timestamp `{invalid:?}`"
+            );
+        }
     }
 }

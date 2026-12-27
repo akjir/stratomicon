@@ -16,7 +16,8 @@ use crate::manifest::blocks::args::{self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SE
 use crate::manifest::paths;
 use crate::manifest::types::{
     ConfigSectionSpec, ConfigTierPolicy, RulesetDeclSpec, VaultSeedSpec, ViewDeclSpec,
-    WasmDependencyMode, WasmSpec, MAX_MANIFEST_DESCRIPTION_SCALARS,
+    WasmDependencyMode, WasmSpec, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_WASM_COMMANDS,
+    MAX_MANIFEST_WASM_HOOKS,
 };
 use crate::manifest::validate;
 use crate::sync_contract::{
@@ -378,6 +379,11 @@ fn apply_wasm_field(
 /// Parses a `commands` `BareWord` list inside `wasm`, rejecting invalid or duplicate names.
 fn parse_wasm_commands_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
     let line = field.location().line;
+    if field.arguments.len() > MAX_MANIFEST_WASM_COMMANDS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_WASM_COMMANDS,
+        });
+    }
     let mut parsed = Vec::with_capacity(field.arguments.len());
     let mut seen = HashSet::with_capacity(field.arguments.len());
     for token in &field.arguments {
@@ -398,6 +404,11 @@ fn parse_wasm_commands_field(field: &FieldNode) -> Result<Vec<String>, PluginErr
 /// Parses a `hooks` `BareWord` list inside `wasm`, rejecting unknown or duplicate hook kinds.
 fn parse_wasm_hooks_field(field: &FieldNode) -> Result<Vec<SyncHookKind>, PluginError> {
     let line = field.location().line;
+    if field.arguments.len() > MAX_MANIFEST_WASM_HOOKS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_WASM_HOOKS,
+        });
+    }
     let mut parsed = Vec::with_capacity(field.arguments.len());
     let mut seen_mask: u8 = 0;
     for token in &field.arguments {

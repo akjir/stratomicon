@@ -4,6 +4,7 @@
 //! Thin [`CoreApi`] facade delegating `.nom` entity, folder, and index operations to
 //! [`DocumentService`], [`QueryService`], and [`crate::services::VaultSession`].
 
+use stratomicon_library::{is_valid_entity_id, sanitize_single_line_label};
 use stratomicon_plugin::{DeclarativeViewSpec, PluginPermission};
 
 use crate::api::CoreApi;
@@ -21,6 +22,9 @@ use crate::query_engine::{
     compile_declarative_view_query, DeclarativeViewQueryOverrides, QueryResult, VaultQuery,
 };
 use crate::revision::Revision;
+use crate::services::change_group::{
+    MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES, MAX_CHANGE_GROUP_ENTRY_MESSAGE_BYTES,
+};
 use crate::services::{DocumentService, EventLogSink, QueryService, RecordedChangeGroupStep};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
 use crate::storage::index::{
@@ -180,6 +184,25 @@ impl CoreApi {
     pub fn fail_index_rebuild(&mut self, vault_epoch: u64, error: &CoreError) {
         self.vault_session.fail_index_rebuild(
             vault_epoch,
+            error,
+            &mut self.events,
+            &mut self.logging,
+            self.active_source,
+        );
+    }
+
+    /// Marks the active vault index [`crate::IndexHealthStatus::Degraded`] when the off-lock
+    /// staging rebuild identified by `(vault_epoch, rebuild_id)` fails and no peer rebuild
+    /// remains in flight or has already committed.
+    pub fn fail_index_rebuild_for_token(
+        &mut self,
+        vault_epoch: u64,
+        rebuild_id: Option<u64>,
+        error: &CoreError,
+    ) {
+        self.vault_session.fail_index_rebuild_for_token(
+            vault_epoch,
+            rebuild_id,
             error,
             &mut self.events,
             &mut self.logging,
@@ -427,10 +450,11 @@ impl CoreApi {
     pub fn rebuild_index(&mut self) -> Result<IndexStats, CoreError> {
         let prepared = self.begin_index_rebuild()?;
         let vault_epoch = prepared.vault_epoch();
+        let rebuild_id = prepared.rebuild_id();
         let built = match prepared.build_staging() {
             Ok(built) => built,
             Err(error) => {
-                self.fail_index_rebuild(vault_epoch, &error);
+                self.fail_index_rebuild_for_token(vault_epoch, rebuild_id, &error);
                 return Err(error);
             }
         };
@@ -588,6 +612,7 @@ impl CoreApi {
                             operation: "save_entity".to_owned(),
                             outcome,
                             relative_path: Some(detail.relative_path.clone()),
+                            track_affected_entity: true,
                         },
                     );
                 }
@@ -731,6 +756,16 @@ impl CoreApi {
         )
     }
 
+    /// Lists all indexed `.nom` entities up to `MAX_VAULT_FILES` without applying the search cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open or the index query fails.
+    pub(crate) fn list_all_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
+        let open_vault = self.vault_session.open_vault_ref()?;
+        QueryService::new(open_vault).list_all_entities()
+    }
+
     /// Shared orchestrator executing any fine-grained entity patch through `MutationCoordinator`
     /// with change-group pre-validation, dry-run enforcement, and audit recording.
     fn execute_entity_patch(
@@ -808,6 +843,7 @@ impl CoreApi {
                             operation: mutation.operation.clone(),
                             outcome,
                             relative_path: Some(mutation.relative_path.clone()),
+                            track_affected_entity: true,
                         },
                     );
                 }
@@ -844,20 +880,34 @@ impl CoreApi {
             } => (current_revision.clone(), Some(target.clone())),
             _ => (None, None),
         };
+        let entity_id_is_valid = is_valid_entity_id(context.entity_id);
+        let sanitized_entity_id = if entity_id_is_valid {
+            context.entity_id.to_owned()
+        } else {
+            sanitize_single_line_label(context.entity_id, MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES)
+        };
         self.record_group_step(
             change_group_id,
             RecordedChangeGroupStep {
                 after_revision: None,
                 before_revision: context.before_revision.map(str::to_owned),
-                block_id: context.block_id.map(str::to_owned),
+                block_id: context.block_id.map(|raw| {
+                    sanitize_single_line_label(raw, MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES)
+                }),
                 conflict_current_revision,
-                entity_id: context.entity_id.to_owned(),
+                entity_id: sanitized_entity_id,
                 error_code: Some(error.code().to_owned()),
-                error_message: Some(error.to_string()),
-                field_name: context.field_name.map(str::to_owned),
+                error_message: Some(sanitize_single_line_label(
+                    &error.to_string(),
+                    MAX_CHANGE_GROUP_ENTRY_MESSAGE_BYTES,
+                )),
+                field_name: context.field_name.map(|raw| {
+                    sanitize_single_line_label(raw, MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES)
+                }),
                 operation: context.operation.to_owned(),
                 outcome: ChangeGroupStepOutcome::Failed,
                 relative_path,
+                track_affected_entity: entity_id_is_valid,
             },
         );
     }

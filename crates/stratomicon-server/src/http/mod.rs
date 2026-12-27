@@ -17,20 +17,21 @@ mod sync;
 mod vaults;
 mod workspace_state;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::header::{HeaderName, HeaderValue, CACHE_CONTROL};
-use axum::http::{HeaderMap, Uri};
+use axum::http::header::{HeaderName, HeaderValue, ALLOW, CACHE_CONTROL};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware as axum_middleware;
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get};
 use axum::{Json, Router};
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::error::ServerError;
@@ -54,7 +55,9 @@ const SSE_BUFFERING_HEADER: HeaderName = HeaderName::from_static("x-accel-buffer
 
 /// Handle controlling a running background `axum` HTTP/MCP server task (for embedded desktop mode).
 pub struct RunningServerHandle {
+    generation: u64,
     join_handle: Option<JoinHandle<()>>,
+    listener_shutdown_sender: watch::Sender<bool>,
     local_address: SocketAddr,
     shutdown_sender: Option<oneshot::Sender<()>>,
     state: ServerState,
@@ -78,7 +81,7 @@ impl RunningServerHandle {
     /// Signals graceful shutdown (cancelling live SSE streams and in-flight MCP body reads) and
     /// awaits server termination with a bounded grace period so the TCP port is released promptly.
     pub async fn stop(mut self) {
-        self.state.signal_shutdown();
+        let _ = self.listener_shutdown_sender.send_replace(true);
         if let Some(sender) = self.shutdown_sender.take() {
             let _ = sender.send(());
         }
@@ -89,15 +92,16 @@ impl RunningServerHandle {
             {
                 handle.abort();
                 let _ = handle.await;
-                self.state.set_listen_address(None);
             }
         }
+        self.state
+            .clear_listen_address_for_generation(self.generation);
     }
 }
 
 impl Drop for RunningServerHandle {
     fn drop(&mut self) {
-        self.state.signal_shutdown();
+        let _ = self.listener_shutdown_sender.send_replace(true);
         if let Some(sender) = self.shutdown_sender.take() {
             let _ = sender.send(());
         }
@@ -131,12 +135,9 @@ pub fn build_router(state: ServerState) -> Router {
         .merge(plugins::router())
         .merge(sync::router())
         .merge(workspace_state::router())
-        .route(
-            "/mcp",
-            post(mcp_http::handle_mcp_post).fallback(mcp_http::handle_mcp_method_not_allowed),
-        )
-        .route("/", get(handle_static_index))
-        .fallback(get(handle_static_asset).fallback(handle_not_found))
+        .merge(mcp_http::router())
+        .route("/", any(handle_root_route))
+        .fallback(handle_fallback_route)
         .layer(DefaultBodyLimit::disable())
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
@@ -149,28 +150,29 @@ pub fn build_router(state: ServerState) -> Router {
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] if binding or serving fails.
+/// Returns [`ServerError`] if `bind_address` is non-loopback or binding or serving fails.
 pub async fn run_http_server(
     bind_address: SocketAddr,
     state: ServerState,
 ) -> Result<(), ServerError> {
-    state.reset_shutdown();
+    ensure_loopback_bind_address(bind_address)?;
     let listener = TcpListener::bind(bind_address).await?;
     let local_address = listener.local_addr()?;
-    state.set_listen_address(Some(local_address));
+    let generation = state.register_listener(local_address);
+    let (listener_shutdown_sender, _) = watch::channel(false);
     eprintln!(
         "[info][transport] Stratomicon HTTP and MCP server listening on http://{local_address}"
     );
-    let router = build_router(state.clone());
-    let shutdown_state = state.clone();
+    let router = build_router(state.with_listener_shutdown(listener_shutdown_sender.clone()));
+    let signal_shutdown_sender = listener_shutdown_sender.clone();
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            shutdown_state.signal_shutdown();
+            let _ = signal_shutdown_sender.send_replace(true);
         })
         .await;
-    state.signal_shutdown();
-    state.set_listen_address(None);
+    let _ = listener_shutdown_sender.send_replace(true);
+    state.clear_listen_address_for_generation(generation);
     serve_result?;
     Ok(())
 }
@@ -179,37 +181,57 @@ pub async fn run_http_server(
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] if binding the requested local socket address fails.
+/// Returns [`ServerError`] if `bind_address` is non-loopback or binding the socket fails.
 pub async fn spawn_http_server(
     bind_address: SocketAddr,
     state: ServerState,
 ) -> Result<RunningServerHandle, ServerError> {
-    state.reset_shutdown();
+    ensure_loopback_bind_address(bind_address)?;
     let listener = TcpListener::bind(bind_address).await?;
     let local_address = listener.local_addr()?;
-    state.set_listen_address(Some(local_address));
-    let router = build_router(state.clone());
+    let generation = state.register_listener(local_address);
+    let (listener_shutdown_sender, _) = watch::channel(false);
+    let router = build_router(state.with_listener_shutdown(listener_shutdown_sender.clone()));
     let (shutdown_sender, shutdown_receiver) = oneshot::channel::<()>();
     let handle_state = state.clone();
-    let shutdown_state = state.clone();
+    let handle_listener_shutdown = listener_shutdown_sender.clone();
+    let task_signal_shutdown = listener_shutdown_sender.clone();
 
     let join_handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_receiver.await;
-                shutdown_state.signal_shutdown();
+                let _ = task_signal_shutdown.send_replace(true);
             })
             .await;
-        state.signal_shutdown();
-        state.set_listen_address(None);
+        let _ = listener_shutdown_sender.send_replace(true);
+        state.clear_listen_address_for_generation(generation);
     });
 
     Ok(RunningServerHandle {
+        generation,
         join_handle: Some(join_handle),
+        listener_shutdown_sender: handle_listener_shutdown,
         local_address,
         shutdown_sender: Some(shutdown_sender),
         state: handle_state,
     })
+}
+
+/// Enforces that `bind_address` targets canonical local loopback (`127.0.0.1` or unscoped `[::1]`).
+fn ensure_loopback_bind_address(bind_address: SocketAddr) -> Result<(), ServerError> {
+    let is_loopback = match bind_address {
+        SocketAddr::V4(v4) => *v4.ip() == Ipv4Addr::LOCALHOST,
+        SocketAddr::V6(v6) => *v6.ip() == Ipv6Addr::LOCALHOST && v6.scope_id() == 0,
+    };
+    if is_loopback {
+        Ok(())
+    } else {
+        Err(ServerError::BadRequest {
+            code: "invalid_bind_address",
+            message: "Bind address must be a loopback IP address.",
+        })
+    }
 }
 
 /// Handles `GET /api/events` as a bounded Server-Sent Events stream with optional replay.
@@ -232,6 +254,37 @@ async fn handle_events_sse(
     Ok(response)
 }
 
+/// Handles fallback routes: serves static frontend assets for `GET`/`HEAD` when configured,
+/// and returns a JSON `404 Not Found` envelope without spurious `Allow` headers otherwise.
+async fn handle_fallback_route(
+    State(state): State<ServerState>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return ServerError::StaticAssetNotFound.into_response();
+    }
+    let Some(canonical_root) = state.canonical_frontend_dir() else {
+        return strip_body_if_head(&method, ServerError::StaticAssetNotFound.into_response());
+    };
+    let raw_path = uri.path().trim_start_matches('/').to_owned();
+    if raw_path.starts_with("api/") || raw_path == "api" || raw_path == "mcp" {
+        return strip_body_if_head(&method, ServerError::StaticAssetNotFound.into_response());
+    }
+    let is_head = method == Method::HEAD;
+    match run_blocking(move || {
+        security::resolve_contained_static_file_from_canonical(&canonical_root, &raw_path)
+    })
+    .await
+    {
+        Ok((bytes, content_type)) => {
+            binary::build_binary_response(&headers, bytes, content_type, is_head)
+        }
+        Err(error) => strip_body_if_head(&method, error.into_response()),
+    }
+}
+
 /// Handles `GET /health` using a single core lock read.
 async fn handle_health(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let runtime = run_blocking(move || state.get_runtime_status()).await?;
@@ -247,44 +300,34 @@ async fn handle_health(State(state): State<ServerState>) -> Result<Response, Ser
     .into_response())
 }
 
-/// Handles unmatched non-`GET`/`HEAD` routes with a JSON `404 Not Found` envelope.
-async fn handle_not_found() -> ServerError {
-    ServerError::StaticAssetNotFound
-}
-
-/// Handles fallback `GET`/`HEAD /{*path}` for optional local static frontend debugging.
-async fn handle_static_asset(
+/// Handles `/` by serving `index.html` for `GET`/`HEAD`, returning `405` (`Allow: GET, HEAD`)
+/// for other methods when `--frontend-dir` is configured, or JSON `404` when unconfigured.
+async fn handle_root_route(
     State(state): State<ServerState>,
+    method: Method,
     headers: HeaderMap,
-    uri: Uri,
-) -> Result<Response, ServerError> {
+) -> Response {
     let Some(canonical_root) = state.canonical_frontend_dir() else {
-        return Err(ServerError::StaticAssetNotFound);
+        return strip_body_if_head(&method, ServerError::StaticAssetNotFound.into_response());
     };
-    let raw_path = uri.path().trim_start_matches('/').to_owned();
-    if raw_path.starts_with("api/") || raw_path == "api" || raw_path == "mcp" {
-        return Err(ServerError::StaticAssetNotFound);
+    if !matches!(method, Method::GET | Method::HEAD) {
+        let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        response
+            .headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return response;
     }
-    let (bytes, content_type) = run_blocking(move || {
-        security::resolve_contained_static_file_from_canonical(&canonical_root, &raw_path)
-    })
-    .await?;
-    Ok(binary::build_binary_response(&headers, bytes, content_type))
-}
-
-/// Handles `GET /` by serving `index.html` when static frontend debugging is configured.
-async fn handle_static_index(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-) -> Result<Response, ServerError> {
-    let Some(canonical_root) = state.canonical_frontend_dir() else {
-        return Err(ServerError::StaticAssetNotFound);
-    };
-    let (bytes, content_type) = run_blocking(move || {
+    let is_head = method == Method::HEAD;
+    match run_blocking(move || {
         security::resolve_contained_static_file_from_canonical(&canonical_root, "index.html")
     })
-    .await?;
-    Ok(binary::build_binary_response(&headers, bytes, content_type))
+    .await
+    {
+        Ok((bytes, content_type)) => {
+            binary::build_binary_response(&headers, bytes, content_type, is_head)
+        }
+        Err(error) => strip_body_if_head(&method, error.into_response()),
+    }
 }
 
 /// Parses an optional SSE replay sequence number from `Last-Event-ID` or `?since=<u64>`.
@@ -314,4 +357,13 @@ fn parse_sse_since_sequence(headers: &HeaderMap, raw_query: Option<&str>) -> Opt
 /// Resolves when the process receives Ctrl+C to support graceful HTTP server shutdown.
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Strips the HTTP response body for `HEAD` requests while preserving status and headers.
+fn strip_body_if_head(method: &Method, response: Response) -> Response {
+    if *method != Method::HEAD {
+        return response;
+    }
+    let (parts, _body) = response.into_parts();
+    Response::from_parts(parts, Body::empty())
 }

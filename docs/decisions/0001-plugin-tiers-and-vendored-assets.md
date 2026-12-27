@@ -23,7 +23,7 @@ Every Stratomicon plugin belongs to exactly one of three tiers:
 | **Tier 2: Optional Core** | `origin core`, `required false` | Yes (Settings -> Plugins) | Excluded from `STRAT-DOC`; documented in `plugins/core/<id>/README.md` and `docs/guides/plugins.md` | Permitted with explicit user approval and `vendor/` manifest |
 | **Tier 3: External** | `origin external` | Yes (opt-in trust policy) | Self-contained outside Stratomicon core specs | Permitted (`vendor/` convention recommended) |
 
-Optional Core plugins (`pdf`, `mermaid`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-docs/`. Mandatory Core `app-images` owns the core `image` embed block (`plugins/core/app-images/rulesets/image.nom`) under `namespace core`.
+Optional Core plugins (`pdf`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-docs/`. Mandatory Core `app-images` owns the core `image` embed block (`plugins/core/app-images/rulesets/image.nom`) under `namespace core`. Mermaid diagrams were extracted under this tier model into the standalone Tier 3 external plugin repository `stratomicon-mermaid`.
 
 ### 1.1 Separation of Code Auditability and Technical Runtime Isolation
 

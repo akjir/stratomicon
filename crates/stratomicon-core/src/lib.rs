@@ -55,15 +55,15 @@ pub use stratomicon_library::{
 };
 pub use stratomicon_plugin::{
     is_builtin_view_field, parse_declarative_view, ActiveCoreVaultSeed, ActivePluginRuleset,
-    BlockHandlerSpec, ConfigSectionSpec, ConfigTierPolicy, ConflictResolutionPolicy,
-    CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, DeclarativeActionKind,
-    DeclarativeFieldRenderer, DeclarativeFieldToken, DeclarativeFilterOp, DeclarativeFilterValue,
-    DeclarativeFloat, DeclarativeSortBy, DeclarativeSortDirection, DeclarativeTokenKind,
-    DeclarativeViewActionSpec, DeclarativeViewColumnSpec, DeclarativeViewDiagnostic,
-    DeclarativeViewFilterSpec, DeclarativeViewSortSpec, DeclarativeViewSourceSpec,
-    DeclarativeViewSpec, DeclarativeViewTarget, DeclarativeViewType, EntityHandlerSpec,
-    ExternalChangePolicy, FileDispatchResult, FileHandlerMode, FileHandlerSpec, MemoryAuthority,
-    PluginCodeAuditability, PluginDescriptor, PluginError, PluginExecutionModel,
+    BlockHandlerSpec, ConditionalPluginAssetRead, ConfigSectionSpec, ConfigTierPolicy,
+    ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry,
+    DeclarativeActionKind, DeclarativeFieldRenderer, DeclarativeFieldToken, DeclarativeFilterOp,
+    DeclarativeFilterValue, DeclarativeFloat, DeclarativeSortBy, DeclarativeSortDirection,
+    DeclarativeTokenKind, DeclarativeViewActionSpec, DeclarativeViewColumnSpec,
+    DeclarativeViewDiagnostic, DeclarativeViewFilterSpec, DeclarativeViewSortSpec,
+    DeclarativeViewSourceSpec, DeclarativeViewSpec, DeclarativeViewTarget, DeclarativeViewType,
+    EntityHandlerSpec, ExternalChangePolicy, FileDispatchResult, FileHandlerMode, FileHandlerSpec,
+    MemoryAuthority, PluginCodeAuditability, PluginDescriptor, PluginError, PluginExecutionModel,
     PluginIsolationLevel, PluginOrigin, PluginPackageFormat, PluginPermission, PluginStatus,
     PluginSyncReconcileRequest, PluginTrustProfile, PluginTrustRequirement, RejectedCorePlugin,
     ResolvedBlockHandler, ResolvedEntityHandler, ResolvedPluginAsset, ResolvedSyncRules, RiskLevel,
@@ -154,8 +154,8 @@ pub use crate::query_engine::{
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
 pub use crate::services::{
-    CoreReadHandle, CoreReadSession, MemoryTrimReport, PreparedCorePluginCommand,
-    ResolvedVaultFileHandle,
+    ConditionalFileRead, CoreReadHandle, CoreReadSession, MemoryTrimReport,
+    PreparedCorePluginCommand, ResolvedVaultFileHandle,
 };
 pub use crate::storage::files::{
     DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
@@ -173,7 +173,8 @@ pub use crate::storage::vault::{
     VaultRegistrySnapshot, VaultSnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
 };
 pub use crate::sync::{
-    allowed_strategies_for_conflict, apply_nom_block_resolutions, build_side_snapshot,
+    allowed_strategies_for_conflict, apply_nom_block_resolutions,
+    apply_nom_block_resolutions_with_baseline, build_side_snapshot,
     build_unique_conflict_copy_path, compute_nom_block_diffs, is_valid_conflict_id,
     normalize_webdav_base_path, normalize_webdav_etag, parse_http_or_iso_timestamp,
     parse_propfind_multistatus, reconcile_nom_files, revision_matches_bytes,
@@ -204,13 +205,13 @@ pub use crate::sync::{
     MAX_PREVIOUS_REMOTE_ETAGS, MAX_PROPFIND_XML_BYTES, MAX_PUBLISH_RETRIES, MAX_REMOTE_OBJECTS,
     MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES, MAX_STORED_SYNC_CONFLICTS,
     MAX_SYNC_BASELINE_BLOB_BYTES, MAX_SYNC_BASELINE_ENTRIES, MAX_SYNC_BASELINE_FILE_BYTES,
-    MAX_SYNC_CONFLICT_FILE_BYTES, MAX_WEBDAV_BASE_PATH_BYTES, MAX_WEBDAV_CONNECT_TIMEOUT_MS,
-    MAX_WEBDAV_ERROR_BYTES, MAX_WEBDAV_REQUEST_TIMEOUT_MS, MAX_WEBDAV_RETRIES,
-    MAX_WEBDAV_RETRY_BASE_DELAY_MS, MAX_WEBDAV_SECRET_BYTES, MAX_WEBDAV_SYNC_INTERVAL_SECONDS,
-    MAX_WEBDAV_URL_BYTES, MAX_WEBDAV_USERNAME_BYTES, MIN_WEBDAV_CONNECT_TIMEOUT_MS,
-    MIN_WEBDAV_REQUEST_TIMEOUT_MS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS, NOM_SYNC_HANDLER_ID,
-    PLUGIN_SYNC_HANDLER_PREFIX, SYNC_CONFLICT_ID_PREFIX, SYNC_ENGINE_HANDLER_ID,
-    SYNC_STORE_SCHEMA_VERSION,
+    MAX_SYNC_CONFLICT_BLOCK_IDS, MAX_SYNC_CONFLICT_FILE_BYTES, MAX_WEBDAV_BASE_PATH_BYTES,
+    MAX_WEBDAV_CONNECT_TIMEOUT_MS, MAX_WEBDAV_ERROR_BYTES, MAX_WEBDAV_REQUEST_TIMEOUT_MS,
+    MAX_WEBDAV_RETRIES, MAX_WEBDAV_RETRY_BASE_DELAY_MS, MAX_WEBDAV_SECRET_BYTES,
+    MAX_WEBDAV_SYNC_INTERVAL_SECONDS, MAX_WEBDAV_URL_BYTES, MAX_WEBDAV_USERNAME_BYTES,
+    MIN_WEBDAV_CONNECT_TIMEOUT_MS, MIN_WEBDAV_REQUEST_TIMEOUT_MS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
+    NOM_SYNC_HANDLER_ID, PLUGIN_SYNC_HANDLER_PREFIX, SYNC_CONFLICT_ID_PREFIX,
+    SYNC_ENGINE_HANDLER_ID, SYNC_STORE_SCHEMA_VERSION,
 };
 pub use crate::workspace_state::{
     WorkspaceStateBatchUpdate, WorkspaceStateEntry, WorkspaceStatePayload, WorkspaceStateSnapshot,

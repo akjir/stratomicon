@@ -518,11 +518,8 @@ where
 {
     let app_state = state.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, permission)?;
-        let runtime = app_state.system_fs_runtime();
-        let lease = runtime.register_job(&plugin_id, job_id.as_deref())?;
+        let lease =
+            app_state.register_verified_system_fs_job(&plugin_id, permission, job_id.as_deref())?;
         operation(lease.cancel_flag())
     })
     .await

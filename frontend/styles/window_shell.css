@@ -488,9 +488,17 @@
     background: transparent;
 }
 
+.plugin-sandbox-host[data-plugin-surface="nom_block"],
+.plugin-sandbox-host[data-plugin-surface="nom_entity"] {
+    flex: none;
+    height: auto;
+}
+
 .plugin-sandbox-iframe-nom_block,
 .plugin-sandbox-iframe-nom_entity {
-    min-height: 64px;
+    flex: none;
+    height: 96px;
+    min-height: 48px;
 }
 
 .plugin-sandbox-iframe-top_bar {

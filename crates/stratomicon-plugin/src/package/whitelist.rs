@@ -9,6 +9,7 @@ use stratomicon_library::{constant_time_eq_bytes, is_valid_sha256_hex};
 
 use crate::error::PluginError;
 use crate::manifest::validate;
+use crate::package::safe_fs::PackageHashSummary;
 
 /// Outcome returned when loading bundled Core plugins against a [`CorePluginWhitelist`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -133,7 +134,8 @@ pub(crate) fn rejected_core_plugin(plugin_id: &str, error: &PluginError) -> Reje
     }
 }
 
-/// Verifies one Core plugin candidate against `whitelist` and returns its verified SHA-256 hex digest.
+/// Verifies one Core plugin candidate against `whitelist` and returns its verified canonical
+/// package hash summary (including any single-pass tracked `.wasm` SHA-256 digest).
 ///
 /// # Errors
 ///
@@ -142,10 +144,10 @@ pub(crate) fn rejected_core_plugin(plugin_id: &str, error: &PluginError) -> Reje
 pub(crate) fn verify_core_candidate<F>(
     plugin_id: &str,
     whitelist: &CorePluginWhitelist,
-    compute_sha256_hex: F,
-) -> Result<String, RejectedCorePlugin>
+    compute_sha256_summary: F,
+) -> Result<PackageHashSummary, RejectedCorePlugin>
 where
-    F: FnOnce() -> Result<Option<String>, PluginError>,
+    F: FnOnce() -> Result<Option<PackageHashSummary>, PluginError>,
 {
     if whitelist.expected_hash(plugin_id).is_none() {
         return Err(rejected_core_plugin(
@@ -154,16 +156,16 @@ where
         ));
     }
 
-    let Ok(Some(actual_digest)) = compute_sha256_hex() else {
+    let Ok(Some(summary)) = compute_sha256_summary() else {
         return Err(rejected_core_plugin(
             plugin_id,
             &PluginError::CorePluginHashMismatch,
         ));
     };
 
-    if let Err(error) = whitelist.verify(plugin_id, &actual_digest) {
+    if let Err(error) = whitelist.verify(plugin_id, &summary.package_sha256) {
         return Err(rejected_core_plugin(plugin_id, &error));
     }
 
-    Ok(actual_digest)
+    Ok(summary)
 }

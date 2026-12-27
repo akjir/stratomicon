@@ -119,27 +119,12 @@ pub(crate) async fn open_vault(
         "Handled open_vault IPC request."
     };
     commands::run_blocking_ipc(state.inner(), "vault", debug_message, move |app_state| {
-        if require_existing {
-            let explicit = raw_path
-                .as_deref()
-                .and_then(trim_non_empty)
-                .ok_or(IpcError::Core(CoreError::EmptyVaultPath))?;
-            return app_state
-                .core()
-                .open_existing_vault(&explicit)
-                .map_err(IpcError::from);
-        }
-
-        let preferred = app_state
-            .core()
-            .preferred_startup_vault_path()
-            .ok()
-            .flatten();
-        let target_path = resolve_open_vault_target(raw_path.as_deref(), preferred.as_deref())?;
-        app_state
-            .core()
-            .open_vault(&target_path, seed_if_empty.unwrap_or(true))
-            .map_err(IpcError::from)
+        execute_open_vault(
+            &app_state,
+            raw_path.as_deref(),
+            seed_if_empty,
+            Some(require_existing),
+        )
     })
     .await
 }
@@ -228,6 +213,35 @@ pub(crate) async fn trim_memory(
     .await
 }
 
+/// Executes the blocking `open_vault` body against `app_state`.
+fn execute_open_vault(
+    app_state: &AppState,
+    raw_path: Option<&str>,
+    seed_if_empty: Option<bool>,
+    must_exist: Option<bool>,
+) -> Result<VaultSnapshotDto, IpcError> {
+    if must_exist.unwrap_or(false) {
+        let explicit = raw_path
+            .and_then(trim_non_empty)
+            .ok_or(IpcError::Core(CoreError::EmptyVaultPath))?;
+        return app_state
+            .core()
+            .open_existing_vault(&explicit)
+            .map_err(IpcError::from);
+    }
+
+    let target_path = if let Some(explicit) = raw_path.and_then(trim_non_empty) {
+        explicit
+    } else {
+        let preferred = app_state.core().preferred_startup_vault_path()?;
+        resolve_open_vault_target(None, preferred.as_deref())?
+    };
+    app_state
+        .core()
+        .open_vault(&target_path, seed_if_empty.unwrap_or(true))
+        .map_err(IpcError::from)
+}
+
 /// Resolves an explicit or previously saved startup vault path, rejecting unselected launches.
 fn resolve_open_vault_target(
     raw_path: Option<&str>,
@@ -249,6 +263,30 @@ fn trim_non_empty(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_vault_must_propagate_state_unavailable_when_core_mutex_is_poisoned() {
+        use std::panic;
+        use std::thread;
+
+        use stratomicon_core::RuntimeMode;
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let shared = state.core().shared_core();
+        let poison = thread::spawn(move || {
+            let _guard = shared.lock().expect("lock core before poisoning");
+            panic::resume_unwind(Box::new("intentional poison"));
+        });
+        assert!(poison.join().is_err());
+
+        for candidate_path in [None, Some("   "), Some("/tmp/explicit-vault")] {
+            let outcome = execute_open_vault(&state, candidate_path, None, None);
+            assert!(
+                matches!(outcome, Err(IpcError::StateUnavailable)),
+                "poisoned CoreApi mutex for raw_path={candidate_path:?} must return StateUnavailable, got: {outcome:?}"
+            );
+        }
+    }
 
     #[test]
     fn resolve_open_vault_target_prefers_explicit_then_saved_and_rejects_unselected() {

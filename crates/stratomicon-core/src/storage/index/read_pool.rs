@@ -273,6 +273,7 @@ impl Drop for PooledReadConnection {
                         && !state.draining
                         && state.generation == self.generation
                         && state.index_available
+                        && state.health.status != IndexHealthStatus::Degraded
                         && state.idle.len() < MAX_POOLED_READ_CONNECTIONS =>
                 {
                     state.idle.push(connection);
@@ -523,6 +524,39 @@ mod tests {
         assert_eq!(pool.idle_connection_count(), 0);
         assert!(matches!(pool.acquire(), Err(CoreError::IndexDegraded)));
         assert_eq!(pool.health_snapshot().expect("health").0, degraded);
+
+        pool.close_and_drain();
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_flight_reader_dropped_after_degraded_state_update_does_not_repopulate_idle_pool() {
+        let (dir, db_path) = temp_db_path("degraded-inflight-drop");
+        let writer = VaultIndex::open(&db_path).expect("open WAL writer");
+        let pool = Arc::new(IndexReadPool::new(
+            db_path.clone(),
+            true,
+            IndexHealthSnapshot::current(),
+        ));
+
+        let (connection, _) = pool.acquire().expect("acquire active reader");
+        let degraded = IndexHealthSnapshot {
+            full_rebuild_required: true,
+            last_error: Some("Corrupt index.".to_owned()),
+            recovery_required: true,
+            revision: 1,
+            status: IndexHealthStatus::Degraded,
+            ..IndexHealthSnapshot::default()
+        };
+        pool.update_state(true, degraded);
+        drop(connection);
+
+        assert_eq!(
+            pool.idle_connection_count(),
+            0,
+            "dropping an in-flight reader while Degraded must close it instead of returning it to idle"
+        );
 
         pool.close_and_drain();
         drop(writer);

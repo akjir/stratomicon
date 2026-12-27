@@ -3,10 +3,12 @@
 
 //! Vault file routing, file handler preferences, raw-text, binary, and sync-rule IPC commands.
 
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{Error as IoError, ErrorKind, Read};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::path::Prefix;
 use std::path::{Component, Path};
@@ -25,6 +27,47 @@ use crate::ipc::{AppState, IpcError};
 
 /// Maximum permitted byte length for a host OS source path passed to `plugin_import_vault_file`.
 const MAX_EXTERNAL_IMPORT_PATH_BYTES: usize = 4_096;
+
+/// Linux/Android `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_ERRNO_ELOOP: i32 = 40;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
+
+/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Handles the `copy_vault_file` IPC command for both `.nom` and non-`.nom` files.
 #[tauri::command]
@@ -476,6 +519,77 @@ pub(crate) async fn set_file_handler(
     .await
 }
 
+/// Returns true when a single path segment is forbidden on Windows (traversal, NTFS Alternate
+/// Data Streams, invalid characters, trailing dots/spaces, or reserved DOS device names).
+#[cfg(any(test, windows))]
+fn is_forbidden_windows_import_segment(segment: &str) -> bool {
+    if segment == "." || segment == ".." || segment.ends_with('.') || segment.ends_with(' ') {
+        return true;
+    }
+    if segment.bytes().any(|byte| {
+        matches!(
+            byte,
+            b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+        )
+    }) {
+        return true;
+    }
+    let base = segment
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(segment)
+        .trim_end();
+    base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+        || base.eq_ignore_ascii_case("CONIN$")
+        || base.eq_ignore_ascii_case("CONOUT$")
+        || base.get(..3).is_some_and(|prefix| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    base.get(3..).unwrap_or_default(),
+                    "1" | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{00B9}"
+                        | "\u{00B2}"
+                        | "\u{00B3}"
+                )
+        })
+}
+
+/// Returns true when `error` indicates `open` rejected a symbolic link via `O_NOFOLLOW`.
+fn is_symlink_open_error(error: &IoError) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        error.raw_os_error() == Some(UNIX_ERRNO_ELOOP)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 /// Reads an existing absolute regular non-symlink host OS file up to `max_bytes` for Core plugin import.
 fn read_bounded_external_import_file(
     raw_source_path: &str,
@@ -490,7 +604,7 @@ fn read_bounded_external_import_file(
         }
         Err(_) => return Err(IpcError::SystemFsOperationFailed),
     };
-    if link_metadata.file_type().is_symlink() || !link_metadata.file_type().is_file() {
+    if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.file_type().is_file() {
         return Err(IpcError::SystemFsInvalidPath);
     }
     let pre_open_len = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
@@ -501,17 +615,27 @@ fn read_bounded_external_import_file(
         }));
     }
 
-    let file = match File::open(path) {
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(windows)]
+    open_options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+
+    let file = match open_options.open(path) {
         Ok(handle) => handle,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Err(IpcError::SystemFsNotFound)
         }
+        Err(error) if is_symlink_open_error(&error) => return Err(IpcError::SystemFsInvalidPath),
         Err(_) => return Err(IpcError::SystemFsOperationFailed),
     };
     let open_metadata = file
         .metadata()
         .map_err(|_| IpcError::SystemFsOperationFailed)?;
-    if !open_metadata.is_file() {
+    if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
         return Err(IpcError::SystemFsInvalidPath);
     }
     #[cfg(unix)]
@@ -543,13 +667,17 @@ fn read_bounded_external_import_file(
 }
 
 /// Validates a raw host OS file path for Core plugin import against length, control/`BiDi`,
-/// parent traversal, Windows UNC/device prefixes, and reserved DOS device segments.
+/// parent traversal, Windows UNC/device/verbatim prefixes, NTFS ADS, and reserved DOS device names.
 fn validate_external_import_source_path(raw: &str) -> Result<&Path, IpcError> {
     if raw.is_empty()
         || raw.len() > MAX_EXTERNAL_IMPORT_PATH_BYTES
         || raw.contains('\0')
         || raw.chars().any(is_forbidden_control_or_bidi)
     {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    #[cfg(windows)]
+    if raw.starts_with(r"\\?\") && raw.contains('/') {
         return Err(IpcError::SystemFsInvalidPath);
     }
     let path = Path::new(raw);
@@ -561,34 +689,17 @@ fn validate_external_import_source_path(raw: &str) -> Result<&Path, IpcError> {
             Component::ParentDir => return Err(IpcError::SystemFsInvalidPath),
             #[cfg(windows)]
             Component::Prefix(prefix)
-                if matches!(
-                    prefix.kind(),
-                    Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
-                ) =>
+                if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
             {
                 return Err(IpcError::SystemFsInvalidPath);
             }
             #[cfg(windows)]
             Component::Normal(segment) => {
-                if let Some(segment_text) = segment.to_str() {
-                    let base = segment_text
-                        .split('.')
-                        .next()
-                        .unwrap_or(segment_text)
-                        .trim_end();
-                    if base.eq_ignore_ascii_case("CON")
-                        || base.eq_ignore_ascii_case("PRN")
-                        || base.eq_ignore_ascii_case("AUX")
-                        || base.eq_ignore_ascii_case("NUL")
-                        || base.as_bytes().split_last().is_some_and(|(&last, prefix)| {
-                            prefix.len() == 3
-                                && matches!(last, b'1'..=b'9')
-                                && (prefix.eq_ignore_ascii_case(b"COM")
-                                    || prefix.eq_ignore_ascii_case(b"LPT"))
-                        })
-                    {
-                        return Err(IpcError::SystemFsInvalidPath);
-                    }
+                let Some(segment_text) = segment.to_str() else {
+                    return Err(IpcError::SystemFsInvalidPath);
+                };
+                if is_forbidden_windows_import_segment(segment_text) {
+                    return Err(IpcError::SystemFsInvalidPath);
                 }
             }
             _ => {}
@@ -706,5 +817,159 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_external_import_file_must_not_hang_on_fifo_toctou_swap() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+        use std::thread;
+        use std::time::Duration;
+
+        let temp_dir = unique_temp_dir("fifo-toctou");
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let target = temp_dir.join("import.png");
+        let regular = temp_dir.join("regular.png");
+        let fifo = temp_dir.join("pipe.png");
+        fs::write(&regular, b"\x89PNG\r\n\x1a\n").expect("write regular");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo")
+                .success(),
+            "mkfifo must succeed"
+        );
+        fs::hard_link(&regular, &target).expect("seed target");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let target_swap = target.clone();
+        let regular_swap = regular.clone();
+        let fifo_swap = fifo.clone();
+        let swapper = thread::spawn(move || {
+            let mut use_fifo = true;
+            while !stop_swap.load(Ordering::Relaxed) {
+                let swap_path = target_swap.with_extension("swap");
+                let _ = fs::remove_file(&swap_path);
+                let source = if use_fifo { &fifo_swap } else { &regular_swap };
+                if fs::hard_link(source, &swap_path).is_ok() {
+                    let _ = fs::rename(&swap_path, &target_swap);
+                }
+                use_fifo = !use_fifo;
+            }
+        });
+
+        let (done_sender, done_receiver) = mpsc::channel();
+        let target_read = target.clone();
+        thread::spawn(move || {
+            for _ in 0..2_000 {
+                let _ = read_bounded_external_import_file(target_read.to_str().expect("utf8"), 128);
+            }
+            let _ = done_sender.send(());
+        });
+
+        let finished = done_receiver.recv_timeout(Duration::from_secs(2)).is_ok();
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = fs::remove_dir_all(&temp_dir);
+        assert!(
+            finished,
+            "read_bounded_external_import_file hung indefinitely on FIFO swap"
+        );
+    }
+
+    #[test]
+    fn windows_import_segment_validator_rejects_traversal_ads_and_reserved_devices() {
+        for valid in [
+            "photo.png",
+            ".hidden.png",
+            "Quarterly Report.pdf",
+            "conduit.png",
+        ] {
+            assert!(
+                !is_forbidden_windows_import_segment(valid),
+                "valid Windows filename `{valid}` must be accepted"
+            );
+        }
+        for forbidden in [
+            ".",
+            "..",
+            "CON",
+            "con.png",
+            "CON:ads.png",
+            "NUL:stream",
+            "COM1:x",
+            "LPT9.txt",
+            "CONIN$",
+            "CONOUT$",
+            "conin$.png",
+            "photo.png:Zone.Identifier",
+            "trailing.",
+            "trailing ",
+            "bad/slash.png",
+            "bad\\slash.png",
+            "wild*card.png",
+        ] {
+            assert!(
+                is_forbidden_windows_import_segment(forbidden),
+                "forbidden Windows segment `{forbidden}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_import_segment_validator_rejects_superscript_dos_devices() {
+        for forbidden in [
+            "COM\u{00B9}",
+            "com\u{00B2}.png",
+            "COM\u{00B3} .jpg",
+            "LPT\u{00B9}",
+            "lpt\u{00B2}.webp",
+            "LPT\u{00B3} .png",
+        ] {
+            assert!(
+                is_forbidden_windows_import_segment(forbidden),
+                "Windows superscript DOS device segment `{forbidden}` must be rejected"
+            );
+        }
+
+        #[cfg(windows)]
+        for bypass in ["C:\\temp\\COM\u{00B9}.png", "C:\\temp\\LPT\u{00B2}.jpg"] {
+            assert!(
+                matches!(
+                    validate_external_import_source_path(bypass),
+                    Err(IpcError::SystemFsInvalidPath)
+                ),
+                "expected SystemFsInvalidPath for Windows superscript DOS device `{bypass}`"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_external_import_source_path_rejects_verbatim_devices_traversal_and_ads() {
+        for bypass in [
+            r"\\?\pipe\test",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\photo.png",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\photo.png",
+            r"\\?\C:\temp\..\Windows\win.ini",
+            r"C:\temp\CON:ads.png",
+            r"C:\temp\NUL:stream",
+            r"C:\temp\COM1:x",
+            r"C:\temp\CONIN$",
+            r"C:\temp\CONOUT$",
+            r"C:\temp\photo.png:Zone.Identifier",
+        ] {
+            assert!(
+                matches!(
+                    validate_external_import_source_path(bypass),
+                    Err(IpcError::SystemFsInvalidPath)
+                ),
+                "expected SystemFsInvalidPath for Windows bypass `{bypass}`"
+            );
+        }
     }
 }

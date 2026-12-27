@@ -15,7 +15,7 @@ use stratomicon_protocol::CoreBridge;
 
 use crate::dto::{PluginDescriptorDto, RuntimeStatusDto, ServerStatusDto, SystemFsCapabilitiesDto};
 use crate::server_manager::EmbeddedServerManager;
-use crate::system_fs::{self, SystemFsRuntime};
+use crate::system_fs::{self, JobLease, SystemFsRuntime};
 use crate::window_state::WindowStateTracker;
 
 pub use crate::error::IpcError;
@@ -54,7 +54,7 @@ impl AppState {
     /// acquiring the [`stratomicon_core::CoreApi`] mutex on the OS UI thread.
     #[must_use]
     pub fn cached_window_frame_mode(&self) -> &'static str {
-        if cfg!(target_os = "android") || self.window_frame_native.load(Ordering::Relaxed) {
+        if cfg!(target_os = "android") || self.window_frame_native.load(Ordering::Acquire) {
             "native"
         } else {
             "custom"
@@ -199,14 +199,8 @@ impl AppState {
         Ok(watch_id)
     }
 
-    /// Updates the lock-free cached desktop window frame mode (`"native"` vs `"custom"`).
-    pub fn set_cached_window_frame_mode(&self, frame_mode: &str) {
-        let is_native =
-            cfg!(target_os = "android") || frame_mode.trim().eq_ignore_ascii_case("native");
-        self.window_frame_native.store(is_native, Ordering::Relaxed);
-    }
-
-    /// Enables or disables external plugin activation globally and stops watchers for deactivated plugins.
+    /// Enables or disables external plugin activation globally, stopping watchers and cancelling
+    /// active `system_fs` jobs for deactivated or unauthorized plugins.
     ///
     /// # Errors
     ///
@@ -227,10 +221,18 @@ impl AppState {
             .map(|descriptor| descriptor.id.clone())
             .collect();
         self.system_fs.unwatch_all_for_plugins(&revoked_plugin_ids);
+        self.system_fs.cancel_jobs_for_descriptors(&descriptors);
         Ok(descriptors)
     }
 
-    /// Enables or disables a registered plugin and stops its desktop OS watchers when inactive.
+    /// Updates the lock-free cached desktop window frame mode (`"native"` vs `"custom"`).
+    pub fn set_cached_window_frame_mode(&self, frame_mode: &str) {
+        let is_native =
+            cfg!(target_os = "android") || frame_mode.trim().eq_ignore_ascii_case("native");
+        self.window_frame_native.store(is_native, Ordering::Release);
+    }
+
+    /// Enables or disables a registered plugin, stopping watchers and cancelling active jobs when inactive.
     ///
     /// # Errors
     ///
@@ -243,11 +245,13 @@ impl AppState {
         let descriptor = self.bridge.set_plugin_enabled(plugin_id, enabled)?;
         if !descriptor.active {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
+            self.system_fs.cancel_all_jobs_for_plugin(&descriptor.id);
         }
         Ok(descriptor)
     }
 
-    /// Grants or revokes hash-pinned desktop host permissions and stops watchers if `system_fs:read` is revoked.
+    /// Grants or revokes hash-pinned desktop host permissions, stopping watchers and cancelling
+    /// any active `system_fs` jobs whose required permissions were revoked.
     ///
     /// # Errors
     ///
@@ -267,6 +271,11 @@ impl AppState {
         {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
         }
+        self.system_fs.cancel_unauthorized_jobs_for_plugin(
+            &descriptor.id,
+            descriptor.active,
+            &descriptor.approved_host_permissions,
+        );
         Ok(descriptor)
     }
 
@@ -307,6 +316,7 @@ impl AppState {
     }
 
     /// Returns a cloned handle to the off-lock desktop System-FS job and watcher runtime.
+    #[cfg(test)]
     #[must_use]
     pub fn system_fs_runtime(&self) -> Arc<SystemFsRuntime> {
         Arc::clone(&self.system_fs)
@@ -316,6 +326,33 @@ impl AppState {
     #[must_use]
     pub fn try_begin_window_close_flush(&self) -> bool {
         !self.window_close_flush_started.swap(true, Ordering::SeqCst)
+    }
+
+    /// Verifies `permission`, registers a permission-pinned cancelable job lease, and re-verifies
+    /// `permission` plus `vault_epoch` after registration so concurrent revocations or vault
+    /// transitions cannot leak an uncancelled job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when permission approval is missing, the vault epoch changed during
+    /// registration, or job registration fails.
+    pub(crate) fn register_verified_system_fs_job(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+        requested_id: Option<&str>,
+    ) -> Result<JobLease, IpcError> {
+        let expected_epoch = self.verify_system_fs_job_precondition(plugin_id, permission)?;
+        let lease =
+            self.system_fs
+                .register_job_with_permission(plugin_id, permission, requested_id)?;
+        if let Err(error) =
+            self.verify_system_fs_job_postcondition(plugin_id, permission, expected_epoch)
+        {
+            drop(lease);
+            return Err(error);
+        }
+        Ok(lease)
     }
 
     /// Returns a cloned handle to the desktop window geometry and startup state tracker.
@@ -353,6 +390,32 @@ impl AppState {
         Err(IpcError::from(best_error))
     }
 
+    /// Re-verifies `vault_epoch` and `permission` approval after registering a System-FS job lease.
+    fn verify_system_fs_job_postcondition(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+        expected_epoch: u64,
+    ) -> Result<(), IpcError> {
+        let core = self.bridge.lock_core()?;
+        if core.get_runtime_status().vault_epoch != expected_epoch {
+            return Err(IpcError::Core(CoreError::StaleVaultEpoch));
+        }
+        core.require_plugin_host_permission(plugin_id, permission)?;
+        Ok(())
+    }
+
+    /// Verifies `permission` approval and captures `vault_epoch` before registering a System-FS job.
+    fn verify_system_fs_job_precondition(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<u64, IpcError> {
+        let core = self.bridge.lock_core()?;
+        core.require_plugin_host_permission(plugin_id, permission)?;
+        Ok(core.get_runtime_status().vault_epoch)
+    }
+
     /// Re-verifies open-vault epoch and `system_fs:read` approval after inserting an OS watcher.
     fn verify_watch_postcondition(
         &self,
@@ -383,18 +446,31 @@ impl AppState {
     }
 }
 
-/// Handles a single core event by revoking affected desktop OS directory watchers.
+/// Handles a single core event by revoking affected desktop OS directory watchers and active jobs.
 fn handle_system_fs_revocation_event(
     envelope: &CoreEventEnvelope,
     runtime: &Arc<SystemFsRuntime>,
     weak_core: &std::sync::Weak<Mutex<stratomicon_core::CoreApi>>,
 ) {
     match &envelope.event {
-        CoreEvent::VaultClosed { .. } => runtime.unwatch_all(),
+        CoreEvent::VaultClosed { .. } => {
+            runtime.unwatch_all();
+            runtime.cancel_all_jobs();
+        }
         #[cfg(not(target_os = "android"))]
         CoreEvent::PluginsChanged => {
-            if let Some(core) = weak_core.upgrade().filter(|_| runtime.has_active_watches()) {
-                runtime.schedule_plugin_revocation_check(core);
+            let needs_watch_check = runtime.has_active_watches();
+            let needs_job_check = runtime.has_active_jobs();
+            if !needs_watch_check && !needs_job_check {
+                return;
+            }
+            if let Some(core) = weak_core.upgrade() {
+                if needs_watch_check {
+                    runtime.schedule_plugin_revocation_check(Arc::clone(&core));
+                }
+                if needs_job_check {
+                    runtime.schedule_job_revocation_check(core);
+                }
             }
         }
         #[cfg(target_os = "android")]

@@ -4,8 +4,12 @@
 //! Internal filesystem helpers for TOCTOU-safe bounded regular-file reads and atomic sibling
 //! temporary-file writes inside `stratomicon-core`.
 
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, FileType, Metadata, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,16 +27,90 @@ use crate::revision::Revision;
 /// Stack buffer size used for streaming SHA-256 hashing of regular files.
 const HASH_READ_BUFFER_BYTES: usize = 8 * 1024;
 
+/// Maximum bounded retries when an append-open target vanishes between `AlreadyExists` and `open`.
+const MAX_APPEND_OPEN_ATTEMPTS: usize = 3;
+
 /// Monotonic sequence counter preventing temporary filename collisions across rapid writes.
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Maximum atomic rename attempts on Windows to survive brief Defender or indexer sharing locks.
-#[cfg(any(test, windows))]
-const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
+/// Linux/Android `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_ERRNO_ELOOP: i32 = 40;
+
+/// Apple (`iOS`/`macOS`) `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(target_vendor = "apple")]
+const UNIX_ERRNO_ELOOP: i32 = 62;
+
+/// Unix `ENXIO` errno returned when `O_NONBLOCK` write-open encounters a readerless FIFO or device.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+const UNIX_ERRNO_ENXIO: i32 = 6;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64` and `asm-generic` architectures.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
+
+/// Apple (`iOS`/`macOS`) `O_NOFOLLOW | O_NONBLOCK` flags.
+#[cfg(target_vendor = "apple")]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+
+/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(target_vendor = "apple"),
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+/// Windows `ERROR_INVALID_FUNCTION` returned by `CreateHardLinkW` on FAT32/exFAT volumes.
+const WINDOWS_ERROR_INVALID_FUNCTION: i32 = 1;
+
+/// Windows `ERROR_NOT_SUPPORTED` returned by `CreateHardLinkW` on non-hardlink network/virtual volumes.
+const WINDOWS_ERROR_NOT_SUPPORTED: i32 = 50;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symlinks and junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
 #[cfg(any(test, windows))]
 const WINDOWS_RENAME_BASE_BACKOFF_MS: u64 = 10;
+
+/// Maximum atomic rename attempts on Windows to survive brief Defender or indexer sharing locks.
+#[cfg(any(test, windows))]
+const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
 
 /// Compact filesystem change-detection signature `(mtime_ns, size_bytes)` shared across storage layers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -68,13 +146,117 @@ impl FileStatSignature {
     }
 }
 
+/// Outcome of opening a regular file with platform no-follow/non-blocking flags and identity pinning.
+pub(crate) enum OpenRegularFileOutcome {
+    /// Target remained a regular non-symlink file, but its Unix `(dev, ino)` changed across open
+    /// (for example due to a concurrent atomic temp-file rename).
+    IdentityChanged,
+    /// Target opened safely as a regular non-symlink file matching the pinned identity.
+    Opened(File, Metadata),
+}
+
 /// Root classification used by [`strip_path_prefix_with_case`] when matching path prefixes.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PathPrefixRoot {
     Posix,
     Relative,
     Unc,
-    WindowsDrive,
+    WindowsDeviceNamespace,
+    WindowsDriveRelative,
+    WindowsDriveRoot,
+    WindowsRootRelative,
+    WindowsVerbatimOther,
+}
+
+/// Verifies that `path`, when present on disk, is a real directory and neither a symbolic link
+/// nor a Windows reparse point.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] when `path` is a symlink, reparse
+/// point, or non-directory, or the underlying I/O error if metadata cannot be queried.
+pub(crate) fn ensure_dir_not_symlinked(path: &Path, message: &str) -> Result<(), CoreError> {
+    let normalized = normalize_directory_inspection_path(path);
+    match fs::symlink_metadata(&normalized) {
+        Ok(metadata) => verify_directory_metadata(&metadata, message),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+/// Ensures `path` exists as a real non-symlink, non-reparse-point directory without traversing
+/// an existing symbolic link or junction at `path`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] when `path` is a symlink, reparse
+/// point, or non-directory, or the underlying I/O error if directory creation fails.
+pub(crate) fn ensure_non_symlink_directory(path: &Path, message: &str) -> Result<(), CoreError> {
+    let normalized = normalize_directory_inspection_path(path);
+    match fs::symlink_metadata(&normalized) {
+        Ok(metadata) => verify_directory_metadata(&metadata, message),
+        Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&normalized) {
+            Ok(()) => Ok(()),
+            Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&normalized)?;
+                verify_directory_metadata(&metadata, message)
+            }
+            Err(create_error) => Err(CoreError::Io(create_error)),
+        },
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+/// Formats a lightweight weak HTTP `ETag` validator and total byte size from already-read
+/// regular-file [`Metadata`].
+#[must_use]
+pub(crate) fn format_weak_etag_from_metadata(metadata: &Metadata) -> (String, u64) {
+    let size_bytes = metadata.len();
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |duration| duration.as_nanos());
+    (format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes)
+}
+
+/// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of an already-opened regular
+/// file by streaming its exact bytes in bounded `8 KiB` chunks while enforcing `max_bytes`.
+///
+/// # Errors
+///
+/// Returns `too_large_error` when the file exceeds `max_bytes`, or [`CoreError::Io`] on read failure.
+pub(crate) fn hash_opened_regular_file_bounded<F>(
+    file: &mut File,
+    open_metadata: &Metadata,
+    max_bytes: usize,
+    too_large_error: F,
+) -> Result<Revision, CoreError>
+where
+    F: FnOnce(usize, usize) -> CoreError,
+{
+    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
+    if open_length > max_bytes {
+        return Err(too_large_error(open_length, max_bytes));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; HASH_READ_BUFFER_BYTES];
+    let mut total_read: usize = 0;
+    loop {
+        let bytes_read = file.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(bytes_read);
+        if total_read > max_bytes {
+            return Err(too_large_error(total_read, max_bytes));
+        }
+        if let Some(chunk) = buffer.get(..bytes_read) {
+            hasher.update(chunk);
+        }
+    }
+    Ok(Revision::from_sha256_hex(&hasher.finalize_hex()))
 }
 
 /// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of a regular non-symlink file
@@ -99,126 +281,216 @@ where
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(CoreError::Io(error)),
     };
-    let link_type = link_metadata.file_type();
-    if link_type.is_symlink() || !link_type.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Revision target must be a regular non-symlink file.",
-        )));
-    }
+    verify_link_metadata_is_regular_file(&link_metadata)?;
     let pre_open_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
     if pre_open_length > max_bytes {
         return Err(too_large_error(pre_open_length, max_bytes));
     }
-    let mut file = match File::open(path) {
-        Ok(handle) => handle,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CoreError::Io(error)),
-    };
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Revision target must be a regular file.",
-        )));
+    let (mut file, open_metadata) =
+        match open_regular_file_nofollow_with_metadata(path, &link_metadata) {
+            Ok(opened) => opened,
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+    hash_opened_regular_file_bounded(&mut file, &open_metadata, max_bytes, too_large_error)
+        .map(Some)
+}
+
+/// Returns true when `file_type` represents a symbolic link or Windows directory/file reparse link.
+#[must_use]
+pub(crate) fn is_symlink_file_type(file_type: FileType) -> bool {
+    #[cfg(windows)]
+    {
+        file_type.is_symlink() || file_type.is_symlink_dir() || file_type.is_symlink_file()
     }
+    #[cfg(not(windows))]
+    {
+        file_type.is_symlink()
+    }
+}
+
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+#[must_use]
+pub(crate) fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Opens `path` for appending (atomically creating a brand-new file if absent) with platform
+/// no-follow and non-blocking flags (`O_NOFOLLOW | O_NONBLOCK` on Unix,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), verifying regular-file status and Unix `(dev, ino)`
+/// identity stability against `symlink_metadata`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] when `path` is a symlink, reparse
+/// point, directory, FIFO/special file, or changed identity across open, or the underlying I/O error.
+pub(crate) fn open_regular_file_append_nofollow(path: &Path) -> Result<File, CoreError> {
+    for attempt in 0..MAX_APPEND_OPEN_ATTEMPTS {
+        let mut create_options = OpenOptions::new();
+        create_options.write(true).append(true).create_new(true);
+        apply_nofollow_open_flags(&mut create_options);
+
+        match create_options.open(path) {
+            Ok(file) => {
+                let open_metadata = file.metadata()?;
+                if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
+                    return Err(invalid_regular_file_error());
+                }
+                return Ok(file);
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(map_nofollow_open_error(error)),
+        }
+
+        let link_metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && attempt + 1 < MAX_APPEND_OPEN_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        verify_link_metadata_is_regular_file(&link_metadata)?;
+
+        let mut append_options = OpenOptions::new();
+        append_options.append(true);
+        apply_nofollow_open_flags(&mut append_options);
+
+        let file = match append_options.open(path) {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && attempt + 1 < MAX_APPEND_OPEN_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(error) => return Err(map_nofollow_open_error(error)),
+        };
+        let open_metadata = file.metadata()?;
+        verify_opened_regular_file(&link_metadata, &open_metadata)?;
+        return Ok(file);
+    }
+
+    Err(CoreError::Io(IoError::new(
+        ErrorKind::NotFound,
+        "Target regular file vanished during append open.",
+    )))
+}
+
+/// Opens `path` read-only with platform no-follow/non-blocking flags (`O_NOFOLLOW | O_NONBLOCK`
+/// on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and verifies regular-file status and
+/// Unix `(dev, ino)` identity stability against `symlink_metadata`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] when `path` is a symlink, reparse
+/// point, directory, FIFO/special file, or changed identity across open, or the underlying I/O error.
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<(File, Metadata), CoreError> {
+    let link_metadata = fs::symlink_metadata(path)?;
+    verify_link_metadata_is_regular_file(&link_metadata)?;
+    open_regular_file_nofollow_with_metadata(path, &link_metadata)
+}
+
+/// Opens `path` read-only with platform no-follow/non-blocking flags, rejecting symlinks,
+/// reparse points, and special files immediately while distinguishing concurrent regular-file
+/// atomic replacement ([`OpenRegularFileOutcome::IdentityChanged`]) from security rejections.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] when `path` is a symlink, reparse
+/// point, directory, or FIFO/special file, or the underlying I/O error.
+pub(crate) fn open_regular_file_nofollow_checked(
+    path: &Path,
+    expected_metadata: &Metadata,
+) -> Result<OpenRegularFileOutcome, CoreError> {
+    verify_link_metadata_is_regular_file(expected_metadata)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_nofollow_open_flags(&mut options);
+
+    let file = options.open(path).map_err(map_nofollow_open_error)?;
+    let open_metadata = file.metadata()?;
+    if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
+        return Err(invalid_regular_file_error());
+    }
+    #[cfg(unix)]
+    if expected_metadata.dev() != open_metadata.dev()
+        || expected_metadata.ino() != open_metadata.ino()
+    {
+        return Ok(OpenRegularFileOutcome::IdentityChanged);
+    }
+    #[cfg(windows)]
+    if expected_metadata.creation_time() != open_metadata.creation_time()
+        || expected_metadata.last_write_time() != open_metadata.last_write_time()
+        || expected_metadata.file_size() != open_metadata.file_size()
+    {
+        return Ok(OpenRegularFileOutcome::IdentityChanged);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = expected_metadata;
+    Ok(OpenRegularFileOutcome::Opened(file, open_metadata))
+}
+
+/// Reads at most `max_bytes` from an already-opened regular file enforcing post-open size and
+/// streaming `Read::take(max_bytes + 1)` bounds.
+///
+/// # Errors
+///
+/// Returns `too_large_error` when the file exceeds `max_bytes`, or [`CoreError::Io`] on read failure.
+pub(crate) fn read_opened_regular_file_bounded<F>(
+    file: File,
+    open_metadata: &Metadata,
+    max_bytes: usize,
+    too_large_error: F,
+) -> Result<Vec<u8>, CoreError>
+where
+    F: FnOnce(usize, usize) -> CoreError,
+{
     let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
     if open_length > max_bytes {
         return Err(too_large_error(open_length, max_bytes));
     }
 
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; HASH_READ_BUFFER_BYTES];
-    let mut total_read: usize = 0;
-    loop {
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        total_read = total_read.saturating_add(bytes_read);
-        if total_read > max_bytes {
-            return Err(too_large_error(total_read, max_bytes));
-        }
-        if let Some(chunk) = buffer.get(..bytes_read) {
-            hasher.update(chunk);
-        }
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut bytes = Vec::with_capacity(open_length.min(max_bytes));
+    file.take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_large_error(bytes.len(), max_bytes));
     }
-    Ok(Some(Revision::from_sha256_hex(&hasher.finalize_hex())))
+    Ok(bytes)
 }
 
-/// Computes the canonical `sha256:<64-lowercase-hex>` [`Revision`] of a regular non-symlink file
-/// by streaming its exact on-disk bytes in bounded `8 KiB` chunks.
-///
-/// Returns `Ok(None)` when `path` does not exist (`ErrorKind::NotFound`).
+/// Reads up to `max_length` bytes starting at `start` from an already-opened regular file.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Io`] when `path` is a symlink, directory, special file, or cannot be read.
-pub(crate) fn hash_regular_file_revision(path: &Path) -> Result<Option<Revision>, CoreError> {
-    let link_metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CoreError::Io(error)),
-    };
-    let link_type = link_metadata.file_type();
-    if link_type.is_symlink() || !link_type.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Revision target must be a regular non-symlink file.",
-        )));
-    }
-    let mut file = match File::open(path) {
-        Ok(handle) => handle,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CoreError::Io(error)),
-    };
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Revision target must be a regular file.",
-        )));
-    }
-
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; HASH_READ_BUFFER_BYTES];
-    loop {
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        if let Some(chunk) = buffer.get(..bytes_read) {
-            hasher.update(chunk);
-        }
-    }
-    Ok(Some(Revision::from_sha256_hex(&hasher.finalize_hex())))
+/// Returns [`CoreError::Io`] when seeking or reading fails.
+pub(crate) fn read_opened_regular_file_range(
+    file: &mut File,
+    start: u64,
+    max_length: usize,
+) -> Result<Vec<u8>, CoreError> {
+    file.seek(SeekFrom::Start(start))?;
+    let max_length_u64 = u64::try_from(max_length).unwrap_or(u64::MAX);
+    let mut bytes = Vec::with_capacity(max_length.min(64 * 1024));
+    file.take(max_length_u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
-/// Verifies that the regular file at `target_path` still matches `expected` immediately prior to
-/// committing a write, rename, or delete.
-///
-/// # Errors
-///
-/// Returns [`CoreError::RevisionConflict`] when `target_path` is missing or its current SHA-256
-/// digest differs from `expected`, or [`CoreError::Io`] on symlink/special-file/read errors.
-pub(crate) fn verify_expected_file_revision(
-    target_path: &Path,
-    target_relative: &str,
-    expected: &Revision,
-) -> Result<(), CoreError> {
-    let current = hash_regular_file_revision(target_path)?;
-    match current {
-        Some(ref current_revision) if current_revision == expected => Ok(()),
-        other => Err(CoreError::RevisionConflict {
-            current_revision: other.map(Revision::into_string),
-            expected_revision: expected.as_str().to_owned(),
-            target: target_relative.to_owned(),
-        }),
-    }
-}
-
-/// Reads at most `max_bytes` from a non-symlink regular file with pre-open, post-open, and
-/// streaming `Read::take(max_bytes + 1)` enforcement against TOCTOU size growth and special files.
+/// Reads at most `max_bytes` from a non-symlink regular file with no-follow/non-blocking open,
+/// pre-open, post-open, and streaming `Read::take(max_bytes + 1)` enforcement against TOCTOU
+/// symlink swaps, FIFOs, and size growth.
 ///
 /// # Errors
 ///
@@ -233,39 +505,14 @@ where
     F: FnOnce(usize, usize) -> CoreError,
 {
     let link_metadata = fs::symlink_metadata(path)?;
-    let link_type = link_metadata.file_type();
-    if link_type.is_symlink() || !link_type.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Target path must be a regular non-symlink file.",
-        )));
-    }
+    verify_link_metadata_is_regular_file(&link_metadata)?;
     let pre_open_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
     if pre_open_length > max_bytes {
         return Err(too_large_error(pre_open_length, max_bytes));
     }
 
-    let file = File::open(path)?;
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Target path must be a regular file.",
-        )));
-    }
-    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
-    if open_length > max_bytes {
-        return Err(too_large_error(open_length, max_bytes));
-    }
-
-    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut bytes = Vec::with_capacity(open_length.min(max_bytes));
-    file.take(max_bytes_u64.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(too_large_error(bytes.len(), max_bytes));
-    }
-    Ok(bytes)
+    let (file, open_metadata) = open_regular_file_nofollow_with_metadata(path, &link_metadata)?;
+    read_opened_regular_file_bounded(file, &open_metadata, max_bytes, too_large_error)
 }
 
 /// Reads a bounded UTF-8 regular non-symlink file enforcing `max_bytes` via
@@ -286,41 +533,6 @@ where
     let bytes = read_regular_file_bounded_bytes(path, max_bytes, too_large_error)?;
     String::from_utf8(bytes)
         .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))
-}
-
-/// Reads up to `max_length` bytes starting at `start` from a non-symlink regular file with
-/// pre-open and post-open regular-file verification.
-///
-/// # Errors
-///
-/// Returns [`CoreError::Io`] when `path` is missing, symlinked, not a regular file, seeking fails,
-/// or reading fails.
-pub(crate) fn read_regular_file_range(
-    path: &Path,
-    start: u64,
-    max_length: usize,
-) -> Result<Vec<u8>, CoreError> {
-    let link_metadata = fs::symlink_metadata(path)?;
-    let link_type = link_metadata.file_type();
-    if link_type.is_symlink() || !link_type.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Target path must be a regular non-symlink file.",
-        )));
-    }
-    let mut file = File::open(path)?;
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Target path must be a regular file.",
-        )));
-    }
-    file.seek(SeekFrom::Start(start))?;
-    let max_length_u64 = u64::try_from(max_length).unwrap_or(u64::MAX);
-    let mut bytes = Vec::with_capacity(max_length.min(64 * 1024));
-    file.take(max_length_u64).read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// Removes a regular file from disk if present, ignoring [`ErrorKind::NotFound`].
@@ -357,39 +569,36 @@ pub(crate) fn rename_with_retry(source: &Path, target: &Path) -> Result<(), IoEr
     }
 }
 
-/// Reads a single `lstat` on a non-symlink regular file and returns `(weak_etag, size_bytes)`
-/// without reading or hashing the file body.
-///
-/// # Errors
-///
-/// Returns [`CoreError::Io`] when `path` is missing, symlinked, not a regular file, or unreadable.
-pub(crate) fn stat_regular_file_etag(path: &Path) -> Result<(String, u64), CoreError> {
-    let metadata = fs::symlink_metadata(path)?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() || !file_type.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Target path must be a regular non-symlink file.",
-        )));
+/// Compares two path segments case-insensitively without heap allocation, handling full Unicode
+/// case folds (including BMP multi-form letters such as `ς`/`σ`/`Σ`, `ſ`/`S`, `µ`/`Μ`, and
+/// length-changing folds such as `ß`/`SS`).
+#[must_use]
+pub(crate) fn segments_eq_case_insensitive(left: &str, right: &str) -> bool {
+    if left.eq_ignore_ascii_case(right) {
+        return true;
     }
-    let size_bytes = metadata.len();
-    let mtime_ns = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0_u128, |duration| duration.as_nanos());
-    Ok((format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes))
+    let left_folded = left
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase);
+    let right_folded = right
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase);
+    left_folded.eq(right_folded)
 }
 
-/// Strips `prefix` from `path` on path-segment boundaries, optionally folding ASCII case and
+/// Strips `prefix` from `path` on path-segment boundaries, optionally folding Unicode case and
 /// normalizing `/` vs `\` separators and Windows verbatim prefixes for case-insensitive filesystems.
 #[must_use]
 pub(crate) fn strip_path_prefix_with_case(
     path: &Path,
     prefix: &Path,
-    ignore_ascii_case: bool,
+    ignore_case: bool,
 ) -> Option<PathBuf> {
-    if !ignore_ascii_case {
+    if !ignore_case {
         return path.strip_prefix(prefix).ok().map(Path::to_path_buf);
     }
     let (Some(path_str), Some(prefix_str)) = (path.to_str(), prefix.to_str()) else {
@@ -403,7 +612,7 @@ pub(crate) fn strip_path_prefix_with_case(
     let prefix_matches = prefix_segments
         .iter()
         .zip(path_segments.iter())
-        .all(|(expected, actual)| expected.eq_ignore_ascii_case(actual));
+        .all(|(expected, actual)| segments_eq_case_insensitive(expected, actual));
     if !prefix_matches {
         return None;
     }
@@ -412,6 +621,51 @@ pub(crate) fn strip_path_prefix_with_case(
         suffix.push(segment);
     }
     Some(suffix)
+}
+
+/// Verifies that `path` exists on disk as a real directory and is neither a symbolic link nor
+/// a Windows reparse point.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] when `path` is a symlink, reparse
+/// point, or non-directory, or the underlying I/O error if `path` is missing or unreadable.
+pub(crate) fn verify_existing_non_symlink_directory(
+    path: &Path,
+    message: &str,
+) -> Result<(), CoreError> {
+    let normalized = normalize_directory_inspection_path(path);
+    let metadata = fs::symlink_metadata(&normalized)?;
+    verify_directory_metadata(&metadata, message)
+}
+
+/// Verifies that the regular file at `target_path` still matches `expected` immediately prior to
+/// committing a write, rename, or delete while enforcing `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::RevisionConflict`] when `target_path` is missing or its current SHA-256
+/// digest differs from `expected`, `too_large_error` when `target_path` exceeds `max_bytes`, or
+/// [`CoreError::Io`] on symlink/special-file/read errors.
+pub(crate) fn verify_expected_file_revision<F>(
+    target_path: &Path,
+    target_relative: &str,
+    expected: &Revision,
+    max_bytes: usize,
+    too_large_error: F,
+) -> Result<(), CoreError>
+where
+    F: FnOnce(usize, usize) -> CoreError,
+{
+    let current = hash_regular_file_bounded_revision(target_path, max_bytes, too_large_error)?;
+    match current {
+        Some(ref current_revision) if current_revision == expected => Ok(()),
+        other => Err(CoreError::RevisionConflict {
+            current_revision: other.map(Revision::into_string),
+            expected_revision: expected.as_str().to_owned(),
+            target: target_relative.to_owned(),
+        }),
+    }
 }
 
 /// Writes raw `bytes` atomically to `target_path` via an exclusively created (`create_new`)
@@ -527,44 +781,9 @@ pub(crate) fn write_bytes_atomically_new(
         create_parent_dirs,
         missing_parent_error,
     )?;
-
-    match fs::hard_link(&temp_path, target_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&temp_path);
-            return Ok(());
-        }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(CoreError::TargetPathExists);
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::Unsupported | ErrorKind::PermissionDenied
-            ) => {}
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(CoreError::Io(error));
-        }
-    }
-
-    match fs::symlink_metadata(target_path) {
-        Ok(_) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(CoreError::TargetPathExists);
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(CoreError::Io(error));
-        }
-    }
-
-    if let Err(rename_error) = rename_with_retry(&temp_path, target_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(CoreError::Io(rename_error));
-    }
-    Ok(())
+    commit_staged_new_file_with_linker(&temp_path, target_path, cfg!(windows), |source, target| {
+        fs::hard_link(source, target)
+    })
 }
 
 /// Writes UTF-8 `content` atomically to `target_path` via [`write_bytes_atomically`].
@@ -621,10 +840,149 @@ where
     )
 }
 
+/// Applies platform no-follow and non-blocking flags to `options`.
+fn apply_nofollow_open_flags(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+        options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(windows)]
+    options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+}
+
+/// Commits an already-staged sibling temporary file to a brand-new `target_path`, falling back
+/// from `link_fn` to absence verification + atomic rename when hard links are unsupported.
+fn commit_staged_new_file_with_linker<L>(
+    temp_path: &Path,
+    target_path: &Path,
+    is_windows: bool,
+    link_fn: L,
+) -> Result<(), CoreError>
+where
+    L: FnOnce(&Path, &Path) -> Result<(), IoError>,
+{
+    match link_fn(temp_path, target_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(temp_path);
+            return Ok(());
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(temp_path);
+            return Err(CoreError::TargetPathExists);
+        }
+        Err(error) if is_hard_link_unsupported_error_for_platform(&error, is_windows) => {}
+        Err(error) => {
+            let _ = fs::remove_file(temp_path);
+            return Err(CoreError::Io(error));
+        }
+    }
+
+    match fs::symlink_metadata(target_path) {
+        Ok(_) => {
+            let _ = fs::remove_file(temp_path);
+            return Err(CoreError::TargetPathExists);
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            let _ = fs::remove_file(temp_path);
+            return Err(CoreError::Io(error));
+        }
+    }
+
+    if let Err(rename_error) = rename_with_retry(temp_path, target_path) {
+        let _ = fs::remove_file(temp_path);
+        return Err(CoreError::Io(rename_error));
+    }
+    Ok(())
+}
+
+/// Returns the standardized [`CoreError::Io`] error used when a target is not a regular non-symlink file.
+fn invalid_regular_file_error() -> CoreError {
+    CoreError::Io(IoError::new(
+        ErrorKind::InvalidInput,
+        "Target path must be a regular non-symlink file.",
+    ))
+}
+
+/// Returns true when a `hard_link` error indicates the filesystem does not support hard links.
+fn is_hard_link_unsupported_error_for_platform(error: &IoError, is_windows: bool) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    is_windows
+        && matches!(
+            error.raw_os_error(),
+            Some(WINDOWS_ERROR_INVALID_FUNCTION | WINDOWS_ERROR_NOT_SUPPORTED)
+        )
+}
+
 /// Returns true when an atomic rename I/O error reflects a transient Windows sharing or access lock.
 #[cfg(any(test, windows))]
 fn is_retryable_windows_rename_error(error: &IoError) -> bool {
     error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Returns true when `error` indicates `open` rejected a symlink (`ELOOP`) or readerless FIFO (`ENXIO`).
+fn is_symlink_or_special_open_error(error: &IoError) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(UNIX_ERRNO_ELOOP | UNIX_ERRNO_ENXIO)
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Returns true when `raw` targets the Win32 device namespace (`\\.\...`, `//./...`, mixed)
+/// or a bare verbatim/device prefix (`\\.`/`\\?`).
+fn is_windows_device_namespace_or_bare_verbatim(raw: &str) -> bool {
+    matches!(
+        raw.as_bytes(),
+        [b'\\' | b'/', b'\\' | b'/', b'.' | b'?']
+            | [b'\\' | b'/', b'\\' | b'/', b'.', b'\\' | b'/', ..]
+    )
+}
+
+/// Maps `O_NOFOLLOW`/`O_NONBLOCK` symlink and special-file errors to [`ErrorKind::InvalidInput`].
+fn map_nofollow_open_error(error: IoError) -> CoreError {
+    if is_symlink_or_special_open_error(&error) {
+        return invalid_regular_file_error();
+    }
+    CoreError::Io(error)
+}
+
+/// Strips trailing separators and trailing `.` components so `symlink_metadata` inspects the
+/// directory entry itself instead of dereferencing a symbolic link on POSIX platforms.
+fn normalize_directory_inspection_path(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    normalized
+}
+
+/// Opens `path` read-only with platform no-follow/non-blocking flags and verifies regular-file
+/// status plus Unix `(dev, ino)` equality against the pre-open `link_metadata`.
+fn open_regular_file_nofollow_with_metadata(
+    path: &Path,
+    link_metadata: &Metadata,
+) -> Result<(File, Metadata), CoreError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_nofollow_open_flags(&mut options);
+
+    let file = options.open(path).map_err(map_nofollow_open_error)?;
+    let open_metadata = file.metadata()?;
+    verify_opened_regular_file(link_metadata, &open_metadata)?;
+    Ok((file, open_metadata))
 }
 
 /// Executes `rename_fn` with bounded exponential backoff on retryable Windows sharing errors.
@@ -658,34 +1016,88 @@ where
 
 /// Splits `raw` into its root classification and normalized non-empty path segments.
 fn split_comparable_path_segments(raw: &str) -> (PathPrefixRoot, Vec<&str>) {
-    let (root, body) = if let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-    {
-        if rest.len() >= 4
-            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
-            && matches!(rest.as_bytes()[3], b'\\' | b'/')
-        {
-            (PathPrefixRoot::Unc, &rest[4..])
-        } else if starts_with_windows_drive(rest) {
-            (PathPrefixRoot::WindowsDrive, rest)
+    let (root, body) = if let Some(verbatim_rest) = strip_windows_verbatim_prefix(raw) {
+        if let Some(unc_tail) = strip_windows_verbatim_unc_prefix(verbatim_rest) {
+            (PathPrefixRoot::Unc, unc_tail)
+        } else if starts_with_windows_drive_root(verbatim_rest) {
+            (PathPrefixRoot::WindowsDriveRoot, verbatim_rest)
         } else {
-            (PathPrefixRoot::Relative, raw)
+            (PathPrefixRoot::WindowsVerbatimOther, verbatim_rest)
         }
-    } else if raw.starts_with(r"\\") || (raw.starts_with("//") && !raw.starts_with("///")) {
-        (PathPrefixRoot::Unc, &raw[2..])
-    } else if starts_with_windows_drive(raw) {
-        (PathPrefixRoot::WindowsDrive, raw)
+    } else if is_windows_device_namespace_or_bare_verbatim(raw) {
+        (
+            PathPrefixRoot::WindowsDeviceNamespace,
+            raw.get(2..).unwrap_or(""),
+        )
+    } else if let Some(unc_tail) = raw.strip_prefix(r"\\") {
+        (PathPrefixRoot::Unc, unc_tail)
+    } else if let Some(unc_tail) = raw.strip_prefix("//").filter(|tail| !tail.starts_with('/')) {
+        (PathPrefixRoot::Unc, unc_tail)
+    } else if starts_with_windows_drive_root(raw) {
+        (PathPrefixRoot::WindowsDriveRoot, raw)
+    } else if starts_with_windows_drive_relative(raw) {
+        (PathPrefixRoot::WindowsDriveRelative, raw)
+    } else if let Some(root_relative_tail) = raw.strip_prefix('\\') {
+        (PathPrefixRoot::WindowsRootRelative, root_relative_tail)
     } else if raw.starts_with('/') {
         (PathPrefixRoot::Posix, raw)
     } else {
         (PathPrefixRoot::Relative, raw)
     };
 
-    let segments = body
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .collect();
+    let segments = match root {
+        PathPrefixRoot::Posix => body
+            .split('/')
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect(),
+        PathPrefixRoot::Relative => {
+            #[cfg(windows)]
+            {
+                body.split(['/', '\\'])
+                    .filter(|segment| !segment.is_empty() && *segment != ".")
+                    .collect()
+            }
+            #[cfg(not(windows))]
+            {
+                body.split('/')
+                    .filter(|segment| !segment.is_empty() && *segment != ".")
+                    .collect()
+            }
+        }
+        PathPrefixRoot::WindowsDriveRoot | PathPrefixRoot::WindowsRootRelative => body
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect(),
+        PathPrefixRoot::WindowsDriveRelative => {
+            let mut collected = Vec::new();
+            if let (Some(drive), Some(tail)) = (body.get(..2), body.get(2..)) {
+                collected.push(drive);
+                collected.extend(
+                    tail.split(['/', '\\'])
+                        .filter(|segment| !segment.is_empty() && *segment != "."),
+                );
+            }
+            collected
+        }
+        PathPrefixRoot::Unc => {
+            let mut collected = Vec::new();
+            for segment in body.split(['/', '\\']) {
+                if segment.is_empty() {
+                    continue;
+                }
+                if collected.len() >= 2 && segment == "." {
+                    continue;
+                }
+                collected.push(segment);
+            }
+            collected
+        }
+        PathPrefixRoot::WindowsDeviceNamespace | PathPrefixRoot::WindowsVerbatimOther => body
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .collect(),
+    };
+
     (root, segments)
 }
 
@@ -735,13 +1147,79 @@ fn stage_sibling_temp_file(
     Ok(temp_path)
 }
 
-/// Returns true when `raw` begins with a Windows drive designator (`C:`, `C:\`, or `C:/`).
-fn starts_with_windows_drive(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+/// Returns true when `raw` begins with a Windows drive-relative prefix (`C:` or `C:rel`).
+fn starts_with_windows_drive_relative(raw: &str) -> bool {
+    matches!(
+        raw.as_bytes(),
+        [drive, b':', ..] if drive.is_ascii_alphabetic()
+    ) && !starts_with_windows_drive_root(raw)
+}
+
+/// Returns true when `raw` begins with a Windows drive-root prefix (`C:\` or `C:/`).
+fn starts_with_windows_drive_root(raw: &str) -> bool {
+    matches!(
+        raw.as_bytes(),
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+    )
+}
+
+/// Strips a Windows verbatim prefix (`\\?\`, `//?/`, or mixed-slash equivalents).
+fn strip_windows_verbatim_prefix(raw: &str) -> Option<&str> {
+    match raw.as_bytes() {
+        [b'\\' | b'/', b'\\' | b'/', b'?', b'\\' | b'/', ..] => raw.get(4..),
+        _ => None,
+    }
+}
+
+/// Strips an ASCII case-insensitive `UNC\` or `UNC/` prefix following a Windows verbatim root.
+fn strip_windows_verbatim_unc_prefix(verbatim_rest: &str) -> Option<&str> {
+    let bytes = verbatim_rest.as_bytes();
+    if bytes.len() >= 4
+        && bytes
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC"))
+        && matches!(bytes.get(3), Some(b'\\' | b'/'))
+    {
+        verbatim_rest.get(4..)
+    } else {
+        None
+    }
+}
+
+/// Verifies that `metadata` belongs to a real directory and neither a symlink nor reparse point.
+fn verify_directory_metadata(metadata: &Metadata, message: &str) -> Result<(), CoreError> {
+    if is_symlink_or_reparse_point(metadata) || !metadata.is_dir() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            message,
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies that pre-open `symlink_metadata` belongs to a regular non-symlink, non-reparse file.
+fn verify_link_metadata_is_regular_file(link_metadata: &Metadata) -> Result<(), CoreError> {
+    if is_symlink_or_reparse_point(link_metadata) || !link_metadata.file_type().is_file() {
+        return Err(invalid_regular_file_error());
+    }
+    Ok(())
+}
+
+/// Verifies post-open handle metadata is a regular non-reparse file matching pre-open Unix identity.
+fn verify_opened_regular_file(
+    link_metadata: &Metadata,
+    open_metadata: &Metadata,
+) -> Result<(), CoreError> {
+    if is_symlink_or_reparse_point(open_metadata) || !open_metadata.is_file() {
+        return Err(invalid_regular_file_error());
+    }
+    #[cfg(unix)]
+    if link_metadata.dev() != open_metadata.dev() || link_metadata.ino() != open_metadata.ino() {
+        return Err(invalid_regular_file_error());
+    }
+    #[cfg(not(unix))]
+    let _ = link_metadata;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -831,9 +1309,11 @@ mod tests {
         )
         .expect("initial create must succeed");
 
-        let rev1 = hash_regular_file_revision(&file_path)
-            .expect("hash v1")
-            .expect("file exists");
+        let rev1 = hash_regular_file_bounded_revision(&file_path, 1024, |length, max_length| {
+            CoreError::NomFileTooLarge { length, max_length }
+        })
+        .expect("hash v1")
+        .expect("file exists");
         assert_eq!(rev1, Revision::from_bytes(b"v1"));
 
         let duplicate_create = write_bytes_atomically_new(
@@ -857,7 +1337,13 @@ mod tests {
             CoreError::InvalidRelativeNomPath,
             |target| {
                 fs::write(target, "v2-external").expect("simulate concurrent write");
-                verify_expected_file_revision(target, "doc.nom", &rev1)
+                verify_expected_file_revision(
+                    target,
+                    "doc.nom",
+                    &rev1,
+                    1024,
+                    |length, max_length| CoreError::NomFileTooLarge { length, max_length },
+                )
             },
         );
         assert!(matches!(
@@ -990,5 +1476,715 @@ mod tests {
             strip_path_prefix_with_case(posix_file, Path::new("/home/User/Vault"), false),
             Some(PathBuf::from(".stratomicon").join("config.nom"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_file_bounded_bytes_must_never_follow_concurrent_symlink_swap() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let directory = unique_temp_dir("toctou-symlink");
+        let vault_directory = directory.join("vault");
+        fs::create_dir_all(&vault_directory).expect("create vault dir");
+        let outside_secret = directory.join("outside-secret.txt");
+        fs::write(&outside_secret, b"OUTSIDE-SECRET").expect("write outside secret");
+
+        let target = vault_directory.join("note.txt");
+        let staged_regular = vault_directory.join(".stage-regular");
+        let staged_link = vault_directory.join(".stage-link");
+        fs::write(&target, b"VAULT-OK").expect("write initial file");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let target_swap = target.clone();
+        let outside_swap = outside_secret.clone();
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(AtomicOrdering::Relaxed) {
+                let _ = fs::remove_file(&staged_link);
+                let _ = std::os::unix::fs::symlink(&outside_swap, &staged_link);
+                let _ = fs::rename(&staged_link, &target_swap);
+
+                let _ = fs::write(&staged_regular, b"VAULT-OK");
+                let _ = fs::rename(&staged_regular, &target_swap);
+            }
+        });
+
+        let secret_revision = Revision::from_bytes(b"OUTSIDE-SECRET");
+        let mut leaked_outside = false;
+        for _ in 0..10_000 {
+            if let Ok(bytes) =
+                read_regular_file_bounded_bytes(&target, 1024, |length, max_length| {
+                    CoreError::RawTextFileTooLarge { length, max_length }
+                })
+            {
+                if bytes == b"OUTSIDE-SECRET" {
+                    leaked_outside = true;
+                    break;
+                }
+            }
+            if let Ok(Some(revision)) =
+                hash_regular_file_bounded_revision(&target, 1024, |length, max_length| {
+                    CoreError::RawTextFileTooLarge { length, max_length }
+                })
+            {
+                if revision == secret_revision {
+                    leaked_outside = true;
+                    break;
+                }
+            }
+            if let Ok((mut file, _)) = open_regular_file_nofollow(&target) {
+                if let Ok(range_bytes) = read_opened_regular_file_range(&mut file, 0, 1024) {
+                    if range_bytes == b"OUTSIDE-SECRET" {
+                        leaked_outside = true;
+                        break;
+                    }
+                }
+            }
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        swapper.join().expect("join swapper");
+        let _ = fs::remove_dir_all(&directory);
+
+        assert!(
+            !leaked_outside,
+            "fs_util readers and hashers must never follow a concurrently swapped symlink outside the vault"
+        );
+    }
+
+    #[test]
+    fn hash_regular_file_revision_rejects_oversized_sparse_files_without_unbounded_streaming() {
+        let directory = unique_temp_dir("unbounded-hash-dos");
+        fs::create_dir_all(&directory).expect("create temp dir");
+        let oversized_path = directory.join("oversized.bin");
+        let file = File::create(&oversized_path).expect("create sparse file");
+        let max_bytes = crate::storage::files::MAX_VAULT_BINARY_BYTES;
+        let oversized_length = (max_bytes as u64) * 2;
+        file.set_len(oversized_length).expect("set sparse length");
+        drop(file);
+
+        let dummy_revision = Revision::from_bytes(b"dummy");
+        let hash_result =
+            hash_regular_file_bounded_revision(&oversized_path, max_bytes, |length, max_length| {
+                CoreError::BinaryFileTooLarge { length, max_length }
+            });
+        let verify_result = verify_expected_file_revision(
+            &oversized_path,
+            "oversized.bin",
+            &dummy_revision,
+            max_bytes,
+            |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
+        );
+        let _ = fs::remove_dir_all(&directory);
+        assert!(
+            matches!(
+                hash_result,
+                Err(CoreError::BinaryFileTooLarge {
+                    max_length,
+                    ..
+                }) if max_length == max_bytes
+            ),
+            "expected BinaryFileTooLarge instead of unbounded streaming hash of oversized sparse file"
+        );
+        assert!(
+            matches!(
+                verify_result,
+                Err(CoreError::BinaryFileTooLarge {
+                    max_length,
+                    ..
+                }) if max_length == max_bytes
+            ),
+            "expected BinaryFileTooLarge from verify_expected_file_revision on oversized sparse file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_rejects_fifo_and_concurrent_fifo_swap_without_blocking() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let directory = unique_temp_dir("toctou-fifo");
+        fs::create_dir_all(&directory).expect("create temp dir");
+        let direct_fifo = directory.join("direct.fifo");
+        let mkfifo_status = Command::new("mkfifo").arg(&direct_fifo).status();
+        let Ok(status) = mkfifo_status else {
+            let _ = fs::remove_dir_all(&directory);
+            return;
+        };
+        if !status.success() {
+            let _ = fs::remove_dir_all(&directory);
+            return;
+        }
+
+        // Direct FIFO open must fail immediately with InvalidInput without blocking for a writer.
+        assert!(matches!(
+            open_regular_file_nofollow(&direct_fifo),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            read_regular_file_bounded_bytes(&direct_fifo, 1024, |length, max_length| {
+                CoreError::RawTextFileTooLarge { length, max_length }
+            }),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            hash_regular_file_bounded_revision(&direct_fifo, 1024, |length, max_length| {
+                CoreError::RawTextFileTooLarge { length, max_length }
+            }),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            open_regular_file_nofollow(&direct_fifo)
+                .and_then(|(mut file, _)| read_opened_regular_file_range(&mut file, 0, 1024)),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+
+        // Concurrent regular-file <-> FIFO swap must never hang in open(2).
+        let target = directory.join("race-target");
+        let staged_regular = directory.join(".stage-regular");
+        let staged_fifo = directory.join(".stage-fifo");
+        fs::write(&target, b"VAULT-OK").expect("write initial target");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let target_swap = target.clone();
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(AtomicOrdering::Relaxed) {
+                let _ = fs::remove_file(&staged_fifo);
+                if Command::new("mkfifo")
+                    .arg(&staged_fifo)
+                    .status()
+                    .is_ok_and(|exit| exit.success())
+                {
+                    let _ = fs::rename(&staged_fifo, &target_swap);
+                }
+                let _ = fs::write(&staged_regular, b"VAULT-OK");
+                let _ = fs::rename(&staged_regular, &target_swap);
+            }
+        });
+
+        for _ in 0..500 {
+            let _ = read_regular_file_bounded_bytes(&target, 1024, |length, max_length| {
+                CoreError::RawTextFileTooLarge { length, max_length }
+            });
+            let _ = hash_regular_file_bounded_revision(&target, 1024, |length, max_length| {
+                CoreError::RawTextFileTooLarge { length, max_length }
+            });
+            let _ = open_regular_file_nofollow(&target)
+                .and_then(|(mut file, _)| read_opened_regular_file_range(&mut file, 0, 1024));
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        swapper.join().expect("join fifo swapper");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_and_eloop_mapping_reject_symlinks_and_directories() {
+        let directory = unique_temp_dir("nofollow-direct");
+        fs::create_dir_all(&directory).expect("create temp dir");
+        let regular_path = directory.join("regular.txt");
+        fs::write(&regular_path, b"payload").expect("write regular file");
+
+        let (file, metadata) =
+            open_regular_file_nofollow(&regular_path).expect("regular file open must succeed");
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), 7);
+        drop(file);
+
+        let symlink_path = directory.join("link.txt");
+        std::os::unix::fs::symlink(&regular_path, &symlink_path).expect("create symlink");
+        assert!(matches!(
+            open_regular_file_nofollow(&symlink_path),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            open_regular_file_nofollow(&directory),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            let eloop_error = IoError::from_raw_os_error(UNIX_ERRNO_ELOOP);
+            assert!(matches!(
+                map_nofollow_open_error(eloop_error),
+                CoreError::Io(ref error) if error.kind() == ErrorKind::InvalidInput
+            ));
+            let enxio_error = IoError::from_raw_os_error(UNIX_ERRNO_ENXIO);
+            assert!(matches!(
+                map_nofollow_open_error(enxio_error),
+                CoreError::Io(ref error) if error.kind() == ErrorKind::InvalidInput
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_append_nofollow_creates_appends_and_rejects_symlinks_dirs_and_fifos() {
+        use std::process::Command;
+
+        let directory = unique_temp_dir("append-nofollow");
+        fs::create_dir_all(&directory).expect("create temp dir");
+
+        let fresh_path = directory.join("fresh.log");
+        let mut created =
+            open_regular_file_append_nofollow(&fresh_path).expect("create fresh file");
+        created.write_all(b"first\n").expect("write first line");
+        drop(created);
+
+        let mut reopened =
+            open_regular_file_append_nofollow(&fresh_path).expect("reopen existing file");
+        reopened.write_all(b"second\n").expect("write second line");
+        drop(reopened);
+        assert_eq!(
+            fs::read_to_string(&fresh_path).expect("read appended file"),
+            "first\nsecond\n"
+        );
+
+        let symlink_path = directory.join("link.log");
+        std::os::unix::fs::symlink(&fresh_path, &symlink_path).expect("create symlink");
+        assert!(matches!(
+            open_regular_file_append_nofollow(&symlink_path),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+
+        let dangling_link = directory.join("dangling.log");
+        std::os::unix::fs::symlink(directory.join("missing.target"), &dangling_link)
+            .expect("create dangling symlink");
+        assert!(matches!(
+            open_regular_file_append_nofollow(&dangling_link),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+
+        assert!(matches!(
+            open_regular_file_append_nofollow(&directory),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+
+        let fifo_path = directory.join("append.fifo");
+        if Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|exit| exit.success())
+        {
+            assert!(matches!(
+                open_regular_file_append_nofollow(&fifo_path),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn ensure_non_symlink_directory_creates_dirs_and_rejects_files_and_symlinks() {
+        let directory = unique_temp_dir("non-symlink-dir");
+        fs::create_dir_all(&directory).expect("create root temp dir");
+
+        let child_dir = directory.join("child");
+        ensure_dir_not_symlinked(&child_dir, "must be non-symlink dir")
+            .expect("missing directory is allowed by ensure_dir_not_symlinked");
+        ensure_non_symlink_directory(&child_dir, "must be non-symlink dir")
+            .expect("ensure_non_symlink_directory must create missing dir");
+        assert!(child_dir.is_dir());
+        ensure_non_symlink_directory(&child_dir, "must be non-symlink dir")
+            .expect("idempotent on existing real directory");
+
+        let regular_file = directory.join("not-a-dir");
+        fs::write(&regular_file, b"data").expect("write regular file");
+        assert!(matches!(
+            ensure_dir_not_symlinked(&regular_file, "must be non-symlink dir"),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            ensure_non_symlink_directory(&regular_file, "must be non-symlink dir"),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_dir = directory.join("link-dir");
+            std::os::unix::fs::symlink(&child_dir, &link_dir).expect("create dir symlink");
+            assert!(matches!(
+                ensure_dir_not_symlinked(&link_dir, "must be non-symlink dir"),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ));
+            assert!(matches!(
+                ensure_non_symlink_directory(&link_dir, "must be non-symlink dir"),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_non_symlink_directory_must_not_accept_concurrently_created_symlink() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let directory = unique_temp_dir("ensure-dir-toctou");
+        let outside_directory = directory.join("outside");
+        fs::create_dir_all(&outside_directory).expect("create outside directory");
+        let target = directory.join("child");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let target_swap = target.clone();
+        let outside_swap = outside_directory.clone();
+        // Only toggles symlink creation/removal; `remove_file` returns EISDIR on a real directory
+        // and cannot delete or alter a real directory created by `ensure_non_symlink_directory`.
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(AtomicOrdering::Relaxed) {
+                let _ = fs::remove_file(&target_swap);
+                let _ = std::os::unix::fs::symlink(&outside_swap, &target_swap);
+            }
+        });
+
+        let mut bypassed = false;
+        for _ in 0..20_000 {
+            if ensure_non_symlink_directory(&target, "must be non-symlink dir").is_ok() {
+                let valid_real_directory = fs::symlink_metadata(&target)
+                    .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir());
+                if !valid_real_directory {
+                    bypassed = true;
+                    break;
+                }
+                let _ = fs::remove_dir(&target);
+            }
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        swapper.join().expect("join swapper");
+        let _ = fs::remove_dir_all(&directory);
+
+        assert!(
+            !bypassed,
+            "ensure_non_symlink_directory returned Ok(()) when target was a symlink or absent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dir_not_symlinked_and_non_symlink_dir_reject_trailing_slash_and_dot() {
+        let directory = unique_temp_dir("trailing-slash-symlink");
+        let outside_directory = directory.join("outside");
+        fs::create_dir_all(&outside_directory).expect("create outside directory");
+        let link_directory = directory.join("link-dir");
+        std::os::unix::fs::symlink(&outside_directory, &link_directory)
+            .expect("create symlink directory");
+
+        let trailing_slash = PathBuf::from(format!("{}/", link_directory.display()));
+        let trailing_dot = link_directory.join(".");
+        let trailing_dot_slash = PathBuf::from(format!("{}/./", link_directory.display()));
+
+        for candidate in [&trailing_slash, &trailing_dot, &trailing_dot_slash] {
+            assert!(
+                matches!(
+                    ensure_dir_not_symlinked(candidate, "must be non-symlink dir"),
+                    Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+                ),
+                "ensure_dir_not_symlinked must reject symlink path `{}`",
+                candidate.display()
+            );
+            assert!(
+                matches!(
+                    ensure_non_symlink_directory(candidate, "must be non-symlink dir"),
+                    Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+                ),
+                "ensure_non_symlink_directory must reject symlink path `{}`",
+                candidate.display()
+            );
+        }
+
+        let dangling_link = directory.join("dangling-link");
+        std::os::unix::fs::symlink(directory.join("missing-target"), &dangling_link)
+            .expect("create dangling symlink");
+        let dangling_trailing_slash = PathBuf::from(format!("{}/", dangling_link.display()));
+        assert!(
+            matches!(
+                ensure_dir_not_symlinked(&dangling_trailing_slash, "must be non-symlink dir"),
+                Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "ensure_dir_not_symlinked must reject dangling symlink with trailing slash"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_path_prefix_with_case_must_not_split_posix_paths_on_backslash() {
+        let root_directory = unique_temp_dir("posix-backslash");
+        let vault_directory = root_directory.join("vault");
+        let outside_sibling_directory = root_directory.join(r"vault\outside");
+        let notes_directory = vault_directory.join("notes");
+        fs::create_dir_all(&notes_directory).expect("create vault notes directory");
+        fs::create_dir_all(&outside_sibling_directory).expect("create outside sibling directory");
+
+        let outside_file = outside_sibling_directory.join("secret.nom");
+        fs::write(&outside_file, b"outside").expect("write outside file");
+        let hidden_file = vault_directory.join(r".\hidden.nom");
+        fs::write(&hidden_file, b"hidden").expect("write hidden file");
+        let literal_backslash_file = notes_directory.join(r"a\b.nom");
+        fs::write(&literal_backslash_file, b"inside").expect("write literal backslash file");
+
+        let store = crate::storage::files::FileStore::open(
+            vault_directory.to_str().expect("utf8 vault path"),
+            &[],
+        )
+        .expect("open vault");
+        let canonical_outside = fs::canonicalize(&outside_file).expect("canonical outside");
+        let canonical_hidden = fs::canonicalize(&hidden_file).expect("canonical hidden");
+        let canonical_inside =
+            fs::canonicalize(&literal_backslash_file).expect("canonical inside file");
+
+        assert_eq!(
+            strip_path_prefix_with_case(&canonical_outside, store.canonical_root(), true),
+            None,
+            "POSIX sibling directory containing literal backslash must not match vault prefix"
+        );
+        assert_eq!(
+            store.canonical_relative_path(&canonical_outside),
+            None,
+            "canonical_relative_path must reject outside POSIX sibling directory containing backslash"
+        );
+        assert_eq!(
+            store.canonical_relative_path(&canonical_hidden),
+            None,
+            "canonical_relative_path must not strip leading dot via backslash splitting on POSIX"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(&canonical_inside, store.canonical_root(), true),
+            Some(PathBuf::from("notes").join(r"a\b.nom")),
+            "POSIX filename containing literal backslash must remain a single segment"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"vault\outside/secret.nom"),
+                Path::new("vault"),
+                true,
+            ),
+            None,
+            "POSIX relative path containing literal backslash must not match prefix"
+        );
+
+        let _ = fs::remove_dir_all(&root_directory);
+    }
+
+    #[test]
+    fn strip_path_prefix_with_case_rejects_mismatched_windows_root_namespaces() {
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"\\.\FileServer\Share\Vault\config.nom"),
+                Path::new(r"\\FileServer\Share\Vault"),
+                true,
+            ),
+            None,
+            "Win32 device namespace must never match UNC prefix"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new("//./FileServer/Share/Vault/config.nom"),
+                Path::new("//FileServer/Share/Vault"),
+                true,
+            ),
+            None,
+            "Forward-slash Win32 device namespace must never match UNC prefix"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"\\?\UNC\.\FileServer\Share\Vault\config.nom"),
+                Path::new(r"\\FileServer\Share\Vault"),
+                true,
+            ),
+            None,
+            "UNC path with leading dot host must never match distinct UNC server"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"\\?\Volume{1234}\Vault\config.nom"),
+                Path::new(r"?\Volume{1234}\Vault"),
+                true,
+            ),
+            None,
+            "Windows verbatim volume path must never match relative prefix"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"\/?\Volume{1234}\Vault\config.nom"),
+                Path::new(r"?\Volume{1234}\Vault"),
+                true,
+            ),
+            None,
+            "Mixed-slash Windows verbatim volume path must never match relative prefix"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"\\?\Volume{1234}\Vault\config.nom"),
+                Path::new(r"\\?\Volume{1234}\vault"),
+                true,
+            ),
+            Some(PathBuf::from("config.nom")),
+            "Matching Windows verbatim volume paths must strip cleanly"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(Path::new(r"\Vault\config.nom"), Path::new("Vault"), true,),
+            None,
+            "Windows current-drive root-relative path must never match relative prefix"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(Path::new(r"C:\Vault\config.nom"), Path::new("C:"), true,),
+            None,
+            "Drive-relative C: prefix must not match drive-root C:\\ path"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(Path::new(r"C:Vault\config.nom"), Path::new(r"C:\"), true,),
+            None,
+            "Drive-root C:\\ prefix must not match drive-relative C: path"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(Path::new(r"\\?\C:"), Path::new(r"C:\"), true),
+            None,
+            "Raw volume device \\\\?\\C: must not match drive root C:\\"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(Path::new(r"\\.\pipe\test"), Path::new(r"\\?"), true),
+            None,
+            "Bare \\\\? must never match Win32 device namespace paths"
+        );
+    }
+
+    #[test]
+    fn strip_path_prefix_with_case_folds_unicode_segments_on_case_insensitive_paths() {
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"C:\Vaults\BÜRO\.stratomicon\config.nom"),
+                Path::new(r"C:\Vaults\Büro"),
+                true,
+            ),
+            Some(PathBuf::from(".stratomicon").join("config.nom")),
+            "case-insensitive prefix stripping must fold Unicode letters like ü/Ü"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"\\?\C:\büro\Notes\Alpha.nom"),
+                Path::new(r"C:\Büro"),
+                true,
+            ),
+            Some(PathBuf::from("Notes").join("Alpha.nom")),
+            "verbatim Windows prefix stripping must fold Unicode segments"
+        );
+        assert_eq!(
+            strip_path_prefix_with_case(
+                Path::new(r"C:\Vaults\Σ\notes.nom"),
+                Path::new(r"C:\Vaults\ς"),
+                true,
+            ),
+            Some(PathBuf::from("notes.nom")),
+            "case-insensitive prefix stripping must fold BMP multi-form letters like ς/Σ"
+        );
+    }
+
+    #[test]
+    fn write_bytes_atomically_new_falls_back_on_windows_unsupported_hard_link_os_errors() {
+        let directory = unique_temp_dir("windows-hardlink-fallback");
+        fs::create_dir_all(&directory).expect("create temp dir");
+
+        for raw_code in [1_i32, 50_i32] {
+            let target_path = directory.join(format!("fresh-{raw_code}.nom"));
+            let temp_path = stage_sibling_temp_file(
+                &target_path,
+                "stratomicon-test",
+                ".tmp",
+                b"fresh-bytes",
+                false,
+                CoreError::InvalidVaultPathSegment,
+            )
+            .expect("stage temp file");
+
+            commit_staged_new_file_with_linker(&temp_path, &target_path, true, |_, _| {
+                Err(IoError::from_raw_os_error(raw_code))
+            })
+            .expect("Windows FAT32/exFAT/network hard-link error must fall back to rename");
+
+            assert_eq!(
+                fs::read(&target_path).expect("read committed file"),
+                b"fresh-bytes"
+            );
+            assert!(!temp_path.exists(), "staged temp file must be consumed");
+
+            // Fallback must still refuse to overwrite an existing target.
+            let conflict_temp = stage_sibling_temp_file(
+                &target_path,
+                "stratomicon-test",
+                ".tmp",
+                b"overwrite-attempt",
+                false,
+                CoreError::InvalidVaultPathSegment,
+            )
+            .expect("stage conflict temp file");
+            let conflict_result =
+                commit_staged_new_file_with_linker(&conflict_temp, &target_path, true, |_, _| {
+                    Err(IoError::from_raw_os_error(raw_code))
+                });
+            assert!(
+                matches!(conflict_result, Err(CoreError::TargetPathExists)),
+                "fallback must refuse to overwrite existing target for Win32 error {raw_code}"
+            );
+            assert!(
+                !conflict_temp.exists(),
+                "staged temp file must be cleaned up on conflict"
+            );
+            assert_eq!(
+                fs::read(&target_path).expect("existing file must remain intact"),
+                b"fresh-bytes"
+            );
+        }
+
+        // Non-Windows platforms must not treat raw OS error 50 as unsupported hard link.
+        let non_windows_target = directory.join("non-windows-50.nom");
+        let non_windows_temp = stage_sibling_temp_file(
+            &non_windows_target,
+            "stratomicon-test",
+            ".tmp",
+            b"payload",
+            false,
+            CoreError::InvalidVaultPathSegment,
+        )
+        .expect("stage non-windows temp");
+        let non_windows_result = commit_staged_new_file_with_linker(
+            &non_windows_temp,
+            &non_windows_target,
+            false,
+            |_, _| Err(IoError::from_raw_os_error(50)),
+        );
+        assert!(
+            matches!(non_windows_result, Err(CoreError::Io(_))),
+            "non-Windows platform must propagate unrelated raw OS error 50"
+        );
+        assert!(!non_windows_temp.exists());
+        assert!(!non_windows_target.exists());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hard_link_unsupported_os_errors_decode_outside_unsupported_kind() {
+        for raw_code in [WINDOWS_ERROR_INVALID_FUNCTION, WINDOWS_ERROR_NOT_SUPPORTED] {
+            let error = IoError::from_raw_os_error(raw_code);
+            assert!(
+                is_hard_link_unsupported_error_for_platform(&error, true),
+                "Win32 error {raw_code} must trigger hard-link fallback on Windows"
+            );
+        }
     }
 }

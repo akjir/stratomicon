@@ -3,15 +3,21 @@
 
 //! Unpacked plugin directory hashing, bounded file reads, and unified [`PluginPackageSource`] backend.
 
-use std::fs::{self, DirEntry, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::fs::{self, DirEntry, File, Metadata};
+use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_library::{
-    encode_hex_lower, CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_HASH_DOMAIN,
+    encode_hex_lower, if_none_match_matches, if_range_matches_strong, parse_single_byte_range,
+    ByteRangeResult, CanonicalDigestHasher, Sha256, MAX_HTTP_RANGE_CHUNK_BYTES,
+    PLUGIN_PACKAGE_HASH_DOMAIN,
 };
 
 use crate::error::PluginError;
@@ -19,6 +25,74 @@ use crate::manifest::paths;
 use crate::package::archive::{
     self, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
 };
+use crate::package::safe_fs::{
+    self, AssetIntegrityCheck, FileIdentity, OpenRegularFileOutcome, PackageHashSummary,
+    RegularFileOpenPolicy, VerifiedPackageFile,
+};
+
+/// Maximum initial buffer reservation when reading an unpacked regular file (64 KiB).
+const INITIAL_FILE_RESERVE_BYTES: usize = 64 * 1024;
+
+/// Maximum bounded retries when a concurrent atomic rename swaps a regular directory asset inode
+/// between containment walking and no-follow opening.
+const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 16;
+
+/// Maximum total directory entries scanned (including skipped hidden/symlink entries) while
+/// traversing an unpacked plugin directory to bound filesystem traversal work.
+const MAX_SCANNED_DIRECTORY_ENTRIES: usize = MAX_ARCHIVE_ENTRIES * 8;
+
+/// Outcome of a single-fd or single-archive conditional plugin asset read (`GET` or `HEAD`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConditionalPluginAssetRead {
+    /// Complete asset payload (`200 OK`) consistent with `etag`.
+    Full {
+        /// Exact asset bytes read from the verified file descriptor or archive entry.
+        body: Vec<u8>,
+        /// Quoted HTTP `ETag` validator derived from the same asset version.
+        etag: String,
+    },
+    /// Zero-body metadata outcome for full `HEAD` requests (`200 OK`).
+    Head {
+        /// Quoted HTTP `ETag` validator.
+        etag: String,
+        /// Exact total asset size in bytes.
+        total_size: u64,
+    },
+    /// Client validator matched without reading or decompressing the body (`304 Not Modified`).
+    NotModified {
+        /// Matching quoted HTTP `ETag` validator.
+        etag: String,
+    },
+    /// Satisfied single byte range (`206 Partial Content`) consistent with `etag` and `total_size`.
+    Partial {
+        /// Slice bytes (`end - start + 1` bytes).
+        body: Vec<u8>,
+        /// Inclusive zero-based byte end offset.
+        end: u64,
+        /// Quoted HTTP `ETag` validator derived from the same asset version.
+        etag: String,
+        /// Inclusive zero-based byte start offset.
+        start: u64,
+        /// Exact total asset size in bytes derived from the same asset version.
+        total_size: u64,
+    },
+    /// Zero-body metadata outcome for ranged `HEAD` requests (`206 Partial Content`).
+    PartialHead {
+        /// Inclusive zero-based byte end offset.
+        end: u64,
+        /// Quoted HTTP `ETag` validator.
+        etag: String,
+        /// Inclusive zero-based byte start offset.
+        start: u64,
+        /// Exact total asset size in bytes.
+        total_size: u64,
+    },
+    /// Requested byte range fell outside asset bounds (`416 Range Not Satisfiable`).
+    RangeNotSatisfiable {
+        /// Exact total asset size in bytes for `Content-Range: bytes */<total_size>`.
+        total_size: u64,
+    },
+}
 
 /// Identifies the storage format of a loaded runtime plugin package.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -45,6 +119,18 @@ impl PluginPackageFormat {
     }
 }
 
+/// Parameters governing a conditional plugin asset read (`GET` or `HEAD`).
+pub(crate) struct ConditionalAssetRequest<'a> {
+    pub(crate) head_only: bool,
+    pub(crate) if_none_match: Option<&'a str>,
+    pub(crate) if_range: Option<&'a str>,
+    pub(crate) integrity: AssetIntegrityCheck,
+    pub(crate) max_bytes: usize,
+    pub(crate) package_sha256: Option<&'a str>,
+    pub(crate) range_header: Option<&'a str>,
+    pub(crate) raw_relative_path: &'a str,
+}
+
 /// Unified read-only package backend powering both unpacked directories and `.nomp` archives.
 #[derive(Clone, Debug)]
 pub(crate) enum PluginPackageSource {
@@ -62,14 +148,16 @@ impl PluginPackageSource {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, exceeds
+    /// `max_bytes`, or violates `integrity`.
     pub(crate) fn compute_asset_etag(
         &self,
         raw_relative_path: &str,
         package_sha256: Option<&str>,
         max_bytes: usize,
+        integrity: AssetIntegrityCheck,
     ) -> Result<String, PluginError> {
-        self.compute_asset_etag_and_size(raw_relative_path, package_sha256, max_bytes)
+        self.compute_asset_etag_and_size(raw_relative_path, package_sha256, max_bytes, integrity)
             .map(|(etag, _)| etag)
     }
 
@@ -79,75 +167,69 @@ impl PluginPackageSource {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, exceeds
+    /// `max_bytes`, or violates `integrity`.
     pub(crate) fn compute_asset_etag_and_size(
         &self,
         raw_relative_path: &str,
         package_sha256: Option<&str>,
         max_bytes: usize,
+        integrity: AssetIntegrityCheck,
     ) -> Result<(String, u64), PluginError> {
-        let mut hasher = Sha256::new();
-        hasher.update(b"stratomicon-plugin-asset-etag-v1\0");
-        if let Some(digest) = package_sha256 {
-            hasher.update(digest.as_bytes());
-        }
-        hasher.update(b"\0");
-        let total_size = match self {
+        match self {
             Self::Archive(archive) => {
                 let (crc32, uncompressed_size) =
-                    archive.entry_validator_parts(raw_relative_path, max_bytes)?;
+                    archive.entry_validator_parts(raw_relative_path, max_bytes, integrity)?;
+                let mut hasher = Sha256::new();
+                hasher.update(b"stratomicon-plugin-asset-etag-v1\0");
+                if let Some(digest) = package_sha256 {
+                    hasher.update(digest.as_bytes());
+                }
+                hasher.update(b"\0");
                 hasher.update(b"archive\0");
                 hasher.update(raw_relative_path.as_bytes());
                 hasher.update(b"\0");
                 hasher.update(&crc32.to_le_bytes());
                 hasher.update(&uncompressed_size.to_le_bytes());
-                u64::from(uncompressed_size)
+                let digest = hasher.finalize();
+                let prefix = digest.get(..16).unwrap_or(&digest);
+                Ok((
+                    format!("\"{}\"", encode_hex_lower(prefix)),
+                    u64::from(uncompressed_size),
+                ))
             }
             Self::Directory(canonical_root) => {
                 let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
-                let metadata = fs::symlink_metadata(&target)?;
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(PluginError::InvalidRelativePath);
-                }
-                let size_u64 = metadata.len();
-                let size_usize = usize::try_from(size_u64).unwrap_or(usize::MAX);
-                if size_usize > max_bytes {
-                    return Err(PluginError::AssetTooLarge {
-                        length: size_usize,
-                        max_length: max_bytes,
-                    });
-                }
-                let mtime_ns = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0_u128, |duration| duration.as_nanos());
-                hasher.update(b"dir\0");
-                hasher.update(raw_relative_path.as_bytes());
-                hasher.update(b"\0");
-                hasher.update(&mtime_ns.to_le_bytes());
-                hasher.update(&size_u64.to_le_bytes());
-                size_u64
+                format_directory_asset_etag_and_size(
+                    raw_relative_path,
+                    package_sha256,
+                    &target.metadata,
+                    max_bytes,
+                    integrity,
+                )
             }
-            Self::Inline => return Err(PluginError::AssetNotFound),
-        };
-        let digest = hasher.finalize();
-        let prefix = digest.get(..16).unwrap_or(&digest);
-        Ok((format!("\"{}\"", encode_hex_lower(prefix)), total_size))
+            Self::Inline => Err(PluginError::AssetNotFound),
+        }
     }
 
-    /// Computes the canonical SHA-256 hex digest for directory and `.nomp` archive packages.
+    /// Computes the canonical SHA-256 hex digest and single-pass per-file digest map for directory
+    /// and `.nomp` archive packages.
     ///
     /// Returns `Ok(None)` for synthetic in-memory inline registrations.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when reading package entries fails or exceeds size bounds.
-    pub(crate) fn compute_sha256_hex(&self) -> Result<Option<String>, PluginError> {
+    /// Returns [`PluginError`] when reading package entries fails, the canonical root escapes
+    /// containment, or entries exceed size bounds.
+    pub(crate) fn compute_sha256_summary(&self) -> Result<Option<PackageHashSummary>, PluginError> {
         match self {
-            Self::Archive(archive) => archive.compute_sha256_hex().map(Some),
+            Self::Archive(archive) => archive.compute_sha256_summary().map(Some),
             Self::Directory(canonical_root) => {
-                compute_directory_package_sha256(canonical_root).map(Some)
+                verify_canonical_directory_root_unchanged(canonical_root)?;
+                let summary =
+                    compute_directory_package_sha256_summary_for_canonical_root(canonical_root)?;
+                verify_canonical_directory_root_unchanged(canonical_root)?;
+                Ok(Some(summary))
             }
             Self::Inline => Ok(None),
         }
@@ -175,6 +257,50 @@ impl PluginPackageSource {
         }
     }
 
+    /// Evaluates `If-None-Match`, `Range`, and `GET`/`HEAD` against a single opened file descriptor
+    /// (for directory packages) or verified archive entry (for `.nomp` packages), enforcing
+    /// `integrity` so `ETag`, `total_size`, and returned bytes always describe the verified version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, exceeds
+    /// `max_bytes`, or fails `integrity` verification.
+    pub(crate) fn read_asset_conditional(
+        &self,
+        request: &ConditionalAssetRequest<'_>,
+    ) -> Result<ConditionalPluginAssetRead, PluginError> {
+        if request.head_only {
+            let (etag, total_size) = self.compute_asset_etag_and_size(
+                request.raw_relative_path,
+                request.package_sha256,
+                request.max_bytes,
+                request.integrity,
+            )?;
+            return Ok(evaluate_head_asset_conditional(
+                etag,
+                total_size,
+                request.if_none_match,
+                request.if_range,
+                request.range_header,
+            ));
+        }
+        match self {
+            Self::Archive(archive) => {
+                let (etag, total_size) = self.compute_asset_etag_and_size(
+                    request.raw_relative_path,
+                    request.package_sha256,
+                    request.max_bytes,
+                    request.integrity,
+                )?;
+                read_archive_asset_conditional(archive, request, etag, total_size)
+            }
+            Self::Directory(canonical_root) => {
+                read_directory_asset_conditional(canonical_root, request)
+            }
+            Self::Inline => Err(PluginError::AssetNotFound),
+        }
+    }
+
     /// Reads a contained regular file from this package enforcing `max_bytes` before/during reading.
     ///
     /// # Errors
@@ -189,48 +315,92 @@ impl PluginPackageSource {
             Self::Archive(archive) => archive.read_entry(raw_relative_path, max_bytes),
             Self::Directory(canonical_root) => {
                 let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
-                read_bounded_directory_file(&target, max_bytes)
+                read_bounded_directory_file(
+                    canonical_root,
+                    raw_relative_path,
+                    &target.path,
+                    target.identity,
+                    max_bytes,
+                )
             }
             Self::Inline => Err(PluginError::AssetNotFound),
         }
     }
 
     /// Reads at most `length` bytes starting at byte offset `start` from a contained file,
-    /// seeking directly on unpacked directories and slicing verified entries in `.nomp` archives.
+    /// seeking directly for unpinned directories and verifying the full file digest in constant
+    /// time before slicing whenever `integrity` is pinned.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, or exceeds `max_bytes`.
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, exceeds
+    /// `max_bytes`, or fails `integrity` verification.
     pub(crate) fn read_file_range(
         &self,
         raw_relative_path: &str,
         start: u64,
         length: usize,
         max_bytes: usize,
+        integrity: AssetIntegrityCheck,
     ) -> Result<Vec<u8>, PluginError> {
+        if matches!(integrity, AssetIntegrityCheck::Pinned { .. }) {
+            let bytes = self.read_file_verified(raw_relative_path, max_bytes, integrity)?;
+            return Ok(slice_verified_range(bytes, start, length));
+        }
         match self {
             Self::Archive(archive) => {
                 let bytes = archive.read_entry(raw_relative_path, max_bytes)?;
-                let Ok(begin) = usize::try_from(start) else {
-                    return Ok(Vec::new());
-                };
-                if begin >= bytes.len() || length == 0 {
-                    return Ok(Vec::new());
-                }
-                let end = begin.saturating_add(length).min(bytes.len());
-                if begin == 0 && end == bytes.len() {
-                    Ok(bytes)
-                } else {
-                    Ok(bytes[begin..end].to_vec())
-                }
+                Ok(slice_verified_range(bytes, start, length))
             }
             Self::Directory(canonical_root) => {
                 let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
-                read_bounded_directory_file_range(&target, start, length, max_bytes)
+                read_bounded_directory_file_range(
+                    canonical_root,
+                    raw_relative_path,
+                    &target.path,
+                    target.identity,
+                    start,
+                    length,
+                    max_bytes,
+                )
             }
             Self::Inline => Err(PluginError::AssetNotFound),
         }
     }
+
+    /// Reads a contained regular file while enforcing `max_bytes` and `integrity` in constant time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, exceeds
+    /// bounds, or fails `integrity` verification.
+    pub(crate) fn read_file_verified(
+        &self,
+        raw_relative_path: &str,
+        max_bytes: usize,
+        integrity: AssetIntegrityCheck,
+    ) -> Result<Vec<u8>, PluginError> {
+        let bytes = self
+            .read_file(raw_relative_path, max_bytes)
+            .map_err(|error| safe_fs::map_pinned_size_error(error, max_bytes, integrity))?;
+        safe_fs::verify_pinned_bytes(&bytes, integrity)?;
+        Ok(bytes)
+    }
+}
+
+/// Bounded traversal state used while scanning an unpacked plugin directory tree.
+struct DirectoryScanState {
+    collected: Vec<(String, PathBuf, FileIdentity)>,
+    pending: Vec<(String, PathBuf)>,
+    scanned_entries: usize,
+    visited_directories: usize,
+}
+
+/// Verified regular file path and pinned filesystem identity returned by path containment walks.
+struct ResolvedDirectoryFile {
+    identity: FileIdentity,
+    metadata: Metadata,
+    path: PathBuf,
 }
 
 /// Computes the canonical SHA-256 hex digest of an unpacked runtime plugin directory.
@@ -245,16 +415,151 @@ impl PluginPackageSource {
 /// Returns [`PluginError`] when `plugin_directory` is unreadable, contains invalid paths, or exceeds caps.
 pub fn compute_directory_package_sha256(plugin_directory: &Path) -> Result<String, PluginError> {
     let canonical_root = fs::canonicalize(plugin_directory)?;
-    let relative_files = collect_sorted_runtime_directory_files(&canonical_root)?;
+    compute_directory_package_sha256_summary_for_canonical_root(&canonical_root)
+        .map(|summary| summary.package_sha256)
+}
+
+/// On Linux and Android, queries `/proc/self/fd/<fd>` for an already-opened descriptor and verifies
+/// its kernel-resolved path remains strictly inside `canonical_root`, passes runtime asset path
+/// validation (ignoring a trailing `" (deleted)"` suffix from benign atomic renames), and matches
+/// `expected_relative`.
+pub(crate) fn verify_opened_fd_contained(
+    file: &File,
+    canonical_root: &Path,
+    expected_relative: &str,
+) -> Result<(), PluginError> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let fd_link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let fd_path = fs::read_link(&fd_link).map_err(|_| PluginError::InvalidRelativePath)?;
+        let relative = fd_path
+            .strip_prefix(canonical_root)
+            .map_err(|_| PluginError::InvalidRelativePath)?;
+        let raw_relative = collect_canonical_relative_segments(relative)?;
+        let effective_relative = if raw_relative == expected_relative {
+            raw_relative.as_str()
+        } else {
+            raw_relative
+                .strip_suffix(" (deleted)")
+                .unwrap_or(raw_relative.as_str())
+        };
+        let _ = paths::validate_runtime_asset_path_str(effective_relative)?;
+        if effective_relative != expected_relative {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        if !canonical_root.is_absolute() {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        let _ = paths::validate_runtime_asset_path_str(expected_relative)?;
+        let metadata = file.metadata().map_err(map_directory_lookup_io_error)?;
+        if safe_fs::is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    Ok(())
+}
+
+/// Slices a verified full asset payload into a bounded [`ConditionalPluginAssetRead::Partial`] response.
+fn build_partial_asset_read_from_bytes(
+    bytes: Vec<u8>,
+    etag: String,
+    start: u64,
+    end: u64,
+    total_size: u64,
+) -> ConditionalPluginAssetRead {
+    let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+        .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES);
+    let Ok(begin) = usize::try_from(start) else {
+        return ConditionalPluginAssetRead::RangeNotSatisfiable { total_size };
+    };
+    if begin >= bytes.len() || expected_len == 0 {
+        return ConditionalPluginAssetRead::RangeNotSatisfiable { total_size };
+    }
+    let slice_end = begin.saturating_add(expected_len).min(bytes.len());
+    let body = if begin == 0 && slice_end == bytes.len() {
+        bytes
+    } else {
+        bytes[begin..slice_end].to_vec()
+    };
+    let actual_end = start.saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
+    ConditionalPluginAssetRead::Partial {
+        body,
+        end: actual_end,
+        etag,
+        start,
+        total_size,
+    }
+}
+
+/// Converts a stripped canonical relative [`Path`] into a `/`-delimited UTF-8 relative path string,
+/// rejecting empty paths, non-normal components, and non-UTF-8 segments.
+fn collect_canonical_relative_segments(relative: &Path) -> Result<String, PluginError> {
+    let mut joined = String::new();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return Err(PluginError::InvalidRelativePath);
+        };
+        let Some(segment_text) = segment.to_str() else {
+            return Err(PluginError::InvalidRelativePath);
+        };
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(segment_text);
+    }
+    if joined.is_empty() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(joined)
+}
+
+/// Collects all runtime regular files under `canonical_root` sorted by normalized relative path.
+fn collect_sorted_runtime_directory_files(
+    canonical_root: &Path,
+) -> Result<Vec<(String, PathBuf, FileIdentity)>, PluginError> {
+    let mut state = DirectoryScanState {
+        collected: Vec::new(),
+        pending: vec![(String::new(), canonical_root.to_path_buf())],
+        scanned_entries: 0,
+        visited_directories: 0,
+    };
+
+    while let Some((prefix, current_directory)) = state.pending.pop() {
+        scan_runtime_directory_level(canonical_root, &prefix, &current_directory, &mut state)?;
+    }
+
+    state
+        .collected
+        .sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Ok(state.collected)
+}
+
+/// Computes the canonical SHA-256 hex digest and bounded per-file digest map of a canonicalized
+/// unpacked plugin directory in a single pass.
+fn compute_directory_package_sha256_summary_for_canonical_root(
+    canonical_root: &Path,
+) -> Result<PackageHashSummary, PluginError> {
+    let relative_files = collect_sorted_runtime_directory_files(canonical_root)?;
     let mut hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
     let mut scratch = Vec::new();
     let mut total_hashed_bytes: usize = 0;
+    let mut file_digests = BTreeMap::new();
 
-    for (relative_path, absolute_path) in relative_files {
+    for (relative_path, absolute_path, file_identity) in relative_files {
         let remaining_budget = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(total_hashed_bytes);
         let entry_max = MAX_ARCHIVE_FILE_BYTES.min(remaining_budget);
-        read_bounded_directory_file_into(&absolute_path, entry_max, &mut scratch)
-            .map_err(map_directory_hash_size_error)?;
+        read_bounded_directory_file_into(
+            canonical_root,
+            &relative_path,
+            &absolute_path,
+            file_identity,
+            entry_max,
+            &mut scratch,
+        )
+        .map_err(map_directory_hash_size_error)?;
         total_hashed_bytes = total_hashed_bytes.saturating_add(scratch.len());
         if total_hashed_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
             return Err(PluginError::InvalidArchive {
@@ -262,23 +567,75 @@ pub fn compute_directory_package_sha256(plugin_directory: &Path) -> Result<Strin
             });
         }
         hasher.add_entry(&relative_path, &scratch);
+        file_digests.insert(relative_path, VerifiedPackageFile::from_bytes(&scratch));
     }
-    Ok(hasher.finalize_hex())
+    Ok(PackageHashSummary {
+        file_digests,
+        package_sha256: hasher.finalize_hex(),
+    })
 }
 
-/// Collects all runtime regular files under `canonical_root` sorted by normalized relative path.
-fn collect_sorted_runtime_directory_files(
-    canonical_root: &Path,
-) -> Result<Vec<(String, PathBuf)>, PluginError> {
-    let mut pending = vec![(String::new(), canonical_root.to_path_buf())];
-    let mut collected = Vec::new();
-
-    while let Some((prefix, current_directory)) = pending.pop() {
-        scan_runtime_directory_level(&prefix, &current_directory, &mut pending, &mut collected)?;
+/// Evaluates `If-None-Match`, `If-Range`, and `Range` for a zero-body `HEAD` plugin asset request.
+fn evaluate_head_asset_conditional(
+    etag: String,
+    total_size: u64,
+    if_none_match: Option<&str>,
+    if_range: Option<&str>,
+    range_header: Option<&str>,
+) -> ConditionalPluginAssetRead {
+    if if_none_match_matches(if_none_match, &etag) {
+        return ConditionalPluginAssetRead::NotModified { etag };
     }
+    if let Some(raw_range) = resolve_effective_range_header(if_range, range_header, &etag) {
+        let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+        match parse_single_byte_range(raw_range, total_size, max_chunk) {
+            ByteRangeResult::Ignore => {}
+            ByteRangeResult::Unsatisfiable => {
+                return ConditionalPluginAssetRead::RangeNotSatisfiable { total_size };
+            }
+            ByteRangeResult::Satisfied { end, start } => {
+                return ConditionalPluginAssetRead::PartialHead {
+                    end,
+                    etag,
+                    start,
+                    total_size,
+                };
+            }
+        }
+    }
+    ConditionalPluginAssetRead::Head { etag, total_size }
+}
 
-    collected.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    Ok(collected)
+/// Formats the quoted SHA-256 `ETag` validator and total byte size from already-read directory asset
+/// [`Metadata`] while enforcing `max_bytes` and `integrity`.
+fn format_directory_asset_etag_and_size(
+    raw_relative_path: &str,
+    package_sha256: Option<&str>,
+    metadata: &Metadata,
+    max_bytes: usize,
+    integrity: AssetIntegrityCheck,
+) -> Result<(String, u64), PluginError> {
+    let size_u64 = metadata.len();
+    safe_fs::verify_pinned_size_for_read(size_u64, max_bytes, integrity)?;
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |duration| duration.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(b"stratomicon-plugin-asset-etag-v1\0");
+    if let Some(digest) = package_sha256 {
+        hasher.update(digest.as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(b"dir\0");
+    hasher.update(raw_relative_path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&mtime_ns.to_le_bytes());
+    hasher.update(&size_u64.to_le_bytes());
+    let digest = hasher.finalize();
+    let prefix = digest.get(..16).unwrap_or(&digest);
+    Ok((format!("\"{}\"", encode_hex_lower(prefix)), size_u64))
 }
 
 /// Maps cumulative budget overflow during directory hashing to [`PluginError::InvalidArchive`] while
@@ -298,14 +655,80 @@ fn map_directory_hash_size_error(error: PluginError) -> PluginError {
     }
 }
 
+/// Maps low-level directory lookup I/O errors so missing paths produce [`PluginError::AssetNotFound`].
+fn map_directory_lookup_io_error(error: IoError) -> PluginError {
+    if error.kind() == ErrorKind::NotFound {
+        return PluginError::AssetNotFound;
+    }
+    PluginError::Io(error)
+}
+
+/// Opens a contained regular directory asset once with no-follow flags, `(dev, ino)` verification,
+/// canonical path re-validation, Linux/Android `/proc/self/fd` containment, and post-open ancestor
+/// plus target identity re-checks, retrying briefly only when a concurrent atomic rename swaps one
+/// contained regular file for another.
+fn open_contained_directory_file(
+    canonical_root: &Path,
+    raw_relative_path: &str,
+) -> Result<(File, Metadata), PluginError> {
+    let normalized = paths::validate_runtime_asset_path_str(raw_relative_path)?;
+
+    for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+        let Some(target) = resolve_contained_directory_file_once(canonical_root, normalized)?
+        else {
+            if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                thread::yield_now();
+            }
+            continue;
+        };
+
+        match safe_fs::open_verified_regular_file_checked(
+            &target.path,
+            Some(target.identity),
+            RegularFileOpenPolicy::DirectoryAsset,
+        )? {
+            OpenRegularFileOutcome::Opened(file, open_metadata, open_identity) => {
+                verify_opened_fd_contained(&file, canonical_root, normalized)?;
+                verify_directory_ancestors_still_contained(canonical_root, normalized)?;
+                if !verify_post_open_target_identity(
+                    canonical_root,
+                    &target.path,
+                    normalized,
+                    open_identity,
+                )? {
+                    if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                        thread::yield_now();
+                    }
+                    continue;
+                }
+                return Ok((file, open_metadata));
+            }
+            OpenRegularFileOutcome::IdentityChanged => {
+                if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                    thread::yield_now();
+                }
+            }
+        }
+    }
+    Err(PluginError::InvalidRelativePath)
+}
+
 /// Processes one directory entry during runtime tree traversal, skipping symlinks, hidden files,
-/// `.nomp` archives, and excluded top-level development entries (both folders and regular files).
+/// `.nomp` archives, and excluded top-level development entries (both folders and regular files)
+/// while verifying canonical containment under `canonical_root`.
 fn process_runtime_directory_entry(
+    canonical_root: &Path,
     prefix: &str,
     entry: &DirEntry,
-    pending: &mut Vec<(String, PathBuf)>,
-    collected: &mut Vec<(String, PathBuf)>,
+    state: &mut DirectoryScanState,
 ) -> Result<(), PluginError> {
+    state.scanned_entries = state.scanned_entries.saturating_add(1);
+    if state.scanned_entries > MAX_SCANNED_DIRECTORY_ENTRIES {
+        return Err(PluginError::InvalidArchive {
+            reason: "plugin directory exceeds maximum scanned entry count".into(),
+        });
+    }
+
     let file_type = entry.file_type()?;
     if file_type.is_symlink() {
         return Ok(());
@@ -326,53 +749,142 @@ fn process_runtime_directory_entry(
         format!("{prefix}/{entry_name}")
     };
     if file_type.is_dir() {
-        pending.push((relative, entry.path()));
+        let _ = paths::validate_plugin_relative_path(&relative)?;
+        let entry_path = entry.path();
+        let entry_metadata = fs::symlink_metadata(&entry_path)?;
+        if safe_fs::is_symlink_or_reparse_point(&entry_metadata) {
+            return Ok(());
+        }
+        if !entry_metadata.is_dir() {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        if state
+            .collected
+            .len()
+            .saturating_add(state.visited_directories)
+            >= MAX_ARCHIVE_ENTRIES
+        {
+            return Err(PluginError::InvalidArchive {
+                reason: "plugin directory exceeds maximum runtime entry count".into(),
+            });
+        }
+        state.visited_directories = state.visited_directories.saturating_add(1);
+        state.pending.push((relative, entry_path));
         return Ok(());
     }
     if !file_type.is_file() || archive::has_nomp_extension(entry_name) {
         return Ok(());
     }
-    if collected.len() >= MAX_ARCHIVE_ENTRIES {
+    if state
+        .collected
+        .len()
+        .saturating_add(state.visited_directories)
+        >= MAX_ARCHIVE_ENTRIES
+    {
         return Err(PluginError::InvalidArchive {
             reason: "plugin directory exceeds maximum runtime file count".into(),
         });
     }
-    let _ = paths::validate_plugin_relative_path(&relative)?;
-    collected.push((relative, entry.path()));
+    let _ = paths::validate_runtime_asset_path_str(&relative)?;
+    let entry_path = entry.path();
+    let entry_metadata = fs::symlink_metadata(&entry_path)?;
+    if safe_fs::is_symlink_or_reparse_point(&entry_metadata) || !entry_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let entry_identity = FileIdentity::from_metadata(&entry_metadata);
+    let canonical_entry = fs::canonicalize(&entry_path)?;
+    verify_canonical_runtime_relative_path(canonical_root, &canonical_entry, &relative, false)?;
+    let canonical_metadata = fs::symlink_metadata(&canonical_entry)?;
+    if safe_fs::is_symlink_or_reparse_point(&canonical_metadata)
+        || !canonical_metadata.is_file()
+        || FileIdentity::from_metadata(&canonical_metadata) != entry_identity
+    {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    state
+        .collected
+        .push((relative, canonical_entry, entry_identity));
     Ok(())
 }
 
+/// Evaluates `If-None-Match` and `Range` for a `.nomp` archive asset entry while enforcing `integrity`.
+fn read_archive_asset_conditional(
+    archive: &NompArchive,
+    request: &ConditionalAssetRequest<'_>,
+    etag: String,
+    total_size: u64,
+) -> Result<ConditionalPluginAssetRead, PluginError> {
+    if if_none_match_matches(request.if_none_match, &etag) {
+        return Ok(ConditionalPluginAssetRead::NotModified { etag });
+    }
+    if let Some(raw_range) =
+        resolve_effective_range_header(request.if_range, request.range_header, &etag)
+    {
+        let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+        match parse_single_byte_range(raw_range, total_size, max_chunk) {
+            ByteRangeResult::Ignore => {}
+            ByteRangeResult::Unsatisfiable => {
+                return Ok(ConditionalPluginAssetRead::RangeNotSatisfiable { total_size });
+            }
+            ByteRangeResult::Satisfied { end, start } => {
+                let bytes = archive
+                    .read_entry(request.raw_relative_path, request.max_bytes)
+                    .map_err(|error| {
+                        safe_fs::map_pinned_size_error(error, request.max_bytes, request.integrity)
+                    })?;
+                safe_fs::verify_pinned_bytes(&bytes, request.integrity)?;
+                return Ok(build_partial_asset_read_from_bytes(
+                    bytes, etag, start, end, total_size,
+                ));
+            }
+        }
+    }
+    let body = archive
+        .read_entry(request.raw_relative_path, request.max_bytes)
+        .map_err(|error| {
+            safe_fs::map_pinned_size_error(error, request.max_bytes, request.integrity)
+        })?;
+    safe_fs::verify_pinned_bytes(&body, request.integrity)?;
+    Ok(ConditionalPluginAssetRead::Full { body, etag })
+}
+
 /// Reads a validated directory file enforcing `max_bytes` both before and during streaming.
-fn read_bounded_directory_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PluginError> {
+fn read_bounded_directory_file(
+    canonical_root: &Path,
+    expected_relative: &str,
+    path: &Path,
+    expected_identity: FileIdentity,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
     let mut output = Vec::new();
-    read_bounded_directory_file_into(path, max_bytes, &mut output)?;
+    read_bounded_directory_file_into(
+        canonical_root,
+        expected_relative,
+        path,
+        expected_identity,
+        max_bytes,
+        &mut output,
+    )?;
     Ok(output)
 }
 
-/// Reads a validated regular non-symlink directory file into `output`, verifying post-open `is_file()`
-/// and enforcing `max_bytes` via `Read::take(max_bytes + 1)`.
+/// Reads a validated regular non-symlink directory file into `output`, pinning its verified file
+/// identity and opened descriptor containment across open while enforcing `max_bytes` via
+/// `Read::take(max_bytes + 1)`.
 fn read_bounded_directory_file_into(
+    canonical_root: &Path,
+    expected_relative: &str,
     path: &Path,
+    expected_identity: FileIdentity,
     max_bytes: usize,
     output: &mut Vec<u8>,
 ) -> Result<(), PluginError> {
-    let link_metadata = fs::symlink_metadata(path)?;
-    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    let declared_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
-    if declared_length > max_bytes {
-        return Err(PluginError::AssetTooLarge {
-            length: declared_length,
-            max_length: max_bytes,
-        });
-    }
-
-    let file = File::open(path)?;
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
-    }
+    let (file, open_metadata, _) = safe_fs::open_verified_regular_file(
+        path,
+        Some(expected_identity),
+        RegularFileOpenPolicy::DirectoryAsset,
+    )?;
+    verify_opened_fd_contained(&file, canonical_root, expected_relative)?;
     let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
     if open_length > max_bytes {
         return Err(PluginError::AssetTooLarge {
@@ -382,8 +894,13 @@ fn read_bounded_directory_file_into(
     }
 
     output.clear();
-    if open_length > output.capacity() {
-        output.reserve(open_length.saturating_sub(output.len()));
+    let initial_reserve = open_length.min(INITIAL_FILE_RESERVE_BYTES);
+    if initial_reserve > output.capacity() {
+        output
+            .try_reserve(initial_reserve)
+            .map_err(|_| PluginError::InvalidArchive {
+                reason: "unable to allocate buffer for plugin file".into(),
+            })?;
     }
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
@@ -401,28 +918,20 @@ fn read_bounded_directory_file_into(
 /// Seeks and reads at most `length` bytes starting at `start` from a validated non-symlink
 /// directory file whose total size does not exceed `max_bytes`.
 fn read_bounded_directory_file_range(
+    canonical_root: &Path,
+    expected_relative: &str,
     path: &Path,
+    expected_identity: FileIdentity,
     start: u64,
     length: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, PluginError> {
-    let link_metadata = fs::symlink_metadata(path)?;
-    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    let declared_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
-    if declared_length > max_bytes {
-        return Err(PluginError::AssetTooLarge {
-            length: declared_length,
-            max_length: max_bytes,
-        });
-    }
-
-    let mut file = File::open(path)?;
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
-    }
+    let (mut file, open_metadata, _) = safe_fs::open_verified_regular_file(
+        path,
+        Some(expected_identity),
+        RegularFileOpenPolicy::DirectoryAsset,
+    )?;
+    verify_opened_fd_contained(&file, canonical_root, expected_relative)?;
     let file_len = open_metadata.len();
     let open_length = usize::try_from(file_len).unwrap_or(usize::MAX);
     if open_length > max_bytes {
@@ -438,58 +947,359 @@ fn read_bounded_directory_file_range(
     let remaining = usize::try_from(file_len.saturating_sub(start)).unwrap_or(max_bytes);
     let to_read = length.min(remaining).min(max_bytes);
     file.seek(SeekFrom::Start(start))?;
-    let mut output = Vec::with_capacity(to_read);
+    let mut output = Vec::with_capacity(to_read.min(INITIAL_FILE_RESERVE_BYTES));
     let limit = u64::try_from(to_read).unwrap_or(u64::MAX);
     file.take(limit).read_to_end(&mut output)?;
     Ok(output)
 }
 
-/// Resolves `raw_relative_path` under `canonical_root`, walking every segment with `symlink_metadata`
-/// to reject internal/escaping symlinks, hidden segments, excluded top dirs, `.nomp` files, and non-files.
+/// Evaluates `If-None-Match`, `Range`, and full `GET` against one opened regular directory file
+/// descriptor while enforcing `request.integrity` so `ETag`, `total_size`, and body bytes always
+/// reflect the verified file version.
+fn read_directory_asset_conditional(
+    canonical_root: &Path,
+    request: &ConditionalAssetRequest<'_>,
+) -> Result<ConditionalPluginAssetRead, PluginError> {
+    let (mut file, open_metadata) =
+        open_contained_directory_file(canonical_root, request.raw_relative_path)?;
+    let (etag, total_size) = format_directory_asset_etag_and_size(
+        request.raw_relative_path,
+        request.package_sha256,
+        &open_metadata,
+        request.max_bytes,
+        request.integrity,
+    )?;
+    if if_none_match_matches(request.if_none_match, &etag) {
+        return Ok(ConditionalPluginAssetRead::NotModified { etag });
+    }
+    if let Some(raw_range) =
+        resolve_effective_range_header(request.if_range, request.range_header, &etag)
+    {
+        let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+        match parse_single_byte_range(raw_range, total_size, max_chunk) {
+            ByteRangeResult::Ignore => {}
+            ByteRangeResult::Unsatisfiable => {
+                return Ok(ConditionalPluginAssetRead::RangeNotSatisfiable { total_size });
+            }
+            ByteRangeResult::Satisfied { end, start } => {
+                if matches!(request.integrity, AssetIntegrityCheck::Pinned { .. }) {
+                    let bytes =
+                        read_opened_directory_file_bounded(file, &open_metadata, request.max_bytes)
+                            .map_err(|error| {
+                                safe_fs::map_pinned_size_error(
+                                    error,
+                                    request.max_bytes,
+                                    request.integrity,
+                                )
+                            })?;
+                    safe_fs::verify_pinned_bytes(&bytes, request.integrity)?;
+                    return Ok(build_partial_asset_read_from_bytes(
+                        bytes, etag, start, end, total_size,
+                    ));
+                }
+                let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+                    .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES)
+                    .min(request.max_bytes);
+                let body = read_opened_directory_file_range(&mut file, start, expected_len)?;
+                if body.is_empty() {
+                    let actual_size = file.metadata().map_or(total_size, |meta| meta.len());
+                    return Ok(ConditionalPluginAssetRead::RangeNotSatisfiable {
+                        total_size: actual_size,
+                    });
+                }
+                let actual_end =
+                    start.saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
+                return Ok(ConditionalPluginAssetRead::Partial {
+                    body,
+                    end: actual_end,
+                    etag,
+                    start,
+                    total_size,
+                });
+            }
+        }
+    }
+    let body = read_opened_directory_file_bounded(file, &open_metadata, request.max_bytes)
+        .map_err(|error| {
+            safe_fs::map_pinned_size_error(error, request.max_bytes, request.integrity)
+        })?;
+    safe_fs::verify_pinned_bytes(&body, request.integrity)?;
+    Ok(ConditionalPluginAssetRead::Full { body, etag })
+}
+
+/// Reads at most `max_bytes` from an already-opened verified directory regular file.
+fn read_opened_directory_file_bounded(
+    file: File,
+    open_metadata: &Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
+    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
+    if open_length > max_bytes {
+        return Err(PluginError::AssetTooLarge {
+            length: open_length,
+            max_length: max_bytes,
+        });
+    }
+    let mut output = Vec::new();
+    let initial_reserve = open_length.min(INITIAL_FILE_RESERVE_BYTES);
+    output
+        .try_reserve(initial_reserve)
+        .map_err(|_| PluginError::InvalidArchive {
+            reason: "unable to allocate buffer for plugin file".into(),
+        })?;
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(limit).read_to_end(&mut output)?;
+    if output.len() > max_bytes {
+        return Err(PluginError::AssetTooLarge {
+            length: output.len(),
+            max_length: max_bytes,
+        });
+    }
+    Ok(output)
+}
+
+/// Seeks and reads up to `length` bytes starting at `start` from an already-opened directory file.
+fn read_opened_directory_file_range(
+    file: &mut File,
+    start: u64,
+    length: usize,
+) -> Result<Vec<u8>, PluginError> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut output = Vec::with_capacity(length.min(INITIAL_FILE_RESERVE_BYTES));
+    let limit = u64::try_from(length).unwrap_or(u64::MAX);
+    file.take(limit).read_to_end(&mut output)?;
+    Ok(output)
+}
+
+/// Resolves `raw_relative_path` under `canonical_root`, walking every segment with `symlink_metadata`,
+/// re-validating the canonical relative path (blocking Windows 8.3 short-name bypasses), and pinning
+/// the regular file identity.
 fn resolve_contained_directory_file(
     canonical_root: &Path,
     raw_relative_path: &str,
-) -> Result<PathBuf, PluginError> {
+) -> Result<ResolvedDirectoryFile, PluginError> {
     let normalized = paths::validate_runtime_asset_path_str(raw_relative_path)?;
-
-    let mut current = canonical_root.to_path_buf();
-    let mut segments = normalized.split('/').peekable();
-    while let Some(segment) = segments.next() {
-        current.push(segment);
-        verify_directory_path_segment(&current, segments.peek().is_none())?;
-    }
-
-    let canonical_target = fs::canonicalize(&current)?;
-    if !canonical_target.starts_with(canonical_root) || !canonical_target.is_file() {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    Ok(canonical_target)
+    resolve_contained_directory_file_once(canonical_root, normalized)?
+        .ok_or(PluginError::InvalidRelativePath)
 }
 
-/// Scans one directory level, queueing runtime subdirectories and recording regular runtime files.
+/// Suppresses `range_header` when `if_range` is present and fails RFC 9110 Section 13.1.5 strong comparison.
+fn resolve_effective_range_header<'a>(
+    if_range: Option<&str>,
+    range_header: Option<&'a str>,
+    current_etag: &str,
+) -> Option<&'a str> {
+    let raw_range = range_header?;
+    if let Some(raw_if_range) = if_range {
+        if !if_range_matches_strong(raw_if_range, current_etag) {
+            return None;
+        }
+    }
+    Some(raw_range)
+}
+
+/// Resolves `normalized_relative_path` once under `canonical_root`, returning `Ok(None)` only when
+/// a concurrent regular-file atomic rename changed the file identity between `lstat` and `canonicalize`.
+fn resolve_contained_directory_file_once(
+    canonical_root: &Path,
+    normalized_relative_path: &str,
+) -> Result<Option<ResolvedDirectoryFile>, PluginError> {
+    let mut current = canonical_root.to_path_buf();
+    let mut segments = normalized_relative_path.split('/').peekable();
+    let mut final_identity: Option<FileIdentity> = None;
+    let mut parent_path: Option<PathBuf> = None;
+    while let Some(segment) = segments.next() {
+        current.push(segment);
+        let is_final = segments.peek().is_none();
+        let metadata = verify_directory_path_segment(&current, is_final)?;
+        if is_final {
+            final_identity = Some(FileIdentity::from_metadata(&metadata));
+        } else {
+            parent_path = Some(current.clone());
+        }
+    }
+    let Some(expected_identity) = final_identity else {
+        return Err(PluginError::InvalidRelativePath);
+    };
+    if let (Some(parent), Some((expected_parent, _))) =
+        (parent_path, normalized_relative_path.rsplit_once('/'))
+    {
+        let canonical_parent = fs::canonicalize(&parent).map_err(map_directory_lookup_io_error)?;
+        verify_canonical_runtime_relative_path(
+            canonical_root,
+            &canonical_parent,
+            expected_parent,
+            true,
+        )?;
+        let parent_metadata =
+            fs::symlink_metadata(&canonical_parent).map_err(map_directory_lookup_io_error)?;
+        if safe_fs::is_symlink_or_reparse_point(&parent_metadata) || !parent_metadata.is_dir() {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+
+    let canonical_target = fs::canonicalize(&current).map_err(map_directory_lookup_io_error)?;
+    verify_canonical_runtime_relative_path(
+        canonical_root,
+        &canonical_target,
+        normalized_relative_path,
+        false,
+    )?;
+    let target_metadata =
+        fs::symlink_metadata(&canonical_target).map_err(map_directory_lookup_io_error)?;
+    if safe_fs::is_symlink_or_reparse_point(&target_metadata) || !target_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    if FileIdentity::from_metadata(&target_metadata) != expected_identity {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedDirectoryFile {
+        identity: expected_identity,
+        metadata: target_metadata,
+        path: canonical_target,
+    }))
+}
+
+/// Scans one directory level after re-verifying that popped subdirectories remain real non-symlink
+/// directories strictly contained inside `canonical_root`.
 fn scan_runtime_directory_level(
+    canonical_root: &Path,
     prefix: &str,
     directory: &Path,
-    pending: &mut Vec<(String, PathBuf)>,
-    collected: &mut Vec<(String, PathBuf)>,
+    state: &mut DirectoryScanState,
 ) -> Result<(), PluginError> {
-    for entry_result in fs::read_dir(directory)? {
+    let verified_directory = if prefix.is_empty() {
+        directory.to_path_buf()
+    } else {
+        let directory_metadata = fs::symlink_metadata(directory)?;
+        if safe_fs::is_symlink_or_reparse_point(&directory_metadata) || !directory_metadata.is_dir()
+        {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        let canonical_directory = fs::canonicalize(directory)?;
+        verify_canonical_runtime_relative_path(canonical_root, &canonical_directory, prefix, true)?;
+        canonical_directory
+    };
+    for entry_result in fs::read_dir(&verified_directory)? {
         let entry = entry_result?;
-        process_runtime_directory_entry(prefix, &entry, pending, collected)?;
+        process_runtime_directory_entry(canonical_root, prefix, &entry, state)?;
+    }
+    Ok(())
+}
+
+/// Slices up to `length` bytes starting at `start` from an already-verified full asset buffer.
+fn slice_verified_range(bytes: Vec<u8>, start: u64, length: usize) -> Vec<u8> {
+    let Ok(begin) = usize::try_from(start) else {
+        return Vec::new();
+    };
+    if begin >= bytes.len() || length == 0 {
+        return Vec::new();
+    }
+    let end = begin.saturating_add(length).min(bytes.len());
+    if begin == 0 && end == bytes.len() {
+        bytes
+    } else {
+        bytes[begin..end].to_vec()
+    }
+}
+
+/// Verifies that an already-canonicalized plugin root directory remains a real non-symlink
+/// directory resolving to the exact same canonical path.
+fn verify_canonical_directory_root_unchanged(canonical_root: &Path) -> Result<(), PluginError> {
+    let root_metadata = fs::symlink_metadata(canonical_root)?;
+    if safe_fs::is_symlink_or_reparse_point(&root_metadata) || !root_metadata.is_dir() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let current_canonical = fs::canonicalize(canonical_root)?;
+    if current_canonical != *canonical_root {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(())
+}
+
+/// Verifies that `canonical_path` resides strictly inside `canonical_root`, passes runtime plugin
+/// path rules after canonical expansion (blocking Windows 8.3 short-name aliases for excluded dev
+/// directories, hidden entries, and `.nomp` archives), and matches `expected_relative`.
+fn verify_canonical_runtime_relative_path(
+    canonical_root: &Path,
+    canonical_path: &Path,
+    expected_relative: &str,
+    is_directory: bool,
+) -> Result<(), PluginError> {
+    let relative = canonical_path
+        .strip_prefix(canonical_root)
+        .map_err(|_| PluginError::InvalidRelativePath)?;
+    let canonical_relative = collect_canonical_relative_segments(relative)?;
+    if is_directory {
+        let _ = paths::validate_plugin_relative_path(&canonical_relative)?;
+        let top_segment = canonical_relative.split('/').next().unwrap_or("");
+        if paths::is_excluded_top_dir(top_segment) {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    } else {
+        let _ = paths::validate_runtime_asset_path_str(&canonical_relative)?;
+    }
+
+    let matches_expected = {
+        #[cfg(windows)]
+        {
+            canonical_relative.eq_ignore_ascii_case(expected_relative)
+        }
+        #[cfg(not(windows))]
+        {
+            canonical_relative == expected_relative
+        }
+    };
+    if !matches_expected {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(())
+}
+
+/// Re-verifies after open that every ancestor segment beneath `canonical_root` remains a real
+/// non-symlink directory contained inside `canonical_root` with a valid canonical relative path.
+fn verify_directory_ancestors_still_contained(
+    canonical_root: &Path,
+    normalized_relative_path: &str,
+) -> Result<(), PluginError> {
+    let mut current = canonical_root.to_path_buf();
+    let mut segments = normalized_relative_path.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_none() {
+            break;
+        }
+        current.push(segment);
+        let _ = verify_directory_path_segment(&current, false)?;
+    }
+    if let Some((expected_parent, _)) = normalized_relative_path.rsplit_once('/') {
+        let canonical_parent = fs::canonicalize(&current).map_err(map_directory_lookup_io_error)?;
+        verify_canonical_runtime_relative_path(
+            canonical_root,
+            &canonical_parent,
+            expected_parent,
+            true,
+        )?;
+        let parent_metadata =
+            fs::symlink_metadata(&canonical_parent).map_err(map_directory_lookup_io_error)?;
+        if safe_fs::is_symlink_or_reparse_point(&parent_metadata) || !parent_metadata.is_dir() {
+            return Err(PluginError::InvalidRelativePath);
+        }
     }
     Ok(())
 }
 
 /// Verifies one walked path segment under a plugin root is non-symlink and matches its expected kind.
-fn verify_directory_path_segment(path: &Path, is_final_segment: bool) -> Result<(), PluginError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(PluginError::AssetNotFound);
-        }
-        Err(error) => return Err(PluginError::Io(error)),
-    };
-    if metadata.file_type().is_symlink() {
+fn verify_directory_path_segment(
+    path: &Path,
+    is_final_segment: bool,
+) -> Result<Metadata, PluginError> {
+    let metadata = fs::symlink_metadata(path).map_err(map_directory_lookup_io_error)?;
+    if safe_fs::is_symlink_or_reparse_point(&metadata) {
         return Err(PluginError::InvalidRelativePath);
     }
     let expected_kind = if is_final_segment {
@@ -500,7 +1310,30 @@ fn verify_directory_path_segment(path: &Path, is_final_segment: bool) -> Result<
     if !expected_kind {
         return Err(PluginError::InvalidRelativePath);
     }
-    Ok(())
+    Ok(metadata)
+}
+
+/// Re-canonicalizes `target_path` after open and verifies it still resides strictly inside
+/// `canonical_root` with the same non-symlink regular-file [`FileIdentity`] as `open_identity`.
+fn verify_post_open_target_identity(
+    canonical_root: &Path,
+    target_path: &Path,
+    normalized_relative_path: &str,
+    open_identity: FileIdentity,
+) -> Result<bool, PluginError> {
+    let post_canonical = fs::canonicalize(target_path).map_err(map_directory_lookup_io_error)?;
+    verify_canonical_runtime_relative_path(
+        canonical_root,
+        &post_canonical,
+        normalized_relative_path,
+        false,
+    )?;
+    let post_metadata =
+        fs::symlink_metadata(&post_canonical).map_err(map_directory_lookup_io_error)?;
+    if safe_fs::is_symlink_or_reparse_point(&post_metadata) || !post_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(FileIdentity::from_metadata(&post_metadata) == open_identity)
 }
 
 #[cfg(test)]
@@ -542,31 +1375,41 @@ mod tests {
         let source = PluginPackageSource::Directory(canonical);
 
         let (etag, size) = source
-            .compute_asset_etag_and_size("ui/sample.js", Some("pkg-digest"), 1024)
+            .compute_asset_etag_and_size(
+                "ui/sample.js",
+                Some("pkg-digest"),
+                1024,
+                AssetIntegrityCheck::Unpinned,
+            )
             .expect("etag and size");
         assert_eq!(size, 16);
         assert_eq!(
             etag,
             source
-                .compute_asset_etag("ui/sample.js", Some("pkg-digest"), 1024)
+                .compute_asset_etag(
+                    "ui/sample.js",
+                    Some("pkg-digest"),
+                    1024,
+                    AssetIntegrityCheck::Unpinned,
+                )
                 .expect("etag")
         );
 
         assert_eq!(
             source
-                .read_file_range("ui/sample.js", 4, 6, 1024)
+                .read_file_range("ui/sample.js", 4, 6, 1024, AssetIntegrityCheck::Unpinned)
                 .expect("middle range"),
             b"456789"
         );
         assert_eq!(
             source
-                .read_file_range("ui/sample.js", 12, 100, 1024)
+                .read_file_range("ui/sample.js", 12, 100, 1024, AssetIntegrityCheck::Unpinned)
                 .expect("tail range"),
             b"cdef"
         );
         assert_eq!(
             source
-                .read_file_range("ui/sample.js", 16, 4, 1024)
+                .read_file_range("ui/sample.js", 16, 4, 1024, AssetIntegrityCheck::Unpinned)
                 .expect("past EOF range"),
             b""
         );
@@ -621,6 +1464,441 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_read_file_resists_concurrent_symlink_swap_toctou() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let root = unique_temp_dir("toctou");
+        let _ = fs::remove_dir_all(&root);
+        let plugin = root.join("plugin");
+        let outside = root.join("outside");
+        fs::create_dir_all(plugin.join("ui")).expect("mkdir plugin/ui");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(plugin.join("ui").join("view.js"), b"INSIDE_OK").expect("write inside");
+        fs::write(outside.join("view.js"), b"OUTSIDE_SECRET").expect("write secret");
+
+        let canonical_plugin = fs::canonicalize(&plugin).expect("canonical");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let target = canonical_plugin.join("ui").join("view.js");
+        let outside_file = fs::canonicalize(outside.join("view.js")).expect("outside");
+        let staging_link = root.join("tmp-link");
+        let staging_reg = root.join("tmp-reg");
+
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&staging_link);
+                let _ = symlink(&outside_file, &staging_link);
+                let _ = fs::rename(&staging_link, &target);
+                let _ = fs::write(&staging_reg, b"INSIDE_OK");
+                let _ = fs::rename(&staging_reg, &target);
+            }
+        });
+
+        let source = PluginPackageSource::Directory(canonical_plugin);
+        let mut leaked = false;
+        for _ in 0..8_000 {
+            if let Ok(bytes) = source.read_file("ui/view.js", 1024) {
+                if bytes == b"OUTSIDE_SECRET" {
+                    leaked = true;
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !leaked,
+            "TOCTOU symlink swap leaked file outside canonical plugin root"
+        );
+    }
+
+    #[test]
+    fn compute_directory_package_sha256_bounds_empty_deep_and_hidden_entries() {
+        let root = unique_temp_dir("dir-dos");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("plugin.nom"), b"NOM 1.0.0\n").expect("write");
+        for index in 0..=MAX_ARCHIVE_ENTRIES {
+            fs::create_dir(root.join(format!("empty-{index}"))).expect("mkdir empty");
+        }
+        assert!(
+            matches!(
+                compute_directory_package_sha256(&root),
+                Err(PluginError::InvalidArchive { .. })
+            ),
+            "exceeding MAX_ARCHIVE_ENTRIES empty subdirectories must fail"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let deep_root = unique_temp_dir("dir-deep");
+        let _ = fs::remove_dir_all(&deep_root);
+        fs::create_dir_all(&deep_root).expect("mkdir deep");
+        fs::write(deep_root.join("plugin.nom"), b"NOM 1.0.0\n").expect("write manifest");
+        let mut deep_path = deep_root.clone();
+        for index in 0..35 {
+            deep_path = deep_path.join(format!("seg-{index:03}"));
+        }
+        fs::create_dir_all(&deep_path).expect("mkdir nested path > 256 bytes");
+        assert!(
+            matches!(
+                compute_directory_package_sha256(&deep_root),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "empty subdirectory exceeding MAX_PLUGIN_ASSET_PATH_BYTES must fail"
+        );
+        let _ = fs::remove_dir_all(&deep_root);
+
+        let hidden_root = unique_temp_dir("dir-hidden-flood");
+        let _ = fs::remove_dir_all(&hidden_root);
+        fs::create_dir_all(&hidden_root).expect("mkdir hidden flood");
+        fs::write(hidden_root.join("plugin.nom"), b"NOM 1.0.0\n").expect("write manifest");
+        for index in 0..=MAX_SCANNED_DIRECTORY_ENTRIES {
+            fs::write(hidden_root.join(format!(".hidden-{index}")), b"").expect("write hidden");
+        }
+        assert!(
+            matches!(
+                compute_directory_package_sha256(&hidden_root),
+                Err(PluginError::InvalidArchive { .. })
+            ),
+            "hidden entry flood exceeding MAX_SCANNED_DIRECTORY_ENTRIES must fail"
+        );
+        let _ = fs::remove_dir_all(&hidden_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_read_asset_conditional_resists_intermediate_dir_symlink_swap_toctou() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let root = unique_temp_dir("conditional-dir-swap");
+        let _ = fs::remove_dir_all(&root);
+        let plugin = root.join("plugin");
+        let outside = root.join("outside");
+        let prefix_sub = "a0/a1/a2/a3/a4/a5/a6/a7/a8/a9/a10/a11";
+        let asset_rel = "a0/a1/a2/a3/a4/a5/a6/a7/a8/a9/a10/a11/ui/view.js";
+        fs::create_dir_all(plugin.join(prefix_sub).join("ui")).expect("mkdir plugin nested ui");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(plugin.join(asset_rel), b"INSIDE_OK").expect("write inside");
+        fs::write(outside.join("view.js"), b"OUTSIDE_SECRET").expect("write outside");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555))
+            .expect("lock outside dir read-only");
+
+        let canonical_plugin = fs::canonicalize(&plugin).expect("canonical plugin");
+        let canonical_outside = fs::canonicalize(&outside).expect("canonical outside");
+        let ui_dir = canonical_plugin.join(prefix_sub).join("ui");
+        let parked_dir = root.join("parked-ui");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(Ordering::Relaxed) {
+                if fs::rename(&ui_dir, &parked_dir).is_ok() {
+                    let _ = symlink(&canonical_outside, &ui_dir);
+                    for _ in 0..256 {
+                        std::hint::spin_loop();
+                    }
+                    let _ = fs::remove_file(&ui_dir);
+                    let _ = fs::rename(&parked_dir, &ui_dir);
+                    for _ in 0..256 {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        });
+        let stop_touch = Arc::clone(&stop);
+        let inside_target = canonical_plugin.join(asset_rel);
+        let staging_inside = root.join("staging-inside.js");
+        let toucher = thread::spawn(move || {
+            while !stop_touch.load(Ordering::Relaxed) {
+                if fs::write(&staging_inside, b"INSIDE_OK").is_ok() {
+                    let _ = fs::rename(&staging_inside, &inside_target);
+                }
+            }
+        });
+
+        let source = PluginPackageSource::Directory(canonical_plugin);
+        let mut leaked = false;
+        for _ in 0..20_000 {
+            if let Ok(ConditionalPluginAssetRead::Full { body, .. }) = source
+                .read_asset_conditional(&ConditionalAssetRequest {
+                    head_only: false,
+                    if_none_match: None,
+                    if_range: None,
+                    integrity: AssetIntegrityCheck::Unpinned,
+                    max_bytes: 1024,
+                    package_sha256: None,
+                    range_header: None,
+                    raw_relative_path: asset_rel,
+                })
+            {
+                if body == b"OUTSIDE_SECRET" {
+                    leaked = true;
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = toucher.join();
+        let _ = fs::set_permissions(&outside, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !leaked,
+            "read_asset_conditional leaked file outside canonical plugin root via directory symlink swap"
+        );
+    }
+
+    #[test]
+    fn canonical_runtime_relative_path_rejects_short_name_aliases_and_excluded_targets() {
+        let canonical_root = Path::new("plugin-root");
+        assert!(verify_canonical_runtime_relative_path(
+            canonical_root,
+            &canonical_root.join("ui").join("view.js"),
+            "ui/view.js",
+            false,
+        )
+        .is_ok());
+        assert!(verify_canonical_runtime_relative_path(
+            canonical_root,
+            &canonical_root.join("ui"),
+            "ui",
+            true,
+        )
+        .is_ok());
+
+        for (canonical_path, expected_relative, is_directory, label) in [
+            (
+                canonical_root.join("node_modules").join("secret.js"),
+                "NODE_M~1/secret.js",
+                false,
+                "8.3 alias to excluded node_modules file",
+            ),
+            (
+                canonical_root.join("node_modules"),
+                "NODE_M~1",
+                true,
+                "8.3 alias to excluded node_modules dir",
+            ),
+            (
+                canonical_root.join(".hidden.js"),
+                "HIDDEN~1.JS",
+                false,
+                "8.3 alias to hidden dot-file",
+            ),
+            (
+                canonical_root.join(".git"),
+                "GIT~1",
+                true,
+                "8.3 alias to hidden dot-dir",
+            ),
+            (
+                canonical_root.join("inner-archive.nomp"),
+                "INNER-~1.NOM",
+                false,
+                "8.3 alias to nested .nomp file",
+            ),
+            (
+                canonical_root.join("ui").join("longfilename.js"),
+                "ui/LONGFI~1.JS",
+                false,
+                "8.3 alias mismatch for ordinary runtime file",
+            ),
+            (
+                PathBuf::from("outside").join("view.js"),
+                "ui/view.js",
+                false,
+                "path outside canonical root",
+            ),
+            (
+                canonical_root.to_path_buf(),
+                "ui",
+                true,
+                "canonical root itself",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    verify_canonical_runtime_relative_path(
+                        canonical_root,
+                        &canonical_path,
+                        expected_relative,
+                        is_directory,
+                    ),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "expected InvalidRelativePath for {label}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compute_directory_package_sha256_rejects_concurrent_subdir_symlink_swap_outside_root() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let root = unique_temp_dir("hash-dir-swap");
+        let _ = fs::remove_dir_all(&root);
+        let plugin = root.join("plugin");
+        let outside = root.join("outside");
+        let poisoned_ref = root.join("poisoned-ref");
+        fs::create_dir_all(plugin.join("ui")).expect("mkdir plugin/ui");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(poisoned_ref.join("ui")).expect("mkdir poisoned ref");
+        fs::write(plugin.join("plugin.nom"), b"NOM 1.0.0\n").expect("write manifest");
+        fs::write(plugin.join("ui").join("view.js"), b"INSIDE").expect("write inside");
+        fs::write(outside.join("secret.js"), b"OUTSIDE_SECRET").expect("write outside");
+
+        fs::write(poisoned_ref.join("plugin.nom"), b"NOM 1.0.0\n").expect("write ref manifest");
+        fs::write(poisoned_ref.join("ui").join("secret.js"), b"OUTSIDE_SECRET")
+            .expect("write ref secret");
+        for index in 0..8 {
+            let dir_name = format!("pad-{index}");
+            fs::create_dir_all(plugin.join(&dir_name)).expect("mkdir pad");
+            fs::write(plugin.join(&dir_name).join("f.txt"), b"x").expect("write pad");
+            fs::create_dir_all(poisoned_ref.join(&dir_name)).expect("mkdir ref pad");
+            fs::write(poisoned_ref.join(&dir_name).join("f.txt"), b"x").expect("write ref pad");
+        }
+        let poisoned_digest =
+            compute_directory_package_sha256(&poisoned_ref).expect("compute poisoned digest");
+
+        let canonical_plugin = fs::canonicalize(&plugin).expect("canonical plugin");
+        let canonical_outside = fs::canonicalize(&outside).expect("canonical outside");
+        let ui_dir = canonical_plugin.join("ui");
+        let parked_dir = root.join("parked-ui");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_swap = Arc::clone(&stop);
+        let swapper = thread::spawn(move || {
+            while !stop_swap.load(Ordering::Relaxed) {
+                if fs::rename(&ui_dir, &parked_dir).is_ok() {
+                    let _ = symlink(&canonical_outside, &ui_dir);
+                    let _ = fs::remove_file(&ui_dir);
+                    let _ = fs::rename(&parked_dir, &ui_dir);
+                }
+            }
+        });
+
+        let mut hashed_outside = false;
+        for _ in 0..4_000 {
+            if let Ok(digest) = compute_directory_package_sha256(&canonical_plugin) {
+                if digest == poisoned_digest {
+                    hashed_outside = true;
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !hashed_outside,
+            "compute_directory_package_sha256 traversed and hashed files outside canonical plugin root"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_8_3_short_names_cannot_bypass_excluded_dev_hidden_or_nomp_restrictions() {
+        use std::process::Command;
+
+        let root = unique_temp_dir("win-8-3-bypass");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("node_modules")).expect("mkdir node_modules");
+        fs::write(root.join("node_modules").join("secret.js"), b"UNHASHED_DEV").expect("write dev");
+        fs::write(root.join(".hidden.js"), b"UNHASHED_HIDDEN").expect("write hidden");
+        fs::write(root.join("inner-archive.nomp"), b"UNHASHED_NOMP").expect("write nomp");
+
+        let short_name_of = |path: &Path| -> Option<String> {
+            let output = Command::new("cmd")
+                .args([
+                    "/C",
+                    "for",
+                    "%I",
+                    "in",
+                    &format!("\"{}\"", path.display()),
+                    "do",
+                    "@echo",
+                    "%~nxI",
+                    "%~snxI",
+                ])
+                .output()
+                .ok()?;
+            let stdout = String::from_utf8(output.stdout).ok()?;
+            let parts: Vec<&str> = stdout.split_whitespace().collect();
+            (parts.len() >= 2 && parts[0] != parts[1]).then(|| parts[1].to_owned())
+        };
+
+        let canonical_root = fs::canonicalize(&root).expect("canonical root");
+        let source = PluginPackageSource::Directory(canonical_root);
+
+        if let Some(short_node_modules) = short_name_of(&root.join("node_modules")) {
+            let requested = format!("{short_node_modules}/secret.js");
+            assert!(
+                matches!(
+                    source.read_file(&requested, 1024),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "8.3 alias `{requested}` must not read excluded node_modules file"
+            );
+            assert!(
+                matches!(
+                    source.read_asset_conditional(&ConditionalAssetRequest {
+                        head_only: false,
+                        if_none_match: None,
+                        if_range: None,
+                        integrity: AssetIntegrityCheck::Unpinned,
+                        max_bytes: 1024,
+                        package_sha256: None,
+                        range_header: None,
+                        raw_relative_path: &requested,
+                    }),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "read_asset_conditional must reject 8.3 alias `{requested}`"
+            );
+        }
+        for (file_name, label) in [
+            (".hidden.js", "hidden file"),
+            ("inner-archive.nomp", ".nomp file"),
+        ] {
+            if let Some(short_leaf) = short_name_of(&root.join(file_name)) {
+                assert!(
+                    matches!(
+                        source.read_file(&short_leaf, 1024),
+                        Err(PluginError::InvalidRelativePath)
+                    ),
+                    "8.3 alias `{short_leaf}` must not read {label}"
+                );
+                assert!(
+                    matches!(
+                        source.read_asset_conditional(&ConditionalAssetRequest {
+                            head_only: false,
+                            if_none_match: None,
+                            if_range: None,
+                            integrity: AssetIntegrityCheck::Unpinned,
+                            max_bytes: 1024,
+                            package_sha256: None,
+                            range_header: None,
+                            raw_relative_path: &short_leaf,
+                        }),
+                        Err(PluginError::InvalidRelativePath)
+                    ),
+                    "read_asset_conditional must reject 8.3 alias `{short_leaf}` for {label}"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -16,7 +16,7 @@ use std::thread;
 
 use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CreateEntityRequest, EntityFilter,
-    FieldNode, IndexHealthStatus, OpenedVaultFile, Revision, VaultFileFilter,
+    FieldNode, IndexHealthStatus, OpenedVaultFile, Revision, RuntimeMode, VaultFileFilter,
 };
 
 fn doc_spec_field() -> FieldNode {
@@ -473,4 +473,115 @@ fn parallel_readers_handle_close_vault_switch_and_degraded_index_cleanly() {
     shared_core.lock().expect("lock core").close_vault();
     fs::remove_dir_all(&vault_a).expect("remove vault a cleanly");
     fs::remove_dir_all(&vault_b).expect("remove vault b cleanly");
+}
+
+#[test]
+fn open_native_nom_file_and_validate_raw_nom_ignore_stale_sqlite_path_after_move() {
+    let vault_dir = common::unique_temp_vault("stale-sqlite-false-duplicate");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: vec![doc_spec_field()],
+            relative_path: Some("notes/Alpha.nom".to_owned()),
+            title: "Alpha".to_owned(),
+        })
+        .expect("create Alpha.nom");
+
+    // Simulate external move so only moved/Alpha.nom exists on disk while SQLite still holds notes/Alpha.nom.
+    fs::create_dir_all(vault_dir.join("moved")).expect("create moved dir");
+    fs::rename(
+        vault_dir.join("notes").join("Alpha.nom"),
+        vault_dir.join("moved").join("Alpha.nom"),
+    )
+    .expect("move Alpha.nom on disk");
+
+    let opened_writer = core
+        .open_vault_file("moved/Alpha.nom", None)
+        .expect("writer open_vault_file");
+    assert!(
+        matches!(
+            opened_writer,
+            OpenedVaultFile::NomEntity { ref detail, .. }
+                if detail.file.entity.id == created.file.entity.id
+        ),
+        "CoreApi::open_vault_file falsely flagged sole live .nom file as duplicate: {opened_writer:?}"
+    );
+
+    let opened_reader = core
+        .read_handle()
+        .open_native_nom_file("moved/Alpha.nom")
+        .expect("reader open_native_nom_file");
+    assert!(
+        matches!(
+            opened_reader,
+            OpenedVaultFile::NomEntity { ref detail, .. }
+                if detail.file.entity.id == created.file.entity.id
+        ),
+        "CoreReadHandle::open_native_nom_file falsely flagged sole live .nom file as duplicate: {opened_reader:?}"
+    );
+
+    let validation = core
+        .read_handle()
+        .validate_raw_nom(Some("moved/Alpha.nom"), &created.raw_nom)
+        .expect("reader validate_raw_nom");
+    assert!(
+        validation.valid,
+        "CoreReadHandle::validate_raw_nom falsely flagged sole live .nom file as duplicate: {validation:?}"
+    );
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn read_handle_open_native_nom_file_reports_rebuilding_status_matching_core_api() {
+    let vault_dir = common::unique_temp_vault("read-handle-rebuilding-status");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )
+    .expect("write Alpha.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let epoch = core.vault_epoch();
+    core.fail_index_rebuild(epoch, &CoreError::IndexDegraded);
+    let _prepared = core
+        .begin_index_rebuild()
+        .expect("begin rebuild from degraded");
+
+    let writer_opened = core
+        .open_vault_file("Alpha.nom", None)
+        .expect("CoreApi open_vault_file");
+    let reader_opened = core
+        .read_handle()
+        .open_native_nom_file("Alpha.nom")
+        .expect("CoreReadHandle open_native_nom_file");
+
+    assert!(
+        matches!(
+            writer_opened,
+            OpenedVaultFile::NomEntity { ref detail, .. }
+                if detail.index_status == IndexHealthStatus::Rebuilding
+                    && detail.stats.index_status == IndexHealthStatus::Rebuilding
+        ),
+        "CoreApi::open_vault_file must report Rebuilding, got {writer_opened:?}"
+    );
+    assert!(
+        matches!(
+            reader_opened,
+            OpenedVaultFile::NomEntity { ref detail, .. }
+                if detail.index_status == IndexHealthStatus::Rebuilding
+                    && detail.stats.index_status == IndexHealthStatus::Rebuilding
+        ),
+        "CoreReadHandle::open_native_nom_file must report Rebuilding instead of hardcoded Degraded, got {reader_opened:?}"
+    );
+    let _ = fs::remove_dir_all(&vault_dir);
 }

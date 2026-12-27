@@ -18,7 +18,7 @@ pub(crate) mod telemetry;
 pub(crate) mod vault_session;
 pub(crate) mod workspace;
 
-pub use self::document::ResolvedVaultFileHandle;
+pub use self::document::{ConditionalFileRead, ResolvedVaultFileHandle};
 pub use self::plugin_wasm::PreparedCorePluginCommand;
 pub use self::read_service::{CoreReadHandle, CoreReadSession};
 pub use self::vault_session::MemoryTrimReport;

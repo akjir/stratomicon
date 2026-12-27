@@ -58,7 +58,7 @@ Full & Inner-Loop Modes:
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
                         tiling, plugin-host, views, shell, root, all). Repeatable.
   --plugin <id>         Verify one Core plugin (app-docs, app-images, app-log, app-sync,
-                        mermaid, pdf). Repeatable.
+                        pdf). Repeatable.
 
 Modifiers:
   --e2e                 Also run headless Chromium CDP E2E smoke suite (scripts/run-frontend-e2e.mjs).
@@ -569,6 +569,7 @@ tests_for_frontend_layer() {
         plugin-host)
             printf '%s\n' \
                 tests/frontend/plugin_iframe_sandbox.test.mjs \
+                tests/frontend/sandbox_modules_and_nom_parity.test.mjs \
                 tests/frontend/plugin_permissions.test.mjs \
                 tests/frontend/nom_plugin_views.test.mjs \
                 tests/frontend/plugins_and_files.test.mjs \
@@ -630,6 +631,7 @@ tests_for_core_plugin() {
                 tests/frontend/pagination_lazy_ui.test.mjs \
                 tests/frontend/raw_editor.test.mjs \
                 tests/frontend/raw_editor_editing.test.mjs \
+                tests/frontend/sandbox_modules_and_nom_parity.test.mjs \
                 tests/frontend/schema_and_components.test.mjs \
                 tests/frontend/workspace_model.test.mjs
             ;;
@@ -647,9 +649,6 @@ tests_for_core_plugin() {
                 tests/frontend/app_sync.test.mjs \
                 tests/frontend/conflict_resolution_ui.test.mjs \
                 tests/frontend/app_docs_finalization.test.mjs
-            ;;
-        mermaid)
-            printf '%s\n' tests/frontend/mermaid_plugin.test.mjs
             ;;
         pdf)
             printf '%s\n' tests/frontend/plugins_and_files.test.mjs

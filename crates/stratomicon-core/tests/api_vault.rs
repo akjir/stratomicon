@@ -11,10 +11,12 @@ use crate::common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use stratomicon_core::VaultFileFilter;
 use stratomicon_core::{
-    ConfigScope, CoreApi, CoreError, CoreVaultPhase, CreateEntityRequest, EntityFilter, EntityNode,
-    FileNode, NomUtcTimestamp, PluginError, Revision, RuntimeHealth, RuntimeMode, RuntimeStatus,
-    VaultMutationResult,
+    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CoreVaultPhase, CreateEntityRequest,
+    EntityFilter, EntityNode, EventReplay, FileNode, IndexHealthStatus, NomUtcTimestamp,
+    PluginError, Revision, RuntimeHealth, RuntimeMode, RuntimeStatus, VaultMutationResult,
 };
 
 fn seed_vault_v1_workspace(
@@ -822,4 +824,1640 @@ fn corrupt_staging_rebuild_swap_restores_live_index_cleanly() {
     );
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn set_vault_path_invalid_unc_verbatim_preserves_open_vault() {
+    let vault_dir = common::unique_temp_vault("unc-verbatim-atomic");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let mut core = common::core_with_app_plugins();
+    let snapshot = core.open_vault(vault_str, true).expect("open vault");
+    let epoch_before = core.vault_epoch();
+
+    assert!(matches!(
+        core.set_vault_path(r"\\?\UNC\?\Volume{1234}\vault"),
+        Err(CoreError::InvalidVaultPathSegment)
+    ));
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
+    assert_eq!(core.vault_epoch(), epoch_before);
+    assert_eq!(
+        core.get_runtime_status().vault_path.as_deref(),
+        Some(snapshot.vault_path.as_str())
+    );
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn core_api_set_vault_path_rejects_windows_drive_relative_traversal() {
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    assert!(matches!(
+        core.set_vault_path("C:../secret"),
+        Err(CoreError::InvalidVaultPathSegment)
+    ));
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Closed);
+    assert!(core.get_runtime_status().vault_path.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_contained_file_rejects_intermediate_symlink_into_internal_metadata_and_avoids_oracle() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("resolve-file-intermediate-symlink");
+    let vault_dir = workspace.join("vault");
+    let outside_dir = workspace.join("outside");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    fs::write(outside_dir.join("present.txt"), "secret").expect("write outside file");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    symlink(vault_dir.join(".stratomicon"), vault_dir.join("alias")).expect("symlink internal");
+    symlink(&outside_dir, vault_dir.join("escape_dir")).expect("symlink outside");
+
+    assert!(matches!(
+        core.open_vault_file("alias/config.nom", None),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.delete_vault_file("alias/config.nom", None),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.open_vault_file("escape_dir/missing.txt", None),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.open_vault_file("escape_dir/present.txt", None),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_files_scoped_rejects_intermediate_symlink_into_stratomicon_and_avoids_oracle() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("discover-scoped-symlink");
+    let vault_dir = workspace.join("vault");
+    let outside_dir = workspace.join("outside");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::create_dir_all(outside_dir.join("present_dir")).expect("create outside subdir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    fs::write(
+        vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("secret.txt"),
+        "hidden",
+    )
+    .expect("write hidden secret");
+    symlink(vault_dir.join(".stratomicon"), vault_dir.join("alias")).expect("symlink internal");
+    symlink(&outside_dir, vault_dir.join("escape_dir")).expect("symlink outside");
+
+    let hidden = core.list_vault_files_page(&VaultFileFilter {
+        folder_prefix: Some("alias/plugins".to_owned()),
+        ..Default::default()
+    });
+    assert!(matches!(hidden, Err(CoreError::InvalidRelativeFolderPath)));
+
+    let probe = core.list_vault_files_page(&VaultFileFilter {
+        folder_prefix: Some("escape_dir/missing_dir".to_owned()),
+        ..Default::default()
+    });
+    assert!(matches!(probe, Err(CoreError::InvalidRelativeFolderPath)));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_vault_with_seed_rejects_symlinked_seed_subdirectory() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("seed-symlink-escape");
+    let vault_dir = workspace.join("vault");
+    let outside_dir = workspace.join("outside");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let victim = outside_dir.join("Core architecture.nom");
+    fs::write(&victim, "original outside content").expect("write victim");
+    symlink(&outside_dir, vault_dir.join("projects")).expect("symlink projects");
+
+    let mut core = common::core_with_app_plugins();
+    let result = core.open_vault(vault_dir.to_str().expect("utf8 path"), true);
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read_to_string(&victim).expect("read victim"),
+        "original outside content"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn rename_folder_rejects_case_colliding_sibling_symlink_pointing_to_source() {
+    use std::os::unix::fs::symlink;
+
+    let vault_dir = common::unique_temp_vault("sibling-symlink-to-source");
+    fs::create_dir_all(vault_dir.join("a")).expect("create folder a");
+    symlink(vault_dir.join("a"), vault_dir.join("b")).expect("create symlink b -> a");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    assert!(matches!(
+        core.rename_folder("a", "B"),
+        Err(CoreError::InvalidRelativeFolderPath)
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_skips_posix_filenames_with_backslashes_or_outer_whitespace() {
+    let vault_dir = common::unique_temp_vault("posix-backslash-space-discovery");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(vault_dir.join("notes\\phantom.txt"), "backslash").expect("write backslash file");
+    fs::write(vault_dir.join("dup.txt "), "trailing space").expect("write spaced file");
+    fs::write(vault_dir.join("dup.txt"), "real").expect("write real file");
+    fs::create_dir_all(vault_dir.join(" spaced ")).expect("create spaced folder");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let snapshot = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let paths: Vec<&str> = snapshot
+        .files
+        .iter()
+        .map(|entry| entry.relative_path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["dup.txt"]);
+    assert_eq!(snapshot.folders, Vec::<String>::new());
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn rename_vault_to_deleted_registered_vault_path_preserves_unique_paths_and_active_id() {
+    let parent = common::unique_temp_vault("registry-dup-path-rename");
+    let beta_dir = parent.join("Beta");
+    let alpha_dir = parent.join("Alpha");
+    fs::create_dir_all(&beta_dir).expect("create beta dir");
+    fs::create_dir_all(&alpha_dir).expect("create alpha dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let config_path = parent.join("device-config.nom");
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("configure config path");
+
+    let _ = core
+        .open_vault(beta_dir.to_str().expect("utf8 beta"), false)
+        .expect("open beta");
+    let _ = core
+        .open_vault(alpha_dir.to_str().expect("utf8 alpha"), false)
+        .expect("open alpha");
+    let before = core.list_vaults();
+    let id_alpha = before.active_vault_id.expect("alpha active id");
+
+    fs::remove_dir_all(&beta_dir).expect("remove beta externally");
+
+    let renamed = core.rename_vault(&id_alpha, "Beta").expect("rename alpha");
+    assert_eq!(renamed.registry.vaults.len(), 1);
+    assert_eq!(
+        renamed.registry.active_vault_id.as_deref(),
+        Some(id_alpha.as_str())
+    );
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn rename_and_move_vault_reject_bare_windows_drive_root_entries() {
+    let workspace = common::unique_temp_vault("bare-drive-root-vault");
+    let destination_dir = workspace.join("dest");
+    fs::create_dir_all(&destination_dir).expect("create destination dir");
+    let config_path = workspace.join("device-config.nom");
+    let raw_config = concat!(
+        "NOM 1.0.0\n\n",
+        "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+        "    config_spec 0.8.0\n",
+        "    tier device\n\n",
+        "    vaults 6hJ3kM 2026-12-06T12:00:00Z {\n",
+        "        vault 8dRvRoOt01 {\n",
+        "            path \"C:/\"\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&config_path, raw_config).expect("write device config");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("load device config");
+    let registry = core.list_vaults();
+    assert_eq!(registry.vaults.len(), 1);
+    assert_eq!(registry.vaults[0].name, "C:/");
+    assert_eq!(registry.vaults[0].parent_path, "");
+
+    assert!(matches!(
+        core.rename_vault("8dRvRoOt01", "NewName"),
+        Err(CoreError::InvalidVaultName)
+    ));
+    assert!(matches!(
+        core.move_vault(
+            "8dRvRoOt01",
+            destination_dir.to_str().expect("utf8 dest path")
+        ),
+        Err(CoreError::InvalidVaultName)
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+fn write_test_external_plugin_with_ruleset(
+    plugin_dir: &Path,
+    plugin_id: &str,
+    entity_directive: &str,
+) -> std::io::Result<()> {
+    fs::create_dir_all(plugin_dir)?;
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7eXtRuLe01 2026-12-23T00:00:00Z {{\n",
+                "    plugin_spec 0.4.0\n",
+                "    id {plugin_id}\n",
+                "    name \"External ruleset plugin\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n\n",
+                "    ruleset_file rs-main 2026-12-23T00:00:00Z {{\n",
+                "        path \"rules.nom\"\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            plugin_id = plugin_id
+        ),
+    )?;
+    fs::write(
+        plugin_dir.join("rules.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "ruleset 7rUlEsEt01 2026-12-23T00:00:00Z {{\n",
+                "    ruleset_spec 0.5.0\n",
+                "    version 0.1.0\n",
+                "    namespace {plugin_id}\n\n",
+                "    entity_rule er-main 2026-12-23T00:00:00Z {{\n",
+                "        directive {entity_directive}\n",
+                "        blocks open\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            plugin_id = plugin_id,
+            entity_directive = entity_directive
+        ),
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_open_vault_on_snapshot_error_rolls_back_external_plugins_rulesets_and_vault_local() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = common::unique_temp_vault("rollback-snapshot-leak");
+    let config_dir = workspace.join("app-state");
+    let config_file = config_dir.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let ext_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-leak");
+    write_test_external_plugin_with_ruleset(&ext_plugin_dir, "ext-leak", "ext-leak_note")
+        .expect("write ext-leak plugin");
+
+    // First open once cleanly to obtain the registered vault_id and plant a vault_local override.
+    let mut setup = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = setup
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = setup
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("initial open");
+    let _ = setup
+        .set_config_option(
+            ConfigScope::module("history").expect("history scope"),
+            "enabled",
+            ConfigValue::Bool(false),
+        )
+        .expect("write vault_local history override");
+    assert!(setup.close_vault());
+
+    let locked_dir = vault_dir.join("locked");
+    fs::create_dir_all(&locked_dir).expect("create locked dir");
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))
+        .expect("remove permissions on locked dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    let open_result = core.open_vault(vault_dir.to_str().expect("utf8 path"), false);
+    assert!(
+        open_result.is_err(),
+        "open_vault must fail when QueryService::snapshot hits unreadable locked/"
+    );
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Closed);
+    assert!(!core.close_vault());
+    assert!(
+        core.list_plugins()
+            .iter()
+            .all(|entry| entry.id != "ext-leak"),
+        "failed vault open must not leave external plugins loaded"
+    );
+    assert!(
+        core.read_handle().ruleset_registry().is_empty(),
+        "failed vault open must not leave external rulesets published on CoreReadHandle"
+    );
+    assert_eq!(
+        core.config_document().get_module_bool("history", "enabled"),
+        Some(true),
+        "failed vault open must detach vault_local config overrides"
+    );
+
+    let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn failed_open_vault_on_seed_read_error_rolls_back_external_plugins_rulesets_and_vault_local() {
+    let workspace = common::unique_temp_vault("rollback-seed-leak");
+    let config_dir = workspace.join("app-state");
+    let config_file = config_dir.join("config.nom");
+    let core_dir = workspace.join("core-plugins");
+    let seed_plugin_dir = core_dir.join("seed-core");
+    fs::create_dir_all(seed_plugin_dir.join("seeds")).expect("create seeds dir");
+    let seed_file = seed_plugin_dir.join("seeds").join("Welcome.nom");
+    fs::write(
+        &seed_file,
+        "NOM 1.0.0\n\nrecord 4sEeDwEl01 2026-12-23T00:00:00Z {\n}\n",
+    )
+    .expect("write seed file");
+    fs::write(
+        seed_plugin_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7sEeDcOr01 2026-12-23T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id seed-core\n",
+            "    name \"Seed core\"\n",
+            "    version 0.1.0\n",
+            "    origin core\n\n",
+            "    vault_seed seed-welcome 2026-12-23T00:00:00Z {\n",
+            "        source \"seeds/Welcome.nom\"\n",
+            "        target \"Welcome.nom\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write core plugin manifest");
+
+    let vault_dir = workspace.join("vault");
+    let ext_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-seed-leak");
+    write_test_external_plugin_with_ruleset(&ext_plugin_dir, "ext-seed-leak", "ext-seed-leak_note")
+        .expect("write ext-seed-leak plugin");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .configure_core_plugins_dir(&core_dir)
+        .expect("load core plugin with seed");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("register vault");
+    let _ = core
+        .set_config_option(
+            ConfigScope::module("history").expect("history scope"),
+            "enabled",
+            ConfigValue::Bool(false),
+        )
+        .expect("write vault_local history override");
+    assert!(core.close_vault());
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    // Delete the declared Core seed file so read_active_core_vault_seeds fails during open_vault.
+    fs::remove_file(&seed_file).expect("remove seed file");
+
+    let open_result = core.open_vault(vault_dir.to_str().expect("utf8 path"), true);
+    assert!(
+        matches!(
+            open_result,
+            Err(CoreError::Plugin(PluginError::SeedFileNotFound { .. }))
+        ),
+        "expected SeedFileNotFound when declared Core seed vanished, got {open_result:?}"
+    );
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Closed);
+    assert!(
+        core.list_plugins()
+            .iter()
+            .all(|entry| entry.id != "ext-seed-leak"),
+        "seed-read open failure must roll back external plugins"
+    );
+    assert!(
+        core.read_handle().ruleset_registry().is_empty(),
+        "seed-read open failure must clear leaked external rulesets from CoreReadHandle"
+    );
+    assert_eq!(
+        core.config_document().get_module_bool("history", "enabled"),
+        Some(true),
+        "seed-read open failure must detach vault_local config overrides"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_detaching_vault_local(
+) {
+    let workspace = common::unique_temp_vault("remove-active-vault-policy");
+    let config_dir = workspace.join("app-state");
+    let config_file = config_dir.join("config.nom");
+    let vault_dir = workspace.join("vault-a");
+    let ext_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-demo");
+    write_test_external_plugin_with_ruleset(&ext_plugin_dir, "ext-demo", "ext-demo_item")
+        .expect("write ext-demo plugin");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("initial open");
+    let vault_id = core
+        .list_vaults()
+        .active_vault_id
+        .expect("registered vault id");
+    assert!(core.close_vault());
+
+    let local_dir = config_dir.join("vaults").join(&vault_id);
+    fs::create_dir_all(&local_dir).expect("create vault_local dir");
+    fs::write(
+        local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4cFgLoCaL1 2026-12-23T00:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3pLgIn0001 2026-12-23T00:00:00Z {{\n",
+                "        allow_external true\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id
+        ),
+    )
+    .expect("write vault_local config");
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("reopen vault");
+    assert!(
+        core.list_plugins()
+            .iter()
+            .any(|entry| entry.id == "ext-demo" && entry.active),
+        "ext-demo must activate via vault_local allow_external"
+    );
+    assert!(
+        core.read_handle()
+            .ruleset_registry()
+            .entity_rule("ext-demo_item")
+            .is_some(),
+        "ext-demo ruleset must be active on CoreReadHandle before removal"
+    );
+
+    let seq_before = core.get_runtime_status().event_seq;
+    let _ = core
+        .remove_vault_from_list(&vault_id)
+        .expect("remove active vault from list");
+    assert_eq!(
+        core.config_document()
+            .get_module_bool("plugins", "allow_external"),
+        Some(false)
+    );
+    assert!(
+        core.list_plugins()
+            .iter()
+            .all(|entry| entry.id != "ext-demo" || !entry.active),
+        "external plugin enabled only by detached vault_local must be deactivated"
+    );
+    assert!(
+        core.read_handle()
+            .ruleset_registry()
+            .entity_rule("ext-demo_item")
+            .is_none(),
+        "external ruleset enabled only by detached vault_local must be removed from CoreReadHandle"
+    );
+    let emitted_plugins_changed = match core.events_since(seq_before) {
+        EventReplay::Events(envelopes) => envelopes
+            .iter()
+            .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)),
+        EventReplay::ResyncRequired { .. } => false,
+    };
+    assert!(
+        emitted_plugins_changed,
+        "remove_vault_from_list must emit CoreEvent::PluginsChanged when detaching vault_local changes plugin policy"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("symlink-vault-local-cleanup");
+    let state_dir = workspace.join("app-state");
+    let config_file = state_dir.join("config.nom");
+    let victim_dir = workspace.join("victim");
+    let vault_dir = workspace.join("vault-a");
+    fs::create_dir_all(&victim_dir).expect("create victim dir");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    // Register vault_a to obtain its stable vault_id.
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config path");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let vault_id = core
+        .list_vaults()
+        .active_vault_id
+        .expect("registered vault id");
+    assert!(core.close_vault());
+
+    // Write valid vault_local config.nom and workspace_state.json inside external victim_dir.
+    let victim_config = victim_dir.join("config.nom");
+    let victim_workspace = victim_dir.join("workspace_state.json");
+    let victim_config_contents = format!(
+        concat!(
+            "NOM 1.0.0\n\n",
+            "config 4vIcTiMcFg 2026-12-23T00:00:00Z {{\n",
+            "    config_spec 0.8.0\n",
+            "    tier vault_local\n",
+            "    vault_id {vault_id}\n\n",
+            "    plugins 3pLgIn0002 2026-12-23T00:00:00Z {{\n",
+            "        allow_external true\n",
+            "    }}\n",
+            "}}\n",
+        ),
+        vault_id = vault_id
+    );
+    fs::write(&victim_config, &victim_config_contents).expect("write victim config");
+    fs::write(&victim_workspace, "{\"victim\":true}").expect("write victim workspace");
+
+    // Case 1: Symlinked `<state_dir>/vaults/<vault_id>` -> `victim_dir`.
+    let local_vaults_root = state_dir.join("vaults");
+    fs::create_dir_all(&local_vaults_root).expect("create vaults dir");
+    symlink(&victim_dir, local_vaults_root.join(&vault_id)).expect("symlink vault_id dir");
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("reopen vault with symlinked vault_id dir");
+    assert_eq!(
+        core.config_document()
+            .get_module_bool("plugins", "allow_external"),
+        Some(false),
+        "must not read vault_local config through symlinked <vault_id> directory"
+    );
+    let _ = core
+        .set_config_option(
+            ConfigScope::module("history").expect("history scope"),
+            "enabled",
+            ConfigValue::Bool(false),
+        )
+        .expect("in-memory vault_local update without path");
+    assert_eq!(
+        fs::read_to_string(&victim_config).expect("read victim config"),
+        victim_config_contents,
+        "must not overwrite external config.nom through symlinked <vault_id> directory"
+    );
+
+    let _ = core
+        .remove_vault_from_list(&vault_id)
+        .expect("remove vault from list");
+    assert!(
+        victim_config.exists(),
+        "must not delete external config.nom through symlinked <vault_id> directory"
+    );
+    assert!(
+        victim_workspace.exists(),
+        "must not delete external workspace_state.json through symlinked <vault_id> directory"
+    );
+
+    // Case 2: Symlinked `<state_dir>/vaults` -> external parent containing `<vault_id>`.
+    assert!(core.close_vault());
+    fs::remove_dir_all(&local_vaults_root).expect("remove vaults dir");
+    let external_vaults_root = workspace.join("external-vaults-root");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("re-register vault");
+    let vault_id_2 = core
+        .list_vaults()
+        .active_vault_id
+        .expect("re-registered vault id");
+    assert!(core.close_vault());
+
+    let external_local_dir = external_vaults_root.join(&vault_id_2);
+    fs::create_dir_all(&external_local_dir).expect("create external local dir");
+    let external_config = external_local_dir.join("config.nom");
+    let external_ws = external_local_dir.join("workspace_state.json");
+    fs::write(&external_config, "external config").expect("write external config");
+    fs::write(&external_ws, "external workspace").expect("write external workspace");
+    symlink(&external_vaults_root, &local_vaults_root).expect("symlink vaults dir");
+
+    let _ = core
+        .remove_vault_from_list(&vault_id_2)
+        .expect("remove vault with symlinked vaults dir");
+    assert!(
+        external_config.exists(),
+        "must not delete external config.nom through symlinked vaults/ directory"
+    );
+    assert!(
+        external_ws.exists(),
+        "must not delete external workspace_state.json through symlinked vaults/ directory"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn move_create_and_rename_vault_reject_symlinks_and_dangling_symlinks_without_closing_active_vault()
+{
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("vault-symlink-guards");
+    let config_file = workspace.join("app").join("config.nom");
+    let vault_dir = workspace.join("vault-a");
+    fs::create_dir_all(vault_dir.join("sub")).expect("create vault dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let vault_id = core
+        .list_vaults()
+        .active_vault_id
+        .expect("registered vault id");
+    let epoch_before = core.vault_epoch();
+
+    // 1a. Symlinked destination parent pointing directly to the vault itself.
+    let alias_self = workspace.join("alias-to-vault");
+    symlink(&vault_dir, &alias_self).expect("symlink to vault");
+    let move_self = core.move_vault(&vault_id, alias_self.to_str().expect("utf8 alias"));
+    assert!(
+        matches!(move_self, Err(CoreError::VaultMoveIntoSelf)),
+        "expected VaultMoveIntoSelf for symlinked destination pointing to vault, got {move_self:?}"
+    );
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
+    assert_eq!(core.vault_epoch(), epoch_before);
+
+    // 1b. Symlinked destination parent pointing to a subdirectory inside the vault.
+    let alias_sub = workspace.join("alias-to-vault-sub");
+    symlink(vault_dir.join("sub"), &alias_sub).expect("symlink to vault/sub");
+    let move_sub = core.move_vault(&vault_id, alias_sub.to_str().expect("utf8 alias sub"));
+    assert!(
+        matches!(move_sub, Err(CoreError::VaultMoveIntoSelf)),
+        "expected VaultMoveIntoSelf for symlinked destination pointing inside vault, got {move_sub:?}"
+    );
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
+    assert_eq!(core.vault_epoch(), epoch_before);
+
+    // 2. Dangling symlink at create_vault target path.
+    let dangling_create = workspace.join("dangling-vault");
+    symlink(
+        workspace.join("nonexistent-create-target"),
+        &dangling_create,
+    )
+    .expect("create dangling symlink");
+    let create_res = core.create_vault(
+        workspace.to_str().expect("utf8 parent"),
+        "dangling-vault",
+        false,
+    );
+    assert!(
+        matches!(create_res, Err(CoreError::TargetPathExists)),
+        "expected TargetPathExists for dangling symlink in create_vault, got {create_res:?}"
+    );
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
+    assert_eq!(core.vault_epoch(), epoch_before);
+
+    // 3. Dangling symlink at rename_vault / relocate_registered_vault target path.
+    let dangling_rename = workspace.join("dangling-rename");
+    symlink(
+        workspace.join("nonexistent-rename-target"),
+        &dangling_rename,
+    )
+    .expect("create dangling rename symlink");
+    let rename_res = core.rename_vault(&vault_id, "dangling-rename");
+    assert!(
+        matches!(rename_res, Err(CoreError::TargetPathExists)),
+        "expected TargetPathExists for dangling symlink in rename_vault, got {rename_res:?}"
+    );
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
+    assert_eq!(core.vault_epoch(), epoch_before);
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn open_vault_and_set_vault_path_reject_whitespace_trailing_slash_escape() {
+    let parent_directory = common::unique_temp_vault("whitespace-escape");
+    fs::create_dir_all(&parent_directory).expect("create parent directory");
+    fs::write(parent_directory.join("parent-secret.txt"), "confidential")
+        .expect("seed parent file");
+
+    let valid_vault = parent_directory.join("real-vault");
+    fs::create_dir_all(&valid_vault).expect("create real vault");
+    let config_file = parent_directory.join("app-config.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .open_vault(valid_vault.to_str().expect("utf8 vault path"), false)
+        .expect("open valid vault");
+    let epoch_before = core.vault_epoch();
+
+    let set_result = core.set_vault_path("/   /");
+    assert!(
+        matches!(set_result, Err(CoreError::InvalidVaultPathSegment)),
+        "set_vault_path must reject whitespace-only segment: {set_result:?}"
+    );
+    assert_eq!(
+        core.vault_phase(),
+        CoreVaultPhase::Open,
+        "rejected set_vault_path must leave currently open vault intact"
+    );
+    assert_eq!(core.vault_epoch(), epoch_before);
+
+    let escape_path = format!("{}/   /", parent_directory.display());
+    let open_escape_result = core.open_vault(&escape_path, false);
+    assert!(
+        matches!(open_escape_result, Err(CoreError::InvalidVaultPathSegment)),
+        "whitespace-only trailing-slash path must be rejected instead of mounting parent: {open_escape_result:?}"
+    );
+    assert_eq!(
+        core.vault_phase(),
+        CoreVaultPhase::Open,
+        "rejected open_vault must not close the currently open vault"
+    );
+    assert!(
+        !parent_directory.join(".stratomicon").exists(),
+        "parent directory must never be initialized as a vault"
+    );
+
+    let traversal_smuggle_path = format!("{}/.. /", parent_directory.display());
+    let smuggle_result = core.open_vault(&traversal_smuggle_path, false);
+    assert!(
+        matches!(smuggle_result, Err(CoreError::InvalidVaultPathSegment)),
+        "trailing-space parent traversal segment must be rejected: {smuggle_result:?}"
+    );
+    assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
+    assert!(!parent_directory.join(".. ").exists());
+
+    let _ = fs::remove_dir_all(&parent_directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_and_move_vault_file_must_not_act_on_different_hard_linked_entity() {
+    let workspace = common::unique_temp_vault("hard-link-delete-move");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_config_path(&config_file)
+        .expect("configure config path");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open vault");
+
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".into(),
+            fields: Vec::new(),
+            relative_path: Some("alpha.nom".into()),
+            title: "Alpha".into(),
+        })
+        .expect("create alpha entity");
+    let entity_id = created.file.entity.id.clone();
+
+    let alpha_path = vault_dir.join("alpha.nom");
+    let beta_path = vault_dir.join("beta.nom");
+    fs::hard_link(&alpha_path, &beta_path).expect("create hard link beta.nom");
+
+    core.delete_vault_file("beta.nom", None)
+        .expect("delete beta.nom hard link");
+    assert!(
+        alpha_path.exists(),
+        "deleting hard link beta.nom must never delete indexed alpha.nom"
+    );
+    assert!(
+        !beta_path.exists(),
+        "deleting hard link beta.nom must remove beta.nom from disk"
+    );
+    assert_eq!(
+        core.get_entity(&entity_id)
+            .expect("alpha entity must remain indexed")
+            .relative_path,
+        "alpha.nom"
+    );
+
+    let gamma_link = vault_dir.join("gamma_link.nom");
+    let moved_link = vault_dir.join("moved_link.nom");
+    fs::hard_link(&alpha_path, &gamma_link).expect("create hard link gamma_link.nom");
+    let moved = core
+        .move_vault_file("gamma_link.nom", "moved_link.nom", None)
+        .expect("move hard link gamma_link.nom");
+    assert_eq!(moved.old_relative_path, "gamma_link.nom");
+    assert_eq!(moved.new_relative_path, "moved_link.nom");
+    assert!(
+        alpha_path.exists(),
+        "moving hard link gamma_link.nom must keep alpha.nom intact"
+    );
+    assert!(!gamma_link.exists());
+    assert!(moved_link.exists());
+    assert_eq!(
+        core.get_entity(&entity_id)
+            .expect("alpha entity must remain indexed at alpha.nom after moving hard link")
+            .relative_path,
+        "alpha.nom"
+    );
+
+    let upper_alpha = vault_dir.join("Alpha.nom");
+    fs::hard_link(&alpha_path, &upper_alpha).expect("create case-differing hard link Alpha.nom");
+    core.delete_vault_file("Alpha.nom", None)
+        .expect("delete case-differing hard link Alpha.nom");
+    assert!(
+        alpha_path.exists(),
+        "deleting case-differing hard link Alpha.nom must keep alpha.nom intact"
+    );
+    assert!(!upper_alpha.exists());
+    assert_eq!(
+        core.get_entity(&entity_id)
+            .expect("alpha entity must remain indexed after deleting Alpha.nom")
+            .relative_path,
+        "alpha.nom"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn rename_vault_must_not_move_directory_out_from_under_open_nested_vault() {
+    let workspace = common::unique_temp_vault("relocate-open-ancestor");
+    let config_file = workspace.join("app").join("config.nom");
+    let outer_dir = workspace.join("outer");
+    let nested_dir = outer_dir.join("nested");
+    fs::create_dir_all(&nested_dir).expect("create outer/nested");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .open_vault(outer_dir.to_str().expect("utf8 outer"), false)
+        .expect("open outer");
+    let outer_id = core.list_vaults().active_vault_id.expect("outer id");
+
+    let _ = core
+        .open_vault(nested_dir.to_str().expect("utf8 nested"), false)
+        .expect("open nested");
+    let nested_id = core.list_vaults().active_vault_id.expect("nested id");
+    fs::write(
+        nested_dir.join("Doc.nom"),
+        "NOM 1.0.0\n\nrecord 4nEsTeD001 2026-12-23T00:00:00Z {\n}\n",
+    )
+    .expect("write Doc.nom");
+    let _ = core.rebuild_index().expect("index Doc.nom");
+
+    let result = core.rename_vault(&outer_id, "outer-renamed");
+    if let Ok(mutated) = result {
+        assert!(
+            mutated.active_vault_changed,
+            "relocating ancestor of active nested vault must report active_vault_changed"
+        );
+        assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
+        let files = core
+            .list_vault_files()
+            .expect("open nested vault must remain readable after ancestor rename");
+        assert!(files.iter().any(|entry| entry.relative_path == "Doc.nom"));
+        let reader_files = core
+            .read_handle()
+            .list_vault_files()
+            .expect("read handle must remain readable after ancestor rename");
+        assert!(reader_files
+            .iter()
+            .any(|entry| entry.relative_path == "Doc.nom"));
+        let registry = core.list_vaults();
+        assert_eq!(
+            registry.active_vault_id.as_deref(),
+            Some(nested_id.as_str()),
+            "nested vault ID must remain active after ancestor rename"
+        );
+        assert!(
+            registry
+                .vaults
+                .iter()
+                .any(|entry| entry.id == nested_id && entry.path.ends_with("outer-renamed/nested")),
+            "nested vault registry entry must remap to outer-renamed/nested: {:?}",
+            registry.vaults
+        );
+    }
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn rename_vault_must_not_move_directory_out_from_under_symlink_aliased_vault() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("relocate-symlink-aliased");
+    let config_file = workspace.join("app").join("config.nom");
+    let real_dir = workspace.join("vault-real");
+    let alias_dir = workspace.join("vault-alias");
+    fs::create_dir_all(&real_dir).expect("create vault-real");
+    symlink(&real_dir, &alias_dir).expect("create vault-alias symlink");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .open_vault(real_dir.to_str().expect("utf8 real"), false)
+        .expect("open real");
+    let real_id = core.list_vaults().active_vault_id.expect("real id");
+
+    let _ = core
+        .open_vault(alias_dir.to_str().expect("utf8 alias"), false)
+        .expect("open alias");
+    fs::write(
+        real_dir.join("Real.nom"),
+        "NOM 1.0.0\n\nrecord 4rEaLdOc01 2026-12-23T00:00:00Z {\n}\n",
+    )
+    .expect("write Real.nom");
+    let _ = core.rebuild_index().expect("index Real.nom");
+
+    let result = core.rename_vault(&real_id, "vault-real-renamed");
+    if result.is_ok() && core.vault_phase() == CoreVaultPhase::Open {
+        let files = core
+            .list_vault_files()
+            .expect("open symlink-aliased vault must remain readable after real target rename");
+        assert!(files.iter().any(|entry| entry.relative_path == "Real.nom"));
+    }
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn failed_open_vault_does_not_register_or_activate_broken_vault_in_config() {
+    let workspace = common::unique_temp_vault("failed-open-registry-poison");
+    let config_file = workspace.join("app-state").join("config.nom");
+    let core_dir = workspace.join("core-plugins");
+    let seed_plugin = core_dir.join("seed-core");
+    fs::create_dir_all(seed_plugin.join("seeds")).expect("create seeds dir");
+    let seed_file = seed_plugin.join("seeds").join("Welcome.nom");
+    fs::write(
+        &seed_file,
+        "NOM 1.0.0\n\nrecord 4sEeDwEl01 2026-12-23T00:00:00Z {\n}\n",
+    )
+    .expect("write seed file");
+    fs::write(
+        seed_plugin.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7sEeDcOr01 2026-12-23T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id seed-core\n",
+            "    name \"Seed core\"\n",
+            "    version 0.1.0\n",
+            "    origin core\n\n",
+            "    vault_seed seed-welcome 2026-12-23T00:00:00Z {\n",
+            "        source \"seeds/Welcome.nom\"\n",
+            "        target \"Welcome.nom\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write seed plugin manifest");
+
+    let good_vault = workspace.join("vault-good");
+    let bad_vault = workspace.join("vault-bad");
+    fs::create_dir_all(&good_vault).expect("create good vault");
+    fs::create_dir_all(&bad_vault).expect("create bad vault");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = core
+        .configure_core_plugins_dir(&core_dir)
+        .expect("configure core plugins");
+    let good_vault_str = good_vault.to_str().expect("utf8 good vault");
+    let _ = core
+        .open_vault(good_vault_str, false)
+        .expect("open good vault");
+    let good_id = core.list_vaults().active_vault_id.expect("good vault id");
+    assert!(core.close_vault());
+
+    // Force mount_vault_subsystems to fail via missing Core seed file.
+    fs::remove_file(&seed_file).expect("remove seed file");
+    assert!(core
+        .open_vault(bad_vault.to_str().expect("utf8 bad vault"), true)
+        .is_err());
+
+    let registry = core.list_vaults();
+    assert_eq!(
+        registry.vaults.len(),
+        1,
+        "failed vault open must not append broken vault to registry"
+    );
+    assert_eq!(
+        registry.active_vault_id.as_deref(),
+        Some(good_id.as_str()),
+        "failed vault open must not overwrite previous active_vault_id"
+    );
+    let normalized_good = good_vault_str.replace('\\', "/");
+    assert_eq!(
+        core.preferred_startup_vault_path().as_deref(),
+        Some(normalized_good.as_str()),
+        "failed vault open must not poison preferred_startup_vault_path"
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn create_vault_at_max_known_vaults_keeps_active_vault_open_and_leaves_no_orphan_dir() {
+    let workspace = common::unique_temp_vault("create-vault-limit-orphan");
+    let config_file = workspace.join("app-state").join("config.nom");
+    let active_vault = workspace.join("vault-00");
+    fs::create_dir_all(&active_vault).expect("create vault-00");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    for index in 0..64usize {
+        let vault_path = workspace.join(format!("vault-{index:02}"));
+        fs::create_dir_all(&vault_path).expect("create numbered vault");
+        let _ = core
+            .open_vault(vault_path.to_str().expect("utf8 vault"), false)
+            .expect("register numbered vault");
+    }
+    let _ = core
+        .open_vault(active_vault.to_str().expect("utf8 active"), false)
+        .expect("reopen vault-00");
+    let epoch_before = core.vault_epoch();
+
+    let result = core.create_vault(workspace.to_str().expect("utf8 parent"), "vault-64", false);
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::VaultLimitExceeded { max_vaults: 64 })
+        ),
+        "expected VaultLimitExceeded at 64 vaults, got {result:?}"
+    );
+    assert_eq!(
+        core.vault_phase(),
+        CoreVaultPhase::Open,
+        "failed create_vault due to VaultLimitExceeded must not close active healthy vault"
+    );
+    assert_eq!(core.vault_epoch(), epoch_before);
+    assert!(
+        !workspace.join("vault-64").exists(),
+        "failed create_vault due to VaultLimitExceeded must not leave orphaned directory on disk"
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn stale_overlapping_fail_index_rebuild_must_not_degrade_committed_current_index() {
+    let vault_dir = common::unique_temp_vault("overlapping-rebuild-stale-fail");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )
+    .expect("write Alpha.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    let prepared_first = core.begin_index_rebuild().expect("begin rebuild A");
+    let prepared_second = core.begin_index_rebuild().expect("begin rebuild B");
+
+    let built_first = prepared_first.build_staging().expect("build staging A");
+    let _ = core
+        .commit_index_rebuild(built_first)
+        .expect("commit rebuild A");
+    assert_eq!(
+        core.get_index_health().expect("health").status,
+        IndexHealthStatus::Current
+    );
+
+    // Stale overlapping Rebuild B fails off-lock for the same vault_epoch.
+    core.fail_index_rebuild(
+        prepared_second.vault_epoch(),
+        &CoreError::IndexFailure(Box::new(std::io::Error::other(
+            "stale concurrent rebuild failed",
+        ))),
+    );
+
+    assert_eq!(
+        core.get_index_health()
+            .expect("health after stale fail")
+            .status,
+        IndexHealthStatus::Current,
+        "stale overlapping fail_index_rebuild must not degrade newly committed Current index"
+    );
+    assert_eq!(
+        core.list_entities(&EntityFilter::default())
+            .expect("index queries must remain healthy")
+            .len(),
+        1
+    );
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn overlapping_rebuild_swap_failure_keeps_rebuilding_while_peer_in_flight() {
+    let vault_dir = common::unique_temp_vault("overlapping-rebuild-swap-fail");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )
+    .expect("write Alpha.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    let prepared_first = core.begin_index_rebuild().expect("begin rebuild A");
+    let prepared_second = core.begin_index_rebuild().expect("begin rebuild B");
+
+    let built_first = prepared_first.build_staging().expect("build staging A");
+    // Delete rebuild A's staging file so commit_index_rebuild fails during swap while B is in flight.
+    for entry in fs::read_dir(vault_dir.join(".stratomicon")).expect("read metadata dir") {
+        let path = entry.expect("dir entry").path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rebuild-staging-"))
+        {
+            fs::remove_file(path).expect("remove staging file");
+        }
+    }
+    assert!(core.commit_index_rebuild(built_first).is_err());
+    assert_eq!(
+        core.get_index_health()
+            .expect("health while B in flight")
+            .status,
+        IndexHealthStatus::Rebuilding,
+        "failed swap for rebuild A must keep Rebuilding status while rebuild B is still in flight"
+    );
+
+    let built_second = prepared_second.build_staging().expect("build staging B");
+    let _ = core
+        .commit_index_rebuild(built_second)
+        .expect("commit rebuild B");
+    assert_eq!(
+        core.get_index_health()
+            .expect("health after B commits")
+            .status,
+        IndexHealthStatus::Current
+    );
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
+    let workspace = common::unique_temp_vault("rename-preserves-vault-shared");
+    let vault_dir = workspace.join("vault-a");
+    let archive_dir = workspace.join("archive");
+    let shared_config = vault_dir.join(".stratomicon").join("config.nom");
+    fs::create_dir_all(shared_config.parent().expect("shared config parent"))
+        .expect("create shared config dir");
+    fs::create_dir_all(&archive_dir).expect("create archive dir");
+    fs::write(
+        &shared_config,
+        concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier vault_shared\n\n",
+            "    editor 3eDiToR001 2026-12-06T12:00:00Z {\n",
+            "        tab_width 2\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write vault_shared config.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault-a");
+    assert_eq!(
+        core.config_document().get_module_i64("editor", "tab_width"),
+        Some(2)
+    );
+
+    let vault_id = core.list_vaults().active_vault_id.expect("vault id");
+    let _ = core
+        .rename_vault(&vault_id, "vault-b")
+        .expect("rename active vault");
+    assert_eq!(
+        core.config_document().get_module_i64("editor", "tab_width"),
+        Some(2),
+        "vault_shared editor.tab_width must remain loaded after renaming the active vault"
+    );
+
+    let _ = core
+        .move_vault(&vault_id, archive_dir.to_str().expect("utf8 archive"))
+        .expect("move active vault");
+    assert_eq!(
+        core.config_document().get_module_i64("editor", "tab_width"),
+        Some(2),
+        "vault_shared editor.tab_width must remain loaded after moving the active vault"
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() {
+    use std::sync::Arc;
+    use stratomicon_core::{
+        ConfigureWebDavSyncRequest, InMemoryCredentialStore, LogLevel, SyncCredentialProvider,
+        SyncError, WebDavAuth, WebDavSyncMode,
+    };
+
+    // Part A: Removing the active vault clears its credentials and stale sync_last_error.
+    {
+        let workspace = common::unique_temp_vault("remove-vault-clears-active-creds");
+        let config_file = workspace.join("app-state").join("config.nom");
+        let vault_dir = workspace.join("vault-a");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        core.set_sync_credential_provider(
+            Arc::clone(&credentials) as Arc<dyn SyncCredentialProvider>
+        );
+        let _ = core
+            .configure_config_path(&config_file)
+            .expect("configure config");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        let vault_id = core
+            .list_vaults()
+            .active_vault_id
+            .expect("registered vault id");
+
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: true,
+                base_path: "vault".to_owned(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: Some("SuperSecretPass!99".to_owned()),
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "http://127.0.0.1:8080/dav".to_owned(),
+                username: "alice".to_owned(),
+            })
+            .expect("configure webdav sync");
+        assert!(credentials
+            .has_credentials(&vault_id)
+            .expect("check creds before remove"));
+
+        let prepared = core.prepare_sync_run("manual").expect("prepare sync");
+        core.commit_sync_run_failure(
+            &prepared,
+            &CoreError::SyncRemoteUnavailable {
+                detail: "remote offline".to_owned(),
+            },
+        );
+        assert!(core
+            .get_sync_status()
+            .expect("sync status before remove")
+            .last_error
+            .is_some());
+
+        // Missing vault_id must fail without disturbing active credentials or sync_last_error.
+        let missing_result = core.remove_vault_from_list("missing001");
+        assert!(matches!(missing_result, Err(CoreError::VaultNotFound)));
+        assert!(credentials
+            .has_credentials(&vault_id)
+            .expect("creds preserved on VaultNotFound"));
+        assert!(core
+            .get_sync_status()
+            .expect("status preserved on VaultNotFound")
+            .last_error
+            .is_some());
+
+        let _ = core
+            .remove_vault_from_list(&vault_id)
+            .expect("remove active vault from list");
+
+        assert!(
+            !credentials
+                .has_credentials(&vault_id)
+                .expect("check creds after remove"),
+            "remove_vault_from_list must purge stored WebDAV credentials for removed vault_id"
+        );
+        assert_eq!(
+            core.get_sync_status()
+                .expect("sync status after remove")
+                .last_error,
+            None,
+            "remove_vault_from_list on the active vault must clear stale sync_last_error"
+        );
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    // Part B: Removing an INACTIVE vault clears its stored credentials without disturbing the open vault.
+    {
+        let workspace = common::unique_temp_vault("remove-inactive-vault-clears-creds");
+        let config_file = workspace.join("app-state").join("config.nom");
+        let inactive_vault_dir = workspace.join("vault-a");
+        let active_vault_dir = workspace.join("vault-b");
+        fs::create_dir_all(&inactive_vault_dir).expect("create vault-a");
+        fs::create_dir_all(&active_vault_dir).expect("create vault-b");
+
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        core.set_sync_credential_provider(
+            Arc::clone(&credentials) as Arc<dyn SyncCredentialProvider>
+        );
+        let _ = core
+            .configure_config_path(&config_file)
+            .expect("configure config");
+
+        let _ = core
+            .open_vault(inactive_vault_dir.to_str().expect("utf8 vault-a"), false)
+            .expect("open vault-a");
+        let inactive_vault_id = core.list_vaults().active_vault_id.expect("vault-a id");
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: true,
+                base_path: "vault-a".to_owned(),
+                bearer_token: Some("secret-token-vault-a".to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "http://127.0.0.1:8081/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure vault-a sync");
+
+        let _ = core
+            .open_vault(active_vault_dir.to_str().expect("utf8 vault-b"), false)
+            .expect("open vault-b");
+        let active_vault_id = core.list_vaults().active_vault_id.expect("vault-b id");
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: true,
+                base_path: "vault-b".to_owned(),
+                bearer_token: Some("secret-token-vault-b".to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "http://127.0.0.1:8082/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure vault-b sync");
+        let prepared_active = core.prepare_sync_run("manual").expect("prepare sync b");
+        core.commit_sync_run_failure(
+            &prepared_active,
+            &CoreError::SyncRemoteUnavailable {
+                detail: "vault b offline".to_owned(),
+            },
+        );
+
+        let _ = core
+            .remove_vault_from_list(&inactive_vault_id)
+            .expect("remove inactive vault-a");
+
+        assert!(
+            !credentials
+                .has_credentials(&inactive_vault_id)
+                .expect("check vault-a creds"),
+            "removing an inactive vault must purge its stored credentials"
+        );
+        assert!(
+            credentials
+                .has_credentials(&active_vault_id)
+                .expect("check vault-b creds"),
+            "removing an inactive vault must preserve the open vault's credentials"
+        );
+        assert!(
+            core.get_sync_status()
+                .expect("status for active vault-b")
+                .last_error
+                .is_some(),
+            "removing an inactive vault must not clear the open vault's sync_last_error"
+        );
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    // Part C: Removing active vault with same-origin device-tier config still clears vault_id creds,
+    // and failing credential clear logs a sanitized warning without failing removal.
+    {
+        struct FailingClearCredentialStore {
+            inner: InMemoryCredentialStore,
+        }
+        impl SyncCredentialProvider for FailingClearCredentialStore {
+            fn clear(&self, _vault_key: &str) -> Result<bool, SyncError> {
+                Err(SyncError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "keyring locked with SuperSecretPass!99",
+                )))
+            }
+
+            fn has_credentials(&self, vault_key: &str) -> Result<bool, SyncError> {
+                self.inner.has_credentials(vault_key)
+            }
+
+            fn resolve(
+                &self,
+                vault_key: &str,
+                configured_username: Option<&str>,
+            ) -> Result<Option<WebDavAuth>, SyncError> {
+                self.inner.resolve(vault_key, configured_username)
+            }
+
+            fn store(&self, vault_key: &str, auth: WebDavAuth) -> Result<(), SyncError> {
+                self.inner.store(vault_key, auth)
+            }
+        }
+
+        let workspace = common::unique_temp_vault("remove-vault-clear-fail-and-device-tier");
+        let config_file = workspace.join("app-state").join("config.nom");
+        let first_vault_dir = workspace.join("vault-a");
+        let second_vault_dir = workspace.join("vault-b");
+        fs::create_dir_all(&first_vault_dir).expect("create vault-a");
+        fs::create_dir_all(&second_vault_dir).expect("create vault-b");
+        fs::create_dir_all(config_file.parent().expect("state dir")).expect("create state dir");
+        fs::write(
+            &config_file,
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    logging 3lOgGiNg01 2026-12-06T12:00:00Z {\n",
+                "        enabled true\n",
+                "    }\n\n",
+                "    sync 3sYnC00001 2026-12-06T12:00:00Z {\n",
+                "        webdav_url \"https://trusted.example/dav\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write device config");
+
+        let memory_store = Arc::new(InMemoryCredentialStore::new());
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        core.set_sync_credential_provider(
+            Arc::clone(&memory_store) as Arc<dyn SyncCredentialProvider>
+        );
+        let _ = core
+            .configure_config_path(&config_file)
+            .expect("configure config");
+        let _ = core
+            .open_vault(first_vault_dir.to_str().expect("utf8 vault-a"), false)
+            .expect("open vault-a");
+        let first_vault_id = core.list_vaults().active_vault_id.expect("vault-a id");
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: Some("SameOriginSecret!1".to_owned()),
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://trusted.example/dav".to_owned(),
+                username: "alice".to_owned(),
+            })
+            .expect("configure vault-a same origin as device config");
+        let _ = core
+            .remove_vault_from_list(&first_vault_id)
+            .expect("remove vault-a with same-origin device config");
+        assert!(
+            !memory_store
+                .has_credentials(&first_vault_id)
+                .expect("check vault-a creds"),
+            "removing active vault must purge vault_id credentials even when device-tier URL shares origin"
+        );
+
+        let failing_store = Arc::new(FailingClearCredentialStore {
+            inner: InMemoryCredentialStore::new(),
+        });
+        core.set_sync_credential_provider(
+            Arc::clone(&failing_store) as Arc<dyn SyncCredentialProvider>
+        );
+        let _ = core
+            .open_vault(second_vault_dir.to_str().expect("utf8 vault-b"), false)
+            .expect("open vault-b");
+        let second_vault_id = core.list_vaults().active_vault_id.expect("vault-b id");
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: Some("SuperSecretPass!99".to_owned()),
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://trusted.example/dav".to_owned(),
+                username: "alice".to_owned(),
+            })
+            .expect("configure vault-b");
+        let _ = core
+            .remove_vault_from_list(&second_vault_id)
+            .expect("remove vault-b succeeds best-effort even when clear fails");
+        let log_snapshot = core.get_log_snapshot();
+        let warning = log_snapshot
+            .lines
+            .iter()
+            .find(|entry| entry.event.as_deref() == Some("sync.credentials.cleanup_failed"))
+            .expect("failed credential cleanup must log sync.credentials.cleanup_failed warning");
+        assert_eq!(warning.level, Some(LogLevel::Warn));
+        assert_eq!(
+            warning.fields.get("vault_id").map(String::as_str),
+            Some(second_vault_id.as_str())
+        );
+        assert!(warning.fields.contains_key("error_code"));
+        assert!(
+            !warning.text.contains("SuperSecretPass!99"),
+            "credential cleanup warning must never leak secrets"
+        );
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

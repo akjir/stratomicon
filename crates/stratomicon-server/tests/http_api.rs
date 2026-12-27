@@ -2941,7 +2941,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
     }
 
     #[tokio::test]
-    async fn http_api_emits_sandbox_csp_on_active_docs_and_exempts_frontend_and_core_mermaid() {
+    async fn http_api_emits_sandbox_csp_on_active_docs_and_exempts_frontend() {
         let workspace = unique_temp_dir("http-active-doc-csp");
         let vault_dir = workspace.join("vault");
         let frontend_dir = workspace.join("frontend");
@@ -3052,7 +3052,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             }
         }
 
-        // External plugin active docs must emit sandbox CSP; Core mermaid sandbox stays exempt.
+        // External plugin active docs must always emit sandbox CSP.
         for ext_uri in [
             "/api/plugins/ext-active/assets/ui/frame.html",
             "/api/plugins/ext-active/assets/ui/badge.svg",
@@ -3067,19 +3067,6 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
                 "external plugin asset `{ext_uri}` must emit sandbox CSP"
             );
         }
-
-        let (mermaid_status, mermaid_headers, _) = send_raw(
-            &router,
-            Method::GET,
-            "/api/plugins/mermaid/assets/ui/mermaid-sandbox.html",
-            &[],
-        )
-        .await;
-        assert_eq!(mermaid_status, StatusCode::OK);
-        assert!(
-            mermaid_headers.get("content-security-policy").is_none(),
-            "Core mermaid sandbox HTML must remain exempt"
-        );
 
         let (head_asset_status, head_asset_headers, head_asset_body) = send_raw(
             &router,
@@ -3511,5 +3498,871 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
         assert_eq!(denied_body["code"], json!("plugin_permission_denied"));
 
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn dropped_previous_server_task_must_not_clobber_restarted_server_state() {
+        use std::time::Duration;
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback");
+
+        let handle_one = stratomicon_server::spawn_http_server(loopback, state.clone())
+            .await
+            .expect("start server 1");
+        let mut stalled_connection = TcpStream::connect(handle_one.local_addr())
+            .await
+            .expect("connect to server 1");
+        stalled_connection
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .expect("write partial headers");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        drop(handle_one);
+
+        let handle_two = stratomicon_server::spawn_http_server(loopback, state.clone())
+            .await
+            .expect("start server 2");
+        let address_two = handle_two.local_addr();
+
+        drop(stalled_connection);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut client = TcpStream::connect(address_two)
+            .await
+            .expect("connect to server 2");
+        let request = format!(
+            "POST /api/entities/list HTTP/1.1\r\nHost: {address_two}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write post");
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .await
+            .expect("read response");
+
+        assert!(
+            !response.starts_with("HTTP/1.1 500"),
+            "restarted server must not fail with 500 after prior handle dropped: {response}"
+        );
+        assert_eq!(
+            state
+                .get_server_status()
+                .expect("server status")
+                .listen_address,
+            Some(address_two.to_string())
+        );
+        handle_two.stop().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_routes_return_500_state_unavailable_when_core_mutex_is_poisoned() {
+        let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let state = ServerState::from_shared_core_with_mode(
+            Arc::clone(&shared_core),
+            ServerHostMode::Standalone,
+        );
+        let router = build_router(state);
+
+        let poison_target = Arc::clone(&shared_core);
+        let poison_handle = std::thread::spawn(move || {
+            let guard = poison_target.lock().expect("lock before poison");
+            assert!(
+                guard.get_runtime_status().vault_path.is_some(),
+                "intentional failure to poison core mutex"
+            );
+        });
+        assert!(poison_handle.join().is_err());
+
+        for method in [Method::POST, Method::GET] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::empty())
+                .expect("build request");
+            let response = router.clone().oneshot(request).await.expect("oneshot");
+            let status = response.status();
+            let allow_header = response.headers().get(header::ALLOW).cloned();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json error");
+
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "poisoned core on {method} /mcp must return 500"
+            );
+            assert_eq!(
+                body["code"],
+                json!("state_unavailable"),
+                "poisoned core on {method} /mcp must return state_unavailable"
+            );
+            assert!(
+                allow_header.is_none(),
+                "500 response on {method} /mcp must not emit Allow header: {allow_header:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn not_found_responses_must_not_emit_misleading_allow_headers_or_empty_405_on_root() {
+        use stratomicon_protocol::ConfigScopeDto;
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .core()
+            .set_config_option(
+                ConfigScopeDto {
+                    kind: "module".to_owned(),
+                    name: "server".to_owned(),
+                },
+                "mcp_enabled",
+                &json!(false),
+            )
+            .expect("disable mcp");
+        let router = build_router(state);
+
+        for method in [Method::GET, Method::DELETE, Method::HEAD] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri("/mcp")
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .body(Body::empty())
+                        .expect("disabled /mcp request"),
+                )
+                .await
+                .expect("oneshot");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(
+                response.headers().get(header::ALLOW).is_none(),
+                "disabled {method} /mcp 404 must not advertise Allow: {:?}",
+                response.headers().get(header::ALLOW)
+            );
+        }
+
+        for (method, path) in [
+            (Method::POST, "/api/does-not-exist"),
+            (Method::DELETE, "/unknown"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .body(Body::empty())
+                        .expect("unmatched request"),
+                )
+                .await
+                .expect("oneshot");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(
+                response.headers().get(header::ALLOW).is_none(),
+                "unmatched {method} {path} 404 must not advertise Allow: {:?}",
+                response.headers().get(header::ALLOW)
+            );
+        }
+
+        let root_post_without_frontend = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .expect("POST /"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(root_post_without_frontend.status(), StatusCode::NOT_FOUND);
+        assert!(root_post_without_frontend
+            .headers()
+            .get(header::ALLOW)
+            .is_none());
+        let root_post_bytes = root_post_without_frontend
+            .into_body()
+            .collect()
+            .await
+            .expect("collect root post body")
+            .to_bytes();
+        let root_post_json: Value =
+            serde_json::from_slice(&root_post_bytes).expect("JSON 404 envelope");
+        assert_eq!(root_post_json["code"], json!("not_found"));
+
+        // When frontend_dir IS configured, POST / returns 405 with Allow: GET, HEAD and HEAD / strips body.
+        let frontend_dir = unique_temp_dir("root-allow-405");
+        fs::create_dir_all(&frontend_dir).expect("frontend dir");
+        fs::write(frontend_dir.join("index.html"), "<!doctype html><p>ok</p>").expect("index");
+        let frontend_router = build_router(
+            ServerState::new(RuntimeMode::LocalVault).with_frontend_dir(Some(frontend_dir.clone())),
+        );
+        let root_post_with_frontend = frontend_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .expect("POST / with frontend"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(
+            root_post_with_frontend.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            root_post_with_frontend
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|value| value.to_str().ok()),
+            Some("GET, HEAD")
+        );
+
+        let (head_root_status, head_root_headers, head_root_body) = send_raw(
+            &frontend_router,
+            Method::HEAD,
+            "/",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(head_root_status, StatusCode::OK);
+        assert_eq!(head_root_body, b"");
+        assert!(head_root_headers.get(header::CONTENT_LENGTH).is_some());
+
+        let _ = fs::remove_dir_all(&frontend_dir);
+    }
+
+    #[tokio::test]
+    async fn http_server_entry_points_reject_non_loopback_bind_addresses() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+        let rejected_addresses = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 1)),
+        ];
+
+        for rejected in rejected_addresses {
+            let state = ServerState::new(RuntimeMode::LocalVault);
+            let spawn_error =
+                match stratomicon_server::spawn_http_server(rejected, state.clone()).await {
+                    Ok(handle) => {
+                        handle.stop().await;
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
+            assert_eq!(
+                spawn_error.as_ref().map(ServerError::code),
+                Some("invalid_bind_address"),
+                "spawn_http_server must reject non-canonical bind address {rejected}"
+            );
+
+            let run_result = stratomicon_server::run_http_server(rejected, state).await;
+            assert!(
+                matches!(
+                    run_result,
+                    Err(ServerError::BadRequest {
+                        code: "invalid_bind_address",
+                        ..
+                    })
+                ),
+                "run_http_server must reject {rejected}, got {run_result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_asset_if_none_match_evaluates_multiple_header_lines() {
+        let dir = unique_temp_dir("inm-multi-static");
+        fs::create_dir_all(&dir).expect("create temp frontend dir");
+        fs::write(dir.join("index.html"), "<!doctype html><title>ok</title>").expect("write index");
+
+        let state = ServerState::new(RuntimeMode::LocalVault).with_frontend_dir(Some(dir.clone()));
+        let router = build_router(state);
+
+        let (first_status, first_headers, _) =
+            send_raw(&router, Method::GET, "/", &[("host", "127.0.0.1:3847")]).await;
+        assert_eq!(first_status, StatusCode::OK);
+        let etag = first_headers
+            .get(header::ETAG)
+            .expect("etag")
+            .to_str()
+            .expect("utf8 etag")
+            .to_owned();
+
+        let second = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                    .header(header::IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .expect("conditional GET /"),
+            )
+            .await
+            .expect("oneshot");
+
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            second.status(),
+            StatusCode::NOT_MODIFIED,
+            "multiple If-None-Match header lines must evaluate all tags per RFC 9110"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_vault_file_and_plugin_asset_honor_rfc9110_multi_header_range_and_if_none_match() {
+        let temp_vault = unique_temp_dir("multi-header-range-inm");
+        fs::create_dir_all(&temp_vault).expect("vault dir");
+        let pdf_bytes = b"%PDF-1.4\n0123456789abcdef";
+        fs::write(temp_vault.join("manual.pdf"), pdf_bytes).expect("write manual.pdf");
+
+        let (router, vault_str) = setup_seeded_router(&temp_vault);
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        for uri in [
+            "/api/files/raw/manual.pdf",
+            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+        ] {
+            let (full_status, full_headers, full_body) =
+                send_raw(&router, Method::GET, uri, &[("host", "127.0.0.1:3847")]).await;
+            assert_eq!(full_status, StatusCode::OK, "initial GET {uri}");
+            let live_etag = full_headers
+                .get(header::ETAG)
+                .expect("live etag")
+                .to_str()
+                .expect("utf8 etag")
+                .to_owned();
+
+            // 1. Multiple Range headers must fall back to 200 OK full content, not 206.
+            let multi_range_resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .header(header::RANGE, "bytes=0-3")
+                        .header(header::RANGE, "bytes=10-15")
+                        .body(Body::empty())
+                        .expect("multi-range request"),
+                )
+                .await
+                .expect("oneshot");
+            assert_eq!(
+                multi_range_resp.status(),
+                StatusCode::OK,
+                "duplicate Range headers on {uri} must fall back to 200 OK"
+            );
+            let multi_range_body = multi_range_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect body")
+                .to_bytes();
+            assert_eq!(multi_range_body.len(), full_body.len());
+
+            // 2. Multiple If-None-Match headers matching on the second line must take precedence
+            //    over Range and return 304 Not Modified with empty body.
+            let multi_inm_resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .header(header::IF_NONE_MATCH, "\"stale\"")
+                        .header(header::IF_NONE_MATCH, live_etag)
+                        .header(header::RANGE, "bytes=0-3")
+                        .body(Body::empty())
+                        .expect("multi-inm request"),
+                )
+                .await
+                .expect("oneshot");
+            assert_eq!(
+                multi_inm_resp.status(),
+                StatusCode::NOT_MODIFIED,
+                "multiple If-None-Match headers on {uri} must return 304 over Range"
+            );
+            let multi_inm_body = multi_inm_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect 304 body")
+                .to_bytes();
+            assert!(multi_inm_body.is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[tokio::test]
+    async fn http_index_repair_accepts_explicit_null_force_rebuild_and_open_vault_fails_closed() {
+        let temp_vault = unique_temp_dir("repair-null-and-open-empty");
+        let (router, vault_str) = setup_seeded_router(&temp_vault);
+
+        // w3-1 HTTP parity: POST /api/vault/open with {} must fail closed with empty_vault_path.
+        let (empty_open_status, empty_open_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({})),
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(empty_open_status, StatusCode::BAD_REQUEST);
+        assert_eq!(empty_open_body["code"], json!("empty_vault_path"));
+
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        // w3-15: POST /api/index/repair with explicit { "forceRebuild": null } defaults to false.
+        let (repair_status, repair_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/index/repair",
+            Some(json!({ "forceRebuild": null })),
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(
+            repair_status,
+            StatusCode::OK,
+            "POST /api/index/repair with forceRebuild: null must default to false: {repair_body}"
+        );
+        assert_eq!(repair_body["action"], json!("none"));
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[tokio::test]
+    async fn raw_vault_file_and_plugin_asset_enforce_rfc9110_if_range_semantics() {
+        let root = unique_temp_dir("if-range-rfc9110");
+        let vault_directory = root.join("vault");
+        let plugins_root = root.join("plugins");
+        let probe_plugin_directory = plugins_root.join("range-probe");
+        fs::create_dir_all(&vault_directory).expect("create vault");
+        fs::create_dir_all(probe_plugin_directory.join("ui")).expect("create plugin ui directory");
+        fs::write(vault_directory.join("sample.bin"), b"0123456789abcdef")
+            .expect("write vault file");
+        fs::write(
+            probe_plugin_directory.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 7iFrAnGe01 2026-12-06T00:00:00Z {\n",
+                "    plugin_spec 0.4.0\n",
+                "    id range-probe\n",
+                "    name \"Range probe\"\n",
+                "    version 0.1.0\n",
+                "    description \"If-Range conformance fixture.\"\n",
+                "    origin core\n",
+                "    required true\n",
+                "}\n",
+            ),
+        )
+        .expect("write plugin.nom");
+        fs::write(
+            probe_plugin_directory.join("ui/data.bin"),
+            b"abcdefghijklmnop",
+        )
+        .expect("write plugin asset");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&plugins_root)
+            .expect("load fixture plugin");
+        let _ = state
+            .open_vault(Some(vault_directory.to_str().expect("utf8")), false)
+            .expect("open vault");
+        let router = build_router(state);
+
+        // Fetch live validators for both endpoints.
+        let (vault_init_status, vault_init_headers, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/files/raw/sample.bin",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(vault_init_status, StatusCode::OK);
+        let vault_weak_etag = vault_init_headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("vault weak etag")
+            .to_owned();
+
+        let (asset_init_status, asset_init_headers, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/range-probe/assets/ui/data.bin",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(asset_init_status, StatusCode::OK);
+        let asset_strong_etag = asset_init_headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("plugin strong etag")
+            .to_owned();
+
+        // 1. Vault file (weak ETag only): any If-Range fails strong comparison -> ignore Range (200 OK).
+        for (if_range_value, range_value) in [
+            ("\"stale-etag\"", "bytes=4-7"),
+            ("\"stale-etag\"", "bytes=999-1000"),
+            (vault_weak_etag.as_str(), "bytes=4-7"),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", "bytes=4-7"),
+        ] {
+            let (vault_status, _, vault_body) = send_raw(
+                &router,
+                Method::GET,
+                "/api/files/raw/sample.bin",
+                &[
+                    ("host", "127.0.0.1:3847"),
+                    ("range", range_value),
+                    ("if-range", if_range_value),
+                ],
+            )
+            .await;
+            assert_eq!(
+                vault_status, StatusCode::OK,
+                "vault GET with If-Range `{if_range_value}` + Range `{range_value}` must return 200 OK"
+            );
+            assert_eq!(vault_body, b"0123456789abcdef");
+
+            let (vault_head_status, vault_head_headers, vault_head_body) = send_raw(
+                &router,
+                Method::HEAD,
+                "/api/files/raw/sample.bin",
+                &[
+                    ("host", "127.0.0.1:3847"),
+                    ("range", range_value),
+                    ("if-range", if_range_value),
+                ],
+            )
+            .await;
+            assert_eq!(vault_head_status, StatusCode::OK);
+            assert_eq!(vault_head_body, b"");
+            assert_eq!(
+                vault_head_headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok()),
+                Some("16")
+            );
+        }
+
+        // Vault file: If-None-Match takes precedence over If-Range + Range -> 304 Not Modified.
+        let (vault_304_status, _, vault_304_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/files/raw/sample.bin",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("if-none-match", vault_weak_etag.as_str()),
+                ("if-range", "\"stale-etag\""),
+                ("range", "bytes=4-7"),
+            ],
+        )
+        .await;
+        assert_eq!(vault_304_status, StatusCode::NOT_MODIFIED);
+        assert_eq!(vault_304_body, b"");
+
+        // 2. Plugin asset (strong ETag): mismatched, weak, HTTP-date, or duplicate If-Range ignores Range.
+        let weak_asset_etag = format!("W/{asset_strong_etag}");
+        for (if_range_value, range_value) in [
+            ("\"stale-etag\"", "bytes=4-7"),
+            ("\"stale-etag\"", "bytes=999-1000"),
+            (weak_asset_etag.as_str(), "bytes=4-7"),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", "bytes=4-7"),
+        ] {
+            let (asset_status, _, asset_body) = send_raw(
+                &router,
+                Method::GET,
+                "/api/plugins/range-probe/assets/ui/data.bin",
+                &[
+                    ("host", "127.0.0.1:3847"),
+                    ("range", range_value),
+                    ("if-range", if_range_value),
+                ],
+            )
+            .await;
+            assert_eq!(
+                asset_status, StatusCode::OK,
+                "plugin asset GET with non-matching If-Range `{if_range_value}` + Range `{range_value}` must return 200 OK"
+            );
+            assert_eq!(asset_body, b"abcdefghijklmnop");
+
+            let (asset_head_status, asset_head_headers, asset_head_body) = send_raw(
+                &router,
+                Method::HEAD,
+                "/api/plugins/range-probe/assets/ui/data.bin",
+                &[
+                    ("host", "127.0.0.1:3847"),
+                    ("range", range_value),
+                    ("if-range", if_range_value),
+                ],
+            )
+            .await;
+            assert_eq!(asset_head_status, StatusCode::OK);
+            assert_eq!(asset_head_body, b"");
+            assert_eq!(
+                asset_head_headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok()),
+                Some("16")
+            );
+        }
+
+        // Duplicate If-Range headers must fail closed and serve full 200 OK.
+        let duplicate_if_range_response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/plugins/range-probe/assets/ui/data.bin")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::RANGE, "bytes=4-7")
+                    .header(header::IF_RANGE, asset_strong_etag.as_str())
+                    .header(header::IF_RANGE, "\"stale-etag\"")
+                    .body(Body::empty())
+                    .expect("duplicate if-range request"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(duplicate_if_range_response.status(), StatusCode::OK);
+        let duplicate_if_range_body = duplicate_if_range_response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect duplicate if-range body")
+            .to_bytes();
+        assert_eq!(duplicate_if_range_body.as_ref(), b"abcdefghijklmnop");
+
+        // Matching strong If-Range honors Range (206 for valid range, 416 for unsatisfiable range).
+        let (matched_status, matched_headers, matched_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/range-probe/assets/ui/data.bin",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("range", "bytes=4-7"),
+                ("if-range", asset_strong_etag.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(matched_status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(matched_body, b"efgh");
+        assert_eq!(
+            matched_headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 4-7/16")
+        );
+
+        let (matched_head_status, matched_head_headers, matched_head_body) = send_raw(
+            &router,
+            Method::HEAD,
+            "/api/plugins/range-probe/assets/ui/data.bin",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("range", "bytes=4-7"),
+                ("if-range", asset_strong_etag.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(matched_head_status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(matched_head_body, b"");
+        assert_eq!(
+            matched_head_headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some("4")
+        );
+
+        let (matched_416_status, _, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/range-probe/assets/ui/data.bin",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("range", "bytes=999-1000"),
+                ("if-range", asset_strong_etag.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(matched_416_status, StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // Plugin asset: If-None-Match takes precedence over If-Range + Range -> 304 Not Modified.
+        let (asset_304_status, _, asset_304_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/range-probe/assets/ui/data.bin",
+            &[
+                ("host", "127.0.0.1:3847"),
+                ("if-none-match", asset_strong_etag.as_str()),
+                ("if-range", "\"stale-etag\""),
+                ("range", "bytes=4-7"),
+            ],
+        )
+        .await;
+        assert_eq!(asset_304_status, StatusCode::NOT_MODIFIED);
+        assert_eq!(asset_304_body, b"");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn zero_arg_post_routes_reject_oversized_and_malformed_bodies_before_mutating_state() {
+        let vault_directory = unique_temp_dir("oversized-zero-arg-post");
+        fs::create_dir_all(&vault_directory).expect("create vault directory");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let _ = state
+            .open_vault(Some(vault_directory.to_str().expect("utf8")), true)
+            .expect("open vault");
+        // Seed one local version history snapshot so we can prove purge-vault did not run.
+        let created = state
+            .core()
+            .create_raw_text_file("note.txt", "before")
+            .expect("create note.txt");
+        let _ = state
+            .core()
+            .save_raw_text_file("note.txt", "after", &created.revision)
+            .expect("update note.txt to capture history");
+        let initial_history_count = state
+            .core()
+            .list_document_history(stratomicon_protocol::ListDocumentHistoryRequestDto::default())
+            .expect("list history")
+            .entries
+            .len();
+        assert!(
+            initial_history_count >= 1,
+            "fixture must contain at least one history snapshot"
+        );
+
+        let router = build_router(state.clone());
+
+        let zero_arg_routes = [
+            "/api/index/rebuild",
+            "/api/history/purge-vault",
+            "/api/sync/trigger",
+            "/api/runtime/trim-memory",
+            "/api/logs/clear",
+            "/api/diagnostics/lock-telemetry/reset",
+            "/api/workspace-state/clear",
+            "/api/vault/close",
+        ];
+
+        for path in zero_arg_routes {
+            let oversized = vec![b' '; MAX_HTTP_BODY_BYTES + 1];
+            let oversized_request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, oversized.len())
+                .body(Body::from(oversized))
+                .expect("build oversized POST request");
+            let oversized_response = router
+                .clone()
+                .oneshot(oversized_request)
+                .await
+                .expect("router oneshot");
+            assert_eq!(
+                oversized_response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "POST {path} with > MAX_HTTP_BODY_BYTES must return 413 Payload Too Large"
+            );
+            let oversized_bytes = oversized_response
+                .into_body()
+                .collect()
+                .await
+                .expect("collect response body")
+                .to_bytes();
+            let oversized_envelope: Value =
+                serde_json::from_slice(&oversized_bytes).expect("valid JSON error envelope");
+            assert_eq!(oversized_envelope["code"], json!("payload_too_large"));
+
+            for invalid_body in [b"not-json".as_slice(), b"{\"extra\":true}".as_slice()] {
+                let malformed_request = Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(invalid_body))
+                    .expect("build malformed POST request");
+                let malformed_response = router
+                    .clone()
+                    .oneshot(malformed_request)
+                    .await
+                    .expect("router oneshot");
+                assert_eq!(
+                    malformed_response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "POST {path} with invalid body must return 400 Bad Request"
+                );
+                let malformed_bytes = malformed_response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect malformed response")
+                    .to_bytes();
+                let malformed_envelope: Value =
+                    serde_json::from_slice(&malformed_bytes).expect("valid JSON error envelope");
+                assert_eq!(malformed_envelope["code"], json!("invalid_json_payload"));
+            }
+        }
+
+        // Verify vault remained open and history snapshots remained intact after rejected requests.
+        assert!(state.is_vault_open().expect("vault must still be open"));
+        let after_history_count = state
+            .core()
+            .list_document_history(stratomicon_protocol::ListDocumentHistoryRequestDto::default())
+            .expect("list history after rejections")
+            .entries
+            .len();
+        assert_eq!(
+            after_history_count, initial_history_count,
+            "rejected POST /api/history/purge-vault must not purge history"
+        );
+
+        let _ = fs::remove_dir_all(&vault_directory);
     }
 }

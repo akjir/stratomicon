@@ -513,6 +513,10 @@ enum OpenFrame {
 
 /// Parses raw UTF-8 bytes of a `NOM Base 1.0.0` file in a single `O(N)` pass.
 ///
+/// Validates UTF-8, lexical rules, and `NOM-VAL-002` bounds incrementally as bytes and tokens are
+/// scanned so every invalid byte, token, bound, or statement fails at the earliest coordinate
+/// (`NOM-VAL-001`).
+///
 /// # Errors
 ///
 /// Returns [`NomBaseError`] with normative Appendix A.1 code and 1-based `(line, column)`.
@@ -520,18 +524,27 @@ pub fn parse_nom_base(input: &[u8]) -> Result<FileNode, NomBaseError> {
     if input.len() > MAX_FILE_BYTES {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
-    let text = match std::str::from_utf8(input) {
-        Ok(valid) => valid,
-        Err(utf8_error) => {
-            let (line, column) = lexer::line_column_at_byte(input, utf8_error.valid_up_to());
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::UnexpectedToken,
-                line,
-                column,
-            ));
+
+    let mut cursor: usize = 0;
+    let mut line_number: usize = 1;
+    let mut eof_column: usize = 1;
+    let mut parser = NomBaseParser::new();
+
+    while cursor < input.len() {
+        let (line_bytes, next_cursor, ended_with_newline) =
+            lexer::slice_physical_line_bytes(input, cursor);
+        let parsed = lexer::lex_physical_line(line_bytes, line_number)?;
+        parser.consume_line(parsed)?;
+        cursor = next_cursor;
+        if ended_with_newline {
+            line_number += 1;
+            eof_column = 1;
+        } else {
+            eof_column = line_bytes.len() + 1;
         }
-    };
-    parse_nom_base_str(text)
+    }
+
+    parser.finish(line_number, eof_column)
 }
 
 /// Parses a UTF-8 `&str` containing a `NOM Base 1.0.0` file in a single `O(N)` pass.
@@ -540,36 +553,7 @@ pub fn parse_nom_base(input: &[u8]) -> Result<FileNode, NomBaseError> {
 ///
 /// Returns [`NomBaseError`] with normative Appendix A.1 code and 1-based `(line, column)`.
 pub fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
-    if input.len() > MAX_FILE_BYTES {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-    }
-
-    let bytes = input.as_bytes();
-    let mut cursor: usize = 0;
-    let mut line_number: usize = 1;
-    let mut parser = NomBaseParser::new();
-
-    while cursor < bytes.len() {
-        let (line_slice, next_cursor, ended_with_newline) =
-            lexer::slice_physical_line(input, cursor);
-        let parsed = lexer::lex_physical_line(line_slice, line_number)?;
-        parser.consume_line(parsed)?;
-        cursor = next_cursor;
-        if ended_with_newline {
-            line_number += 1;
-        }
-    }
-
-    let eof_column = if bytes.is_empty() || bytes.ends_with(b"\n") {
-        1
-    } else {
-        let last_newline = bytes.iter().rposition(|&byte| byte == b'\n');
-        match last_newline {
-            Some(position) => bytes.len() - position,
-            None => bytes.len() + 1,
-        }
-    };
-    parser.finish(line_number, eof_column)
+    parse_nom_base(input.as_bytes())
 }
 
 /// Validates field arity and statement count bounds, returning a spanned [`FieldNode`].
@@ -660,7 +644,9 @@ fn push_deleted_field(
 
 #[cfg(test)]
 mod tests {
-    use crate::nom_base::model::MAX_TOKEN_BYTES;
+    use std::iter;
+
+    use crate::nom_base::model::{MAX_IDENTIFIER_LENGTH, MAX_TOKEN_BYTES};
     use crate::nom_base::serializer;
 
     use super::*;
@@ -772,6 +758,7 @@ mod tests {
             "    clean \"Übersicht 日本語 plain text\"\n",
             "    escaped \"\\\"\\\\\\n\\r\\t\"\n",
             "    mixed \"head\\nmid\\\"tail\\\\end\"\n",
+            "    multibyte \"ä\\n日本\\\"\u{10348}\"\n",
             "}\n",
         );
         let parsed = parse_nom_base_str(source).expect("valid quoted variants");
@@ -784,6 +771,10 @@ mod tests {
         assert_eq!(
             parsed.entity.fields[3].arguments[0].as_str(),
             "head\nmid\"tail\\end"
+        );
+        assert_eq!(
+            parsed.entity.fields[4].arguments[0].as_str(),
+            "ä\n日本\"\u{10348}"
         );
 
         let exact_limit_quoted = format!(
@@ -971,5 +962,200 @@ mod tests {
         assert_eq!(spanless, *labels, "NOM-MODEL-003 ignores source spans");
         assert_eq!(spanless.location(), SourceSpan::ORIGIN);
         assert_eq!(spanless.argument_location(0), SourceSpan::ORIGIN);
+    }
+
+    #[test]
+    fn parse_nom_base_fails_at_earliest_line_before_later_invalid_utf8() {
+        assert_eq!(
+            parse_nom_base(b"NOM 2.0.0\n\xFF"),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::UnsupportedVersion,
+                1,
+                5
+            ))
+        );
+        assert_eq!(
+            parse_nom_base(b"\xEF\xBB\xBFNOM 1.0.0\n\xFF"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 1))
+        );
+        assert_eq!(
+            parse_nom_base(b"NOM 1.0.0\nentity bad_id 2026-12-05T12:00:00Z {\n}\n\xFF"),
+            Err(NomBaseError::new(NomBaseErrorCode::InvalidIdentifier, 2, 8))
+        );
+        assert_eq!(
+            parse_nom_base(b"NOM 1.0.0\r\xFF"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 10))
+        );
+        assert_eq!(
+            parse_nom_base(b"NOM 1.0.0\r\n# valid\r\n  \xFF"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 3, 3))
+        );
+        assert_eq!(
+            parse_nom_base(b"# \xC3\xA4\xFF\n"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 5))
+        );
+    }
+
+    #[test]
+    fn parse_nom_base_fails_at_earliest_invalid_byte_token_or_bound_on_same_line() {
+        assert_eq!(
+            parse_nom_base(b"\xEF\xBB\xBFNOM 1.0.0 # \xFF\n"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 1))
+        );
+        assert_eq!(
+            parse_nom_base(b"NOM 1.0.0\x00\xFF\n"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 10))
+        );
+        assert_eq!(
+            parse_nom_base(
+                b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"bad\\x\" # \xFF\n}\n"
+            ),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidEscapeSequence,
+                3,
+                11
+            ))
+        );
+        assert_eq!(
+            parse_nom_base(
+                b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"ok\x00\xFF\"\n}\n"
+            ),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 3, 10))
+        );
+        assert_eq!(
+            parse_nom_base(
+                b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"ok\xE2\x80\xAE\xFF\"\n}\n"
+            ),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 3, 10))
+        );
+        assert_eq!(
+            parse_nom_base(b"NOM 1.0.0 # \x00\xFF\n"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 13))
+        );
+        assert_eq!(
+            parse_nom_base(b"NOM 1.0.0 # \xEF\xBB\xBF\xFF\n"),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 13))
+        );
+        assert_eq!(
+            parse_nom_base(
+                b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"a\\\xFF\"\n}\n"
+            ),
+            Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 3, 10))
+        );
+
+        let mut oversized =
+            b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"".to_vec();
+        oversized.extend(iter::repeat_n(b'a', MAX_TOKEN_BYTES));
+        oversized.extend_from_slice(b"\xFF\"\n}\n");
+        assert_eq!(
+            parse_nom_base(&oversized),
+            Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 7))
+        );
+
+        let mut exact_overflow_before_bad_utf8 =
+            b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"".to_vec();
+        exact_overflow_before_bad_utf8.extend(iter::repeat_n(b'a', MAX_TOKEN_BYTES - 1));
+        exact_overflow_before_bad_utf8.extend_from_slice(b"\xFF\"\n}\n");
+        assert_eq!(
+            parse_nom_base(&exact_overflow_before_bad_utf8),
+            Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 7))
+        );
+
+        let mut bad_utf8_at_last_allowed_byte =
+            b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"".to_vec();
+        bad_utf8_at_last_allowed_byte.extend(iter::repeat_n(b'a', MAX_TOKEN_BYTES - 2));
+        bad_utf8_at_last_allowed_byte.extend_from_slice(b"\xFF\"\n}\n");
+        assert_eq!(
+            parse_nom_base(&bad_utf8_at_last_allowed_byte),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::UnexpectedToken,
+                3,
+                7 + MAX_TOKEN_BYTES - 1
+            ))
+        );
+
+        let mut multibyte_overflow =
+            b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    t \"".to_vec();
+        multibyte_overflow.extend(iter::repeat_n(b'a', MAX_TOKEN_BYTES - 2));
+        multibyte_overflow.extend_from_slice(b"\xC3\xA4\"\n}\n");
+        assert_eq!(
+            parse_nom_base(&multibyte_overflow),
+            Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 7))
+        );
+
+        for invalid_utf8_comment in [
+            b"# \xC3\x20\n".as_slice(),
+            b"# \xC0\xAF\n".as_slice(),
+            b"# \xED\xA0\x80\n".as_slice(),
+            b"# \xF4\x90\x80\x80\n".as_slice(),
+            b"# \xE2\x82".as_slice(),
+        ] {
+            assert_eq!(
+                parse_nom_base(invalid_utf8_comment),
+                Err(NomBaseError::new(NomBaseErrorCode::UnexpectedToken, 1, 3)),
+                "expected invalid UTF-8 failure at column 3 for `{invalid_utf8_comment:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_directive_name_enforces_max_identifier_length_before_later_delimiters() {
+        let exact_valid = format!(
+            "NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {{\n    {} 1\n}}\n",
+            "a".repeat(MAX_IDENTIFIER_LENGTH)
+        );
+        assert!(
+            parse_nom_base_str(&exact_valid).is_ok(),
+            "64-byte directive name must be accepted"
+        );
+
+        let exact_then_close_brace = format!(
+            "NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {{\n    {}}}\n}}\n",
+            "a".repeat(MAX_IDENTIFIER_LENGTH)
+        );
+        assert_eq!(
+            parse_nom_base_str(&exact_then_close_brace),
+            Err(NomBaseError::new(
+                NomBaseErrorCode::UnexpectedToken,
+                3,
+                5 + MAX_IDENTIFIER_LENGTH
+            ))
+        );
+
+        let over_identifier = format!(
+            "NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {{\n    {}}}\n}}\n",
+            "a".repeat(MAX_IDENTIFIER_LENGTH + 1)
+        );
+        assert_eq!(
+            parse_nom_base_str(&over_identifier),
+            Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 5))
+        );
+
+        let over_identifier_quote = format!(
+            "NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {{\n    {}\"\n}}\n",
+            "a".repeat(MAX_IDENTIFIER_LENGTH + 1)
+        );
+        assert_eq!(
+            parse_nom_base_str(&over_identifier_quote),
+            Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 5))
+        );
+
+        let over_token = format!(
+            "NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {{\n    {}}}\n}}\n",
+            "a".repeat(MAX_TOKEN_BYTES + 1)
+        );
+        assert_eq!(
+            parse_nom_base_str(&over_token),
+            Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 5))
+        );
+
+        let mut over_identifier_bad_utf8 =
+            b"NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    ".to_vec();
+        over_identifier_bad_utf8.extend(iter::repeat_n(b'a', MAX_IDENTIFIER_LENGTH + 1));
+        over_identifier_bad_utf8.extend_from_slice(b"\xFF\n}\n");
+        assert_eq!(
+            parse_nom_base(&over_identifier_bad_utf8),
+            Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 5))
+        );
     }
 }

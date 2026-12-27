@@ -3,12 +3,18 @@
 
 //! Pure security validators for origins, bearer authentication, URI decoding, and static files.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{Error as IoError, ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use stratomicon_core::{ConfigScope, MAX_CONFIG_FILE_BYTES};
-use stratomicon_library::nom_base::{parse_nom_base_str, ArgumentToken, BlockMember, BlockNode};
+use stratomicon_core::{ConfigScope, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES};
+use stratomicon_library::nom_base::{
+    parse_nom_base, parse_nom_base_str, ArgumentToken, BlockMember, BlockNode,
+};
 use stratomicon_library::{
     has_unsafe_relative_path_pattern, mime_type_for_path,
     percent_decode_utf8 as library_percent_decode_utf8,
@@ -16,11 +22,79 @@ use stratomicon_library::{
 
 use crate::error::ServerError;
 
+/// Internal Stratomicon metadata directory inside a vault root.
+const INTERNAL_METADATA_DIRECTORY: &str = ".stratomicon";
+
 /// Maximum permitted byte length for a decoded relative URI path segment string.
 const MAX_DECODED_PATH_BYTES: usize = 1024;
 
 /// Maximum permitted byte length for a static frontend debug asset (4 MiB).
 const MAX_STATIC_ASSET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Linux/Android `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_ERRNO_ELOOP: i32 = 40;
+
+/// Apple (`iOS`/`macOS`) `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(target_vendor = "apple")]
+const UNIX_ERRNO_ELOOP: i32 = 62;
+
+/// Unix `ENXIO` errno returned when `O_NONBLOCK` open encounters a special device/pipe.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+const UNIX_ERRNO_ENXIO: i32 = 6;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
+
+/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64` and `asm-generic` architectures.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
+
+/// Apple (`iOS`/`macOS`) `O_NOFOLLOW | O_NONBLOCK` flags.
+#[cfg(target_vendor = "apple")]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+
+/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(target_vendor = "apple"),
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symlinks and junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Extracts the raw bearer token from an HTTP `Authorization` header value.
 #[must_use]
@@ -92,6 +166,30 @@ pub fn percent_decode_single_segment(raw: &str) -> Result<String, ServerError> {
     Ok(decoded)
 }
 
+/// Safely reads `core.seed_starter_vault` from `<vault_root>/.stratomicon/config.nom` strictly
+/// when it is a regular non-symlink `STRAT-CONFIG 0.8.0` `tier vault_shared` file.
+///
+/// Ignores missing, symlinked, oversized, malformed, or non-`vault_shared` files (including
+/// untrusted `tier device` files inside synced vaults per `STRAT-CONFIG-003`).
+#[must_use]
+pub fn read_vault_shared_seed_starter_vault(vault_root: &Path) -> Option<bool> {
+    let internal_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
+    let internal_meta = fs::symlink_metadata(&internal_dir).ok()?;
+    if is_symlink_or_reparse_point(&internal_meta) || !internal_meta.is_dir() {
+        return None;
+    }
+
+    let config_path = internal_dir.join(CONFIG_FILE_NAME);
+    let link_metadata = fs::symlink_metadata(&config_path).ok()?;
+    if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.file_type().is_file() {
+        return None;
+    }
+
+    let (file, open_metadata) = open_regular_file_nofollow(&config_path, &link_metadata).ok()?;
+    let bytes = read_bounded_regular_file(file, &open_metadata, MAX_CONFIG_FILE_BYTES).ok()?;
+    extract_vault_shared_seed_starter_vault(&bytes)
+}
+
 /// Reads a bounded static frontend file strictly contained inside `root`.
 ///
 /// # Errors
@@ -155,39 +253,35 @@ pub(crate) fn resolve_contained_static_file_from_canonical(
     relative_path: &str,
 ) -> Result<(Vec<u8>, &'static str), ServerError> {
     let decoded = percent_decode_relative_path(relative_path)?;
-    let verified_path = verify_no_symlink_segments(canonical_root, &decoded)?;
+    let (verified_path, verified_metadata) = verify_no_symlink_segments(canonical_root, &decoded)?;
     let canonical_file =
         fs::canonicalize(&verified_path).map_err(|_| ServerError::StaticAssetNotFound)?;
     if !canonical_file.starts_with(canonical_root) {
         return Err(ServerError::InvalidPathSegment);
     }
 
-    let mut file = File::open(&canonical_file).map_err(|_| ServerError::StaticAssetNotFound)?;
-    let open_metadata = file
-        .metadata()
-        .map_err(|_| ServerError::StaticAssetNotFound)?;
-    if !open_metadata.is_file() {
-        return Err(ServerError::InvalidPathSegment);
-    }
-
-    let max_asset_bytes = u64::try_from(MAX_STATIC_ASSET_BYTES).unwrap_or(u64::MAX);
-    if open_metadata.len() > max_asset_bytes {
-        return Err(ServerError::PayloadTooLarge);
-    }
-
-    let initial_capacity = usize::try_from(open_metadata.len())
-        .unwrap_or(MAX_STATIC_ASSET_BYTES)
-        .min(MAX_STATIC_ASSET_BYTES);
-    let mut bytes = Vec::with_capacity(initial_capacity);
-    file.by_ref()
-        .take(max_asset_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| ServerError::StaticAssetNotFound)?;
-    if bytes.len() > MAX_STATIC_ASSET_BYTES {
-        return Err(ServerError::PayloadTooLarge);
-    }
+    let (file, open_metadata) = open_regular_file_nofollow(&verified_path, &verified_metadata)?;
+    let bytes = read_bounded_regular_file(file, &open_metadata, MAX_STATIC_ASSET_BYTES)?;
 
     Ok((bytes, mime_type_for_path(&decoded)))
+}
+
+/// Applies platform-specific no-follow and non-blocking flags onto `options`.
+fn apply_nofollow_open_flags(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+            options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+        }
+    }
+    #[cfg(windows)]
+    {
+        options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = options;
+    }
 }
 
 /// Extracts the final `allow_remote_vault_switch` boolean inside a single `server` config block.
@@ -210,6 +304,71 @@ fn extract_server_block_remote_vault_switch(block: &BlockNode) -> Result<Option<
         }
     }
     Ok(resolved)
+}
+
+/// Extracts `core.seed_starter_vault` from raw `STRAT-CONFIG 0.8.0` bytes strictly for `tier vault_shared`.
+fn extract_vault_shared_seed_starter_vault(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        return None;
+    }
+    let file_node = parse_nom_base(bytes).ok()?;
+    if file_node.entity.directive != "config" {
+        return None;
+    }
+
+    let mut has_spec = false;
+    let mut is_vault_shared = false;
+    for field in &file_node.entity.fields {
+        match field.name.as_str() {
+            "config_spec" => match field.arguments.as_slice() {
+                [ArgumentToken::BareWord(version)] if !has_spec && version == "0.8.0" => {
+                    has_spec = true;
+                }
+                _ => return None,
+            },
+            "tier" => match field.arguments.as_slice() {
+                [ArgumentToken::BareWord(tier)] if !is_vault_shared && tier == "vault_shared" => {
+                    is_vault_shared = true;
+                }
+                _ => return None,
+            },
+            "vault_id" => return None,
+            _ => {}
+        }
+    }
+    if !has_spec || !is_vault_shared {
+        return None;
+    }
+
+    let mut core_blocks: Vec<&BlockNode> = file_node
+        .entity
+        .blocks
+        .iter()
+        .filter(|block| block.directive == "core")
+        .collect();
+    core_blocks.sort_unstable_by(|left, right| {
+        left.modified
+            .cmp(&right.modified)
+            .then_with(|| left.id.as_bytes().cmp(right.id.as_bytes()))
+    });
+
+    let mut resolved = None;
+    for block in core_blocks {
+        for member in &block.children {
+            let BlockMember::Field(field) = member else {
+                continue;
+            };
+            if field.name != "seed_starter_vault" {
+                continue;
+            }
+            match field.arguments.as_slice() {
+                [ArgumentToken::BareWord(token)] if token == "true" => resolved = Some(true),
+                [ArgumentToken::BareWord(token)] if token == "false" => resolved = Some(false),
+                _ => {}
+            }
+        }
+    }
+    resolved
 }
 
 /// Validates a bare `host[:port]` authority against the strict local loopback allowlist.
@@ -248,6 +407,19 @@ fn is_allowed_loopback_authority(authority: &str) -> bool {
     }
 }
 
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 /// Checks in a single byte pass that an origin authority is non-empty and free of forbidden bytes.
 fn is_valid_loopback_authority_chars(authority: &str) -> bool {
     !authority.is_empty()
@@ -256,28 +428,108 @@ fn is_valid_loopback_authority_chars(authority: &str) -> bool {
             .any(|byte| byte <= 0x20 || byte >= 0x7F || matches!(byte, b'/' | b'?' | b'#' | b'@'))
 }
 
-/// Walks every path segment under `canonical_root`, rejecting symlinks and non-regular final entries
-/// before opening the file handle.
+/// Maps platform no-follow open failures onto sanitized [`ServerError`] variants.
+fn map_nofollow_open_error(error: &IoError) -> ServerError {
+    if error.kind() == ErrorKind::NotFound {
+        return ServerError::StaticAssetNotFound;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    if matches!(
+        error.raw_os_error(),
+        Some(UNIX_ERRNO_ELOOP | UNIX_ERRNO_ENXIO)
+    ) {
+        return ServerError::InvalidPathSegment;
+    }
+    ServerError::StaticAssetNotFound
+}
+
+/// Opens `path` read-only with platform no-follow/non-blocking flags (`O_NOFOLLOW | O_NONBLOCK`
+/// on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and verifies regular-file status plus
+/// Unix `(dev, ino)` identity equality against `expected_metadata`.
+fn open_regular_file_nofollow(
+    path: &Path,
+    expected_metadata: &Metadata,
+) -> Result<(File, Metadata), ServerError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_nofollow_open_flags(&mut options);
+
+    let file = options
+        .open(path)
+        .map_err(|error| map_nofollow_open_error(&error))?;
+    let open_metadata = file
+        .metadata()
+        .map_err(|_| ServerError::StaticAssetNotFound)?;
+    if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
+        return Err(ServerError::InvalidPathSegment);
+    }
+    #[cfg(unix)]
+    if open_metadata.dev() != expected_metadata.dev()
+        || open_metadata.ino() != expected_metadata.ino()
+    {
+        return Err(ServerError::InvalidPathSegment);
+    }
+    #[cfg(not(unix))]
+    let _ = expected_metadata;
+
+    Ok((file, open_metadata))
+}
+
+/// Reads at most `max_bytes` from an already-opened regular file enforcing post-open and streaming limits.
+fn read_bounded_regular_file(
+    mut file: File,
+    open_metadata: &Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ServerError> {
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if open_metadata.len() > max_bytes_u64 {
+        return Err(ServerError::PayloadTooLarge);
+    }
+
+    let initial_capacity = usize::try_from(open_metadata.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    file.by_ref()
+        .take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| ServerError::StaticAssetNotFound)?;
+    if bytes.len() > max_bytes {
+        return Err(ServerError::PayloadTooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Walks every path segment under `canonical_root`, rejecting symlinks, reparse points, and
+/// non-regular final entries and returning the verified target path plus final `symlink_metadata`.
 fn verify_no_symlink_segments(
     canonical_root: &Path,
     decoded_relative_path: &str,
-) -> Result<PathBuf, ServerError> {
+) -> Result<(PathBuf, Metadata), ServerError> {
+    let root_metadata =
+        fs::symlink_metadata(canonical_root).map_err(|_| ServerError::StaticAssetNotFound)?;
+    if is_symlink_or_reparse_point(&root_metadata) || !root_metadata.is_dir() {
+        return Err(ServerError::InvalidPathSegment);
+    }
+
     let mut current = canonical_root.to_path_buf();
-    let mut final_is_regular_file = false;
+    let mut final_metadata: Option<Metadata> = None;
     for segment in decoded_relative_path.split('/') {
         current.push(segment);
         let segment_metadata =
             fs::symlink_metadata(&current).map_err(|_| ServerError::StaticAssetNotFound)?;
-        let file_type = segment_metadata.file_type();
-        if file_type.is_symlink() {
+        if is_symlink_or_reparse_point(&segment_metadata) {
             return Err(ServerError::InvalidPathSegment);
         }
-        final_is_regular_file = file_type.is_file();
+        final_metadata = Some(segment_metadata);
     }
-    if !final_is_regular_file {
+    let Some(metadata) = final_metadata else {
+        return Err(ServerError::InvalidPathSegment);
+    };
+    if !metadata.file_type().is_file() {
         return Err(ServerError::InvalidPathSegment);
     }
-    Ok(current)
+    Ok((current, metadata))
 }
 
 #[cfg(test)]
@@ -408,6 +660,113 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn static_file_resolver_blocks_concurrent_symlink_toctou_swap() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::thread;
+
+        let root = unique_temp_dir("toctou-root");
+        let outside = unique_temp_dir("toctou-outside");
+        let staging = unique_temp_dir("toctou-staging");
+        fs::create_dir_all(&root).expect("root dir");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::create_dir_all(&staging).expect("staging dir");
+
+        let outside_secret = outside.join("secret.txt");
+        fs::write(&outside_secret, "outside-secret").expect("outside secret");
+        let target_asset = root.join("asset.js");
+        fs::write(&target_asset, "inside").expect("initial inside file");
+
+        let keep_running = Arc::new(AtomicBool::new(true));
+        let worker_flag = Arc::clone(&keep_running);
+        let worker_target = target_asset.clone();
+        let worker_staging = staging.clone();
+        let worker_secret = outside_secret.clone();
+
+        let swapper = thread::spawn(move || {
+            let mut iteration: u64 = 0;
+            while worker_flag.load(Ordering::Acquire) {
+                let staged = worker_staging.join(format!("swap-{iteration}"));
+                if iteration % 2 == 0 {
+                    let _ = symlink(&worker_secret, &staged);
+                } else {
+                    let _ = fs::write(&staged, "inside");
+                }
+                let _ = fs::rename(&staged, &worker_target);
+                iteration = iteration.wrapping_add(1);
+            }
+        });
+
+        let mut leaked_outside_secret = false;
+        let mut unexpected_error: Option<ServerError> = None;
+        for _ in 0..8_000 {
+            match resolve_contained_static_file(&root, "asset.js") {
+                Ok((bytes, _)) => {
+                    if bytes != b"inside" {
+                        leaked_outside_secret = true;
+                        break;
+                    }
+                }
+                Err(ServerError::InvalidPathSegment | ServerError::StaticAssetNotFound) => {}
+                Err(other) => {
+                    unexpected_error = Some(other);
+                    break;
+                }
+            }
+        }
+
+        keep_running.store(false, Ordering::Release);
+        swapper.join().expect("swapper thread must exit");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&staging);
+
+        assert!(
+            unexpected_error.is_none(),
+            "unexpected error during TOCTOU race test: {unexpected_error:?}"
+        );
+        assert!(
+            !leaked_outside_secret,
+            "resolve_contained_static_file followed a concurrently swapped symlink outside root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_file_resolver_rejects_fifo_without_blocking() {
+        use std::process::Command;
+
+        let root = unique_temp_dir("fifo-check");
+        fs::create_dir_all(&root).expect("root dir");
+        let fifo_path = root.join("pipe.js");
+        let mkfifo_ok = Command::new("mkfifo")
+            .arg("--")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|status| status.success());
+        if mkfifo_ok {
+            let dummy_file = root.join("regular.js");
+            fs::write(&dummy_file, "ok").expect("regular file");
+            let dummy_meta = fs::symlink_metadata(&dummy_file).expect("regular meta");
+            assert!(
+                matches!(
+                    open_regular_file_nofollow(&fifo_path, &dummy_meta),
+                    Err(ServerError::InvalidPathSegment)
+                ),
+                "O_NONBLOCK open must reject FIFO immediately without blocking"
+            );
+            assert!(matches!(
+                resolve_contained_static_file(&root, "pipe.js"),
+                Err(ServerError::InvalidPathSegment)
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn raw_remote_vault_switch_extractor_detects_defaults_overrides_and_invalid_shapes() {
         let without_server = "\
@@ -448,5 +807,87 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 ";
         assert_eq!(extract_raw_remote_vault_switch(invalid_type), None);
         assert_eq!(extract_raw_remote_vault_switch("not valid nom"), None);
+    }
+
+    #[test]
+    fn read_vault_shared_seed_starter_vault_preserves_forward_compatible_entity_header_fields() {
+        use stratomicon_core::{ConfigValue, CoreApi, RuntimeMode};
+
+        let vault_directory = unique_temp_dir("vault-shared-ext-field");
+        let meta_directory = vault_directory.join(".stratomicon");
+        fs::create_dir_all(&meta_directory).expect("create .stratomicon");
+        fs::write(
+            meta_directory.join("config.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_shared\n",
+                "    future_header_field \"v2\"\n\n",
+                "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
+                "        seed_starter_vault false\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write forward-compatible vault_shared config.nom");
+
+        // CoreApi accepts the forward-compatible vault_shared file per STRAT-CONFIG-004 #5.
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+            .expect("CoreApi accepts forward-compatible vault_shared config");
+        assert_eq!(
+            core.get_config_option(
+                &ConfigScope::module("core").expect("core scope"),
+                "seed_starter_vault",
+            )
+            .expect("read seed_starter_vault"),
+            Some(ConfigValue::Bool(false))
+        );
+
+        let detected = read_vault_shared_seed_starter_vault(&vault_directory);
+        let _ = fs::remove_dir_all(&vault_directory);
+
+        assert_eq!(
+            detected,
+            Some(false),
+            "read_vault_shared_seed_starter_vault must honor STRAT-CONFIG-004 #5 forward-compatible direct entity fields"
+        );
+
+        // Forbidden vault_id on tier vault_shared and duplicate config_spec/tier must still fail closed.
+        let forbidden_vault_id = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier vault_shared\n",
+            "    vault_id 8pQr2mK4nV\n\n",
+            "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "        seed_starter_vault false\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            extract_vault_shared_seed_starter_vault(forbidden_vault_id.as_bytes()),
+            None,
+            "vault_id must be rejected on tier vault_shared"
+        );
+
+        let duplicate_tier = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier vault_shared\n",
+            "    tier vault_shared\n\n",
+            "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "        seed_starter_vault false\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            extract_vault_shared_seed_starter_vault(duplicate_tier.as_bytes()),
+            None,
+            "duplicate tier header field must be rejected"
+        );
     }
 }

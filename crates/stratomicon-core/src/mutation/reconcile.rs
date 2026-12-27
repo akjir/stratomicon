@@ -7,6 +7,9 @@
 //! classify), Stage 2 (revision check hook), an explicit Stage 3 no-op (never rewriting disk),
 //! Stage 4 (`SQLite` index update), and Stage 5 (`EventBus` publication).
 
+use std::io::ErrorKind;
+use std::path::Path;
+
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_plugin::has_nom_extension;
 
@@ -20,6 +23,7 @@ use crate::storage::files::FileStore;
 use crate::storage::index::IndexService;
 
 use super::coordinator::MutationCoordinator;
+use super::helpers::has_distinct_live_duplicate_nom;
 use super::types::{
     IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedStage,
     RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
@@ -47,6 +51,7 @@ enum PreparedExternalReconcile {
         file: Box<FileNode>,
         previous_path: Option<RelativeNomPath>,
         relative_path: RelativeNomPath,
+        replaced_entity: Option<(String, String)>,
         revision: String,
         stat: FileStatSignature,
     },
@@ -64,6 +69,7 @@ struct ReconciledEntityDelta {
 struct ReconciledExternalOutput {
     entity_delta: Option<ReconciledEntityDelta>,
     outcome: ExternalFileReconcileOutcome,
+    replaced_entity: Option<(String, String)>,
     revision: Option<String>,
 }
 
@@ -98,6 +104,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     Stage4Outcome::Synced(ReconciledExternalOutput {
                         entity_delta: None,
                         outcome: ExternalFileReconcileOutcome::Unchanged,
+                        replaced_entity: None,
                         revision: None,
                     })
                 }
@@ -111,6 +118,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             entity_id,
                             relative_path,
                         },
+                        replaced_entity: None,
                         revision: None,
                     }),
                     Err(error) => Stage4Outcome::Failed(error),
@@ -131,6 +139,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             change_kind: VaultFileChangeKind::Modified,
                             relative_path,
                         },
+                        replaced_entity: None,
                         revision,
                     })
                 }
@@ -143,6 +152,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         change_kind,
                         relative_path,
                     },
+                    replaced_entity: None,
                     revision: None,
                 }),
                 PreparedExternalReconcile::UpsertNom {
@@ -151,12 +161,21 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     file,
                     previous_path,
                     relative_path,
+                    replaced_entity,
                     revision,
                     stat,
                 } => {
-                    if let Err(error) =
-                        index.upsert_entity(&relative_path, &file, rulesets, stat, &revision)
-                    {
+                    let evicted_id = replaced_entity
+                        .as_ref()
+                        .map(|(replaced_id, _)| replaced_id.as_str());
+                    if let Err(error) = index.upsert_entity_replacing(
+                        &relative_path,
+                        &file,
+                        rulesets,
+                        stat,
+                        &revision,
+                        evicted_id,
+                    ) {
                         return Stage4Outcome::Failed(error);
                     }
                     let entity_delta = ReconciledEntityDelta {
@@ -187,83 +206,284 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     Stage4Outcome::Synced(ReconciledExternalOutput {
                         entity_delta: Some(entity_delta),
                         outcome,
+                        replaced_entity,
                         revision: Some(revision),
                     })
                 }
             },
-            |sink, reconciled| match &reconciled.outcome {
-                ExternalFileReconcileOutcome::EntityCreated {
-                    entity_directive,
-                    entity_id,
-                    relative_path,
-                } => {
-                    let delta = reconciled.entity_delta.as_ref();
-                    sink.emit(CoreEvent::EntityCreated {
-                        block_count: delta.and_then(|item| item.block_count),
-                        entity_directive: entity_directive.clone(),
-                        entity_id: entity_id.clone(),
-                        modified: delta.and_then(|item| item.modified.clone()),
-                        relative_path: relative_path.clone(),
-                        revision: reconciled.revision.clone(),
-                        title: delta.map_or_default(|item| item.title.clone()),
-                    });
-                }
-                ExternalFileReconcileOutcome::EntityDeleted {
-                    entity_id,
-                    relative_path,
-                } => {
+            |sink, reconciled| {
+                if let Some((replaced_id, replaced_path)) = &reconciled.replaced_entity {
                     sink.emit(CoreEvent::EntityDeleted {
-                        entity_id: entity_id.clone(),
-                        relative_path: relative_path.clone(),
+                        entity_id: replaced_id.clone(),
+                        relative_path: replaced_path.clone(),
                     });
                 }
-                ExternalFileReconcileOutcome::EntityMoved {
-                    entity_id,
-                    new_relative_path,
-                    old_relative_path,
-                } => {
-                    let title = reconciled
-                        .entity_delta
-                        .as_ref()
-                        .map_or_default(|item| item.title.clone());
-                    sink.emit(CoreEvent::EntityMoved {
-                        entity_id: entity_id.clone(),
-                        new_relative_path: new_relative_path.clone(),
-                        old_relative_path: old_relative_path.clone(),
-                        title,
-                    });
+                match &reconciled.outcome {
+                    ExternalFileReconcileOutcome::EntityCreated {
+                        entity_directive,
+                        entity_id,
+                        relative_path,
+                    } => {
+                        let delta = reconciled.entity_delta.as_ref();
+                        sink.emit(CoreEvent::EntityCreated {
+                            block_count: delta.and_then(|item| item.block_count),
+                            entity_directive: entity_directive.clone(),
+                            entity_id: entity_id.clone(),
+                            modified: delta.and_then(|item| item.modified.clone()),
+                            relative_path: relative_path.clone(),
+                            revision: reconciled.revision.clone(),
+                            title: delta.map_or_default(|item| item.title.clone()),
+                        });
+                    }
+                    ExternalFileReconcileOutcome::EntityDeleted {
+                        entity_id,
+                        relative_path,
+                    } => {
+                        sink.emit(CoreEvent::EntityDeleted {
+                            entity_id: entity_id.clone(),
+                            relative_path: relative_path.clone(),
+                        });
+                    }
+                    ExternalFileReconcileOutcome::EntityMoved {
+                        entity_id,
+                        new_relative_path,
+                        old_relative_path,
+                    } => {
+                        let title = reconciled
+                            .entity_delta
+                            .as_ref()
+                            .map_or_default(|item| item.title.clone());
+                        sink.emit(CoreEvent::EntityMoved {
+                            entity_id: entity_id.clone(),
+                            new_relative_path: new_relative_path.clone(),
+                            old_relative_path: old_relative_path.clone(),
+                            title,
+                        });
+                    }
+                    ExternalFileReconcileOutcome::EntityUpdated {
+                        entity_id,
+                        relative_path,
+                    } => {
+                        let delta = reconciled.entity_delta.as_ref();
+                        sink.emit(CoreEvent::EntityUpdated {
+                            block_count: delta.and_then(|item| item.block_count),
+                            entity_directive: delta
+                                .map_or_default(|item| item.entity_directive.clone()),
+                            entity_id: entity_id.clone(),
+                            modified: delta.and_then(|item| item.modified.clone()),
+                            relative_path: relative_path.clone(),
+                            revision: reconciled.revision.clone(),
+                            title: delta.map_or_default(|item| item.title.clone()),
+                        });
+                    }
+                    ExternalFileReconcileOutcome::FileChanged {
+                        change_kind,
+                        relative_path,
+                    } => {
+                        sink.emit(CoreEvent::VaultFileChanged {
+                            change_kind: *change_kind,
+                            relative_path: relative_path.clone(),
+                            revision: reconciled.revision.clone(),
+                        });
+                    }
+                    ExternalFileReconcileOutcome::Unchanged => {}
                 }
-                ExternalFileReconcileOutcome::EntityUpdated {
-                    entity_id,
-                    relative_path,
-                } => {
-                    let delta = reconciled.entity_delta.as_ref();
-                    sink.emit(CoreEvent::EntityUpdated {
-                        block_count: delta.and_then(|item| item.block_count),
-                        entity_directive: delta
-                            .map_or_default(|item| item.entity_directive.clone()),
-                        entity_id: entity_id.clone(),
-                        modified: delta.and_then(|item| item.modified.clone()),
-                        relative_path: relative_path.clone(),
-                        revision: reconciled.revision.clone(),
-                        title: delta.map_or_default(|item| item.title.clone()),
-                    });
-                }
-                ExternalFileReconcileOutcome::FileChanged {
-                    change_kind,
-                    relative_path,
-                } => {
-                    sink.emit(CoreEvent::VaultFileChanged {
-                        change_kind: *change_kind,
-                        relative_path: relative_path.clone(),
-                        revision: reconciled.revision.clone(),
-                    });
-                }
-                ExternalFileReconcileOutcome::Unchanged => {}
             },
         )?;
         Ok(result.outcome)
     }
+}
+
+/// Builds a Stage 1 plan for a missing `.nom` file, deleting any indexed row or healing the path.
+fn plan_missing_nom_reconcile(
+    existing_indexed: Option<(String, String)>,
+    path_str: String,
+) -> PreparedStage<PreparedExternalReconcile> {
+    if let Some((existing_id, indexed_path)) = existing_indexed {
+        return PreparedStage::new(
+            indexed_path.clone(),
+            ObservedRevision::absent(),
+            PreparedExternalReconcile::DeleteIndexedNom {
+                entity_id: existing_id,
+                relative_path: indexed_path.clone(),
+            },
+        )
+        .with_dirty_scope(DirtyLedgerScope::SinglePath(indexed_path));
+    }
+    PreparedStage::new(
+        path_str.clone(),
+        ObservedRevision::absent(),
+        PreparedExternalReconcile::Unchanged,
+    )
+    .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str))
+}
+
+/// Inspects an externally changed `.nom` file read-only without following symlinks.
+fn prepare_external_nom_reconcile(
+    files: &FileStore,
+    index: &IndexService,
+    relative_path: &RelativeNomPath,
+) -> Result<PreparedStage<PreparedExternalReconcile>, CoreError> {
+    let requested_path_str = relative_path.as_str().to_owned();
+    let canonical_file = match files.resolve_contained_nom_file(relative_path) {
+        Ok(path) => path,
+        Err(CoreError::FileNotFound) => {
+            let existing = index
+                .find_entity_id_by_path(&requested_path_str)?
+                .map(|entity_id| (entity_id, requested_path_str.clone()));
+            return Ok(plan_missing_nom_reconcile(existing, requested_path_str));
+        }
+        Err(CoreError::InvalidRelativeVaultPath | CoreError::InvalidRelativeNomPath) => {
+            if let Some(existing_id) = index.find_entity_id_by_path(&requested_path_str)? {
+                return Ok(PreparedStage::new(
+                    requested_path_str.clone(),
+                    ObservedRevision::absent(),
+                    PreparedExternalReconcile::InvalidateIndexedNom {
+                        existing_id: Some(existing_id),
+                        relative_path: requested_path_str.clone(),
+                        revision: None,
+                    },
+                )
+                .with_dirty_scope(DirtyLedgerScope::SinglePath(requested_path_str)));
+            }
+            return Ok(PreparedStage::new(
+                requested_path_str.clone(),
+                ObservedRevision::absent(),
+                PreparedExternalReconcile::Unchanged,
+            )
+            .with_dirty_scope(DirtyLedgerScope::SinglePath(requested_path_str)));
+        }
+        Err(error) => return Err(error),
+    };
+
+    let stat = FileStore::stat_signature_at(&canonical_file);
+    let (effective_nom, existing_indexed) =
+        resolve_reconcile_nom_identity(files, index, relative_path, &canonical_file)?;
+    let path_str = effective_nom.as_str().to_owned();
+    let existing_id_at_path = existing_indexed.as_ref().map(|(id, _)| id.clone());
+    let invalidate_scope = match &existing_indexed {
+        Some((_, indexed_path)) if indexed_path != &path_str => {
+            DirtyLedgerScope::PairPaths(indexed_path.clone(), path_str.clone())
+        }
+        _ => DirtyLedgerScope::SinglePath(path_str.clone()),
+    };
+
+    let raw_nom = match FileStore::read_bounded_nom_at(&canonical_file) {
+        Ok(raw) => raw,
+        Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            return Ok(plan_missing_nom_reconcile(existing_indexed, path_str));
+        }
+        Err(CoreError::NomFileTooLarge { .. }) => {
+            return Ok(PreparedStage::new(
+                path_str.clone(),
+                ObservedRevision::UncheckedExisting,
+                PreparedExternalReconcile::InvalidateIndexedNom {
+                    existing_id: existing_id_at_path,
+                    relative_path: path_str,
+                    revision: None,
+                },
+            )
+            .with_dirty_scope(invalidate_scope));
+        }
+        Err(CoreError::Io(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::InvalidInput
+            ) =>
+        {
+            return Ok(PreparedStage::new(
+                path_str.clone(),
+                ObservedRevision::UncheckedExisting,
+                PreparedExternalReconcile::InvalidateIndexedNom {
+                    existing_id: existing_id_at_path,
+                    relative_path: path_str,
+                    revision: None,
+                },
+            )
+            .with_dirty_scope(invalidate_scope));
+        }
+        Err(error) => return Err(error),
+    };
+    let file_revision = Revision::from_bytes(raw_nom.as_bytes());
+    let observed = ObservedRevision::present(file_revision.clone());
+    let Ok(file) = parse_nom_base_str(&raw_nom) else {
+        return Ok(PreparedStage::new(
+            path_str.clone(),
+            observed,
+            PreparedExternalReconcile::InvalidateIndexedNom {
+                existing_id: existing_id_at_path,
+                relative_path: path_str,
+                revision: Some(file_revision.into_string()),
+            },
+        )
+        .with_dirty_scope(invalidate_scope));
+    };
+
+    let entity_id = file.entity.id.clone();
+    let entity_directive = file.entity.directive.clone();
+    let previous_path = index.find_relative_path(&entity_id)?;
+    if let Some(ref old_path) = previous_path {
+        if old_path != &effective_nom
+            && has_distinct_live_duplicate_nom(files, old_path, &canonical_file, &entity_id)
+        {
+            return Ok(PreparedStage::new(
+                path_str.clone(),
+                observed,
+                PreparedExternalReconcile::InvalidateIndexedNom {
+                    existing_id: existing_id_at_path,
+                    relative_path: path_str,
+                    revision: Some(file_revision.into_string()),
+                },
+            )
+            .with_dirty_scope(invalidate_scope));
+        }
+    }
+
+    let replaced_entity = existing_indexed.filter(|(existing_id, _)| existing_id != &entity_id);
+    let (dirty_scope, heal_scope) = match &previous_path {
+        Some(old_path) if old_path != &effective_nom => {
+            let pair_scope =
+                DirtyLedgerScope::PairPaths(old_path.as_str().to_owned(), path_str.clone());
+            let old_path_synced =
+                match files.resolve_contained_nom_file_with_identity(old_path, &canonical_file) {
+                    Err(CoreError::FileNotFound) => true,
+                    Ok((_, same_physical)) => same_physical,
+                    Err(_) => false,
+                };
+            let heal = if old_path_synced {
+                pair_scope.clone()
+            } else {
+                DirtyLedgerScope::SinglePath(path_str.clone())
+            };
+            (pair_scope, heal)
+        }
+        _ => {
+            let scope = match &replaced_entity {
+                Some((_, replaced_path)) if replaced_path != &path_str => {
+                    DirtyLedgerScope::PairPaths(replaced_path.clone(), path_str.clone())
+                }
+                _ => DirtyLedgerScope::SinglePath(path_str.clone()),
+            };
+            (scope.clone(), scope)
+        }
+    };
+
+    Ok(PreparedStage::new(
+        path_str,
+        observed,
+        PreparedExternalReconcile::UpsertNom {
+            entity_directive,
+            entity_id,
+            file: Box::new(file),
+            previous_path,
+            relative_path: effective_nom,
+            replaced_entity,
+            revision: file_revision.into_string(),
+            stat,
+        },
+    )
+    .with_dirty_scope(dirty_scope)
+    .with_heal_scope(heal_scope))
 }
 
 /// Inspects an externally modified path read-only and prepares the exact reconciliation plan.
@@ -275,7 +495,7 @@ fn prepare_external_reconcile(
     let validated = RelativeVaultPath::parse(raw_relative_path)?;
     if has_nom_extension(validated.as_str()) {
         let nom_path = RelativeNomPath::parse(validated.as_str())?;
-        return prepare_external_nom_reconcile(files, index, nom_path);
+        return prepare_external_nom_reconcile(files, index, &nom_path);
     }
 
     let (change_kind, observed) = match files.resolve_contained_file(&validated) {
@@ -296,121 +516,43 @@ fn prepare_external_reconcile(
     ))
 }
 
-/// Inspects an externally changed `.nom` file read-only without following symlinks.
-fn prepare_external_nom_reconcile(
+/// Derives the effective vault-relative `.nom` path and any indexed `(entity_id, indexed_path)`
+/// occupying the exact same physical file on disk as `canonical_file`.
+fn resolve_reconcile_nom_identity(
     files: &FileStore,
     index: &IndexService,
-    relative_path: RelativeNomPath,
-) -> Result<PreparedStage<PreparedExternalReconcile>, CoreError> {
-    let path_str = relative_path.as_str().to_owned();
-    let canonical_file = match files.resolve_contained_nom_file(&relative_path) {
-        Ok(path) => path,
-        Err(CoreError::FileNotFound) => {
-            if let Some(existing_id) = index.find_entity_id_by_path(&path_str)? {
-                return Ok(PreparedStage::new(
-                    path_str.clone(),
-                    ObservedRevision::absent(),
-                    PreparedExternalReconcile::DeleteIndexedNom {
-                        entity_id: existing_id,
-                        relative_path: path_str.clone(),
-                    },
-                )
-                .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
-            }
-            return Ok(PreparedStage::new(
-                path_str,
-                ObservedRevision::absent(),
-                PreparedExternalReconcile::Unchanged,
-            ));
+    requested_path: &RelativeNomPath,
+    canonical_file: &Path,
+) -> Result<(RelativeNomPath, Option<(String, String)>), CoreError> {
+    let canonical_relative = files
+        .canonical_relative_path(canonical_file)
+        .unwrap_or_else(|| requested_path.as_str().to_owned());
+    if let Some(entity_id) = index.find_entity_id_by_path(&canonical_relative)? {
+        let effective = RelativeNomPath::parse(&canonical_relative)?;
+        return Ok((effective, Some((entity_id, canonical_relative))));
+    }
+
+    for (candidate_id, candidate_path) in
+        index.find_entities_by_path_case_insensitive(&canonical_relative)?
+    {
+        if candidate_path.as_str() == canonical_relative {
+            continue;
         }
-        Err(_) => {
-            if let Some(existing_id) = index.find_entity_id_by_path(&path_str)? {
-                return Ok(PreparedStage::new(
-                    path_str.clone(),
-                    ObservedRevision::absent(),
-                    PreparedExternalReconcile::InvalidateIndexedNom {
-                        existing_id: Some(existing_id),
-                        relative_path: path_str.clone(),
-                        revision: None,
-                    },
-                )
-                .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
-            }
-            return Ok(PreparedStage::new(
-                path_str,
-                ObservedRevision::absent(),
-                PreparedExternalReconcile::Unchanged,
-            ));
-        }
-    };
-
-    let stat = FileStore::stat_signature_at(&canonical_file);
-    let existing_id_at_path = index.find_entity_id_by_path(&path_str)?;
-
-    let Ok(raw_nom) = FileStore::read_bounded_nom_at(&canonical_file) else {
-        return Ok(PreparedStage::new(
-            path_str.clone(),
-            ObservedRevision::UncheckedExisting,
-            PreparedExternalReconcile::InvalidateIndexedNom {
-                existing_id: existing_id_at_path,
-                relative_path: path_str.clone(),
-                revision: None,
-            },
-        )
-        .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
-    };
-    let file_revision = Revision::from_bytes(raw_nom.as_bytes());
-    let observed = ObservedRevision::present(file_revision.clone());
-    let Ok(file) = parse_nom_base_str(&raw_nom) else {
-        return Ok(PreparedStage::new(
-            path_str.clone(),
-            observed,
-            PreparedExternalReconcile::InvalidateIndexedNom {
-                existing_id: existing_id_at_path,
-                relative_path: path_str.clone(),
-                revision: Some(file_revision.into_string()),
-            },
-        )
-        .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
-    };
-
-    let entity_id = file.entity.id.clone();
-    let entity_directive = file.entity.directive.clone();
-    let previous_path = index.find_relative_path(&entity_id)?;
-    if let Some(ref old_path) = previous_path {
-        if old_path != &relative_path && files.resolve_contained_nom_file(old_path).is_ok() {
-            return Ok(PreparedStage::new(
-                path_str.clone(),
-                observed,
-                PreparedExternalReconcile::InvalidateIndexedNom {
-                    existing_id: existing_id_at_path,
-                    relative_path: path_str.clone(),
-                    revision: Some(file_revision.into_string()),
-                },
-            )
-            .with_dirty_scope(DirtyLedgerScope::SinglePath(path_str)));
+        if matches!(
+            files.resolve_contained_nom_file_with_identity(&candidate_path, canonical_file),
+            Ok((_, true))
+        ) {
+            let indexed_path_str = candidate_path.as_str().to_owned();
+            let use_indexed_path =
+                cfg!(unix) && files.has_exact_on_disk_spelling(&indexed_path_str);
+            let effective = if use_indexed_path {
+                candidate_path
+            } else {
+                RelativeNomPath::parse(&canonical_relative)?
+            };
+            return Ok((effective, Some((candidate_id, indexed_path_str))));
         }
     }
 
-    let dirty_scope = match &previous_path {
-        Some(old_path) if old_path != &relative_path => {
-            DirtyLedgerScope::PairPaths(old_path.as_str().to_owned(), path_str.clone())
-        }
-        _ => DirtyLedgerScope::SinglePath(path_str.clone()),
-    };
-
-    Ok(PreparedStage::new(
-        path_str,
-        observed,
-        PreparedExternalReconcile::UpsertNom {
-            entity_directive,
-            entity_id,
-            file: Box::new(file),
-            previous_path,
-            relative_path,
-            revision: file_revision.into_string(),
-            stat,
-        },
-    )
-    .with_dirty_scope(dirty_scope))
+    Ok((RelativeNomPath::parse(&canonical_relative)?, None))
 }

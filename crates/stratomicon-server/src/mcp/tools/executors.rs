@@ -19,6 +19,8 @@ use crate::error::ServerError;
 use crate::mcp::protocol::{build_complete_result, compact_mcp_json};
 use crate::state::ServerState;
 
+use super::validation;
+
 /// Default page size applied when MCP `list_entities` omits `limit` (matches `query_vault`).
 const DEFAULT_MCP_LIST_ENTITIES_LIMIT: usize = 50;
 
@@ -91,11 +93,12 @@ struct MoveVaultFileArguments {
 }
 
 /// Arguments for `open_vault`.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct OpenVaultArguments {
     raw_path: Option<String>,
-    seed_if_empty: Option<bool>,
+    #[serde(default = "default_seed_if_empty")]
+    seed_if_empty: bool,
 }
 
 /// Arguments for `open_vault_file`.
@@ -169,7 +172,7 @@ pub(super) fn execute_append_block(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_allowed_object_keys(
+    validation::ensure_allowed_object_keys(
         &arguments,
         &[
             "block",
@@ -179,7 +182,9 @@ pub(super) fn execute_append_block(
             "expectedRevision",
         ],
     )?;
-    ensure_optional_nested_keys(&arguments, "block", &["children", "directive", "id"])?;
+    if let Some(block) = arguments.get("block") {
+        validation::ensure_block_object_keys(block, &["children", "directive", "id"], 1)?;
+    }
     let request: AppendBlockRequestDto = decode_tool_arguments(arguments)?;
     to_compact_json_value(state.core().append_block(request)?)
 }
@@ -214,10 +219,12 @@ pub(super) fn execute_create_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: CreateEntityRequestDto = decode_tool_arguments_strict(
-        arguments,
-        &["blocks", "directive", "fields", "relativePath", "title"],
-    )?;
+    let allowed_keys = ["blocks", "directive", "fields", "relativePath", "title"];
+    validation::ensure_allowed_object_keys(&arguments, &allowed_keys)?;
+    validation::ensure_no_null_object_keys(&arguments, &allowed_keys)?;
+    validation::ensure_field_array_keys(&arguments, "fields")?;
+    validation::ensure_block_array_keys(&arguments, "blocks")?;
+    let request: CreateEntityRequestDto = decode_tool_arguments(arguments)?;
     let detail = state.core().create_entity(request)?;
     to_json_value(detail)
 }
@@ -276,7 +283,7 @@ pub(super) fn execute_get_active_schema(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     to_compact_json_value(state.core().get_active_schema()?)
 }
 
@@ -294,7 +301,7 @@ pub(super) fn execute_get_config(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     let mut value = to_json_value(state.core().get_config()?)?;
     if let Some(object) = value.as_object_mut() {
         object.remove("rawNom");
@@ -334,7 +341,7 @@ pub(super) fn execute_get_index_health(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     to_json_value(state.core().get_index_health()?)
 }
 
@@ -343,7 +350,7 @@ pub(super) fn execute_get_runtime_status(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     to_json_value(state.get_runtime_status()?)
 }
 
@@ -370,7 +377,7 @@ pub(super) fn execute_get_sync_status(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     to_json_value(state.core().get_sync_status()?)
 }
 
@@ -379,7 +386,7 @@ pub(super) fn execute_insert_block_after(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_allowed_object_keys(
+    validation::ensure_allowed_object_keys(
         &arguments,
         &[
             "afterBlockId",
@@ -390,7 +397,9 @@ pub(super) fn execute_insert_block_after(
             "expectedRevision",
         ],
     )?;
-    ensure_optional_nested_keys(&arguments, "block", &["children", "directive", "id"])?;
+    if let Some(block) = arguments.get("block") {
+        validation::ensure_block_object_keys(block, &["children", "directive", "id"], 1)?;
+    }
     let request: InsertBlockAfterRequestDto = decode_tool_arguments(arguments)?;
     to_compact_json_value(state.core().insert_block_after(request)?)
 }
@@ -400,18 +409,12 @@ pub(super) fn execute_invoke_plugin_command(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let has_explicit_null_payload = arguments
-        .as_object()
-        .and_then(|object| object.get("payload"))
-        .is_some_and(JsonValue::is_null);
-    if has_explicit_null_payload {
-        return Err(invalid_tool_arguments_error());
-    }
+    validation::ensure_no_null_object_keys(&arguments, &["payload"])?;
     let parsed: InvokePluginArguments = decode_tool_arguments(arguments)?;
     let payload = match parsed.payload {
         None => JsonValue::Object(JsonMap::new()),
         Some(value @ JsonValue::Object(_)) => value,
-        Some(_) => return Err(invalid_tool_arguments_error()),
+        Some(_) => return Err(validation::invalid_tool_arguments_error()),
     };
     let raw_output =
         state
@@ -438,21 +441,21 @@ pub(super) fn execute_list_entities(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let mut filter: EntityFilterDto = decode_tool_arguments_strict(
-        arguments,
-        &[
-            "blockDirective",
-            "blockFieldName",
-            "blockFieldValue",
-            "cursor",
-            "directive",
-            "entityFieldName",
-            "entityFieldValue",
-            "limit",
-            "offset",
-            "searchQuery",
-        ],
-    )?;
+    let allowed_keys = [
+        "blockDirective",
+        "blockFieldName",
+        "blockFieldValue",
+        "cursor",
+        "directive",
+        "entityFieldName",
+        "entityFieldValue",
+        "limit",
+        "offset",
+        "searchQuery",
+    ];
+    validation::ensure_allowed_object_keys(&arguments, &allowed_keys)?;
+    validation::ensure_no_null_object_keys(&arguments, &allowed_keys)?;
+    let mut filter: EntityFilterDto = decode_tool_arguments(arguments)?;
     filter.limit = Some(
         filter
             .limit
@@ -476,7 +479,7 @@ pub(super) fn execute_list_folders(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     let folders = state.core().list_folders()?;
     Ok(json!({ "folders": folders }))
 }
@@ -486,7 +489,7 @@ pub(super) fn execute_list_plugins(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     let plugins = state.core().list_plugins()?;
     let mut payload = JsonMap::with_capacity(1);
     payload.insert("plugins".to_owned(), to_compact_json_value(plugins)?);
@@ -498,7 +501,7 @@ pub(super) fn execute_list_sync_conflicts(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     let conflicts = state.core().list_sync_conflicts()?;
     let mut payload = JsonMap::with_capacity(1);
     payload.insert("conflicts".to_owned(), to_json_value(conflicts)?);
@@ -511,10 +514,10 @@ pub(super) fn execute_list_vault_files(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let filter: VaultFileFilterDto = decode_tool_arguments_strict(
-        arguments,
-        &["cursor", "folderPrefix", "limit", "offset", "recursive"],
-    )?;
+    let allowed_keys = ["cursor", "folderPrefix", "limit", "offset", "recursive"];
+    validation::ensure_allowed_object_keys(&arguments, &allowed_keys)?;
+    validation::ensure_no_null_object_keys(&arguments, &allowed_keys)?;
+    let filter: VaultFileFilterDto = decode_tool_arguments(arguments)?;
     let has_pagination_or_scope = filter.limit.is_some()
         || filter.offset.is_some()
         || filter.cursor.is_some()
@@ -598,10 +601,7 @@ pub(super) fn execute_open_vault(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: OpenVaultArguments = decode_tool_arguments(arguments)?;
-    let snapshot = state.open_vault(
-        parsed.raw_path.as_deref(),
-        parsed.seed_if_empty.unwrap_or(true),
-    )?;
+    let snapshot = state.open_vault(parsed.raw_path.as_deref(), parsed.seed_if_empty)?;
     let mut payload = JsonMap::with_capacity(6);
     payload.insert(
         "vaultPath".to_owned(),
@@ -635,12 +635,23 @@ pub(super) fn execute_query_vault(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_allowed_object_keys(
+    validation::ensure_allowed_object_keys(
         &arguments,
         &["filter", "pagination", "selectFields", "sort", "target"],
     )?;
-    ensure_optional_nested_keys(&arguments, "pagination", &["cursor", "limit", "offset"])?;
-    ensure_optional_array_object_keys(
+    if let Some(filter) = arguments
+        .as_object()
+        .and_then(|object| object.get("filter"))
+        .filter(|value| value.is_object())
+    {
+        validation::ensure_query_filter_keys(filter, 1)?;
+    }
+    validation::ensure_optional_nested_keys(
+        &arguments,
+        "pagination",
+        &["cursor", "limit", "offset"],
+    )?;
+    validation::ensure_optional_array_object_keys(
         &arguments,
         "sort",
         &["blockDirective", "by", "direction", "field"],
@@ -654,7 +665,7 @@ pub(super) fn execute_rebuild_index(
     state: &ServerState,
     arguments: &JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
+    validation::ensure_empty_arguments(arguments)?;
     to_json_value(state.core().rebuild_index()?)
 }
 
@@ -712,6 +723,7 @@ pub(super) fn execute_save_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
+    validation::ensure_save_entity_file_keys(&arguments)?;
     let parsed: SaveEntityArguments = decode_tool_arguments(arguments)?;
     let detail = state.core().save_entity_in_group(
         parsed.file,
@@ -754,8 +766,8 @@ pub(super) fn execute_set_entity_field(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: SetEntityFieldRequestDto = decode_tool_arguments_strict(
-        arguments,
+    validation::ensure_allowed_object_keys(
+        &arguments,
         &[
             "changeGroupId",
             "dryRun",
@@ -765,6 +777,8 @@ pub(super) fn execute_set_entity_field(
             "value",
         ],
     )?;
+    validation::ensure_optional_array_object_keys(&arguments, "value", &["kind", "value"])?;
+    let request: SetEntityFieldRequestDto = decode_tool_arguments(arguments)?;
     to_compact_json_value(state.core().set_entity_field(request)?)
 }
 
@@ -773,7 +787,7 @@ pub(super) fn execute_update_block(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_allowed_object_keys(
+    validation::ensure_allowed_object_keys(
         &arguments,
         &[
             "blockId",
@@ -784,11 +798,7 @@ pub(super) fn execute_update_block(
             "expectedRevision",
         ],
     )?;
-    ensure_optional_nested_keys(
-        &arguments,
-        "changes",
-        &["children", "directive", "removeFields", "setFields"],
-    )?;
+    validation::ensure_update_block_changes_keys(&arguments)?;
     let request: UpdateBlockRequestDto = decode_tool_arguments(arguments)?;
     to_compact_json_value(state.core().update_block(request)?)
 }
@@ -844,7 +854,7 @@ pub(super) fn tool_success(tool_name: &str, structured: JsonValue) -> JsonValue 
 
 /// Deserializes tool arguments into `T`, returning a sanitized [`ServerError`] on schema mismatch.
 fn decode_tool_arguments<T: DeserializeOwned>(arguments: JsonValue) -> Result<T, ServerError> {
-    serde_json::from_value(arguments).map_err(|_| invalid_tool_arguments_error())
+    serde_json::from_value(arguments).map_err(|_| validation::invalid_tool_arguments_error())
 }
 
 /// Validates top-level keys against `allowed_keys` before deserializing shared protocol DTOs.
@@ -852,80 +862,13 @@ fn decode_tool_arguments_strict<T: DeserializeOwned>(
     arguments: JsonValue,
     allowed_keys: &[&str],
 ) -> Result<T, ServerError> {
-    ensure_allowed_object_keys(&arguments, allowed_keys)?;
+    validation::ensure_allowed_object_keys(&arguments, allowed_keys)?;
     decode_tool_arguments(arguments)
 }
 
-/// Rejects any top-level JSON object key absent from `allowed_keys`.
-fn ensure_allowed_object_keys(
-    arguments: &JsonValue,
-    allowed_keys: &[&str],
-) -> Result<(), ServerError> {
-    let Some(object) = arguments.as_object() else {
-        return Err(invalid_tool_arguments_error());
-    };
-    if object
-        .keys()
-        .any(|key| !allowed_keys.contains(&key.as_str()))
-    {
-        return Err(invalid_tool_arguments_error());
-    }
-    Ok(())
-}
-
-/// Enforces `additionalProperties: false` for zero-parameter tools.
-fn ensure_empty_arguments(arguments: &JsonValue) -> Result<(), ServerError> {
-    if arguments.as_object().is_some_and(JsonMap::is_empty) {
-        return Ok(());
-    }
-    Err(invalid_tool_arguments_error())
-}
-
-/// Validates keys of each object element inside an optional array property.
-fn ensure_optional_array_object_keys(
-    arguments: &JsonValue,
-    array_key: &str,
-    allowed_keys: &[&str],
-) -> Result<(), ServerError> {
-    let Some(items) = arguments
-        .as_object()
-        .and_then(|object| object.get(array_key))
-        .and_then(JsonValue::as_array)
-    else {
-        return Ok(());
-    };
-    for item in items {
-        if item.is_object() {
-            ensure_allowed_object_keys(item, allowed_keys)?;
-        }
-    }
-    Ok(())
-}
-
-/// Validates keys of an optional nested JSON object property when present.
-fn ensure_optional_nested_keys(
-    arguments: &JsonValue,
-    nested_key: &str,
-    allowed_keys: &[&str],
-) -> Result<(), ServerError> {
-    let Some(nested) = arguments
-        .as_object()
-        .and_then(|object| object.get(nested_key))
-    else {
-        return Ok(());
-    };
-    if nested.is_object() {
-        ensure_allowed_object_keys(nested, allowed_keys)?;
-    }
-    Ok(())
-}
-
-/// Constructs the canonical sanitized error for MCP tool argument schema violations.
-const fn invalid_tool_arguments_error() -> ServerError {
-    ServerError::BadRequest {
-        code: "invalid_tool_arguments",
-        message: "Tool arguments do not match the declared input schema.",
-    }
+/// Default value for `open_vault.seedIfEmpty` when omitted from MCP arguments.
+const fn default_seed_if_empty() -> bool {
+    true
 }
 
 /// Ensures `invoke_plugin_command` output is always a JSON object for `CallToolResult.structuredContent`.

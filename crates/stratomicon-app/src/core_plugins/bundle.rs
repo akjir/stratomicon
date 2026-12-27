@@ -4,24 +4,23 @@
 //! Compile-time embedded Core plugin assets and atomic runtime materialization.
 //!
 //! Ensures packaged mobile (Android) and standalone desktop builds can always materialize and
-//! SHA-256-verify the first-party Core plugins (`app-docs`, `app-images`, `app-log`, `app-sync`, `mermaid`, `pdf`) inside platform
+//! SHA-256-verify the first-party Core plugins (`app-docs`, `app-images`, `app-log`, `app-sync`, `pdf`) inside platform
 //! app-local storage without depending on workspace paths or Android virtual `AssetManager` URIs.
 
-use std::fs::{self, File, FileType};
+use std::fs::{self, File, FileType, Metadata};
 use std::io::{self, Error as IoError, ErrorKind, Read};
 #[cfg(windows)]
-use std::os::windows::fs::FileTypeExt;
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(windows)]
 use std::thread;
-#[cfg(any(test, windows))]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::DeflateDecoder;
 use stratomicon_library::{has_unsafe_relative_path_pattern, is_valid_plugin_id};
+
+use crate::core_plugins::whitelist::CORE_PLUGIN_WHITELIST_ENTRIES;
 
 /// Prefix for temporary sibling backup directories created during atomic bundle refreshes.
 const BACKUP_DIR_PREFIX: &str = ".backup-";
@@ -35,8 +34,21 @@ const CORE_PLUGINS_SUBDIR: &str = "core-plugins";
 /// Maximum accepted byte length for the `.bundle-ready` readiness marker file.
 const MAX_BUNDLE_MARKER_BYTES: usize = 128;
 
+/// Maximum atomic promotion attempts when racing concurrent bundle materializers.
+const MAX_PROMOTE_ATTEMPTS: usize = 32;
+
+/// Canonical manifest file required inside every materialized Core plugin package directory.
+const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
+
 /// Prefix for temporary sibling staging directories prior to atomic promotion.
 const STAGING_DIR_PREFIX: &str = ".staging-";
+
+/// Grace period protecting active sibling `.staging-*` and `.backup-*` directories from concurrent pruning.
+const TEMP_BUNDLE_PRUNE_GRACE_PERIOD: Duration = Duration::from_mins(5);
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
 #[cfg(any(test, windows))]
@@ -54,7 +66,7 @@ static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct EmbeddedCorePluginFile {
     /// Exact uncompressed byte length stored in `EMBEDDED_CORE_PLUGINS_DEFLATE`.
     pub byte_len: usize,
-    /// Canonical lowercase Core plugin identifier (`app-docs`, `app-images`, `app-log`, `app-sync`, `mermaid`, `pdf`).
+    /// Canonical lowercase Core plugin identifier (`app-docs`, `app-images`, `app-log`, `app-sync`, `pdf`).
     pub plugin_id: &'static str,
     /// Normalized forward-slash relative path inside the plugin package root.
     pub relative_path: &'static str,
@@ -89,17 +101,46 @@ pub fn materialize_embedded_core_plugins(
 
     if let Err(error) = write_staged_bundle(&staging_directory) {
         let _ = fs::remove_dir_all(&staging_directory);
+        if !force_refresh && is_bundle_ready(&target_directory) {
+            return Ok(target_directory);
+        }
         return Err(error);
     }
 
     if let Err(error) = promote_staged_bundle(&staging_directory, &target_directory, force_refresh)
     {
         let _ = fs::remove_dir_all(&staging_directory);
+        if !force_refresh && is_bundle_ready(&target_directory) {
+            return Ok(target_directory);
+        }
         return Err(error);
     }
 
     prune_stale_bundle_directories(&bundle_root, EMBEDDED_CORE_PLUGINS_DIGEST);
     Ok(target_directory)
+}
+
+/// Returns true when every allowlisted Core plugin directory and its regular non-symlink
+/// `plugin.nom` manifest exist beneath `directory`.
+#[must_use]
+pub(crate) fn bundle_contains_all_core_plugin_manifests(directory: &Path) -> bool {
+    for &(plugin_id, _) in CORE_PLUGIN_WHITELIST_ENTRIES {
+        let plugin_directory = directory.join(plugin_id);
+        let Ok(directory_metadata) = fs::symlink_metadata(&plugin_directory) else {
+            return false;
+        };
+        if is_symlink_or_reparse_point(&directory_metadata) || !directory_metadata.is_dir() {
+            return false;
+        }
+        let manifest_path = plugin_directory.join(PLUGIN_MANIFEST_FILE_NAME);
+        let Ok(manifest_metadata) = fs::symlink_metadata(&manifest_path) else {
+            return false;
+        };
+        if is_symlink_or_reparse_point(&manifest_metadata) || !manifest_metadata.is_file() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns all compile-time embedded Core plugin runtime files.
@@ -169,12 +210,13 @@ fn extract_deflate_bundle_entries(
     Ok(())
 }
 
-/// Returns true when `target_directory` exists and carries a valid bounded readiness marker.
+/// Returns true when `target_directory` exists, carries a valid bounded readiness marker, and
+/// contains all allowlisted Core plugin directories and regular non-symlink `plugin.nom` manifests.
 fn is_bundle_ready(target_directory: &Path) -> bool {
     let Ok(directory_metadata) = fs::symlink_metadata(target_directory) else {
         return false;
     };
-    if directory_metadata.file_type().is_symlink() || !directory_metadata.is_dir() {
+    if is_symlink_or_reparse_point(&directory_metadata) || !directory_metadata.is_dir() {
         return false;
     }
     let marker_path = target_directory.join(BUNDLE_READY_MARKER_FILE);
@@ -182,7 +224,7 @@ fn is_bundle_ready(target_directory: &Path) -> bool {
         return false;
     };
     let max_bytes = u64::try_from(MAX_BUNDLE_MARKER_BYTES).unwrap_or(128);
-    if marker_metadata.file_type().is_symlink()
+    if is_symlink_or_reparse_point(&marker_metadata)
         || !marker_metadata.is_file()
         || marker_metadata.len() > max_bytes
     {
@@ -209,8 +251,39 @@ fn is_bundle_ready(target_directory: &Path) -> bool {
         return false;
     }
     match String::from_utf8(bytes) {
-        Ok(contents) => contents.trim() == EMBEDDED_CORE_PLUGINS_DIGEST,
+        Ok(contents) => {
+            contents.trim() == EMBEDDED_CORE_PLUGINS_DIGEST
+                && bundle_contains_all_core_plugin_manifests(target_directory)
+        }
         Err(_) => false,
+    }
+}
+
+/// Returns true when a promotion rename failed because a concurrent peer or existing entry
+/// occupied `target_directory`.
+fn is_promote_target_collision_error(error: &IoError, target_directory: &Path) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty | ErrorKind::NotADirectory
+    ) || (error.kind() == ErrorKind::PermissionDenied
+        && fs::symlink_metadata(target_directory).is_ok())
+}
+
+/// Returns true when `name` is a sibling `.staging-*` or `.backup-*` temp entry newer than
+/// [`TEMP_BUNDLE_PRUNE_GRACE_PERIOD`] (or whose mtime cannot be verified safely).
+fn is_recent_temp_bundle_entry(name: &str, path: &Path, now: SystemTime) -> bool {
+    if !name.starts_with(STAGING_DIR_PREFIX) && !name.starts_with(BACKUP_DIR_PREFIX) {
+        return false;
+    }
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return true;
+    };
+    match now.duration_since(modified) {
+        Ok(age) => age < TEMP_BUNDLE_PRUNE_GRACE_PERIOD,
+        Err(_) => true,
     }
 }
 
@@ -230,48 +303,114 @@ fn is_safe_relative_asset_path(relative_path: &str) -> bool {
     !has_unsafe_relative_path_pattern(relative_path)
 }
 
-/// Atomically promotes `staging_directory` to `target_directory`, restoring backup on failure.
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Returns true on Windows when `file_type` is a directory symlink or NTFS junction.
+#[cfg(windows)]
+fn is_windows_symlink_dir(file_type: FileType) -> bool {
+    file_type.is_symlink_dir()
+}
+
+/// Always false on non-Windows targets where symlinks are removed via `fs::remove_file`.
+#[cfg(not(windows))]
+const fn is_windows_symlink_dir(_file_type: FileType) -> bool {
+    false
+}
+
+/// Atomically promotes `staging_directory` to `target_directory`, restoring backup on non-collision failure.
 fn promote_staged_bundle(
     staging_directory: &Path,
     target_directory: &Path,
     force_refresh: bool,
 ) -> Result<(), IoError> {
-    let existing_target = fs::symlink_metadata(target_directory).is_ok();
-    let backup_directory = if existing_target {
-        let parent_directory = target_directory.parent().ok_or_else(|| {
-            IoError::new(ErrorKind::InvalidInput, "Missing bundle parent directory.")
-        })?;
-        let candidate = build_sibling_temp_directory_path(parent_directory, BACKUP_DIR_PREFIX);
-        match rename_bundle_directory(target_directory, &candidate) {
-            Ok(()) => Some(candidate),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+    if !force_refresh {
+        if is_bundle_ready(target_directory) {
+            let _ = fs::remove_dir_all(staging_directory);
+            return Ok(());
         }
-    } else {
-        None
-    };
+        match rename_bundle_directory(staging_directory, target_directory) {
+            Ok(()) => return Ok(()),
+            Err(rename_error) => {
+                if is_bundle_ready(target_directory) {
+                    let _ = fs::remove_dir_all(staging_directory);
+                    return Ok(());
+                }
+                if !is_promote_target_collision_error(&rename_error, target_directory) {
+                    return Err(rename_error);
+                }
+            }
+        }
+    }
 
-    match rename_bundle_directory(staging_directory, target_directory) {
-        Ok(()) => {
+    let parent_directory = target_directory
+        .parent()
+        .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "Missing bundle parent directory."))?;
+
+    for attempt in 0..MAX_PROMOTE_ATTEMPTS {
+        if !force_refresh && is_bundle_ready(target_directory) {
+            let _ = fs::remove_dir_all(staging_directory);
+            return Ok(());
+        }
+
+        let backup_directory = if fs::symlink_metadata(target_directory).is_ok() {
+            let candidate = build_sibling_temp_directory_path(parent_directory, BACKUP_DIR_PREFIX);
+            match rename_bundle_directory(target_directory, &candidate) {
+                Ok(()) => Some(candidate),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+
+        let Err(rename_error) = rename_bundle_directory(staging_directory, target_directory) else {
             if let Some(backup) = backup_directory {
                 let _ = remove_path_if_exists(&backup);
             }
-            Ok(())
-        }
-        Err(rename_error) => {
-            if !force_refresh && is_bundle_ready(target_directory) {
-                if let Some(backup) = backup_directory {
-                    let _ = remove_path_if_exists(&backup);
-                }
-                let _ = fs::remove_dir_all(staging_directory);
-                return Ok(());
-            }
+            return Ok(());
+        };
+        if !force_refresh && is_bundle_ready(target_directory) {
             if let Some(backup) = backup_directory {
-                let _ = rename_bundle_directory(&backup, target_directory);
+                let _ = remove_path_if_exists(&backup);
             }
-            Err(rename_error)
+            let _ = fs::remove_dir_all(staging_directory);
+            return Ok(());
         }
+        if is_promote_target_collision_error(&rename_error, target_directory) {
+            if let Some(backup) = backup_directory {
+                let _ = remove_path_if_exists(&backup);
+            }
+            if attempt + 1 < MAX_PROMOTE_ATTEMPTS {
+                thread::yield_now();
+                continue;
+            }
+            return Err(rename_error);
+        }
+        if let Some(backup) = backup_directory {
+            if rename_bundle_directory(&backup, target_directory).is_err()
+                && fs::symlink_metadata(target_directory).is_ok()
+            {
+                let _ = remove_path_if_exists(&backup);
+            }
+        }
+        return Err(rename_error);
     }
+
+    Err(IoError::new(
+        ErrorKind::AlreadyExists,
+        "Exceeded concurrent Core plugin bundle promotion attempts.",
+    ))
 }
 
 /// Removes stale version directories and abandoned staging directories under `bundle_root`.
@@ -279,6 +418,7 @@ fn prune_stale_bundle_directories(bundle_root: &Path, active_directory_name: &st
     let Ok(entries) = fs::read_dir(bundle_root) else {
         return;
     };
+    let now = SystemTime::now();
     for entry_result in entries {
         let Ok(entry) = entry_result else {
             continue;
@@ -294,24 +434,18 @@ fn prune_stale_bundle_directories(bundle_root: &Path, active_directory_name: &st
             continue;
         }
         let path = entry.path();
+        if name
+            .to_str()
+            .is_some_and(|entry_name| is_recent_temp_bundle_entry(entry_name, &path, now))
+        {
+            continue;
+        }
         if file_type.is_dir() {
             let _ = fs::remove_dir_all(&path);
         } else {
             let _ = fs::remove_file(&path);
         }
     }
-}
-
-/// Returns true on Windows when `file_type` is a directory symlink or NTFS junction.
-#[cfg(windows)]
-fn is_windows_symlink_dir(file_type: FileType) -> bool {
-    file_type.is_symlink_dir()
-}
-
-/// Always false on non-Windows targets where symlinks are removed via `fs::remove_file`.
-#[cfg(not(windows))]
-const fn is_windows_symlink_dir(_file_type: FileType) -> bool {
-    false
 }
 
 /// Removes an existing file, symlink (including Windows directory symlinks/junctions), or
@@ -669,6 +803,209 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&storage_root);
+    }
+
+    #[test]
+    fn materialize_preserves_fresh_sibling_staging_and_ready_target_directory() {
+        let storage_root = unique_temp_dir("preserve-sibling");
+        let materialized = materialize_embedded_core_plugins(&storage_root, false)
+            .expect("initial materialization");
+        let bundle_root = storage_root.join(CORE_PLUGINS_SUBDIR);
+
+        // Fresh sibling .staging-* directory belonging to an active concurrent peer must survive pruning.
+        let active_peer_staging = bundle_root.join(".staging-active-peer");
+        fs::create_dir_all(active_peer_staging.join("app-docs"))
+            .expect("create active peer staging dir");
+        let _ = materialize_embedded_core_plugins(&storage_root, false)
+            .expect("warm materialization must succeed");
+        assert!(
+            active_peer_staging.is_dir(),
+            "fresh sibling staging directory must not be deleted by concurrent prune"
+        );
+        let past_grace =
+            SystemTime::now() + TEMP_BUNDLE_PRUNE_GRACE_PERIOD + Duration::from_secs(1);
+        assert!(
+            !is_recent_temp_bundle_entry(".staging-active-peer", &active_peer_staging, past_grace),
+            "abandoned sibling staging directory past grace period must be eligible for pruning"
+        );
+
+        // Non-forced promote_staged_bundle must preserve an already-ready target untouched.
+        let sentinel = materialized.join("sentinel-preserved.txt");
+        fs::write(&sentinel, b"active-reader").expect("write sentinel");
+        let competing_staging = bundle_root.join(".staging-competing");
+        fs::create_dir_all(&competing_staging).expect("create competing staging");
+        write_staged_bundle(&competing_staging).expect("populate competing staging");
+        promote_staged_bundle(&competing_staging, &materialized, false)
+            .expect("non-forced promote over ready target must succeed");
+        assert!(
+            sentinel.is_file(),
+            "already-ready target directory must not be renamed away under non-forced promotion"
+        );
+        assert!(
+            !competing_staging.exists(),
+            "redundant competing staging directory must be cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&storage_root);
+    }
+
+    #[test]
+    fn concurrent_force_refresh_promote_must_succeed_without_leaving_backups() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let storage_root = Arc::new(unique_temp_dir("concurrent-force-refresh"));
+        let target = materialize_embedded_core_plugins(&storage_root, false)
+            .expect("initial materialization");
+        let bundle_root = storage_root.join(CORE_PLUGINS_SUBDIR);
+
+        for iteration in 0..5_usize {
+            fs::write(
+                target.join("app-log").join("ui").join("app-log.js"),
+                b"tampered",
+            )
+            .expect("tamper asset");
+
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let staging = build_sibling_temp_directory_path(&bundle_root, STAGING_DIR_PREFIX);
+                fs::create_dir_all(&staging).expect("create staging dir");
+                write_staged_bundle(&staging).expect("write staged bundle");
+                let target_path = target.clone();
+                let start_barrier = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    start_barrier.wait();
+                    promote_staged_bundle(&staging, &target_path, true)
+                }));
+            }
+            for handle in handles {
+                let outcome = handle.join().expect("worker must not panic");
+                assert!(
+                    outcome.is_ok(),
+                    "concurrent force_refresh promotion iteration {iteration} failed: {outcome:?}"
+                );
+            }
+
+            let leaked_backups: Vec<_> = fs::read_dir(&bundle_root)
+                .expect("read bundle root")
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(BACKUP_DIR_PREFIX))
+                })
+                .collect();
+            assert!(
+                leaked_backups.is_empty(),
+                "iteration {iteration} leaked .backup-* directories: {leaked_backups:?}"
+            );
+            assert!(
+                is_bundle_ready(&target),
+                "iteration {iteration} target bundle must remain ready"
+            );
+        }
+
+        let whitelist = build_core_plugin_whitelist().expect("compiled whitelist must build");
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let report = state
+            .core()
+            .configure_core_plugins_dir_verified(&target, &whitelist, &[])
+            .expect("verified Core plugin load after concurrent force refresh");
+        assert_eq!(report.loaded_ids.len(), CORE_PLUGIN_IDS.len());
+        assert_eq!(report.rejected, Vec::new());
+
+        let _ = fs::remove_dir_all(storage_root.as_ref());
+    }
+
+    #[test]
+    fn non_forced_promote_replaces_corrupt_target_and_handles_concurrent_cold_start_cleanly() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let storage_root = Arc::new(unique_temp_dir("non-forced-corrupt-and-cold"));
+        let bundle_root = storage_root.join(CORE_PLUGINS_SUBDIR);
+        let target = bundle_root.join(EMBEDDED_CORE_PLUGINS_DIGEST);
+        fs::create_dir_all(&bundle_root).expect("create bundle root");
+
+        // Regular file blocking target_directory must be replaced cleanly under !force_refresh.
+        fs::write(&target, b"corrupt-file").expect("seed corrupt file target");
+        let repair_staging = build_sibling_temp_directory_path(&bundle_root, STAGING_DIR_PREFIX);
+        fs::create_dir_all(&repair_staging).expect("create repair staging");
+        write_staged_bundle(&repair_staging).expect("write repair staged bundle");
+        promote_staged_bundle(&repair_staging, &target, false)
+            .expect("non-forced promote must replace corrupt file target");
+        assert!(is_bundle_ready(&target));
+
+        // Concurrent cold-start non-forced promotion must succeed with zero leaked .backup-* dirs.
+        for iteration in 0..5_usize {
+            let _ = fs::remove_dir_all(&target);
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let staging = build_sibling_temp_directory_path(&bundle_root, STAGING_DIR_PREFIX);
+                fs::create_dir_all(&staging).expect("create cold staging");
+                write_staged_bundle(&staging).expect("write cold staged bundle");
+                let target_path = target.clone();
+                let start_barrier = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    start_barrier.wait();
+                    promote_staged_bundle(&staging, &target_path, false)
+                }));
+            }
+            for handle in handles {
+                let outcome = handle.join().expect("worker must not panic");
+                assert!(
+                    outcome.is_ok(),
+                    "concurrent non-forced promotion iteration {iteration} failed: {outcome:?}"
+                );
+            }
+            let leaked_backups: Vec<_> = fs::read_dir(&bundle_root)
+                .expect("read bundle root")
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(BACKUP_DIR_PREFIX))
+                })
+                .collect();
+            assert!(
+                leaked_backups.is_empty(),
+                "cold-start iteration {iteration} leaked .backup-* directories: {leaked_backups:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(storage_root.as_ref());
+    }
+
+    #[test]
+    fn concurrent_materialize_embedded_core_plugins_succeeds_across_threads() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        for iteration in 0..5_usize {
+            let storage_root = Arc::new(unique_temp_dir(&format!("concurrent-{iteration}")));
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let root = Arc::clone(&storage_root);
+                let start_barrier = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    start_barrier.wait();
+                    materialize_embedded_core_plugins(&root, false)
+                }));
+            }
+            for handle in handles {
+                let result = handle.join().expect("worker thread must not panic");
+                assert!(
+                    result.is_ok(),
+                    "concurrent materialization iteration {iteration} failed: {result:?}"
+                );
+            }
+            let _ = fs::remove_dir_all(storage_root.as_ref());
+        }
     }
 
     #[test]

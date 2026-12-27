@@ -99,6 +99,11 @@ where
     }
 }
 
+/// Strict empty JSON object `{}` accepted by zero-argument `POST` routes alongside empty bodies.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EmptyJsonObject {}
+
 /// Request wrapper for endpoints accepting a single `relativePath` string.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,7 +159,7 @@ pub(super) async fn security_middleware(
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
+                "Authorization, Content-Type, Accept, If-None-Match, If-Range, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
             ),
         );
         return preflight;

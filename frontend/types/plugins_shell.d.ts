@@ -1021,6 +1021,7 @@ interface MountNomPluginElementOptions {
     importModule?: (url: string) => Promise<unknown>;
     isCurrentEpoch?: () => boolean;
     isPluginActive?: (pluginId: string) => boolean;
+    onFocusFromSandbox?: () => void;
     onIframeMounted?: (info: {
         frameDocument: Readonly<{
             csp: string;
@@ -1032,6 +1033,7 @@ interface MountNomPluginElementOptions {
         initPayload: Record<string, unknown>;
         nonce: string;
     }) => void;
+    onSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
     onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
     sanitizeNomContext?: ((nomContext: NomHandlerViewContext) => NomHandlerViewContext) | null;
     stylesSource?: string | null;

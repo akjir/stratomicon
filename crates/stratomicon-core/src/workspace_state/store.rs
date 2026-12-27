@@ -12,7 +12,10 @@ use serde_json::Value as JsonValue;
 use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
-use crate::fs_util::{read_regular_file_bounded_bytes, write_utf8_atomically};
+use crate::fs_util::{
+    ensure_dir_not_symlinked, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
+    write_utf8_atomically,
+};
 
 use super::types::{
     parse_and_sanitize_envelope, validate_state_payload, StoredWorkspaceStateFile,
@@ -81,6 +84,11 @@ impl WorkspaceStateStore {
         let Some(path) = self.file_path.as_deref() else {
             return WorkspaceStateLoadOutcome::Empty;
         };
+        if ensure_workspace_state_parent_dirs_safe(path).is_err() {
+            return WorkspaceStateLoadOutcome::Corrupt {
+                reason: "io_or_symlink_error",
+            };
+        }
 
         let bytes = match read_regular_file_bounded_bytes(
             path,
@@ -116,18 +124,19 @@ impl WorkspaceStateStore {
         }
     }
 
-    /// Clears in-memory state and deletes the active vault's `workspace_state.json` on disk.
+    /// Deletes the active vault's `workspace_state.json` on disk first and clears in-memory state
+    /// only after disk deletion succeeds.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when disk deletion fails for an existing regular file.
+    /// Returns [`CoreError`] when disk deletion fails for an existing file or non-regular path.
     pub(crate) fn clear_active(&mut self) -> Result<bool, CoreError> {
-        let had_memory = self.stored.take().is_some();
         let deleted_disk = if let Some(path) = self.file_path.as_deref() {
             delete_workspace_state_file(path)?
         } else {
             false
         };
+        let had_memory = self.stored.take().is_some();
         Ok(had_memory || deleted_disk)
     }
 
@@ -316,6 +325,7 @@ impl WorkspaceStateStore {
         let serialized = candidate.to_bounded_json()?;
         let byte_len = serialized.len();
         if let Some(path) = self.file_path.as_deref() {
+            ensure_workspace_state_parent_dirs_safe(path)?;
             write_utf8_atomically(
                 path,
                 WORKSPACE_STATE_FILE_NAME,
@@ -342,16 +352,20 @@ impl Default for WorkspaceStateStore {
 ///
 /// Returns [`CoreError`] when removing an existing regular file fails.
 pub(crate) fn delete_workspace_state_file(path: &Path) -> Result<bool, CoreError> {
+    ensure_workspace_state_parent_dirs_safe(path)?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(CoreError::Io(error)),
     };
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
         return Err(CoreError::InvalidVaultPathSegment);
     }
-    fs::remove_file(path)?;
-    Ok(true)
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(CoreError::Io(error)),
+    }
 }
 
 /// Applies validated plugin removals before insertions onto `candidate` so simultaneous
@@ -389,6 +403,27 @@ fn apply_plugin_batch_updates(
         );
     }
     Ok(())
+}
+
+/// Verifies that the immediate `<vault_id>` parent directory (and enclosing `vaults` directory,
+/// when present) of a `workspace_state.json` path are real non-symlink directories.
+fn ensure_workspace_state_parent_dirs_safe(path: &Path) -> Result<(), CoreError> {
+    let Some(local_dir) = path.parent() else {
+        return Ok(());
+    };
+    if let Some(vaults_dir) = local_dir
+        .parent()
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("vaults"))
+    {
+        ensure_dir_not_symlinked(
+            vaults_dir,
+            "Vault workspace-state root must be a non-symlink directory.",
+        )?;
+    }
+    ensure_dir_not_symlinked(
+        local_dir,
+        "Vault workspace-state directory must be a non-symlink directory.",
+    )
 }
 
 #[cfg(test)]
@@ -517,5 +552,212 @@ mod tests {
         assert_eq!(snapshot.plugins.len(), MAX_WORKSPACE_STATE_PLUGINS);
         assert!(snapshot.plugins.contains_key("aaa-new"));
         assert!(!snapshot.plugins.contains_key("plug-127"));
+    }
+
+    #[test]
+    fn failed_clear_when_state_path_is_non_regular_preserves_in_memory_state() {
+        let directory = unique_temp_dir("ws-clear-non-regular");
+        fs::create_dir_all(&directory).expect("create dir");
+        let file_path = directory.join(WORKSPACE_STATE_FILE_NAME);
+
+        let mut store = WorkspaceStateStore::new();
+        let _ = store.attach_vault("8pQr2mK4nV", Some(file_path.clone()), true, &|_| {
+            MAX_EXTERNAL_PLUGIN_STATE_BYTES
+        });
+        let _ = store
+            .save_plugin(
+                "app-docs",
+                1,
+                json!({ "tab": "one" }),
+                MAX_EXTERNAL_PLUGIN_STATE_BYTES,
+            )
+            .expect("save plugin");
+        assert!(file_path.is_file());
+
+        // Replace workspace_state.json with a directory so delete_workspace_state_file fails on every OS.
+        fs::remove_file(&file_path).expect("remove regular state file");
+        fs::create_dir(&file_path).expect("replace state file with directory");
+
+        let error = store.clear_plugin("app-docs");
+        assert!(
+            matches!(error, Err(CoreError::InvalidVaultPathSegment)),
+            "clearing against non-regular state path must fail"
+        );
+        assert!(
+            store.plugin_entry("app-docs").is_some(),
+            "in-memory state must stay intact after failed clear_plugin"
+        );
+
+        // Also test save_batch clearing the last plugin preserves memory on failure.
+        let mut clear_batch: BTreeMap<String, Option<(&WorkspaceStatePayload, usize)>> =
+            BTreeMap::new();
+        clear_batch.insert("app-docs".to_owned(), None);
+        let batch_error = store.save_batch(None, &clear_batch);
+        assert!(matches!(
+            batch_error,
+            Err(CoreError::InvalidVaultPathSegment)
+        ));
+        assert!(
+            store.plugin_entry("app-docs").is_some(),
+            "in-memory state must stay intact after failed save_batch clear"
+        );
+
+        // Also test direct clear_active preserves memory on failure.
+        let active_error = store.clear_active();
+        assert!(matches!(
+            active_error,
+            Err(CoreError::InvalidVaultPathSegment)
+        ));
+        assert!(
+            store.plugin_entry("app-docs").is_some(),
+            "in-memory state must stay intact after failed clear_active"
+        );
+
+        // Restore a regular file and verify retry succeeds and removes it.
+        fs::remove_dir(&file_path).expect("remove blocking directory");
+        fs::write(&file_path, "{}").expect("restore regular file");
+        assert!(
+            store
+                .clear_plugin("app-docs")
+                .expect("retry clear_plugin must succeed"),
+            "retry clear_plugin must delete the on-disk file"
+        );
+        assert!(!file_path.exists());
+        assert!(store.plugin_entry("app-docs").is_none());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_clear_plugin_must_preserve_in_memory_state_consistent_with_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = unique_temp_dir("ws-clear-atomicity");
+        fs::create_dir_all(&directory).expect("create dir");
+        let file_path = directory.join(WORKSPACE_STATE_FILE_NAME);
+
+        let mut store = WorkspaceStateStore::new();
+        let _ = store.attach_vault("8pQr2mK4nV", Some(file_path.clone()), true, &|_| {
+            MAX_EXTERNAL_PLUGIN_STATE_BYTES
+        });
+        let _ = store
+            .save_plugin(
+                "app-docs",
+                1,
+                json!({ "tab": "one" }),
+                MAX_EXTERNAL_PLUGIN_STATE_BYTES,
+            )
+            .expect("save plugin");
+        assert!(file_path.is_file());
+
+        // Simulate transient unlink failure via read-only parent directory.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+        let error = store.clear_plugin("app-docs");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).expect("restore perms");
+
+        assert!(error.is_err(), "unlink in read-only dir must fail");
+        assert!(
+            file_path.is_file(),
+            "disk file still exists after failed unlink"
+        );
+        assert!(
+            store.plugin_entry("app-docs").is_some(),
+            "in-memory state must remain consistent with disk after failed clear"
+        );
+        assert!(
+            store
+                .clear_plugin("app-docs")
+                .expect("retry clear must succeed"),
+            "retry clear_plugin must delete the on-disk file"
+        );
+        assert!(!file_path.exists());
+        assert!(store.plugin_entry("app-docs").is_none());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_vault_rejects_symlinked_vault_local_and_vaults_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("ws-attach-parent-symlink");
+        let state_root = root.join("state");
+        let vaults_dir = state_root.join("vaults");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&vaults_dir).expect("create vaults dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let vault_id = "8pQr2mK4nV";
+        let outside_payload = json!({
+            "schemaVersion": 1,
+            "vaultId": vault_id,
+            "updatedUtc": "2026-12-26T12:00:00Z",
+            "plugins": {
+                "app-docs": { "version": 1, "data": { "leaked": true } }
+            }
+        });
+        let encoded_payload = serde_json::to_string(&outside_payload).expect("encode payload");
+        fs::write(
+            outside_dir.join(WORKSPACE_STATE_FILE_NAME),
+            &encoded_payload,
+        )
+        .expect("write outside workspace state");
+
+        let linked_vault_dir = vaults_dir.join(vault_id);
+        symlink(&outside_dir, &linked_vault_dir).expect("symlink vault local dir");
+
+        let mut store = WorkspaceStateStore::new();
+        let outcome = store.attach_vault(
+            vault_id,
+            Some(linked_vault_dir.join(WORKSPACE_STATE_FILE_NAME)),
+            true,
+            &|_| MAX_EXTERNAL_PLUGIN_STATE_BYTES,
+        );
+        assert_eq!(
+            outcome,
+            WorkspaceStateLoadOutcome::Corrupt {
+                reason: "io_or_symlink_error",
+            },
+            "attach_vault must reject symlinked <vault_id> parent directory"
+        );
+        assert!(store.snapshot(true, 1).plugins.is_empty());
+
+        // Also verify a symlinked enclosing `vaults/` directory is rejected.
+        let outside_vaults_root = root.join("outside-vaults");
+        let outside_vault_dir = outside_vaults_root.join(vault_id);
+        fs::create_dir_all(&outside_vault_dir).expect("create outside vaults target");
+        fs::write(
+            outside_vault_dir.join(WORKSPACE_STATE_FILE_NAME),
+            &encoded_payload,
+        )
+        .expect("write outside vaults workspace state");
+        let second_state_root = root.join("state-linked-vaults");
+        fs::create_dir_all(&second_state_root).expect("create second state root");
+        let symlinked_parent_root = second_state_root.join("vaults");
+        symlink(&outside_vaults_root, &symlinked_parent_root).expect("symlink vaults dir");
+
+        let mut second_store = WorkspaceStateStore::new();
+        let second_outcome = second_store.attach_vault(
+            vault_id,
+            Some(
+                symlinked_parent_root
+                    .join(vault_id)
+                    .join(WORKSPACE_STATE_FILE_NAME),
+            ),
+            true,
+            &|_| MAX_EXTERNAL_PLUGIN_STATE_BYTES,
+        );
+        assert_eq!(
+            second_outcome,
+            WorkspaceStateLoadOutcome::Corrupt {
+                reason: "io_or_symlink_error",
+            },
+            "attach_vault must reject symlinked vaults/ parent directory"
+        );
+        assert!(second_store.snapshot(true, 1).plugins.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

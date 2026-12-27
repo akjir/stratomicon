@@ -14,10 +14,11 @@ use std::sync::Arc;
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
-use crate::fs_util::remove_file_if_exists;
+use crate::fs_util::{is_symlink_or_reparse_point, remove_file_if_exists};
 use crate::nom::IndexStats;
 use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 
+use super::schema::ensure_safe_internal_metadata_dir;
 use super::store::VaultIndex;
 
 /// Filename prefix used for off-lock `SQLite` staging rebuild databases in `.stratomicon/`.
@@ -36,12 +37,20 @@ pub struct BuiltIndexRebuild {
     committed: bool,
     content_revision: u64,
     database_path: PathBuf,
+    rebuild_id: Option<u64>,
     staging_path: PathBuf,
     stats: IndexStats,
     vault_epoch: u64,
 }
 
 impl BuiltIndexRebuild {
+    /// Returns the monotonic rebuild token assigned by [`crate::CoreApi::begin_index_rebuild`],
+    /// or `None` when prepared read-only via [`crate::CoreApi::prepare_index_rebuild`].
+    #[must_use]
+    pub const fn rebuild_id(&self) -> Option<u64> {
+        self.rebuild_id
+    }
+
     /// Returns aggregate entity, block, and link counts produced by the staging build.
     #[must_use]
     pub const fn stats(&self) -> &IndexStats {
@@ -90,6 +99,7 @@ impl Drop for BuiltIndexRebuild {
 pub struct PreparedIndexRebuild {
     content_revision: u64,
     database_path: PathBuf,
+    rebuild_id: Option<u64>,
     root_directory: PathBuf,
     rulesets: Arc<CompiledRegistry>,
     staging_path: PathBuf,
@@ -104,6 +114,8 @@ impl PreparedIndexRebuild {
     /// Returns [`CoreError`] when scanning, parsing, building, or finalizing the staging database fails,
     /// removing any temporary staging files before returning.
     pub fn build_staging(self) -> Result<BuiltIndexRebuild, CoreError> {
+        let metadata_dir = self.root_directory.join(INTERNAL_METADATA_DIRECTORY);
+        ensure_safe_internal_metadata_dir(&metadata_dir, true)?;
         cleanup_sqlite_files(&self.staging_path);
         let mut staging_index = VaultIndex::open_staging_bulk(&self.staging_path)?;
         let stats = match staging_index
@@ -124,10 +136,18 @@ impl PreparedIndexRebuild {
             committed: false,
             content_revision: self.content_revision,
             database_path: self.database_path,
+            rebuild_id: self.rebuild_id,
             staging_path: self.staging_path,
             stats,
             vault_epoch: self.vault_epoch,
         })
+    }
+
+    /// Returns the monotonic rebuild token assigned by [`crate::CoreApi::begin_index_rebuild`],
+    /// or `None` when prepared read-only via [`crate::CoreApi::prepare_index_rebuild`].
+    #[must_use]
+    pub const fn rebuild_id(&self) -> Option<u64> {
+        self.rebuild_id
     }
 
     /// Returns the vault lifecycle epoch captured when this rebuild plan was prepared.
@@ -140,6 +160,7 @@ impl PreparedIndexRebuild {
     pub(crate) fn new(
         vault_epoch: u64,
         content_revision: u64,
+        rebuild_id: Option<u64>,
         root_directory: PathBuf,
         database_path: PathBuf,
         rulesets: Arc<CompiledRegistry>,
@@ -154,6 +175,7 @@ impl PreparedIndexRebuild {
         Self {
             content_revision,
             database_path,
+            rebuild_id,
             root_directory,
             rulesets,
             staging_path,
@@ -166,6 +188,9 @@ impl PreparedIndexRebuild {
 /// regular files left inside `<vault_root>/.stratomicon/` by an interrupted rebuild process.
 pub(super) fn cleanup_orphaned_staging_files(vault_root: &Path) {
     let metadata_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
+    if ensure_safe_internal_metadata_dir(&metadata_dir, false).is_err() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&metadata_dir) else {
         return;
     };
@@ -173,10 +198,10 @@ pub(super) fn cleanup_orphaned_staging_files(vault_root: &Path) {
         let Ok(entry) = entry_result else {
             continue;
         };
-        let Ok(file_type) = entry.file_type() else {
+        let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if file_type.is_symlink() || !file_type.is_file() {
+        if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
             continue;
         }
         let file_name = entry.file_name();
@@ -189,9 +214,16 @@ pub(super) fn cleanup_orphaned_staging_files(vault_root: &Path) {
     }
 }
 
-/// Best-effort removes a `SQLite` file and its optional `-wal`/`-shm` sidecar files.
+/// Best-effort removes a regular `SQLite` file and its optional `-wal`/`-shm`/`-journal` sidecar
+/// files without traversing symlinked parent metadata directories or deleting symlinks.
 pub(super) fn cleanup_sqlite_files(database_path: &Path) {
-    let _ = remove_file_if_exists(database_path);
+    let Some(metadata_dir) = database_path.parent() else {
+        return;
+    };
+    if ensure_safe_internal_metadata_dir(metadata_dir, false).is_err() {
+        return;
+    }
+    let _ = remove_regular_file_if_exists(database_path);
     let _ = remove_sqlite_sidecar_files(database_path);
 }
 
@@ -200,12 +232,13 @@ pub(super) fn next_staging_sequence() -> u64 {
     REBUILD_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Removes optional `SQLite` WAL/SHM sidecar files for `database_path`, ignoring `NotFound`.
+/// Removes optional `SQLite` `-wal`/`-shm`/`-journal` regular sidecar files for `database_path`,
+/// ignoring `NotFound`.
 pub(super) fn remove_sqlite_sidecar_files(database_path: &Path) -> Result<(), CoreError> {
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = OsString::from(database_path.as_os_str());
         sidecar.push(suffix);
-        remove_file_if_exists(Path::new(&sidecar))?;
+        remove_regular_file_if_exists(Path::new(&sidecar))?;
     }
     Ok(())
 }
@@ -220,4 +253,129 @@ fn is_orphaned_staging_sqlite_name(file_name: &str) -> bool {
     file_name.ends_with(".sqlite3")
         || file_name.ends_with(".sqlite3-wal")
         || file_name.ends_with(".sqlite3-shm")
+        || file_name.ends_with(".sqlite3-journal")
+}
+
+/// Removes `path` only when it is a regular non-symlink, non-reparse file.
+fn remove_regular_file_if_exists(path: &Path) -> Result<(), CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                return Ok(());
+            }
+            remove_file_if_exists(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "stratomicon-rebuild-{tag}-{}-{nanos}-{sequence}",
+            process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create temp dir");
+        directory
+    }
+
+    #[test]
+    fn cleanup_orphaned_staging_files_and_sidecar_cleanup_remove_journal_files() {
+        let vault_root = unique_temp_dir("journal-sidecar-cleanup");
+        let metadata_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
+        fs::create_dir_all(&metadata_dir).expect("create metadata dir");
+
+        let database_path = metadata_dir.join("index.sqlite3");
+        let wal_sidecar = metadata_dir.join("index.sqlite3-wal");
+        let shm_sidecar = metadata_dir.join("index.sqlite3-shm");
+        let journal_sidecar = metadata_dir.join("index.sqlite3-journal");
+        fs::write(&wal_sidecar, b"wal").expect("write wal sidecar");
+        fs::write(&shm_sidecar, b"shm").expect("write shm sidecar");
+        fs::write(&journal_sidecar, b"journal").expect("write journal sidecar");
+
+        remove_sqlite_sidecar_files(&database_path).expect("remove sqlite sidecars");
+        assert!(!wal_sidecar.exists(), "-wal sidecar must be removed");
+        assert!(!shm_sidecar.exists(), "-shm sidecar must be removed");
+        assert!(
+            !journal_sidecar.exists(),
+            "-journal sidecar must be removed"
+        );
+
+        let orphan_staging_journal = metadata_dir.join("rebuild-staging-1-0.sqlite3-journal");
+        let orphan_backup_journal = metadata_dir.join(".index-swap-backup-1-0.sqlite3-journal");
+        fs::write(&orphan_staging_journal, b"staging-journal")
+            .expect("write orphan staging journal");
+        fs::write(&orphan_backup_journal, b"backup-journal").expect("write orphan backup journal");
+
+        cleanup_orphaned_staging_files(&vault_root);
+        assert!(
+            !orphan_staging_journal.exists(),
+            "orphaned rebuild-staging-*.sqlite3-journal must be cleaned up"
+        );
+        assert!(
+            !orphan_backup_journal.exists(),
+            "orphaned .index-swap-backup-*.sqlite3-journal must be cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_metadata_dir_blocks_staging_cleanup_and_build_staging() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_dir("dot-stratomicon-symlink");
+        let vault_root = base.join("vault");
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(&vault_root).expect("create vault dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let victim = outside_dir.join("rebuild-staging-1-0.sqlite3");
+        fs::write(&victim, b"do not delete").expect("write victim file");
+        symlink(&outside_dir, vault_root.join(".stratomicon")).expect("symlink .stratomicon");
+
+        cleanup_orphaned_staging_files(&vault_root);
+        assert!(
+            victim.exists(),
+            "cleanup_orphaned_staging_files must not delete files outside vault_root"
+        );
+
+        let prepared = PreparedIndexRebuild::new(
+            1,
+            0,
+            None,
+            vault_root.clone(),
+            vault_root.join(".stratomicon").join("index.sqlite3"),
+            Arc::new(CompiledRegistry::empty()),
+        );
+        assert!(
+            prepared.build_staging().is_err(),
+            "build_staging must reject symlinked .stratomicon metadata directory"
+        );
+        let outside_entries: Vec<String> = fs::read_dir(&outside_dir)
+            .expect("read outside dir")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            outside_entries,
+            vec!["rebuild-staging-1-0.sqlite3".to_owned()],
+            "build_staging must not create staging files outside vault_root"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

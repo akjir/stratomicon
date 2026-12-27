@@ -15,7 +15,7 @@ use stratomicon_protocol::{
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson};
+use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/history/snapshot`.
 #[derive(Deserialize)]
@@ -25,11 +25,11 @@ struct HistorySnapshotBody {
 }
 
 /// Request wrapper for `POST /api/history/list`.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListHistoryBody {
     #[serde(default)]
-    request: ListDocumentHistoryRequestDto,
+    request: Option<ListDocumentHistoryRequestDto>,
 }
 
 /// Request wrapper for `POST /api/history/purge-document`.
@@ -76,10 +76,10 @@ async fn handle_get_history_snapshot(
 /// Handles `POST /api/history/list`.
 async fn handle_list_document_history(
     State(state): State<ServerState>,
-    BoundedJson(payload): BoundedJson<ListHistoryBody>,
+    BoundedOptionalJson(payload): BoundedOptionalJson<ListHistoryBody>,
 ) -> Result<Response, ServerError> {
-    let list =
-        run_blocking(move || Ok(state.core().list_document_history(payload.request)?)).await?;
+    let request = payload.request.unwrap_or_default();
+    let list = run_blocking(move || Ok(state.core().list_document_history(request)?)).await?;
     middleware::log_debug("transport", "Handled POST /api/history/list.");
     Ok(Json(list).into_response())
 }
@@ -98,6 +98,7 @@ async fn handle_purge_document_history(
 /// Handles `POST /api/history/purge-vault`.
 async fn handle_purge_vault_history(
     State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
 ) -> Result<Response, ServerError> {
     let result = run_blocking(move || Ok(state.core().purge_vault_history()?)).await?;
     middleware::log_debug("transport", "Handled POST /api/history/purge-vault.");

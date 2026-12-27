@@ -4,6 +4,8 @@
 //! Desktop OS places (Home, XDG user directories, mounts, drives) and recent files discovery
 //! (`system_fs:read`).
 
+#[cfg(target_os = "linux")]
+use std::borrow::Cow;
 #[cfg(target_os = "windows")]
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -257,13 +259,13 @@ fn collect_recent_paths(limit: usize) -> Vec<PathBuf> {
 /// Collects recent file paths on Windows from `%APPDATA%\Microsoft\Windows\Recent`.
 #[cfg(target_os = "windows")]
 fn collect_recent_paths(limit: usize) -> Vec<PathBuf> {
-    let Ok(appdata) = env::var("APPDATA") else {
+    let Some(appdata) = env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
         return Vec::new();
     };
-    let recent_directory = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Recent");
+    let recent_directory = appdata.join("Microsoft").join("Windows").join("Recent");
     let Ok(entries) = fs::read_dir(recent_directory) else {
         return Vec::new();
     };
@@ -292,24 +294,71 @@ fn collect_recent_paths(_limit: usize) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Extracts an XML attribute value (`attr="..."`) from a bookmark tag slice without allocating.
+/// Decodes one XML entity reference immediately following `&`, returning consumed bytes
+/// (including the terminating `;`) and the decoded Unicode scalar value.
+#[cfg(target_os = "linux")]
+fn decode_xml_entity_prefix(remaining: &str) -> Option<(usize, char)> {
+    let semicolon_index = remaining.find(';')?;
+    if semicolon_index == 0 || semicolon_index > 16 {
+        return None;
+    }
+    let token = remaining.get(..semicolon_index)?;
+    let decoded = match token {
+        "amp" => '&',
+        "apos" => '\'',
+        "gt" => '>',
+        "lt" => '<',
+        "quot" => '"',
+        _ => decode_xml_numeric_entity(token)?,
+    };
+    Some((semicolon_index + 1, decoded))
+}
+
+/// Decodes an XML decimal (`#38`) or hexadecimal (`#x26`) character reference.
+#[cfg(target_os = "linux")]
+fn decode_xml_numeric_entity(token: &str) -> Option<char> {
+    let numeric = token.strip_prefix('#')?;
+    let code_point = if let Some(hex) = numeric
+        .strip_prefix('x')
+        .or_else(|| numeric.strip_prefix('X'))
+    {
+        if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        if numeric.is_empty() || !numeric.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        numeric.parse::<u32>().ok()?
+    };
+    if code_point == 0 {
+        return None;
+    }
+    char::from_u32(code_point)
+}
+
+/// Extracts an XML attribute value (`attr="..."` or `attr='...'`) from a bookmark tag slice.
 #[cfg(target_os = "linux")]
 fn extract_xml_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
-    let mut remaining = tag;
-    while let Some(position) = remaining.find(attribute) {
-        let after_name = remaining.get(position + attribute.len()..)?;
-        let boundary_ok = position == 0
-            || remaining
-                .as_bytes()
-                .get(position - 1)
-                .is_some_and(u8::is_ascii_whitespace);
-        if boundary_ok {
-            if let Some(after_quote) = after_name.strip_prefix("=\"") {
-                let end = after_quote.find('"')?;
-                return after_quote.get(..end);
-            }
+    let bytes = tag.as_bytes();
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        cursor = skip_xml_attribute_separators(bytes, cursor);
+        if cursor >= bytes.len() {
+            break;
         }
-        remaining = after_name;
+        let (name, after_name) = read_xml_attribute_name(tag, bytes, cursor)?;
+        cursor = skip_xml_ascii_whitespace(bytes, after_name);
+        if bytes.get(cursor) != Some(&b'=') {
+            continue;
+        }
+        cursor = skip_xml_ascii_whitespace(bytes, cursor + 1);
+        let (value, next_cursor) = read_xml_quoted_value(tag, bytes, cursor)?;
+        cursor = next_cursor;
+        if name == attribute {
+            return Some(value);
+        }
     }
     None
 }
@@ -332,12 +381,19 @@ fn match_proc_mount_escape(bytes: &[u8], index: usize) -> Option<char> {
     }
 }
 
+/// Normalizes a place path by collapsing redundant separators and stripping non-root trailing
+/// slashes while preserving filesystem roots such as `/` and `C:\`.
+fn normalize_place_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Parses one `<bookmark ...>` tag fragment from `recently-used.xbel`.
 #[cfg(target_os = "linux")]
 fn parse_xbel_bookmark_tag(segment: &str) -> Option<(String, PathBuf)> {
     let tag_end = segment.find('>')?;
     let tag = segment.get(..tag_end)?;
-    let href = extract_xml_attribute(tag, "href")?;
+    let raw_href = extract_xml_attribute(tag, "href")?;
+    let href = unescape_xml_entities(raw_href);
     let raw_file_path = href.strip_prefix("file://")?;
     let decoded = percent_decode_utf8(raw_file_path).ok()?;
     let path = validate_system_path(&decoded).ok()?;
@@ -348,19 +404,23 @@ fn parse_xbel_bookmark_tag(segment: &str) -> Option<(String, PathBuf)> {
     Some((sort_key, path))
 }
 
-/// Parses `~/.config/user-dirs.dirs` into resolved absolute directory paths with bounded reads.
+/// Parses `~/.config/user-dirs.dirs` into normalized absolute directory paths with bounded reads.
 fn parse_xdg_user_dirs(home: &Path) -> BTreeMap<String, PathBuf> {
-    let mut map = BTreeMap::new();
-    let config_root =
-        env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
-    let Some(bytes) =
-        read_bounded_follow_symlinks(&config_root.join("user-dirs.dirs"), MAX_XDG_METADATA_BYTES)
-    else {
-        return map;
+    let xdg_config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let user_dirs_path = resolve_xdg_user_dirs_path(xdg_config_home.as_deref(), home);
+    let Some(bytes) = read_bounded_follow_symlinks(&user_dirs_path, MAX_XDG_METADATA_BYTES) else {
+        return BTreeMap::new();
     };
     let Ok(content) = String::from_utf8(bytes) else {
-        return map;
+        return BTreeMap::new();
     };
+    parse_xdg_user_dirs_content(&content, home)
+}
+
+/// Parses `user-dirs.dirs` text into normalized absolute directory paths relative to `home`.
+fn parse_xdg_user_dirs_content(content: &str, home: &Path) -> BTreeMap<String, PathBuf> {
+    let mut map = BTreeMap::new();
+    let normalized_home = normalize_place_path(home);
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -371,14 +431,18 @@ fn parse_xdg_user_dirs(home: &Path) -> BTreeMap<String, PathBuf> {
         };
         let unquoted = raw_value.trim().trim_matches('"');
         let resolved = if let Some(suffix) = unquoted.strip_prefix("$HOME/") {
-            home.join(suffix)
+            if suffix.is_empty() {
+                normalized_home.clone()
+            } else {
+                normalized_home.join(suffix)
+            }
         } else if unquoted == "$HOME" {
-            home.to_path_buf()
+            normalized_home.clone()
         } else {
             PathBuf::from(unquoted)
         };
         if resolved.is_absolute() {
-            map.insert(key.trim().to_owned(), resolved);
+            map.insert(key.trim().to_owned(), normalize_place_path(&resolved));
         }
     }
     map
@@ -394,11 +458,16 @@ fn push_place_if_dir(
     label: &str,
     path: &Path,
 ) {
-    if !path.is_dir() {
+    let normalized = normalize_place_path(path);
+    if !normalized.is_dir() {
         return;
     }
-    let path_text = path.to_string_lossy().into_owned();
-    if seen.insert(path_text.clone()) {
+    let path_text = normalized.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let deduplication_key = path_text.to_lowercase();
+    #[cfg(not(windows))]
+    let deduplication_key = path_text.clone();
+    if seen.insert(deduplication_key) {
         places.push(SystemPlaceEntryDto {
             icon: icon.to_owned(),
             id: id.to_owned(),
@@ -423,6 +492,35 @@ fn read_proc_mounts_bounded() -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Reads an XML attribute name starting at `start`, returning the name slice and next byte offset.
+#[cfg(target_os = "linux")]
+fn read_xml_attribute_name<'a>(
+    tag: &'a str,
+    bytes: &[u8],
+    start: usize,
+) -> Option<(&'a str, usize)> {
+    let mut cursor = start;
+    while bytes
+        .get(cursor)
+        .is_some_and(|&byte| !byte.is_ascii_whitespace() && byte != b'=' && byte != b'/')
+    {
+        cursor += 1;
+    }
+    Some((tag.get(start..cursor)?, cursor))
+}
+
+/// Reads a single- or double-quoted XML attribute value starting at its opening quote byte.
+#[cfg(target_os = "linux")]
+fn read_xml_quoted_value<'a>(tag: &'a str, bytes: &[u8], start: usize) -> Option<(&'a str, usize)> {
+    let Some(quote @ (b'"' | b'\'')) = bytes.get(start).copied() else {
+        return None;
+    };
+    let value_start = start + 1;
+    let relative_end = tag.get(value_start..)?.find(char::from(quote))?;
+    let value_end = value_start + relative_end;
+    Some((tag.get(value_start..value_end)?, value_end + 1))
+}
+
 /// Resolves the current desktop user's home directory from platform environment variables.
 fn resolve_home_directory() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -433,20 +531,244 @@ fn resolve_home_directory() -> Option<PathBuf> {
     first_valid_directory_candidate(keys.into_iter().filter_map(env::var_os))
 }
 
-/// Resolves Linux XDG `recently-used.xbel` file path.
+/// Resolves Linux XDG `recently-used.xbel` file path, ignoring empty or relative XDG env values.
 #[cfg(target_os = "linux")]
 fn resolve_linux_xbel_path() -> Option<PathBuf> {
-    if let Some(data_home) = env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-        let candidate = data_home.join("recently-used.xbel");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let home = resolve_home_directory()?;
-    let candidate = home.join(".local").join("share").join("recently-used.xbel");
+    let xdg_data_home = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = resolve_home_directory();
+    let candidate = resolve_xdg_xbel_candidate(xdg_data_home.as_deref(), home.as_deref())?;
     if candidate.is_file() {
         Some(candidate)
     } else {
         None
+    }
+}
+
+/// Resolves the `user-dirs.dirs` path from `XDG_CONFIG_HOME` and `home`, ignoring empty or relative values.
+fn resolve_xdg_user_dirs_path(xdg_config_home: Option<&Path>, home: &Path) -> PathBuf {
+    let config_root = xdg_config_home
+        .filter(|path| path.is_absolute())
+        .map_or_else(|| home.join(".config"), Path::to_path_buf);
+    config_root.join("user-dirs.dirs")
+}
+
+/// Resolves the Linux `recently-used.xbel` candidate path from `XDG_DATA_HOME` and `home`,
+/// ignoring unset, empty, or relative paths per the XDG Base Directory Specification.
+#[cfg(target_os = "linux")]
+fn resolve_xdg_xbel_candidate(
+    xdg_data_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let data_home = xdg_data_home
+        .filter(|path| path.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            home.filter(|path| path.is_absolute())
+                .map(|home_dir| home_dir.join(".local").join("share"))
+        })?;
+    Some(data_home.join("recently-used.xbel"))
+}
+
+/// Advances `cursor` past ASCII whitespace bytes inside an XML tag slice.
+#[cfg(target_os = "linux")]
+fn skip_xml_ascii_whitespace(bytes: &[u8], mut cursor: usize) -> usize {
+    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+        cursor += 1;
+    }
+    cursor
+}
+
+/// Advances `cursor` past ASCII whitespace and self-closing `/` bytes between XML attributes.
+#[cfg(target_os = "linux")]
+fn skip_xml_attribute_separators(bytes: &[u8], mut cursor: usize) -> usize {
+    while bytes
+        .get(cursor)
+        .is_some_and(|&byte| byte.is_ascii_whitespace() || byte == b'/')
+    {
+        cursor += 1;
+    }
+    cursor
+}
+
+/// Decodes standard XML named (`&amp;`, `&apos;`, `&quot;`, `&lt;`, `&gt;`) and numeric
+/// (`&#...;`, `&#x...;`) character references in a single pass without double-unescaping.
+#[cfg(target_os = "linux")]
+fn unescape_xml_entities(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('&') {
+        return Cow::Borrowed(raw);
+    }
+    let mut decoded = String::with_capacity(raw.len());
+    let mut cursor = 0_usize;
+    while let Some(tail) = raw.get(cursor..) {
+        let Some(relative_ampersand) = tail.find('&') else {
+            decoded.push_str(tail);
+            break;
+        };
+        decoded.push_str(tail.get(..relative_ampersand).unwrap_or_default());
+        let entity_start = cursor + relative_ampersand + 1;
+        let remaining = raw.get(entity_start..).unwrap_or_default();
+        if let Some((entity_length, replacement)) = decode_xml_entity_prefix(remaining) {
+            decoded.push(replacement);
+            cursor = entity_start + entity_length;
+        } else {
+            decoded.push('&');
+            cursor = entity_start;
+        }
+    }
+    Cow::Owned(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static PLACES_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn xdg_user_dirs_and_xbel_resolvers_ignore_empty_and_relative_env_paths() {
+        #[cfg(windows)]
+        let (home, custom_config, expected_default, expected_custom) = (
+            Path::new(r"C:\Users\alice"),
+            Path::new(r"C:\custom\config"),
+            PathBuf::from(r"C:\Users\alice\.config\user-dirs.dirs"),
+            PathBuf::from(r"C:\custom\config\user-dirs.dirs"),
+        );
+        #[cfg(not(windows))]
+        let (home, custom_config, expected_default, expected_custom) = (
+            Path::new("/home/alice"),
+            Path::new("/custom/config"),
+            PathBuf::from("/home/alice/.config/user-dirs.dirs"),
+            PathBuf::from("/custom/config/user-dirs.dirs"),
+        );
+
+        assert_eq!(
+            resolve_xdg_user_dirs_path(Some(Path::new("")), home),
+            expected_default,
+            "empty XDG_CONFIG_HOME must fall back to $HOME/.config/user-dirs.dirs"
+        );
+        assert_eq!(
+            resolve_xdg_user_dirs_path(Some(Path::new("relative/config")), home),
+            expected_default,
+            "relative XDG_CONFIG_HOME must fall back to $HOME/.config/user-dirs.dirs"
+        );
+        assert_eq!(
+            resolve_xdg_user_dirs_path(Some(custom_config), home),
+            expected_custom
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                resolve_xdg_xbel_candidate(Some(Path::new("")), Some(home)),
+                Some(PathBuf::from("/home/alice/.local/share/recently-used.xbel")),
+                "empty XDG_DATA_HOME must fall back to $HOME/.local/share/recently-used.xbel"
+            );
+            assert_eq!(
+                resolve_xdg_xbel_candidate(Some(Path::new("relative/data")), Some(home)),
+                Some(PathBuf::from("/home/alice/.local/share/recently-used.xbel")),
+                "relative XDG_DATA_HOME must fall back to $HOME/.local/share/recently-used.xbel"
+            );
+            assert_eq!(
+                resolve_xdg_xbel_candidate(
+                    Some(Path::new("relative/data")),
+                    Some(Path::new("relative/home"))
+                ),
+                None,
+                "relative HOME must not produce a relative xbel path"
+            );
+            assert_eq!(
+                resolve_xdg_xbel_candidate(Some(Path::new("/custom/data")), Some(home)),
+                Some(PathBuf::from("/custom/data/recently-used.xbel"))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_recently_used_xbel_unescapes_xml_entities_and_enforces_attribute_boundaries() {
+        let xbel = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0">
+  <bookmark href="file:///tmp/R&amp;D/Alice&apos;s%20notes.txt" visited="2026-01-04T12:00:00Z"/>
+  <bookmark hrefhref="file:///tmp/wrong.txt" href="file:///tmp/right.txt" visited="2026-01-03T12:00:00Z"/>
+  <bookmark title='see href="file:///tmp/fake.txt"' href="file:///tmp/a&quot;b&lt;c&gt;d&#38;e&#x27;f&amp;apos;.txt" visited="2026-01-02T12:00:00Z"/>
+</xbel>"#;
+        let parsed = parse_recently_used_xbel(xbel, 10);
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/tmp/R&D/Alice's notes.txt"),
+                PathBuf::from("/tmp/right.txt"),
+                PathBuf::from("/tmp/a\"b<c>d&e'f&apos;.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn push_place_if_dir_deduplicates_home_and_xdg_home_with_trailing_slash() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = PLACES_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-places-dedup-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp root");
+
+        let mut places = Vec::new();
+        let mut seen = BTreeSet::new();
+        push_place_if_dir(
+            &mut places,
+            &mut seen,
+            "home",
+            "home",
+            "home",
+            "Home",
+            &root,
+        );
+
+        let disabled_document_dir = root.join("$HOME/".strip_prefix("$HOME/").unwrap_or(""));
+        push_place_if_dir(
+            &mut places,
+            &mut seen,
+            "documents",
+            "documents",
+            "user_dir",
+            "Documents",
+            &disabled_document_dir,
+        );
+
+        assert_eq!(
+            places.len(),
+            1,
+            "disabled XDG dir $HOME/ must deduplicate against Home: {places:?}"
+        );
+
+        let xdg_text = "XDG_DOCUMENTS_DIR=\"$HOME/\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads/\"\n";
+        let overrides = parse_xdg_user_dirs_content(xdg_text, &root);
+        assert_eq!(
+            overrides.get("XDG_DOCUMENTS_DIR"),
+            Some(&root),
+            "XDG_DOCUMENTS_DIR=\"$HOME/\" must normalize to home without trailing slash"
+        );
+        assert_eq!(
+            overrides.get("XDG_DOWNLOAD_DIR"),
+            Some(&root.join("Downloads")),
+            "XDG_DOWNLOAD_DIR trailing slash must be stripped"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(normalize_place_path(Path::new("/")), PathBuf::from("/"));
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_place_path(Path::new(r"C:\")),
+            PathBuf::from(r"C:\")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

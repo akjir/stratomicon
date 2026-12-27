@@ -5,9 +5,12 @@
 
 #[cfg(target_os = "linux")]
 use std::env;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use std::ffi::OsStr;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::thread;
@@ -83,6 +86,11 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
 #[cfg(target_os = "windows")]
 const WINDOWS_CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+/// Constant `wt.exe` arguments selecting the inherited working directory without passing untrusted
+/// path strings through Windows Terminal's `;` subcommand parser.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_TERMINAL_ARGS: &[&str] = &["-d", "."];
+
 /// Lists OS applications registered to open `raw_path` based on its MIME type.
 ///
 /// # Errors
@@ -157,6 +165,35 @@ pub(super) fn resolve_desktop_mime_essence(file_name: &str) -> &'static str {
     essence
 }
 
+/// Constructs a shell-free detached OS [`Command`] with explicit working directory enforcement.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn build_detached_command<S: AsRef<OsStr>>(
+    program: &str,
+    arguments: &[S],
+    working_directory: Option<&Path>,
+) -> Result<Command, IpcError> {
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(directory) = working_directory {
+        if !directory.is_dir() {
+            return Err(IpcError::SystemFsNotFound);
+        }
+        command.current_dir(directory);
+    }
+    Ok(command)
+}
+
+/// Builds the Windows Terminal (`wt.exe`) command using constant `-d .` arguments and an explicit
+/// working directory so untrusted `;` characters never reach `wt.exe`'s command-line splitter.
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_terminal_command(directory: &Path) -> Result<Command, IpcError> {
+    build_detached_command("wt.exe", WINDOWS_TERMINAL_ARGS, Some(directory))
+}
+
 /// Discovers Linux `.desktop` applications associated with `mime_type`.
 #[cfg(target_os = "linux")]
 fn discover_apps_for_mime(mime_type: &str) -> Vec<SystemAppInfoDto> {
@@ -184,22 +221,19 @@ fn launch_explicit_app(_path: &Path, _app_id: &str) -> Result<(), IpcError> {
 }
 
 /// Spawns a detached OS process directly via `Command` (never via a shell) and reaps it cleanly on Unix.
+#[cfg(target_os = "linux")]
 fn spawn_detached(
     program: &str,
     arguments: &[String],
     working_directory: Option<&Path>,
 ) -> Result<(), IpcError> {
-    let mut command = Command::new(program);
-    command
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(directory) = working_directory {
-        if directory.is_dir() {
-            command.current_dir(directory);
-        }
-    }
+    let command = build_detached_command(program, arguments, working_directory)?;
+    spawn_detached_command(command)
+}
+
+/// Spawns a prepared detached [`Command`] and reaps the child process asynchronously on Unix.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn spawn_detached_command(mut command: Command) -> Result<(), IpcError> {
     let mut child = command.spawn().map_err(|_| IpcError::OsLaunchFailed)?;
     #[cfg(unix)]
     let _ = thread::Builder::new()
@@ -232,8 +266,10 @@ fn spawn_platform_terminal(directory: &Path) -> Result<(), IpcError> {
         "xterm",
     ];
     for candidate in candidates {
-        if spawn_detached(candidate, &[], Some(directory)).is_ok() {
-            return Ok(());
+        match spawn_detached(candidate, &[], Some(directory)) {
+            Ok(()) => return Ok(()),
+            Err(IpcError::SystemFsNotFound) => return Err(IpcError::SystemFsNotFound),
+            Err(_) => {}
         }
     }
     Err(IpcError::OsLaunchFailed)
@@ -242,40 +278,38 @@ fn spawn_platform_terminal(directory: &Path) -> Result<(), IpcError> {
 /// Spawns a Windows terminal emulator (`wt.exe`, `pwsh.exe`, `powershell.exe`, or `cmd.exe`).
 #[cfg(target_os = "windows")]
 fn spawn_platform_terminal(directory: &Path) -> Result<(), IpcError> {
-    let directory_text = directory.to_string_lossy().into_owned();
-    if spawn_detached(
-        "wt.exe",
-        &["-d".to_owned(), directory_text],
-        Some(directory),
-    )
-    .is_ok()
-    {
+    let terminal_command = build_windows_terminal_command(directory)?;
+    if spawn_detached_command(terminal_command).is_ok() {
         return Ok(());
     }
     for candidate in ["pwsh.exe", "powershell.exe", "cmd.exe"] {
-        if spawn_windows_console(candidate, directory).is_ok() {
-            return Ok(());
+        match spawn_windows_console(candidate, directory) {
+            Ok(()) => return Ok(()),
+            Err(IpcError::SystemFsNotFound) => return Err(IpcError::SystemFsNotFound),
+            Err(_) => {}
         }
     }
     Err(IpcError::OsLaunchFailed)
-}
-
-/// Spawns a Windows console shell in a new interactive console window with inherited console stdio.
-#[cfg(target_os = "windows")]
-fn spawn_windows_console(program: &str, working_directory: &Path) -> Result<(), IpcError> {
-    let mut command = Command::new(program);
-    command.creation_flags(WINDOWS_CREATE_NEW_CONSOLE);
-    if working_directory.is_dir() {
-        command.current_dir(working_directory);
-    }
-    let _ = command.spawn().map_err(|_| IpcError::OsLaunchFailed)?;
-    Ok(())
 }
 
 /// Fallback terminal launch stub for other desktop targets.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn spawn_platform_terminal(_directory: &Path) -> Result<(), IpcError> {
     Err(IpcError::SystemFsUnsupported)
+}
+
+/// Spawns a Windows console shell in a new interactive console window with inherited console stdio.
+#[cfg(target_os = "windows")]
+fn spawn_windows_console(program: &str, working_directory: &Path) -> Result<(), IpcError> {
+    if !working_directory.is_dir() {
+        return Err(IpcError::SystemFsNotFound);
+    }
+    let mut command = Command::new(program);
+    command
+        .creation_flags(WINDOWS_CREATE_NEW_CONSOLE)
+        .current_dir(working_directory);
+    let _ = command.spawn().map_err(|_| IpcError::OsLaunchFailed)?;
+    Ok(())
 }
 
 /// Attempts to spawn the user's configured `$TERMINAL` command inside `directory`.
@@ -292,5 +326,65 @@ fn try_spawn_env_terminal(directory: &Path) -> bool {
     let Some((program, arguments)) = tokens.split_first() else {
         return false;
     };
+    if program.is_empty() {
+        return false;
+    }
     spawn_detached(program, arguments, Some(directory)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static LAUNCH_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn windows_terminal_command_uses_dot_dir_and_requires_existing_working_directory() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = LAUNCH_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-wt-args-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let semicolon_dir = root.join("proj;new-tab;calc.exe");
+        fs::create_dir_all(&semicolon_dir).expect("create semicolon directory");
+
+        let command = build_windows_terminal_command(&semicolon_dir).expect("build wt.exe command");
+        let arguments: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(command.get_program(), "wt.exe");
+        assert_eq!(
+            arguments,
+            vec!["-d", "."],
+            "wt.exe must receive constant `-d .` args without raw directory path or `;`: {arguments:?}"
+        );
+        assert_eq!(
+            command.get_current_dir(),
+            Some(semicolon_dir.as_path()),
+            "wt.exe must explicitly set current_dir to target directory"
+        );
+
+        let missing_dir = root.join("missing-dir");
+        let missing_result = build_windows_terminal_command(&missing_dir);
+        assert!(
+            matches!(missing_result, Err(IpcError::SystemFsNotFound)),
+            "missing directory must return SystemFsNotFound instead of omitting current_dir"
+        );
+        let detached_missing = build_detached_command("terminal", &["--flag"], Some(&missing_dir));
+        assert!(
+            matches!(detached_missing, Err(IpcError::SystemFsNotFound)),
+            "build_detached_command must reject non-existent working directory"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

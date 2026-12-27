@@ -317,14 +317,14 @@ impl CoreApi {
         relative_path: &str,
         bytes: &[u8],
     ) -> Result<VaultFileEntry, CoreError> {
+        if self.vault_epoch() != expected_vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
         if require_core_origin {
             self.require_core_plugin_permission(plugin_id, PluginPermission::FileWrite)?;
         } else {
             self.plugins
                 .require_permission(plugin_id, PluginPermission::FileWrite)?;
-        }
-        if self.vault_epoch() != expected_vault_epoch {
-            return Err(CoreError::StaleVaultEpoch);
         }
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;

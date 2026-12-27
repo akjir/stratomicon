@@ -456,4 +456,46 @@ acme_task 4hTpTsK003 2026-12-13T10:00:00Z {
 
         let _ = fs::remove_dir_all(vault_dir);
     }
+
+    #[tokio::test]
+    async fn http_query_rejects_mixed_wrapped_and_direct_payloads_fail_closed() {
+        let (vault_dir, _state, router) = build_open_state("mixed-query");
+
+        let invalid_mixed_payloads = [
+            json!({
+                "query": { "target": "entities" },
+                "filter": { "kind": "entity_type", "directive": "acme_task" },
+                "pagination": { "limit": 1 }
+            }),
+            json!({
+                "query": {},
+                "pagination": { "limit": 999 }
+            }),
+            json!({
+                "query": null,
+                "target": "blocks"
+            }),
+        ];
+
+        for payload in invalid_mixed_payloads {
+            let (status, body) = post_http_query(&router, &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "mixed wrapped+direct query payload must fail with 400: {payload}"
+            );
+            assert_eq!(
+                body["code"],
+                json!("invalid_json_payload"),
+                "mixed wrapped+direct query payload must return invalid_json_payload: {payload}"
+            );
+        }
+
+        // Explicit `{ "query": null }` without sibling keys preserves Tauri IPC Option parity.
+        let (null_status, null_body) = post_http_query(&router, &json!({ "query": null })).await;
+        assert_eq!(null_status, StatusCode::OK);
+        assert_eq!(null_body["target"], json!("entities"));
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
 }

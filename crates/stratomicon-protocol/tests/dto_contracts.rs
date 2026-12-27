@@ -16,14 +16,15 @@ use serde_json::json;
 use stratomicon_core::{
     ConfigScope, ConflictKind, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
     CorePluginWhitelist, DeletionResolution, IndexStats, LogLevel, LogSubsystem, MutationSource,
-    NomUtcTimestamp, PluginError, RuntimeMode, SyncConflictBuilder, SyncConflictReport,
-    SyncCycleSummary, SyncStatusSnapshot, VaultFileChangeKind,
+    NomBaseErrorCode, NomUtcTimestamp, PluginError, RuntimeMode, SyncConflictBuilder,
+    SyncConflictReport, SyncCycleSummary, SyncStatusSnapshot, VaultFileChangeKind,
 };
 use stratomicon_protocol::{
     build_server_status, ActiveSchemaDto, ConfigScopeDto, ConflictKindDto, CoreBridge,
-    CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, DeletionResolutionDto, ErrorEnvelopeDto,
-    LogSnapshotDto, RuntimeStatusDto, SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto,
-    WorkspaceStateBatchUpdateDto, WorkspaceStatePayloadDto,
+    CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
+    DeletionResolutionDto, ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto,
+    SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto, WorkspaceStateBatchUpdateDto,
+    WorkspaceStatePayloadDto,
 };
 
 #[test]
@@ -861,4 +862,51 @@ fn sync_conflict_report_status_summary_and_event_dtos_serialize_camel_case_contr
         json!([report.conflict_id])
     );
     assert_eq!(event_json["event"]["unresolvedCount"], 1);
+}
+
+#[test]
+fn save_entity_rejects_unsupported_nom_version_without_overwriting_file() {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let vault_directory = std::env::temp_dir().join(format!(
+        "stratomicon-protocol-nom-version-{}-{serial}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&vault_directory);
+    fs::create_dir_all(&vault_directory).expect("create temp vault dir");
+
+    let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Api);
+    bridge
+        .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let created = bridge
+        .create_entity(CreateEntityRequestDto {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            relative_path: Some("Versioned.nom".to_owned()),
+            title: String::new(),
+        })
+        .expect("create entity");
+
+    let original_disk_bytes =
+        fs::read(vault_directory.join("Versioned.nom")).expect("read initial .nom");
+    let mut future_file = created.file;
+    future_file.nom_version = "2.0.0".to_owned();
+
+    let outcome = bridge.save_entity(future_file, &created.revision);
+    assert!(
+        matches!(
+            outcome,
+            Err(CoreBridgeError::Core(CoreError::NomBase(ref error)))
+                if error.code == NomBaseErrorCode::UnsupportedVersion
+        ),
+        "save_entity must reject unsupported NOM version, got {outcome:?}"
+    );
+    let after_disk_bytes =
+        fs::read(vault_directory.join("Versioned.nom")).expect("read unchanged .nom");
+    assert_eq!(after_disk_bytes, original_disk_bytes);
+
+    let _ = bridge.close_vault();
+    let _ = fs::remove_dir_all(&vault_directory);
 }

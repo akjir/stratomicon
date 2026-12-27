@@ -13,7 +13,7 @@ use stratomicon_library::NomUtcTimestamp;
 use crate::error::CoreError;
 use crate::nom::{BacklinkEntry, EntitySummary, LinkKind, OutgoingLinkEntry};
 
-use super::schema::{wrap_sqlite_error, EntityFilter, MAX_SEARCH_RESULTS};
+use super::schema::{wrap_sqlite_error, EntityFilter, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS};
 
 /// Maximum number of entity IDs queried per chunked `IN (...)` batch for `entity_fields`.
 const ATTACH_FIELDS_CHUNK_SIZE: usize = 200;
@@ -197,6 +197,30 @@ pub(super) fn query_directive_counts(
     Ok(counts)
 }
 
+/// Validates caller-supplied [`EntityFilter`] bounds and NUL-byte hygiene before executing `SQLite`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidQuery`] when `search_query` contains a NUL byte or exceeds
+/// [`MAX_SEARCH_QUERY_BYTES`].
+pub(super) fn validate_entity_filter(filter: &EntityFilter) -> Result<(), CoreError> {
+    if let Some(raw_search) = filter.search_query.as_deref() {
+        if raw_search.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(CoreError::InvalidQuery {
+                detail: format!(
+                    "Search query exceeds maximum allowed byte length ({MAX_SEARCH_QUERY_BYTES})."
+                ),
+            });
+        }
+        if raw_search.as_bytes().contains(&0) {
+            return Err(CoreError::InvalidQuery {
+                detail: "Search query must not contain NUL bytes.".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Appends optional `block_directive` / `block_field_name` / `block_field_value` predicates to `query`.
 fn append_block_filter(filter: &EntityFilter, query: &mut String, parameters: &mut Vec<SqlValue>) {
     let block_directive = filter
@@ -301,14 +325,17 @@ fn append_search_query_filter(
     query: &mut String,
     parameters: &mut Vec<SqlValue>,
 ) {
-    let Some(search) = filter
-        .search_query
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(raw_search) = filter.search_query.as_deref() else {
         return;
     };
+    if raw_search.len() > MAX_SEARCH_QUERY_BYTES || raw_search.as_bytes().contains(&0) {
+        query.push_str(" AND 0 = 1");
+        return;
+    }
+    let search = raw_search.trim();
+    if search.is_empty() {
+        return;
+    }
     let lowered = search.to_lowercase();
     if can_use_fts5_trigram(&lowered) {
         query.push_str(
@@ -426,4 +453,170 @@ fn map_entity_field_row(row: &Row<'_>) -> Result<EntityFieldRow, rusqlite::Error
         token_kind: row.get(3)?,
         value_raw: row.get(4)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_library::nom_base::parse_nom_base_str;
+    use stratomicon_ruleset::CompiledRegistry;
+
+    use crate::fs_util::FileStatSignature;
+    use crate::runtime::RelativeNomPath;
+
+    use super::super::schema::INDEX_FILE_NAME;
+    use super::super::store::VaultIndex;
+    use super::*;
+
+    static QUERY_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_query_index_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = QUERY_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!(
+                "stratomicon-index-query-{tag}-{}-{nanos}-{sequence}",
+                std::process::id()
+            ))
+            .join(INDEX_FILE_NAME)
+    }
+
+    #[test]
+    fn nul_byte_in_search_query_is_rejected_and_never_triggers_like_truncation() {
+        let database_path = temp_query_index_path("nul-search");
+        let mut index = VaultIndex::open(&database_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+
+        let alpha =
+            parse_nom_base_str("NOM 1.0.0\n\nrecord 4nUlTeSt01 2026-12-06T12:00:00Z {\n}\n")
+                .expect("parse alpha");
+        let beta = parse_nom_base_str("NOM 1.0.0\n\nrecord 5nUlTeSt02 2026-12-06T12:00:00Z {\n}\n")
+            .expect("parse beta");
+        index
+            .upsert_entity(
+                &RelativeNomPath::parse("notes/ProjectAtlas.nom").expect("alpha path"),
+                &alpha,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:alpha",
+            )
+            .expect("upsert alpha");
+        index
+            .upsert_entity(
+                &RelativeNomPath::parse("other/Backlog.nom").expect("beta path"),
+                &beta,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:beta",
+            )
+            .expect("upsert beta");
+
+        for hostile in ["\0nonexistent", "atlas\0nonexistent", " \0 "] {
+            let filter = EntityFilter {
+                search_query: Some(hostile.to_owned()),
+                ..EntityFilter::default()
+            };
+            assert!(
+                matches!(
+                    index.list_entities(&filter),
+                    Err(CoreError::InvalidQuery { .. })
+                ),
+                "list_entities must reject NUL search_query `{hostile:?}` with InvalidQuery"
+            );
+            assert!(
+                matches!(
+                    index.list_entities_page(&filter),
+                    Err(CoreError::InvalidQuery { .. })
+                ),
+                "list_entities_page must reject NUL search_query `{hostile:?}` with InvalidQuery"
+            );
+
+            // Defensive SQL builder guard must also short-circuit to `AND 0 = 1`, never `LIKE`.
+            let (list_sql, _) = build_list_entities_query(&filter, 50, 0);
+            let (count_sql, _) = build_count_entities_query(&filter);
+            assert!(
+                list_sql.contains("AND 0 = 1") && !list_sql.contains("LIKE"),
+                "list SQL must short-circuit NUL query: {list_sql}"
+            );
+            assert!(
+                count_sql.contains("AND 0 = 1") && !count_sql.contains("LIKE"),
+                "count SQL must short-circuit NUL query: {count_sql}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(database_path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn oversized_search_query_returns_invalid_query_and_never_crashes_sqlite() {
+        let database_path = temp_query_index_path("oversized-search");
+        let mut index = VaultIndex::open(&database_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+
+        let document =
+            parse_nom_base_str("NOM 1.0.0\n\nrecord 4oVrSz0001 2026-12-06T12:00:00Z {\n}\n")
+                .expect("parse doc");
+        index
+            .upsert_entity(
+                &RelativeNomPath::parse("notes/Doc.nom").expect("path"),
+                &document,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:doc",
+            )
+            .expect("upsert doc");
+
+        let oversized_multiline = format!("a\n{}", "%".repeat(25_000));
+        let oversized_single_line = "a".repeat(1_025);
+        for oversized in [oversized_multiline, oversized_single_line] {
+            let filter = EntityFilter {
+                search_query: Some(oversized),
+                ..EntityFilter::default()
+            };
+            let list_result = index.list_entities(&filter);
+            assert!(
+                matches!(list_result, Err(CoreError::InvalidQuery { .. })),
+                "oversized search_query must return InvalidQuery, got {list_result:?}"
+            );
+            let page_result = index.list_entities_page(&filter);
+            assert!(
+                matches!(page_result, Err(CoreError::InvalidQuery { .. })),
+                "oversized page search_query must return InvalidQuery, got {page_result:?}"
+            );
+
+            // Defensive SQL builder guard must also short-circuit to `AND 0 = 1`.
+            let (list_sql, _) = build_list_entities_query(&filter, 50, 0);
+            let (count_sql, _) = build_count_entities_query(&filter);
+            assert!(
+                list_sql.contains("AND 0 = 1")
+                    && !list_sql.contains("LIKE")
+                    && !list_sql.contains("MATCH"),
+                "list SQL must short-circuit oversized search_query: {list_sql}"
+            );
+            assert!(
+                count_sql.contains("AND 0 = 1")
+                    && !count_sql.contains("LIKE")
+                    && !count_sql.contains("MATCH"),
+                "count SQL must short-circuit oversized search_query: {count_sql}"
+            );
+        }
+
+        // Exact boundary (1,024 bytes) remains valid.
+        let boundary_ok = index.list_entities(&EntityFilter {
+            search_query: Some("a".repeat(1_024)),
+            ..EntityFilter::default()
+        });
+        assert!(
+            boundary_ok.is_ok(),
+            "search_query at exact 1,024-byte boundary must succeed: {boundary_ok:?}"
+        );
+
+        let _ = fs::remove_dir_all(database_path.parent().expect("parent"));
+    }
 }

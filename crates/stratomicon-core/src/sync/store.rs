@@ -22,10 +22,12 @@ use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use stratomicon_library::nom_base::model::MAX_BLOCKS_PER_FILE;
 use stratomicon_library::{is_valid_sha256_hex, NomUtcTimestamp};
 
 use crate::error::CoreError;
 use crate::fs_util::{
+    hash_regular_file_bounded_revision, is_symlink_or_reparse_point,
     read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically,
     write_utf8_atomically,
 };
@@ -33,7 +35,7 @@ use crate::revision::{Revision, CONTENT_REVISION_PREFIX};
 use crate::runtime::{INTERNAL_METADATA_DIRECTORY, SYNC_SUBDIRECTORY};
 use crate::sync::conflict::{ConflictKind, SyncConflictReport, SyncStatusSnapshot};
 use crate::sync::error::SyncError;
-use crate::sync::remote::RemoteEtag;
+use crate::sync::remote::{validate_remote_path, RemoteEtag};
 
 /// Current JSON schema version written into `baseline.json` and `conflicts.json`.
 pub const SYNC_STORE_SCHEMA_VERSION: u64 = 1;
@@ -55,6 +57,9 @@ pub const MAX_SYNC_CONFLICT_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of unresolved conflicts retained per vault.
 pub const MAX_STORED_SYNC_CONFLICTS: usize = 4_096;
+
+/// Maximum number of affected `<block_id>` entries permitted in one persisted conflict record.
+pub const MAX_SYNC_CONFLICT_BLOCK_IDS: usize = MAX_BLOCKS_PER_FILE;
 
 /// Canonical filename for the baseline manifest under `.stratomicon/sync/`.
 const BASELINE_FILE_NAME: &str = "baseline.json";
@@ -85,6 +90,9 @@ pub struct PersistentBaselineEntry {
     pub relative_path: String,
     /// Most recently confirmed strong remote `ETag`.
     pub remote_etag: RemoteEtag,
+    /// Optional resolved remote path when a divergent move resolution kept this entry anchored at
+    /// `relative_path` because another entity still owned the remote path in `baseline.entries`.
+    pub resolved_remote_path: Option<String>,
     /// Canonical `sha256:<64-lowercase-hex>` digest of baseline bytes `B`.
     pub source_digest: Revision,
     /// Remote vault sync generation observed when this baseline entry was confirmed.
@@ -94,6 +102,13 @@ pub struct PersistentBaselineEntry {
 }
 
 impl PersistentBaselineEntry {
+    /// Returns the effective remote vault path tracked by this baseline entry (`resolved_remote_path`
+    /// when anchored, otherwise `base_path`).
+    #[must_use]
+    pub fn effective_remote_path<'a>(&'a self, base_path: &'a str) -> &'a str {
+        self.resolved_remote_path.as_deref().unwrap_or(base_path)
+    }
+
     /// Returns `true` when `etag` matches a previously superseded remote `ETag` (rollback signal).
     #[must_use]
     pub fn has_prior_etag(&self, etag: &RemoteEtag) -> bool {
@@ -429,6 +444,32 @@ impl SyncLocalStore {
         &self,
         conflicts: &BTreeMap<String, SyncConflictReport>,
     ) -> Result<Option<String>, SyncError> {
+        self.save_conflict_map_without_gc(conflicts)?;
+        match self.load_baseline_state() {
+            Ok(baseline_state) => {
+                self.gc_unreferenced_blobs(&baseline_state, conflicts)?;
+                Ok(None)
+            }
+            Err(ref error) if is_not_found_sync_error(error) => {
+                self.gc_unreferenced_blobs(&PersistentBaselineState::default(), conflicts)?;
+                Ok(None)
+            }
+            Err(error) => Ok(Some(format!(
+                "Skipped sync blob GC after saving conflicts.json because baseline.json failed to load: {error}"
+            ))),
+        }
+    }
+
+    /// Atomically persists `conflicts.json` without running blob GC (used when `baseline.json`
+    /// persistence and unified blob GC execute immediately afterward in the same lock scope).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when conflict count/size bounds are exceeded or writing fails.
+    pub(crate) fn save_conflict_map_without_gc(
+        &self,
+        conflicts: &BTreeMap<String, SyncConflictReport>,
+    ) -> Result<(), SyncError> {
         if conflicts.len() > MAX_STORED_SYNC_CONFLICTS {
             return Err(SyncError::StoreLimitExceeded {
                 limit: MAX_STORED_SYNC_CONFLICTS,
@@ -456,19 +497,7 @@ impl SyncLocalStore {
             false,
             CoreError::InvalidRelativeVaultPath,
         )?;
-        match self.load_baseline_state() {
-            Ok(baseline_state) => {
-                self.gc_unreferenced_blobs(&baseline_state, conflicts)?;
-                Ok(None)
-            }
-            Err(ref error) if is_not_found_sync_error(error) => {
-                self.gc_unreferenced_blobs(&PersistentBaselineState::default(), conflicts)?;
-                Ok(None)
-            }
-            Err(error) => Ok(Some(format!(
-                "Skipped sync blob GC after saving conflicts.json because baseline.json failed to load: {error}"
-            ))),
-        }
+        Ok(())
     }
 
     /// Persists optional lossless conflict side byte snapshots (`base`, `local`, `remote`) into
@@ -531,15 +560,39 @@ impl SyncLocalStore {
             });
         };
         let blob_path = self.blob_path(hex);
-        if path_exists_via_lstat(&blob_path)? {
-            let meta = fs::symlink_metadata(&blob_path)?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(SyncError::Io(IoError::new(
-                    ErrorKind::InvalidInput,
-                    "Sync baseline blob path must be a regular non-symlink file.",
-                )));
+        match fs::symlink_metadata(&blob_path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
+                    return Err(SyncError::Io(IoError::new(
+                        ErrorKind::InvalidInput,
+                        "Sync baseline blob path must be a regular non-symlink file.",
+                    )));
+                }
+                let expected_length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                if metadata.len() == expected_length {
+                    match hash_regular_file_bounded_revision(
+                        &blob_path,
+                        MAX_SYNC_BASELINE_BLOB_BYTES,
+                        |_, max| {
+                            CoreError::Io(IoError::new(
+                                ErrorKind::InvalidData,
+                                format!("sync blob exceeds limit of {max} bytes"),
+                            ))
+                        },
+                    ) {
+                        Ok(Some(existing_revision)) if existing_revision == revision => {
+                            return Ok(revision);
+                        }
+                        Ok(Some(_) | None) => {}
+                        Err(CoreError::Io(io_error))
+                            if io_error.kind() == ErrorKind::InvalidData => {}
+                        Err(CoreError::Io(io_error)) => return Err(SyncError::Io(io_error)),
+                        Err(error) => return Err(SyncError::Core(error)),
+                    }
+                }
             }
-            return Ok(revision);
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(SyncError::Io(error)),
         }
         write_bytes_atomically(
             &blob_path,
@@ -686,6 +739,12 @@ fn baseline_entry_to_json(entry: &PersistentBaselineEntry) -> JsonValue {
         "remote_etag".to_owned(),
         JsonValue::String(entry.remote_etag.as_str().to_owned()),
     );
+    if let Some(resolved_remote_path) = entry.resolved_remote_path.as_deref() {
+        object.insert(
+            "resolved_remote_path".to_owned(),
+            JsonValue::String(resolved_remote_path.to_owned()),
+        );
+    }
     object.insert(
         "source_digest".to_owned(),
         JsonValue::String(entry.source_digest.as_str().to_owned()),
@@ -807,6 +866,14 @@ fn baseline_entry_from_json(
     let entity_id = parse_optional_string(object.get("entity_id"))?;
     let entity_modified = parse_optional_timestamp(object.get("entity_modified"))?;
     let max_block_modified = parse_optional_timestamp(object.get("max_block_modified"))?;
+    let resolved_remote_path = match parse_optional_string(object.get("resolved_remote_path"))? {
+        Some(raw) => Some(
+            validate_remote_path(&raw).map_err(|_| SyncError::InvalidStoreData {
+                detail: format!("Baseline entry '{key}' has invalid resolved_remote_path."),
+            })?,
+        ),
+        None => None,
+    };
     let mut previous_remote_etags = Vec::new();
     if let Some(array) = object
         .get("previous_remote_etags")
@@ -826,6 +893,7 @@ fn baseline_entry_from_json(
         previous_remote_etags,
         relative_path,
         remote_etag,
+        resolved_remote_path,
         source_digest,
         sync_generation,
         synced_at,
@@ -996,6 +1064,13 @@ fn conflict_report_from_json(value: &JsonValue) -> Result<SyncConflictReport, Sy
     })?;
     let mut block_ids = Vec::new();
     if let Some(array) = object.get("block_ids").and_then(JsonValue::as_array) {
+        if array.len() > MAX_SYNC_CONFLICT_BLOCK_IDS {
+            return Err(SyncError::StoreLimitExceeded {
+                limit: MAX_SYNC_CONFLICT_BLOCK_IDS,
+                target: CONFLICTS_FILE_NAME.to_owned(),
+            });
+        }
+        block_ids.reserve(array.len());
         for item in array {
             if let Some(text) = item.as_str() {
                 block_ids.push(text.to_owned());
@@ -1092,7 +1167,7 @@ fn required_string_field(
 fn ensure_dir_not_symlinked(path: &Path) -> Result<(), SyncError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
                 return Err(SyncError::Io(IoError::new(
                     ErrorKind::InvalidInput,
                     "Sync metadata directory must be a non-symlink directory.",
@@ -1179,6 +1254,7 @@ mod tests {
             previous_remote_etags: Vec::new(),
             relative_path: "Note.nom".to_owned(),
             remote_etag: etag_v1.clone(),
+            resolved_remote_path: None,
             source_digest: rev_v1,
             sync_generation: 3,
             synced_at: utc("2026-06-01T10:00:00Z"),
@@ -1210,6 +1286,7 @@ mod tests {
             previous_remote_etags: Vec::new(),
             relative_path: "Note.nom".to_owned(),
             remote_etag: etag_v2,
+            resolved_remote_path: None,
             source_digest: rev_v2,
             sync_generation: 4,
             synced_at: utc("2026-06-01T11:00:00Z"),
@@ -1295,6 +1372,7 @@ mod tests {
                 previous_remote_etags: Vec::new(),
                 relative_path: "Doc.nom".to_owned(),
                 remote_etag: RemoteEtag::new("\"e1\"").expect("etag"),
+                resolved_remote_path: None,
                 source_digest: baseline_rev.clone(),
                 sync_generation: 1,
                 synced_at: utc("2026-06-01T10:00:00Z"),
@@ -1350,6 +1428,194 @@ mod tests {
                 .expect("check gc'd blob")
                 .is_none(),
             "unreferenced blob should be garbage-collected once companion manifest is absent"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn load_conflict_map_rejects_oversized_block_ids_array() {
+        let vault_root = unique_temp_vault("oversized-block-ids");
+        let store = SyncLocalStore::new(&vault_root);
+        store
+            .ensure_sync_directories()
+            .expect("create sync directories");
+
+        let oversized_count = stratomicon_library::nom_base::model::MAX_BLOCKS_PER_FILE + 1;
+        let block_ids_json: Vec<JsonValue> = (0..oversized_count)
+            .map(|index| JsonValue::String(format!("b{index:06}")))
+            .collect();
+        let mut entry = JsonMap::new();
+        entry.insert(
+            "conflict_id".to_owned(),
+            JsonValue::String("sc-0123456789abcdef".to_owned()),
+        );
+        entry.insert(
+            "detail".to_owned(),
+            JsonValue::String("Oversized block list.".to_owned()),
+        );
+        entry.insert(
+            "handler_id".to_owned(),
+            JsonValue::String("nom-sync-1.0.0".to_owned()),
+        );
+        entry.insert(
+            "kind".to_owned(),
+            JsonValue::String("block_content_conflict".to_owned()),
+        );
+        entry.insert(
+            "relative_path".to_owned(),
+            JsonValue::String("Note.nom".to_owned()),
+        );
+        entry.insert(
+            "detected_at".to_owned(),
+            JsonValue::String("2026-06-01T10:00:00Z".to_owned()),
+        );
+        entry.insert("block_ids".to_owned(), JsonValue::Array(block_ids_json));
+
+        let mut root = JsonMap::new();
+        root.insert(
+            "schema_version".to_owned(),
+            JsonValue::from(SYNC_STORE_SCHEMA_VERSION),
+        );
+        root.insert(
+            "conflicts".to_owned(),
+            JsonValue::Array(vec![JsonValue::Object(entry)]),
+        );
+        let serialized = serde_json::to_string(&JsonValue::Object(root)).expect("serialize json");
+        assert!(
+            serialized.len() < MAX_SYNC_CONFLICT_FILE_BYTES,
+            "fixture must fit inside MAX_SYNC_CONFLICT_FILE_BYTES"
+        );
+        fs::write(&store.conflicts_path, serialized).expect("write conflicts.json");
+
+        let loaded = store.load_conflict_map();
+        assert!(
+            matches!(loaded, Err(SyncError::StoreLimitExceeded { .. })),
+            "oversized block_ids array must fail with StoreLimitExceeded, got {loaded:?}"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn write_baseline_blob_repairs_corrupted_existing_blob_file() {
+        let vault_root = unique_temp_vault("repair-corrupt-blob");
+        let store = SyncLocalStore::new(&vault_root);
+        store
+            .ensure_sync_directories()
+            .expect("create sync directories");
+
+        let valid_bytes = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T10:00:00Z {\n}\n";
+        let expected_revision = Revision::from_bytes(valid_bytes);
+        let expected_hex =
+            extract_revision_hex(expected_revision.as_str()).expect("valid sha256 hex");
+        let blob_path = store.blob_path(expected_hex);
+
+        // Case 1: Existing blob file has wrong length (truncated/corrupted).
+        fs::write(&blob_path, b"corrupted").expect("seed truncated corrupt blob");
+        let written_revision = store
+            .write_baseline_blob(valid_bytes)
+            .expect("write_baseline_blob must heal truncated corrupt blob");
+        assert_eq!(written_revision, expected_revision);
+        assert_eq!(
+            store
+                .read_blob_by_revision(expected_revision.as_str())
+                .expect("read repaired blob")
+                .as_deref(),
+            Some(valid_bytes.as_slice()),
+            "truncated corrupt blob must be overwritten with verified bytes"
+        );
+
+        // Case 2: Existing blob file has identical byte length but bit-flipped content.
+        let same_len_corrupt = vec![b'X'; valid_bytes.len()];
+        fs::write(&blob_path, &same_len_corrupt).expect("seed same-length corrupt blob");
+        let healed_revision = store
+            .write_baseline_blob(valid_bytes)
+            .expect("write_baseline_blob must heal same-length corrupt blob");
+        assert_eq!(healed_revision, expected_revision);
+        assert_eq!(
+            store
+                .read_blob_by_revision(expected_revision.as_str())
+                .expect("read repaired same-length blob")
+                .as_deref(),
+            Some(valid_bytes.as_slice()),
+            "same-length corrupt blob must be overwritten with verified bytes"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_baseline_blob_rejects_symlink_at_blob_path() {
+        use std::os::unix::fs::symlink;
+
+        let vault_root = unique_temp_vault("blob-symlink");
+        let store = SyncLocalStore::new(&vault_root);
+        store
+            .ensure_sync_directories()
+            .expect("create sync directories");
+
+        let valid_bytes = b"valid-blob-payload";
+        let expected_revision = Revision::from_bytes(valid_bytes);
+        let expected_hex =
+            extract_revision_hex(expected_revision.as_str()).expect("valid sha256 hex");
+        let blob_path = store.blob_path(expected_hex);
+        let outside_target = vault_root.join("outside.txt");
+        fs::write(&outside_target, b"do-not-touch").expect("write outside target");
+        symlink(&outside_target, &blob_path).expect("create symlink at blob path");
+
+        let result = store.write_baseline_blob(valid_bytes);
+        assert!(
+            matches!(result, Err(SyncError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput),
+            "write_baseline_blob must reject symlink at blob path, got {result:?}"
+        );
+        assert_eq!(
+            fs::read(&outside_target).expect("read outside target"),
+            b"do-not-touch"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn baseline_resolved_remote_path_round_trips_and_rejects_traversal() {
+        let vault_root = unique_temp_vault("resolved-remote-path");
+        let store = SyncLocalStore::new(&vault_root);
+        let bytes = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T10:00:00Z {\n}\n";
+        let rev = store.write_baseline_blob(bytes).expect("write blob");
+
+        let mut state = PersistentBaselineState::default();
+        state.entries.insert(
+            "Notes/Origin.nom".to_owned(),
+            PersistentBaselineEntry {
+                byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                entity_id: Some("1aBcDeFgHi".to_owned()),
+                entity_modified: Some(utc("2026-06-01T10:00:00Z")),
+                max_block_modified: Some(utc("2026-06-01T10:00:00Z")),
+                previous_remote_etags: Vec::new(),
+                relative_path: "Notes/Origin.nom".to_owned(),
+                remote_etag: RemoteEtag::new("\"e2\"").expect("etag"),
+                resolved_remote_path: Some("Notes/RemoteDest.nom".to_owned()),
+                source_digest: rev,
+                sync_generation: 2,
+                synced_at: utc("2026-06-01T10:00:00Z"),
+            },
+        );
+        let _ = store
+            .save_baseline_state_reporting_gc_warning(&state)
+            .expect("save baseline with resolved_remote_path");
+        let reloaded = store.load_baseline_state().expect("reload baseline");
+        assert_eq!(reloaded, state);
+
+        // Corrupt resolved_remote_path with traversal must fail closed on reload.
+        let raw = fs::read_to_string(&store.baseline_path).expect("read raw baseline");
+        let tampered = raw.replace("Notes/RemoteDest.nom", "../escape.nom");
+        fs::write(&store.baseline_path, tampered).expect("write tampered baseline");
+        let err = store.load_baseline_state();
+        assert!(
+            matches!(err, Err(SyncError::InvalidStoreData { .. })),
+            "traversal resolved_remote_path must fail with InvalidStoreData, got {err:?}"
         );
 
         let _ = fs::remove_dir_all(&vault_root);

@@ -16,11 +16,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use stratomicon_library::{
-    is_valid_identifier, split_file_name_stem_extension, MAX_IDENTIFIER_BYTES,
-};
+use stratomicon_library::{is_valid_identifier, split_file_name_stem_extension};
 
-use crate::manifest::paths;
+use crate::manifest::paths::{self, MAX_EXTENSION_BODY_BYTES};
 use crate::manifest::types::{FileHandlerSpec, PluginManifest, PluginOrigin};
 
 /// Active plugin file-handler candidate matching a specific file extension.
@@ -71,12 +69,13 @@ pub(crate) struct HandlerMatchRef<'a> {
 }
 
 /// Converts a dot-prefixed or bare extension (such as `".PDF"` or `"pdf"`) into its canonical
-/// lowercase `config.nom` key (`"pdf"`), rejecting `.nom` and invalid identifiers.
+/// lowercase `config.nom` key (`"pdf"`), rejecting `.nom`, invalid identifiers, and extensions
+/// longer than `32` bytes (`STRAT-CONFIG-008`).
 #[must_use]
 pub fn extension_to_config_key(extension: &str) -> Option<String> {
     let trimmed = extension.trim();
     let stripped = trimmed.strip_prefix('.').unwrap_or(trimmed);
-    if stripped.is_empty() || stripped.len() > MAX_IDENTIFIER_BYTES {
+    if stripped.is_empty() || stripped.len() > MAX_EXTENSION_BODY_BYTES {
         return None;
     }
     let lowered = stripped.to_ascii_lowercase();
@@ -206,11 +205,15 @@ pub(crate) fn is_higher_precedence(
     compare_handler_precedence(candidate, current) == Ordering::Less
 }
 
-/// Normalizes an optional MIME type string by trimming whitespace and lowercasing ASCII.
+/// Normalizes an optional MIME type string by stripping optional RFC 9110 `; ...` parameters,
+/// trimming whitespace, and lowercasing ASCII.
 #[must_use]
 pub(crate) fn normalize_mime_type(mime_type: Option<&str>) -> Option<String> {
     mime_type
-        .map(|value| value.trim().to_ascii_lowercase())
+        .map(|value| {
+            let essence = value.split_once(';').map_or(value, |(head, _)| head);
+            essence.trim().to_ascii_lowercase()
+        })
         .filter(|value| !value.is_empty())
 }
 

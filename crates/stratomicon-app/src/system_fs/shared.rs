@@ -4,29 +4,37 @@
 //! Shared path validation, entry metadata normalization, bounded regular-file readers,
 //! non-symlink-following deletion, and capability projection primitives for `context.systemFs`.
 
+#[cfg(not(target_os = "android"))]
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeSet;
 #[cfg(not(target_os = "android"))]
 use std::ffi::OsStr;
 #[cfg(not(target_os = "android"))]
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
+#[cfg(not(target_os = "android"))]
+use std::hash::BuildHasher;
 #[cfg(not(target_os = "android"))]
 use std::io::{Error as IoError, ErrorKind, Read, Result as IoResult};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(all(unix, not(target_os = "android")))]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::path::Prefix;
 #[cfg(not(target_os = "android"))]
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "android"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::PluginPermission;
 #[cfg(not(target_os = "android"))]
 use stratomicon_library::{
     is_forbidden_control_or_bidi, mime_type_for_path, split_file_name_stem_extension,
-    system_time_to_unix_ms,
+    system_time_to_unix_ms, truncate_utf8,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -80,6 +88,10 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 #[cfg(not(target_os = "android"))]
 const MAX_CHILD_COUNT_SCAN: u64 = 1_000;
 
+/// Exclusive upper bound for numbered copy collision probes (`(copy)`, `(copy 2)`..`(copy 9999)`).
+#[cfg(not(target_os = "android"))]
+const MAX_COPY_COLLISION_ATTEMPTS: u32 = 10_000;
+
 /// Maximum UTF-8 byte length permitted for a single filename or folder segment.
 #[cfg(not(target_os = "android"))]
 const MAX_FILENAME_BYTES: usize = 255;
@@ -87,6 +99,98 @@ const MAX_FILENAME_BYTES: usize = 255;
 /// Maximum UTF-8 byte length permitted for an absolute OS filesystem path argument.
 #[cfg(not(target_os = "android"))]
 const MAX_SYSTEM_PATH_BYTES: usize = 4_096;
+
+/// Linux `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
+#[cfg(target_os = "linux")]
+const UNIX_ERRNO_ELOOP: i32 = 40;
+
+/// Linux `O_NOFOLLOW | O_DIRECTORY` flags for `arm`/`aarch64`.
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const UNIX_OPEN_NOFOLLOW_DIRECTORY: i32 = 0x8000 | 0x4000;
+
+/// Linux `O_NOFOLLOW | O_DIRECTORY` flags for `x86`/`x86_64`.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+const UNIX_OPEN_NOFOLLOW_DIRECTORY: i32 = 0x2_0000 | 0x1_0000;
+
+/// Fallback Unix directory open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(target_os = "android"),
+    not(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_DIRECTORY: i32 = 0;
+
+/// Linux `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
+
+/// Linux `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
+
+/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(target_os = "android"),
+    not(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
+
+/// Linux `O_NONBLOCK` flag preventing `open` from blocking on readerless FIFOs while following symlinks.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "x86_64"
+    )
+))]
+const UNIX_OPEN_NONBLOCK: i32 = 0x800;
+
+/// Fallback Unix non-blocking open flag when architecture-specific flag values are unknown.
+#[cfg(all(
+    unix,
+    not(target_os = "android"),
+    not(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))
+))]
+const UNIX_OPEN_NONBLOCK: i32 = 0;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Windows `FILE_FLAG_BACKUP_SEMANTICS` flag required to open a directory handle.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Normalized entry scheduled to be written into a `.zip` or `.tar.gz` archive.
 #[cfg(not(target_os = "android"))]
@@ -151,6 +255,16 @@ impl ConflictPolicy {
     }
 }
 
+/// Platform-specific identity token for a verified real directory (`(dev, ino)` on Unix).
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DirectoryIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
 /// Extension trait mapping `std::io::Result<T>` into sanitized desktop System-FS [`IpcError`] values.
 #[cfg(not(target_os = "android"))]
 pub(super) trait MapSystemFsIo<T> {
@@ -166,6 +280,71 @@ pub(super) trait MapSystemFsIo<T> {
 impl<T> MapSystemFsIo<T> for IoResult<T> {
     fn map_sysfs_io(self) -> Result<T, IpcError> {
         self.map_err(|error| map_io_error(&error))
+    }
+}
+
+/// Open handle to a verified non-symlink directory pinning its identity during child traversal.
+#[cfg(not(target_os = "android"))]
+pub(super) struct VerifiedDirectory {
+    #[cfg(any(unix, windows))]
+    handle: File,
+    identity: DirectoryIdentity,
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    proc_directory_path: Option<PathBuf>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl VerifiedDirectory {
+    /// Returns the safest child path for immediate I/O while this verified handle remains open.
+    #[must_use]
+    pub(super) fn child_io_path(&self, file_name: &OsStr) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(proc_directory) = self.proc_directory_path.as_deref() {
+            return proc_directory.join(file_name);
+        }
+        self.path.join(file_name)
+    }
+
+    /// Returns the logical filesystem path for a direct child entry of this directory.
+    #[must_use]
+    pub(super) fn child_logical_path(&self, file_name: &OsStr) -> PathBuf {
+        self.path.join(file_name)
+    }
+
+    /// Returns the verified directory identity captured when this handle was opened.
+    #[must_use]
+    pub(super) const fn identity(&self) -> DirectoryIdentity {
+        self.identity
+    }
+
+    /// Enumerates immediate entries of this verified directory via its pinned handle when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when directory enumeration fails.
+    pub(super) fn read_dir(&self) -> Result<fs::ReadDir, IpcError> {
+        #[cfg(target_os = "linux")]
+        if let Some(proc_directory) = self.proc_directory_path.as_deref() {
+            return fs::read_dir(proc_directory).map_sysfs_io();
+        }
+        fs::read_dir(&self.path).map_sysfs_io()
+    }
+
+    /// Re-verifies that the directory path still points to this exact non-symlink directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::SystemFsInvalidPath`] if the path was swapped to a symlink or another entry.
+    pub(super) fn verify_path_unchanged(&self) -> Result<(), IpcError> {
+        #[cfg(any(unix, windows))]
+        {
+            let handle_metadata = self.handle.metadata().map_sysfs_io()?;
+            if is_symlink_or_reparse_point(&handle_metadata) || !handle_metadata.is_dir() {
+                return Err(IpcError::SystemFsInvalidPath);
+            }
+        }
+        verify_directory_identity(&self.path, self.identity)
     }
 }
 
@@ -267,21 +446,34 @@ pub(super) fn build_system_fs_entry(
 }
 
 /// Allocates a non-colliding sibling copy name (`name (copy).ext`, `name (copy 2).ext`, ...) inside `target_dir`.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsConflict`] when all bounded copy-suffix candidates already exist.
 #[cfg(not(target_os = "android"))]
-#[must_use]
-pub(super) fn build_unique_collision_path(target_dir: &Path, file_name: &str) -> PathBuf {
+pub(super) fn build_unique_collision_path(
+    target_dir: &Path,
+    file_name: &str,
+) -> Result<PathBuf, IpcError> {
     let (stem, extension_with_dot) = split_file_name_stem_extension(file_name);
-    let first_candidate = target_dir.join(format!("{stem} (copy){extension_with_dot}"));
-    if !path_exists_no_follow(&first_candidate) {
-        return first_candidate;
-    }
-    for index in 2_u32..10_000_u32 {
-        let candidate = target_dir.join(format!("{stem} (copy {index}){extension_with_dot}"));
-        if !path_exists_no_follow(&candidate) {
-            return candidate;
+    let first_name = format_bounded_collision_name(stem, " (copy)", extension_with_dot);
+    if first_name.len() <= MAX_FILENAME_BYTES {
+        let first_candidate = target_dir.join(first_name);
+        if !path_exists_no_follow(&first_candidate) {
+            return Ok(first_candidate);
         }
     }
-    target_dir.join(format!("{stem} (copy overflow){extension_with_dot}"))
+    for index in 2_u32..MAX_COPY_COLLISION_ATTEMPTS {
+        let suffix = format!(" (copy {index})");
+        let candidate_name = format_bounded_collision_name(stem, &suffix, extension_with_dot);
+        if candidate_name.len() <= MAX_FILENAME_BYTES {
+            let candidate = target_dir.join(candidate_name);
+            if !path_exists_no_follow(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(IpcError::SystemFsConflict)
 }
 
 /// Returns [`IpcError::SystemFsJobCancelled`] when `cancel_flag` has been raised.
@@ -298,11 +490,69 @@ pub(super) fn check_not_cancelled(cancel_flag: &AtomicBool) -> Result<(), IpcErr
     }
 }
 
+/// Mixes OS-seeded `RandomState` entropy with process ID, timestamp, and `sequence` to generate
+/// an unpredictable 64-bit token for sibling temporary filenames.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(super) fn generate_temp_entropy_token(sequence: u64) -> u64 {
+    let process_id = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |duration| duration.as_nanos());
+    RandomState::new().hash_one((process_id, sequence, nanos))
+}
+
 /// Returns true when `path` represents a filesystem root (for example `/` or `C:\`).
 #[cfg(not(target_os = "android"))]
 #[must_use]
 pub(super) fn is_filesystem_root(path: &Path) -> bool {
     path.parent().is_none()
+}
+
+/// Returns true when a raw Windows path targets an NT device, named-pipe, or non-disk verbatim
+/// namespace (for example `\\.\pipe\...`, `\\?\pipe\...`, `\\?\GLOBALROOT\...`, `//?/pipe/...`,
+/// `\\?\UNC\?\...`, or forward-slash verbatim paths).
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(super) fn is_forbidden_windows_namespace_path(raw: &str) -> bool {
+    let starts_with_two_separators = matches!(raw.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]);
+    if !starts_with_two_separators {
+        return false;
+    }
+    let Some(after_prefix) = raw.get(2..) else {
+        return true;
+    };
+    let first_segment = after_prefix.split(['/', '\\']).next().unwrap_or("");
+    if first_segment.is_empty() || first_segment == "." {
+        return true;
+    }
+    if first_segment != "?" {
+        return false;
+    }
+    let Some(verbatim_tail) = raw.strip_prefix(r"\\?\") else {
+        return true;
+    };
+    if verbatim_tail.contains('/') {
+        return true;
+    }
+    if matches!(
+        verbatim_tail.as_bytes(),
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
+    ) {
+        return false;
+    }
+    if let Some(unc_tail) = verbatim_tail.strip_prefix(r"UNC\") {
+        let mut parts = unc_tail.split('\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        return server.is_empty()
+            || server == "."
+            || server == "?"
+            || share.is_empty()
+            || share == "."
+            || share == "?";
+    }
+    true
 }
 
 /// Returns true when a single filename segment is forbidden or reserved on Windows filesystems.
@@ -323,10 +573,24 @@ pub(super) fn is_forbidden_windows_segment(raw: &str) -> bool {
         || base.eq_ignore_ascii_case("PRN")
         || base.eq_ignore_ascii_case("AUX")
         || base.eq_ignore_ascii_case("NUL")
-        || base.as_bytes().split_last().is_some_and(|(&last, prefix)| {
-            prefix.len() == 3
-                && matches!(last, b'1'..=b'9')
-                && (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+        || base.eq_ignore_ascii_case("CONIN$")
+        || base.eq_ignore_ascii_case("CONOUT$")
+        || base.get(..3).is_some_and(|prefix| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    base.get(3..).unwrap_or_default(),
+                    "1" | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{00B9}"
+                        | "\u{00B2}"
+                        | "\u{00B3}"
+                )
         })
 }
 
@@ -348,20 +612,102 @@ pub(super) fn map_io_error(error: &IoError) -> IpcError {
     }
 }
 
-/// Opens a verified regular, non-symlink source file for bounded streaming reads.
+/// Opens a verified real, non-symlink directory without following symlinks or reparse points.
 ///
 /// # Errors
 ///
-/// Returns [`IpcError`] when the path is missing, a symlink, not a regular file, or unreadable.
+/// Returns [`IpcError`] when `directory_path` is missing, a symlink/reparse point, not a
+/// directory, swapped mid-open, or unreadable.
+#[cfg(not(target_os = "android"))]
+pub(super) fn open_verified_directory(
+    directory_path: &Path,
+) -> Result<VerifiedDirectory, IpcError> {
+    let link_metadata = fs::symlink_metadata(directory_path).map_sysfs_io()?;
+    if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.is_dir() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    if UNIX_OPEN_NOFOLLOW_DIRECTORY != 0 {
+        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_DIRECTORY);
+    }
+    #[cfg(windows)]
+    open_options
+        .custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS | WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+
+    let handle = match open_options.open(directory_path) {
+        Ok(file) => file,
+        Err(error) if is_symlink_open_error(&error) || error.kind() == ErrorKind::NotADirectory => {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        Err(error) => return Err(map_io_error(&error)),
+    };
+    let opened_metadata = handle.metadata().map_sysfs_io()?;
+    if is_symlink_or_reparse_point(&opened_metadata) || !opened_metadata.is_dir() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    #[cfg(unix)]
+    if link_metadata.dev() != opened_metadata.dev() || link_metadata.ino() != opened_metadata.ino()
+    {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+
+    #[cfg(unix)]
+    let identity = DirectoryIdentity {
+        device: opened_metadata.dev(),
+        inode: opened_metadata.ino(),
+    };
+    #[cfg(not(unix))]
+    let identity = DirectoryIdentity {};
+
+    #[cfg(target_os = "linux")]
+    let proc_directory_path = resolve_verified_proc_directory_path(&handle, identity);
+
+    Ok(VerifiedDirectory {
+        #[cfg(any(unix, windows))]
+        handle,
+        identity,
+        path: directory_path.to_path_buf(),
+        #[cfg(target_os = "linux")]
+        proc_directory_path,
+    })
+}
+
+/// Opens a verified regular, non-symlink source file for bounded streaming reads without
+/// following symlinks or blocking on special files.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when the path is missing, a symlink, not a regular file, swapped mid-open,
+/// or unreadable.
 #[cfg(not(target_os = "android"))]
 pub(super) fn open_verified_regular_file(source_path: &Path) -> Result<File, IpcError> {
     let link_metadata = fs::symlink_metadata(source_path).map_sysfs_io()?;
-    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+    if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.is_file() {
         return Err(IpcError::SystemFsInvalidPath);
     }
-    let input = File::open(source_path).map_sysfs_io()?;
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
+        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(windows)]
+    open_options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+
+    let input = match open_options.open(source_path) {
+        Ok(file) => file,
+        Err(error) if is_symlink_open_error(&error) => return Err(IpcError::SystemFsInvalidPath),
+        Err(error) => return Err(map_io_error(&error)),
+    };
     let opened_metadata = input.metadata().map_sysfs_io()?;
-    if !opened_metadata.is_file() {
+    if is_symlink_or_reparse_point(&opened_metadata) || !opened_metadata.is_file() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    #[cfg(unix)]
+    if link_metadata.dev() != opened_metadata.dev() || link_metadata.ino() != opened_metadata.ino()
+    {
         return Err(IpcError::SystemFsInvalidPath);
     }
     Ok(input)
@@ -410,7 +756,13 @@ pub(super) fn read_bounded_follow_symlinks(path: &Path, max_bytes: usize) -> Opt
     if metadata.len() > max_bytes_u64 {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    if UNIX_OPEN_NONBLOCK != 0 {
+        open_options.custom_flags(UNIX_OPEN_NONBLOCK);
+    }
+    let file = open_options.open(path).ok()?;
     let opened_metadata = file.metadata().ok()?;
     if !opened_metadata.is_file() || opened_metadata.len() > max_bytes_u64 {
         return None;
@@ -465,7 +817,8 @@ pub(super) fn validate_single_segment(raw: &str) -> Result<&str, IpcError> {
     Ok(raw)
 }
 
-/// Validates an absolute OS filesystem path rejecting NUL bytes, BiDi/control chars, and `..` traversal.
+/// Validates and normalizes an absolute OS filesystem path rejecting NUL bytes, BiDi/control chars,
+/// `.`/`..` segments, Windows NT device/pipe namespaces, and trailing non-root separators.
 ///
 /// # Errors
 ///
@@ -476,6 +829,8 @@ pub(super) fn validate_system_path(raw: &str) -> Result<PathBuf, IpcError> {
         || raw.len() > MAX_SYSTEM_PATH_BYTES
         || raw.contains('\0')
         || raw.chars().any(is_forbidden_control_or_bidi)
+        || has_forbidden_raw_dot_segment(raw)
+        || (cfg!(windows) && is_forbidden_windows_namespace_path(raw))
     {
         return Err(IpcError::SystemFsInvalidPath);
     }
@@ -483,17 +838,45 @@ pub(super) fn validate_system_path(raw: &str) -> Result<PathBuf, IpcError> {
     if !path.is_absolute() {
         return Err(IpcError::SystemFsInvalidPath);
     }
+    let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::ParentDir => return Err(IpcError::SystemFsInvalidPath),
-            #[cfg(windows)]
-            Component::Prefix(prefix) if matches!(prefix.kind(), Prefix::DeviceNS(_)) => {
+            Component::ParentDir | Component::CurDir => return Err(IpcError::SystemFsInvalidPath),
+            Component::Normal(segment) if segment == "." || segment == ".." => {
                 return Err(IpcError::SystemFsInvalidPath);
             }
-            _ => {}
+            #[cfg(windows)]
+            Component::Prefix(prefix) if is_forbidden_windows_prefix(prefix.kind()) => {
+                return Err(IpcError::SystemFsInvalidPath);
+            }
+            valid => normalized.push(valid),
         }
     }
-    Ok(path.to_path_buf())
+    Ok(normalized)
+}
+
+/// Verifies that `path` still refers to a non-symlink directory matching `expected` identity.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsInvalidPath`] when `path` was replaced by a symlink, non-directory,
+/// or different directory inode.
+#[cfg(not(target_os = "android"))]
+pub(super) fn verify_directory_identity(
+    path: &Path,
+    expected: DirectoryIdentity,
+) -> Result<(), IpcError> {
+    let link_metadata = fs::symlink_metadata(path).map_sysfs_io()?;
+    if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.is_dir() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    #[cfg(unix)]
+    if link_metadata.dev() != expected.device || link_metadata.ino() != expected.inode {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    #[cfg(not(unix))]
+    let _ = expected;
+    Ok(())
 }
 
 /// Counts immediate children of `directory`, bounded by [`MAX_CHILD_COUNT_SCAN`].
@@ -542,6 +925,41 @@ fn file_names_equal(left: &OsStr, right: &OsStr) -> bool {
     left == right
 }
 
+/// Builds a copy-collision filename bounded to [`MAX_FILENAME_BYTES`] along valid UTF-8 boundaries.
+#[cfg(not(target_os = "android"))]
+fn format_bounded_collision_name(stem: &str, suffix: &str, extension_with_dot: &str) -> String {
+    let max_extension_bytes = MAX_FILENAME_BYTES.saturating_sub(suffix.len());
+    let bounded_extension = if extension_with_dot.len() > max_extension_bytes {
+        let truncated =
+            truncate_utf8(extension_with_dot, max_extension_bytes).trim_end_matches(['.', ' ']);
+        if truncated == "." {
+            ""
+        } else {
+            truncated
+        }
+    } else {
+        extension_with_dot
+    };
+    let stem_budget = MAX_FILENAME_BYTES.saturating_sub(suffix.len() + bounded_extension.len());
+    let bounded_stem = if stem.len() > stem_budget {
+        truncate_utf8(stem, stem_budget).trim_end_matches(['.', ' '])
+    } else {
+        stem
+    };
+    let effective_suffix = if bounded_stem.is_empty() {
+        suffix.trim_start()
+    } else {
+        suffix
+    };
+    let mut candidate = String::with_capacity(
+        bounded_stem.len() + effective_suffix.len() + bounded_extension.len(),
+    );
+    candidate.push_str(bounded_stem);
+    candidate.push_str(effective_suffix);
+    candidate.push_str(bounded_extension);
+    candidate
+}
+
 /// Formats Unix rwx permission triplets (`rwxr-xr-x`).
 #[cfg(all(unix, not(target_os = "android")))]
 fn format_unix_permissions_text(metadata: &Metadata) -> String {
@@ -562,6 +980,18 @@ fn format_unix_permissions_text(metadata: &Metadata) -> String {
         text.push(if (mode & mask) != 0 { glyph } else { '-' });
     }
     text
+}
+
+/// Returns true when `raw` contains any literal `.` or `..` path segment.
+#[cfg(not(target_os = "android"))]
+fn has_forbidden_raw_dot_segment(raw: &str) -> bool {
+    if cfg!(windows) {
+        raw.split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..")
+    } else {
+        raw.split('/')
+            .any(|segment| segment == "." || segment == "..")
+    }
 }
 
 /// Returns true when a regular file has any POSIX execute bit set.
@@ -586,4 +1016,59 @@ fn is_entry_hidden(name: &str, metadata: &Metadata) -> bool {
 #[cfg(all(not(windows), not(target_os = "android")))]
 fn is_entry_hidden(name: &str, _metadata: &Metadata) -> bool {
     name.starts_with('.')
+}
+
+/// Returns true when a parsed Windows path prefix targets a device or non-disk verbatim namespace.
+#[cfg(windows)]
+fn is_forbidden_windows_prefix(kind: Prefix<'_>) -> bool {
+    match kind {
+        Prefix::DeviceNS(_) | Prefix::Verbatim(_) => true,
+        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
+            server.is_empty() || server == "?" || server == "."
+        }
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+    }
+}
+
+/// Returns true when `error` indicates `open` rejected a symbolic link via `O_NOFOLLOW`.
+#[cfg(not(target_os = "android"))]
+fn is_symlink_open_error(error: &IoError) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        error.raw_os_error() == Some(UNIX_ERRNO_ELOOP)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+#[cfg(not(target_os = "android"))]
+fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Resolves `/proc/self/fd/<descriptor>` for an open directory handle when procfs matches `expected`.
+#[cfg(target_os = "linux")]
+fn resolve_verified_proc_directory_path(
+    handle: &File,
+    expected: DirectoryIdentity,
+) -> Option<PathBuf> {
+    let candidate = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    let metadata = fs::metadata(&candidate).ok()?;
+    if metadata.is_dir() && metadata.dev() == expected.device && metadata.ino() == expected.inode {
+        Some(candidate)
+    } else {
+        None
+    }
 }

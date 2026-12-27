@@ -9,14 +9,18 @@ use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto, VaultQueryDto};
 
 use crate::error::ServerError;
 use crate::security;
 use crate::state::{run_blocking, ServerState};
 
-use super::middleware::{self, BoundedJson, BoundedOptionalJson, RelativePathBody};
+use super::middleware::{
+    self, BoundedJson, BoundedOptionalJson, EmptyJsonObject, RelativePathBody,
+};
 
 /// Request wrapper for `POST /api/entities/create`.
 #[derive(Deserialize)]
@@ -97,6 +101,37 @@ struct PluginRenameFolderBody {
     plugin_id: String,
 }
 
+/// Request wrapper for `POST /api/query` accepting either `{ "query": VaultQueryDto }`
+/// (frontend transport convention) or a direct flattened [`VaultQueryDto`].
+///
+/// Any payload containing a `"query"` key decodes strictly as the wrapped envelope and fails
+/// closed with HTTP `400` if paired with sibling keys.
+#[derive(Default)]
+struct QueryVaultBody(VaultQueryDto);
+
+impl<'de> Deserialize<'de> for QueryVaultBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut map = JsonMap::deserialize(deserializer)?;
+        if let Some(inner) = map.remove("query") {
+            if !map.is_empty() {
+                return Err(DeError::custom(
+                    "wrapped query envelope must not contain sibling keys",
+                ));
+            }
+            if inner.is_null() {
+                return Ok(Self(VaultQueryDto::default()));
+            }
+            let parsed = VaultQueryDto::deserialize(inner).map_err(DeError::custom)?;
+            return Ok(Self(parsed));
+        }
+        let parsed = VaultQueryDto::deserialize(JsonValue::Object(map)).map_err(DeError::custom)?;
+        Ok(Self(parsed))
+    }
+}
+
 /// Request wrapper for `POST /api/folders/rename`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,23 +140,12 @@ struct RenameFolderBody {
     old_relative_path: String,
 }
 
-/// Request wrapper for `POST /api/query` accepting either `{ "query": VaultQueryDto }`
-/// (frontend transport convention) or a direct flattened [`VaultQueryDto`].
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct QueryVaultBody {
-    #[serde(default)]
-    query: Option<VaultQueryDto>,
-    #[serde(flatten)]
-    direct: VaultQueryDto,
-}
-
 /// Request wrapper for `POST /api/index/repair`.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RepairIndexBody {
     #[serde(default)]
-    force_rebuild: bool,
+    force_rebuild: Option<bool>,
 }
 
 /// Request wrapper for `POST /api/entities/save`.
@@ -397,16 +421,18 @@ async fn handle_plugin_rename_folder(
 /// Handles `POST /api/query`, executing a declarative, schema-aware vault query over the read pool.
 async fn handle_query_vault(
     State(state): State<ServerState>,
-    BoundedOptionalJson(payload): BoundedOptionalJson<QueryVaultBody>,
+    BoundedOptionalJson(QueryVaultBody(query)): BoundedOptionalJson<QueryVaultBody>,
 ) -> Result<Response, ServerError> {
-    let query = payload.query.unwrap_or(payload.direct);
     let result = run_blocking(move || Ok(state.core().query_vault(query)?)).await?;
     middleware::log_debug("index", "Handled POST /api/query.");
     Ok(Json(result).into_response())
 }
 
 /// Handles `POST /api/index/rebuild`.
-async fn handle_rebuild_index(State(state): State<ServerState>) -> Result<Response, ServerError> {
+async fn handle_rebuild_index(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Result<Response, ServerError> {
     let index_stats = run_blocking(move || Ok(state.core().rebuild_index()?)).await?;
     middleware::log_debug("index", "Handled POST /api/index/rebuild.");
     Ok(Json(index_stats).into_response())
@@ -417,8 +443,8 @@ async fn handle_repair_index(
     State(state): State<ServerState>,
     BoundedOptionalJson(payload): BoundedOptionalJson<RepairIndexBody>,
 ) -> Result<Response, ServerError> {
-    let report =
-        run_blocking(move || Ok(state.core().repair_index(payload.force_rebuild)?)).await?;
+    let force_rebuild = payload.force_rebuild.unwrap_or(false);
+    let report = run_blocking(move || Ok(state.core().repair_index(force_rebuild)?)).await?;
     middleware::log_debug("index", "Handled POST /api/index/repair.");
     Ok(Json(report).into_response())
 }

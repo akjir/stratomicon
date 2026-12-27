@@ -21,12 +21,12 @@ use crate::dto::WindowStateDto;
 use crate::ipc::{AppState, IpcError};
 use crate::platform_os::{self, FilePickerOptionsDto, PlatformCapabilitiesDto};
 #[cfg(not(target_os = "android"))]
-use crate::window_state::{LiveWindowSample, WindowStartupState};
+use crate::window_state::{LiveWindowSample, WindowStartupState, WindowStateTracker};
 
 /// Applies the configured `app.window_frame` decoration state to the main desktop window.
 pub(crate) fn apply_configured_window_frame(app_handle: &AppHandle, state: &AppState) {
-    let frame_mode = configured_window_frame_mode(state);
-    apply_window_frame_mode(app_handle, frame_mode);
+    let _ = configured_window_frame_mode(state);
+    apply_window_frame_mode(app_handle, state.cached_window_frame_mode());
 }
 
 /// Applies a resolved desktop window frame mode (`"custom"` or `"native"`) to the main window.
@@ -43,23 +43,30 @@ pub(crate) fn apply_window_frame_mode(app_handle: &AppHandle, frame_mode: &str) 
     }
 }
 
-/// Reads the canonical desktop window frame mode directly from `section "app"` without cloning
-/// config and updates the lock-free atomic cache on [`AppState`].
+/// Reads the canonical desktop window frame mode directly from `section "app"` under the
+/// [`stratomicon_core::CoreApi`] lock and updates the lock-free atomic cache on [`AppState`]
+/// before releasing the lock so concurrent config updates linearize cleanly.
 pub(crate) fn configured_window_frame_mode(state: &AppState) -> &'static str {
     #[cfg(not(target_os = "android"))]
     {
         let app_scope = ConfigScope::Module("app".to_owned());
-        let mode = match state
-            .core()
-            .get_config_option(&app_scope, "window_frame")
-            .ok()
-            .flatten()
-        {
-            Some(ConfigValue::String(raw)) if raw.trim().eq_ignore_ascii_case("native") => "native",
-            _ => "custom",
-        };
-        state.set_cached_window_frame_mode(mode);
-        mode
+        match state.core().lock_core() {
+            Ok(core) => {
+                let mode = match core
+                    .get_config_option(&app_scope, "window_frame")
+                    .ok()
+                    .flatten()
+                {
+                    Some(ConfigValue::String(raw)) if raw.trim().eq_ignore_ascii_case("native") => {
+                        "native"
+                    }
+                    _ => "custom",
+                };
+                state.set_cached_window_frame_mode(mode);
+                mode
+            }
+            Err(_) => state.cached_window_frame_mode(),
+        }
     }
     #[cfg(target_os = "android")]
     {
@@ -259,10 +266,10 @@ pub(crate) fn window_minimize(window: WebviewWindow, state: State<'_, AppState>)
         if !pre_sample.is_maximized && !pre_sample.is_minimized {
             let _ = tracker.record_explicit_sample(pre_sample);
         }
-        let _ = window.minimize();
-        if tracker
-            .record_explicit_mode(WindowStartupState::Minimized)
-            .is_some()
+        if window.minimize().is_ok()
+            && tracker
+                .record_explicit_mode(WindowStartupState::Minimized)
+                .is_some()
         {
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = tracker.flush_now();
@@ -300,29 +307,32 @@ pub(crate) fn window_toggle_maximize(
     {
         let tracker = state.window_state();
         let was_maximized = window.is_maximized().unwrap_or(false);
-        if was_maximized {
-            let _ = window.unmaximize();
+        let toggle_succeeded = if was_maximized {
+            window.unmaximize().is_ok()
         } else {
             let pre_sample = sample_webview_window(&window);
             if !pre_sample.is_minimized {
                 let _ = tracker.record_explicit_sample(pre_sample);
             }
-            let _ = window.maximize();
-        }
-        let next_maximized = !was_maximized;
-        let next_mode = if next_maximized {
-            WindowStartupState::Maximized
-        } else {
-            WindowStartupState::Normal
+            window.maximize().is_ok()
         };
-        let _ = tracker.take_maximized_change(next_maximized);
-        if tracker.record_explicit_mode(next_mode).is_some() {
+        let dto = build_window_state(&window, state.inner());
+        if reconcile_toggle_maximize_tracker(
+            &tracker,
+            was_maximized,
+            toggle_succeeded,
+            dto.maximized,
+        ) {
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = tracker.flush_now();
             });
         }
+        dto
     }
-    build_window_state(&window, state.inner())
+    #[cfg(target_os = "android")]
+    {
+        build_window_state(&window, state.inner())
+    }
 }
 
 /// Handles the `write_clipboard_text` IPC command writing bounded UTF-8 text to the native OS clipboard.
@@ -412,21 +422,27 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
     }
 }
 
-/// Samples live outer position, inner size, minimized, and maximized state from a desktop `WebviewWindow`.
+/// Synchronizes `tracker` after a maximize/unmaximize toggle using the actual observed
+/// `dto.maximized` returned to the caller and the OS call success flag.
+///
+/// Returns `true` when the persisted startup mode changed and should be flushed to disk.
 #[cfg(not(target_os = "android"))]
-fn sample_webview_window(window: &WebviewWindow) -> LiveWindowSample {
-    LiveWindowSample {
-        inner_size: window
-            .inner_size()
-            .ok()
-            .map(|size| (size.width, size.height)),
-        is_maximized: window.is_maximized().unwrap_or(false),
-        is_minimized: window.is_minimized().unwrap_or(false),
-        outer_position: window
-            .outer_position()
-            .ok()
-            .map(|position| (position.x, position.y)),
+fn reconcile_toggle_maximize_tracker(
+    tracker: &WindowStateTracker,
+    was_maximized: bool,
+    toggle_succeeded: bool,
+    observed_maximized: bool,
+) -> bool {
+    let _ = tracker.take_maximized_change(observed_maximized);
+    if !toggle_succeeded {
+        return false;
     }
+    let next_mode = if was_maximized {
+        WindowStartupState::Normal
+    } else {
+        WindowStartupState::Maximized
+    };
+    tracker.record_explicit_mode(next_mode).is_some()
 }
 
 /// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard writes without logging content.
@@ -476,6 +492,23 @@ fn record_external_open_log(core: &CoreBridge, event: &str, outcome: &Result<(),
         );
         fields.insert("outcome".to_owned(), outcome_code.to_owned());
     });
+}
+
+/// Samples live outer position, inner size, minimized, and maximized state from a desktop `WebviewWindow`.
+#[cfg(not(target_os = "android"))]
+fn sample_webview_window(window: &WebviewWindow) -> LiveWindowSample {
+    LiveWindowSample {
+        inner_size: window
+            .inner_size()
+            .ok()
+            .map(|size| (size.width, size.height)),
+        is_maximized: window.is_maximized().unwrap_or(false),
+        is_minimized: window.is_minimized().unwrap_or(false),
+        outer_position: window
+            .outer_position()
+            .ok()
+            .map(|position| (position.x, position.y)),
+    }
 }
 
 #[cfg(test)]
@@ -659,5 +692,39 @@ mod tests {
         let held_again = state.core().lock_core().expect("re-lock CoreApi mutex");
         assert_eq!(state.cached_window_frame_mode(), "custom");
         drop(held_again);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn async_maximize_toggle_must_not_suppress_compositor_state_changed_event() {
+        let tracker = WindowStateTracker::new();
+        tracker.seed_initial_normal_bounds(Some((100, 100)), Some((1280, 800)), false);
+
+        // Async Linux X11/Wayland: maximize() queued Ok(()), immediate dto.maximized is still false.
+        assert!(
+            reconcile_toggle_maximize_tracker(&tracker, false, true, false),
+            "successful maximize toggle must mark startup mode dirty"
+        );
+        // Compositor finishes maximizing and fires WindowEvent::Resized with is_maximized = true.
+        assert!(
+            tracker.take_maximized_change(true),
+            "Resized handler must emit window-state-changed when toggle returned stale maximized=false"
+        );
+
+        // Synchronous platform: unmaximize() succeeds and dto.maximized immediately becomes false.
+        assert!(
+            reconcile_toggle_maximize_tracker(&tracker, true, true, false),
+            "successful unmaximize toggle must mark startup mode dirty"
+        );
+        assert!(
+            !tracker.take_maximized_change(false),
+            "duplicate Resized with already-returned maximized=false must stay deduplicated"
+        );
+
+        // OS failure: maximize() fails -> must NOT persist unapplied Maximized startup mode.
+        assert!(
+            !reconcile_toggle_maximize_tracker(&tracker, false, false, false),
+            "failed OS maximize toggle must not persist unapplied startup mode"
+        );
     }
 }

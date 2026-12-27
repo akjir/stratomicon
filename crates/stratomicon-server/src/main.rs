@@ -15,6 +15,7 @@ use stratomicon_server::config::{
     parse_loopback_bind_address, usage_text, CliParseOutcome, ServerConfig, TransportMode,
 };
 use stratomicon_server::error::ServerError;
+use stratomicon_server::security::read_vault_shared_seed_starter_vault;
 use stratomicon_server::{run_http_server, run_stdio_server, ServerState};
 
 /// Runs the standalone Stratomicon HTTP/MCP server process, exiting non-zero on startup failure.
@@ -24,6 +25,14 @@ async fn main() {
         eprintln!("[error][transport] {error}");
         process::exit(1);
     }
+}
+
+/// Converts a configured startup vault path into UTF-8, failing closed on non-UTF-8 OS paths.
+fn require_utf8_vault_path(vault_path: &Path) -> Result<&str, ServerError> {
+    vault_path.to_str().ok_or(ServerError::BadRequest {
+        code: "invalid_config_path",
+        message: "Configured vault path must be valid UTF-8.",
+    })
 }
 
 /// Resolves the bundled Core plugins directory from explicit config, binary sibling, or workspace fallback.
@@ -79,6 +88,13 @@ fn resolve_effective_seed_flag(config: &ServerConfig, state: &ServerState) -> bo
     if config.explicit_seed_flag {
         return config.seed_vault_if_empty;
     }
+    if config.config_path.is_none() {
+        if let Some(vault_path) = config.vault_path.as_deref() {
+            if let Some(vault_shared_seed) = read_vault_shared_seed_starter_vault(vault_path) {
+                return vault_shared_seed;
+            }
+        }
+    }
     let Ok(scope) = ConfigScope::module("core") else {
         return config.seed_vault_if_empty;
     };
@@ -121,10 +137,14 @@ async fn try_run() -> Result<(), ServerError> {
         }
     }
 
+    let startup_vault_path = config
+        .vault_path
+        .as_deref()
+        .map(require_utf8_vault_path)
+        .transpose()?;
     let seed_if_empty = resolve_effective_seed_flag(&config, &state);
-    if let Some(vault_path) = config.vault_path.as_deref() {
-        let vault_path_text = vault_path.to_string_lossy();
-        let snapshot = state.open_vault(Some(&vault_path_text), seed_if_empty)?;
+    if let Some(vault_path_text) = startup_vault_path {
+        let snapshot = state.open_vault(Some(vault_path_text), seed_if_empty)?;
         eprintln!(
             "[info][core] Opened vault ({} entities, {} files).",
             snapshot.stats.entity_count,
@@ -168,5 +188,129 @@ mod tests {
         let resolved =
             resolve_effective_bind_address(&config, &state).expect("resolve bind address");
         assert_eq!(resolved.to_string(), "127.0.0.1:4567");
+    }
+
+    #[test]
+    fn resolve_effective_seed_flag_honors_vault_shared_config_and_ignores_vault_device_tier() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static SEED_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = SEED_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let vault_shared_dir = env::temp_dir().join(format!(
+            "stratomicon-main-seed-shared-{}-{nanos}-{sequence}",
+            process::id()
+        ));
+        let meta_dir = vault_shared_dir.join(".stratomicon");
+        fs::create_dir_all(&meta_dir).expect("create .stratomicon");
+        fs::write(
+            meta_dir.join("config.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_shared\n\n",
+                "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
+                "        seed_starter_vault false\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write vault_shared config.nom");
+
+        let config = ServerConfig::parse_args_and_env(
+            [
+                "stratomicon-server",
+                "--vault",
+                vault_shared_dir.to_str().expect("utf8 path"),
+            ],
+            |_| None,
+        )
+        .expect("parse args");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        assert!(
+            !resolve_effective_seed_flag(&config, &state),
+            "tier vault_shared core.seed_starter_vault false must suppress seeding before open_vault"
+        );
+
+        // Explicit CLI/env override still wins over vault_shared config.nom.
+        let explicit_true = ServerConfig::parse_args_and_env(
+            [
+                "stratomicon-server",
+                "--vault",
+                vault_shared_dir.to_str().expect("utf8 path"),
+            ],
+            |name| (name == "STRATOMICON_SEED_VAULT").then(|| "true".to_owned()),
+        )
+        .expect("parse args with env");
+        assert!(
+            resolve_effective_seed_flag(&explicit_true, &state),
+            "explicit STRATOMICON_SEED_VAULT=true must override vault_shared config.nom"
+        );
+
+        // A tier device config planted inside <vault>/.stratomicon/config.nom without --config
+        // must be ignored per STRAT-CONFIG-003.
+        let vault_device_dir = env::temp_dir().join(format!(
+            "stratomicon-main-seed-device-{}-{nanos}-{sequence}",
+            process::id()
+        ));
+        let device_meta = vault_device_dir.join(".stratomicon");
+        fs::create_dir_all(&device_meta).expect("create device .stratomicon");
+        fs::write(
+            device_meta.join("config.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
+                "        seed_starter_vault false\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write untrusted tier device config.nom");
+
+        let untrusted_config = ServerConfig::parse_args_and_env(
+            [
+                "stratomicon-server",
+                "--vault",
+                vault_device_dir.to_str().expect("utf8 path"),
+            ],
+            |_| None,
+        )
+        .expect("parse untrusted vault args");
+        assert!(
+            resolve_effective_seed_flag(&untrusted_config, &state),
+            "untrusted tier device config inside vault must be ignored when --config is omitted"
+        );
+
+        let _ = fs::remove_dir_all(&vault_shared_dir);
+        let _ = fs::remove_dir_all(&vault_device_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_utf8_vault_path_rejects_non_utf8_os_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8_path =
+            PathBuf::from(OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF]));
+        let outcome = require_utf8_vault_path(&non_utf8_path);
+        assert!(
+            matches!(
+                outcome,
+                Err(ServerError::BadRequest {
+                    code: "invalid_config_path",
+                    ..
+                })
+            ),
+            "non-UTF-8 startup vault path must fail closed: {outcome:?}"
+        );
     }
 }

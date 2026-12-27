@@ -21,7 +21,8 @@ use std::thread;
 
 use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CreateEntityRequest, EntityDetail,
-    EntityFilter, FieldNode, IndexHealthStatus, MutationSource, OpenedVaultFile, Revision,
+    EntityFilter, FieldNode, IndexHealthStatus, IndexRepairAction, MutationSource, OpenedVaultFile,
+    Revision,
 };
 
 fn text_block(block_id: &str, body: &str) -> BlockNode {
@@ -797,6 +798,92 @@ fn structural_move_and_delete_under_contention_keep_disk_and_index_intact_until_
         IndexHealthStatus::Current
     );
     assert_no_orphaned_tmp_files(&vault_dir);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn move_entity_refreshes_externally_edited_content_in_sqlite_and_rejects_entity_id_mismatch() {
+    let vault_dir = common::unique_temp_vault("move-entity-refresh-and-id");
+    let vault_str = vault_dir.to_str().expect("utf8 path").to_owned();
+    let mut core = common::core_with_app_plugins();
+    let _ = core.open_vault(&vault_str, false).expect("open vault");
+
+    let created = core
+        .create_entity(&sample_document_request(
+            "notes/a.nom",
+            vec![text_block("b1OrG1", "OriginalTokenV1")],
+        ))
+        .expect("create a.nom");
+    let entity_id = created.file.entity.id.clone();
+
+    // Externally overwrite notes/a.nom with updated content while preserving entity ID.
+    let external_v2 = format!(
+        "NOM 1.0.0\n\ndocument {entity_id} 2026-12-06T01:00:00Z {{\n    doc_spec 0.1.0\n\n    text b1OrG1 2026-12-06T01:00:00Z {{\n        body \"UpdatedTokenV2\"\n    }}\n}}\n"
+    );
+    fs::write(vault_dir.join("notes/a.nom"), &external_v2).expect("write external v2");
+
+    let moved = core
+        .move_entity(&entity_id, "notes/b.nom", None)
+        .expect("move externally edited entity");
+    assert!(moved.raw_nom.contains("UpdatedTokenV2"));
+    assert_eq!(moved.relative_path, "notes/b.nom");
+
+    // SQLite FTS5 must immediately reflect UpdatedTokenV2 and drop stale OriginalTokenV1.
+    let v2_hits = core
+        .list_entities(&EntityFilter {
+            search_query: Some("UpdatedTokenV2".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("search UpdatedTokenV2");
+    assert_eq!(
+        v2_hits.len(),
+        1,
+        "SQLite must index updated content during move_entity"
+    );
+    assert_eq!(v2_hits[0].relative_path, "notes/b.nom");
+    let v1_hits = core
+        .list_entities(&EntityFilter {
+            search_query: Some("OriginalTokenV1".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("search OriginalTokenV1");
+    assert!(
+        v1_hits.is_empty(),
+        "stale pre-edit FTS tokens must be replaced on move_entity"
+    );
+    assert_eq!(
+        core.get_index_health().expect("health").status,
+        IndexHealthStatus::Current
+    );
+    assert_eq!(
+        core.repair_index(false).expect("repair").action,
+        IndexRepairAction::None
+    );
+
+    // Close and reopen vault -> UpdatedTokenV2 must remain searchable after incremental sync.
+    let _ = core.close_vault();
+    let _ = core.open_vault(&vault_str, false).expect("reopen vault");
+    let after_reopen = core
+        .list_entities(&EntityFilter {
+            search_query: Some("UpdatedTokenV2".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("search after reopen");
+    assert_eq!(after_reopen.len(), 1);
+    assert_eq!(after_reopen[0].id, entity_id);
+
+    // Externally replacing the file's entity ID must make move_entity fail with EntityIdMismatch.
+    let hijacked_raw =
+        "NOM 1.0.0\n\ndocument 9hIjAcK002 2026-12-06T02:00:00Z {\n    doc_spec 0.1.0\n}\n";
+    fs::write(vault_dir.join("notes/b.nom"), hijacked_raw).expect("overwrite with foreign id");
+    let mismatch = core.move_entity(&entity_id, "notes/c.nom", None);
+    assert!(
+        matches!(mismatch, Err(CoreError::EntityIdMismatch)),
+        "move_entity must reject mismatched on-disk entity ID, got {mismatch:?}"
+    );
+    assert!(vault_dir.join("notes/b.nom").is_file());
+    assert!(!vault_dir.join("notes/c.nom").exists());
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

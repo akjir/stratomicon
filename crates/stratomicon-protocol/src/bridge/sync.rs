@@ -144,6 +144,7 @@ impl CoreBridge {
         let engine = SyncEngine::new();
         let mut access = BridgeSyncAccess {
             bridge: self,
+            poisoned: false,
             vault_epoch: prepared.vault_epoch(),
         };
         match engine.sync_once_with_access(&mut access, prepared.remote()) {
@@ -154,11 +155,14 @@ impl CoreBridge {
                 Ok(SyncCycleSummaryDto::from(summary))
             }
             Err(sync_error) => {
+                if access.poisoned {
+                    return Err(CoreBridgeError::StateUnavailable);
+                }
                 let core_error = SyncError::into_core_error(sync_error);
-                let _ = self.mutate_core("trigger_sync.fail", |api| {
+                self.mutate_core("trigger_sync.fail", |api| {
                     api.commit_sync_run_failure(&prepared, &core_error);
                     Ok(())
-                });
+                })?;
                 Err(CoreBridgeError::Core(core_error))
             }
         }
@@ -169,6 +173,7 @@ impl CoreBridge {
 /// while keeping `Mutex<CoreApi>` unlocked across all `WebDAV` network I/O and local file reads.
 struct BridgeSyncAccess<'a> {
     bridge: &'a CoreBridge,
+    poisoned: bool,
     vault_epoch: u64,
 }
 
@@ -188,7 +193,10 @@ impl SyncCoreAccess for BridgeSyncAccess<'_> {
         match bridge_result {
             Ok(()) => outcome.unwrap_or_else(|| Err(SyncError::Core(CoreError::StaleVaultEpoch))),
             Err(CoreBridgeError::Core(core_error)) => Err(SyncError::Core(core_error)),
-            Err(CoreBridgeError::StateUnavailable) => Err(SyncError::Core(CoreError::VaultNotOpen)),
+            Err(CoreBridgeError::StateUnavailable) => {
+                self.poisoned = true;
+                Err(SyncError::Core(CoreError::VaultNotOpen))
+            }
         }
     }
 }

@@ -14,16 +14,21 @@ use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    read_regular_file_bounded_bytes, strip_path_prefix_with_case, write_utf8_atomically,
+    ensure_dir_not_symlinked, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
+    strip_path_prefix_with_case, write_utf8_atomically,
 };
 
 use super::codec::{looks_like_nom_base_file, StoredConfigFile};
 use super::legacy_codec::parse_config_nom as parse_legacy_config_nom;
+use super::mutate::VaultLocalPluginPolicyRevocation;
 use super::types::{
     ConfigDocument, ConfigScope, ConfigSnapshot, ConfigTier, ConfigValue, StoredPluginPolicy,
     StoredVaultRecord, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES,
 };
-use super::validation::{is_valid_option_key_for_directive, scope_to_directive};
+use super::validation::{
+    is_valid_option_key_for_directive, scope_to_directive, validate_config_bounds,
+    validate_config_scopes,
+};
 
 /// Lock-free atomic snapshot of `server.mcp_enabled` shared with transport bridges so MCP
 /// endpoints can enforce the toggle without acquiring the [`crate::CoreApi`] mutex.
@@ -59,6 +64,7 @@ pub(crate) struct ConfigStore {
     vault_local_id: Option<String>,
     vault_local_path: Option<PathBuf>,
     vault_local_stored: Option<StoredConfigFile>,
+    vault_shared_stored: Option<StoredConfigFile>,
 }
 
 impl ConfigStore {
@@ -67,7 +73,7 @@ impl ConfigStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         let stored = StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
-        let document = compute_effective_document(&stored, None);
+        let document = compute_effective_document(&stored, None, None);
         let mcp_enabled = document
             .get_module_bool("server", "mcp_enabled")
             .unwrap_or(true);
@@ -79,6 +85,7 @@ impl ConfigStore {
             vault_local_id: None,
             vault_local_path: None,
             vault_local_stored: None,
+            vault_shared_stored: None,
         }
     }
 
@@ -96,6 +103,9 @@ impl ConfigStore {
         self.vault_local_stored = None;
 
         let warning = match self.vault_local_path.as_deref() {
+            Some(disk_path) if ensure_vault_local_parent_dirs_safe(disk_path).is_err() => {
+                Some("vault_local_read_failed")
+            }
             Some(disk_path) => match read_config_bytes(disk_path) {
                 Ok(bytes) => {
                     match StoredConfigFile::parse_strict_bytes_for_vault_local(&bytes, vault_id) {
@@ -113,17 +123,19 @@ impl ConfigStore {
         };
         self.set_effective_document(compute_effective_document(
             &self.stored,
+            self.vault_shared_stored.as_ref(),
             self.vault_local_stored.as_ref(),
         ));
         warning
     }
 
-    /// Detaches any active per-vault `vault_local` config overlay without modifying files on disk.
+    /// Detaches any active per-vault `vault_local` and `vault_shared` config overlays without modifying files on disk.
     pub(crate) fn detach_vault_local(&mut self) {
         self.vault_local_id = None;
         self.vault_local_path = None;
         self.vault_local_stored = None;
-        self.set_effective_document(compute_effective_document(&self.stored, None));
+        self.vault_shared_stored = None;
+        self.set_effective_document(compute_effective_document(&self.stored, None, None));
     }
 
     /// Returns the attached per-vault `vault_local` vault identifier when present.
@@ -164,46 +176,39 @@ impl ConfigStore {
         self.commit_stored_quiet(candidate)
     }
 
-    /// Attaches a default `config.nom` path only when no explicit path has been configured yet.
+    /// Loads an optional vault `<vault>/.stratomicon/config.nom` strictly as read-only
+    /// `tier vault_shared` when no explicit device config path has been configured (`STRAT-CONFIG-003`).
     ///
-    /// Never promotes an existing non-`device` file (such as a synced `tier vault_shared`
-    /// `<vault>/.stratomicon/config.nom`) to `tier device` privileges or overwrites it.
+    /// Never attaches `config_path`, never creates or migrates files inside the vault, and never
+    /// grants `tier device` or `tier vault_local` privileges to untrusted/synced vault files.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when path validation, reading, or parsing fails.
+    /// Returns [`CoreError`] when path validation fails or reading fails with a hard path/I/O error.
     pub(crate) fn attach_default_if_unset(&mut self, path: &Path) -> Result<(), CoreError> {
         if self.config_path.is_some() {
             return Ok(());
         }
         validate_config_file_path(path)?;
-        let loaded = match read_config_bytes(path) {
+        self.vault_shared_stored = None;
+        match read_config_bytes(path) {
             Ok(bytes) => {
                 if looks_like_nom_base_file(&bytes) {
-                    let parsed = StoredConfigFile::parse_strict_bytes(&bytes, None)?;
-                    if parsed.tier != ConfigTier::Device {
-                        return Ok(());
+                    if let Ok(parsed) =
+                        StoredConfigFile::parse_strict_bytes(&bytes, Some(ConfigTier::VaultShared))
+                    {
+                        self.vault_shared_stored = Some(parsed);
                     }
-                    parsed
-                } else {
-                    load_or_migrate_config_bytes(path, bytes)?
                 }
             }
-            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                let initial =
-                    StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
-                let canonical = initial.to_canonical_nom()?;
-                write_config_atomically(path, &canonical)?;
-                initial
-            }
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
-        };
+        }
         self.set_effective_document(compute_effective_document(
-            &loaded,
+            &self.stored,
+            self.vault_shared_stored.as_ref(),
             self.vault_local_stored.as_ref(),
         ));
-        self.stored = loaded;
-        self.config_path = Some(path.to_path_buf());
         Ok(())
     }
 
@@ -235,6 +240,7 @@ impl ConfigStore {
 
         self.set_effective_document(compute_effective_document(
             &loaded,
+            self.vault_shared_stored.as_ref(),
             self.vault_local_stored.as_ref(),
         ));
         self.stored = loaded;
@@ -303,7 +309,10 @@ impl ConfigStore {
         let Some(mut candidate) = self.vault_local_stored.clone() else {
             return Ok(self.snapshot());
         };
-        let _ = candidate.remove_option(scope, key, NomUtcTimestamp::now())?;
+        let removed = candidate.remove_option(scope, key, NomUtcTimestamp::now())?;
+        if !removed && self.vault_local_stored.as_ref() == Some(&candidate) {
+            return Ok(self.snapshot());
+        }
         self.commit_vault_local(candidate)?;
         Ok(self.snapshot())
     }
@@ -374,7 +383,10 @@ impl ConfigStore {
         key: &str,
     ) -> Result<ConfigSnapshot, CoreError> {
         let mut candidate = self.stored.clone();
-        let _ = candidate.remove_option(scope, key, NomUtcTimestamp::now())?;
+        let removed = candidate.remove_option(scope, key, NomUtcTimestamp::now())?;
+        if !removed && candidate == self.stored {
+            return Ok(self.snapshot());
+        }
         self.commit_stored(candidate)
     }
 
@@ -463,7 +475,8 @@ impl ConfigStore {
         self.commit_stored_quiet(candidate)
     }
 
-    /// Persists the structured `plugins` section atomically without cloning a [`ConfigSnapshot`].
+    /// Persists the structured `plugins` section atomically without cloning a [`ConfigSnapshot`],
+    /// optionally revoking a conflicting grant from the active `vault_local` overlay first.
     ///
     /// # Errors
     ///
@@ -473,14 +486,26 @@ impl ConfigStore {
         allow_external: bool,
         wasm_enabled: bool,
         policies: &BTreeMap<String, StoredPluginPolicy>,
+        vault_local_revocation: Option<VaultLocalPluginPolicyRevocation<'_>>,
     ) -> Result<(), CoreError> {
+        let now = NomUtcTimestamp::now();
         let mut candidate = self.stored.clone();
-        candidate.set_plugin_policies(
-            allow_external,
-            wasm_enabled,
-            policies,
-            NomUtcTimestamp::now(),
-        )?;
+        candidate.set_plugin_policies(allow_external, wasm_enabled, policies, now)?;
+        validate_config_bounds(&candidate.file_node)?;
+        let _ = candidate.to_canonical_nom()?;
+
+        if let (Some(revocation), Some(local_existing)) =
+            (vault_local_revocation, self.vault_local_stored.as_ref())
+        {
+            let mut local_candidate = local_existing.clone();
+            if local_candidate.revoke_vault_local_plugin_policy(revocation, now)? {
+                if !local_candidate.file_node.entity.blocks.is_empty() {
+                    validate_config_bounds(&local_candidate.file_node)?;
+                    let _ = local_candidate.to_canonical_nom()?;
+                }
+                self.commit_vault_local(local_candidate)?;
+            }
+        }
         self.commit_stored_quiet(candidate)
     }
 
@@ -566,12 +591,15 @@ impl ConfigStore {
 
     /// Serializes, persists atomically, and updates in-memory state, returning canonical `NOM 1.0.0` text.
     fn commit_stored_inner(&mut self, candidate: StoredConfigFile) -> Result<String, CoreError> {
+        validate_config_bounds(&candidate.file_node)?;
+        validate_config_scopes(&candidate.file_node.entity.blocks, false)?;
         let raw_nom = candidate.to_canonical_nom()?;
         if let Some(path) = self.config_path.as_deref() {
             write_config_atomically(path, &raw_nom)?;
         }
         self.set_effective_document(compute_effective_document(
             &candidate,
+            self.vault_shared_stored.as_ref(),
             self.vault_local_stored.as_ref(),
         ));
         self.stored = candidate;
@@ -580,19 +608,32 @@ impl ConfigStore {
 
     /// Persists `candidate` atomically to the active vault's `vault_local` `config.nom` (pruning when empty).
     fn commit_vault_local(&mut self, candidate: StoredConfigFile) -> Result<(), CoreError> {
+        if let Some(path) = self.vault_local_path.as_deref() {
+            ensure_vault_local_parent_dirs_safe(path)?;
+        }
         if candidate.file_node.entity.blocks.is_empty() {
             if let Some(path) = self.vault_local_path.as_deref() {
                 delete_regular_config_file(path)?;
             }
             self.vault_local_stored = None;
-            self.set_effective_document(compute_effective_document(&self.stored, None));
+            self.set_effective_document(compute_effective_document(
+                &self.stored,
+                self.vault_shared_stored.as_ref(),
+                None,
+            ));
             return Ok(());
         }
+        validate_config_bounds(&candidate.file_node)?;
+        validate_config_scopes(&candidate.file_node.entity.blocks, false)?;
         let raw_nom = candidate.to_canonical_nom()?;
         if let Some(path) = self.vault_local_path.as_deref() {
             write_config_atomically(path, &raw_nom)?;
         }
-        self.set_effective_document(compute_effective_document(&self.stored, Some(&candidate)));
+        self.set_effective_document(compute_effective_document(
+            &self.stored,
+            self.vault_shared_stored.as_ref(),
+            Some(&candidate),
+        ));
         self.vault_local_stored = Some(candidate);
         Ok(())
     }
@@ -619,12 +660,16 @@ impl Default for ConfigStore {
     }
 }
 
-/// Computes the effective resolved [`ConfigDocument`] by overlaying `vault_local` over `device`.
+/// Computes the effective resolved [`ConfigDocument`] by overlaying `vault_shared` and `vault_local` over `device`.
 fn compute_effective_document(
     device: &StoredConfigFile,
+    vault_shared: Option<&StoredConfigFile>,
     vault_local: Option<&StoredConfigFile>,
 ) -> ConfigDocument {
     let mut document = device.to_effective_document();
+    if let Some(shared_override) = vault_shared {
+        shared_override.apply_overlay_to_document(&mut document);
+    }
     if let Some(local_override) = vault_local {
         local_override.apply_overlay_to_document(&mut document);
     }
@@ -633,16 +678,38 @@ fn compute_effective_document(
 
 /// Safely deletes a single non-symlink regular `config.nom` file when present.
 pub(crate) fn delete_regular_config_file(path: &Path) -> Result<bool, CoreError> {
+    ensure_vault_local_parent_dirs_safe(path)?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(CoreError::Io(error)),
     };
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+    if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
         return Err(CoreError::InvalidVaultPathSegment);
     }
     fs::remove_file(path)?;
     Ok(true)
+}
+
+/// Verifies that the immediate `<vault_id>` parent directory (and enclosing `vaults` directory,
+/// when present) of a `vault_local` `config.nom` path are real non-symlink directories.
+fn ensure_vault_local_parent_dirs_safe(path: &Path) -> Result<(), CoreError> {
+    let Some(local_dir) = path.parent() else {
+        return Ok(());
+    };
+    if let Some(vaults_dir) = local_dir
+        .parent()
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("vaults"))
+    {
+        ensure_dir_not_symlinked(
+            vaults_dir,
+            "Vault local storage root must be a non-symlink directory.",
+        )?;
+    }
+    ensure_dir_not_symlinked(
+        local_dir,
+        "Vault local storage directory must be a non-symlink directory.",
+    )
 }
 
 /// Parses existing `STRAT-CONFIG 0.8.0` bytes or migrates legacy pre-1.0 bytes atomically on disk.
@@ -659,6 +726,7 @@ fn load_or_migrate_config_bytes(
     let migrated =
         StoredConfigFile::from_legacy_document(&legacy_document, NomUtcTimestamp::now())?;
     let canonical = migrated.to_canonical_nom()?;
+    let _ = StoredConfigFile::parse_strict_raw(&canonical, Some(ConfigTier::Device))?;
     write_config_atomically(path, &canonical)?;
     Ok(migrated)
 }
@@ -708,6 +776,7 @@ fn write_config_atomically(path: &Path, content: &str) -> Result<(), CoreError> 
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::sync::atomic::AtomicU64;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -965,7 +1034,7 @@ mod tests {
             },
         );
         store
-            .set_plugin_policies_quiet(true, false, &policies)
+            .set_plugin_policies_quiet(true, false, &policies, None)
             .expect("quiet policy update must succeed");
         assert_eq!(
             store
@@ -1101,7 +1170,7 @@ mod tests {
             },
         );
         store
-            .set_plugin_policies_quiet(false, true, &device_policies)
+            .set_plugin_policies_quiet(false, true, &device_policies, None)
             .expect("persist device policies");
 
         // vault_local sets allow_external = true and disables ext-b without mentioning pdf or ext-a.
@@ -1338,5 +1407,757 @@ mod tests {
                     .as_path()
             )
         );
+    }
+
+    #[test]
+    fn attach_default_if_unset_never_elevates_forged_tier_device_or_legacy_vault_config() {
+        let temp_dir = unique_temp_dir("config-no-self-elevation");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+
+        let forged_path = temp_dir.join("forged.nom");
+        let forged_raw = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "        allow_external true\n",
+            "    }\n\n",
+            "    server 4tY8vB 2026-12-06T12:00:00Z {\n",
+            "        allow_remote_vault_switch true\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(&forged_path, forged_raw).expect("write forged device config");
+        let mut store = ConfigStore::new();
+        store
+            .attach_default_if_unset(&forged_path)
+            .expect("attach_default_if_unset must ignore forged tier device safely");
+        assert!(store.config_path().is_none());
+        assert_eq!(
+            store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(false)
+        );
+        assert_eq!(
+            store
+                .document()
+                .get_module_bool("server", "allow_remote_vault_switch"),
+            Some(false)
+        );
+        assert_eq!(
+            fs::read_to_string(&forged_path).expect("forged file stays untouched"),
+            forged_raw
+        );
+
+        let legacy_path = temp_dir.join("legacy.nom");
+        let legacy_raw =
+            "config {\n    section \"plugins\" {\n        option \"allow_external\" true\n    }\n}\n";
+        fs::write(&legacy_path, legacy_raw).expect("write legacy config");
+        let mut legacy_store = ConfigStore::new();
+        legacy_store
+            .attach_default_if_unset(&legacy_path)
+            .expect("attach_default_if_unset must not migrate legacy vault file to tier device");
+        assert!(legacy_store.config_path().is_none());
+        assert_eq!(
+            legacy_store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(false)
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_path).expect("legacy file stays untouched"),
+            legacy_raw
+        );
+
+        let absent_path = temp_dir.join("absent.nom");
+        let mut absent_store = ConfigStore::new();
+        absent_store
+            .attach_default_if_unset(&absent_path)
+            .expect("absent vault config must succeed without creating tier device file");
+        assert!(absent_store.config_path().is_none());
+        assert!(!absent_path.exists());
+
+        let shared_path = temp_dir.join("vault-shared.nom");
+        let shared_raw = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier vault_shared\n\n",
+            "    editor 2aB3cD 2026-12-06T12:00:00Z {\n",
+            "        tab_width 2\n",
+            "    }\n\n",
+            "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "        allow_external true\n",
+            "    }\n\n",
+            "    sync 5eF6gH 2026-12-06T12:00:00Z {\n",
+            "        tombstone_retention_days 90\n",
+            "        webdav_enabled true\n",
+            "        webdav_password \"leaked\"\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(&shared_path, shared_raw).expect("write vault_shared config");
+        let mut shared_store = ConfigStore::new();
+        shared_store
+            .attach_default_if_unset(&shared_path)
+            .expect("valid vault_shared overlay must attach read-only");
+        assert!(shared_store.config_path().is_none());
+        assert_eq!(
+            shared_store
+                .document()
+                .get_module_i64("editor", "tab_width"),
+            Some(2)
+        );
+        assert_eq!(
+            shared_store
+                .document()
+                .get_module_i64("sync", "tombstone_retention_days"),
+            Some(90)
+        );
+        assert_eq!(
+            shared_store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(false)
+        );
+        assert_eq!(
+            shared_store
+                .document()
+                .get_module_bool("sync", "webdav_enabled"),
+            Some(false)
+        );
+        assert_eq!(
+            shared_store
+                .document()
+                .get_module_str("sync", "webdav_password"),
+            None
+        );
+        shared_store.detach_vault_local();
+        assert_eq!(
+            shared_store
+                .document()
+                .get_module_i64("editor", "tab_width"),
+            Some(4),
+            "detaching vault must clear vault_shared overlay back to device defaults"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_path = temp_dir.join("vault-symlink.nom");
+            symlink(&shared_path, &symlink_path).expect("create symlink");
+            let mut link_store = ConfigStore::new();
+            assert!(matches!(
+                link_store.attach_default_if_unset(&symlink_path),
+                Err(CoreError::InvalidVaultPathSegment)
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn set_option_must_override_duplicate_sibling_fields_and_update_mcp_gate() {
+        let temp_dir = unique_temp_dir("dup-sibling-field");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+        let raw_with_dup = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    server 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "        mcp_enabled true\n",
+            "        mcp_enabled true\n",
+            "    }\n",
+            "}\n",
+        );
+
+        let mut raw_store = ConfigStore::new();
+        assert!(
+            raw_store.save_raw_nom(raw_with_dup).is_err(),
+            "save_raw_nom must reject duplicate sibling field names in Core blocks"
+        );
+
+        fs::write(&config_path, raw_with_dup).expect("write hand-edited duplicate sibling fields");
+        let mut store = ConfigStore::new();
+        let gate = store.mcp_enabled_gate();
+        let _ = store
+            .configure_path(&config_path)
+            .expect("read-only disk load succeeds");
+        assert!(gate.is_enabled());
+
+        let server_scope = ConfigScope::module("server").expect("server");
+        let snapshot = store
+            .set_option(&server_scope, "mcp_enabled", ConfigValue::Bool(false))
+            .expect("set_option returns Ok");
+        assert_eq!(
+            snapshot.document.get_module_bool("server", "mcp_enabled"),
+            Some(false)
+        );
+        assert!(!gate.is_enabled());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn remove_option_after_duplicate_scope_consolidation_must_not_persist_unloadable_config() {
+        let temp_dir = unique_temp_dir("dup-scope-brick");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+
+        let mut raw = String::from(
+            "NOM 1.0.0\n\nconfig 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n    config_spec 0.8.0\n    tier device\n\n    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+        );
+        for index in 0..80 {
+            let _ = writeln!(raw, "        k_{index:03} {index}");
+        }
+        raw.push_str("    }\n\n    sample_config 8pQr2m 2026-12-06T12:05:00Z {\n");
+        for index in 80..160 {
+            let _ = writeln!(raw, "        k_{index:03} {index}");
+        }
+        raw.push_str("    }\n}\n");
+        fs::write(&config_path, &raw).expect("write valid duplicate-scope config");
+
+        let mut store = ConfigStore::new();
+        let _ = store
+            .configure_path(&config_path)
+            .expect("initial load succeeds");
+        let scope = ConfigScope::plugin("sample").expect("sample");
+
+        assert!(
+            matches!(
+                store.remove_option(&scope, "k_000"),
+                Err(CoreError::ConfigMaxOptionsExceeded { max_options: 128 })
+            ),
+            "remove_option must reject consolidating >128 statements"
+        );
+        assert!(
+            matches!(
+                store.set_option(&scope, "k_000", ConfigValue::StringList(Vec::new())),
+                Err(CoreError::ConfigMaxOptionsExceeded { max_options: 128 })
+            ),
+            "empty-list set_option must reject consolidating >128 statements"
+        );
+        let mut reloaded = ConfigStore::new();
+        assert!(
+            reloaded.configure_path(&config_path).is_ok(),
+            "persisted config.nom must never be bricked"
+        );
+
+        let file_handling_path = temp_dir.join("file-handling-dup.nom");
+        let mut file_handling_raw = String::from(
+            "NOM 1.0.0\n\nconfig 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n    config_spec 0.8.0\n    tier device\n\n    file-handling 3xN9rT 2026-12-06T12:00:00Z {\n",
+        );
+        for index in 0..70 {
+            let _ = write!(
+                file_handling_raw,
+                "        handler e{index:03} {{\n            action external\n        }}\n"
+            );
+        }
+        file_handling_raw.push_str("    }\n\n    file-handling 8pQr2m 2026-12-06T12:05:00Z {\n");
+        for index in 70..140 {
+            let _ = write!(
+                file_handling_raw,
+                "        handler e{index:03} {{\n            action external\n        }}\n"
+            );
+        }
+        file_handling_raw.push_str("    }\n}\n");
+        fs::write(&file_handling_path, &file_handling_raw)
+            .expect("write duplicate file-handling config");
+        let mut file_handling_store = ConfigStore::new();
+        let _ = file_handling_store
+            .configure_path(&file_handling_path)
+            .expect("initial file-handling load succeeds");
+        assert!(
+            matches!(
+                file_handling_store.set_file_handler("e000", None),
+                Err(CoreError::ConfigMaxOptionsExceeded { max_options: 128 })
+            ),
+            "set_file_handler removal must reject consolidating >128 sub-blocks"
+        );
+        let mut file_handling_reloaded = ConfigStore::new();
+        assert!(
+            file_handling_reloaded
+                .configure_path(&file_handling_path)
+                .is_ok(),
+            "persisted file-handling config.nom must remain loadable"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn host_permission_narrowing_must_succeed_when_vault_local_has_duplicate_approved_permissions_fields(
+    ) {
+        let temp_dir = unique_temp_dir("dup-approved-perms-revoke");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let device_path = temp_dir.join("device.nom");
+        let local_path = temp_dir.join("vault-local.nom");
+        let vault_id = "2vAuLtId01";
+        let sha = "a".repeat(64);
+
+        let mut store = ConfigStore::new();
+        let _ = store
+            .configure_path(&device_path)
+            .expect("init device config");
+        let local_raw = format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3xN9rT 2026-12-06T12:00:00Z {{\n",
+                "        plugin ext {{\n",
+                "            approved_permissions os:launch\n",
+                "            approved_permissions system_fs:read\n",
+                "            permissions_sha256 \"{sha}\"\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id,
+            sha = sha
+        );
+        fs::write(&local_path, local_raw).expect("write vault_local");
+        assert!(store
+            .attach_vault_local(vault_id, Some(local_path.clone()))
+            .is_none());
+
+        let mut device_policies = BTreeMap::new();
+        device_policies.insert(
+            "ext".to_owned(),
+            StoredPluginPolicy {
+                approved_permissions: vec!["system_fs:read".to_owned()],
+                approved_permissions_present: true,
+                permissions_sha256: Some(sha),
+                ..StoredPluginPolicy::default()
+            },
+        );
+
+        store
+            .set_plugin_policies_quiet(
+                true,
+                true,
+                &device_policies,
+                Some(VaultLocalPluginPolicyRevocation::HostPermissions { plugin_id: "ext" }),
+            )
+            .expect("host permission narrowing must succeed without leaving zero-arg fields");
+
+        assert!(
+            !local_path.exists(),
+            "dropping malformed duplicate approval group should prune empty vault_local"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn set_vault_registry_and_legacy_migration_must_enforce_max_known_vaults_and_valid_paths() {
+        let temp_dir = unique_temp_dir("legacy-66-vaults");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+
+        let mut legacy = String::from("config {\n    section \"vaults\" {\n");
+        for index in 0..66 {
+            let _ = writeln!(
+                legacy,
+                "        option \"v{index:02}\" \"/tmp/vault-{index}\""
+            );
+        }
+        legacy.push_str("    }\n}\n");
+        fs::write(&config_path, &legacy).expect("write legacy config with 66 vaults");
+
+        let mut store = ConfigStore::new();
+        let migrated = store.configure_path(&config_path);
+        if let Ok(snapshot) = migrated {
+            assert!(
+                store.save_raw_nom(&snapshot.raw_nom).is_ok(),
+                "migrated 66-vault config.nom must round-trip through save_raw_nom"
+            );
+            assert_eq!(store.stored().read_vault_entries().1.len(), 64);
+        }
+
+        let now = NomUtcTimestamp::parse_strict("2026-12-06T12:00:00Z").expect("timestamp");
+        let mut stored = StoredConfigFile::new_minimal(ConfigTier::Device, now);
+        let invalid_id = vec![StoredVaultRecord {
+            id: "not-base62-id".to_owned(),
+            path: "/tmp/valid".to_owned(),
+        }];
+        assert!(
+            stored.set_vault_registry(&invalid_id, None, now).is_err(),
+            "set_vault_registry must reject invalid vault id"
+        );
+
+        let invalid_path = vec![StoredVaultRecord {
+            id: "2vAuLtId01".to_owned(),
+            path: "/tmp/../escape".to_owned(),
+        }];
+        assert!(
+            stored.set_vault_registry(&invalid_path, None, now).is_err(),
+            "set_vault_registry must reject traversal path"
+        );
+
+        let empty_path = vec![StoredVaultRecord {
+            id: "2vAuLtId01".to_owned(),
+            path: "   ".to_owned(),
+        }];
+        assert!(
+            stored.set_vault_registry(&empty_path, None, now).is_err(),
+            "set_vault_registry must reject empty path"
+        );
+
+        assert!(
+            stored
+                .set_vault_registry(&[], Some("not-valid-active-id"), now)
+                .is_err(),
+            "set_vault_registry must reject invalid active_id"
+        );
+
+        let duplicate_ids = vec![
+            StoredVaultRecord {
+                id: "2vAuLtId01".to_owned(),
+                path: "/tmp/vault-a".to_owned(),
+            },
+            StoredVaultRecord {
+                id: "2vAuLtId01".to_owned(),
+                path: "/tmp/vault-b".to_owned(),
+            },
+        ];
+        assert!(
+            stored
+                .set_vault_registry(&duplicate_ids, None, now)
+                .is_err(),
+            "set_vault_registry must reject duplicate vault ids"
+        );
+
+        let too_many: Vec<StoredVaultRecord> = (0..65)
+            .map(|index| StoredVaultRecord {
+                id: format!("2vAuLt{index:04}"),
+                path: format!("/tmp/vault-{index:02}"),
+            })
+            .collect();
+        assert!(matches!(
+            stored.set_vault_registry(&too_many, None, now),
+            Err(CoreError::VaultLimitExceeded { max_vaults: 64 })
+        ));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn set_option_on_vaults_active_id_must_not_produce_unsaveable_raw_config() {
+        let mut store = ConfigStore::new();
+        let vaults_scope = ConfigScope::module("vaults").expect("vaults scope");
+
+        assert!(matches!(
+            store.set_option(
+                &vaults_scope,
+                "active_id",
+                ConfigValue::String("2vAuLtId01".to_owned()),
+            ),
+            Err(CoreError::ConfigInvalidKey)
+        ));
+        assert!(matches!(
+            store.set_option(
+                &vaults_scope,
+                "vault_ids",
+                ConfigValue::StringList(vec!["2vAuLtId01".to_owned()]),
+            ),
+            Err(CoreError::ConfigInvalidKey)
+        ));
+    }
+
+    #[test]
+    fn sort_block_members_canonical_must_preserve_relative_order_of_equal_field_names() {
+        let temp_dir = unique_temp_dir("stable-field-sort");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+
+        let mut raw = String::from(concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    server 3xN9rT 2026-12-06T12:00:00Z {\n",
+        ));
+        for _ in 0..24 {
+            raw.push_str("        mcp_enabled true\n");
+        }
+        raw.push_str("        mcp_enabled false\n    }\n}\n");
+        fs::write(&config_path, &raw).expect("write config");
+
+        let mut store = ConfigStore::new();
+        let gate = store.mcp_enabled_gate();
+        let _ = store.configure_path(&config_path).expect("load config");
+        assert_eq!(
+            store.document().get_module_bool("server", "mcp_enabled"),
+            Some(false)
+        );
+        assert!(!gate.is_enabled());
+
+        let server_scope = ConfigScope::module("server").expect("server");
+        let snapshot = store
+            .set_option(&server_scope, "auto_start", ConfigValue::Bool(true))
+            .expect("set unrelated auto_start");
+        assert_eq!(
+            snapshot.document.get_module_bool("server", "mcp_enabled"),
+            Some(false),
+            "stable sort must preserve equal mcp_enabled field order"
+        );
+        assert!(!gate.is_enabled());
+
+        // Repeatable plugin fields must also preserve exact relative order when inserting earlier key.
+        let mut plugin_raw = String::from(concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+        ));
+        for index in 0..25 {
+            let _ = writeln!(plugin_raw, "        item \"{index:02}\"");
+        }
+        plugin_raw.push_str("    }\n}\n");
+        let mut plugin_stored =
+            StoredConfigFile::parse_strict_raw(&plugin_raw, Some(ConfigTier::Device))
+                .expect("parse repeatable plugin fields");
+        let now = NomUtcTimestamp::parse_strict("2026-12-06T12:05:00Z").expect("timestamp");
+        plugin_stored
+            .set_option(
+                &ConfigScope::plugin("sample").expect("sample scope"),
+                "alpha",
+                ConfigValue::Bool(true),
+                false,
+                now,
+            )
+            .expect("insert lexicographically earlier alpha field");
+        let rendered_plugin = plugin_stored.to_canonical_nom().expect("canonical plugin");
+        let mut expected_items = String::from("        alpha true\n");
+        for index in 0..25 {
+            let _ = writeln!(expected_items, "        item \"{index:02}\"");
+        }
+        assert!(
+            rendered_plugin.contains(&expected_items),
+            "repeatable plugin fields must preserve relative order 00..24:\n{rendered_plugin}"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn set_option_must_not_exceed_max_blocks_per_plugin_and_brick_config_nom() {
+        let temp_dir = unique_temp_dir("max-blocks-per-plugin-brick");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+
+        let mut raw = String::from(concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+        ));
+        for index in 0..8 {
+            let suffix = char::from(b'a' + u8::try_from(index).expect("small index"));
+            let _ = write!(
+                raw,
+                "    sample_{suffix} b0000{index} 2026-12-06T12:00:00Z {{\n        k 1\n    }}\n\n"
+            );
+        }
+        raw.push_str("}\n");
+        fs::write(&config_path, &raw).expect("write valid 8-block plugin config");
+
+        let mut store = ConfigStore::new();
+        let _ = store
+            .configure_path(&config_path)
+            .expect("8 blocks for one plugin must load cleanly");
+
+        let scope = ConfigScope::plugin("sample").expect("sample scope");
+        assert!(
+            matches!(
+                store.set_option(&scope, "flag", ConfigValue::Bool(true)),
+                Err(CoreError::ConfigMaxScopesExceeded { max_scopes: 8 })
+            ),
+            "creating a 9th sample_* block must be rejected before persisting"
+        );
+
+        let mut reloaded = ConfigStore::new();
+        assert!(
+            reloaded.configure_path(&config_path).is_ok(),
+            "config.nom on disk must remain loadable after rejected write"
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_vault_local_must_reject_symlinked_vault_local_and_vaults_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("config-attach-vault-local-parent-symlink");
+        let state_root = root.join("state");
+        let vaults_directory = state_root.join("vaults");
+        let outside_directory = root.join("outside");
+        fs::create_dir_all(&vaults_directory).expect("create vaults directory");
+        fs::create_dir_all(&outside_directory).expect("create outside directory");
+
+        let vault_id = "2vAuLtId01";
+        let outside_raw = format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3xN9rT 2026-12-06T12:00:00Z {{\n",
+                "        allow_external true\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id
+        );
+        fs::write(outside_directory.join(CONFIG_FILE_NAME), &outside_raw)
+            .expect("write outside config");
+
+        // Case 1: symlinked <vault_id> directory.
+        let linked_vault_directory = vaults_directory.join(vault_id);
+        symlink(&outside_directory, &linked_vault_directory).expect("symlink vault_local dir");
+
+        let mut store = ConfigStore::new();
+        let warning = store.attach_vault_local(
+            vault_id,
+            Some(linked_vault_directory.join(CONFIG_FILE_NAME)),
+        );
+        assert_eq!(
+            warning,
+            Some("vault_local_read_failed"),
+            "attach_vault_local must reject symlinked <vault_id> parent directory"
+        );
+        assert_eq!(
+            store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(false),
+            "symlinked <vault_id> directory must not grant allow_external"
+        );
+
+        // Case 2: symlinked enclosing vaults/ directory.
+        let outside_vaults_root = root.join("outside-vaults");
+        let outside_vault_directory = outside_vaults_root.join(vault_id);
+        fs::create_dir_all(&outside_vault_directory).expect("create outside vaults target");
+        fs::write(outside_vault_directory.join(CONFIG_FILE_NAME), &outside_raw)
+            .expect("write outside vaults config");
+        let second_state_root = root.join("state-linked-vaults");
+        fs::create_dir_all(&second_state_root).expect("create second state root");
+        let symlinked_vaults = second_state_root.join("vaults");
+        symlink(&outside_vaults_root, &symlinked_vaults).expect("symlink vaults dir");
+
+        let mut second_store = ConfigStore::new();
+        let second_warning = second_store.attach_vault_local(
+            vault_id,
+            Some(symlinked_vaults.join(vault_id).join(CONFIG_FILE_NAME)),
+        );
+        assert_eq!(
+            second_warning,
+            Some("vault_local_read_failed"),
+            "attach_vault_local must reject symlinked vaults/ parent directory"
+        );
+        assert_eq!(
+            second_store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(false),
+            "symlinked vaults/ directory must not grant allow_external"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_scope_consolidation_must_not_clobber_false_security_flags_with_malformed_fields() {
+        let temp_directory = unique_temp_dir("dup-malformed-security-flags");
+        fs::create_dir_all(&temp_directory).expect("create temp directory");
+        let config_path = temp_directory.join(CONFIG_FILE_NAME);
+
+        let duplicated = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:10:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    server srv001 2026-12-06T12:00:00Z {\n",
+            "        mcp_enabled false\n",
+            "    }\n\n",
+            "    server srv002 2026-12-06T12:05:00Z {\n",
+            "        mcp_enabled bogus\n",
+            "    }\n\n",
+            "    plugins plg001 2026-12-06T12:00:00Z {\n",
+            "        wasm_enabled false\n",
+            "        plugin ext-disabled {\n",
+            "            enabled false\n",
+            "        }\n",
+            "    }\n\n",
+            "    plugins plg002 2026-12-06T12:05:00Z {\n",
+            "        wasm_enabled bogus\n",
+            "        plugin ext-disabled {\n",
+            "            enabled bogus\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(&config_path, duplicated).expect("write duplicated config");
+
+        let mut store = ConfigStore::new();
+        let gate = store.mcp_enabled_gate();
+        let _ = store.configure_path(&config_path).expect("load config");
+        assert!(!gate.is_enabled());
+        assert_eq!(
+            store.document().get_module_bool("plugins", "wasm_enabled"),
+            Some(false)
+        );
+        assert_eq!(
+            store.read_effective_plugin_policies()["ext-disabled"].enabled,
+            Some(false)
+        );
+
+        let _ = store
+            .set_option(
+                &ConfigScope::module("server").expect("server"),
+                "auto_start",
+                ConfigValue::Bool(true),
+            )
+            .expect("unrelated server write");
+        let snapshot = store
+            .set_option(
+                &ConfigScope::module("plugins").expect("plugins"),
+                "allow_external",
+                ConfigValue::Bool(false),
+            )
+            .expect("unrelated plugins write");
+
+        assert!(
+            !gate.is_enabled(),
+            "consolidation must not flip server.mcp_enabled from false back to true"
+        );
+        assert_eq!(
+            snapshot.document.get_module_bool("plugins", "wasm_enabled"),
+            Some(false),
+            "consolidation must not flip plugins.wasm_enabled from false back to true"
+        );
+        assert_eq!(
+            store.read_effective_plugin_policies()["ext-disabled"].enabled,
+            Some(false),
+            "consolidation must not re-enable explicitly disabled plugin"
+        );
+        assert!(
+            store.save_raw_nom(&snapshot.raw_nom).is_ok(),
+            "consolidated config.nom must remain valid for save_raw_nom:\n{}",
+            snapshot.raw_nom
+        );
+
+        let _ = fs::remove_dir_all(&temp_directory);
     }
 }

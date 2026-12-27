@@ -318,13 +318,15 @@ fn prepare_entity_patch(
     let existing_raw = match FileStore::read_bounded_nom_at(&absolute_path) {
         Ok(raw) => raw,
         Err(read_error) => {
-            if let Ok(Some(current_rev)) = FileStore::hash_regular_file_at(&absolute_path) {
-                if &current_rev != expected_revision {
-                    return Ok(PreparedStage::new(
-                        target_path,
-                        ObservedRevision::present(current_rev),
-                        PreparedEntityPatch::MissingOrStale,
-                    ));
+            if !matches!(read_error, CoreError::NomFileTooLarge { .. }) {
+                if let Ok(Some(current_rev)) = FileStore::hash_nom_file_at(&absolute_path) {
+                    if &current_rev != expected_revision {
+                        return Ok(PreparedStage::new(
+                            target_path,
+                            ObservedRevision::present(current_rev),
+                            PreparedEntityPatch::MissingOrStale,
+                        ));
+                    }
                 }
             }
             return Err(read_error);
@@ -351,6 +353,9 @@ fn prepare_entity_patch(
             ));
         }
     };
+    if existing_file.entity.id != entity_id {
+        return Err(CoreError::EntityIdMismatch);
+    }
 
     let applied = apply_entity_patch(&existing_file, patch)?;
     let reconciled = reconcile_local_save(

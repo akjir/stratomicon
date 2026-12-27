@@ -4,6 +4,8 @@
 //! Shared `.nom` Layer 1/Layer 2 validation and [`EntityDetail`] assembly helpers used by both
 //! `MutationCoordinator` and read-only `DocumentService` operations.
 
+use std::path::{Path, PathBuf};
+
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_ruleset::{
     check_ruleset, validate, CompileError, CompiledRegistry, EntityValidationStatus,
@@ -17,7 +19,8 @@ use crate::nom::{
     format_blocking_validation_detail, EntityDetail, IndexStats, NomDiagnostic,
 };
 use crate::revision::Revision;
-use crate::runtime::RelativeNomPath;
+use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::storage::files::FileStore;
 use crate::storage::index::IndexService;
 
 /// Builds a complete [`EntityDetail`] from a parsed [`FileNode`] by evaluating Layer 2 rulesets once.
@@ -148,12 +151,197 @@ pub(crate) fn enforce_structured_ruleset_validation(
     Ok(report)
 }
 
-/// Validates raw `.nom` text against Layer 1 `NOM Base 1.0.0` and vault-wide entity ID uniqueness.
+/// Canonicalizes any existing ancestor directory segments of `target_path` to match their
+/// true on-disk casing on case-insensitive filesystems (`Windows NTFS`, `Android FUSE/exFAT`).
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidRelativeNomPath`] if the canonicalized path fails validation.
+pub(super) fn canonicalize_target_nom_parent(
+    files: &FileStore,
+    target_path: &RelativeNomPath,
+) -> Result<RelativeNomPath, CoreError> {
+    let resolved = files.canonicalize_existing_target_parent_path(target_path.as_str());
+    if resolved == target_path.as_str() {
+        return Ok(target_path.clone());
+    }
+    RelativeNomPath::parse(&resolved)
+}
+
+/// Canonicalizes any existing ancestor directory segments of `target_path` to match their
+/// true on-disk casing on case-insensitive filesystems (`Windows NTFS`, `Android FUSE/exFAT`).
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidRelativeVaultPath`] if the canonicalized path fails validation.
+pub(super) fn canonicalize_target_vault_parent(
+    files: &FileStore,
+    target_path: &RelativeVaultPath,
+) -> Result<RelativeVaultPath, CoreError> {
+    let resolved = files.canonicalize_existing_target_parent_path(target_path.as_str());
+    if resolved == target_path.as_str() {
+        return Ok(target_path.clone());
+    }
+    RelativeVaultPath::parse(&resolved)
+}
+
+/// Returns true when `other_path` resolves to a distinct, live contained `.nom` file on disk
+/// that parses cleanly and still carries `entity_id`.
+///
+/// Returns false when `other_path` is missing, resolves to the same physical file as
+/// `current_absolute` (for example a case-only rename on a case-insensitive filesystem), is
+/// unreadable/unparseable, or now holds a different entity ID.
+pub(super) fn has_distinct_live_duplicate_nom(
+    files: &FileStore,
+    other_path: &RelativeNomPath,
+    current_absolute: &Path,
+    entity_id: &str,
+) -> bool {
+    let Ok((other_canonical, same_physical)) =
+        files.resolve_contained_nom_file_with_identity(other_path, current_absolute)
+    else {
+        return false;
+    };
+    if same_physical {
+        return false;
+    }
+    let Ok(other_raw) = FileStore::read_bounded_nom_at(&other_canonical) else {
+        return false;
+    };
+    parse_nom_base_str(&other_raw).is_ok_and(|other_file| other_file.entity.id == entity_id)
+}
+
+/// Re-resolves `effective_relative` on disk when it differs from `requested_relative`, returning
+/// the canonical physical path only when it still matches `original_absolute`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidRelativeVaultPath`] if `effective_relative` is invalid.
+pub(super) fn resolve_effective_physical_path(
+    files: &FileStore,
+    requested_relative: &str,
+    effective_relative: &str,
+    original_absolute: PathBuf,
+) -> Result<PathBuf, CoreError> {
+    if effective_relative == requested_relative {
+        return Ok(original_absolute);
+    }
+    let effective_vault_path = RelativeVaultPath::parse(effective_relative)?;
+    match files.resolve_contained_file_with_identity(&effective_vault_path, &original_absolute) {
+        Ok((candidate, true)) => Ok(candidate),
+        _ => Ok(original_absolute),
+    }
+}
+
+/// Derives the canonical vault-relative path and any indexed `<entity_id>` matching the live
+/// physical `.nom` file at `canonical_absolute`, preventing case-mismatched paths on
+/// case-insensitive filesystems (Windows NTFS, Android FUSE/exFAT) from bypassing `SQLite`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::IndexFailure`] when `SQLite` lookup fails with a non-degraded error.
+pub(super) fn resolve_live_nom_identity_path(
+    files: &FileStore,
+    index: &IndexService,
+    validated: &RelativeVaultPath,
+    canonical_absolute: &Path,
+) -> Result<(String, Option<String>), CoreError> {
+    let canonical_relative = files
+        .canonical_relative_path(canonical_absolute)
+        .unwrap_or_else(|| validated.as_str().to_owned());
+    match index.find_entity_id_by_path(&canonical_relative) {
+        Ok(Some(entity_id)) => return Ok((canonical_relative, Some(entity_id))),
+        Err(CoreError::IndexDegraded) => return Ok((canonical_relative, None)),
+        Err(error) => return Err(error),
+        Ok(None) => {}
+    }
+
+    // Query case-insensitive SQLite path candidates and confirm physical file identity (`(dev, ino)`
+    // on Unix, canonical path on Windows) so corrupt, oversized, or replaced-ID files still match
+    // their indexed row without conflating distinct files on case-sensitive filesystems.
+    match index.find_entities_by_path_case_insensitive(&canonical_relative) {
+        Ok(candidates) => {
+            for (indexed_id, indexed_path) in candidates {
+                if indexed_path.as_str() == canonical_relative {
+                    continue;
+                }
+                if matches!(
+                    files.resolve_contained_nom_file_with_identity(
+                        &indexed_path,
+                        canonical_absolute,
+                    ),
+                    Ok((_, true))
+                ) {
+                    return Ok((indexed_path.as_str().to_owned(), Some(indexed_id)));
+                }
+            }
+        }
+        Err(CoreError::IndexDegraded) => return Ok((canonical_relative, None)),
+        Err(error) => return Err(error),
+    }
+
+    // Fallback for rare OS/Unicode case-folding divergences: inspect the on-disk `.nom` entity ID
+    // and confirm physical file identity before reusing the indexed path.
+    if let Ok(raw_nom) = FileStore::read_bounded_nom_at(canonical_absolute) {
+        if let Ok(parsed) = parse_nom_base_str(&raw_nom) {
+            match index.find_relative_path(&parsed.entity.id) {
+                Ok(Some(indexed_path)) if indexed_path.as_str() != canonical_relative => {
+                    if matches!(
+                        files.resolve_contained_nom_file_with_identity(
+                            &indexed_path,
+                            canonical_absolute,
+                        ),
+                        Ok((_, true))
+                    ) {
+                        return Ok((indexed_path.as_str().to_owned(), Some(parsed.entity.id)));
+                    }
+                }
+                Ok(_) | Err(CoreError::IndexDegraded) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    Ok((canonical_relative, None))
+}
+
+/// Returns true when `existing_path` resolves to a live contained `.nom` file on disk carrying
+/// `entity_id` that is distinct from `current_relative` (when `current_relative` exists on disk).
+pub(crate) fn has_live_duplicate_nom_on_disk(
+    files: &FileStore,
+    existing_path: &RelativeNomPath,
+    current_relative: Option<&RelativeNomPath>,
+    entity_id: &str,
+) -> bool {
+    if let Some(current_path) = current_relative {
+        if let Ok(current_absolute) = files.resolve_contained_nom_file(current_path) {
+            return has_distinct_live_duplicate_nom(
+                files,
+                existing_path,
+                &current_absolute,
+                entity_id,
+            );
+        }
+    }
+    let Ok(existing_canonical) = files.resolve_contained_nom_file(existing_path) else {
+        return false;
+    };
+    let Ok(existing_raw) = FileStore::read_bounded_nom_at(&existing_canonical) else {
+        return false;
+    };
+    parse_nom_base_str(&existing_raw)
+        .is_ok_and(|existing_file| existing_file.entity.id == entity_id)
+}
+
+/// Validates raw `.nom` text against Layer 1 `NOM Base 1.0.0` and vault-wide entity ID uniqueness,
+/// confirming any indexed collision against live on-disk contained files so stale or case-aliased
+/// `SQLite` rows do not trigger false `DuplicateEntityId` errors.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::IndexFailure`] if looking up existing indexed paths fails.
 pub(crate) fn validate_layer1_for_path(
+    files: &FileStore,
     index: &IndexService,
     relative_path: Option<&RelativeNomPath>,
     raw_source: &str,
@@ -166,7 +354,14 @@ pub(crate) fn validate_layer1_for_path(
     match index.find_relative_path(&file.entity.id) {
         Ok(Some(existing_path)) => {
             let same_file = relative_path.is_some_and(|current| current == &existing_path);
-            if !same_file {
+            if !same_file
+                && has_live_duplicate_nom_on_disk(
+                    files,
+                    &existing_path,
+                    relative_path,
+                    &file.entity.id,
+                )
+            {
                 let id_span =
                     find_entity_id_span(raw_source, file.entity.location().line, &file.entity.id);
                 let diagnostic =

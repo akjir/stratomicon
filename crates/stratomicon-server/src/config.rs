@@ -6,7 +6,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -297,10 +297,11 @@ pub fn api_token_from_env() -> Result<Option<String>, ServerError> {
     api_token_from_lookup(&|key| env::var_os(key))
 }
 
-/// Parses a loopback `IP:port` or case-insensitive `localhost:<port>` bind address (`port` in `1..=65535`).
+/// Parses a strict loopback bind address (`127.0.0.1:<port>`, `[::1]:<port>`, or case-insensitive
+/// `localhost:<port>`, with non-zero `port` in `1..=65535` and no leading zeros).
 ///
-/// Resolves `localhost:<port>` to `127.0.0.1:<port>` and rejects any non-loopback IP address
-/// (such as `0.0.0.0` or LAN interfaces) as well as port `0`.
+/// Resolves `localhost:<port>` to `127.0.0.1:<port>` and rejects non-canonical loopback addresses
+/// (`127.0.0.2`), scoped IPv6 addresses (`[::1%1]`), non-loopback interfaces (`0.0.0.0`), and port `0`.
 ///
 /// # Errors
 ///
@@ -311,17 +312,10 @@ pub fn parse_loopback_bind_address(raw_value: &str) -> Result<SocketAddr, Server
     if trimmed.is_empty() {
         return Err(invalid_bind_address_error());
     }
-    if let Ok(address) = trimmed.parse::<SocketAddr>() {
-        if address.ip().is_loopback() && address.port() != 0 {
-            return Ok(address);
-        }
-        return Err(invalid_bind_address_error());
-    }
     let Some((host, port_text)) = trimmed.rsplit_once(':') else {
         return Err(invalid_bind_address_error());
     };
-    if !host.eq_ignore_ascii_case("localhost")
-        || port_text.is_empty()
+    if port_text.is_empty()
         || port_text.starts_with('0')
         || !port_text.bytes().all(|byte| byte.is_ascii_digit())
     {
@@ -333,7 +327,14 @@ pub fn parse_loopback_bind_address(raw_value: &str) -> Result<SocketAddr, Server
     if port == 0 {
         return Err(invalid_bind_address_error());
     }
-    Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+    let ip_address = if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else if host == "[::1]" {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        return Err(invalid_bind_address_error());
+    };
+    Ok(SocketAddr::new(ip_address, port))
 }
 
 /// Returns concise CLI usage text written to stderr on `--help`.
@@ -360,28 +361,39 @@ pub const fn usage_text() -> &'static str {
 /// Returns [`ServerError`] when the token is empty, exceeds [`MAX_AUTH_TOKEN_BYTES`], or
 /// contains non-printable ASCII characters.
 pub fn validate_auth_token(raw_token: &str) -> Result<String, ServerError> {
-    let trimmed = raw_token.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_AUTH_TOKEN_BYTES
-        || trimmed.bytes().any(|byte| byte <= 0x20 || byte >= 0x7F)
+    if raw_token.is_empty()
+        || raw_token.len() > MAX_AUTH_TOKEN_BYTES
+        || raw_token.bytes().any(|byte| byte <= 0x20 || byte >= 0x7F)
     {
         return Err(ServerError::BadRequest {
             code: "invalid_auth_token",
             message: "Authentication token must be printable ASCII within the allowed length.",
         });
     }
-    Ok(trimmed.to_owned())
+    Ok(raw_token.to_owned())
 }
 
 /// Reads and validates the optional bearer token from `env_lookup`.
+///
+/// Only an unset or strictly empty (`""`) value disables bearer authentication; any non-empty
+/// whitespace, control-character, or non-UTF-8 value fails closed.
 fn api_token_from_lookup<F>(env_lookup: &F) -> Result<Option<String>, ServerError>
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    match env_utf8_trimmed(env_lookup, API_TOKEN_ENV_VAR)? {
-        Some(raw_value) => Ok(Some(validate_auth_token(&raw_value)?)),
-        None => Ok(None),
+    let Some(raw_os) = env_lookup(API_TOKEN_ENV_VAR) else {
+        return Ok(None);
+    };
+    let Some(raw_text) = raw_os.to_str() else {
+        return Err(ServerError::BadRequest {
+            code: "invalid_env_encoding",
+            message: "Environment configuration value must be valid UTF-8.",
+        });
+    };
+    if raw_text.is_empty() {
+        return Ok(None);
     }
+    Ok(Some(validate_auth_token(raw_text)?))
 }
 
 /// Applies parsed CLI flag overrides onto `config`, returning `true` when help was requested.
@@ -804,6 +816,11 @@ mod tests {
             "localhost:+3847",
             "localhost:99999",
             "example.com:3847",
+            "127.0.0.2:3847",
+            "127.255.255.254:3847",
+            "[::1%1]:3847",
+            "127.0.0.1:0080",
+            "[::1]:0080",
         ] {
             assert!(
                 parse_loopback_bind_address(rejected).is_err(),
@@ -821,5 +838,50 @@ mod tests {
                 "expected {SERVER_BIND_ENV_VAR}=`{rejected}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn api_token_env_rejects_non_empty_whitespace_and_control_only_values_fail_closed() {
+        for malformed in ["   ", "\t", "\r\n", "\x0b", "\x0c", "\u{0085}"] {
+            let parsed = ServerConfig::parse_args_and_env(["stratomicon-server"], |name| {
+                (name == API_TOKEN_ENV_VAR).then(|| malformed.to_owned())
+            });
+            assert!(
+                parsed.is_err(),
+                "non-empty malformed {API_TOKEN_ENV_VAR}={malformed:?} must fail closed instead of disabling auth: {parsed:?}"
+            );
+        }
+
+        for wrapped_control in [
+            "\x0bsecret",
+            "secret\x0c",
+            "\u{0085}secret",
+            " secret",
+            "secret ",
+            "\tsecret\n",
+        ] {
+            assert!(
+                validate_auth_token(wrapped_control).is_err(),
+                "validate_auth_token must reject leading/trailing whitespace and control bytes in {wrapped_control:?}"
+            );
+            let env_parsed = ServerConfig::parse_args_and_env(["stratomicon-server"], |name| {
+                (name == API_TOKEN_ENV_VAR).then(|| wrapped_control.to_owned())
+            });
+            assert!(
+                env_parsed.is_err(),
+                "{API_TOKEN_ENV_VAR}={wrapped_control:?} must fail closed: {env_parsed:?}"
+            );
+        }
+
+        // Unset and strictly empty env values leave authentication disabled.
+        let unset = ServerConfig::parse_args_and_env(["stratomicon-server"], |_| None)
+            .expect("unset token must parse");
+        assert_eq!(unset.auth_token, None);
+
+        let empty = ServerConfig::parse_args_and_env(["stratomicon-server"], |name| {
+            (name == API_TOKEN_ENV_VAR).then(String::new)
+        })
+        .expect("strictly empty token env must disable auth");
+        assert_eq!(empty.auth_token, None);
     }
 }

@@ -11,17 +11,19 @@ use std::sync::Arc;
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
 use stratomicon_plugin::{
     ActiveCoreVaultSeed, ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport,
-    CorePluginWhitelist, PluginDescriptor, PluginOrigin, PluginPermission, PluginRegistry,
-    PluginSyncReconcileRequest, PluginTrustPolicy, ResolvedSyncRules, RulesetDeclSpec,
-    SyncDecision, WasmEngine,
+    CorePluginWhitelist, PluginDescriptor, PluginError, PluginOrigin, PluginPermission,
+    PluginRegistry, PluginSyncReconcileRequest, PluginTrustPolicy, ResolvedSyncRules,
+    RulesetDeclSpec, SyncDecision, WasmEngine,
 };
 use stratomicon_ruleset::{
     check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
     RulesetInput, RulesetOrigin, ValidationReport, MAX_ACTIVE_RULESETS,
 };
 
+use crate::config::VaultLocalPluginPolicyRevocation;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
+use crate::index_health::IndexHealthStatus;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::runtime::{EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY};
 use crate::storage::index::sanitize_index_error;
@@ -157,7 +159,8 @@ impl PluginService {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when manifest parsing, validation, or registration fails.
+    /// Returns [`CoreError`] when manifest parsing, validation, or registration fails, leaving
+    /// any previously loaded Core plugins and active rulesets intact.
     pub(crate) fn configure_core_plugins_dir_excluding(
         &mut self,
         directory: &Path,
@@ -166,10 +169,9 @@ impl PluginService {
         open_vault: Option<&mut OpenVault>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<usize, CoreError> {
-        self.registry.clear_origin(PluginOrigin::Core);
         let count = self
             .registry
-            .load_core_plugins_dir_excluding(directory, excluded_ids)?;
+            .replace_core_plugins_dir_excluding(directory, excluded_ids)?;
         let _ = self.sync_policy_from_config(config);
         self.sync_active_rulesets(open_vault, sink);
         sink.record_log_lazy(
@@ -189,7 +191,8 @@ impl PluginService {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when scanning, manifest validation, or registry bounds fail.
+    /// Returns [`CoreError`] when scanning, manifest validation, or registry bounds fail, leaving
+    /// any previously loaded Core plugins and active rulesets intact.
     pub(crate) fn configure_core_plugins_dir_verified(
         &mut self,
         directory: &Path,
@@ -199,10 +202,9 @@ impl PluginService {
         open_vault: Option<&mut OpenVault>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<CorePluginLoadReport, CoreError> {
-        self.registry.clear_origin(PluginOrigin::Core);
         let report =
             self.registry
-                .load_core_plugins_dir_verified(directory, whitelist, excluded_ids)?;
+                .replace_core_plugins_dir_verified(directory, whitelist, excluded_ids)?;
         let _ = self.sync_policy_from_config(config);
         self.sync_active_rulesets(open_vault, sink);
         record_core_verification_logs(sink, &report);
@@ -346,15 +348,23 @@ impl PluginService {
         if let Err(error) =
             self.persist_policy_to_config(config, PolicyPersistUpdate::AllowExternal(allowed), sink)
         {
-            *self.registry.policy_mut() = previous_policy;
+            self.rollback_failed_policy_persist(
+                previous_policy,
+                None,
+                true,
+                config,
+                open_vault,
+                sink,
+            );
             return Err(error);
         }
         if let Some(staged) = staged_external {
             self.registry.apply_staged_external_plugins(staged);
-            let _ = self.sync_policy_from_config(config);
         }
+        let _ = self.sync_policy_from_config(config);
+        let effective_allowed = self.registry.policy().allow_external_plugins();
         self.sync_active_rulesets(open_vault, sink);
-        record_plugin_policy_log(sink, "plugins.external.policy", None, allowed);
+        record_plugin_policy_log(sink, "plugins.external.policy", None, effective_allowed);
         sink.emit(CoreEvent::PluginsChanged);
         Ok(self.registry.list_plugins())
     }
@@ -379,13 +389,22 @@ impl PluginService {
             PolicyPersistUpdate::GlobalWasmEnabled(enabled),
             sink,
         ) {
-            *self.registry.policy_mut() = previous_policy;
+            self.rollback_failed_policy_persist(
+                previous_policy,
+                Some(&previous_rulesets),
+                false,
+                config,
+                open_vault,
+                sink,
+            );
             return Err(error);
         }
+        let _ = self.sync_policy_from_config(config);
+        let effective_enabled = self.registry.policy().global_wasm_enabled();
         if self.active_ruleset_signatures() != previous_rulesets {
             self.sync_active_rulesets(open_vault, sink);
         }
-        record_plugin_policy_log(sink, "plugins.wasm.policy", None, enabled);
+        record_plugin_policy_log(sink, "plugins.wasm.policy", None, effective_enabled);
         sink.emit(CoreEvent::PluginsChanged);
         Ok(self.registry.list_plugins())
     }
@@ -405,19 +424,28 @@ impl PluginService {
     ) -> Result<PluginDescriptor, CoreError> {
         let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.registry.policy().clone();
-        let descriptor = self.registry.set_plugin_enabled(plugin_id, enabled)?;
+        let _ = self.registry.set_plugin_enabled(plugin_id, enabled)?;
         if let Err(error) = self.persist_policy_to_config(
             config,
             PolicyPersistUpdate::PluginEnabled { enabled, plugin_id },
             sink,
         ) {
-            *self.registry.policy_mut() = previous_policy;
+            self.rollback_failed_policy_persist(
+                previous_policy,
+                Some(&previous_rulesets),
+                false,
+                config,
+                open_vault,
+                sink,
+            );
             return Err(error);
         }
+        let _ = self.sync_policy_from_config(config);
+        let descriptor = self.describe_registered_plugin(plugin_id)?;
         if self.active_ruleset_signatures() != previous_rulesets {
             self.sync_active_rulesets(open_vault, sink);
         }
-        record_plugin_policy_log(sink, "plugin.enabled", Some(plugin_id), enabled);
+        record_plugin_policy_log(sink, "plugin.enabled", Some(plugin_id), descriptor.enabled);
         sink.emit(CoreEvent::PluginsChanged);
         Ok(descriptor)
     }
@@ -435,7 +463,7 @@ impl PluginService {
         sink: &mut EventLogSink<'_>,
     ) -> Result<PluginDescriptor, CoreError> {
         let previous_policy = self.registry.policy().clone();
-        let descriptor = self
+        let _ = self
             .registry
             .set_host_permissions_approval(plugin_id, approved_permissions)?;
         if let Err(error) = self.persist_policy_to_config(
@@ -443,9 +471,11 @@ impl PluginService {
             PolicyPersistUpdate::HostPermissionsApproval { plugin_id },
             sink,
         ) {
-            *self.registry.policy_mut() = previous_policy;
+            self.rollback_failed_policy_persist(previous_policy, None, false, config, None, sink);
             return Err(error);
         }
+        let _ = self.sync_policy_from_config(config);
+        let descriptor = self.describe_registered_plugin(plugin_id)?;
         sink.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Plugin),
@@ -481,7 +511,7 @@ impl PluginService {
     ) -> Result<PluginDescriptor, CoreError> {
         let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.registry.policy().clone();
-        let descriptor = self
+        let _ = self
             .registry
             .set_external_wasm_approval(plugin_id, approved)?;
         if let Err(error) = self.persist_policy_to_config(
@@ -492,13 +522,27 @@ impl PluginService {
             },
             sink,
         ) {
-            *self.registry.policy_mut() = previous_policy;
+            self.rollback_failed_policy_persist(
+                previous_policy,
+                Some(&previous_rulesets),
+                false,
+                config,
+                open_vault,
+                sink,
+            );
             return Err(error);
         }
+        let _ = self.sync_policy_from_config(config);
+        let descriptor = self.describe_registered_plugin(plugin_id)?;
         if self.active_ruleset_signatures() != previous_rulesets {
             self.sync_active_rulesets(open_vault, sink);
         }
-        record_plugin_policy_log(sink, "plugin.wasm.approval", Some(plugin_id), approved);
+        record_plugin_policy_log(
+            sink,
+            "plugin.wasm.approval",
+            Some(plugin_id),
+            descriptor.wasm_approved,
+        );
         sink.emit(CoreEvent::PluginsChanged);
         Ok(descriptor)
     }
@@ -647,6 +691,15 @@ impl PluginService {
             .collect()
     }
 
+    /// Builds the post-sync effective [`PluginDescriptor`] for a registered plugin.
+    fn describe_registered_plugin(&self, plugin_id: &str) -> Result<PluginDescriptor, CoreError> {
+        self.registry
+            .list_plugins()
+            .into_iter()
+            .find(|descriptor| descriptor.id == plugin_id)
+            .ok_or(CoreError::Plugin(PluginError::PluginNotFound))
+    }
+
     /// Collects SHA-256 package digests of all currently loaded plugins keyed by plugin ID.
     fn loaded_package_digests(&self) -> BTreeMap<String, String> {
         self.registry
@@ -661,7 +714,8 @@ impl PluginService {
     }
 
     /// Persists a single targeted plugin policy change into `device` `config.nom` without
-    /// copying `vault_local` overrides or erasing unrelated `device` entries.
+    /// copying `vault_local` overrides or erasing unrelated `device` entries, revoking any
+    /// conflicting `vault_local` grant when the user tightens policy.
     fn persist_policy_to_config(
         &self,
         config: &mut ConfigService,
@@ -675,15 +729,27 @@ impl PluginService {
         let mut wasm_enabled = device_document
             .get_module_bool("plugins", "wasm_enabled")
             .unwrap_or(true);
-        match update {
-            PolicyPersistUpdate::AllowExternal(value) => allow_external = value,
-            PolicyPersistUpdate::GlobalWasmEnabled(value) => wasm_enabled = value,
-            PolicyPersistUpdate::HostPermissionsApproval { .. }
-            | PolicyPersistUpdate::PluginEnabled { .. }
-            | PolicyPersistUpdate::WasmApproval { .. } => {}
-        }
-
         let approved_host_map = self.registry.policy().approved_host_permissions_map();
+        let vault_local_revocation = match update {
+            PolicyPersistUpdate::AllowExternal(value) => {
+                allow_external = value;
+                (!value).then_some(VaultLocalPluginPolicyRevocation::AllowExternal)
+            }
+            PolicyPersistUpdate::GlobalWasmEnabled(value) => {
+                wasm_enabled = value;
+                None
+            }
+            PolicyPersistUpdate::HostPermissionsApproval { plugin_id } => {
+                Some(VaultLocalPluginPolicyRevocation::HostPermissions { plugin_id })
+            }
+            PolicyPersistUpdate::PluginEnabled { enabled, plugin_id } => {
+                (!enabled).then_some(VaultLocalPluginPolicyRevocation::PluginEnabled { plugin_id })
+            }
+            PolicyPersistUpdate::WasmApproval { plugin_id, .. } => {
+                Some(VaultLocalPluginPolicyRevocation::WasmApproval { plugin_id })
+            }
+        };
+
         let existing_policies = config.read_stored_plugin_policies();
         let loaded_digests = self.loaded_package_digests();
         let next_policies = build_stored_plugin_policies(
@@ -692,10 +758,17 @@ impl PluginService {
             &loaded_digests,
             update,
         );
-        config.persist_plugin_policies(allow_external, wasm_enabled, &next_policies, sink)
+        config.persist_plugin_policies(
+            allow_external,
+            wasm_enabled,
+            &next_policies,
+            vault_local_revocation,
+            sink,
+        )
     }
 
-    /// Re-indexes an open vault in place when active rulesets changed, logging index failures.
+    /// Re-indexes an open vault in place when active rulesets changed without clobbering
+    /// active off-lock `Rebuilding` sessions or overwriting `Degraded` root-cause diagnostics.
     fn refresh_open_vault_index_if_rulesets_changed(
         &self,
         previous: &CompiledRegistry,
@@ -709,23 +782,63 @@ impl PluginService {
             return;
         };
         let (files, index, _history) = vault.parts_mut();
-        if let Err(error) =
-            index.rebuild_from_vault_directory(files.root_directory(), self.rulesets.as_ref())
-        {
-            let transition = index.mark_degraded(sanitize_index_error(&error));
-            sink.record_log_lazy(
-                LogLevel::Error,
-                &LogSource::CoreSubsystem(LogSubsystem::Index),
-                "index.ruleset_refresh_failed",
-                Some(error.public_message()),
-                |fields| {
-                    fields.insert("error_code".to_owned(), error.code().to_owned());
-                },
-            );
-            if let Some(health) = transition {
-                sink.emit(CoreEvent::IndexHealthChanged { health });
+        match index.health_status() {
+            IndexHealthStatus::Degraded => return,
+            IndexHealthStatus::Rebuilding => {
+                if let Some(health) = index.mark_full_rebuild_required_during_rebuild() {
+                    sink.emit(CoreEvent::IndexHealthChanged { health });
+                }
+                return;
+            }
+            IndexHealthStatus::Current | IndexHealthStatus::Dirty => {}
+        }
+        match index.rebuild_from_vault_directory(files.root_directory(), self.rulesets.as_ref()) {
+            Ok((_stats, health_change)) => {
+                if let Some(health) = health_change {
+                    sink.emit(CoreEvent::IndexHealthChanged { health });
+                }
+            }
+            Err(error) => {
+                let transition = index.mark_degraded(sanitize_index_error(&error));
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.ruleset_refresh_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                    },
+                );
+                if let Some(health) = transition {
+                    sink.emit(CoreEvent::IndexHealthChanged { health });
+                }
             }
         }
+    }
+
+    /// Restores the pre-mutation policy after a failed `config.nom` write and resynchronizes
+    /// rulesets + [`CoreEvent::PluginsChanged`] if a committed `vault_local` revocation altered
+    /// effective plugin trust policy before device persistence failed.
+    fn rollback_failed_policy_persist(
+        &mut self,
+        previous_policy: PluginTrustPolicy,
+        previous_rulesets: Option<&[ActiveRulesetSignature]>,
+        always_resync_rulesets: bool,
+        config: &ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) {
+        *self.registry.policy_mut() = previous_policy;
+        if !self.sync_policy_from_config(config) {
+            return;
+        }
+        let should_resync = always_resync_rulesets
+            || previous_rulesets
+                .is_some_and(|previous| self.active_ruleset_signatures() != previous);
+        if should_resync {
+            self.sync_active_rulesets(open_vault, sink);
+        }
+        sink.emit(CoreEvent::PluginsChanged);
     }
 }
 

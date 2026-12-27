@@ -448,8 +448,10 @@ function buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive) {
                     : importPluginModule,
                 isCurrentEpoch: () => isAlive() && state.activeVaultEpoch === capturedEpoch,
                 isPluginActive: (id) => isPluginActive(state.pluginDescriptors.get(id)),
+                onFocusFromSandbox: createEnclosingWindowFocusHandler(container, context),
                 onIframeMounted: context.onSandboxIframeMounted,
                 onOpenExternally: mountOptions?.onOpenExternally,
+                onSandboxShortcut: context.dispatchSandboxShortcut,
                 onShellEvent: context.on,
                 plugin: targetDescriptor,
                 transport: state.transport ?? (isCore ? mountOptions?.transport : null),
@@ -535,9 +537,11 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
                 state.activeVaultEpoch === capturedEpoch &&
                 (callerIsCurrent === null || Boolean(callerIsCurrent())),
             isPluginActive: isPluginActiveNow,
+            onFocusFromSandbox: createEnclosingWindowFocusHandler(container, context),
             onIframeMounted: callerIsCore
                 ? (mountOptions?.onIframeMounted ?? context.onSandboxIframeMounted)
                 : context.onSandboxIframeMounted,
+            onSandboxShortcut: context.dispatchSandboxShortcut,
             onShellEvent: callerIsCore ? (mountOptions?.onShellEvent ?? context.on) : context.on,
             sanitizeNomContext,
             transport: state.transport ?? (callerIsCore ? mountOptions?.transport : null),
@@ -736,6 +740,22 @@ function createCapabilityGuards(
         isSettingsTabActive,
         requireCoreShellAction,
         trackDisposer,
+    };
+}
+
+function createEnclosingWindowFocusHandler(container, context) {
+    if (typeof context.focusWindowFromSandbox !== "function") {
+        return undefined;
+    }
+    return () => {
+        const ownerWindowId =
+            typeof container?.closest === "function"
+                ? (/** @type {HTMLElement | null} */ (container.closest(".tile-window"))?.dataset
+                      ?.windowId ?? null)
+                : null;
+        if (typeof ownerWindowId === "string" && ownerWindowId.length > 0) {
+            context.focusWindowFromSandbox(ownerWindowId);
+        }
     };
 }
 

@@ -13,10 +13,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
-    ConfigScope, ConfigTierPolicy, ConfigValue, CoreApi, CoreError, CorePluginWhitelist,
-    EntityValidationStatus, LogLevel, OpenedVaultFile, PluginCodeAuditability, PluginError,
-    PluginExecutionModel, PluginIsolationLevel, PluginOrigin, PluginPermission, PluginStatus,
-    PluginTrustRequirement, RiskLevel, RulesetOrigin, RuntimeMode, UiRegion, WasmMode,
+    ConfigScope, ConfigTierPolicy, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist,
+    EntityValidationStatus, EventReplay, LogLevel, OpenedVaultFile, PluginCodeAuditability,
+    PluginError, PluginExecutionModel, PluginIsolationLevel, PluginOrigin, PluginPermission,
+    PluginStatus, PluginTrustRequirement, RiskLevel, RulesetOrigin, RuntimeMode, UiRegion,
+    WasmMode,
 };
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -291,10 +292,6 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     assert!(
         plugins.iter().any(|entry| entry.id == "pdf"),
         "pdf core plugin must remain available"
-    );
-    assert!(
-        plugins.iter().any(|entry| entry.id == "mermaid"),
-        "mermaid core plugin must remain available"
     );
     assert!(
         plugins.iter().any(|entry| entry.id == "custom-note-tool"),
@@ -635,7 +632,6 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root.join("plugins/core/app-images/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
         repo_root.join("plugins/core/app-sync/plugin.nom"),
-        repo_root.join("plugins/core/mermaid/plugin.nom"),
         repo_root.join("plugins/core/pdf/plugin.nom"),
         repo_root.join("plugins/examples/mock-external/plugin.nom"),
         repo_root.join("plugins/examples/task-tracker/plugin.nom"),
@@ -855,67 +851,147 @@ fn off_lock_wasm_command_streams_file_without_base64_and_rejects_stale_epoch_or_
     let _ = fs::remove_dir_all(&vault_dir);
 }
 
-fn assert_mermaid_descriptor(core: &CoreApi) {
+fn write_synthetic_optional_block_plugin(core_dir: &Path) -> std::io::Result<()> {
+    let plugin_dir = core_dir.join("diagram-opt");
+    fs::create_dir_all(plugin_dir.join("rulesets"))?;
+    fs::create_dir_all(plugin_dir.join("ui"))?;
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7dIaGrAm01 2026-12-09T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id diagram-opt\n",
+            "    name \"Optional diagrams\"\n",
+            "    version 0.1.0\n",
+            "    description \"Synthetic optional Core diagram block plugin.\"\n",
+            "    origin core\n\n",
+            "    ui ui-main 2026-12-09T00:00:00Z {\n",
+            "        entry \"ui/diagram-block.js\"\n",
+            "    }\n\n",
+            "    ruleset_file rs-diagram 2026-12-09T00:00:00Z {\n",
+            "        path \"rulesets/diagram.nom\"\n",
+            "    }\n\n",
+            "    block_handler bh-diagram 2026-12-09T00:00:00Z {\n",
+            "        directive diagram_card\n",
+            "        applies_to *\n",
+            "        tag_name stratomicon-diagram-block\n",
+            "        priority 100\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    fs::write(
+        plugin_dir.join("rulesets").join("diagram.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "ruleset 7dIaGrAmR1 2026-12-09T00:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    version 0.1.0\n",
+            "    namespace core\n",
+            "    description \"Optional diagram block schema.\"\n\n",
+            "    block_rule blk-diagram-card 2026-12-09T00:00:00Z {\n",
+            "        directive diagram_card\n",
+            "        applies_to *\n",
+            "        sub_blocks closed\n",
+            "        unknown_fields preserve\n",
+            "        max_stmts 16\n",
+            "        field body {\n",
+            "            name body\n",
+            "            cardinality 1 1\n",
+            "            arg 1 {\n",
+            "                type string\n",
+            "            }\n",
+            "        }\n",
+            "        field caption {\n",
+            "            name caption\n",
+            "            cardinality 0 1\n",
+            "            arg 1 {\n",
+            "                type string\n",
+            "                length 0 256\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    fs::write(
+        plugin_dir.join("ui").join("diagram-block.js"),
+        "export {};\n",
+    )
+}
+
+fn assert_optional_block_plugin_descriptor(core: &CoreApi) {
     let plugins = core.list_plugins();
     let mut found = false;
-    for mermaid in &plugins {
-        if mermaid.id != "mermaid" {
+    for plugin in &plugins {
+        if plugin.id != "diagram-opt" {
             continue;
         }
         found = true;
-        assert_eq!(mermaid.origin, PluginOrigin::Core);
-        assert!(!mermaid.required, "mermaid must be optional, not required");
-        assert!(mermaid.active);
-        assert!(mermaid.enabled);
-        assert_eq!(mermaid.permissions, Vec::new());
-        assert_eq!(mermaid.ui_slots, Vec::new());
-        assert_eq!(mermaid.rulesets.len(), 1);
-        assert_eq!(mermaid.rulesets[0].path, "rulesets/mermaid.nom");
-        assert_eq!(mermaid.block_handlers.len(), 1);
-        assert_eq!(mermaid.block_handlers[0].directive, "mermaid_diagram");
-        assert_eq!(mermaid.block_handlers[0].applies_to, vec!["*"]);
+        assert_eq!(plugin.origin, PluginOrigin::Core);
+        assert!(
+            !plugin.required,
+            "diagram-opt must be optional, not required"
+        );
+        assert!(plugin.active);
+        assert!(plugin.enabled);
+        assert_eq!(plugin.permissions, Vec::new());
+        assert_eq!(plugin.ui_slots, Vec::new());
+        assert_eq!(plugin.rulesets.len(), 1);
+        assert_eq!(plugin.rulesets[0].path, "rulesets/diagram.nom");
+        assert_eq!(plugin.block_handlers.len(), 1);
+        assert_eq!(plugin.block_handlers[0].directive, "diagram_card");
+        assert_eq!(plugin.block_handlers[0].applies_to, vec!["*"]);
         assert_eq!(
-            mermaid.block_handlers[0].tag_name,
-            "stratomicon-mermaid-block"
+            plugin.block_handlers[0].tag_name,
+            "stratomicon-diagram-block"
         );
     }
-    assert!(found, "mermaid core plugin must be discovered");
+    assert!(found, "diagram-opt core plugin must be discovered");
 }
 
 #[test]
-fn optional_core_mermaid_plugin_loads_compiles_schema_validates_blocks_and_unloads_cleanly() {
-    let workspace = common::unique_temp_vault("core-mermaid-plugin");
+fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and_unloads_cleanly() {
+    let workspace = common::unique_temp_vault("core-optional-block-plugin");
     let vault_dir = workspace.join("vault");
+    let core_dir = workspace.join("core-plugins");
     let config_file = workspace.join("config.nom");
     fs::create_dir_all(&vault_dir).expect("create vault dir");
+    copy_directory_tree(
+        &common::repo_core_plugins_dir().join("app-docs"),
+        &core_dir.join("app-docs"),
+    )
+    .expect("copy app-docs core plugin");
+    write_synthetic_optional_block_plugin(&core_dir).expect("write diagram-opt plugin");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     core.configure_config_path(&config_file)
         .expect("configure config path");
-    core.configure_core_plugins_dir(&common::repo_core_plugins_dir())
-        .expect("load bundled core plugins");
+    core.configure_core_plugins_dir(&core_dir)
+        .expect("load core plugins");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
 
-    // 1. Mermaid loads as an optional zero-permission Core plugin with ruleset + block_handler.
-    assert_mermaid_descriptor(&core);
+    // 1. Optional plugin loads with zero permissions, ruleset, and block_handler.
+    assert_optional_block_plugin_descriptor(&core);
 
-    // 2. Compiled ActiveSchema includes mermaid_diagram alongside app-base document rules.
+    // 2. Compiled ActiveSchema includes diagram_card alongside app-docs document rules.
     let active_schema = core.ruleset_registry();
-    let mermaid_rule = active_schema
+    let diagram_rule = active_schema
         .all_block_rules()
         .iter()
-        .find(|rule| rule.directive() == "mermaid_diagram")
-        .expect("active schema must include mermaid_diagram block rule");
-    assert_eq!(mermaid_rule.namespace(), "core");
+        .find(|rule| rule.directive() == "diagram_card")
+        .expect("active schema must include diagram_card block rule");
+    assert_eq!(diagram_rule.namespace(), "core");
 
-    // 3. Valid mermaid_diagram block saves and validates cleanly inside a STRAT-DOC document.
+    // 3. Valid diagram_card block saves and validates cleanly inside a STRAT-DOC document.
     let valid_raw = concat!(
         "NOM 1.0.0\n\n",
         "document 7dOcM3rM01 2026-12-09T00:00:00Z {\n",
         "    doc_spec 0.1.0\n",
-        "    mermaid_diagram mRm1 2026-12-09T00:00:00Z {\n",
+        "    diagram_card dRg1 2026-12-09T00:00:00Z {\n",
         "        body \"flowchart TD\\n    A[Start] --> B[End]\"\n",
         "        caption \"Architecture overview\"\n",
         "    }\n",
@@ -959,40 +1035,40 @@ fn optional_core_mermaid_plugin_loads_compiles_schema_validates_blocks_and_unloa
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 
-    // 4. Disabling mermaid removes mermaid_diagram from ActiveSchema while preserving descriptor metadata and Layer 1 document content.
+    // 4. Disabling plugin removes diagram_card from ActiveSchema while preserving descriptor metadata and Layer 1 document content.
     let disabled = core
-        .set_plugin_enabled("mermaid", false)
-        .expect("disable mermaid");
+        .set_plugin_enabled("diagram-opt", false)
+        .expect("disable diagram-opt");
     assert!(!disabled.active);
     assert!(!disabled.enabled);
     assert_eq!(disabled.block_handlers.len(), 1);
-    assert_eq!(disabled.block_handlers[0].directive, "mermaid_diagram");
+    assert_eq!(disabled.block_handlers[0].directive, "diagram_card");
     assert!(
         !core
             .ruleset_registry()
             .all_block_rules()
             .iter()
-            .any(|rule| rule.directive() == "mermaid_diagram"),
-        "disabling mermaid must remove mermaid_diagram from active CompiledRegistry"
+            .any(|rule| rule.directive() == "diagram_card"),
+        "disabling diagram-opt must remove diagram_card from active CompiledRegistry"
     );
     let lossless_detail = core
         .get_entity("7dOcM3rM01")
-        .expect("existing mermaid document must stay readable when plugin is disabled");
+        .expect("existing diagram document must stay readable when plugin is disabled");
     assert_eq!(
         lossless_detail.file.entity.blocks[0].directive,
-        "mermaid_diagram"
+        "diagram_card"
     );
 
-    // 5. Re-enabling mermaid restores schema cleanly.
+    // 5. Re-enabling plugin restores schema cleanly.
     let reenabled = core
-        .set_plugin_enabled("mermaid", true)
-        .expect("re-enable mermaid");
+        .set_plugin_enabled("diagram-opt", true)
+        .expect("re-enable diagram-opt");
     assert!(reenabled.active);
     assert!(core
         .ruleset_registry()
         .all_block_rules()
         .iter()
-        .any(|rule| rule.directive() == "mermaid_diagram"));
+        .any(|rule| rule.directive() == "diagram_card"));
 
     let _ = fs::remove_dir_all(&workspace);
 }
@@ -1463,6 +1539,14 @@ fn sync_active_rulesets_preserves_core_rulesets_when_external_ruleset_read_fails
     )
     .expect("write ext ruleset");
 
+    let core_dir = workspace.join("core-plugins");
+    copy_directory_tree(
+        &common::repo_core_plugins_dir().join("app-docs"),
+        &core_dir.join("app-docs"),
+    )
+    .expect("copy app-docs core plugin");
+    write_synthetic_optional_block_plugin(&core_dir).expect("write diagram-opt plugin");
+
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
         .configure_config_path(&config_file)
@@ -1475,7 +1559,7 @@ fn sync_active_rulesets_preserves_core_rulesets_when_external_ruleset_read_fails
         )
         .expect("enable logging");
     let _ = core
-        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
@@ -1494,11 +1578,11 @@ fn sync_active_rulesets_preserves_core_rulesets_when_external_ruleset_read_fails
         .iter()
         .any(|rule| rule.directive() == "document"));
 
-    // Delete external ruleset file on disk after activation, then force ruleset resync via mermaid toggle.
+    // Delete external ruleset file on disk after activation, then force ruleset resync via diagram-opt toggle.
     fs::remove_file(&ext_ruleset_path).expect("delete external ruleset on disk");
     let _ = core
-        .set_plugin_enabled("mermaid", false)
-        .expect("toggle mermaid to trigger ruleset sync");
+        .set_plugin_enabled("diagram-opt", false)
+        .expect("toggle diagram-opt to trigger ruleset sync");
 
     // Core `document` ruleset must remain compiled and active (never wiped to empty).
     assert!(
@@ -1540,26 +1624,40 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     )
     .expect("write ext manifest");
 
-    // Step 1: In device config, disable `mermaid`, keep `pdf` enabled, keep `allow_external = false`.
+    let core_dir = workspace.join("core-plugins");
+    copy_directory_tree(
+        &common::repo_core_plugins_dir().join("pdf"),
+        &core_dir.join("pdf"),
+    )
+    .expect("copy pdf core plugin");
+    let opt_toggle_dir = core_dir.join("opt-toggle");
+    fs::create_dir_all(&opt_toggle_dir).expect("create opt-toggle dir");
+    fs::write(
+        opt_toggle_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7oPtToGg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id opt-toggle\n    name \"Opt toggle\"\n    version 0.1.0\n    origin core\n}\n",
+    )
+    .expect("write opt-toggle manifest");
+
+    // Step 1: In device config, disable `opt-toggle`, keep `pdf` enabled, keep `allow_external = false`.
     let mut setup = CoreApi::new(RuntimeMode::LocalVault);
     let _ = setup
         .configure_config_path(&config_file)
         .expect("init config");
     let _ = setup
-        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
     let vault_str = vault_dir.to_str().expect("utf8 path");
     let _ = setup.open_vault(vault_str, false).expect("open vault");
     let _ = setup
-        .set_plugin_enabled("mermaid", false)
-        .expect("disable mermaid in device config");
+        .set_plugin_enabled("opt-toggle", false)
+        .expect("disable opt-toggle in device config");
     let vault_id = setup
         .list_vaults()
         .active_vault_id
         .expect("registered vault id");
     assert!(setup.close_vault());
 
-    // Step 2: Write vault_local config overriding allow_external=true, pdf=disabled, mermaid=enabled.
+    // Step 2: Write vault_local config overriding allow_external=true, pdf=disabled, opt-toggle=enabled.
     let vault_local_dir = workspace.join("app").join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
     fs::write(
@@ -1576,7 +1674,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
                 "        plugin pdf {{\n",
                 "            enabled false\n",
                 "        }}\n",
-                "        plugin mermaid {{\n",
+                "        plugin opt-toggle {{\n",
                 "            enabled true\n",
                 "        }}\n",
                 "    }}\n",
@@ -1593,7 +1691,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         .configure_config_path(&config_file)
         .expect("reload config");
     let _ = core
-        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
     let _ = core.open_vault(vault_str, false).expect("reopen vault");
 
@@ -1606,7 +1704,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
 
     // Step 4: Inspect fresh CoreApi opening a different vault (pure device config):
     // - allow_external must still be false (not leaked from vault_local)
-    // - mermaid must still be disabled in device config (not erased by vault_local)
+    // - opt-toggle must still be disabled in device config (not erased by vault_local)
     // - pdf must still be enabled in device config (not leaked as disabled from vault_local)
     // - ext-toggle is disabled in device config
     let mut clean = CoreApi::new(RuntimeMode::LocalVault);
@@ -1614,7 +1712,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         .configure_config_path(&config_file)
         .expect("load device config");
     let _ = clean
-        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
     let _ = clean
         .open_vault(other_vault_dir.to_str().expect("utf8 path"), false)
@@ -1641,13 +1739,13 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         pdf_clean.enabled && pdf_clean.active,
         "vault_local pdf disable must never leak into device config.nom"
     );
-    let mermaid_clean = clean_plugins
+    let opt_toggle_clean = clean_plugins
         .iter()
-        .find(|entry| entry.id == "mermaid")
-        .expect("mermaid listed");
+        .find(|entry| entry.id == "opt-toggle")
+        .expect("opt-toggle listed");
     assert!(
-        !mermaid_clean.enabled && !mermaid_clean.active,
-        "vault_local mermaid enable must never erase device disable in device config.nom"
+        !opt_toggle_clean.enabled && !opt_toggle_clean.active,
+        "vault_local opt-toggle enable must never erase device disable in device config.nom"
     );
 
     let _ = fs::remove_dir_all(&workspace);
@@ -1820,6 +1918,937 @@ fn open_vault_isolates_malformed_external_plugin_and_corrupt_nomp_while_loading_
         2,
         "expected warning diagnostics for both broken dir and corrupt .nomp: {skipped_warnings:?}"
     );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_resurrect() {
+    let workspace = common::unique_temp_vault("vault-local-policy-sync");
+    let config_dir = workspace.join("app-state");
+    let config_file = config_dir.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let core_dir = workspace.join("core-plugins");
+    copy_directory_tree(
+        &common::repo_core_plugins_dir().join("pdf"),
+        &core_dir.join("pdf"),
+    )
+    .expect("copy pdf plugin");
+    let opt_dir = core_dir.join("opt-toggle");
+    fs::create_dir_all(&opt_dir).expect("create opt-toggle dir");
+    fs::write(
+        opt_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7oPtPoL001 2026-12-23T00:00:00Z {\n    plugin_spec 0.4.0\n    id opt-toggle\n    name \"Opt toggle\"\n    version 0.1.0\n    origin core\n}\n",
+    )
+    .expect("write opt-toggle manifest");
+
+    let ext_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-host");
+    fs::create_dir_all(&ext_dir).expect("create ext-host dir");
+    fs::write(
+        ext_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7eXtHoSt01 2026-12-23T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id ext-host\n",
+            "    name \"External host tool\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions system_fs:read system_fs:write os:launch wasm:execute\n",
+            "    wasm wasm-main 2026-12-23T00:00:00Z {\n",
+            "        path \"tool.wasm\"\n",
+            "        mode optional\n",
+            "        commands run\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write ext-host manifest");
+    fs::write(ext_dir.join("tool.wasm"), b"\0asm\x01\0\0\0").expect("write tool.wasm");
+
+    // Open vault once to register vault_id and inspect ext-host package_sha256.
+    let mut setup = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = setup
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let _ = setup
+        .configure_core_plugins_dir(&core_dir)
+        .expect("load core plugins");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let _ = setup.open_vault(vault_str, false).expect("open vault");
+    let vault_id = setup
+        .list_vaults()
+        .active_vault_id
+        .expect("registered vault id");
+    let digest = setup
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "ext-host")
+        .and_then(|entry| entry.package_sha256)
+        .expect("ext-host package sha256");
+    assert!(setup.close_vault());
+
+    // Write vault_local granting allow_external, host permissions, opt-toggle enabled=true,
+    // while explicitly denying wasm_approved=false on ext-host and enabled=false on pdf.
+    let vault_local_dir = config_dir.join("vaults").join(&vault_id);
+    fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
+    fs::write(
+        vault_local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4vAuLtLoC2 2026-12-23T00:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3pLgIn0009 2026-12-23T00:00:00Z {{\n",
+                "        allow_external true\n",
+                "        plugin ext-host {{\n",
+                "            approved_permissions os:launch system_fs:read system_fs:write\n",
+                "            permissions_sha256 \"{digest}\"\n",
+                "            wasm_approved false\n",
+                "        }}\n",
+                "        plugin opt-toggle {{\n",
+                "            enabled true\n",
+                "        }}\n",
+                "        plugin pdf {{\n",
+                "            enabled false\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id,
+            digest = digest
+        ),
+    )
+    .expect("write vault_local config");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("load device config");
+    let _ = core
+        .configure_core_plugins_dir(&core_dir)
+        .expect("load core plugins");
+    let _ = core.open_vault(vault_str, false).expect("reopen vault");
+
+    // Preconditions from vault_local.
+    core.require_plugin_host_permission("ext-host", PluginPermission::SystemFsWrite)
+        .expect("vault_local approved system_fs:write");
+    assert!(
+        !core
+            .list_plugins()
+            .into_iter()
+            .find(|entry| entry.id == "ext-host")
+            .expect("ext-host")
+            .wasm_approved
+    );
+
+    // 1. Deny bypass check: vault_local explicit denies must not be bypassed in memory.
+    let wasm_attempt = core
+        .set_plugin_wasm_approval("ext-host", true)
+        .expect("device wasm approval write");
+    assert!(
+        !wasm_attempt.wasm_approved,
+        "vault_local wasm_approved=false deny must remain effective in memory"
+    );
+    let pdf_attempt = core
+        .set_plugin_enabled("pdf", true)
+        .expect("device pdf enable write");
+    assert!(
+        !pdf_attempt.enabled && !pdf_attempt.active,
+        "vault_local enabled=false deny must remain effective in memory"
+    );
+
+    // 2. Revocation resurrection check: explicit revocations must persist past unrelated config writes.
+    let revoked_host = core
+        .set_plugin_host_permissions("ext-host", &[])
+        .expect("revoke host permissions");
+    assert_eq!(
+        revoked_host.approved_host_permissions,
+        Vec::<PluginPermission>::new()
+    );
+    assert!(core
+        .require_plugin_host_permission("ext-host", PluginPermission::SystemFsWrite)
+        .is_err());
+
+    let disabled_opt = core
+        .set_plugin_enabled("opt-toggle", false)
+        .expect("disable opt-toggle");
+    assert!(!disabled_opt.enabled && !disabled_opt.active);
+
+    let _ = core
+        .set_allow_external_plugins(false)
+        .expect("revoke allow_external");
+    assert!(core
+        .list_plugins()
+        .iter()
+        .all(|entry| entry.id != "ext-host" || !entry.active));
+
+    // Trigger apply_post_config_mutation_effects with an unrelated config write.
+    let _ = core
+        .set_config_option(
+            ConfigScope::module("global").expect("global scope"),
+            "theme",
+            ConfigValue::String("light".to_owned()),
+        )
+        .expect("unrelated theme write");
+
+    assert!(
+        core.require_plugin_host_permission("ext-host", PluginPermission::SystemFsWrite)
+            .is_err(),
+        "revoked system_fs:write must NOT resurrect after unrelated config write"
+    );
+    assert!(
+        core.list_plugins()
+            .iter()
+            .all(|entry| entry.id != "ext-host" || !entry.active),
+        "revoked allow_external must NOT resurrect after unrelated config write"
+    );
+    assert!(
+        core.list_plugins()
+            .into_iter()
+            .find(|entry| entry.id == "opt-toggle")
+            .is_some_and(|entry| !entry.enabled && !entry.active),
+        "revoked opt-toggle must NOT resurrect after unrelated config write"
+    );
+
+    // 3. Verify vault_local wasm_approved=true and partial host-permission shrink revocations
+    //    do not resurrect across unrelated config writes.
+    assert!(core.close_vault());
+    fs::write(
+        vault_local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4vAuLtLoC3 2026-12-23T00:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3pLgIn0010 2026-12-23T00:00:00Z {{\n",
+                "        allow_external true\n",
+                "        plugin ext-host {{\n",
+                "            approved_permissions os:launch system_fs:read system_fs:write\n",
+                "            permissions_sha256 \"{digest}\"\n",
+                "            wasm_approved true\n",
+                "            wasm_sha256 \"{digest}\"\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id,
+            digest = digest
+        ),
+    )
+    .expect("write vault_local wasm+host grants");
+    let _ = core
+        .open_vault(vault_str, false)
+        .expect("reopen vault with wasm grant");
+    assert!(core
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "ext-host")
+        .is_some_and(|entry| entry.wasm_approved));
+
+    let revoked_wasm = core
+        .set_plugin_wasm_approval("ext-host", false)
+        .expect("revoke vault_local wasm approval");
+    assert!(!revoked_wasm.wasm_approved);
+    let narrowed_host = core
+        .set_plugin_host_permissions("ext-host", &[PluginPermission::SystemFsRead])
+        .expect("narrow host permissions to system_fs:read only");
+    assert_eq!(
+        narrowed_host.approved_host_permissions,
+        vec![PluginPermission::SystemFsRead]
+    );
+
+    let _ = core
+        .set_config_option(
+            ConfigScope::module("global").expect("global scope"),
+            "theme",
+            ConfigValue::String("dark".to_owned()),
+        )
+        .expect("second unrelated theme write");
+    assert!(
+        core.list_plugins()
+            .into_iter()
+            .find(|entry| entry.id == "ext-host")
+            .is_some_and(|entry| !entry.wasm_approved),
+        "revoked vault_local wasm_approved must NOT resurrect on unrelated config write"
+    );
+    assert!(core
+        .require_plugin_host_permission("ext-host", PluginPermission::SystemFsRead)
+        .is_ok());
+    assert!(
+        core.require_plugin_host_permission("ext-host", PluginPermission::SystemFsWrite)
+            .is_err(),
+        "narrowed-away system_fs:write must NOT resurrect on unrelated config write"
+    );
+    assert!(
+        core.require_plugin_host_permission("ext-host", PluginPermission::OsLaunch)
+            .is_err(),
+        "narrowed-away os:launch must NOT resurrect on unrelated config write"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn failed_configure_core_plugins_dir_preserves_existing_core_plugins_and_ruleset_parity() {
+    let workspace = common::unique_temp_vault("core-plugins-atomic-reload");
+    let bad_dir = workspace.join("bad-core");
+    fs::create_dir_all(bad_dir.join("broken-core")).expect("create broken core dir");
+    fs::write(
+        bad_dir.join("broken-core").join("plugin.nom"),
+        "invalid { syntax",
+    )
+    .expect("write invalid core plugin.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let loaded_count = core
+        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .expect("load valid bundled Core plugins");
+    assert!(loaded_count > 0);
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-docs"));
+    assert!(core.ruleset_registry().entity_rule("document").is_some());
+
+    // 1. Failing configure_core_plugins_dir_excluding must preserve loaded Core plugins and rulesets.
+    let err = core
+        .configure_core_plugins_dir(&bad_dir)
+        .expect_err("malformed Core plugin manifest must fail");
+    assert!(matches!(err, CoreError::Plugin(_)));
+    assert!(
+        core.list_plugins()
+            .iter()
+            .any(|entry| entry.id == "app-docs"),
+        "failed configure_core_plugins_dir must preserve previously loaded Core plugins"
+    );
+    assert!(
+        core.ruleset_registry().entity_rule("document").is_some(),
+        "failed configure_core_plugins_dir must preserve compiled Core rulesets"
+    );
+
+    // 2. Failing configure_core_plugins_dir_verified (duplicate ID colliding with loaded external plugin)
+    //    must also preserve previously loaded Core plugins.
+    let vault_dir = workspace.join("vault");
+    let ext_collide = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-collide");
+    fs::create_dir_all(&ext_collide).expect("create colliding external plugin");
+    fs::write(
+        ext_collide.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7eXtCoLl01 2026-12-23T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-collide\n    name \"Ext collide\"\n    version 0.1.0\n    origin external\n}\n",
+    )
+    .expect("write ext-collide manifest");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault with ext-collide");
+
+    let verified_bad_dir = workspace.join("verified-collide-core");
+    let core_collide = verified_bad_dir.join("ext-collide");
+    fs::create_dir_all(&core_collide).expect("create colliding core dir");
+    fs::write(
+        core_collide.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7cOrCoLl01 2026-12-23T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-collide\n    name \"Core collide\"\n    version 0.1.0\n    origin core\n}\n",
+    )
+    .expect("write colliding core manifest");
+    let hash = stratomicon_plugin::compute_directory_package_sha256(&core_collide)
+        .expect("hash core-collide");
+    let mut whitelist = CorePluginWhitelist::new();
+    whitelist
+        .insert("ext-collide".to_owned(), hash)
+        .expect("insert whitelist entry");
+
+    let verified_err = core
+        .configure_core_plugins_dir_verified(&verified_bad_dir, &whitelist, &[])
+        .expect_err("core plugin colliding with loaded external plugin must fail");
+    assert!(matches!(
+        verified_err,
+        CoreError::Plugin(PluginError::DuplicatePluginId)
+    ));
+    assert!(
+        core.list_plugins()
+            .iter()
+            .any(|entry| entry.id == "app-docs"),
+        "failed configure_core_plugins_dir_verified must preserve previously loaded Core plugins"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn vault_local_stale_pins_and_narrow_grants_must_not_block_reapproval_or_expansion() {
+    let workspace = common::unique_temp_vault("vault-local-reapprove");
+    let config_dir = workspace.join("config");
+    let config_file = config_dir.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let external_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-host");
+    fs::create_dir_all(&external_dir).expect("create ext-host");
+    fs::write(
+        external_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7eXtHoSt01 2026-12-23T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id ext-host\n",
+            "    name \"External host tool\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions system_fs:read os:launch wasm:execute\n",
+            "    wasm wasm-main 2026-12-23T00:00:00Z {\n",
+            "        path \"tool.wasm\"\n",
+            "        mode optional\n",
+            "        commands run\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write manifest");
+    fs::write(external_dir.join("tool.wasm"), b"\0asm\x01\0\0\0").expect("write v1 wasm");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+    let vault_str = vault_dir.to_str().expect("utf8 vault");
+    let _ = core.open_vault(vault_str, false).expect("open vault");
+    let vault_id = core.list_vaults().active_vault_id.expect("vault id");
+    let old_digest = core
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == "ext-host")
+        .and_then(|plugin| plugin.package_sha256)
+        .expect("old digest");
+    assert!(core.close_vault());
+
+    // Seed vault_local with v1 hash-pinned grants.
+    let vault_local_dir = config_dir.join("vaults").join(&vault_id);
+    fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
+    fs::write(
+        vault_local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4vAuLtLoC9 2026-12-23T00:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3pLgIn0099 2026-12-23T00:00:00Z {{\n",
+                "        allow_external true\n",
+                "        plugin ext-host {{\n",
+                "            approved_permissions system_fs:read\n",
+                "            permissions_sha256 \"{old_digest}\"\n",
+                "            wasm_approved true\n",
+                "            wasm_sha256 \"{old_digest}\"\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id,
+            old_digest = old_digest
+        ),
+    )
+    .expect("write vault_local");
+
+    // Case C: Expanding [system_fs:read] -> [system_fs:read, os:launch] must take effect in active vault.
+    let _ = core.open_vault(vault_str, false).expect("open v1");
+    let expanded = core
+        .set_plugin_host_permissions(
+            "ext-host",
+            &[PluginPermission::SystemFsRead, PluginPermission::OsLaunch],
+        )
+        .expect("expand host permissions");
+    assert_eq!(
+        expanded.approved_host_permissions,
+        vec![PluginPermission::OsLaunch, PluginPermission::SystemFsRead],
+        "expanding host permissions must not be silently dropped by narrow vault_local grant"
+    );
+    assert!(core.close_vault());
+
+    // Re-seed stale v1 pin in vault_local, then upgrade plugin bytes so package_sha256 changes.
+    fs::write(
+        vault_local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4vAuLtLoC8 2026-12-23T00:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3pLgIn0098 2026-12-23T00:00:00Z {{\n",
+                "        allow_external true\n",
+                "        plugin ext-host {{\n",
+                "            approved_permissions system_fs:read\n",
+                "            permissions_sha256 \"{old_digest}\"\n",
+                "            wasm_approved true\n",
+                "            wasm_sha256 \"{old_digest}\"\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id,
+            old_digest = old_digest
+        ),
+    )
+    .expect("write stale v1 vault_local");
+    fs::write(external_dir.join("tool.wasm"), b"\0asm\x01\0\0\0\x00").expect("write v2 wasm");
+    let _ = core.open_vault(vault_str, false).expect("open v2");
+
+    // Case A: Re-approving WASM for v2 must succeed despite stale vault_local pin.
+    let reapproved_wasm = core
+        .set_plugin_wasm_approval("ext-host", true)
+        .expect("reapprove v2 wasm");
+    assert!(
+        reapproved_wasm.wasm_approved,
+        "re-approving WASM after plugin upgrade must succeed when vault_local held a stale pin"
+    );
+
+    // Case B: Re-approving system_fs:read for v2 must succeed despite stale vault_local pin.
+    let reapproved_host = core
+        .set_plugin_host_permissions("ext-host", &[PluginPermission::SystemFsRead])
+        .expect("reapprove v2 host permission");
+    assert_eq!(
+        reapproved_host.approved_host_permissions,
+        vec![PluginPermission::SystemFsRead],
+        "re-approving host permission after plugin upgrade must succeed when vault_local held a stale pin"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn every_extension_listed_by_list_file_handlers_must_be_configurable_via_set_file_handler() {
+    let workspace = common::unique_temp_vault("file-handler-ext-mismatch");
+    let vault_dir = workspace.join("vault");
+    let external_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("cpp-viewer");
+    fs::create_dir_all(external_dir.join("ui")).expect("create plugin dir");
+    fs::write(
+        external_dir.join("ui").join("cpp-viewer.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write ui script");
+    fs::write(
+        external_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7cPpViEw01 2026-12-23T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id cpp-viewer\n",
+            "    name \"C++ viewer\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions file:read\n",
+            "    file_handler fh-cpp 2026-12-23T00:00:00Z {\n",
+            "        extensions \".c++\" \"._tmp\" \".-bak\" \".cpp\"\n",
+            "        priority 10\n",
+            "        mode view\n",
+            "    }\n",
+            "    ui ui-main 2026-12-23T00:00:00Z {\n",
+            "        entry \"ui/cpp-viewer.js\"\n",
+            "        tag_name stratomicon-cpp-viewer\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(vault_dir.join("main.c++"), "int main() { return 0; }\n").expect("write main.c++");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+
+    let handlers = core.list_file_handlers();
+    assert!(
+        handlers.iter().any(|entry| entry.extension == ".cpp"),
+        "STRAT-CONFIG-008 valid extension .cpp must be listed"
+    );
+    for unconfigurable in [".c++", "._tmp", ".-bak"] {
+        assert!(
+            !handlers.iter().any(|entry| entry.extension == unconfigurable),
+            "non-STRAT-CONFIG-008 extension `{unconfigurable}` must not be advertised in list_file_handlers"
+        );
+    }
+    for entry in &handlers {
+        let updated = core.set_file_handler(&entry.extension, "external");
+        assert!(
+            updated.is_ok(),
+            "every extension returned by list_file_handlers (`{}`) must be accepted by set_file_handler: {updated:?}",
+            entry.extension
+        );
+    }
+
+    // Plugin file dispatch for .c++ must remain functional even though .c++ is excluded from config.nom overrides.
+    let opened = core
+        .open_vault_file("main.c++", None)
+        .expect("open main.c++");
+    assert!(
+        matches!(opened, OpenedVaultFile::PluginHandled { .. }),
+        "plugin dispatch for .c++ must remain active: {opened:?}"
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_and_emit_events() {
+    let workspace = common::unique_temp_vault("partial-policy-revoke-rulesets");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let ext_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-rules");
+    fs::create_dir_all(ext_dir.join("rulesets")).expect("create ext ruleset dir");
+    fs::write(
+        ext_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7eXtRuLe01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id ext-rules\n",
+            "    name \"External rules\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    ruleset_file rs-main 2026-12-06T00:00:00Z {\n",
+            "        path \"rulesets/schema.nom\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        ext_dir.join("rulesets").join("schema.nom"),
+        "NOM 1.0.0\n\nruleset 7rUlEeXt01 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace ext-rules\n    version 0.1.0\n}\n",
+    )
+    .expect("write schema.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("init device config");
+    let vault_str = vault_dir.to_str().expect("utf8");
+    let _ = core.open_vault(vault_str, false).expect("register vault");
+    let vault_id = core.list_vaults().active_vault_id.expect("vault id");
+    assert!(core.close_vault());
+
+    let vault_local_dir = workspace.join("vaults").join(&vault_id);
+    fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
+    fs::write(
+        vault_local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4vAuLtLoC9 2026-12-23T00:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3pLgIn0099 2026-12-23T00:00:00Z {{\n",
+                "        allow_external true\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id
+        ),
+    )
+    .expect("write vault_local config");
+
+    let _ = core
+        .open_vault(vault_str, false)
+        .expect("reopen with vault_local allow_external=true");
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|plugin| plugin.id == "ext-rules" && plugin.active));
+    assert!(core
+        .ruleset_registry()
+        .rulesets()
+        .iter()
+        .any(|meta| meta.namespace == "ext-rules"));
+
+    // Cause device config.nom write to fail while vault_local revocation still succeeds.
+    fs::remove_file(&config_file).expect("remove device config.nom");
+    fs::create_dir(&config_file).expect("replace device config.nom with directory");
+    let cursor = core.current_event_seq();
+
+    assert!(
+        core.set_allow_external_plugins(false).is_err(),
+        "device config write must fail when config.nom is a directory"
+    );
+
+    assert!(
+        !core
+            .list_plugins()
+            .iter()
+            .any(|plugin| plugin.id == "ext-rules" && plugin.active),
+        "ext-rules is now inactive"
+    );
+    assert!(
+        !core
+            .ruleset_registry()
+            .rulesets()
+            .iter()
+            .any(|meta| meta.namespace == "ext-rules"),
+        "revoked inactive plugin ruleset must not remain active in PluginService::rulesets"
+    );
+    assert!(
+        !core
+            .read_handle()
+            .ruleset_registry()
+            .rulesets()
+            .iter()
+            .any(|meta| meta.namespace == "ext-rules"),
+        "revoked inactive plugin ruleset must not remain published in CoreReadHandle"
+    );
+    let events = match core.events_since(cursor) {
+        EventReplay::Events(list) => Some(list),
+        EventReplay::ResyncRequired { .. } => None,
+    }
+    .expect("expected retained events");
+    assert!(
+        events
+            .iter()
+            .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)),
+        "must emit CoreEvent::PluginsChanged when vault_local revocation changed effective plugin policy"
+    );
+    assert!(
+        events.iter().any(|envelope| matches!(
+            envelope.event,
+            CoreEvent::ConfigChanged {
+                scope: ConfigScope::Module(ref module),
+                ..
+            } if module == "plugins"
+        )),
+        "must emit CoreEvent::ConfigChanged for module plugins when vault_local revocation mutated effective config"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_and_emit_events() {
+    let workspace = common::unique_temp_vault("partial-policy-revoke-per-plugin");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let ext_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-full");
+    fs::create_dir_all(ext_dir.join("rulesets")).expect("create ext ruleset dir");
+    fs::write(ext_dir.join("tool.wasm"), b"\0asm\x01\0\0\0").expect("write tool.wasm");
+    fs::write(
+        ext_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7eXtFuLl01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id ext-full\n",
+            "    name \"External full\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions file:read wasm:execute system_fs:read\n",
+            "    wasm wasm-main 2026-12-06T00:00:00Z {\n",
+            "        path \"tool.wasm\"\n",
+            "        mode required\n",
+            "        commands run\n",
+            "    }\n",
+            "    ruleset_file rs-main 2026-12-06T00:00:00Z {\n",
+            "        path \"rulesets/schema.nom\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        ext_dir.join("rulesets").join("schema.nom"),
+        "NOM 1.0.0\n\nruleset 7rUlEfUl01 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace ext-full\n    version 0.1.0\n}\n",
+    )
+    .expect("write schema.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("init device config");
+    let vault_str = vault_dir.to_str().expect("utf8");
+    let _ = core.open_vault(vault_str, false).expect("open vault");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+    let package_sha = core
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == "ext-full")
+        .and_then(|plugin| plugin.package_sha256)
+        .expect("package sha256");
+    // Disable ext-full in device config so vault_local enabled=true overrides it.
+    let _ = core
+        .set_plugin_enabled("ext-full", false)
+        .expect("disable ext-full in device config");
+    let vault_id = core.list_vaults().active_vault_id.expect("vault id");
+    assert!(core.close_vault());
+
+    let vault_local_dir = workspace.join("vaults").join(&vault_id);
+    fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
+    fs::write(
+        vault_local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4vAuLtLoC8 2026-12-23T00:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3pLgIn0098 2026-12-23T00:00:00Z {{\n",
+                "        plugin ext-full {{\n",
+                "            enabled true\n",
+                "            wasm_approved true\n",
+                "            wasm_sha256 \"{package_sha}\"\n",
+                "            approved_permissions system_fs:read\n",
+                "            permissions_sha256 \"{package_sha}\"\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id,
+            package_sha = package_sha,
+        ),
+    )
+    .expect("write vault_local config");
+
+    let _ = core
+        .open_vault(vault_str, false)
+        .expect("reopen with vault_local grants");
+    let active_before = core
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == "ext-full")
+        .expect("ext-full descriptor");
+    assert!(active_before.active);
+    assert!(active_before.wasm_approved);
+    assert_eq!(
+        active_before.approved_host_permissions,
+        vec![PluginPermission::SystemFsRead]
+    );
+    assert!(core
+        .ruleset_registry()
+        .rulesets()
+        .iter()
+        .any(|meta| meta.namespace == "ext-full"));
+
+    // Cause device config.nom writes to fail while vault_local revocations succeed.
+    fs::remove_file(&config_file).expect("remove device config.nom");
+    fs::create_dir(&config_file).expect("replace device config.nom with directory");
+
+    // 1. Revoke host permissions -> must emit PluginsChanged and ConfigChanged.
+    let cursor_host = core.current_event_seq();
+    assert!(core.set_plugin_host_permissions("ext-full", &[]).is_err());
+    let after_host = core
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == "ext-full")
+        .expect("ext-full after host revoke");
+    assert_eq!(
+        after_host.approved_host_permissions,
+        Vec::<PluginPermission>::new()
+    );
+    let host_events = match core.events_since(cursor_host) {
+        EventReplay::Events(list) => Some(list),
+        EventReplay::ResyncRequired { .. } => None,
+    }
+    .expect("expected host events");
+    assert!(host_events
+        .iter()
+        .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)));
+    assert!(host_events.iter().any(|envelope| matches!(
+        envelope.event,
+        CoreEvent::ConfigChanged {
+            scope: ConfigScope::Module(ref module),
+            ..
+        } if module == "plugins"
+    )));
+
+    // 2. Disable plugin via set_plugin_enabled(false) while still active -> vault_local
+    // enabled=true is revoked, falling back to device enabled=false, unloading ruleset and
+    // emitting both PluginsChanged and ConfigChanged.
+    let cursor_enabled = core.current_event_seq();
+    assert!(core.set_plugin_enabled("ext-full", false).is_err());
+    let after_disable = core
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == "ext-full")
+        .expect("ext-full after disable");
+    assert!(!after_disable.enabled);
+    assert!(!after_disable.active);
+    assert!(
+        !core
+            .ruleset_registry()
+            .rulesets()
+            .iter()
+            .any(|meta| meta.namespace == "ext-full"),
+        "revoking vault_local enabled=true via partial rollback must unload ruleset"
+    );
+    assert!(!core
+        .read_handle()
+        .ruleset_registry()
+        .rulesets()
+        .iter()
+        .any(|meta| meta.namespace == "ext-full"));
+    let enabled_events = match core.events_since(cursor_enabled) {
+        EventReplay::Events(list) => Some(list),
+        EventReplay::ResyncRequired { .. } => None,
+    }
+    .expect("expected enabled events");
+    assert!(enabled_events
+        .iter()
+        .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)));
+    assert!(enabled_events.iter().any(|envelope| matches!(
+        envelope.event,
+        CoreEvent::ConfigChanged {
+            scope: ConfigScope::Module(ref module),
+            ..
+        } if module == "plugins"
+    )));
+
+    // 3. Revoke WASM approval -> vault_local wasm_approved=true is revoked, emitting PluginsChanged
+    // and ConfigChanged.
+    let cursor_wasm = core.current_event_seq();
+    assert!(core.set_plugin_wasm_approval("ext-full", false).is_err());
+    let after_wasm = core
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == "ext-full")
+        .expect("ext-full after wasm revoke");
+    assert!(!after_wasm.wasm_approved);
+    let wasm_events = match core.events_since(cursor_wasm) {
+        EventReplay::Events(list) => Some(list),
+        EventReplay::ResyncRequired { .. } => None,
+    }
+    .expect("expected wasm events");
+    assert!(wasm_events
+        .iter()
+        .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)));
+    assert!(wasm_events.iter().any(|envelope| matches!(
+        envelope.event,
+        CoreEvent::ConfigChanged {
+            scope: ConfigScope::Module(ref module),
+            ..
+        } if module == "plugins"
+    )));
 
     let _ = fs::remove_dir_all(&workspace);
 }

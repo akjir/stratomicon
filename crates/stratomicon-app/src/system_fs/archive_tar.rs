@@ -3,7 +3,7 @@
 
 //! Gzipped POSIX USTAR `.tar.gz` archive writer for `context.systemFs.compressEntries`.
 
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -67,18 +67,13 @@ pub(super) fn split_ustar_path(path: &str) -> Result<(&str, &str), IpcError> {
 ///
 /// # Errors
 ///
-/// Returns [`IpcError`] when creating the output file, validating headers, streaming payloads, or cancelling fails.
+/// Returns [`IpcError`] when validating headers, streaming payloads, flushing, or cancelling fails.
 pub(super) fn write_tar_gz_archive(
-    output_path: &Path,
+    output_file: File,
     entries: &[CollectedArchiveEntry],
     cancel_flag: &AtomicBool,
 ) -> Result<(), IpcError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output_path)
-        .map_sysfs_io()?;
-    let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::default());
+    let mut encoder = GzEncoder::new(BufWriter::new(output_file), Compression::default());
     let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES].into_boxed_slice();
 
     for entry in entries {

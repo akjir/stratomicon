@@ -5,8 +5,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use stratomicon_core::CoreApi;
+use stratomicon_core::{CoreApi, PluginPermission};
 
+use crate::dto::PluginDescriptorDto;
 use crate::error::IpcError;
 
 use super::jobs::{JobLease, JobRegistry};
@@ -31,6 +32,22 @@ impl SystemFsRuntime {
         }
     }
 
+    /// Signals cancellation for every active desktop System-FS job across all plugins.
+    pub fn cancel_all_jobs(&self) {
+        self.jobs.cancel_all();
+    }
+
+    /// Signals cancellation for every active desktop System-FS job owned by `plugin_id`.
+    pub fn cancel_all_jobs_for_plugin(&self, plugin_id: &str) {
+        self.jobs.cancel_all_for_plugin(plugin_id);
+    }
+
+    /// Signals cancellation for every active desktop System-FS job owned by any plugin in `plugin_ids`.
+    #[cfg(test)]
+    pub(crate) fn cancel_all_jobs_for_plugins(&self, plugin_ids: &[String]) {
+        self.jobs.cancel_all_for_plugins(plugin_ids);
+    }
+
     /// Signals cancellation for an active job owned by `plugin_id`, returning true if matched.
     ///
     /// # Errors
@@ -39,6 +56,30 @@ impl SystemFsRuntime {
     /// [`IpcError::SystemFsUnavailable`] on Android, or [`IpcError::StateUnavailable`] on lock poison.
     pub fn cancel_job(&self, plugin_id: &str, raw_job_id: &str) -> Result<bool, IpcError> {
         self.jobs.cancel_job(plugin_id, raw_job_id)
+    }
+
+    /// Cancels every active job whose plugin is missing from `descriptors`, inactive, or no longer
+    /// holds the required `system_fs:*` host permission.
+    pub fn cancel_jobs_for_descriptors(&self, descriptors: &[PluginDescriptorDto]) {
+        self.jobs.cancel_jobs_for_descriptors(descriptors);
+    }
+
+    /// Cancels active jobs owned by `plugin_id` no longer authorized under `(active, approved_permissions)`.
+    pub fn cancel_unauthorized_jobs_for_plugin(
+        &self,
+        plugin_id: &str,
+        active: bool,
+        approved_permissions: &[&str],
+    ) {
+        self.jobs
+            .cancel_unauthorized_for_plugin(plugin_id, active, approved_permissions);
+    }
+
+    /// Returns true when at least one cancelable System-FS job is currently registered.
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub fn has_active_jobs(&self) -> bool {
+        self.jobs.has_active_jobs()
     }
 
     /// Returns true when the specific watcher identifier is currently active.
@@ -61,12 +102,35 @@ impl SystemFsRuntime {
     ///
     /// Returns [`IpcError`] when the job ID is invalid, duplicate, concurrency capacity is full,
     /// or the platform is Android.
+    #[cfg(test)]
     pub fn register_job(
         &self,
         plugin_id: &str,
         requested_id: Option<&str>,
     ) -> Result<JobLease, IpcError> {
         self.jobs.register_job(plugin_id, requested_id)
+    }
+
+    /// Registers a cancelable job bound to `plugin_id` and pinned to `required_permission`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the job ID is invalid, duplicate, concurrency capacity is full,
+    /// or the platform is Android.
+    pub fn register_job_with_permission(
+        &self,
+        plugin_id: &str,
+        required_permission: PluginPermission,
+        requested_id: Option<&str>,
+    ) -> Result<JobLease, IpcError> {
+        self.jobs
+            .register_job_with_permission(plugin_id, required_permission, requested_id)
+    }
+
+    /// Schedules an off-lock plugin permission and active-state reconciliation for active jobs.
+    #[cfg(not(target_os = "android"))]
+    pub fn schedule_job_revocation_check(&self, core: Arc<Mutex<CoreApi>>) {
+        self.jobs.schedule_plugin_revocation_check(core);
     }
 
     /// Schedules an off-lock plugin permission and active-state reconciliation for active watchers.

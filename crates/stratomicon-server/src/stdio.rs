@@ -138,11 +138,16 @@ where
 {
     let mut oversized = false;
     loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(finish_eof(output, oversized));
-        }
-        let (consumed, found_newline) = scan_chunk_for_newline(available, output, &mut oversized);
+        let (consumed, found_newline) = match reader.fill_buf().await {
+            Ok(available) => {
+                if available.is_empty() {
+                    return Ok(finish_eof(output, oversized));
+                }
+                scan_chunk_for_newline(available, output, &mut oversized)
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ServerError::Io(error)),
+        };
         reader.consume(consumed);
         if found_newline {
             if !oversized && output.last() == Some(&b'\r') {
@@ -193,24 +198,36 @@ fn shrink_line_buffer(line_buffer: &mut Vec<u8>) {
     }
 }
 
-/// Writes a newline-terminated JSON byte buffer in one call, treating `BrokenPipe` as clean exit.
+/// Writes a newline-terminated JSON byte buffer, retrying `EINTR` and treating `BrokenPipe` as clean exit.
 async fn write_encoded_line<W>(writer: &mut W, encoded: &[u8]) -> Result<LoopStep, ServerError>
 where
     W: AsyncWrite + Unpin,
 {
-    if let Err(error) = writer.write_all(encoded).await {
-        if error.kind() == ErrorKind::BrokenPipe {
-            return Ok(LoopStep::Stop);
+    let mut remaining = encoded;
+    while !remaining.is_empty() {
+        match writer.write(remaining).await {
+            Ok(0) => {
+                return Err(ServerError::Io(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write complete stdio frame",
+                )));
+            }
+            Ok(written) => {
+                remaining = remaining.get(written..).unwrap_or_default();
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(LoopStep::Stop),
+            Err(error) => return Err(ServerError::Io(error)),
         }
-        return Err(ServerError::Io(error));
     }
-    if let Err(error) = writer.flush().await {
-        if error.kind() == ErrorKind::BrokenPipe {
-            return Ok(LoopStep::Stop);
+    loop {
+        match writer.flush().await {
+            Ok(()) => return Ok(LoopStep::Continue),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(LoopStep::Stop),
+            Err(error) => return Err(ServerError::Io(error)),
         }
-        return Err(ServerError::Io(error));
     }
-    Ok(LoopStep::Continue)
 }
 
 /// Serializes `payload` and a trailing `\n` in one write call, treating `BrokenPipe` as clean exit.
@@ -318,5 +335,124 @@ mod tests {
         shrink_line_buffer(&mut buffer);
         assert_eq!(buffer, b"");
         assert!(buffer.capacity() <= INITIAL_STDIO_LINE_CAPACITY * 2);
+    }
+
+    struct InterruptedReader {
+        data: Vec<u8>,
+        interrupted_once: bool,
+        position: usize,
+    }
+
+    impl tokio::io::AsyncRead for InterruptedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncBufRead for InterruptedReader {
+        fn poll_fill_buf(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<&[u8]>> {
+            if !self.interrupted_once {
+                self.interrupted_once = true;
+                return Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::Interrupted,
+                    "simulated eintr on fill_buf",
+                )));
+            }
+            let this = self.get_mut();
+            let slice = this.data.get(this.position..).unwrap_or_default();
+            Poll::Ready(Ok(slice))
+        }
+
+        fn consume(mut self: Pin<&mut Self>, amount: usize) {
+            self.position = self.position.saturating_add(amount).min(self.data.len());
+        }
+    }
+
+    struct InterruptedWriter {
+        flushed_interrupted_once: bool,
+        output: Vec<u8>,
+        write_interrupted_once: bool,
+    }
+
+    impl AsyncWrite for InterruptedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if !self.write_interrupted_once {
+                self.write_interrupted_once = true;
+                return Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::Interrupted,
+                    "simulated eintr on write",
+                )));
+            }
+            let chunk_len = bytes.len().min(7);
+            if let Some(chunk) = bytes.get(..chunk_len) {
+                self.output.extend_from_slice(chunk);
+            }
+            Poll::Ready(Ok(chunk_len))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.flushed_interrupted_once {
+                self.flushed_interrupted_once = true;
+                return Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::Interrupted,
+                    "simulated eintr on flush",
+                )));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_loop_retries_interrupted_reads_writes_and_flushes() {
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let mut request_line = br#"{"jsonrpc":"2.0","id":42,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec();
+        request_line.push(b'\n');
+
+        let reader = InterruptedReader {
+            data: request_line,
+            interrupted_once: false,
+            position: 0,
+        };
+        let mut writer = InterruptedWriter {
+            flushed_interrupted_once: false,
+            output: Vec::new(),
+            write_interrupted_once: false,
+        };
+
+        run_stdio_loop(&state, reader, &mut writer)
+            .await
+            .expect("EINTR must be retried transparently across read, write, and flush");
+
+        assert!(writer.write_interrupted_once);
+        assert!(writer.flushed_interrupted_once);
+        let response_text = String::from_utf8(writer.output).expect("valid utf8 response");
+        let parsed: JsonValue =
+            serde_json::from_str(response_text.trim()).expect("valid JSON-RPC response");
+        assert_eq!(parsed["id"], serde_json::json!(42));
+        assert_eq!(
+            parsed["result"]["resultType"],
+            serde_json::json!("complete")
+        );
     }
 }

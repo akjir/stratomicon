@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use stratomicon_library::{generate_unique_entity_id, is_valid_entity_id, NomUtcTimestamp};
 
 use crate::error::CoreError;
+use crate::runtime::VaultPath;
 
 use super::codec::StoredConfigFile;
 use super::types::{
     ConfigDocument, ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord,
-    MAX_CONFIG_SCOPES,
+    MAX_CONFIG_SCOPES, MAX_KNOWN_VAULTS,
 };
 use super::validation::{is_valid_plugin_namespace, split_file_handler_value};
 
@@ -95,7 +96,11 @@ fn migrate_legacy_vaults(
     let mut seen_legacy_ids = BTreeSet::new();
     if let Some(ConfigValue::StringList(raw_ids)) = options.get("vault_ids") {
         for candidate in raw_ids {
-            if options.contains_key(candidate) && seen_legacy_ids.insert(candidate.as_str()) {
+            if candidate != "active_id"
+                && candidate != "vault_ids"
+                && options.contains_key(candidate)
+                && seen_legacy_ids.insert(candidate.as_str())
+            {
                 ordered_legacy_ids.push(candidate.clone());
             }
         }
@@ -108,9 +113,18 @@ fn migrate_legacy_vaults(
 
     let mut id_remap = BTreeMap::new();
     let mut used_ids = BTreeSet::new();
-    let mut records = Vec::with_capacity(ordered_legacy_ids.len());
+    let mut records = Vec::with_capacity(ordered_legacy_ids.len().min(MAX_KNOWN_VAULTS));
     for legacy_id in ordered_legacy_ids {
-        let Some(ConfigValue::String(path)) = options.get(&legacy_id) else {
+        if records.len() >= MAX_KNOWN_VAULTS {
+            break;
+        }
+        let Some(ConfigValue::String(raw_path)) = options.get(&legacy_id) else {
+            continue;
+        };
+        if raw_path.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed_path) = VaultPath::parse(raw_path) else {
             continue;
         };
         let new_id = if is_valid_entity_id(&legacy_id) && used_ids.insert(legacy_id.clone()) {
@@ -126,7 +140,7 @@ fn migrate_legacy_vaults(
         id_remap.insert(legacy_id, new_id.clone());
         records.push(StoredVaultRecord {
             id: new_id,
-            path: path.clone(),
+            path: parsed_path.as_str().to_owned(),
         });
     }
 
@@ -135,4 +149,58 @@ fn migrate_legacy_vaults(
         _ => None,
     };
     stored.set_vault_registry(&records, active_id.as_deref(), now)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::super::legacy_codec::parse_config_nom;
+    use super::*;
+
+    #[test]
+    fn legacy_vault_migration_must_filter_invalid_paths_and_cap_known_vaults_for_raw_save_validity()
+    {
+        let legacy_invalid_paths = concat!(
+            "config {\n",
+            "    section \"vaults\" {\n",
+            "        option \"active_id\" \"vlt-bad\"\n",
+            "        option \"vlt-bad\" \"/tmp/../escape\"\n",
+            "        option \"vlt-empty\" \"\"\n",
+            "        option \"vlt-good\" \"/tmp/valid-vault\"\n",
+            "        option_list \"vault_ids\" \"vlt-bad\" \"vlt-empty\" \"vlt-good\"\n",
+            "    }\n",
+            "}\n",
+        );
+        let legacy_doc = parse_config_nom(legacy_invalid_paths).expect("legacy parse");
+        let now = NomUtcTimestamp::parse_strict("2026-12-06T12:00:00Z").expect("timestamp");
+        let migrated = StoredConfigFile::from_legacy_document(&legacy_doc, now).expect("migrate");
+        let canonical = migrated.to_canonical_nom().expect("canonical");
+        assert!(
+            StoredConfigFile::parse_strict_raw(&canonical, Some(ConfigTier::Device)).is_ok(),
+            "migrated vaults with bad legacy entries must still pass parse_strict_raw:\n{canonical}"
+        );
+        let (active_id, entries) = migrated.read_vault_entries();
+        assert_eq!(active_id, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "/tmp/valid-vault");
+
+        let mut legacy_too_many = String::from("config {\n    section \"vaults\" {\n");
+        for index in 0..65 {
+            let _ = writeln!(
+                legacy_too_many,
+                "        option \"vlt-{index:02}\" \"/tmp/vault-{index:02}\""
+            );
+        }
+        legacy_too_many.push_str("    }\n}\n");
+        let many_doc = parse_config_nom(&legacy_too_many).expect("legacy parse 65 vaults");
+        let migrated_many =
+            StoredConfigFile::from_legacy_document(&many_doc, now).expect("migrate 65 vaults");
+        let canonical_many = migrated_many.to_canonical_nom().expect("canonical");
+        assert!(
+            StoredConfigFile::parse_strict_raw(&canonical_many, Some(ConfigTier::Device)).is_ok(),
+            "migrated config.nom must not exceed MAX_KNOWN_VAULTS (64)"
+        );
+        assert_eq!(migrated_many.read_vault_entries().1.len(), 64);
+    }
 }

@@ -17,7 +17,10 @@ use stratomicon_ruleset::{validate, CompiledRegistry};
 
 use crate::error::CoreError;
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus};
-use crate::mutation::{assemble_entity_detail_degraded, collect_ruleset_authoring_errors};
+use crate::mutation::{
+    assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
+    has_live_duplicate_nom_on_disk,
+};
 use crate::nom::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span, EntityDetail,
     EntitySummary, NomDiagnostic, RawNomValidation,
@@ -258,7 +261,7 @@ impl CoreReadSession {
         let mut relative_path = index
             .find_relative_path(entity_id)?
             .ok_or(CoreError::EntityNotFound)?;
-        let raw_nom = match read_nom_for_entity(&snapshot.files, &relative_path) {
+        let mut raw_nom = match read_nom_for_entity(&snapshot.files, &relative_path) {
             Ok(content) => content,
             Err(error) if is_not_found_error(&error) => {
                 // Concurrent move or delete between index lookup and disk read: re-check once.
@@ -280,7 +283,28 @@ impl CoreReadSession {
             Err(error) => return Err(error),
         };
 
-        let file = parse_nom_base_str(&raw_nom)?;
+        let mut file = parse_nom_base_str(&raw_nom)?;
+        if file.entity.id != entity_id {
+            // Concurrent move + create at the old path: re-query index once before failing closed.
+            let Some(refreshed_path) = index.find_relative_path(entity_id)? else {
+                return Err(CoreError::EntityNotFound);
+            };
+            if refreshed_path == relative_path {
+                return Err(CoreError::EntityIdMismatch);
+            }
+            relative_path = refreshed_path;
+            raw_nom = match read_nom_for_entity(&snapshot.files, &relative_path) {
+                Ok(content) => content,
+                Err(retry_error) if is_not_found_error(&retry_error) => {
+                    return Err(CoreError::EntityNotFound);
+                }
+                Err(retry_error) => return Err(retry_error),
+            };
+            file = parse_nom_base_str(&raw_nom)?;
+            if file.entity.id != entity_id {
+                return Err(CoreError::EntityIdMismatch);
+            }
+        }
         assemble_entity_detail_read_only(
             index,
             connection.health_status(),
@@ -484,9 +508,13 @@ impl CoreReadSession {
             Ok((connection, wait)) => {
                 self.record_wait(wait);
                 let index = connection.index()?;
-                if let Some(diagnostic) =
-                    check_duplicate_entity_id_read_only(index, Some(&validated), &raw_nom, &file)?
-                {
+                if let Some(diagnostic) = check_duplicate_entity_id_read_only(
+                    &snapshot.files,
+                    index,
+                    Some(&validated),
+                    &raw_nom,
+                    &file,
+                )? {
                     return Ok(build_invalid_nom_response(
                         &validated, raw_nom, size_bytes, diagnostic,
                     ));
@@ -505,13 +533,15 @@ impl CoreReadSession {
                 })
             }
             Err(CoreError::IndexDegraded) => {
+                let (health, wait) = snapshot.read_pool.health_snapshot()?;
+                self.record_wait(wait);
                 let validation = validate(&file, &rulesets);
                 let detail = assemble_entity_detail_degraded(
                     &validated,
                     raw_nom,
                     file,
                     validation,
-                    IndexHealthStatus::Degraded,
+                    health.status,
                 );
                 Ok(OpenedVaultFile::NomEntity {
                     detail: Box::new(detail),
@@ -618,6 +648,7 @@ impl CoreReadSession {
                 self.record_wait(wait);
                 let index = connection.index()?;
                 if let Some(diagnostic) = check_duplicate_entity_id_read_only(
+                    &snapshot.files,
                     index,
                     validated_path.as_ref(),
                     raw_source,
@@ -730,8 +761,9 @@ fn build_invalid_nom_response(
     }
 }
 
-/// Checks whether `file.entity.id` collides with another indexed `.nom` path via `index`.
+/// Checks whether `file.entity.id` collides with another distinct live `.nom` file on disk.
 fn check_duplicate_entity_id_read_only(
+    files: &FileStore,
     index: &ReadOnlyVaultIndex,
     relative_path: Option<&RelativeNomPath>,
     raw_source: &str,
@@ -740,7 +772,14 @@ fn check_duplicate_entity_id_read_only(
     match index.find_relative_path(&file.entity.id) {
         Ok(Some(existing_path)) => {
             let same_file = relative_path.is_some_and(|current| current == &existing_path);
-            if same_file {
+            if same_file
+                || !has_live_duplicate_nom_on_disk(
+                    files,
+                    &existing_path,
+                    relative_path,
+                    &file.entity.id,
+                )
+            {
                 return Ok(None);
             }
             let id_span =

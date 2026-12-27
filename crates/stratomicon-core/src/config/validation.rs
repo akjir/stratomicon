@@ -15,7 +15,7 @@ use crate::history::{
     MIN_HISTORY_TOTAL_BYTES,
 };
 use crate::sync::webdav_config::{
-    normalize_webdav_base_path, validate_webdav_url, validate_webdav_username, WebDavSyncMode,
+    normalize_webdav_base_path, validate_webdav_url, validate_webdav_username,
     MAX_WEBDAV_SYNC_INTERVAL_SECONDS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
 };
 
@@ -492,6 +492,8 @@ pub(super) fn validate_core_option_value(
             }
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
+        ("plugins", "approved_external_wasm" | "disabled")
+        | ("vaults", "active_id" | "vault_ids") => Err(CoreError::ConfigInvalidKey),
         ("server", "bind_address") => match value {
             ConfigValue::String(address) if is_valid_loopback_bind_address(address) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
@@ -505,7 +507,7 @@ pub(super) fn validate_core_option_value(
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("sync", "webdav_sync_mode") => match value {
-            ConfigValue::String(mode) if WebDavSyncMode::from_str_name(mode).is_some() => Ok(()),
+            ConfigValue::String(mode) if matches!(mode.as_str(), "manual" | "interval") => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("sync", "webdav_sync_interval_seconds") => {

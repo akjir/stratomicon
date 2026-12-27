@@ -595,11 +595,9 @@ fn parse_filter_scalar_token(
             if let Ok(integer) = raw.parse::<i64>() {
                 return Ok(DeclarativeFilterValue::Int(integer));
             }
-            if raw.contains('.') {
-                if let Ok(float) = raw.parse::<f64>() {
-                    if let Some(finite) = DeclarativeFloat::new(float) {
-                        return Ok(DeclarativeFilterValue::Float(finite));
-                    }
+            if let Ok(float) = raw.parse::<f64>() {
+                if let Some(finite) = DeclarativeFloat::new(float) {
+                    return Ok(DeclarativeFilterValue::Float(finite));
                 }
             }
             Ok(DeclarativeFilterValue::String(raw.clone()))

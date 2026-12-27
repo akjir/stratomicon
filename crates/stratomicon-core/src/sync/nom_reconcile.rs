@@ -218,6 +218,73 @@ impl SyncHandler for NomSyncHandler {
             None => None,
         };
 
+        let inputs = NomReconcileInputs {
+            baseline: baseline_node.as_ref(),
+            cleanup_mode: input.mode,
+            layer2_merger: None,
+            local: &local_node,
+            now_utc,
+            remote: &remote_node,
+            resolutions: input.deletion_resolutions,
+            retention_days: input.retention_days,
+        };
+        let screening = run_step1_and_step2(&inputs).map_err(|error| match error {
+            NomReconcileError::InvalidRetentionDays => SyncError::InvalidRetentionDays {
+                retention_days: input.retention_days,
+            },
+            NomReconcileError::NomBase(nom_error) => SyncError::NomBase(nom_error),
+        })?;
+
+        let resolved_step2 = match screening {
+            Step12Outcome::EntityMismatch {
+                local_directive,
+                local_entity_id,
+                remote_directive,
+                remote_entity_id,
+            } => {
+                let detail = format!(
+                    "Entity identity mismatch ({local_directive} {local_entity_id} vs. {remote_directive} {remote_entity_id})."
+                );
+                let report = SyncConflictReport::build(SyncConflictBuilder {
+                    base_bytes: input.baseline,
+                    block_ids: Vec::new(),
+                    conflict_copy_path: None,
+                    detected_at: now_utc,
+                    detail: &detail,
+                    entity_id: Some(local_entity_id),
+                    handler_id: self.id(),
+                    kind: ConflictKind::EntityMismatch,
+                    local_bytes: Some(input.local),
+                    local_path: None,
+                    relative_path: input.relative_path,
+                    remote_bytes: Some(input.remote),
+                    remote_etag: None,
+                    remote_path: None,
+                });
+                return Ok(ReconcileResult::Conflict(Box::new(report)));
+            }
+            Step12Outcome::DeletionConflict(block_ids) => {
+                let report = SyncConflictReport::build(SyncConflictBuilder {
+                    base_bytes: input.baseline,
+                    block_ids,
+                    conflict_copy_path: None,
+                    detected_at: now_utc,
+                    detail: "One or more Top-Level Blocks were edited on one device and deleted on another.",
+                    entity_id: Some(local_node.entity.id.clone()),
+                    handler_id: self.id(),
+                    kind: ConflictKind::DeletionConflict,
+                    local_bytes: Some(input.local),
+                    local_path: None,
+                    relative_path: input.relative_path,
+                    remote_bytes: Some(input.remote),
+                    remote_etag: None,
+                    remote_path: None,
+                });
+                return Ok(ReconcileResult::Conflict(Box::new(report)));
+            }
+            Step12Outcome::Ready(resolved) => resolved,
+        };
+
         if self.escalate_concurrent_block_edits {
             let conflicting_blocks = find_concurrent_block_content_conflicts(
                 baseline_node.as_ref(),
@@ -245,112 +312,47 @@ impl SyncHandler for NomSyncHandler {
             }
         }
 
-        let outcome = reconcile_nom_files_inner(&NomReconcileInputs {
-            baseline: baseline_node.as_ref(),
-            cleanup_mode: input.mode,
-            layer2_merger: None,
-            local: &local_node,
-            now_utc,
-            remote: &remote_node,
-            resolutions: input.deletion_resolutions,
-            retention_days: input.retention_days,
-        })
-        .map_err(|error| match error {
+        let reconciled = run_steps3_to_6(&inputs, resolved_step2).map_err(|error| match error {
             NomReconcileError::InvalidRetentionDays => SyncError::InvalidRetentionDays {
                 retention_days: input.retention_days,
             },
             NomReconcileError::NomBase(nom_error) => SyncError::NomBase(nom_error),
         })?;
-
-        match outcome {
-            NomReconcileOutcome::EntityMismatch {
-                local_directive,
-                local_entity_id,
-                remote_directive,
-                remote_entity_id,
-            } => {
-                let detail = format!(
-                    "Entity identity mismatch ({local_directive} {local_entity_id} vs. {remote_directive} {remote_entity_id})."
-                );
-                let report = SyncConflictReport::build(SyncConflictBuilder {
-                    base_bytes: input.baseline,
-                    block_ids: Vec::new(),
-                    conflict_copy_path: None,
-                    detected_at: now_utc,
-                    detail: &detail,
-                    entity_id: Some(local_entity_id),
-                    handler_id: self.id(),
-                    kind: ConflictKind::EntityMismatch,
-                    local_bytes: Some(input.local),
-                    local_path: None,
-                    relative_path: input.relative_path,
-                    remote_bytes: Some(input.remote),
-                    remote_etag: None,
-                    remote_path: None,
-                });
-                Ok(ReconcileResult::Conflict(Box::new(report)))
-            }
-            NomReconcileOutcome::DeletionConflict { block_ids } => {
-                let report = SyncConflictReport::build(SyncConflictBuilder {
-                    base_bytes: input.baseline,
-                    block_ids,
-                    conflict_copy_path: None,
-                    detected_at: now_utc,
-                    detail: "One or more Top-Level Blocks were edited on one device and deleted on another.",
-                    entity_id: Some(local_node.entity.id.clone()),
-                    handler_id: self.id(),
-                    kind: ConflictKind::DeletionConflict,
-                    local_bytes: Some(input.local),
-                    local_path: None,
-                    relative_path: input.relative_path,
-                    remote_bytes: Some(input.remote),
-                    remote_etag: None,
-                    remote_path: None,
-                });
-                Ok(ReconcileResult::Conflict(Box::new(report)))
-            }
-            NomReconcileOutcome::Reconciled {
-                canonical_nom,
-                expired_tombstones_pruned,
-                file,
-                resurrected_block_ids,
-            } => {
-                if self.escalate_expired_tombstones && !resurrected_block_ids.is_empty() {
-                    let report = SyncConflictReport::build(SyncConflictBuilder {
-                        base_bytes: input.baseline,
-                        block_ids: resurrected_block_ids,
-                        conflict_copy_path: None,
-                        detected_at: now_utc,
-                        detail: "Offline replica retains Top-Level Blocks whose opposing tombstones expired.",
-                        entity_id: Some(file.entity.id.clone()),
-                        handler_id: self.id(),
-                        kind: ConflictKind::ExpiredTombstone,
-                        local_bytes: Some(input.local),
-                        local_path: None,
-                        relative_path: input.relative_path,
-                        remote_bytes: Some(input.remote),
-                        remote_etag: None,
-                        remote_path: None,
-                    });
-                    return Ok(ReconcileResult::Conflict(Box::new(report)));
-                }
-                let bytes = canonical_nom.into_bytes();
-                let max_block_modified = max_entity_block_modified(&file);
-                let acknowledged_meta = AcknowledgedMeta {
-                    entity_id: Some(file.entity.id.clone()),
-                    entity_modified: Some(file.entity.modified),
-                    expired_tombstones_pruned,
-                    extra_local_write: None,
-                    max_block_modified,
-                    resurrected_block_ids,
-                    source_digest: Revision::from_bytes(&bytes),
-                };
-                Ok(ReconcileResult::Merged {
-                    acknowledged_meta,
-                    bytes,
-                })
-            }
+        if self.escalate_expired_tombstones && !reconciled.resurrected_block_ids.is_empty() {
+            let report = SyncConflictReport::build(SyncConflictBuilder {
+                base_bytes: input.baseline,
+                block_ids: reconciled.resurrected_block_ids,
+                conflict_copy_path: None,
+                detected_at: now_utc,
+                detail:
+                    "Offline replica retains Top-Level Blocks whose opposing tombstones expired.",
+                entity_id: Some(reconciled.file.entity.id.clone()),
+                handler_id: self.id(),
+                kind: ConflictKind::ExpiredTombstone,
+                local_bytes: Some(input.local),
+                local_path: None,
+                relative_path: input.relative_path,
+                remote_bytes: Some(input.remote),
+                remote_etag: None,
+                remote_path: None,
+            });
+            return Ok(ReconcileResult::Conflict(Box::new(report)));
         }
+        let bytes = reconciled.canonical_nom.into_bytes();
+        let max_block_modified = max_entity_block_modified(&reconciled.file);
+        let acknowledged_meta = AcknowledgedMeta {
+            entity_id: Some(reconciled.file.entity.id.clone()),
+            entity_modified: Some(reconciled.file.entity.modified),
+            expired_tombstones_pruned: reconciled.expired_tombstones_pruned,
+            extra_local_write: None,
+            max_block_modified,
+            resurrected_block_ids: reconciled.resurrected_block_ids,
+            source_digest: Revision::from_bytes(&bytes),
+        };
+        Ok(ReconcileResult::Merged {
+            acknowledged_meta,
+            bytes,
+        })
     }
 }
 
@@ -388,6 +390,38 @@ pub fn reconcile_nom_files(
 fn reconcile_nom_files_inner(
     inputs: &NomReconcileInputs<'_>,
 ) -> Result<NomReconcileOutcome, NomReconcileError> {
+    let step2 = match run_step1_and_step2(inputs)? {
+        Step12Outcome::EntityMismatch {
+            local_directive,
+            local_entity_id,
+            remote_directive,
+            remote_entity_id,
+        } => {
+            return Ok(NomReconcileOutcome::EntityMismatch {
+                local_directive,
+                local_entity_id,
+                remote_directive,
+                remote_entity_id,
+            });
+        }
+        Step12Outcome::DeletionConflict(block_ids) => {
+            return Ok(NomReconcileOutcome::DeletionConflict { block_ids });
+        }
+        Step12Outcome::Ready(resolved) => resolved,
+    };
+    let reconciled = run_steps3_to_6(inputs, step2)?;
+    Ok(NomReconcileOutcome::Reconciled {
+        canonical_nom: reconciled.canonical_nom,
+        expired_tombstones_pruned: reconciled.expired_tombstones_pruned,
+        file: reconciled.file,
+        resurrected_block_ids: reconciled.resurrected_block_ids,
+    })
+}
+
+/// Executes Step 1 (`NOM-SYNC-010`) and Step 2 (`NOM-SYNC-011`) in normative order.
+fn run_step1_and_step2(
+    inputs: &NomReconcileInputs<'_>,
+) -> Result<Step12Outcome, NomReconcileError> {
     let baseline = inputs.baseline;
     let local = inputs.local;
     let remote = inputs.remote;
@@ -395,7 +429,6 @@ fn reconcile_nom_files_inner(
     let retention_days = inputs.retention_days;
     let resolutions = inputs.resolutions;
     let cleanup_mode = inputs.cleanup_mode;
-    let layer2_merger = inputs.layer2_merger;
 
     // Step 1: Parameter validity, base snapshot validation, and identity gate (NOM-SYNC-010).
     if !now_utc.is_valid() {
@@ -425,7 +458,7 @@ fn reconcile_nom_files_inner(
             base.entity.id == local.entity.id && base.entity.directive == local.entity.directive
         });
     if !identity_matches {
-        return Ok(NomReconcileOutcome::EntityMismatch {
+        return Ok(Step12Outcome::EntityMismatch {
             local_directive: local.entity.directive.clone(),
             local_entity_id: local.entity.id.clone(),
             remote_directive: remote.entity.directive.clone(),
@@ -434,7 +467,7 @@ fn reconcile_nom_files_inner(
     }
 
     // Step 2: Active tombstones and DeletionConflict screening (NOM-SYNC-011).
-    let step2 = run_step2_tombstones(
+    match run_step2_tombstones(
         baseline,
         local,
         remote,
@@ -442,13 +475,21 @@ fn reconcile_nom_files_inner(
         retention_days,
         resolutions,
         cleanup_mode,
-    )?;
-    let step2 = match step2 {
-        Step2Outcome::DeletionConflict(block_ids) => {
-            return Ok(NomReconcileOutcome::DeletionConflict { block_ids });
-        }
-        Step2Outcome::Resolved(resolved) => resolved,
-    };
+    )? {
+        Step2Outcome::DeletionConflict(block_ids) => Ok(Step12Outcome::DeletionConflict(block_ids)),
+        Step2Outcome::Resolved(resolved) => Ok(Step12Outcome::Ready(resolved)),
+    }
+}
+
+/// Executes Steps 3 through 6 (`NOM-SYNC-012` through `NOM-SYNC-015`) after Step 1 and Step 2 pass.
+fn run_steps3_to_6(
+    inputs: &NomReconcileInputs<'_>,
+    step2: Step2Resolved,
+) -> Result<ReconciledPayload, NomReconcileError> {
+    let baseline = inputs.baseline;
+    let local = inputs.local;
+    let remote = inputs.remote;
+    let layer2_merger = inputs.layer2_merger;
 
     // Step 3: Entity metadata reconciliation (NOM-SYNC-012).
     let final_fields = reconcile_entity_fields(baseline, local, remote);
@@ -495,7 +536,7 @@ fn reconcile_nom_files_inner(
     };
     let canonical_nom = serialize_nom_base(&candidate)?;
 
-    Ok(NomReconcileOutcome::Reconciled {
+    Ok(ReconciledPayload {
         canonical_nom,
         expired_tombstones_pruned: step2.expired_tombstones_pruned,
         file: Box::new(candidate),
@@ -513,6 +554,26 @@ struct NomReconcileInputs<'a> {
     remote: &'a FileNode,
     resolutions: &'a BTreeMap<String, DeletionResolution>,
     retention_days: i64,
+}
+
+/// Validated candidate output produced by Steps 3 through 6.
+struct ReconciledPayload {
+    canonical_nom: String,
+    expired_tombstones_pruned: Vec<String>,
+    file: Box<FileNode>,
+    resurrected_block_ids: Vec<String>,
+}
+
+/// Branching outcome of Steps 1 and 2 before Step 3/4 reconciliation.
+enum Step12Outcome {
+    DeletionConflict(Vec<String>),
+    EntityMismatch {
+        local_directive: String,
+        local_entity_id: String,
+        remote_directive: String,
+        remote_entity_id: String,
+    },
+    Ready(Step2Resolved),
 }
 
 /// Resolved Step 2 outputs handed forward to Steps 3 through 6.
@@ -587,7 +648,12 @@ fn find_concurrent_block_content_conflicts(
     local: &FileNode,
     remote: &FileNode,
 ) -> Vec<String> {
-    if local.entity.id != remote.entity.id || local.entity.directive != remote.entity.directive {
+    if local.entity.id != remote.entity.id
+        || local.entity.directive != remote.entity.directive
+        || baseline.is_some_and(|base| {
+            base.entity.id != local.entity.id || base.entity.directive != local.entity.directive
+        })
+    {
         return Vec::new();
     }
     let local_blocks = map_top_level_blocks(local);
@@ -641,20 +707,28 @@ pub(crate) fn max_entity_block_modified(file: &FileNode) -> Option<NomUtcTimesta
         .max()
 }
 
-/// Partitions `file.deleted` into active vs. expired entries per `NOM-SYNC-008` exact signed math.
+/// Partitions `file.deleted` into active vs. expired entries per `NOM-SYNC-008` exact signed math,
+/// retaining the maximum expired `deleted_at` per `block_id` to preserve commutativity.
 fn partition_tombstones<'a>(
     file: &'a FileNode,
     now_seconds: i64,
     retention_seconds: i64,
     cleanup_mode: CleanupMode,
     active: &mut BTreeMap<&'a str, NomUtcTimestamp>,
-    expired: &mut BTreeSet<&'a str>,
+    expired: &mut BTreeMap<&'a str, NomUtcTimestamp>,
 ) {
     for record in &file.deleted {
         let is_expired = cleanup_mode == CleanupMode::PruneExpired
             && now_seconds.saturating_sub(record.deleted_at.to_utc_seconds()) >= retention_seconds;
         if is_expired {
-            expired.insert(record.block_id.as_str());
+            expired
+                .entry(record.block_id.as_str())
+                .and_modify(|existing| {
+                    if record.deleted_at > *existing {
+                        *existing = record.deleted_at;
+                    }
+                })
+                .or_insert(record.deleted_at);
         } else {
             active.insert(record.block_id.as_str(), record.deleted_at);
         }
@@ -676,14 +750,14 @@ fn run_step2_tombstones(
 
     let mut active_local: BTreeMap<&str, NomUtcTimestamp> = BTreeMap::new();
     let mut active_remote: BTreeMap<&str, NomUtcTimestamp> = BTreeMap::new();
-    let mut expired_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut expired_tombstones: BTreeMap<&str, NomUtcTimestamp> = BTreeMap::new();
     partition_tombstones(
         local,
         now_seconds,
         retention_seconds,
         cleanup_mode,
         &mut active_local,
-        &mut expired_ids,
+        &mut expired_tombstones,
     );
     partition_tombstones(
         remote,
@@ -691,7 +765,7 @@ fn run_step2_tombstones(
         retention_seconds,
         cleanup_mode,
         &mut active_remote,
-        &mut expired_ids,
+        &mut expired_tombstones,
     );
 
     let mut combined_deleted: BTreeMap<String, NomUtcTimestamp> = BTreeMap::new();
@@ -812,11 +886,21 @@ fn run_step2_tombstones(
         }
     }
 
-    // Track resurrected blocks (live on one side, opposing tombstone expired or pruned from baseline).
+    // Track resurrected blocks (live on one side, opposing tombstone expired or pruned from baseline),
+    // excluding blocks that already superseded the exact baseline tombstone under Rule 1.
     let mut resurrected: BTreeSet<String> = BTreeSet::new();
-    for &expired_id in &expired_ids {
+    for (&expired_id, &expired_at) in &expired_tombstones {
         if surviving_ids.contains(expired_id) && !combined_deleted.contains_key(expired_id) {
-            resurrected.insert(expired_id.to_owned());
+            let kept_after_baseline_delete = baseline.is_some()
+                && baseline_deleted.get(expired_id) == Some(&expired_at)
+                && local_blocks
+                    .get(expired_id)
+                    .or_else(|| remote_blocks.get(expired_id))
+                    .and_then(|block| block.modified)
+                    .is_some_and(|live_modified| live_modified > expired_at);
+            if !kept_after_baseline_delete {
+                resurrected.insert(expired_id.to_owned());
+            }
         }
     }
     if baseline.is_some() {
@@ -826,6 +910,7 @@ fn run_step2_tombstones(
             if live_l != live_r
                 && surviving_ids.contains(base_id)
                 && !combined_deleted.contains_key(base_id)
+                && !keep_overrides.contains_key(base_id)
             {
                 resurrected.insert(base_id.to_owned());
             }
@@ -843,7 +928,7 @@ fn run_step2_tombstones(
         .sort_unstable_by(|left, right| left.block_id.as_bytes().cmp(right.block_id.as_bytes()));
 
     let mut expired_tombstones_pruned: Vec<String> =
-        expired_ids.into_iter().map(str::to_owned).collect();
+        expired_tombstones.into_keys().map(str::to_owned).collect();
     expired_tombstones_pruned.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
 
     let mut resurrected_block_ids: Vec<String> = resurrected.into_iter().collect();
@@ -1629,5 +1714,293 @@ deleted {
             }),
             Err(SyncError::InvalidRetentionDays { retention_days: 0 })
         ));
+    }
+
+    #[test]
+    fn three_way_deletion_keep_is_not_resurrected_and_does_not_deadlock_expired_tombstone_escalation(
+    ) {
+        let base_source = "\
+NOM 1.0.0
+
+entity_type 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    version 1.0.0
+
+    block_type intro 2026-12-05T10:00:00Z {
+        text \"Original.\"
+    }
+
+    block_type notes 2026-12-05T10:00:00Z {
+        text \"Unchanged.\"
+    }
+}
+";
+        let local_source = "\
+NOM 1.0.0
+
+entity_type 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    version 1.0.0
+
+    block_type intro 2026-12-05T10:05:00Z {
+        text \"Edited on L.\"
+    }
+
+    block_type notes 2026-12-05T10:00:00Z {
+        text \"Unchanged.\"
+    }
+}
+";
+        let remote_source = "\
+NOM 1.0.0
+
+entity_type 8jKaCdOkD2 2026-12-05T10:02:00Z {
+    version 1.0.0
+
+    block_type notes 2026-12-05T10:00:00Z {
+        text \"Unchanged.\"
+    }
+}
+
+deleted {
+    block intro 2026-12-05T10:02:00Z
+}
+";
+        let base = parse_nom(base_source);
+        let local = parse_nom(local_source);
+        let remote = parse_nom(remote_source);
+        let now_utc = utc("2026-12-05T10:10:00Z");
+        let mut resolutions = BTreeMap::new();
+        resolutions.insert("intro".to_owned(), DeletionResolution::Keep);
+
+        let pure_outcome = reconcile_nom_files(
+            Some(&base),
+            &local,
+            &remote,
+            now_utc,
+            30,
+            &resolutions,
+            None,
+        )
+        .expect("reconcile with Keep resolution");
+        match pure_outcome {
+            NomReconcileOutcome::Reconciled {
+                resurrected_block_ids,
+                ..
+            } => {
+                assert!(
+                    resurrected_block_ids.is_empty(),
+                    "explicitly kept block must not be flagged as resurrected: {resurrected_block_ids:?}"
+                );
+            }
+            other => {
+                assert!(
+                    matches!(other, NomReconcileOutcome::Reconciled { .. }),
+                    "expected Reconciled outcome, got {other:?}"
+                );
+            }
+        }
+
+        let strict_handler = NomSyncHandler::new().with_escalate_expired_tombstones(true);
+        let handler_outcome = strict_handler
+            .reconcile(ReconcileInput {
+                baseline: Some(base_source.as_bytes()),
+                deletion_resolutions: &resolutions,
+                local: local_source.as_bytes(),
+                mode: CleanupMode::PruneExpired,
+                now_utc: now_utc.to_utc_seconds(),
+                relative_path: "Note.nom",
+                remote: remote_source.as_bytes(),
+                retention_days: 30,
+            })
+            .expect("strict handler reconcile with Keep resolution");
+        assert!(
+            matches!(handler_outcome, ReconcileResult::Merged { .. }),
+            "Keep resolution against active tombstone must return Merged, got {handler_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn escalate_concurrent_block_edits_respects_step1_identity_validation_and_step2_deletion_conflict(
+    ) {
+        let handler = NomSyncHandler::new().with_escalate_concurrent_block_edits(true);
+        let now_seconds = utc("2026-06-01T10:10:00Z").to_utc_seconds();
+        let empty = BTreeMap::new();
+
+        // 1. Baseline EntityMismatch must take precedence over BlockContentConflict.
+        let baseline_old_id = b"NOM 1.0.0\n\ndocument OldId00001 2026-06-01T10:00:00Z {\n    text b1 2026-06-01T10:00:00Z {\n        body \"base\"\n    }\n}\n";
+        let local_new_id = b"NOM 1.0.0\n\ndocument NewId00002 2026-06-01T10:02:00Z {\n    text b1 2026-06-01T10:02:00Z {\n        body \"local\"\n    }\n}\n";
+        let remote_new_id = b"NOM 1.0.0\n\ndocument NewId00002 2026-06-01T10:03:00Z {\n    text b1 2026-06-01T10:03:00Z {\n        body \"remote\"\n    }\n}\n";
+        let mismatch_outcome = handler
+            .reconcile(ReconcileInput {
+                baseline: Some(baseline_old_id),
+                deletion_resolutions: &empty,
+                local: local_new_id,
+                mode: CleanupMode::PruneExpired,
+                now_utc: now_seconds,
+                relative_path: "Note.nom",
+                remote: remote_new_id,
+                retention_days: 30,
+            })
+            .expect("baseline entity mismatch yields Conflict");
+        assert!(
+            matches!(
+                mismatch_outcome,
+                ReconcileResult::Conflict(ref report) if report.kind == ConflictKind::EntityMismatch
+            ),
+            "expected ConflictKind::EntityMismatch, got {mismatch_outcome:?}"
+        );
+
+        // 2. Invalid deletion_resolutions keys must fail in Step 1 before BlockContentConflict.
+        let mut invalid_resolutions = BTreeMap::new();
+        invalid_resolutions.insert("bad id!".to_owned(), DeletionResolution::Keep);
+        let invalid_key_result = handler.reconcile(ReconcileInput {
+            baseline: None,
+            deletion_resolutions: &invalid_resolutions,
+            local: local_new_id,
+            mode: CleanupMode::PruneExpired,
+            now_utc: now_seconds,
+            relative_path: "Note.nom",
+            remote: remote_new_id,
+            retention_days: 30,
+        });
+        assert!(
+            matches!(
+                invalid_key_result,
+                Err(SyncError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidIdentifier
+            ),
+            "expected InvalidIdentifier error, got {invalid_key_result:?}"
+        );
+
+        let mut oversized_resolutions = BTreeMap::new();
+        oversized_resolutions.insert(
+            "a".repeat(MAX_IDENTIFIER_LENGTH + 1),
+            DeletionResolution::Keep,
+        );
+        let oversized_key_result = handler.reconcile(ReconcileInput {
+            baseline: None,
+            deletion_resolutions: &oversized_resolutions,
+            local: local_new_id,
+            mode: CleanupMode::PruneExpired,
+            now_utc: now_seconds,
+            relative_path: "Note.nom",
+            remote: remote_new_id,
+            retention_days: 30,
+        });
+        assert!(
+            matches!(
+                oversized_key_result,
+                Err(SyncError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+            ),
+            "expected LimitExceeded error, got {oversized_key_result:?}"
+        );
+
+        // 3. Step 2 DeletionConflict on b2 must not be shadowed by concurrent edit on b1.
+        let base_both = b"NOM 1.0.0\n\ndocument NewId00002 2026-06-01T10:00:00Z {\n    text b1 2026-06-01T10:00:00Z {\n        body \"base-1\"\n    }\n    text b2 2026-06-01T10:00:00Z {\n        body \"base-2\"\n    }\n}\n";
+        let local_both = b"NOM 1.0.0\n\ndocument NewId00002 2026-06-01T10:02:00Z {\n    text b1 2026-06-01T10:02:00Z {\n        body \"local-1\"\n    }\n    text b2 2026-06-01T10:02:00Z {\n        body \"local-2\"\n    }\n}\n";
+        let remote_both = b"NOM 1.0.0\n\ndocument NewId00002 2026-06-01T10:03:00Z {\n    text b1 2026-06-01T10:03:00Z {\n        body \"remote-1\"\n    }\n}\n\ndeleted {\n    block b2 2026-06-01T10:03:00Z\n}\n";
+        let deletion_outcome = handler
+            .reconcile(ReconcileInput {
+                baseline: Some(base_both),
+                deletion_resolutions: &empty,
+                local: local_both,
+                mode: CleanupMode::PruneExpired,
+                now_utc: now_seconds,
+                relative_path: "Note.nom",
+                remote: remote_both,
+                retention_days: 30,
+            })
+            .expect("step 2 deletion conflict");
+        assert!(
+            matches!(
+                deletion_outcome,
+                ReconcileResult::Conflict(ref report)
+                    if report.kind == ConflictKind::DeletionConflict
+                        && report.block_ids == vec!["b2".to_owned()]
+            ),
+            "Step 2 DeletionConflict must precede Step 4 BlockContentConflict, got {deletion_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn rule1_kept_block_is_not_flagged_resurrected_after_baseline_tombstone_expires() {
+        let base_source = "\
+NOM 1.0.0
+
+entity_type 8jKaCdOkD2 2026-01-01T10:00:00Z {
+    version 1.0.0
+
+    block_type notes 2026-01-01T10:00:00Z {
+        text \"Unchanged.\"
+    }
+}
+
+deleted {
+    block intro 2026-01-01T10:00:00Z
+}
+";
+        let kept_remote_source = "\
+NOM 1.0.0
+
+entity_type 8jKaCdOkD2 2026-01-02T10:00:00Z {
+    version 1.0.0
+
+    block_type intro 2026-01-02T10:00:00Z {
+        text \"Kept after deletion.\"
+    }
+
+    block_type notes 2026-01-01T10:00:00Z {
+        text \"Unchanged.\"
+    }
+}
+";
+        let base = parse_nom(base_source);
+        let kept_remote = parse_nom(kept_remote_source);
+        let empty = BTreeMap::new();
+        let after_expiry = utc("2026-01-31T10:00:00Z");
+
+        let pure_outcome = reconcile_nom_files(
+            Some(&base),
+            &base,
+            &kept_remote,
+            after_expiry,
+            30,
+            &empty,
+            None,
+        )
+        .expect("reconcile Rule 1 kept block after expiry");
+        match pure_outcome {
+            NomReconcileOutcome::Reconciled {
+                resurrected_block_ids,
+                ..
+            } => {
+                assert!(
+                    resurrected_block_ids.is_empty(),
+                    "Rule 1 post-deletion kept block must not be flagged as resurrected: {resurrected_block_ids:?}"
+                );
+            }
+            other => {
+                assert!(
+                    matches!(other, NomReconcileOutcome::Reconciled { .. }),
+                    "expected Reconciled outcome, got {other:?}"
+                );
+            }
+        }
+
+        let strict_handler = NomSyncHandler::new().with_escalate_expired_tombstones(true);
+        let handler_outcome = strict_handler
+            .reconcile(ReconcileInput {
+                baseline: Some(base_source.as_bytes()),
+                deletion_resolutions: &empty,
+                local: base_source.as_bytes(),
+                mode: CleanupMode::PruneExpired,
+                now_utc: after_expiry.to_utc_seconds(),
+                relative_path: "Note.nom",
+                remote: kept_remote_source.as_bytes(),
+                retention_days: 30,
+            })
+            .expect("strict handler reconcile Rule 1 after expiry");
+        assert!(
+            matches!(handler_outcome, ReconcileResult::Merged { .. }),
+            "Rule 1 kept block must converge cleanly as Merged, got {handler_outcome:?}"
+        );
     }
 }
