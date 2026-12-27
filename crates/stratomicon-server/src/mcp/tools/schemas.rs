@@ -394,6 +394,19 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
                             }
                         }
                     },
+                    "selectBlockFields": {
+                        "type": ["array", "null"],
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["blockDirective"],
+                            "properties": {
+                                "blockDirective": { "type": "string" },
+                                "fields": { "type": ["array", "null"], "maxItems": 64, "items": { "type": "string" } }
+                            }
+                        }
+                    },
                     "selectFields": { "type": ["array", "null"], "maxItems": 64, "items": { "type": "string" } },
                     "pagination": {
                         "type": "object",

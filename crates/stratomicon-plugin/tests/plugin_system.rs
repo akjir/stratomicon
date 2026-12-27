@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.23.0");
+    assert_eq!(app_docs.version, "0.24.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -975,6 +975,37 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
             && handler.priority == 100
             && handler.window_slot.as_deref() == Some("viewer")
     }));
+
+    let app_table = plugins
+        .iter()
+        .find(|entry| entry.id == "app-table")
+        .expect("bundled optional core app-table plugin must be discovered");
+    assert_eq!(app_table.name, "Tables");
+    assert_eq!(app_table.version, "0.1.0");
+    assert_eq!(app_table.origin, PluginOrigin::Core);
+    assert!(!app_table.required, "app-table must be optional Core");
+    assert!(app_table.active);
+    assert!(!app_table.wasm_declared, "app-table must have zero WASM");
+    assert_eq!(app_table.permissions, vec![PluginPermission::FileRead]);
+    assert_eq!(
+        app_table.ui.as_ref().map(|ui| ui.entry.as_str()),
+        Some("ui/app-table.js")
+    );
+    assert_eq!(
+        app_table.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
+        Some("ui/app-table.css")
+    );
+    assert!(
+        app_table.ui_slots.is_empty(),
+        "app-table must not declare Tile Window or Settings UI slots"
+    );
+    assert!(app_table.block_handlers.iter().any(|handler| {
+        handler.directive == "app-table::table" && handler.tag_name == "stratomicon-table-block"
+    }));
+    assert!(app_table.block_handlers.iter().any(|handler| {
+        handler.directive == "app-table::query"
+            && handler.tag_name == "stratomicon-query-table-block"
+    }));
 }
 
 #[test]
@@ -1067,8 +1098,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must still load optional core plugins");
     assert!(
-        loaded >= 3,
-        "expected optional core plugins (app-gallery, app-images, app-pdf) to load"
+        loaded >= 4,
+        "expected optional core plugins (app-gallery, app-images, app-pdf, app-table) to load"
     );
 
     let plugins = registry.list_plugins();
@@ -1082,11 +1113,12 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     assert!(registry.is_known_core_plugin("app-log"));
     assert!(registry.is_known_core_plugin("app-pdf"));
     assert!(registry.is_known_core_plugin("app-sync"));
+    assert!(registry.is_known_core_plugin("app-table"));
     assert!(
         !registry.is_known_core_plugin("unknown-external"),
         "unknown plugin IDs must not receive Core quotas"
     );
-    for optional_id in ["app-gallery", "app-images", "app-pdf"] {
+    for optional_id in ["app-gallery", "app-images", "app-pdf", "app-table"] {
         assert!(
             plugins.iter().any(|entry| entry.id == optional_id),
             "non-required core plugin {optional_id} must remain registered"
@@ -1145,6 +1177,7 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
         "app-log",
         "app-pdf",
         "app-sync",
+        "app-table",
     ] {
         assert!(
             registry.is_known_core_plugin(excluded_id),
@@ -1165,13 +1198,13 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     ));
 
     // In contrast, @required excludes only required Core plugins while keeping optional Core
-    // app-* plugins (app-gallery, app-images, app-pdf) active.
+    // app-* plugins (app-gallery, app-images, app-pdf, app-table) active.
     let mut optional_only_registry = PluginRegistry::new(PluginTrustPolicy::new());
     let optional_loaded = optional_only_registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must keep optional core app-* plugins active");
-    assert_eq!(optional_loaded, 3);
-    for optional_id in ["app-gallery", "app-images", "app-pdf"] {
+    assert_eq!(optional_loaded, 4);
+    for optional_id in ["app-gallery", "app-images", "app-pdf", "app-table"] {
         assert!(
             optional_only_registry.is_plugin_active(optional_id),
             "optional core plugin {optional_id} must stay active under @required"

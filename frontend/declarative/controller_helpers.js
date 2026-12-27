@@ -90,8 +90,9 @@ export function buildQuickFilterIndex(result, viewSpec) {
     return items.map((item) => {
         const parts = [extractViewHitFieldValue(item, "title").text];
         for (const column of columns) {
-            if (column.field !== "title") {
-                parts.push(extractViewHitFieldValue(item, column.field).text);
+            const blockDirective = column.blockDirective ?? null;
+            if (blockDirective !== null || column.field !== "title") {
+                parts.push(extractViewHitFieldValue(item, column.field, blockDirective).text);
             }
         }
         return {
@@ -267,7 +268,9 @@ export function isSameSortColumn(sortClause, column) {
     }
     return (
         sortClause.by === candidate.by &&
-        (candidate.by !== "field" || sortClause.field === candidate.field)
+        (candidate.by !== "field" ||
+            (sortClause.field === candidate.field &&
+                (sortClause.blockDirective ?? null) === (candidate.blockDirective ?? null)))
     );
 }
 

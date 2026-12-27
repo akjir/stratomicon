@@ -14,14 +14,19 @@ use stratomicon_ruleset::CompiledRegistry;
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
 use crate::query_engine::{
-    compile_query, validate_query, BlockQueryHit, CompiledSqlQuery, EntityQueryHit, QueryResult,
-    QueryResultItem, QueryTarget, VaultQuery,
+    compile_query, validate_query, BlockQueryHit, CompiledSqlQuery, EntityQueryHit,
+    ProjectedBlockFields, QueryResult, QueryResultItem, QueryTarget, ValidatedBlockFieldProjection,
+    VaultQuery,
 };
 
 use super::schema::{encode_offset_cursor, wrap_sqlite_error, ReadSnapshotGuard};
 
 /// Maximum entity IDs queried per batched `IN (...)` statement when attaching entity fields.
 const ENTITY_FIELDS_CHUNK_SIZE: usize = 200;
+
+/// Maximum projection bind variables (`directive` + `field_name` parameters) per SQLite batch so
+/// `ENTITY_FIELDS_CHUNK_SIZE + BLOCK_PROJECTION_MAX_EXTRA_PARAMS` stays strictly below 999.
+const BLOCK_PROJECTION_MAX_EXTRA_PARAMS: usize = 256;
 
 /// Maximum `(entity_id, block_path)` pairs queried per row-value `IN (VALUES ...)` batch.
 const BLOCK_FIELDS_CHUNK_SIZE: usize = 100;
@@ -32,6 +37,18 @@ struct ProjectedBlockFieldRow {
     entity_id: String,
     field_index: i64,
     field_name: String,
+    token_kind: String,
+    value_raw: String,
+}
+
+/// Single decoded row returned by the batched projected entity `block_fields` query.
+struct ProjectedEntityBlockFieldRow {
+    block_directive: String,
+    block_id: String,
+    entity_id: String,
+    field_index: i64,
+    field_name: String,
+    position: i64,
     token_kind: String,
     value_raw: String,
 }
@@ -204,6 +221,179 @@ fn attach_projected_block_fields_chunk(
     Ok(())
 }
 
+/// Attaches projected Top-Level Block fields onto each matched [`EntityQueryHit`] in bounded batches.
+fn attach_projected_entity_block_fields(
+    connection: &Connection,
+    hits: &mut [EntityQueryHit],
+    projections: &[ValidatedBlockFieldProjection],
+) -> Result<(), CoreError> {
+    if hits.is_empty() || projections.is_empty() {
+        return Ok(());
+    }
+    for chunk in hits.chunks_mut(ENTITY_FIELDS_CHUNK_SIZE) {
+        attach_projected_entity_block_fields_chunk(connection, chunk, projections)?;
+    }
+    Ok(())
+}
+
+/// Fetches and attaches projected Top-Level Block fields for one bounded entity slice in document order.
+fn attach_projected_entity_block_fields_chunk(
+    connection: &Connection,
+    chunk: &mut [EntityQueryHit],
+    projections: &[ValidatedBlockFieldProjection],
+) -> Result<(), CoreError> {
+    let mut blocks_by_slot: Vec<Vec<(i64, ProjectedBlockFields)>> = vec![Vec::new(); chunk.len()];
+    let mut batch_count: usize = 0;
+    {
+        let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(chunk.len());
+        for (slot, hit) in chunk.iter().enumerate() {
+            index_by_id.insert(hit.id.as_str(), slot);
+        }
+
+        let mut start: usize = 0;
+        while start < projections.len() {
+            let mut end = start;
+            let mut batch_param_count: usize = 0;
+            while end < projections.len() {
+                let entry_params = 1usize.saturating_add(
+                    projections[end]
+                        .fields
+                        .as_deref()
+                        .map_or(0, <[String]>::len),
+                );
+                if end > start
+                    && batch_param_count.saturating_add(entry_params)
+                        > BLOCK_PROJECTION_MAX_EXTRA_PARAMS
+                {
+                    break;
+                }
+                batch_param_count = batch_param_count.saturating_add(entry_params);
+                end += 1;
+            }
+            let batch = &projections[start..end];
+            batch_count += 1;
+            query_projected_entity_block_fields_batch(
+                connection,
+                chunk,
+                &index_by_id,
+                batch,
+                batch_param_count,
+                &mut blocks_by_slot,
+            )?;
+            start = end;
+        }
+    }
+    for (hit, mut positioned_blocks) in chunk.iter_mut().zip(blocks_by_slot) {
+        if batch_count > 1 {
+            positioned_blocks.sort_by(|(pos_a, blk_a), (pos_b, blk_b)| {
+                pos_a
+                    .cmp(pos_b)
+                    .then_with(|| blk_a.block_id.cmp(&blk_b.block_id))
+            });
+        }
+        hit.block_fields = positioned_blocks
+            .into_iter()
+            .map(|(_, block)| block)
+            .collect();
+    }
+    Ok(())
+}
+
+/// Executes one bind-variable-bounded SQLite batch of projected Top-Level Block fields.
+fn query_projected_entity_block_fields_batch(
+    connection: &Connection,
+    chunk: &[EntityQueryHit],
+    index_by_id: &HashMap<&str, usize>,
+    projections: &[ValidatedBlockFieldProjection],
+    extra_param_count: usize,
+    blocks_by_slot: &mut [Vec<(i64, ProjectedBlockFields)>],
+) -> Result<(), CoreError> {
+    let mut sql = String::with_capacity(280 + chunk.len() * 2 + extra_param_count * 12);
+    sql.push_str(
+        "SELECT b.entity_id, b.block_id, b.directive, b.position, bf.field_index, bf.field_name, bf.token_kind, bf.value_raw
+         FROM blocks b
+         INNER JOIN block_fields bf
+             ON bf.entity_id = b.entity_id AND bf.block_path = b.block_path
+         WHERE b.entity_id IN (",
+    );
+    let mut params: Vec<&str> = Vec::with_capacity(chunk.len().saturating_add(extra_param_count));
+    for (slot, hit) in chunk.iter().enumerate() {
+        if slot > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+        params.push(hit.id.as_str());
+    }
+    sql.push_str(") AND b.parent_path IS NULL AND (");
+    for (proj_index, projection) in projections.iter().enumerate() {
+        if proj_index > 0 {
+            sql.push_str(" OR ");
+        }
+        sql.push_str("(b.directive = ?");
+        params.push(projection.block_directive.as_str());
+        if let Some(selected) = projection.fields.as_deref() {
+            sql.push_str(" AND bf.field_name IN (");
+            for (field_idx, field_name) in selected.iter().enumerate() {
+                if field_idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                params.push(field_name.as_str());
+            }
+            sql.push(')');
+        }
+        sql.push(')');
+    }
+    sql.push_str(
+        ") ORDER BY b.entity_id ASC, b.position ASC, b.block_id ASC, bf.field_index ASC, bf.arg_index ASC",
+    );
+
+    let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+    let rows = statement
+        .query_map(
+            params_from_iter(params),
+            map_projected_entity_block_field_row,
+        )
+        .map_err(wrap_sqlite_error)?;
+    let mut active_block: Option<(usize, String)> = None;
+    let mut active_field: Option<(usize, i64)> = None;
+    for row_result in rows {
+        let row = row_result.map_err(wrap_sqlite_error)?;
+        let Some(&slot) = index_by_id.get(row.entity_id.as_str()) else {
+            continue;
+        };
+        let is_same_block = active_block
+            .as_ref()
+            .is_some_and(|(active_slot, active_id)| {
+                *active_slot == slot && active_id == &row.block_id
+            });
+        if !is_same_block {
+            active_block = Some((slot, row.block_id.clone()));
+            active_field = None;
+            blocks_by_slot[slot].push((
+                row.position,
+                ProjectedBlockFields {
+                    block_directive: row.block_directive,
+                    block_id: row.block_id,
+                    fields: Vec::new(),
+                },
+            ));
+        }
+        if let Some((_, target_block)) = blocks_by_slot[slot].last_mut() {
+            append_projected_field_token(
+                &mut target_block.fields,
+                &mut active_field,
+                slot,
+                row.field_index,
+                row.field_name,
+                &row.token_kind,
+                row.value_raw,
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Attaches projected direct `entity_fields` onto each matched [`EntityQueryHit`] in bounded batches.
 fn attach_projected_entity_fields(
     connection: &Connection,
@@ -362,6 +552,7 @@ fn execute_entity_rows(
         hits.truncate(compiled.limit);
     }
     attach_projected_entity_fields(connection, &mut hits, compiled.select_fields.as_deref())?;
+    attach_projected_entity_block_fields(connection, &mut hits, &compiled.select_block_fields)?;
     Ok((
         hits.into_iter().map(QueryResultItem::Entity).collect(),
         has_more,
@@ -418,6 +609,7 @@ fn map_entity_hit_row(row: &Row<'_>) -> Result<EntityQueryHit, rusqlite::Error> 
     let outgoing_i64: i64 = row.get(13)?;
     Ok(EntityQueryHit {
         block_count: usize::try_from(block_count_i64).unwrap_or(0),
+        block_fields: Vec::new(),
         directive: row.get(2)?,
         fields: Vec::new(),
         has_missing_required_fields: has_missing_i64 != 0,
@@ -444,6 +636,22 @@ fn map_projected_block_field_row(row: &Row<'_>) -> Result<ProjectedBlockFieldRow
         field_name: row.get(3)?,
         token_kind: row.get(4)?,
         value_raw: row.get(5)?,
+    })
+}
+
+/// Maps one batched entity `block_fields` SQL row into [`ProjectedEntityBlockFieldRow`].
+fn map_projected_entity_block_field_row(
+    row: &Row<'_>,
+) -> Result<ProjectedEntityBlockFieldRow, rusqlite::Error> {
+    Ok(ProjectedEntityBlockFieldRow {
+        block_directive: row.get(2)?,
+        block_id: row.get(1)?,
+        entity_id: row.get(0)?,
+        field_index: row.get(4)?,
+        field_name: row.get(5)?,
+        position: row.get(3)?,
+        token_kind: row.get(6)?,
+        value_raw: row.get(7)?,
     })
 }
 
@@ -760,6 +968,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec!["status".to_owned(), "priority".to_owned()]),
             sort: vec![QuerySort {
                 block_directive: None,
@@ -833,6 +1042,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec!["customer".to_owned(), "expires_on".to_owned()]),
             sort: vec![QuerySort {
                 block_directive: None,
@@ -891,6 +1101,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(200),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec![]),
             sort: vec![],
             target: QueryTarget::Entities,
@@ -931,6 +1142,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec![]),
             sort: vec![QuerySort {
                 block_directive: None,
@@ -972,6 +1184,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec![]),
             sort: vec![],
             target: QueryTarget::Entities,
@@ -995,6 +1208,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: None,
             sort: vec![QuerySort {
                 block_directive: None,
@@ -1037,6 +1251,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec!["severity".to_owned(), "owner".to_owned()]),
             sort: vec![],
             target: QueryTarget::Blocks,
@@ -1068,6 +1283,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec![]),
             sort: vec![],
             target: QueryTarget::Entities,
@@ -1094,6 +1310,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec![]),
             sort: vec![],
             target: QueryTarget::Entities,
@@ -1124,6 +1341,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec!["archived".to_owned()]),
             sort: vec![],
             target: QueryTarget::Entities,
@@ -1142,6 +1360,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(50),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec![]),
             sort: vec![],
             target: QueryTarget::Blocks,
@@ -1179,6 +1398,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 limit: Some(20),
                 ..QueryPagination::default()
             },
+            select_block_fields: None,
             select_fields: Some(vec!["priority".to_owned()]),
             sort: vec![QuerySort {
                 block_directive: None,
@@ -1259,6 +1479,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                     offset: Some(0),
                     cursor: None,
                 },
+                select_block_fields: None,
                 select_fields: Some(vec![]),
                 ..VaultQuery::default()
             },
@@ -1281,6 +1502,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                     offset: Some(0),
                     cursor: None,
                 },
+                select_block_fields: None,
                 select_fields: Some(vec![]),
                 ..VaultQuery::default()
             },
@@ -1303,6 +1525,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                     offset: Some(20),
                     cursor: None,
                 },
+                select_block_fields: None,
                 select_fields: Some(vec![]),
                 ..VaultQuery::default()
             },
@@ -1324,6 +1547,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                     offset: Some(100),
                     cursor: None,
                 },
+                select_block_fields: None,
                 select_fields: Some(vec![]),
                 ..VaultQuery::default()
             },
@@ -1347,6 +1571,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                     offset: Some(0),
                     cursor: None,
                 },
+                select_block_fields: None,
                 select_fields: Some(vec![]),
                 ..VaultQuery::default()
             },

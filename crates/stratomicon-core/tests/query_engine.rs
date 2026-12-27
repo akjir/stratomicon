@@ -19,12 +19,12 @@ mod tests {
 
     use rusqlite::Connection;
     use stratomicon_core::{
-        ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CreateEntityRequest,
-        FieldFilterOp, FieldNode, IndexHealthStatus, QueryComparisonOp, QueryFilter,
-        QueryPagination, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget,
-        QueryValue, VaultQuery, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT,
-        MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS,
-        MAX_QUERY_VALUE_BYTES,
+        ArgumentToken, BlockFieldProjection, BlockMember, BlockNode, CoreApi, CoreError,
+        CreateEntityRequest, FieldFilterOp, FieldNode, IndexHealthStatus, QueryComparisonOp,
+        QueryFilter, QueryPagination, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection,
+        QueryTarget, QueryValue, VaultQuery, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES,
+        MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_BLOCK_DIRECTIVES,
+        MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
     };
 
     use super::common;
@@ -2568,6 +2568,208 @@ ruleset 9aDrRuL001 2026-12-01T00:00:00Z {
                 "addr::bookmark.anchor Contains must not collide across Base62 case (case_sensitive={case_sensitive:?})"
             );
         }
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
+
+    #[test]
+    fn select_block_fields_projects_properties_and_custom_blocks_with_bounds_and_rebuild_parity() {
+        let vault_dir = common::unique_temp_vault("select-block-fields");
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+        write_file(
+            &vault_dir,
+            "Galaxie/Planeten/Alkara Prime.nom",
+            concat!(
+                "NOM 1.0.0\n\n",
+                "document 4pLnAlK001 2026-12-27T00:00:00Z {\n",
+                "    tags \"planet\" \"alkara\"\n",
+                "    properties prop01 2026-12-27T00:00:00Z {\n",
+                "        typ \"Planet\"\n",
+                "        sektor \"Alkara\"\n",
+                "        bevoelkerung 4200000\n",
+                "        ignored \"skip\"\n",
+                "    }\n",
+                "    callout note01 2026-12-27T00:00:00Z {\n",
+                "        tone info\n",
+                "        body \"Capital world\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+        write_file(
+            &vault_dir,
+            "Galaxie/Planeten/Vela IV.nom",
+            concat!(
+                "NOM 1.0.0\n\n",
+                "document 4pLnVeL002 2026-12-27T00:00:00Z {\n",
+                "    properties prop02 2026-12-27T00:00:00Z {\n",
+                "        typ \"Gasriese\"\n",
+                "        sektor \"Alkara\"\n",
+                "        bevoelkerung 0\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+
+        let mut core = common::core_with_app_plugins();
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        // 1. Project selected `properties` fields plus all `callout` fields, sorted by `properties.bevoelkerung` DESC.
+        let query = VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: Some("properties".to_owned()),
+                case_sensitive: None,
+                field: "sektor".to_owned(),
+                op: FieldFilterOp::Eq,
+                value: Some(QueryValue::String("Alkara".to_owned())),
+                values: None,
+            }),
+            select_block_fields: Some(vec![
+                BlockFieldProjection {
+                    block_directive: "properties".to_owned(),
+                    fields: Some(vec!["typ".to_owned(), "bevoelkerung".to_owned()]),
+                },
+                BlockFieldProjection {
+                    block_directive: "callout".to_owned(),
+                    fields: None,
+                },
+            ]),
+            select_fields: Some(vec!["tags".to_owned()]),
+            sort: vec![QuerySort {
+                block_directive: Some("properties".to_owned()),
+                by: QuerySortBy::Field,
+                direction: QuerySortDirection::Desc,
+                field: Some("bevoelkerung".to_owned()),
+            }],
+            ..VaultQuery::default()
+        };
+
+        let result = core
+            .query_vault(&query)
+            .expect("query with block field projection");
+        assert_eq!(result.items.len(), 2);
+
+        let first = match &result.items[0] {
+            QueryResultItem::Entity(hit) => Some(hit),
+            QueryResultItem::Block(_) => None,
+        }
+        .expect("expected entity hit");
+        assert_eq!(first.id, "4pLnAlK001");
+        assert_eq!(first.block_fields.len(), 2);
+        assert_eq!(first.block_fields[0].block_directive, "properties");
+        assert_eq!(first.block_fields[0].block_id, "prop01");
+        let prop_names: Vec<&str> = first.block_fields[0]
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect();
+        assert_eq!(
+            prop_names,
+            vec!["typ", "bevoelkerung"],
+            "unselected properties fields must be filtered out"
+        );
+        assert_eq!(first.block_fields[1].block_directive, "callout");
+        assert_eq!(first.block_fields[1].fields.len(), 2);
+
+        // 2. Verify SQLite rebuild parity produces identical projected results.
+        let _ = core.rebuild_index().expect("rebuild index");
+        let rebuilt = core.query_vault(&query).expect("query after rebuild");
+        assert_eq!(rebuilt.items, result.items);
+
+        // 3. Reject `select_block_fields` on `QueryTarget::Blocks`.
+        let invalid_target = core.query_vault(&VaultQuery {
+            select_block_fields: Some(vec![BlockFieldProjection {
+                block_directive: "properties".to_owned(),
+                fields: Some(vec!["typ".to_owned()]),
+            }]),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        });
+        assert!(matches!(
+            invalid_target,
+            Err(CoreError::InvalidQuery { .. })
+        ));
+
+        // 4. Exact-bound 16-directive projection (64 total fields) succeeds in document order,
+        // and exceeding the 64-field total bound is rejected fail-closed.
+        let mut exact_bound_projections: Vec<BlockFieldProjection> = Vec::new();
+        exact_bound_projections.push(BlockFieldProjection {
+            block_directive: "callout".to_owned(),
+            fields: Some(vec![
+                "tone".to_owned(),
+                "body".to_owned(),
+                "extra_c1".to_owned(),
+                "extra_c2".to_owned(),
+            ]),
+        });
+        for idx in 0..14 {
+            exact_bound_projections.push(BlockFieldProjection {
+                block_directive: format!("dummy_blk_{idx}"),
+                fields: Some(vec![
+                    "f1".to_owned(),
+                    "f2".to_owned(),
+                    "f3".to_owned(),
+                    "f4".to_owned(),
+                ]),
+            });
+        }
+        exact_bound_projections.push(BlockFieldProjection {
+            block_directive: "properties".to_owned(),
+            fields: Some(vec![
+                "typ".to_owned(),
+                "bevoelkerung".to_owned(),
+                "extra_p1".to_owned(),
+                "extra_p2".to_owned(),
+            ]),
+        });
+        let wide_result = core
+            .query_vault(&VaultQuery {
+                select_block_fields: Some(exact_bound_projections.clone()),
+                sort: query.sort.clone(),
+                ..VaultQuery::default()
+            })
+            .expect("exact-bound 16x4 select_block_fields query must succeed");
+        let wide_first = match &wide_result.items[0] {
+            QueryResultItem::Entity(hit) => Some(hit),
+            QueryResultItem::Block(_) => None,
+        }
+        .expect("expected entity hit");
+        assert_eq!(
+            wide_first.block_fields, first.block_fields,
+            "16-directive projection must preserve exact document block order"
+        );
+        let mut over_field_cap = exact_bound_projections;
+        if let Some(last) = over_field_cap.last_mut() {
+            if let Some(fields) = last.fields.as_mut() {
+                fields.push("field_65".to_owned());
+            }
+        }
+        assert!(matches!(
+            core.query_vault(&VaultQuery {
+                select_block_fields: Some(over_field_cap),
+                ..VaultQuery::default()
+            }),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+
+        // 5. Reject excessive block directive projections.
+        let too_many_directives: Vec<BlockFieldProjection> = (0
+            ..=MAX_QUERY_SELECT_BLOCK_DIRECTIVES)
+            .map(|idx| BlockFieldProjection {
+                block_directive: format!("blk_{idx}"),
+                fields: None,
+            })
+            .collect();
+        assert!(matches!(
+            core.query_vault(&VaultQuery {
+                select_block_fields: Some(too_many_directives),
+                ..VaultQuery::default()
+            }),
+            Err(CoreError::InvalidQuery { .. })
+        ));
 
         let _ = fs::remove_dir_all(vault_dir);
     }

@@ -501,6 +501,9 @@ pub struct DeclarativeViewActionSpec {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeclarativeViewColumnSpec {
+    /// Optional Top-Level Block directive scope for projecting/sorting block fields (`target == entities` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_directive: Option<String>,
     /// Field directive name or built-in metadata key (`title`, `modified`, `path`, ...).
     pub field: String,
     /// Human-readable Sentence-case column or metadata label.

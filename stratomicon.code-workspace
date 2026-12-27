@@ -549,7 +549,8 @@
                     "plugins/core/app-images",
                     "plugins/core/app-log",
                     "plugins/core/app-pdf",
-                    "plugins/core/app-sync"
+                    "plugins/core/app-sync",
+                    "plugins/core/app-table"
                 ],
                 "default": "plugins/core/app-pdf"
             }

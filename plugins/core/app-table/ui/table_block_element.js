@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Custom Web Component `<stratomicon-table-block>` rendering `app-table::table` blocks as
+ * Canonical Framed Block Cards in resting view and launching the Live-Preview table editor
+ * (`table_editor_view.js`) in inline Edit mode.
+ */
+
+import { appendRenderedCellText, mountTableEditorView } from "./table_editor_view.js";
+import { serializeMarkdownTable } from "./table_markdown.js";
+import {
+    getColumnCount,
+    parseTableBlock,
+    serializeTableBlock,
+} from "./table_model.js";
+
+export const TABLE_BLOCK_TAG_NAME = "stratomicon-table-block";
+
+/** @type {Set<TableBlockController>} */
+const ACTIVE_TABLE_CONTROLLERS = new Set();
+
+/** @type {WeakMap<HTMLElement, TableBlockController>} */
+const HOST_CONTROLLERS = new WeakMap();
+
+/**
+ * Lifecycle controller attached to each `<stratomicon-table-block>` host element.
+ */
+class TableBlockController {
+    /** @type {HTMLElement} */
+    #host;
+    /** @type {NomPluginContext | null} */
+    #context = null;
+    /** @type {string | null} */
+    #editingBlockId = null;
+    /** @type {ReturnType<typeof mountTableEditorView> | null} */
+    #editorHandle = null;
+    /** @type {boolean} */
+    #expandedFreshBlock = false;
+    /** @type {NomBlock | null} */
+    #latestBlock = null;
+    /** @type {(() => void) | null} */
+    #signalAbortCleanup = null;
+
+    /**
+     * @param {HTMLElement} host Custom element host node.
+     */
+    constructor(host) {
+        this.#host = host;
+    }
+
+    /**
+     * Cleans up mounted editor state and lifecycle signal handlers.
+     */
+    dispose() {
+        ACTIVE_TABLE_CONTROLLERS.delete(this);
+        this.#disposeEditor();
+        if (this.#signalAbortCleanup !== null) {
+            this.#signalAbortCleanup();
+            this.#signalAbortCleanup = null;
+        }
+        this.#context = null;
+        this.#latestBlock = null;
+    }
+
+    /**
+     * Receives the initial frozen `NomPluginContext` from `shell.nomViews`.
+     * @param {NomPluginContext} context Frozen plugin + `.nom` context.
+     */
+    setPluginContext(context) {
+        if (this.#signalAbortCleanup !== null) {
+            this.#signalAbortCleanup();
+            this.#signalAbortCleanup = null;
+        }
+        if (!context || context.signal?.aborted) {
+            this.dispose();
+            return;
+        }
+        this.#context = context;
+        ACTIVE_TABLE_CONTROLLERS.add(this);
+        const signal = context.signal ?? null;
+        if (signal && typeof signal.addEventListener === "function") {
+            const onAbort = () => this.dispose();
+            signal.addEventListener("abort", onAbort, { once: true });
+            this.#signalAbortCleanup = () => signal.removeEventListener("abort", onAbort);
+        }
+        this.#renderFromContext(context.nom ?? null);
+    }
+
+    /**
+     * Handles incremental `.nom` context updates without tearing down an active cell edit session.
+     * @param {NomHandlerViewContext} nextNomContext Updated block AST and edit flags.
+     */
+    updateNomContext(nextNomContext) {
+        if (this.#context === null) {
+            return;
+        }
+        this.#context = Object.freeze({
+            ...this.#context,
+            nom: Object.freeze({ ...nextNomContext }),
+        });
+        this.#renderFromContext(this.#context.nom);
+    }
+
+    #disposeEditor() {
+        if (this.#editorHandle !== null) {
+            this.#editorHandle.dispose();
+            this.#editorHandle = null;
+        }
+        this.#editingBlockId = null;
+        this.#expandedFreshBlock = false;
+    }
+
+    /**
+     * @param {Readonly<NomHandlerViewContext> | null} nom
+     */
+    #renderFromContext(nom) {
+        if (!nom || !nom.block) {
+            this.#disposeEditor();
+            this.#host.replaceChildren();
+            return;
+        }
+        const documentObject = this.#host.ownerDocument ?? globalThis.document;
+        const block = nom.block;
+        this.#latestBlock = block;
+
+        if (nom.isEditing && !nom.readOnly) {
+            nom.onRegisterCardChrome?.("default");
+            nom.onRegisterCommitMode?.("ctrl-enter");
+
+            if (this.#editorHandle !== null && this.#editingBlockId === block.id) {
+                this.#editorHandle.syncExternalModel(parseTableBlock(block));
+                return;
+            }
+
+            this.#disposeEditor();
+            const isFreshEmpty =
+                (block.modified === null || block.modified === undefined) &&
+                (!Array.isArray(block.children) || block.children.length === 0);
+            const initialModel = parseTableBlock(block, { expandFreshDefault: true });
+            this.#editingBlockId = block.id;
+
+            if (isFreshEmpty && !this.#expandedFreshBlock) {
+                this.#expandedFreshBlock = true;
+                const seededBlock = serializeTableBlock(block, initialModel);
+                this.#latestBlock = seededBlock;
+                nom.onInputBlock?.(seededBlock);
+            }
+
+            this.#editorHandle = mountTableEditorView(this.#host, {
+                documentObject,
+                initialFocusHint: nom.focusHint ?? null,
+                initialModel,
+                nom,
+                onModelChange: (nextModel) => {
+                    const baseBlock = this.#latestBlock ?? block;
+                    const serialized = serializeTableBlock(baseBlock, nextModel);
+                    this.#latestBlock = serialized;
+                    nom.onInputBlock?.(serialized);
+                },
+            });
+            return;
+        }
+
+        this.#disposeEditor();
+        nom.onRegisterCardChrome?.("framed");
+        this.#renderRestingCard(documentObject, nom, block);
+    }
+
+    /**
+     * @param {Document} documentObject
+     * @param {Readonly<NomHandlerViewContext>} nom
+     * @param {NomBlock} block
+     */
+    #renderRestingCard(documentObject, nom, block) {
+        const model = parseTableBlock(block);
+        const colCount = getColumnCount(model);
+        const container = documentObject.createElement("div");
+        container.className = "table-block-resting";
+        container.setAttribute("data-table-has-header", String(model.hasHeader));
+
+        const topChrome = documentObject.createElement("div");
+        topChrome.className =
+            model.caption.trim().length > 0
+                ? "table-block-header table-block-header-with-caption"
+                : "table-block-header table-block-header-overlay";
+
+        if (model.caption.trim().length > 0) {
+            const captionEl = documentObject.createElement("div");
+            captionEl.className = "table-block-caption";
+            appendRenderedCellText(documentObject, nom, captionEl, model.caption.trim());
+            topChrome.appendChild(captionEl);
+        }
+
+        const copyButton = documentObject.createElement("button");
+        copyButton.type = "button";
+        copyButton.className = "btn btn-xs btn-ghost table-copy-btn";
+        copyButton.title = "Copy as Markdown table";
+        copyButton.setAttribute("aria-label", "Copy as Markdown table");
+        copyButton.setAttribute("data-table-action", "copy-markdown");
+        if (typeof nom.createIcon === "function") {
+            copyButton.appendChild(nom.createIcon("copy", "table-btn-icon"));
+        }
+        const copyLabel = documentObject.createElement("span");
+        copyLabel.textContent = "Copy";
+        copyButton.appendChild(copyLabel);
+        copyButton.addEventListener("click", (event) => {
+            event.stopPropagation();
+            const markdown = serializeMarkdownTable(model);
+            void nom.onCopyText?.(markdown, "Markdown table");
+        });
+        topChrome.appendChild(copyButton);
+        container.appendChild(topChrome);
+
+        const scrollWrap = documentObject.createElement("div");
+        scrollWrap.className = "table-block-scroll";
+
+        const table = documentObject.createElement("table");
+        table.className = "table-block-table";
+
+        const startCellEdit = (event, section, rowIndex, colIndex) => {
+            if (nom.readOnly || isInteractiveTarget(event.target, container)) {
+                return;
+            }
+            if (typeof nom.hasSelectedText === "function" && nom.hasSelectedText()) {
+                return;
+            }
+            event.stopPropagation();
+            nom.onStartEdit?.({ col: colIndex, row: rowIndex, section });
+        };
+
+        if (model.hasHeader) {
+            const thead = documentObject.createElement("thead");
+            const tr = documentObject.createElement("tr");
+            for (let col = 0; col < colCount; col += 1) {
+                const alignment = model.align[col] ?? "left";
+                const th = documentObject.createElement("th");
+                th.scope = "col";
+                th.className = alignment === "right" ? "table-block-th skit-tabular" : "table-block-th";
+                th.setAttribute("data-align", alignment);
+                const cellText = model.header[col] ?? "";
+                if (cellText.length > 0) {
+                    appendRenderedCellText(documentObject, nom, th, cellText);
+                } else {
+                    th.textContent = "\u00A0";
+                }
+                if (!nom.readOnly) {
+                    th.addEventListener("click", (event) => startCellEdit(event, "header", 0, col));
+                }
+                tr.appendChild(th);
+            }
+            thead.appendChild(tr);
+            table.appendChild(thead);
+        }
+
+        const tbody = documentObject.createElement("tbody");
+        for (let rowIndex = 0; rowIndex < model.rows.length; rowIndex += 1) {
+            const tr = documentObject.createElement("tr");
+            const row = model.rows[rowIndex];
+            for (let col = 0; col < colCount; col += 1) {
+                const alignment = model.align[col] ?? "left";
+                const td = documentObject.createElement("td");
+                td.className = alignment === "right" ? "table-block-td skit-tabular" : "table-block-td";
+                td.setAttribute("data-align", alignment);
+                const cellText = row[col] ?? "";
+                if (cellText.length > 0) {
+                    appendRenderedCellText(documentObject, nom, td, cellText);
+                } else {
+                    td.textContent = "\u00A0";
+                }
+                if (!nom.readOnly) {
+                    td.addEventListener("click", (event) => startCellEdit(event, "body", rowIndex, col));
+                }
+                tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        scrollWrap.appendChild(table);
+        container.appendChild(scrollWrap);
+        this.#host.replaceChildren(container);
+    }
+}
+
+/**
+ * Disposes all live `<stratomicon-table-block>` instances during plugin unload.
+ */
+export function disposeAllTableBlockElements() {
+    for (const controller of [...ACTIVE_TABLE_CONTROLLERS]) {
+        controller.dispose();
+    }
+    ACTIVE_TABLE_CONTROLLERS.clear();
+}
+
+/**
+ * Registers `<stratomicon-table-block>` idempotently in `globalObject.customElements`.
+ * @param {StratomiconGlobalObject} [globalObject] Host window or test global object.
+ */
+export function registerTableBlockElement(globalObject = globalThis) {
+    const registry = globalObject?.customElements;
+    const rawBaseElement = globalObject?.HTMLElement ?? globalThis?.HTMLElement;
+    if (!registry || typeof registry.define !== "function" || typeof rawBaseElement !== "function") {
+        return;
+    }
+    if (typeof registry.get === "function" && registry.get(TABLE_BLOCK_TAG_NAME)) {
+        return;
+    }
+    const BaseElement = /** @type {typeof HTMLElement} */ (/** @type {unknown} */ (rawBaseElement));
+
+    class StratomiconTableBlock extends BaseElement {
+        disconnectedCallback() {
+            HOST_CONTROLLERS.get(this)?.dispose();
+        }
+
+        dispose() {
+            HOST_CONTROLLERS.get(this)?.dispose();
+        }
+
+        /**
+         * @param {NomPluginContext} context Frozen plugin + `.nom` context.
+         */
+        setPluginContext(context) {
+            getOrCreateController(this).setPluginContext(context);
+        }
+
+        /**
+         * @param {NomHandlerViewContext} nextNomContext Updated block AST and edit flags.
+         */
+        updateNomContext(nextNomContext) {
+            HOST_CONTROLLERS.get(this)?.updateNomContext(nextNomContext);
+        }
+    }
+
+    registry.define(TABLE_BLOCK_TAG_NAME, StratomiconTableBlock);
+}
+
+/**
+ * @param {HTMLElement} host
+ * @returns {TableBlockController}
+ */
+function getOrCreateController(host) {
+    let controller = HOST_CONTROLLERS.get(host);
+    if (!controller) {
+        controller = new TableBlockController(host);
+        HOST_CONTROLLERS.set(host, controller);
+    }
+    return controller;
+}
+
+/**
+ * Returns true when `target` is an interactive link or button inside `boundary`.
+ * @param {EventTarget | null} target Event target node.
+ * @param {HTMLElement} boundary Outer resting container.
+ * @returns {boolean}
+ */
+function isInteractiveTarget(target, boundary) {
+    let current = /** @type {Node | null} */ (target);
+    while (current && current !== boundary) {
+        const tag = /** @type {HTMLElement} */ (current).tagName;
+        if (tag === "A" || tag === "BUTTON" || tag === "INPUT" || tag === "TEXTAREA") {
+            return true;
+        }
+        current = current.parentNode;
+    }
+    return false;
+}

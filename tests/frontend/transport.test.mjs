@@ -1737,6 +1737,10 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     const appPdfFiles = fs
         .readdirSync(appPdfDirectory)
         .filter((fileName) => fileName.endsWith(".js"));
+    const appTableDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-table", "ui");
+    const appTableFiles = fs
+        .readdirSync(appTableDirectory)
+        .filter((fileName) => fileName.endsWith(".js"));
 
     const allCheckedScripts = [
         ...frontendJavascriptFiles.map((relativePath) => ({
@@ -1769,6 +1773,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             allowTauri: false,
             label: `plugins/core/app-pdf/ui/${fileName}`,
             path: path.join(appPdfDirectory, fileName),
+        })),
+        ...appTableFiles.map((fileName) => ({
+            allowTauri: false,
+            label: `plugins/core/app-table/ui/${fileName}`,
+            path: path.join(appTableDirectory, fileName),
         })),
         {
             allowTauri: false,

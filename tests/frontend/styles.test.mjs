@@ -18,6 +18,7 @@ const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", imp
 const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
 const APP_IMAGES_CSS_URL = new URL("../../plugins/core/app-images/ui/app-images.css", import.meta.url);
 const APP_GALLERY_CSS_URL = new URL("../../plugins/core/app-gallery/ui/app-gallery.css", import.meta.url);
+const APP_TABLE_CSS_URL = new URL("../../plugins/core/app-table/ui/app-table.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
 const MODALS_CSS_URL = new URL("../../frontend/styles/modals.css", import.meta.url);
 const PRIMITIVES_CSS_URL = new URL("../../frontend/styles/primitives.css", import.meta.url);
@@ -1599,6 +1600,7 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
     const appSyncStyles = readFileSync(APP_SYNC_CSS_URL, "utf8");
     const appImagesStyles = readFileSync(APP_IMAGES_CSS_URL, "utf8");
     const appGalleryStyles = readFileSync(APP_GALLERY_CSS_URL, "utf8");
+    const appTableStyles = readFileSync(APP_TABLE_CSS_URL, "utf8");
 
     assert.ok(
         appDocsStyles.includes(".app-docs-viewport"),
@@ -1686,6 +1688,24 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
         false,
         "app-gallery.css must scope drop-active state to .app-gallery-drop-active"
     );
+
+    for (const tableSelector of [
+        ".table-block-resting",
+        ".table-block-table",
+        ".table-editor-cell-input",
+        ".table-add-col-rail",
+        ".table-add-row-rail",
+        ".table-grip-menu",
+        ".query-table-resting",
+        ".query-table-editor-root",
+        "@container tile-window-body (max-width: 560px)",
+        "@media (prefers-reduced-motion: reduce)",
+    ]) {
+        assert.ok(
+            appTableStyles.includes(tableSelector),
+            `app-table.css must define ${tableSelector}`
+        );
+    }
 });
 
 test("reduced-motion media queries respect data-motion=no-preference and override hover-reveal headers", () => {

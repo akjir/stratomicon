@@ -2129,3 +2129,118 @@ test("Pass 2 regression: declarative row keyboard handler uses effectiveTarget f
     assert.deepEqual(opened, []);
     tableHandle.dispose();
 });
+
+test("Declarative view compiles and renders block-field columns (properties) with sort and quick filter", async (t) => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    const viewSpec = makeTableViewSpec({
+        actions: [{ kind: "open_entity", label: "Open planet" }],
+        columns: [
+            { field: "title", label: "Planet", renderer: "text", sortable: true },
+            {
+                blockDirective: "properties",
+                field: "typ",
+                label: "Type",
+                renderer: "badge",
+                sortable: true,
+            },
+            {
+                blockDirective: "properties",
+                field: "bevoelkerung",
+                label: "Population",
+                renderer: "number",
+                sortable: true,
+            },
+        ],
+        source: {
+            blockType: null,
+            entityType: "document",
+            filters: [],
+            pathPrefix: "Galaxie/Planeten",
+            sorts: [
+                {
+                    blockDirective: "properties",
+                    by: "field",
+                    direction: "desc",
+                    field: "bevoelkerung",
+                },
+            ],
+            target: "entities",
+        },
+        title: "Planets",
+    });
+
+    const compiled = compileDeclarativeViewQuery(viewSpec);
+    assert.deepEqual(compiled.selectFields, []);
+    assert.deepEqual(compiled.selectBlockFields, [
+        { blockDirective: "properties", fields: ["typ", "bevoelkerung"] },
+    ]);
+
+    /** @type {Array<VaultQuery>} */
+    const receivedQueries = [];
+    const transport = {
+        async queryVault(query) {
+            receivedQueries.push(query);
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [
+                    {
+                        ...makeTaskHit("4pLnAlK001", "Alkara Prime", {}),
+                        blockFields: [
+                            {
+                                blockDirective: "properties",
+                                blockId: "prop01",
+                                fields: [
+                                    {
+                                        arguments: [{ kind: "quoted", value: "Planet" }],
+                                        name: "typ",
+                                    },
+                                    {
+                                        arguments: [{ kind: "bare", value: "4200000" }],
+                                        name: "bevoelkerung",
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+                limit: 50,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 1,
+            };
+        },
+    };
+
+    const handle = mountDeclarativeView(container, viewSpec, {
+        documentObject,
+        transport,
+    });
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    assert.equal(receivedQueries.length, 1);
+    assert.deepEqual(receivedQueries[0].selectBlockFields, [
+        { blockDirective: "properties", fields: ["typ", "bevoelkerung"] },
+    ]);
+    const typeCell = container.querySelector('td[data-field="properties.typ"]');
+    const popCell = container.querySelector('td[data-field="properties.bevoelkerung"]');
+    assert.ok(typeCell && popCell);
+    assert.equal(typeCell.textContent.trim(), "Planet");
+    assert.equal(popCell.textContent.trim(), "4200000");
+
+    // Click Type header -> toggles sort with blockDirective: "properties"
+    const typeSortBtn = container.querySelector('button[data-sort-field="properties.typ"]');
+    assert.ok(typeSortBtn);
+    typeSortBtn.click();
+    await flushMicrotasks();
+    assert.equal(receivedQueries.length, 2);
+    assert.deepEqual(receivedQueries[1].sort, [
+        { blockDirective: "properties", by: "field", direction: "asc", field: "typ" },
+    ]);
+});

@@ -10,7 +10,11 @@ import { buildBlockReorderHandle } from "./block_drag.js";
 import { buildBlockInsertHandle, buildInlineBlockPickerCard } from "./block_insert_picker.js";
 import { preventMouseDownFocusLoss } from "./block_ui_helpers.js";
 import { MAX_HEADING_LEVEL, MIN_HEADING_LEVEL } from "./editor_model.js";
-import { hasSelectedText } from "./inline.js";
+import {
+    hasSelectedText,
+    inlineToDisplayText,
+    renderInlineFragment,
+} from "./inline.js";
 import {
     findBlockRule,
     getBlockFieldInt,
@@ -176,7 +180,9 @@ export async function mountDisplayBlockCard(parameters) {
         file: activeFile,
         focusHint: isBlockEditing ? editingTarget?.focusHint ?? null : null,
         globalObject: viewState.globalObject ?? null,
+        hasSelectedText: () => hasSelectedText(documentObject, viewState.globalObject ?? null),
         headingNumberLabel: headingNumberMap.get(block.id) ?? null,
+        inlineToDisplayText: (input) => inlineToDisplayText(input, entityLookup),
         isEditing: isBlockEditing,
         onApplyFormat: callbacks.onApplyFormat,
         onCancelInline: callbacks.onCancelInline,
@@ -205,6 +211,17 @@ export async function mountDisplayBlockCard(parameters) {
         onStartEdit: (focusHint) => callbacks.onStartInlineBlock(block.id, focusHint ?? null),
         readOnly,
         registerInlineField: callbacks.registerInlineField,
+        renderInline: (input) =>
+            renderInlineFragment(
+                documentObject,
+                input,
+                entityLookup,
+                callbacks.onNavigateLink,
+                {
+                    globalObject: viewState.globalObject ?? null,
+                    onOpenExternalLink: callbacks.onOpenExternalLink,
+                }
+            ),
         rerenderSeq: 0,
         theme: getCurrentTheme(),
         vaultEpoch: viewState.vaultEpoch ?? null,

@@ -130,13 +130,20 @@ export function renderListLayout(documentObject, viewSpec, items, callbacks) {
         const metaRow = documentObject.createElement("div");
         metaRow.className = "dview-list-meta";
         for (const column of secondaryColumns) {
-            const extracted = extractViewHitFieldValue(item, column.field);
+            const extracted = extractViewHitFieldValue(
+                item,
+                column.field,
+                column.blockDirective ?? null
+            );
             if (extracted.rawValues.length === 0) {
                 continue;
             }
             const fieldWrap = documentObject.createElement("span");
             fieldWrap.className = "dview-list-meta-item";
-            fieldWrap.setAttribute("data-field", column.field);
+            fieldWrap.setAttribute(
+                "data-field",
+                column.blockDirective ? `${column.blockDirective}.${column.field}` : column.field
+            );
             fieldWrap.appendChild(
                 renderDeclarativeFieldValue(documentObject, extracted, column.renderer, {
                     onOpenEntity: callbacks.onOpenEntity,
@@ -432,13 +439,20 @@ function buildBoardCard(
         const meta = documentObject.createElement("div");
         meta.className = "dview-board-card-fields";
         for (const column of detailColumns) {
-            const extracted = extractViewHitFieldValue(item, column.field);
+            const extracted = extractViewHitFieldValue(
+                item,
+                column.field,
+                column.blockDirective ?? null
+            );
             if (extracted.rawValues.length === 0) {
                 continue;
             }
             const fieldRow = documentObject.createElement("div");
             fieldRow.className = "dview-board-card-field";
-            fieldRow.setAttribute("data-field", column.field);
+            fieldRow.setAttribute(
+                "data-field",
+                column.blockDirective ? `${column.blockDirective}.${column.field}` : column.field
+            );
             const labelEl = documentObject.createElement("span");
             labelEl.className = "dview-board-card-field-label";
             labelEl.textContent = column.label;
@@ -548,8 +562,15 @@ function buildTableBodyRow(
     for (const column of columns) {
         const td = documentObject.createElement("td");
         td.className = "dview-td";
-        td.setAttribute("data-field", column.field);
-        const extracted = extractViewHitFieldValue(item, column.field);
+        td.setAttribute(
+            "data-field",
+            column.blockDirective ? `${column.blockDirective}.${column.field}` : column.field
+        );
+        const extracted = extractViewHitFieldValue(
+            item,
+            column.field,
+            column.blockDirective ?? null
+        );
         td.appendChild(
             renderDeclarativeFieldValue(documentObject, extracted, column.renderer, {
                 onOpenEntity: callbacks.onOpenEntity,
@@ -581,7 +602,10 @@ function buildTableHeaderCell(documentObject, column, callbacks) {
     const th = documentObject.createElement("th");
     th.scope = "col";
     th.className = "dview-th";
-    th.setAttribute("data-field", column.field);
+    const columnKey = column.blockDirective
+        ? `${column.blockDirective}.${column.field}`
+        : column.field;
+    th.setAttribute("data-field", columnKey);
 
     const candidateSort = resolveColumnSortClause(column, "asc");
     if (candidateSort === null) {
@@ -593,7 +617,9 @@ function buildTableHeaderCell(documentObject, column, callbacks) {
     const isSorted =
         active !== null &&
         active.by === candidateSort.by &&
-        (candidateSort.by !== "field" || active.field === candidateSort.field);
+        (candidateSort.by !== "field" ||
+            (active.field === candidateSort.field &&
+                (active.blockDirective ?? null) === (candidateSort.blockDirective ?? null)));
     const ariaSort = isSorted
         ? active.direction === "desc"
             ? "descending"
@@ -605,7 +631,7 @@ function buildTableHeaderCell(documentObject, column, callbacks) {
     button.type = "button";
     button.className = "dview-sort-button";
     button.setAttribute("data-action", "dview-sort");
-    button.setAttribute("data-sort-field", column.field);
+    button.setAttribute("data-sort-field", columnKey);
 
     const labelSpan = documentObject.createElement("span");
     labelSpan.textContent = column.label;
@@ -738,7 +764,11 @@ function isEditableFormTag(element) {
  */
 function resolvePrimaryTitleText(item, primaryColumn) {
     if (primaryColumn) {
-        const text = extractViewHitFieldValue(item, primaryColumn.field).text;
+        const text = extractViewHitFieldValue(
+            item,
+            primaryColumn.field,
+            primaryColumn.blockDirective ?? null
+        ).text;
         if (text.length > 0) {
             return text;
         }

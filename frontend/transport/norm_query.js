@@ -141,8 +141,10 @@ function normalizeEntityQueryHit(record, message, transportKind) {
     if (!valid) {
         throw new TransportError("invalid_response", message, transportKind);
     }
+    const blockFields = normalizeProjectedBlockFields(record.blockFields, message, transportKind);
     return {
         blockCount: /** @type {number} */ (record.blockCount),
+        blockFields,
         directive: /** @type {string} */ (record.directive),
         fields: Array.isArray(record.fields) ? /** @type {Array<NomField>} */ (record.fields) : [],
         hasMissingRequiredFields: /** @type {boolean} */ (record.hasMissingRequiredFields),
@@ -159,4 +161,36 @@ function normalizeEntityQueryHit(record, message, transportKind) {
         validationStatus: /** @type {string} */ (record.validationStatus),
         validationWarningCount: /** @type {number} */ (record.validationWarningCount),
     };
+}
+
+/**
+ * Validates optional projected Top-Level Block field groups hydrated onto an `EntityQueryHit`.
+ * @param {unknown} rawGroups Raw `blockFields` array or undefined/null.
+ * @param {string} message Error message on validation failure.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<ProjectedBlockFields>}
+ */
+function normalizeProjectedBlockFields(rawGroups, message, transportKind) {
+    if (rawGroups === undefined || rawGroups === null) {
+        return [];
+    }
+    const list = requireArray(rawGroups, message, transportKind);
+    /** @type {Array<ProjectedBlockFields>} */
+    const normalized = [];
+    for (const rawGroup of list) {
+        const group = requireRecord(rawGroup, message, transportKind);
+        if (
+            typeof group.blockDirective !== "string" ||
+            typeof group.blockId !== "string" ||
+            !Array.isArray(group.fields)
+        ) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        normalized.push({
+            blockDirective: group.blockDirective,
+            blockId: group.blockId,
+            fields: /** @type {Array<NomField>} */ (group.fields),
+        });
+    }
+    return normalized;
 }

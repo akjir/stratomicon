@@ -672,10 +672,24 @@ interface QueryPagination {
     offset?: number | null;
 }
 
+/** Declarative Top-Level Block field projection selector accepted inside `VaultQuery.selectBlockFields`. */
+interface BlockFieldProjection {
+    blockDirective: string;
+    fields?: string[] | null;
+}
+
+/** Projected Top-Level Block fields hydrated onto an `EntityQueryHit` when `selectBlockFields` is set. */
+interface ProjectedBlockFields {
+    blockDirective: string;
+    blockId: string;
+    fields: NomField[];
+}
+
 /** Declarative, entity-blind vault query request accepted by `queryVault`. */
 interface VaultQuery {
     filter?: QueryFilter | null;
     pagination?: QueryPagination;
+    selectBlockFields?: BlockFieldProjection[] | null;
     selectFields?: string[] | null;
     sort?: QuerySort[];
     target?: QueryTarget;
@@ -700,6 +714,7 @@ interface BlockQueryHit {
 /** Single entity hit returned when `VaultQuery.target === "entities"`. */
 interface EntityQueryHit {
     blockCount: number;
+    blockFields?: ProjectedBlockFields[];
     directive: string;
     fields: NomField[];
     hasMissingRequiredFields: boolean;

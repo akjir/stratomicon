@@ -4,7 +4,7 @@
 //! Deterministic compiler translating validated [`DeclarativeViewSpec`] definitions into
 //! resource-bounded Step 14 [`VaultQuery`] specifications.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use stratomicon_plugin::{
     is_builtin_view_field, DeclarativeFilterOp, DeclarativeFilterValue, DeclarativeSortBy,
@@ -14,8 +14,8 @@ use stratomicon_plugin::{
 
 use crate::error::CoreError;
 use crate::query_engine::model::{
-    FieldFilterOp, QueryFilter, QueryPagination, QuerySort, QuerySortBy, QuerySortDirection,
-    QueryTarget, QueryValue, VaultQuery,
+    BlockFieldProjection, FieldFilterOp, QueryFilter, QueryPagination, QuerySort, QuerySortBy,
+    QuerySortDirection, QueryTarget, QueryValue, VaultQuery,
 };
 use crate::query_engine::validate::validate_query;
 
@@ -51,6 +51,7 @@ pub fn compile_declarative_view_query(
     let filter = build_combined_filter(view, overrides.extra_filter.as_ref());
     let sort = build_sort_clauses(view, overrides.sort.as_deref());
     let select_fields = collect_projected_fields(view);
+    let select_block_fields = collect_projected_block_fields(view);
     let pagination = QueryPagination {
         cursor: overrides.cursor.clone(),
         limit: Some(overrides.limit.unwrap_or(view.page_size as usize)),
@@ -60,6 +61,7 @@ pub fn compile_declarative_view_query(
     let query = VaultQuery {
         filter,
         pagination,
+        select_block_fields,
         select_fields: Some(select_fields),
         sort,
         target,
@@ -116,12 +118,44 @@ fn build_sort_clauses(
     view.source.sorts.iter().map(map_sort).collect()
 }
 
-/// Collects deduplicated custom `.nom` field names required by `view.columns` and `view.group_by`.
+/// Collects deduplicated Top-Level Block field projections required by block-scoped `view.columns`.
+fn collect_projected_block_fields(view: &DeclarativeViewSpec) -> Option<Vec<BlockFieldProjection>> {
+    if view.source.target != DeclarativeViewTarget::Entities {
+        return None;
+    }
+    let mut grouped: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for column in &view.columns {
+        let Some(block_directive) = column.block_directive.as_deref() else {
+            continue;
+        };
+        let fields = grouped.entry(block_directive).or_default();
+        if !fields.iter().any(|existing| existing == &column.field) {
+            fields.push(column.field.clone());
+        }
+    }
+    if grouped.is_empty() {
+        return None;
+    }
+    Some(
+        grouped
+            .into_iter()
+            .map(|(block_directive, fields)| BlockFieldProjection {
+                block_directive: block_directive.to_owned(),
+                fields: Some(fields),
+            })
+            .collect(),
+    )
+}
+
+/// Collects deduplicated custom `.nom` field names required by direct `view.columns` and `view.group_by`.
 fn collect_projected_fields(view: &DeclarativeViewSpec) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut projected = Vec::with_capacity(view.columns.len() + 1);
     for column in &view.columns {
-        if !is_builtin_view_field(&column.field) && seen.insert(column.field.as_str()) {
+        if column.block_directive.is_none()
+            && !is_builtin_view_field(&column.field)
+            && seen.insert(column.field.as_str())
+        {
             projected.push(column.field.clone());
         }
     }
@@ -281,6 +315,70 @@ view 7vIwCas001 2026-12-23T00:00:00Z {
                     },
                 ],
             })
+        );
+    }
+
+    #[test]
+    fn block_directive_columns_compile_into_select_block_fields_and_validate_target() {
+        let view_source = r#"NOM 1.0.0
+
+view 7vIwBlk001 2026-12-27T00:00:00Z {
+    view_spec 0.1.0
+    id sector-planets
+    title "Sector planets"
+    view_type table
+    page_size 25
+
+    source src001 2026-12-27T00:00:00Z {
+        target entities
+        entity_type document
+        path_prefix "Galaxie/Planeten"
+    }
+
+    column col001 2026-12-27T00:00:00Z {
+        field title
+        label "Planet"
+        renderer text
+    }
+
+    column col002 2026-12-27T00:00:00Z {
+        block_directive properties
+        field typ
+        label "Type"
+        renderer badge
+    }
+
+    column col003 2026-12-27T00:00:00Z {
+        block_directive properties
+        field bevoelkerung
+        label "Population"
+        renderer number
+    }
+}
+"#;
+        let view = parse_declarative_view(view_source).expect("parse block-directive view");
+        let query =
+            compile_declarative_view_query(&view, &DeclarativeViewQueryOverrides::default())
+                .expect("compile block-directive view");
+        assert_eq!(query.select_fields, Some(Vec::new()));
+        assert_eq!(
+            query.select_block_fields,
+            Some(vec![BlockFieldProjection {
+                block_directive: "properties".to_owned(),
+                fields: Some(vec!["typ".to_owned(), "bevoelkerung".to_owned()]),
+            }])
+        );
+
+        let invalid_builtin = view_source.replace("field typ", "field title");
+        assert!(
+            parse_declarative_view(&invalid_builtin).is_err(),
+            "block_directive must not be combined with builtin field `title`"
+        );
+
+        let invalid_blocks_target = view_source.replace("target entities", "target blocks");
+        assert!(
+            parse_declarative_view(&invalid_blocks_target).is_err(),
+            "block_directive columns must be rejected on target blocks"
         );
     }
 }

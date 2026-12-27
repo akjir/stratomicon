@@ -53,6 +53,7 @@ export function compileDeclarativeViewQuery(viewSpec, overrides = {}) {
     const filter = buildCombinedQueryFilter(source, overrides.extraFilter ?? null);
     const sort = resolveActiveSortClauses(source, overrides.sort ?? null);
     const selectFields = collectProjectedFields(viewSpec);
+    const selectBlockFields = target === "entities" ? collectProjectedBlockFields(viewSpec) : [];
     const limit = resolveEffectivePageSize(viewSpec?.pageSize, overrides.limit ?? null);
 
     /** @type {QueryPagination} */
@@ -70,6 +71,9 @@ export function compileDeclarativeViewQuery(viewSpec, overrides = {}) {
         sort,
         target,
     };
+    if (selectBlockFields.length > 0) {
+        query.selectBlockFields = selectBlockFields;
+    }
     if (filter !== null) {
         query.filter = filter;
     }
@@ -86,14 +90,43 @@ export function defaultIconForViewType(viewType) {
 }
 
 /**
- * Extracts normalized display and raw values for `fieldName` from an `EntityQueryHit` or `BlockQueryHit`.
+ * Extracts normalized display and raw values for `fieldName` (optionally scoped to `blockDirective`
+ * on `EntityQueryHit.blockFields`) from an `EntityQueryHit` or `BlockQueryHit`.
  * @param {QueryResultItem} hit Query result hit item.
  * @param {string} fieldName Built-in metadata key or custom `.nom` field name.
+ * @param {string | null} [blockDirective] Optional Top-Level Block directive scope on entity hits.
  * @returns {{ firstValue: string | null, rawValues: Array<string>, text: string }}
  */
-export function extractViewHitFieldValue(hit, fieldName) {
+export function extractViewHitFieldValue(hit, fieldName, blockDirective = null) {
     if (!hit || typeof hit !== "object" || typeof fieldName !== "string" || fieldName.length === 0) {
         return { firstValue: null, rawValues: [], text: "" };
+    }
+    const normalizedBlockDirective =
+        typeof blockDirective === "string" && blockDirective.length > 0 ? blockDirective : null;
+    if (normalizedBlockDirective !== null) {
+        if (hit.kind !== "entity" || !Array.isArray(hit.blockFields)) {
+            return { firstValue: null, rawValues: [], text: "" };
+        }
+        /** @type {Array<string>} */
+        const rawValues = [];
+        for (const group of hit.blockFields) {
+            if (
+                !group ||
+                group.blockDirective !== normalizedBlockDirective ||
+                !Array.isArray(group.fields)
+            ) {
+                continue;
+            }
+            collectMatchingFieldValues(group.fields, fieldName, rawValues);
+        }
+        if (rawValues.length === 0) {
+            return { firstValue: null, rawValues: [], text: "" };
+        }
+        return {
+            firstValue: rawValues[0],
+            rawValues,
+            text: rawValues.join(", "),
+        };
     }
     const builtin = extractBuiltinHitField(hit, fieldName);
     if (builtin !== null) {
@@ -102,16 +135,7 @@ export function extractViewHitFieldValue(hit, fieldName) {
     const fields = Array.isArray(hit.fields) ? hit.fields : [];
     /** @type {Array<string>} */
     const rawValues = [];
-    for (const field of fields) {
-        if (!field || field.name !== fieldName || !Array.isArray(field.arguments)) {
-            continue;
-        }
-        for (const arg of field.arguments) {
-            if (arg && typeof arg.value === "string") {
-                rawValues.push(arg.value);
-            }
-        }
-    }
+    collectMatchingFieldValues(fields, fieldName, rawValues);
     if (rawValues.length === 0) {
         return { firstValue: null, rawValues: [], text: "" };
     }
@@ -285,18 +309,27 @@ export function resolveColumnSortClause(column, direction) {
         return null;
     }
     const normalizedDir = direction === "desc" ? "desc" : "asc";
-    if (BUILTIN_VIEW_FIELDS.has(column.field)) {
+    const blockDirective =
+        typeof column.blockDirective === "string" && column.blockDirective.length > 0
+            ? column.blockDirective
+            : null;
+    if (blockDirective === null && BUILTIN_VIEW_FIELDS.has(column.field)) {
         const mappedBy = SORTABLE_BUILTIN_FIELDS.get(column.field) ?? null;
         if (mappedBy === null) {
             return null;
         }
         return { by: /** @type {QuerySortBy} */ (mappedBy), direction: normalizedDir };
     }
-    return {
+    /** @type {QuerySort} */
+    const clause = {
         by: "field",
         direction: normalizedDir,
         field: column.field,
     };
+    if (blockDirective !== null) {
+        clause.blockDirective = blockDirective;
+    }
+    return clause;
 }
 
 /**
@@ -358,7 +391,62 @@ function buildFieldQueryFilter(filterSpec) {
 }
 
 /**
- * Collects deduplicated custom `.nom` field names required by columns, `groupBy`, and
+ * Appends string argument values of every field matching `fieldName` into `target`.
+ * @param {Array<NomField>} fields Source field list.
+ * @param {string} fieldName Target field directive name.
+ * @param {Array<string>} target Output scalar values array.
+ */
+function collectMatchingFieldValues(fields, fieldName, target) {
+    for (const field of fields) {
+        if (!field || field.name !== fieldName || !Array.isArray(field.arguments)) {
+            continue;
+        }
+        for (const arg of field.arguments) {
+            if (arg && typeof arg.value === "string") {
+                target.push(arg.value);
+            }
+        }
+    }
+}
+
+/**
+ * Collects deduplicated Top-Level Block field projections required by block-scoped `viewSpec.columns`.
+ * @param {DeclarativeViewSpec} viewSpec Validated declarative view spec.
+ * @returns {Array<BlockFieldProjection>}
+ */
+function collectProjectedBlockFields(viewSpec) {
+    /** @type {Map<string, Array<string>>} */
+    const grouped = new Map();
+    const columns = Array.isArray(viewSpec?.columns) ? viewSpec.columns : [];
+    for (const column of columns) {
+        const blockDirective =
+            typeof column?.blockDirective === "string" && column.blockDirective.length > 0
+                ? column.blockDirective
+                : null;
+        const fieldName = typeof column?.field === "string" ? column.field : "";
+        if (blockDirective === null || fieldName.length === 0) {
+            continue;
+        }
+        let fieldList = grouped.get(blockDirective);
+        if (!fieldList) {
+            fieldList = [];
+            grouped.set(blockDirective, fieldList);
+        }
+        if (!fieldList.includes(fieldName)) {
+            fieldList.push(fieldName);
+        }
+    }
+    const sortedDirectives = [...grouped.keys()].sort((left, right) =>
+        left < right ? -1 : left > right ? 1 : 0
+    );
+    return sortedDirectives.map((blockDirective) => ({
+        blockDirective,
+        fields: grouped.get(blockDirective) ?? [],
+    }));
+}
+
+/**
+ * Collects deduplicated custom `.nom` field names required by direct columns, `groupBy`, and
  * `set_entity_field` actions.
  * @param {DeclarativeViewSpec} viewSpec Validated declarative view spec.
  * @returns {Array<string>}
@@ -376,6 +464,9 @@ function collectProjectedFields(viewSpec) {
     };
     const columns = Array.isArray(viewSpec?.columns) ? viewSpec.columns : [];
     for (const column of columns) {
+        if (typeof column?.blockDirective === "string" && column.blockDirective.length > 0) {
+            continue;
+        }
         addProjectedField(column?.field);
     }
     addProjectedField(viewSpec?.groupBy);

@@ -324,6 +324,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         core.read_plugin_asset("app-sync", "ui/app-sync.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
+    assert!(matches!(
+        core.read_plugin_asset("app-table", "ui/app-table.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
 
     let optional_only_count = core
         .configure_core_plugins_dir_excluding(
@@ -332,8 +336,8 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         )
         .expect("excluding only mandatory core plugins must keep optional core plugins");
     assert_eq!(
-        optional_only_count, 3,
-        "optional core plugins (app-gallery, app-images, app-pdf) must remain available"
+        optional_only_count, 4,
+        "optional core plugins (app-gallery, app-images, app-pdf, app-table) must remain available"
     );
     assert!(core
         .list_plugins()
@@ -342,12 +346,16 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     assert!(core
         .list_plugins()
         .iter()
+        .any(|entry| entry.id == "app-table"));
+    assert!(core
+        .list_plugins()
+        .iter()
         .any(|entry| entry.id == "custom-note-tool"));
 
     let restored_count = core
         .configure_core_plugins_dir(&core_plugins_dir)
         .expect("reloading core plugins without exclusions must restore app-* plugins");
-    assert_eq!(restored_count, core_count + 6);
+    assert_eq!(restored_count, core_count + 7);
     assert!(core
         .list_plugins()
         .iter()
@@ -372,6 +380,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-sync"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-table"));
 
     let _ = fs::remove_dir_all(&temp_vault);
 }
@@ -678,6 +690,7 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root.join("plugins/core/app-log/plugin.nom"),
         repo_root.join("plugins/core/app-pdf/plugin.nom"),
         repo_root.join("plugins/core/app-sync/plugin.nom"),
+        repo_root.join("plugins/core/app-table/plugin.nom"),
         repo_root.join("plugins/examples/mock-external/plugin.nom"),
         repo_root.join("plugins/examples/task-tracker/plugin.nom"),
     ];

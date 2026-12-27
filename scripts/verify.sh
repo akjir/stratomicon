@@ -60,7 +60,7 @@ Full & Inner-Loop Modes:
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
                         tiling, plugin-host, views, shell, root, all). Repeatable.
   --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-images, app-log,
-                        app-pdf, app-sync). Repeatable.
+                        app-pdf, app-sync, app-table). Repeatable.
 
 Modifiers:
   --e2e                 Also run headless Chromium CDP E2E smoke suite (scripts/run-frontend-e2e.mjs).
@@ -700,6 +700,11 @@ tests_for_core_plugin() {
             printf '%s\n' \
                 tests/frontend/app_pdf.test.mjs \
                 tests/frontend/plugins_and_files.test.mjs
+            ;;
+        app-table)
+            printf '%s\n' \
+                tests/frontend/app_table_model.test.mjs \
+                tests/frontend/app_table_ui.test.mjs
             ;;
         *)
             echo "Unknown Core plugin: $1" >&2

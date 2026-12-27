@@ -24,7 +24,8 @@ use super::model::{
     MAX_QUERY_COMPILED_PARAMS,
 };
 use super::validate::{
-    invalid_query, ValidatedFieldFilter, ValidatedFilter, ValidatedQuery, ValidatedSort,
+    invalid_query, ValidatedBlockFieldProjection, ValidatedFieldFilter, ValidatedFilter,
+    ValidatedQuery, ValidatedSort,
 };
 
 /// Parameterized `COUNT(*)` and paginated `SELECT` statements ready for read-only `SQLite` execution.
@@ -36,6 +37,7 @@ pub(crate) struct CompiledSqlQuery {
     pub(crate) count_sql: String,
     pub(crate) limit: usize,
     pub(crate) offset: usize,
+    pub(crate) select_block_fields: Vec<ValidatedBlockFieldProjection>,
     pub(crate) select_fields: Option<Vec<String>>,
     pub(crate) select_params: Vec<SqlValue>,
     pub(crate) select_sql: String,
@@ -217,6 +219,7 @@ pub(crate) fn compile_query(
         count_sql,
         limit: validated.limit,
         offset: validated.offset,
+        select_block_fields: validated.select_block_fields.clone(),
         select_fields: validated.select_fields.clone(),
         select_params,
         select_sql,

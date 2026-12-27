@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directives:** `document`, `template`
 
-This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to expand the mandatory `namespace core` `STRAT-DOC` building block set to eight `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`), add an optional direct `aliases` lookup field on `document` entities, and keep optional domain blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and future optional blocks (such as `table`) owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
+This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to expand the mandatory `namespace core` `STRAT-DOC` building block set to eight `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`), add an optional direct `aliases` lookup field on `document` entities, and keep optional domain blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and static/query tables (`app-table::table` and `app-table::query`, delivered by optional Core plugin `app-table`) owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
 
 `STRAT-DOC` continues to be delivered declaratively via `plugins/core/app-docs/rulesets/document.nom` and vanilla Web Component UI handlers (`entity_handler` and `block_handler`). `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type.
 
@@ -14,10 +14,13 @@ This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to expan
 All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT-DOC-001` through `STRAT-DOC-011`, `document` and `template` entity schemas, the six prior `app-docs` core blocks `text`/`heading`/`properties`/`checklist`/`callout`/`code`, `STRAT-DOC-007` minimal inline formatting, `STRAT-DOC-008` template instantiation, `STRAT-DOC-009` sync authoring, `STRAT-DOC-010` SQLite index parity, and `STRAT-DOC-011` layered validation) remain unchanged with the following architectural changes:
 
 1. **Mandatory Core Block Set (`STRAT-DOC-005`):** Eight `app-docs` blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`) are registered under `namespace core` by mandatory Core (`required true`). Section 3.7 (`image` block under `namespace core`) of `STRAT-DOC 0.2.0` is superseded by Optional Core plugin ownership below. Mandatory Core `app-docs` registers ten vanilla Web Component handlers under `STRAT-PLUGIN 0.4.0`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-checklist-block`, `stratomicon-callout-block`, `stratomicon-code-block`, `stratomicon-list-block`, and `stratomicon-divider-block` (`block_handler`).
-2. **Optional Core Block Plugin Parity (Blueprint for `app-images`, `table`, and Future Blocks):**
+2. **Optional Core Block Plugin Parity (`app-images`, `app-table`, and Future Blocks):**
    - Optional Core plugins (`origin core`, `required false`) that contribute `.nom` blocks MUST follow the exact same rules as External plugins (`STRAT-PLUGIN 0.5.0-draft`, ADR-0001): their rulesets compile with `(RulesetOrigin::External, plugin_id)`, declare `namespace <plugin_id>`, and prefix all block directives as `<plugin_id>::<noun>`.
    - `app-images` (`origin core`, `required false`) ships `plugins/core/app-images/rulesets/image.nom` (`namespace app-images`, `directive app-images::image`, `applies_to *`, fields `src`, `alt`, `caption`, `align`, `width`, `backdrop`) and registers `block_handler bh-image` -> `<stratomicon-image-block>` (`nom.onRegisterCardChrome("framed")`, existing vault image picker only, resting `Open` via `shell.openVaultFile`).
-   - Authoring UIs (`app-docs`) strip the `<plugin_id>::` prefix in display labels (for example `"Image"` for `app-images::image`) whenever unambiguous across active rules, appending `(<plugin_id>)` only when two active plugins share the same local noun.
+   - `app-table` (`origin core`, `required false`, zero WASM, zero `ui_slot`, `permissions file:read`) ships `plugins/core/app-table/rulesets/table.nom` (`namespace app-table`) declaring two `applies_to *` blocks (`sub_blocks closed`, `unknown_fields preserve`):
+     - `app-table::table` (`block_handler bh-table` -> `<stratomicon-table-block>`): static Markdown/Obsidian-style table with optional `caption`, optional `header` (`cardinality 0 1`, `1..=64` cells; omitted for header-less tables such as two-column infoboxes), optional `align` (`left | center | right`, omitted when all columns are `left`), and `0..=512` `row` statements (`1..=64` cells). Cell strings support full `STRAT-DOC-007` inline formatting and canonical `[[...]]` interlinks, fresh unsaved empty blocks expand in Edit mode to Obsidian's default `2` columns by (`1` header + `1` body row), and resting view renders a Canonical Framed Block Card (`nom.onRegisterCardChrome("framed")`) with one-click Markdown copy.
+     - `app-table::query` (`block_handler bh-query` -> `<stratomicon-query-table-block>`): embedded live vault query table (`caption`, optional `view_ref` `<plugin_id>:<view_id>`, `target entities | blocks`, `entity_type`, `block_type`, `path_prefix`, `links_to`/`linked_from` supporting `self`/`$self` or 10-char Base62 entity IDs, `0..=16` `where` filters, `0..=32` `column` declarations with `<block_directive>.<field>` projection such as `properties.typ`, `0..=4` `sort` clauses, and `limit 1..=200`). Executes entity-blind `VaultQuery` (with `select_block_fields`) in resting view, renders clickable entity navigation, sorting, quick filter, pagination, and Markdown copy, and refreshes via lifecycle-scoped `NomPluginContext.onEvent`.
+   - Authoring UIs (`app-docs`) strip the `<plugin_id>::` prefix in display labels (for example `"Image"` for `app-images::image`, `"Table"` for `app-table::table`, `"Query"` for `app-table::query`) whenever unambiguous across active rules, appending `(<plugin_id>)` only when two active plugins share the same local noun.
 3. **Disabled Optional Block Degradation (`STRAT-DOC-006`):**
    - When an optional Core or External block plugin (such as `app-images`) is disabled, its ruleset and `block_handler` are excluded from active compilation and the Add block bar.
    - Existing `.nom` blocks using that directive (such as `app-images::image`) remain Layer-1-valid, indexed, and synced (`NOM-EXT-001`), and MUST be **strictly non-processable in visual Display mode**: the workspace displays a read-only notice card (`"Plugin disabled"` / `"Dependency missing"` with `"Open plugin settings"` and read-only field summary), refuses click-to-edit and programmatic `startInlineEdit`, and omits `"Edit block"` from the block context menu. Users may still inspect or edit the block losslessly in Raw `.nom` mode.
@@ -192,6 +195,43 @@ ruleset 6iMgRmRs01 2026-12-27T00:00:00Z {
                 default auto
             }
         }
+    }
+}
+```
+
+## Appendix C: Optional Core `app-table::table` and `app-table::query` Examples *(Informative)*
+
+```text
+NOM 1.0.0
+
+document 4sEkAlK001 2026-12-27T12:00:00Z {
+    doc_spec 0.1.0
+
+    app-table::table b1tBl1 2026-12-27T12:00:00Z {
+        caption "System worlds"
+        header "World" "Type" "Population"
+        align left center right
+        row "[[4pLnAlK001|Alkara Prime]]" "**Hive world**" "4.2B"
+        row "Vela IV" "*Gas giant*" "0"
+    }
+
+    app-table::table b2iNf1 2026-12-27T12:00:00Z {
+        align left right
+        row "Sector" "[[4sEkAlK001|Alkara]]"
+        row "Status" "Active"
+    }
+
+    app-table::query b3qRy1 2026-12-27T12:00:00Z {
+        caption "Linked planets"
+        target entities
+        entity_type document
+        links_to self
+        where properties.typ eq "Planet"
+        column title "Planet" left link
+        column properties.typ "Type" center badge
+        column properties.population "Population" right number
+        sort properties.population desc
+        limit 50
     }
 }
 ```

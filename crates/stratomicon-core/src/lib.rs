@@ -146,12 +146,13 @@ pub use crate::nom::{
     MAX_TOMBSTONE_RETENTION_DAYS,
 };
 pub use crate::query_engine::{
-    compile_declarative_view_query, BlockQueryHit, DeclarativeViewQueryOverrides, EntityQueryHit,
-    FieldFilterOp, QueryComparisonOp, QueryFilter, QueryPagination, QueryResult, QueryResultItem,
-    QuerySort, QuerySortBy, QuerySortDirection, QueryTarget, QueryValue, VaultQuery,
-    DEFAULT_QUERY_LIMIT, MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES,
-    MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_FIELDS,
-    MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
+    compile_declarative_view_query, BlockFieldProjection, BlockQueryHit,
+    DeclarativeViewQueryOverrides, EntityQueryHit, FieldFilterOp, ProjectedBlockFields,
+    QueryComparisonOp, QueryFilter, QueryPagination, QueryResult, QueryResultItem, QuerySort,
+    QuerySortBy, QuerySortDirection, QueryTarget, QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT,
+    MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT,
+    MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_BLOCK_DIRECTIVES,
+    MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
 };
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode, CORE_VERSION};

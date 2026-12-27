@@ -77,9 +77,10 @@ pub use crate::nom_ast::{
 };
 pub use crate::plugins::PluginDescriptorDto;
 pub use crate::query::{
-    BlockQueryHitDto, EntityQueryHitDto, FieldFilterOpDto, QueryComparisonOpDto, QueryFilterDto,
-    QueryPaginationDto, QueryResultDto, QueryResultItemDto, QuerySortByDto, QuerySortDirectionDto,
-    QuerySortDto, QueryTargetDto, QueryValueDto, VaultQueryDto,
+    BlockFieldProjectionDto, BlockQueryHitDto, EntityQueryHitDto, FieldFilterOpDto,
+    ProjectedBlockFieldsDto, QueryComparisonOpDto, QueryFilterDto, QueryPaginationDto,
+    QueryResultDto, QueryResultItemDto, QuerySortByDto, QuerySortDirectionDto, QuerySortDto,
+    QueryTargetDto, QueryValueDto, VaultQueryDto,
 };
 pub use crate::ruleset_schema::{
     ActiveSchemaDto, ArgSlotRuleDto, BlockRefBoundDto, BlockRuleDto, DefaultValueDto,

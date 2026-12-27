@@ -431,6 +431,7 @@ fn parse_bool_arg(field: &FieldNode) -> Result<bool, PluginError> {
 fn parse_column_block(block: &BlockNode) -> Result<DeclarativeViewColumnSpec, PluginError> {
     let fields = collect_leaf_fields(block)?;
     let mut seen_mask: u16 = 0;
+    let mut block_directive: Option<String> = None;
     let mut field_name: Option<String> = None;
     let mut label: Option<String> = None;
     let mut renderer: Option<DeclarativeFieldRenderer> = None;
@@ -465,6 +466,14 @@ fn parse_column_block(block: &BlockNode) -> Result<DeclarativeViewColumnSpec, Pl
                 mark_unique_field(&mut seen_mask, BIT_3, "sortable", line)?;
                 sortable = parse_bool_arg(field)?;
             }
+            "block_directive" => {
+                mark_unique_field(&mut seen_mask, BIT_4, "block_directive", line)?;
+                let raw = single_bare_arg(field)?;
+                if !is_valid_directive_name(raw) {
+                    return Err(PluginError::ViewInvalidValue { line });
+                }
+                block_directive = Some(raw.to_owned());
+            }
             other => {
                 return Err(PluginError::ViewUnexpectedDirective {
                     directive: other.to_owned(),
@@ -475,6 +484,7 @@ fn parse_column_block(block: &BlockNode) -> Result<DeclarativeViewColumnSpec, Pl
     }
 
     Ok(DeclarativeViewColumnSpec {
+        block_directive,
         field: field_name.ok_or(PluginError::ViewMissingField { field: "field" })?,
         label: label.ok_or(PluginError::ViewMissingField { field: "label" })?,
         renderer: renderer.ok_or(PluginError::ViewMissingField { field: "renderer" })?,

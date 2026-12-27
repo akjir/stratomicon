@@ -29,7 +29,10 @@ pub const MAX_QUERY_OFFSET: usize = 250_000;
 /// Maximum total filter nodes permitted in a single [`QueryFilter`] tree.
 pub const MAX_QUERY_PREDICATES: usize = 64;
 
-/// Maximum projected field names permitted in [`VaultQuery::select_fields`].
+/// Maximum distinct Top-Level Block directives projected per [`VaultQuery::select_block_fields`].
+pub const MAX_QUERY_SELECT_BLOCK_DIRECTIVES: usize = 16;
+
+/// Maximum projected field names permitted in [`VaultQuery::select_fields`] and across [`VaultQuery::select_block_fields`].
 pub const MAX_QUERY_SELECT_FIELDS: usize = 64;
 
 /// Maximum number of sort terms permitted in [`VaultQuery::sort`].
@@ -37,6 +40,15 @@ pub const MAX_QUERY_SORT_TERMS: usize = 4;
 
 /// Maximum UTF-8 byte length of a single string filter value.
 pub const MAX_QUERY_VALUE_BYTES: usize = 1_024;
+
+/// Declarative projection selector extracting fields from matching Top-Level Blocks onto each [`EntityQueryHit`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockFieldProjection {
+    /// Target Top-Level Block `<directive_name>` (for example `"properties"`).
+    pub block_directive: String,
+    /// Optional field allowlist (`None` projects all fields on matching blocks; `Some([])` projects none).
+    pub fields: Option<Vec<String>>,
+}
 
 /// Single Top-Level Block row returned when [`VaultQuery::target`] is [`QueryTarget::Blocks`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,6 +82,8 @@ pub struct BlockQueryHit {
 pub struct EntityQueryHit {
     /// Number of Top-Level Blocks inside this entity.
     pub block_count: usize,
+    /// Projected Top-Level Block fields in document declaration order (populated only when `select_block_fields` is set).
+    pub block_fields: Vec<ProjectedBlockFields>,
     /// Root `<entity_directive>` name.
     pub directive: String,
     /// Direct entity fields in declaration order (projected by `select_fields` when specified).
@@ -142,6 +156,17 @@ impl FieldFilterOp {
             Self::Neq => "neq",
         }
     }
+}
+
+/// Projected Top-Level Block fields hydrated onto an [`EntityQueryHit`] when `select_block_fields` is requested.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectedBlockFields {
+    /// Top-Level Block `<directive_name>` (for example `"properties"`).
+    pub block_directive: String,
+    /// Stable `<block_id>` of the source Top-Level Block.
+    pub block_id: String,
+    /// Projected fields on this Top-Level Block in canonical declaration order.
+    pub fields: Vec<FieldNode>,
 }
 
 /// Numeric comparison operator used for link-count graph predicates.
@@ -412,6 +437,8 @@ pub struct VaultQuery {
     pub filter: Option<QueryFilter>,
     /// Deterministic pagination controls (`limit`, `offset`, `cursor`).
     pub pagination: QueryPagination,
+    /// Optional Top-Level Block field projections hydrated onto `EntityQueryHit::block_fields` (`Entities` target only).
+    pub select_block_fields: Option<Vec<BlockFieldProjection>>,
     /// Optional projection restricting returned `fields` on each hit (`None` returns all fields; `Some([])` returns none).
     pub select_fields: Option<Vec<String>>,
     /// Optional ordered list of sort clauses (always followed by a deterministic ID tie-breaker).

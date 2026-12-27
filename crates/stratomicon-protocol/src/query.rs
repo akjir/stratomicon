@@ -6,12 +6,33 @@
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    BlockQueryHit, CoreError, EntityQueryHit, FieldFilterOp, QueryComparisonOp, QueryFilter,
-    QueryPagination, QueryResult, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection,
-    QueryTarget, QueryValue, VaultQuery, MAX_QUERY_FILTER_DEPTH,
+    BlockFieldProjection, BlockQueryHit, CoreError, EntityQueryHit, FieldFilterOp,
+    ProjectedBlockFields, QueryComparisonOp, QueryFilter, QueryPagination, QueryResult,
+    QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget, QueryValue,
+    VaultQuery, MAX_QUERY_FILTER_DEPTH,
 };
 
 use crate::nom_ast::NomFieldDto;
+
+/// Wire Top-Level Block field projection selector accepted inside [`VaultQueryDto::select_block_fields`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockFieldProjectionDto {
+    /// Target Top-Level Block `<directive_name>` (for example `"properties"`).
+    pub block_directive: String,
+    /// Optional projected field allowlist (`None` projects all fields on matching blocks).
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+}
+
+impl From<BlockFieldProjectionDto> for BlockFieldProjection {
+    fn from(dto: BlockFieldProjectionDto) -> Self {
+        Self {
+            block_directive: dto.block_directive,
+            fields: dto.fields,
+        }
+    }
+}
 
 /// Single Top-Level Block hit serialized inside [`QueryResultDto::items`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -65,6 +86,9 @@ impl From<BlockQueryHit> for BlockQueryHitDto {
 pub struct EntityQueryHitDto {
     /// Number of Top-Level Blocks inside this entity.
     pub block_count: usize,
+    /// Projected Top-Level Block fields in declaration order (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_fields: Vec<ProjectedBlockFieldsDto>,
     /// Root `<entity_directive>` name.
     pub directive: String,
     /// Projected direct entity fields in declaration order.
@@ -99,6 +123,11 @@ impl From<EntityQueryHit> for EntityQueryHitDto {
     fn from(hit: EntityQueryHit) -> Self {
         Self {
             block_count: hit.block_count,
+            block_fields: hit
+                .block_fields
+                .into_iter()
+                .map(ProjectedBlockFieldsDto::from)
+                .collect(),
             directive: hit.directive,
             fields: hit.fields.into_iter().map(NomFieldDto::from).collect(),
             has_missing_required_fields: hit.has_missing_required_fields,
@@ -156,6 +185,28 @@ impl From<FieldFilterOpDto> for FieldFilterOp {
             FieldFilterOpDto::Lte => Self::Lte,
             FieldFilterOpDto::Missing => Self::Missing,
             FieldFilterOpDto::Neq => Self::Neq,
+        }
+    }
+}
+
+/// Projected Top-Level Block fields hydrated onto an [`EntityQueryHitDto`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedBlockFieldsDto {
+    /// Top-Level Block `<directive_name>` (for example `"properties"`).
+    pub block_directive: String,
+    /// Stable `<block_id>` of the source Top-Level Block.
+    pub block_id: String,
+    /// Projected fields on this Top-Level Block in canonical declaration order.
+    pub fields: Vec<NomFieldDto>,
+}
+
+impl From<ProjectedBlockFields> for ProjectedBlockFieldsDto {
+    fn from(group: ProjectedBlockFields) -> Self {
+        Self {
+            block_directive: group.block_directive,
+            block_id: group.block_id,
+            fields: group.fields.into_iter().map(NomFieldDto::from).collect(),
         }
     }
 }
@@ -617,6 +668,9 @@ pub struct VaultQueryDto {
     /// Deterministic pagination controls (`limit`, `offset`, `cursor`).
     #[serde(default)]
     pub pagination: QueryPaginationDto,
+    /// Optional Top-Level Block field projections hydrated onto `EntityQueryHitDto::block_fields` (`entities` target only).
+    #[serde(default)]
+    pub select_block_fields: Option<Vec<BlockFieldProjectionDto>>,
     /// Optional field projection (`None` returns all fields; `Some([])` returns none).
     #[serde(default)]
     pub select_fields: Option<Vec<String>>,
@@ -642,6 +696,9 @@ impl VaultQueryDto {
         Ok(VaultQuery {
             filter,
             pagination: self.pagination.into(),
+            select_block_fields: self
+                .select_block_fields
+                .map(|list| list.into_iter().map(BlockFieldProjection::from).collect()),
             select_fields: self.select_fields,
             sort: self.sort.into_iter().map(QuerySort::from).collect(),
             target: self.target.into(),
@@ -754,6 +811,57 @@ mod tests {
         assert!(
             matches!(query_dto.try_into_core(), Err(CoreError::InvalidQuery { .. })),
             "8 Not wrappers around a leaf (depth 9) must be rejected by QueryFilterDto::try_into_core to match core validate_query"
+        );
+    }
+
+    #[test]
+    fn vault_query_dto_round_trips_select_block_fields_and_omits_empty_block_fields() {
+        let payload = json!({
+            "target": "entities",
+            "selectBlockFields": [
+                { "blockDirective": "properties", "fields": ["typ", "sektor"] },
+                { "blockDirective": "callout" }
+            ]
+        });
+        let dto: VaultQueryDto =
+            serde_json::from_value(payload).expect("deserialize selectBlockFields");
+        let core_query = dto.try_into_core().expect("convert to core query");
+        assert_eq!(
+            core_query.select_block_fields,
+            Some(vec![
+                BlockFieldProjection {
+                    block_directive: "properties".to_owned(),
+                    fields: Some(vec!["typ".to_owned(), "sektor".to_owned()]),
+                },
+                BlockFieldProjection {
+                    block_directive: "callout".to_owned(),
+                    fields: None,
+                },
+            ])
+        );
+
+        let empty_hit = EntityQueryHitDto {
+            block_count: 1,
+            block_fields: Vec::new(),
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            has_missing_required_fields: false,
+            has_validation_errors: false,
+            id: "4dOcTeSt01".to_owned(),
+            incoming_link_count: 0,
+            modified: "2026-12-27T00:00:00Z".to_owned(),
+            outgoing_link_count: 0,
+            relative_path: "Doc.nom".to_owned(),
+            revision: "sha256:00".to_owned(),
+            title_plain: "Doc".to_owned(),
+            validation_error_count: 0,
+            validation_status: "matched".to_owned(),
+            validation_warning_count: 0,
+        };
+        let serialized_empty = serde_json::to_value(&empty_hit).expect("serialize empty hit");
+        assert!(
+            serialized_empty.get("blockFields").is_none(),
+            "empty blockFields must be omitted from wire JSON"
         );
     }
 }

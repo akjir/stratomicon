@@ -31,6 +31,7 @@ import {
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9]*-[a-z0-9-]+$/;
 const MAX_CUSTOM_ELEMENT_TAG_CHARS = 128;
+const OBSERVABLE_NOM_EVENT_TOPICS = new Set(["index:rebuilt", "vault:opened"]);
 
 export { purgePluginStylesheets };
 
@@ -192,7 +193,12 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         container.replaceChildren(element);
         mountedElement = element;
 
-        baseContext = buildBasePluginContext(match, hostOptions.transport, mountAbortController.signal);
+        baseContext = buildBasePluginContext(
+            match,
+            hostOptions.transport,
+            mountAbortController.signal,
+            hostOptions.onShellEvent
+        );
         applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
     } catch (error) {
         dispose();
@@ -309,14 +315,40 @@ function applyNomContextToElement(element, baseContext, nomContext) {
  * @param {ResolvedNomHandlerMatch} match Resolved handler and verified plugin descriptor.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} transport Host transport adapter.
  * @param {AbortSignal} signal Per-mount abort signal aborted before element teardown.
+ * @param {MountNomPluginElementOptions["onShellEvent"]} [onShellEvent] Optional Shell event bus subscriber.
  * @returns {Omit<NomPluginContext, "nom">}
  */
-function buildBasePluginContext(match, transport, signal) {
+function buildBasePluginContext(match, transport, signal, onShellEvent = undefined) {
     const scopedTransport = createScopedPluginTransport(transport, match.plugin);
     return {
         config: createScopedPluginConfigApi(scopedTransport, match.plugin),
         handler: freezeHandlerSpec(match.handler),
         log: createPluginLogApi(scopedTransport, match.plugin.id),
+        onEvent(topic, handler) {
+            if (
+                signal.aborted ||
+                typeof onShellEvent !== "function" ||
+                typeof handler !== "function" ||
+                !isObservableNomEventTopic(topic)
+            ) {
+                return () => {};
+            }
+            const unsubscribe = onShellEvent(topic, handler);
+            if (typeof unsubscribe !== "function") {
+                return () => {};
+            }
+            let active = true;
+            const cleanup = () => {
+                if (!active) {
+                    return;
+                }
+                active = false;
+                signal.removeEventListener("abort", cleanup);
+                unsubscribe();
+            };
+            signal.addEventListener("abort", cleanup, { once: true });
+            return cleanup;
+        },
         pluginId: match.plugin.id,
         resolveAssetUrl(assetPath) {
             if (typeof assetPath !== "string" || assetPath.length === 0) {
@@ -510,6 +542,18 @@ function hasMountableUiEntry(plugin) {
         isPluginActive(plugin) &&
             typeof plugin?.ui?.entry === "string" &&
             plugin.ui.entry.length > 0
+    );
+}
+
+/**
+ * Returns true when `topic` is a safe read-only Core or index observation topic for `.nom` handlers.
+ * @param {unknown} topic Candidate event bus topic name.
+ * @returns {boolean}
+ */
+function isObservableNomEventTopic(topic) {
+    return (
+        typeof topic === "string" &&
+        (topic.startsWith("core:") || OBSERVABLE_NOM_EVENT_TOPICS.has(topic))
     );
 }
 

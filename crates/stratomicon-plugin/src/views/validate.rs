@@ -73,7 +73,7 @@ impl DeclarativeViewSpec {
 
         validate_board_grouping(self.view_type, self.group_by.as_deref(), &self.group_order)?;
         validate_source(&self.source)?;
-        validate_columns(&self.columns)?;
+        validate_columns(self.source.target, &self.columns)?;
         validate_actions(&self.actions)?;
         Ok(())
     }
@@ -236,8 +236,11 @@ fn validate_board_grouping(
     Ok(())
 }
 
-/// Validates declared columns for count bounds, non-emptiness, valid names, labels, and uniqueness.
-fn validate_columns(columns: &[DeclarativeViewColumnSpec]) -> Result<(), PluginError> {
+/// Validates declared columns for count bounds, non-emptiness, valid names, block scope, labels, and uniqueness.
+fn validate_columns(
+    target: DeclarativeViewTarget,
+    columns: &[DeclarativeViewColumnSpec],
+) -> Result<(), PluginError> {
     if columns.is_empty() {
         return Err(PluginError::ViewMissingField { field: "column" });
     }
@@ -246,9 +249,20 @@ fn validate_columns(columns: &[DeclarativeViewColumnSpec]) -> Result<(), PluginE
             limit: MAX_VIEW_COLUMNS,
         });
     }
-    let mut seen_fields = HashSet::with_capacity(columns.len());
+    let mut seen_columns = HashSet::with_capacity(columns.len());
     for column in columns {
-        if !is_valid_view_field_name(&column.field) || !seen_fields.insert(column.field.as_str()) {
+        if let Some(block_directive) = column.block_directive.as_deref() {
+            if target != DeclarativeViewTarget::Entities
+                || !is_valid_directive_name(block_directive)
+                || is_builtin_view_field(&column.field)
+                || !is_valid_directive_name(&column.field)
+            {
+                return Err(PluginError::ViewInvalidValue { line: 1 });
+            }
+        } else if !is_valid_view_field_name(&column.field) {
+            return Err(PluginError::ViewInvalidValue { line: 1 });
+        }
+        if !seen_columns.insert((column.block_directive.as_deref(), column.field.as_str())) {
             return Err(PluginError::ViewInvalidValue { line: 1 });
         }
         validate_non_blank_text(&column.label, MAX_VIEW_LABEL_SCALARS, 1)?;

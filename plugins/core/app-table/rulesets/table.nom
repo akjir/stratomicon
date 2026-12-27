@@ -1,0 +1,215 @@
+NOM 1.0.0
+
+ruleset 6tAbLeR001 2026-12-27T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace app-table
+    description "Static Markdown tables and live vault query tables."
+
+    block_rule blk-table 2026-12-27T00:00:00Z {
+        directive app-table::table
+        applies_to *
+        description "Markdown table with optional header, alignment, and inline cells."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 528
+
+        field caption {
+            name caption
+            cardinality 0 1
+            description "Optional caption."
+            arg 1 {
+                type string
+                length 0 512
+            }
+        }
+
+        field header {
+            name header
+            cardinality 0 1
+            description "Optional header row cells."
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 0 4096
+            }
+        }
+
+        field align {
+            name align
+            cardinality 0 1
+            description "Column alignment."
+            arg rest {
+                type enum
+                values left center right
+                min_args 1
+                max_args 64
+            }
+        }
+
+        field row {
+            name row
+            cardinality 0 512
+            description "Body row cells."
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 0 16384
+            }
+        }
+    }
+
+    block_rule blk-query 2026-12-27T00:00:00Z {
+        directive app-table::query
+        applies_to *
+        description "Embedded live vault query table supporting entity and block fields."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 64
+
+        field caption {
+            name caption
+            cardinality 0 1
+            description "Optional title."
+            arg 1 {
+                type string
+                length 0 512
+            }
+        }
+
+        field view_ref {
+            name view_ref
+            cardinality 0 1
+            description "Optional plugin:view declarative view ID."
+            arg 1 {
+                type string
+                length 1 128
+            }
+        }
+
+        field target {
+            name target
+            cardinality 0 1
+            description "Query target."
+            arg 1 {
+                type enum
+                values entities blocks
+                default entities
+            }
+        }
+
+        field entity_type {
+            name entity_type
+            cardinality 0 1
+            description "Root entity directive."
+            arg 1 {
+                type ident
+            }
+        }
+
+        field block_type {
+            name block_type
+            cardinality 0 1
+            description "Top-Level Block directive."
+            arg 1 {
+                type ident
+            }
+        }
+
+        field path_prefix {
+            name path_prefix
+            cardinality 0 1
+            description "Vault folder prefix."
+            arg 1 {
+                type string
+                length 1 256
+            }
+        }
+
+        field links_to {
+            name links_to
+            cardinality 0 1
+            description "Match items linking to self or entity ID."
+            arg 1 {
+                type any_scalar
+            }
+        }
+
+        field linked_from {
+            name linked_from
+            cardinality 0 1
+            description "Match items linked from self or entity ID."
+            arg 1 {
+                type any_scalar
+            }
+        }
+
+        field where {
+            name where
+            cardinality 0 16
+            description "Filter: field_or_block.field op [values...]."
+            arg 1 {
+                type any_scalar
+            }
+            arg 2 {
+                type enum
+                values eq neq gt gte lt lte contains in exists missing
+            }
+            arg rest {
+                type any_scalar
+                min_args 0
+                max_args 16
+            }
+        }
+
+        field column {
+            name column
+            cardinality 0 32
+            description "Column: field_or_block.field label [align] [renderer]."
+            arg 1 {
+                type any_scalar
+            }
+            arg 2 {
+                type string
+                length 1 128
+            }
+            arg 3 {
+                type enum
+                values left center right
+                optional true
+            }
+            arg 4 {
+                type enum
+                values inline text badge date link boolean number
+                optional true
+            }
+        }
+
+        field sort {
+            name sort
+            cardinality 0 4
+            description "Sort: key_or_field [direction]."
+            arg 1 {
+                type any_scalar
+            }
+            arg 2 {
+                type enum
+                values asc desc
+                optional true
+            }
+        }
+
+        field limit {
+            name limit
+            cardinality 0 1
+            description "Page size (1..=200)."
+            arg 1 {
+                type int
+                range 1 200
+                default 50
+            }
+        }
+    }
+}

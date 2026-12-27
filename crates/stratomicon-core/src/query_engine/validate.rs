@@ -13,14 +13,22 @@ use crate::error::CoreError;
 use crate::runtime::RelativeFolderPath;
 
 use super::model::{
-    FieldFilterOp, QueryComparisonOp, QueryFilter, QuerySort, QuerySortBy, QuerySortDirection,
-    QueryTarget, QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT, MAX_QUERY_FILTER_DEPTH,
-    MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES,
-    MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
+    BlockFieldProjection, FieldFilterOp, QueryComparisonOp, QueryFilter, QuerySort, QuerySortBy,
+    QuerySortDirection, QueryTarget, QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT,
+    MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET,
+    MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_BLOCK_DIRECTIVES, MAX_QUERY_SELECT_FIELDS,
+    MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
 };
 
 /// Maximum positional argument slot index allowed in field queries (`STRAT-RULESET-006`).
 const MAX_QUERY_ARG_INDEX: usize = 63;
+
+/// Validated, merged Top-Level Block field projection entry ready for batched `SQLite` hydration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ValidatedBlockFieldProjection {
+    pub(crate) block_directive: String,
+    pub(crate) fields: Option<Vec<String>>,
+}
 
 /// Validated, normalized query ready for deterministic `SQLite` compilation.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +36,7 @@ pub(crate) struct ValidatedQuery {
     pub(crate) filter: Option<ValidatedFilter>,
     pub(crate) limit: usize,
     pub(crate) offset: usize,
+    pub(crate) select_block_fields: Vec<ValidatedBlockFieldProjection>,
     pub(crate) select_fields: Option<Vec<String>>,
     pub(crate) sort: Vec<ValidatedSort>,
     pub(crate) target: QueryTarget,
@@ -83,6 +92,8 @@ pub(crate) struct ValidatedSort {
 pub(crate) fn validate_query(query: &VaultQuery) -> Result<ValidatedQuery, CoreError> {
     let limit = validate_limit(query.pagination.limit)?;
     let offset = validate_offset(query.pagination.cursor.as_deref(), query.pagination.offset)?;
+    let select_block_fields =
+        validate_select_block_fields(query.target, query.select_block_fields.as_deref())?;
     let select_fields = validate_select_fields(query.select_fields.as_deref())?;
     let sort = validate_sorts(query.target, &query.sort)?;
     let mut predicate_count: usize = 0;
@@ -100,6 +111,7 @@ pub(crate) fn validate_query(query: &VaultQuery) -> Result<ValidatedQuery, CoreE
         filter,
         limit,
         offset,
+        select_block_fields,
         select_fields,
         sort,
         target: query.target,
@@ -566,6 +578,87 @@ fn validate_scalar_value(value: &QueryValue) -> Result<(), CoreError> {
             Ok(())
         }
     }
+}
+
+/// Validates, bounds, and merges optional [`VaultQuery::select_block_fields`] projections.
+fn validate_select_block_fields(
+    target: QueryTarget,
+    projections: Option<&[BlockFieldProjection]>,
+) -> Result<Vec<ValidatedBlockFieldProjection>, CoreError> {
+    let Some(raw_entries) = projections else {
+        return Ok(Vec::new());
+    };
+    if target != QueryTarget::Entities {
+        return Err(invalid_query(
+            "Query select_block_fields is only supported for entities queries.",
+        ));
+    }
+    if raw_entries.len() > MAX_QUERY_SELECT_BLOCK_DIRECTIVES {
+        return Err(invalid_query(format!(
+            "Query select_block_fields exceeds maximum allowed entries ({MAX_QUERY_SELECT_BLOCK_DIRECTIVES})."
+        )));
+    }
+    let mut merged: Vec<ValidatedBlockFieldProjection> = Vec::with_capacity(raw_entries.len());
+    let mut total_field_count: usize = 0;
+
+    for entry in raw_entries {
+        let directive =
+            validate_directive_ident(&entry.block_directive, "Projected block directive")?;
+        let validated_fields = match entry.fields.as_deref() {
+            Some(field_list) => {
+                if field_list.len() > MAX_QUERY_SELECT_FIELDS {
+                    return Err(invalid_query(format!(
+                        "Query select_block_fields field count exceeds maximum allowed bound ({MAX_QUERY_SELECT_FIELDS})."
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                let mut ordered = Vec::with_capacity(field_list.len());
+                for field_name in field_list {
+                    let valid_name = validate_directive_ident(field_name, "Projected block field")?;
+                    if seen.insert(valid_name.clone()) {
+                        ordered.push(valid_name);
+                    }
+                }
+                Some(ordered)
+            }
+            None => None,
+        };
+
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|item| item.block_directive == directive)
+        {
+            match (&mut existing.fields, validated_fields) {
+                (_, None) => existing.fields = None,
+                (None, Some(_)) => {}
+                (Some(existing_fields), Some(extra_fields)) => {
+                    for field_name in extra_fields {
+                        if !existing_fields.contains(&field_name) {
+                            existing_fields.push(field_name);
+                        }
+                    }
+                }
+            }
+        } else {
+            merged.push(ValidatedBlockFieldProjection {
+                block_directive: directive,
+                fields: validated_fields,
+            });
+        }
+    }
+
+    merged.retain(|entry| !matches!(entry.fields.as_deref(), Some([])));
+    for entry in &merged {
+        if let Some(field_list) = entry.fields.as_deref() {
+            total_field_count = total_field_count.saturating_add(field_list.len());
+            if total_field_count > MAX_QUERY_SELECT_FIELDS {
+                return Err(invalid_query(format!(
+                    "Total projected block fields exceed maximum allowed bound ({MAX_QUERY_SELECT_FIELDS})."
+                )));
+            }
+        }
+    }
+    Ok(merged)
 }
 
 /// Validates and deduplicates optional [`VaultQuery::select_fields`] names.

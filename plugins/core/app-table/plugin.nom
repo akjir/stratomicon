@@ -1,0 +1,34 @@
+NOM 1.0.0
+
+plugin 6tAbLeP001 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-table
+    name "Tables"
+    version 0.1.0
+    description "Optional core Markdown-style table and embedded live vault query table building blocks for .nom documents."
+    origin core
+    permissions file:read
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/app-table.js"
+        styles "ui/app-table.css"
+    }
+
+    ruleset_file rs-table 2026-12-27T00:00:00Z {
+        path "rulesets/table.nom"
+    }
+
+    block_handler bh-table 2026-12-27T00:00:00Z {
+        directive app-table::table
+        applies_to *
+        tag_name stratomicon-table-block
+        priority 100
+    }
+
+    block_handler bh-query 2026-12-27T00:00:00Z {
+        directive app-table::query
+        applies_to *
+        tag_name stratomicon-query-table-block
+        priority 100
+    }
+}

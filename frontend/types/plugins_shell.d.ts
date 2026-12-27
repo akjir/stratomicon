@@ -77,6 +77,7 @@ interface DeclarativeViewSourceSpec {
 
 /** Declarative column or card field projection specification. */
 interface DeclarativeViewColumnSpec {
+    blockDirective?: string | null;
     field: string;
     label: string;
     renderer: "text" | "badge" | "date" | "link" | "boolean" | "number";
@@ -980,11 +981,13 @@ interface NomHandlerViewContext {
     entityLookup?: Map<string, EntitySummary>;
     entityRule?: EntityRule | null;
     file?: NomFile | null;
-    focusHint?: { entryIndex?: number; field?: string } | null;
+    focusHint?: { col?: number; entryIndex?: number; field?: string; row?: number; section?: "body" | "caption" | "header" } | null;
     globalObject?: StratomiconGlobalObject | null;
+    hasSelectedText?: () => boolean;
     headerMetaContainer?: HTMLElement | null;
     headingNumberLabel?: string | null;
     inactiveHandler?: Readonly<InactiveNomHandlerMatch> | null;
+    inlineToDisplayText?: (input: string) => string;
     isEditing?: boolean;
     mountBlock?: (
         container: HTMLElement,
@@ -1026,9 +1029,27 @@ interface NomHandlerViewContext {
     onRegisterFormatHandler?: (
         applyFormat: (formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => void
     ) => void;
-    onRerender?: (nextFocusHint?: { entryIndex?: number; field?: string } | null) => void;
+    onRerender?: (
+        nextFocusHint?: {
+            col?: number;
+            entryIndex?: number;
+            field?: string;
+            row?: number;
+            section?: string;
+            [key: string]: unknown;
+        } | null
+    ) => void;
     onSelectTag?: (tag: string) => void;
-    onStartEdit?: (focusHint?: { entryIndex?: number; field?: string } | null) => void;
+    onStartEdit?: (
+        focusHint?: {
+            col?: number;
+            entryIndex?: number;
+            field?: string;
+            row?: number;
+            section?: string;
+            [key: string]: unknown;
+        } | null
+    ) => void;
     onStartInlineAliases?: () => void;
     onStartInlineTags?: () => void;
     readOnly?: boolean;
@@ -1036,6 +1057,7 @@ interface NomHandlerViewContext {
         inputElement: HTMLInputElement | HTMLTextAreaElement,
         onValueChange: (nextValue: string) => void
     ) => void;
+    renderInline?: (input: string) => DocumentFragment;
     reportHeight?: (heightPx: number) => Promise<boolean>;
     theme?: string;
     vaultEpoch?: number | null;
@@ -1048,6 +1070,7 @@ interface NomPluginContext {
     handler: Readonly<EntityHandlerSpec | BlockHandlerSpec>;
     log: Readonly<PluginLogApi>;
     nom: Readonly<NomHandlerViewContext>;
+    onEvent?: (topic: string, handler: (payload?: any) => void) => () => void;
     pluginId: string;
     resolveAssetUrl: (assetPath: string) => string | null;
     readonly signal: AbortSignal;

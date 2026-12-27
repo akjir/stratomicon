@@ -10,13 +10,14 @@ mod validate;
 mod view_compiler;
 
 pub use self::model::{
-    BlockQueryHit, EntityQueryHit, FieldFilterOp, QueryComparisonOp, QueryFilter, QueryPagination,
-    QueryResult, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget,
-    QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT, MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH,
-    MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES,
+    BlockFieldProjection, BlockQueryHit, EntityQueryHit, FieldFilterOp, ProjectedBlockFields,
+    QueryComparisonOp, QueryFilter, QueryPagination, QueryResult, QueryResultItem, QuerySort,
+    QuerySortBy, QuerySortDirection, QueryTarget, QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT,
+    MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT,
+    MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_BLOCK_DIRECTIVES,
     MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
 };
 pub use self::view_compiler::{compile_declarative_view_query, DeclarativeViewQueryOverrides};
 
 pub(crate) use self::compiler::{compile_query, CompiledSqlQuery};
-pub(crate) use self::validate::validate_query;
+pub(crate) use self::validate::{validate_query, ValidatedBlockFieldProjection};

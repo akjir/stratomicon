@@ -17,6 +17,13 @@ const SAMPLE_ENTITY_RESULT = {
     items: [
         {
             blockCount: 2,
+            blockFields: [
+                {
+                    blockDirective: "properties",
+                    blockId: "prop01",
+                    fields: [{ arguments: [{ kind: "quoted", value: "Planet" }], name: "typ" }],
+                },
+            ],
             directive: "acme::task",
             fields: [{ arguments: [{ kind: "bare", value: "open" }], name: "status" }],
             hasMissingRequiredFields: false,
@@ -103,6 +110,7 @@ test("HTTP and Tauri transports execute and normalize queryVault identically", a
     const entityQuery = {
         filter: { directive: "acme::task", kind: "entity_type" },
         pagination: { limit: 1 },
+        selectBlockFields: [{ blockDirective: "properties", fields: ["typ"] }],
         target: "entities",
     };
     const blockQuery = {

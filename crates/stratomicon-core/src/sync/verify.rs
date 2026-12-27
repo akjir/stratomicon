@@ -334,6 +334,7 @@ fn collect_indexed_entities(
                 limit: Some(MAX_QUERY_LIMIT),
                 offset: None,
             },
+            select_block_fields: None,
             select_fields: Some(Vec::new()),
             sort: Vec::new(),
             target: QueryTarget::Entities,

@@ -211,6 +211,8 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         doc_blocks,
         vec![
             "app-images::image",
+            "app-table::query",
+            "app-table::table",
             "callout",
             "checklist",
             "code",
@@ -228,6 +230,15 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .expect("app-images::image block rule must exist when app-images is active");
     assert_eq!(image_rule.namespace(), "app-images");
     assert_eq!(image_rule.origin(), RulesetOrigin::External);
+    for table_directive in ["app-table::table", "app-table::query"] {
+        let table_rule = registry
+            .block_rules_for_entity("document")
+            .into_iter()
+            .find(|rule| rule.directive() == table_directive)
+            .expect("app-table block rule must exist when app-table is active");
+        assert_eq!(table_rule.namespace(), "app-table");
+        assert_eq!(table_rule.origin(), RulesetOrigin::External);
+    }
     let tpl_blocks: Vec<&str> = registry
         .block_rules_for_entity("template")
         .into_iter()
@@ -240,7 +251,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     base_only_core
         .configure_core_plugins_dir_excluding(
             &core_plugins_dir(),
-            &["app-gallery", "app-images", "pdf"],
+            &["app-gallery", "app-images", "app-pdf", "app-table"],
         )
         .expect("core plugins excluding optional plugins must load");
     let base_doc_blocks: Vec<&str> = base_only_core
@@ -1383,6 +1394,7 @@ fn strat_doc_0_3_0_document_aliases_validate_index_patch_and_rebuild() {
                 values: None,
             }),
             pagination: QueryPagination::default(),
+            select_block_fields: None,
             select_fields: None,
             sort: Vec::new(),
             target: QueryTarget::Entities,
@@ -1525,6 +1537,109 @@ fn strat_doc_0_3_0_document_aliases_validate_index_patch_and_rebuild() {
         matches!(dup_err, Err(CoreError::SchemaValidationFailed { .. })),
         "duplicate aliases statements must fail Layer 2 cardinality 0..=1: {dup_err:?}"
     );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn optional_core_app_table_validates_indexes_links_and_degrades_when_disabled() {
+    let vault_dir = unique_temp_dir("app-table-e2e");
+    fs::create_dir_all(&vault_dir).expect("create temp vault");
+    fs::write(
+        vault_dir.join("Alkara Prime.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "document 4pLnAlK001 2026-12-27T00:00:00Z {\n",
+            "    doc_spec 0.1.0\n",
+            "    properties prop01 2026-12-27T00:00:00Z {\n",
+            "        typ \"Planet\"\n",
+            "        sektor \"Alkara\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write target planet");
+    fs::write(
+        vault_dir.join("Alkara Sektor.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "document 4sEkAlK001 2026-12-27T00:00:00Z {\n",
+            "    doc_spec 0.1.0\n",
+            "    app-table::table tbl001 2026-12-27T00:00:00Z {\n",
+            "        caption \"Sector overview\"\n",
+            "        header \"World\" \"Type\" \"Population\"\n",
+            "        align left center right\n",
+            "        row \"[[4pLnAlK001|Alkara Prime]]\" \"**Capital**\" \"4200000\"\n",
+            "    }\n",
+            "    app-table::table inf001 2026-12-27T00:00:00Z {\n",
+            "        align left right\n",
+            "        row \"Capital\" \"[[4pLnAlK001|Alkara Prime]]\"\n",
+            "    }\n",
+            "    app-table::query qry001 2026-12-27T00:00:00Z {\n",
+            "        caption \"Indexed sector worlds\"\n",
+            "        target entities\n",
+            "        entity_type document\n",
+            "        links_to self\n",
+            "        where properties.sektor eq \"Alkara\"\n",
+            "        where properties.typ exists\n",
+            "        column title \"World\" left link\n",
+            "        column properties.typ \"Type\" center badge\n",
+            "        sort properties.typ asc\n",
+            "        limit 25\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write sector document");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("load core plugins including app-table");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let sector = core.get_entity("4sEkAlK001").expect("load sector entity");
+    assert!(
+        sector.validation.is_conformant() && sector.validation.diagnostics.is_empty(),
+        "headered table, header-less infobox, and query table must pass Layer 2 validation: {:?}",
+        sector.validation.diagnostics
+    );
+    assert!(
+        sector
+            .outgoing_links
+            .iter()
+            .any(|link| link.target_entity_id == "4pLnAlK001"),
+        "inline [[entityId|label]] links inside app-table::table cells must index into links table"
+    );
+
+    let fts_hits = core
+        .list_entities(&EntityFilter {
+            search_query: Some("Capital".into()),
+            ..EntityFilter::default()
+        })
+        .expect("FTS search inside table cell");
+    assert!(
+        fts_hits.iter().any(|summary| summary.id == "4sEkAlK001"),
+        "table cell text must be searchable via SQLite FTS5"
+    );
+
+    // Disabling optional Core app-table removes its ruleset while keeping existing files readable.
+    let disabled = core
+        .set_plugin_enabled("app-table", false)
+        .expect("optional app-table must disable cleanly");
+    assert!(!disabled.active);
+    assert!(
+        core.ruleset_registry()
+            .block_rules_for_entity("document")
+            .into_iter()
+            .all(|rule| rule.namespace() != "app-table"),
+        "disabling app-table must remove its block rules from CompiledRegistry"
+    );
+    let still_readable = core
+        .get_entity("4sEkAlK001")
+        .expect("disabled app-table blocks must remain losslessly readable");
+    assert_eq!(still_readable.file.entity.blocks.len(), 3);
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

@@ -414,23 +414,23 @@ mod tests {
         assert_no_null_or_empty_array_values(&plugins_parsed, "stratomicon://plugins");
 
         // T1-T5: Byte-budget regression guards against MCP token bloat.
-        // Compact schema resource covers all 9 bundled Core block rules (8 app-docs + app-images::image).
-        // Compact plugins resource covers all 6 bundled Core plugins (app-docs, app-gallery, app-images, app-log, app-sync, pdf).
+        // Compact schema resource covers all 11 bundled Core block rules (8 app-docs + app-images::image + app-table::table + app-table::query).
+        // Compact plugins resource covers all 7 bundled Core plugins (app-docs, app-gallery, app-images, app-log, app-pdf, app-sync, app-table).
         assert!(
             tools_list_bytes < 21_000,
             "expected compact tools/list (< 21000 bytes), got {tools_list_bytes}"
         );
         assert!(
-            schema_resource_bytes < 12_500,
-            "expected compact stratomicon://schema (< 12500 bytes), got {schema_resource_bytes}"
+            schema_resource_bytes < 17_500,
+            "expected compact stratomicon://schema (< 17500 bytes), got {schema_resource_bytes}"
         );
         assert!(
-            plugins_resource_bytes < 11_000,
-            "expected compact stratomicon://plugins (< 11000 bytes), got {plugins_resource_bytes}"
+            plugins_resource_bytes < 12_500,
+            "expected compact stratomicon://plugins (< 12500 bytes), got {plugins_resource_bytes}"
         );
         assert!(
-            get_schema_bytes < 12_500,
-            "expected compact get_active_schema (< 12500 bytes), got {get_schema_bytes}"
+            get_schema_bytes < 17_500,
+            "expected compact get_active_schema (< 17500 bytes), got {get_schema_bytes}"
         );
         assert!(
             get_entity_bytes < 7_500,
