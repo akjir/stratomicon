@@ -123,9 +123,19 @@ def discover_crates(root: pathlib.Path) -> tuple[str | None, list[CrateInfo]]:
     root_table = tomllib.loads(root_cargo.read_text(encoding="utf-8"))
     workspace_table = root_table.get("workspace", {})
     workspace_pkg = workspace_table.get("package", {})
-    workspace_version = workspace_pkg.get("version")
-    if workspace_version is not None and not isinstance(workspace_version, str):
+    package_version = workspace_pkg.get("version") if isinstance(workspace_pkg, dict) else None
+    if package_version is not None and not isinstance(package_version, str):
         raise ValueError("Cargo.toml [workspace.package].version must be a string")
+    workspace_meta = workspace_table.get("metadata", {})
+    stratomicon_meta = (
+        workspace_meta.get("stratomicon", {}) if isinstance(workspace_meta, dict) else {}
+    )
+    metadata_version = (
+        stratomicon_meta.get("version") if isinstance(stratomicon_meta, dict) else None
+    )
+    if metadata_version is not None and not isinstance(metadata_version, str):
+        raise ValueError("Cargo.toml [workspace.metadata.stratomicon].version must be a string")
+    workspace_version = package_version if package_version is not None else metadata_version
 
     crates: list[CrateInfo] = []
     members = workspace_table.get("members", [])
@@ -140,9 +150,9 @@ def discover_crates(root: pathlib.Path) -> tuple[str | None, list[CrateInfo]]:
         version_entry = package.get("version")
         uses_workspace = isinstance(version_entry, dict) and version_entry.get("workspace") is True
         if uses_workspace:
-            if workspace_version is None:
-                raise ValueError(f"{manifest_rel}: inherits missing workspace version")
-            version = workspace_version
+            if package_version is None:
+                raise ValueError(f"{manifest_rel}: inherits missing [workspace.package].version")
+            version = package_version
         elif isinstance(version_entry, str):
             version = version_entry
         else:
@@ -458,6 +468,79 @@ def update_toml_section_version(
     return "".join(updated_lines)
 
 
+def remove_toml_section_version(content: str, target_section: str) -> str:
+    """Removes the `version = "..."` line from `target_section` when present."""
+    lines = content.splitlines(keepends=True)
+    current_section: str | None = None
+    updated_lines: list[str] = []
+
+    for line in lines:
+        stripped_nl = line.rstrip("\r\n")
+        sec_match = SECTION_HEADER_RE.match(stripped_nl)
+        if sec_match is not None:
+            current_section = sec_match.group(1).strip()
+            updated_lines.append(line)
+            continue
+        if current_section == target_section and TOML_VERSION_LINE_RE.match(stripped_nl) is not None:
+            continue
+        updated_lines.append(line)
+    return "".join(updated_lines)
+
+
+def upsert_toml_section_version(
+    content: str,
+    target_section: str,
+    new_version: str,
+    insert_after_section: str | None = None,
+) -> str:
+    """Updates `version` in `target_section` or inserts `[target_section]` cleanly."""
+    lines = content.splitlines(keepends=True)
+    current_section: str | None = None
+    section_exists = False
+    section_insert_index: int | None = None
+    after_section_end: int | None = None
+
+    for line_index, line in enumerate(lines):
+        stripped_nl = line.rstrip("\r\n")
+        sec_match = SECTION_HEADER_RE.match(stripped_nl)
+        if sec_match is not None:
+            previous_section = current_section
+            current_section = sec_match.group(1).strip()
+            if previous_section == target_section and section_insert_index is None:
+                section_insert_index = line_index
+            if previous_section == insert_after_section and after_section_end is None:
+                after_section_end = line_index
+            if current_section == target_section:
+                section_exists = True
+            continue
+        if current_section == target_section and TOML_VERSION_LINE_RE.match(stripped_nl) is not None:
+            return update_toml_section_version(
+                content,
+                target_section,
+                new_version,
+                keep_workspace_inherit=False,
+            )
+
+    if section_exists:
+        insert_at = section_insert_index if section_insert_index is not None else len(lines)
+        while insert_at > 0 and lines[insert_at - 1].strip() == "":
+            insert_at -= 1
+        lines.insert(insert_at, f'version = "{new_version}"\n')
+        return "".join(lines)
+
+    block = f'[{target_section}]\nversion = "{new_version}"\n'
+    if after_section_end is not None:
+        insert_at = after_section_end
+        while insert_at > 0 and lines[insert_at - 1].strip() == "":
+            insert_at -= 1
+        prefix = "\n" if insert_at > 0 else ""
+        lines.insert(insert_at, f"{prefix}{block}")
+        return "".join(lines)
+
+    separator = "" if not content or content.endswith("\n\n") else ("\n" if content.endswith("\n") else "\n\n")
+    return f"{content}{separator}{block}"
+
+
 def update_plugin_nom_version(content: str, new_version: str) -> str:
     """Replaces only the depth-1 `version` directive inside the top-level `plugin` block."""
     lines = content.splitlines(keepends=True)
@@ -606,19 +689,56 @@ def compute_planned_edits(
     crate_updates: dict[str, str] = {}
     plugin_updates: dict[str, str] = {}
 
+    root_cargo_text = read_rel("Cargo.toml")
+    root_cargo_table = tomllib.loads(root_cargo_text)
+    workspace_table = root_cargo_table.get("workspace", {})
+    workspace_pkg = workspace_table.get("package", {})
+    current_pkg_version = workspace_pkg.get("version") if isinstance(workspace_pkg, dict) else None
+    workspace_meta = workspace_table.get("metadata", {})
+    stratomicon_meta = (
+        workspace_meta.get("stratomicon", {}) if isinstance(workspace_meta, dict) else {}
+    )
+    has_meta_version = isinstance(stratomicon_meta, dict) and isinstance(
+        stratomicon_meta.get("version"), str
+    )
+
+    any_inheriting_after = any(
+        crate.scope == "workspace"
+        and crate.uses_workspace_version
+        and (all_workspace or crate.name not in selected_crates)
+        for crate in crates
+    )
+
     if all_workspace:
         if workspace_version is None:
-            raise ValueError("--all-workspace requires [workspace.package].version in Cargo.toml")
+            raise ValueError(
+                "--all-workspace requires [workspace.package].version or [workspace.metadata.stratomicon].version in Cargo.toml"
+            )
         new_ws_ver = bump_minor_semver(workspace_version)
-        write_rel(
-            "Cargo.toml",
-            update_toml_section_version(
-                read_rel("Cargo.toml"),
+        updated_root_cargo = root_cargo_text
+        if any_inheriting_after:
+            updated_root_cargo = update_toml_section_version(
+                updated_root_cargo,
                 "workspace.package",
                 new_ws_ver,
                 keep_workspace_inherit=False,
-            ),
-        )
+            )
+            if has_meta_version:
+                updated_root_cargo = upsert_toml_section_version(
+                    updated_root_cargo,
+                    "workspace.metadata.stratomicon",
+                    new_ws_ver,
+                    insert_after_section="workspace.package",
+                )
+        else:
+            updated_root_cargo = remove_toml_section_version(updated_root_cargo, "workspace.package")
+            updated_root_cargo = upsert_toml_section_version(
+                updated_root_cargo,
+                "workspace.metadata.stratomicon",
+                new_ws_ver,
+                insert_after_section="workspace.package",
+            )
+        write_rel("Cargo.toml", updated_root_cargo)
         for rel_path, pattern in (
             ("frontend/index.html", VAULT_MANAGER_VERSION_RE),
             ("frontend/views/vault.js", VAULT_JS_CORE_VERSION_RE),
@@ -626,6 +746,15 @@ def compute_planned_edits(
         ):
             if (root / rel_path).is_file():
                 write_rel(rel_path, replace_single_pattern(read_rel(rel_path), pattern, new_ws_ver, rel_path))
+    elif isinstance(current_pkg_version, str) and not any_inheriting_after:
+        migrated_root_cargo = remove_toml_section_version(root_cargo_text, "workspace.package")
+        migrated_root_cargo = upsert_toml_section_version(
+            migrated_root_cargo,
+            "workspace.metadata.stratomicon",
+            current_pkg_version,
+            insert_after_section="workspace.package",
+        )
+        write_rel("Cargo.toml", migrated_root_cargo)
 
     for crate in crates:
         if crate.name not in selected_crates:

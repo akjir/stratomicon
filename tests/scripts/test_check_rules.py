@@ -1041,6 +1041,76 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
         self.assertIn("build.rs", joined)
         self.assertIn("abi.rs", joined)
 
+    def test_enforces_workspace_metadata_version_when_no_member_inherits(self) -> None:
+        """Accepts [workspace.metadata.stratomicon].version and rejects unused [workspace.package].version."""
+        metadata_only_errors = self._run_matrix_check(
+            {
+                "Cargo.toml": (
+                    "[workspace]\n"
+                    'members = ["crates/stratomicon-core", "crates/stratomicon-app"]\n'
+                    'exclude = ["plugins/core/app-pdf/wasm"]\n'
+                    "\n"
+                    "[workspace.package]\n"
+                    'edition = "2021"\n'
+                    "\n"
+                    "[workspace.metadata.stratomicon]\n"
+                    'version = "0.10.0"\n'
+                ),
+                "crates/stratomicon-core/Cargo.toml": (
+                    "[package]\n"
+                    'name = "stratomicon-core"\n'
+                    'version = "0.10.0"\n'
+                ),
+                "crates/stratomicon-app/Cargo.toml": (
+                    "[package]\n"
+                    'name = "stratomicon-app"\n'
+                    'version = "0.10.0"\n'
+                ),
+            }
+        )
+        self.assertEqual(metadata_only_errors, [])
+
+        dangling_pkg_errors = self._run_matrix_check(
+            {
+                "Cargo.toml": (
+                    "[workspace]\n"
+                    'members = ["crates/stratomicon-core", "crates/stratomicon-app"]\n'
+                    'exclude = ["plugins/core/app-pdf/wasm"]\n'
+                    "\n"
+                    "[workspace.package]\n"
+                    'version = "0.10.0"\n'
+                ),
+                "crates/stratomicon-core/Cargo.toml": (
+                    "[package]\n"
+                    'name = "stratomicon-core"\n'
+                    'version = "0.10.0"\n'
+                ),
+                "crates/stratomicon-app/Cargo.toml": (
+                    "[package]\n"
+                    'name = "stratomicon-app"\n'
+                    'version = "0.10.0"\n'
+                ),
+            }
+        )
+        self.assertIn("unused", "\n".join(dangling_pkg_errors).lower())
+
+        mismatch_errors = self._run_matrix_check(
+            {
+                "Cargo.toml": (
+                    "[workspace]\n"
+                    'members = ["crates/stratomicon-core", "crates/stratomicon-app"]\n'
+                    'exclude = ["plugins/core/app-pdf/wasm"]\n'
+                    "\n"
+                    "[workspace.package]\n"
+                    'version = "0.10.0"\n'
+                    "\n"
+                    "[workspace.metadata.stratomicon]\n"
+                    'version = "0.9.0"\n'
+                ),
+            }
+        )
+        self.assertIn("workspace.metadata.stratomicon", "\n".join(mismatch_errors))
+
 
 if __name__ == "__main__":
     unittest.main()

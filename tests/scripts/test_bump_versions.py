@@ -377,6 +377,27 @@ class BumpVersionsScriptTests(unittest.TestCase):
         self.assertIn('assert_eq!(info.version, "0.11.0");', updated_packaging)
         self.assert_matrix_valid()
 
+    def test_last_inherited_crate_migrates_workspace_version_to_metadata_and_all_workspace_works(self) -> None:
+        """Bumping the last version.workspace crate drops [workspace.package].version and updates metadata."""
+        applied = self.run_bump("--crates", "stratomicon-core", "--apply")
+        self.assertIn("Versions: stratomicon-core 0.11.0", applied.stdout)
+        root_cargo = (self.root / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn("[workspace.metadata.stratomicon]", root_cargo)
+        self.assertIn('version = "0.10.0"', root_cargo)
+        self.assertNotIn('[workspace.package]\nversion = "0.10.0"', root_cargo)
+        self.assert_matrix_valid()
+
+        all_ws = self.run_bump("--all-workspace", "--apply")
+        self.assertIn("stratomicon-core 0.12.0", all_ws.stdout)
+        self.assertIn("stratomicon-app 0.13.0", all_ws.stdout)
+        updated_cargo = (self.root / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn("[workspace.metadata.stratomicon]\nversion = \"0.11.0\"", updated_cargo)
+        self.assertNotIn("[workspace.package]\nversion =", updated_cargo)
+        self.assertIn("Version 0.11.0<", (self.root / "frontend/index.html").read_text(encoding="utf-8"))
+        self.assertIn('coreVersion: "0.11.0"', (self.root / "frontend/views/vault.js").read_text(encoding="utf-8"))
+        self.assertIn("(`0.11.0`)", (self.root / "README.md").read_text(encoding="utf-8"))
+        self.assert_matrix_valid()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
 5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the workspace (`update-documentation`). Run `scripts/verify.sh` (which includes `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`); abort on failure.
 
 ## 2. Version Alignment
-1. `Cargo.toml` and `crates/*/Cargo.toml`: set `[workspace.package]` `version = "<VERSION>"` in root `Cargo.toml`, and inspect every `crates/*/Cargo.toml` for explicit `version = "..."` overrides introduced by commit-time bumps. By default restore `version.workspace = true` so all workspace crates align to `<VERSION>` (or confirm with the user if any crate should retain an independent version).
+1. `Cargo.toml` and `crates/*/Cargo.toml`: set `[workspace.package]` `version = "<VERSION>"` in root `Cargo.toml` (removing or syncing `[workspace.metadata.stratomicon].version`), and inspect every `crates/*/Cargo.toml` for explicit `version = "..."` overrides introduced by commit-time bumps. By default restore `version.workspace = true` so all workspace crates align to `<VERSION>` (or, if all crates retain independent versions, store `<VERSION>` under `[workspace.metadata.stratomicon].version` and omit `[workspace.package].version`).
 2. `crates/stratomicon-app/tauri.conf.json`: set `"version": "<VERSION>"`.
 3. `frontend/index.html` (`#vault-manager-version`) and `frontend/views/vault.js` (`coreVersion` fallback): align fallback version strings to `<VERSION>`.
 4. `README.md`: update the development status or version note if it references a specific version.

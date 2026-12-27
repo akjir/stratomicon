@@ -3308,14 +3308,32 @@ def collect_crate_versions(
         return {}, None
 
     workspace_package = workspace.get("package")
-    workspace_version = (
+    package_version = (
         workspace_package.get("version") if isinstance(workspace_package, dict) else None
     )
-    if not isinstance(workspace_version, str) or not SEMVER_EXACT_RE.match(workspace_version):
+    if package_version is not None and (
+        not isinstance(package_version, str) or not SEMVER_EXACT_RE.match(package_version)
+    ):
         errors.append(
-            f"Cargo.toml: [workspace.package].version must be exact SemVer X.Y.Z (found {workspace_version!r})"
+            f"Cargo.toml: [workspace.package].version must be exact SemVer X.Y.Z (found {package_version!r})"
         )
-        workspace_version = None
+        package_version = None
+
+    workspace_metadata = workspace.get("metadata")
+    stratomicon_metadata = (
+        workspace_metadata.get("stratomicon") if isinstance(workspace_metadata, dict) else None
+    )
+    metadata_version = (
+        stratomicon_metadata.get("version") if isinstance(stratomicon_metadata, dict) else None
+    )
+    if metadata_version is not None and (
+        not isinstance(metadata_version, str) or not SEMVER_EXACT_RE.match(metadata_version)
+    ):
+        errors.append(
+            "Cargo.toml: [workspace.metadata.stratomicon].version must be exact SemVer X.Y.Z "
+            f"(found {metadata_version!r})"
+        )
+        metadata_version = None
 
     member_dirs = {
         entry.strip("/")
@@ -3343,6 +3361,7 @@ def collect_crate_versions(
             errors.append(f"Cargo.toml: listed workspace member manifest missing '{member_rel}'")
 
     crates_by_name: dict[str, dict[str, str]] = {}
+    any_member_inherits_workspace_version = False
     for manifest_rel, manifest_path in sorted(discovered_manifests.items()):
         crate_dir = manifest_rel.removesuffix("/Cargo.toml")
         if crate_dir in member_dirs:
@@ -3363,7 +3382,9 @@ def collect_crate_versions(
         crate_name = package.get("name")
         raw_version = package.get("version")
         if isinstance(raw_version, dict) and raw_version.get("workspace") is True:
-            resolved_version = workspace_version
+            if scope == "workspace":
+                any_member_inherits_workspace_version = True
+            resolved_version = package_version
         elif isinstance(raw_version, str):
             resolved_version = raw_version
         else:
@@ -3385,6 +3406,31 @@ def collect_crate_versions(
             "scope": scope,
             "manifest": manifest_rel,
         }
+
+    if any_member_inherits_workspace_version:
+        if package_version is None:
+            errors.append(
+                "Cargo.toml: [workspace.package].version must be exact SemVer X.Y.Z when workspace members set version.workspace = true"
+            )
+        elif metadata_version is not None and metadata_version != package_version:
+            errors.append(
+                f"Cargo.toml: [workspace.metadata.stratomicon].version ({metadata_version!r}) "
+                f"must match [workspace.package].version ({package_version!r})"
+            )
+        workspace_version = package_version
+    else:
+        if package_version is not None:
+            errors.append(
+                "Cargo.toml: [workspace.package].version is unused (no member sets version.workspace = true); "
+                "remove it and store the baseline in [workspace.metadata.stratomicon].version"
+            )
+        if metadata_version is None:
+            errors.append(
+                "Cargo.toml: [workspace.metadata.stratomicon].version must be exact SemVer X.Y.Z "
+                "when no workspace member inherits version.workspace = true"
+            )
+        workspace_version = metadata_version if metadata_version is not None else package_version
+
     return crates_by_name, workspace_version
 
 
