@@ -172,6 +172,9 @@ export function syncPaneConflictBannerDom(pane) {
             : "This file changed outside the editor. Unsaved local edits are preserved.");
     viewport.externalChangeReloadButton.hidden = Boolean(conflict.deleted);
     viewport.externalChangeBanner.hidden = false;
+    if (viewport.stubTemplateBar) {
+        viewport.stubTemplateBar.hidden = true;
+    }
 }
 
 /**

@@ -900,22 +900,23 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
             state.vaultFolders,
             state.vaultFiles
         );
-        if (delta.templateAffected && typeof runtime.getVisiblePanes === "function") {
-            for (const pane of runtime.getVisiblePanes()) {
-                if (pane.drawers?.files?.createTemplateSelect) {
-                    populateEntityCreateSelect(
-                        documentObject,
-                        pane.drawers.files.createTemplateSelect,
-                        state.activeSchema,
-                        state.allEntities
-                    );
-                }
-            }
-        }
         controllers.explorer?.renderFileTree?.();
         controllers.bookmarksTags?.renderBookmarksDrawers?.();
         if (!options?.skipShellMetaSync) {
             controllers.navigation?.syncWindowShellMeta?.();
+        }
+    }
+    if (delta.templateAffected && typeof runtime.getVisiblePanes === "function") {
+        for (const pane of runtime.getVisiblePanes()) {
+            if (delta.structureChanged && pane.drawers?.files?.createTemplateSelect) {
+                populateEntityCreateSelect(
+                    documentObject,
+                    pane.drawers.files.createTemplateSelect,
+                    state.activeSchema,
+                    state.allEntities
+                );
+            }
+            controllers.renderer?.syncStubTemplateBar?.(pane.paneId);
         }
     }
     controllers.bookmarksTags?.renderTagsDrawers?.();

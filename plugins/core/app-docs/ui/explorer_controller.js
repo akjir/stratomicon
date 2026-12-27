@@ -50,6 +50,7 @@ import {
     syncSearchFilters,
     updateQuickSwitcherList,
 } from "./search_inspector_controller.js";
+import { applyTemplateQuickById } from "./template_apply_flow.js";
 import {
     closeActiveTemplateDialog,
     createFromTemplateWithDialog,
@@ -73,6 +74,8 @@ import {
 export function createExplorerController(runtime, controllers) {
     return {
         applySearchAndFilter: (paneId) => applySearchAndFilter(runtime, controllers, paneId),
+        applyTemplateQuickById: (templateId, paneId) =>
+            applyTemplateQuickById(runtime, controllers, templateId, paneId),
         cancelInlineFileRename: () => cancelInlineFileRename(runtime, controllers),
         cancelInlineFolderRename: () => cancelInlineFolderRename(runtime, controllers),
         closeQuickSwitcher: () => closeQuickSwitcher(runtime),
@@ -107,8 +110,8 @@ export function createExplorerController(runtime, controllers) {
             moveFolderToFolder(runtime, controllers, sourceFolderPath, targetParentFolderPath),
         moveVaultFileToPath: (oldRelativePath, newRelativePath, options = {}) =>
             moveVaultFileToPath(runtime, controllers, oldRelativePath, newRelativePath, options),
-        openApplyTemplateDialog: (paneId) =>
-            openApplyTemplateDialog(runtime, controllers, paneId),
+        openApplyTemplateDialog: (paneId, options = {}) =>
+            openApplyTemplateDialog(runtime, controllers, paneId, options),
         openCreateDrawer: (preset = "entity:document", folderPrefix = "", paneId) =>
             openCreateDrawer(runtime, preset, folderPrefix, paneId),
         openFolderDrawer: (folderPrefix = "", paneId) =>

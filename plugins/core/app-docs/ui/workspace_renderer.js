@@ -9,6 +9,7 @@ import { renderDisplayWorkspace } from "./display_view.js";
 import { DOCUMENT_EVENTS } from "./document_state_machine.js";
 import { findBlockRulesForEntityNode, formatDirectiveLabel } from "./nom_ast_helpers.js";
 import { isRawModeLocked } from "./raw_editor.js";
+import { syncStubTemplateBar } from "./template_apply_flow.js";
 import { syncAddBlockBar } from "./workspace_dom.js";
 import {
     focusAndPlaceCaret,
@@ -42,6 +43,12 @@ export function createWorkspaceRenderer(runtime, controllers) {
             renderActiveWorkspace(runtime, controllers, paneId, optionsObject),
         syncEntityChrome: (paneId, syncRawText) =>
             syncEntityChrome(runtime, controllers, paneId, syncRawText),
+        syncStubTemplateBar: (paneId) => {
+            const pane = runtime.getPane(paneId);
+            if (pane !== null) {
+                syncStubTemplateBar(runtime, controllers, pane);
+            }
+        },
         updateActiveWorkspaceTheme: (paneId, nextTheme) =>
             updateActiveWorkspaceTheme(runtime, paneId, nextTheme),
     };
@@ -507,6 +514,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         if (viewport.displayBlocks?.style) {
             viewport.displayBlocks.style.minHeight = "";
         }
+        syncStubTemplateBar(runtime, controllers, pane);
         controllers.explorer.syncRightPanelViews(pane.paneId);
         controllers.explorer.renderFileTree(pane.paneId);
         controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
@@ -537,15 +545,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
             void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
         });
     }
-    if (viewport.emptyDocApplyTemplateButton) {
-        const showApplyTemplateButton =
-            !viewport.addBlockBar.hidden &&
-            activeEntity !== null &&
-            activeEntity.directive !== "template" &&
-            (activeEntity.blocks?.length ?? 0) === 0 &&
-            state.allEntities.some((summary) => summary?.directive === "template");
-        viewport.emptyDocApplyTemplateButton.hidden = !showApplyTemplateButton;
-    }
+    syncStubTemplateBar(runtime, controllers, pane);
 
     syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
     if (pane.rawMode || syncRawText) {

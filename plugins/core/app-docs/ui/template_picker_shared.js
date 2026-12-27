@@ -10,8 +10,17 @@ import {
     extractTemplatePrompts,
     formatDirectiveLabel,
     getTemplateFieldMetadata,
+    resolveTemplateDefaults,
 } from "./nom_ast_helpers.js";
+import {
+    computeUtf8ByteLength,
+    extractParentFolder,
+    extractStemFromRelativePath,
+    validateExpandedFolderPath,
+} from "./template_placeholders.js";
 import { formatErrorMessage, normalizeVaultRelativePath } from "./workspace_helpers.js";
+
+const MAX_RELATIVE_PATH_BYTES = 1024;
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
@@ -103,6 +112,7 @@ export function collectTemplates(allEntities, options = {}) {
  *   documentObject: Document,
  *   errorBanner: HTMLElement,
  *   form: HTMLFormElement,
+ *   includeTitlePatternPrompts?: boolean,
  *   initialTemplateDetail?: EntityDetail | null,
  *   initialTemplateId?: string | null,
  *   isDisposed: () => boolean,
@@ -129,6 +139,7 @@ export function createTemplatePickerController(params) {
         documentObject,
         errorBanner,
         form,
+        includeTitlePatternPrompts = true,
         initialTemplateDetail = null,
         initialTemplateId = null,
         isDisposed,
@@ -187,7 +198,9 @@ export function createTemplatePickerController(params) {
     const applyLoadedDetail = (detail) => {
         selectedDetail = detail;
         submitButton.disabled = false;
-        const prompts = extractTemplatePrompts(detail);
+        const prompts = extractTemplatePrompts(detail, {
+            includeTitlePattern: includeTitlePatternPrompts,
+        });
         renderPromptVariablesSection(
             documentObject,
             promptContainer,
@@ -308,6 +321,157 @@ export function createTemplatePickerController(params) {
                 void loadSelectedDetail(selectedTemplateId);
             }
         },
+    };
+}
+
+/**
+ * Finds an existing entity or vault file in `state` occupying `candidateRelativePath`
+ * (case-insensitive match), optionally excluding a moving entity or its current path.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} candidateRelativePath Normalized vault-relative path.
+ * @param {{ excludeEntityId?: string | null, excludeRelativePath?: string | null }} [options] Exclusion options.
+ * @returns {{ entity: EntitySummary | null, relativePath: string } | null}
+ */
+export function findExistingVaultPathCollision(state, candidateRelativePath, options = {}) {
+    const normalized = normalizeVaultRelativePath(candidateRelativePath);
+    if (normalized.length === 0) {
+        return null;
+    }
+    const candidateLower = normalized.toLowerCase();
+    const excludeEntityId =
+        typeof options.excludeEntityId === "string" && options.excludeEntityId.length > 0
+            ? options.excludeEntityId
+            : null;
+    const excludePathLower = normalizeVaultRelativePath(options.excludeRelativePath ?? "").toLowerCase();
+
+    const exactEntity = state?.entityPathLookup?.get(normalized) ?? null;
+    if (
+        exactEntity !== null &&
+        (excludeEntityId === null || exactEntity.id !== excludeEntityId) &&
+        (excludePathLower.length === 0 ||
+            normalizeVaultRelativePath(exactEntity.relativePath).toLowerCase() !== excludePathLower)
+    ) {
+        return { entity: exactEntity, relativePath: exactEntity.relativePath };
+    }
+
+    for (const summary of state?.allEntities ?? []) {
+        if (!summary) {
+            continue;
+        }
+        if (excludeEntityId !== null && summary.id === excludeEntityId) {
+            continue;
+        }
+        const entryPath = normalizeVaultRelativePath(summary.relativePath);
+        const entryLower = entryPath.toLowerCase();
+        if (excludePathLower.length > 0 && entryLower === excludePathLower) {
+            continue;
+        }
+        if (entryLower === candidateLower) {
+            return { entity: summary, relativePath: summary.relativePath };
+        }
+    }
+
+    for (const vaultFile of state?.vaultFiles ?? []) {
+        if (!vaultFile) {
+            continue;
+        }
+        if (excludeEntityId !== null && vaultFile.entityId === excludeEntityId) {
+            continue;
+        }
+        const filePath = normalizeVaultRelativePath(vaultFile.relativePath);
+        const fileLower = filePath.toLowerCase();
+        if (excludePathLower.length > 0 && fileLower === excludePathLower) {
+            continue;
+        }
+        if (fileLower === candidateLower) {
+            const linkedEntity =
+                typeof vaultFile.entityId === "string" && vaultFile.entityId.length > 0
+                    ? (state?.entityLookup?.get(vaultFile.entityId) ?? null)
+                    : null;
+            return { entity: linkedEntity, relativePath: vaultFile.relativePath };
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Resolves the optional `default_folder` relocation plan for applying `templateDetail` onto
+ * `targetDetail`, checking destination path collisions (across indexed entities and vault files)
+ * and the cross-platform `1024`-byte relative-path limit.
+ * @param {EntityDetail} targetDetail Target existing entity detail.
+ * @param {EntityDetail} templateDetail Source template entity detail.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {{
+ *   expandPlaceholders?: boolean,
+ *   now?: Date,
+ *   promptValues?: Map<string, string> | Record<string, string> | null,
+ * }} [options] Resolution options.
+ * @returns {{
+ *   collisionPath: string | null,
+ *   currentFolder: string,
+ *   destinationFolder: string,
+ *   destinationPath: string,
+ *   needsMove: boolean,
+ *   pathTooLong: boolean,
+ * }}
+ */
+export function resolveTemplateMovePlan(targetDetail, templateDetail, state, options = {}) {
+    const currentPath = normalizeVaultRelativePath(targetDetail?.relativePath ?? "");
+    const currentFolder = extractParentFolder(currentPath);
+    const lastSlash = currentPath.lastIndexOf("/");
+    const fileName = lastSlash === -1 ? currentPath : currentPath.slice(lastSlash + 1);
+    const expandPlaceholders = options.expandPlaceholders !== false;
+
+    let destinationFolder = "";
+    if (expandPlaceholders) {
+        const defaults = resolveTemplateDefaults(templateDetail, {
+            now: options.now,
+            promptValues: options.promptValues ?? null,
+            title: targetDetail?.title || extractStemFromRelativePath(currentPath),
+        });
+        if (defaults.defaultFolder.length > 0 && !defaults.defaultFolder.includes("{{")) {
+            destinationFolder = defaults.defaultFolder;
+        }
+    } else {
+        const rawFolder = getTemplateFieldMetadata(templateDetail).defaultFolder;
+        if (rawFolder.length > 0 && !rawFolder.includes("{{")) {
+            const validated = validateExpandedFolderPath(rawFolder);
+            if (validated.valid && !validated.normalized.includes("{{")) {
+                destinationFolder = validated.normalized;
+            }
+        }
+    }
+
+    if (destinationFolder.length === 0 || fileName.length === 0) {
+        return {
+            collisionPath: null,
+            currentFolder,
+            destinationFolder: "",
+            destinationPath: currentPath,
+            needsMove: false,
+            pathTooLong: false,
+        };
+    }
+
+    const destinationPath = `${destinationFolder}/${fileName}`;
+    const needsMove = destinationPath.toLowerCase() !== currentPath.toLowerCase();
+    const pathTooLong = needsMove && computeUtf8ByteLength(destinationPath) > MAX_RELATIVE_PATH_BYTES;
+    const collision =
+        needsMove && !pathTooLong
+            ? findExistingVaultPathCollision(state, destinationPath, {
+                  excludeEntityId: targetDetail?.file?.entity?.id ?? null,
+                  excludeRelativePath: currentPath,
+              })
+            : null;
+
+    return {
+        collisionPath: collision?.relativePath ?? null,
+        currentFolder,
+        destinationFolder,
+        destinationPath,
+        needsMove,
+        pathTooLong,
     };
 }
 

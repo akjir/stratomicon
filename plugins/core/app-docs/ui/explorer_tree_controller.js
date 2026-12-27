@@ -382,7 +382,6 @@ export async function handleCreateEntitySubmit(runtime, controllers, event, pane
  */
 export async function handleMoveEntitySubmit(runtime, controllers, event, paneId) {
     const pane = runtime.getPane(paneId);
-    const { state, transport } = runtime;
     event.preventDefault();
     if (
         pane === null ||
@@ -392,10 +391,42 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
     ) {
         return;
     }
+    const targetRelativePath = pane.viewport.movePathInput.value.trim();
+    await moveActiveEntityInPane(runtime, controllers, pane, targetRelativePath);
+}
+
+/**
+ * Moves the active `.nom` entity inside `pane` to `targetRelativePath` through the serialized
+ * OCC-guarded save queue, rekeying the shared `DocumentInstance`, updating explorer/bookmark state,
+ * and preserving the entity's Base62 ID and incoming interlinks.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {string} targetRelativePath Destination vault-relative `.nom` path.
+ * @param {{
+ *   skipRender?: boolean,
+ *   suppressErrorNotice?: boolean,
+ *   suppressSuccessNotice?: boolean,
+ * }} [options] Optional UI feedback overrides.
+ * @returns {Promise<{ detail: EntityDetail | null, errorMessage: string | null, isConflict: boolean, moved: boolean }>}
+ */
+export async function moveActiveEntityInPane(
+    runtime,
+    controllers,
+    pane,
+    targetRelativePath,
+    options = {}
+) {
+    const { state, transport } = runtime;
+    if (pane === null || pane.activeDetail === null) {
+        return { detail: null, errorMessage: null, isConflict: false, moved: false };
+    }
     const capturedGeneration = state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
     const oldRelativePath = pane.activeDetail.relativePath;
-    const targetRelativePath = pane.viewport.movePathInput.value.trim();
+    /** @type {{ detail: EntityDetail | null, errorMessage: string | null, isConflict: boolean, moved: boolean }} */
+    let outcome = { detail: null, errorMessage: null, isConflict: false, moved: false };
+
     await runSerializedSave(runtime, async () => {
         if (
             runtime.disposed ||
@@ -482,14 +513,18 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
                     title: moved.title,
                 })
             );
-            if (paneOwnsTarget) {
+            controllers.bookmarksTags?.handleFileMoved?.(oldRelativePath, moved.relativePath);
+            if (paneOwnsTarget && !options.skipRender) {
                 controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
             }
             controllers.save.syncSiblingPaneAfterEntitySave(pane, moved);
-            controllers.save.setNotice(
-                `Moved file to ${moved.relativePath}. Stable ID ${moved.file.entity.id} and all interlinks preserved.`,
-                "success"
-            );
+            if (!options.suppressSuccessNotice) {
+                controllers.save.setNotice(
+                    `Moved file to ${moved.relativePath}. Stable ID ${moved.file.entity.id} and all interlinks preserved.`,
+                    "success"
+                );
+            }
+            outcome = { detail: moved, errorMessage: null, isConflict: false, moved: true };
         } catch (error) {
             const settled = settleDocumentSaveError(runtime, controllers, {
                 activeSaveSeq,
@@ -501,11 +536,18 @@ export async function handleMoveEntitySubmit(runtime, controllers, event, paneId
                 pane,
                 relativePath: oldRelativePath,
             });
-            if (!settled.isConflict && settled.message.length > 0) {
+            if (!settled.isConflict && settled.message.length > 0 && !options.suppressErrorNotice) {
                 controllers.save.setNotice(settled.message, "error");
             }
+            outcome = {
+                detail: null,
+                errorMessage: settled.message || formatErrorMessage(error),
+                isConflict: Boolean(settled.isConflict),
+                moved: false,
+            };
         }
     });
+    return outcome;
 }
 
 /**
@@ -646,6 +688,7 @@ export function rebuildLookupAndSelectors(runtime, controllers) {
                 state.allEntities
             );
         }
+        controllers.renderer?.syncStubTemplateBar?.(pane.paneId);
     }
     controllers.explorer.syncSearchFilters();
     renderFileTree(runtime, controllers);

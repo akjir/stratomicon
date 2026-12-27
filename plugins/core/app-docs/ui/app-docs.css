@@ -3176,8 +3176,61 @@ body.is-dragging-block {
     background: var(--accent-soft);
 }
 
-.add-block-template-btn {
+.stub-template-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border);
+    background: var(--surface-alt);
+}
+
+.stub-template-bar-label {
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.stub-template-bar-picks {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.stub-template-pick-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.stub-template-folder-hint {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    padding: 0 4px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface);
+}
+
+.stub-template-more-btn {
     margin-left: auto;
+}
+
+.template-dialog-move-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.template-dialog-move-note {
+    margin: 0;
+    padding-left: 20px;
+    font-size: 12px;
+    color: var(--warn);
 }
 
 .template-dialog-form {

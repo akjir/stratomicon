@@ -1683,3 +1683,206 @@ fn optional_core_app_table_validates_indexes_links_and_degrades_when_disabled() 
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+#[test]
+fn strat_doc_template_default_folder_and_stub_hydration_preserve_id_and_backlinks() {
+    let bare_field = |name: &str, value: &str| FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord(value.to_string())],
+        name: name.to_string(),
+        span: None,
+    };
+    let quoted_field = |name: &str, value: &str| FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::QuotedString(value.to_string())],
+        name: name.to_string(),
+        span: None,
+    };
+    let make_block = |directive: &str, id: &str, children: Vec<BlockMember>| BlockNode {
+        children,
+        directive: directive.to_string(),
+        id: id.to_string(),
+        modified: None,
+        span: None,
+    };
+
+    let vault_dir = unique_temp_dir("strat_doc_stub_template_hydration");
+    fs::create_dir_all(vault_dir.join("templates")).expect("create templates dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("load core plugins including app-docs");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // 1. Template entity with default_folder + title_pattern validates cleanly and indexes onto EntitySummary.
+    let template_detail = core
+        .create_entity(&CreateEntityRequest {
+            directive: "template".to_string(),
+            title: "Planet".to_string(),
+            relative_path: Some("templates/Planet.nom".to_string()),
+            fields: vec![
+                bare_field("template_spec", "0.1.0"),
+                bare_field("target_entity", "document"),
+                quoted_field("default_folder", "planets"),
+                quoted_field("title_pattern", "{{title}}"),
+            ],
+            blocks: vec![
+                make_block(
+                    "properties",
+                    "prp001",
+                    vec![BlockMember::Field(quoted_field("type", "Planet"))],
+                ),
+                make_block(
+                    "code",
+                    "cod001",
+                    vec![
+                        BlockMember::Field(quoted_field("language", "sql")),
+                        BlockMember::Field(quoted_field("body", "SELECT '{{title}}';")),
+                    ],
+                ),
+            ],
+        })
+        .expect("create Planet template");
+    assert!(
+        template_detail.validation.is_conformant()
+            && template_detail.validation.diagnostics.is_empty(),
+        "Planet template with default_folder must pass Layer 2 validation: {:?}",
+        template_detail.validation.diagnostics
+    );
+
+    let listed_templates = core
+        .list_entities(&EntityFilter {
+            directive: Some("template".to_string()),
+            ..EntityFilter::default()
+        })
+        .expect("list templates");
+    let template_summary = listed_templates
+        .iter()
+        .find(|summary| summary.id == template_detail.file.entity.id)
+        .expect("Planet template summary indexed");
+    assert!(
+        template_summary.fields.iter().any(|field| {
+            field.name == "default_folder"
+                && field.arguments.first().map(ArgumentToken::as_str) == Some("planets")
+        }),
+        "default_folder must be projected onto EntitySummary.fields"
+    );
+
+    // 2. Empty and oversized (>256 chars) default_folder fail Layer 2 validation.
+    let invalid_empty_folder = core.create_entity(&CreateEntityRequest {
+        directive: "template".to_string(),
+        title: "InvalidEmptyFolder".to_string(),
+        relative_path: Some("templates/InvalidEmptyFolder.nom".to_string()),
+        fields: vec![
+            bare_field("template_spec", "0.1.0"),
+            bare_field("target_entity", "document"),
+            quoted_field("default_folder", ""),
+        ],
+        blocks: vec![],
+    });
+    assert!(
+        invalid_empty_folder.is_err(),
+        "empty default_folder must be rejected by Layer 2 length 1..=256 rule"
+    );
+
+    let long_folder = "a".repeat(257);
+    let invalid_long_folder = core.create_entity(&CreateEntityRequest {
+        directive: "template".to_string(),
+        title: "InvalidLongFolder".to_string(),
+        relative_path: Some("templates/InvalidLongFolder.nom".to_string()),
+        fields: vec![
+            bare_field("template_spec", "0.1.0"),
+            bare_field("target_entity", "document"),
+            quoted_field("default_folder", &long_folder),
+        ],
+        blocks: vec![],
+    });
+    assert!(
+        invalid_long_folder.is_err(),
+        "default_folder exceeding 256 scalars must be rejected by Layer 2 rule"
+    );
+
+    // 3. Create canonical forward-link stub (block_count == 0) and referencing document.
+    let stub = core
+        .create_entity(&CreateEntityRequest {
+            directive: "document".to_string(),
+            title: "Alkara Prime".to_string(),
+            relative_path: Some("Alkara Prime.nom".to_string()),
+            fields: vec![bare_field("doc_spec", "0.1.0")],
+            blocks: vec![],
+        })
+        .expect("create forward-link stub");
+    let stub_id = stub.file.entity.id.clone();
+    assert_eq!(stub.file.entity.blocks.len(), 0);
+
+    let link_body = format!("Capital world: [[{stub_id}]]");
+    let sector_doc = core
+        .create_entity(&CreateEntityRequest {
+            directive: "document".to_string(),
+            title: "Sector Overview".to_string(),
+            relative_path: Some("Sector Overview.nom".to_string()),
+            fields: vec![bare_field("doc_spec", "0.1.0")],
+            blocks: vec![make_block(
+                "text",
+                "txt001",
+                vec![BlockMember::Field(quoted_field("body", &link_body))],
+            )],
+        })
+        .expect("create referencing sector document");
+    let sector_id = sector_doc.file.entity.id.clone();
+
+    // 4. Hydrate stub with template blocks + template provenance, then move into default_folder.
+    let mut hydrated_file = stub.file.clone();
+    hydrated_file
+        .entity
+        .fields
+        .push(bare_field("template", &template_detail.file.entity.id));
+    hydrated_file.entity.blocks.push(make_block(
+        "properties",
+        "b1pRp1",
+        vec![
+            BlockMember::Field(quoted_field("type", "Planet")),
+            BlockMember::Field(quoted_field("name", "Alkara Prime")),
+        ],
+    ));
+    let saved_stub = core
+        .save_entity(&hydrated_file, &stub.revision)
+        .expect("save hydrated stub blocks");
+    let moved_stub = core
+        .move_entity(
+            &stub_id,
+            "planets/Alkara Prime.nom",
+            Some(&saved_stub.revision),
+        )
+        .expect("move hydrated stub into default_folder");
+
+    assert_eq!(moved_stub.file.entity.id, stub_id);
+    assert_eq!(moved_stub.relative_path, "planets/Alkara Prime.nom");
+    assert_eq!(moved_stub.file.entity.blocks.len(), 1);
+    assert!(
+        moved_stub
+            .backlinks
+            .iter()
+            .any(|link| link.source_entity_id == sector_id),
+        "incoming backlink from Sector Overview must survive stub hydration and move"
+    );
+
+    // 5. Full SQLite rebuild parity preserves ID, path, template provenance, and backlinks.
+    let _ = core.rebuild_index().expect("rebuild SQLite index");
+    let reloaded_stub = core
+        .get_entity(&stub_id)
+        .expect("reload stub after rebuild");
+    assert_eq!(reloaded_stub.relative_path, "planets/Alkara Prime.nom");
+    assert_eq!(reloaded_stub.file.entity.blocks.len(), 1);
+    assert!(
+        reloaded_stub
+            .backlinks
+            .iter()
+            .any(|link| link.source_entity_id == sector_id),
+        "backlinks must match after full SQLite index rebuild"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

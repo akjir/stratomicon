@@ -18,7 +18,6 @@ import {
     mountNewlyCreatedEntity,
 } from "./explorer_tree_controller.js";
 import {
-    applyTemplateToEntityFile,
     buildTemplateFromEntity,
     instantiateTemplateWithMeta,
     resolveTemplateDefaults,
@@ -26,11 +25,13 @@ import {
     validateTemplateTitlePattern,
 } from "./nom_ast_helpers.js";
 import { buildTextButton } from "./panel_dom.js";
+import { executeApplyTemplateToActiveEntity } from "./template_apply_flow.js";
 import {
     allocateUniqueTemplateTitle,
     collectTemplates,
     createTemplatePickerController,
     findExistingEntityAtPath,
+    resolveTemplateMovePlan,
 } from "./template_picker_shared.js";
 import {
     focusAndPlaceCaret,
@@ -103,9 +104,13 @@ export async function createFromTemplateWithDialog(runtime, controllers, templat
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID.
+ * @param {{
+ *   initialTemplateDetail?: EntityDetail | null,
+ *   initialTemplateId?: string | null,
+ * }} [options] Optional initial template selection.
  * @returns {Promise<void>}
  */
-export async function openApplyTemplateDialog(runtime, controllers, paneId) {
+export async function openApplyTemplateDialog(runtime, controllers, paneId, options = {}) {
     const { documentObject, shell, state, transport } = runtime;
     const pane = runtime.getPane(paneId);
     if (pane === null || pane.activeDetail === null) {
@@ -124,6 +129,16 @@ export async function openApplyTemplateDialog(runtime, controllers, paneId) {
         );
         return;
     }
+    if (pane.externalChangeConflict !== null) {
+        controllers.save.setNotice(
+            "Resolve the external file conflict before applying a template.",
+            "info"
+        );
+        return;
+    }
+    if (pane.isApplyingTemplate) {
+        return;
+    }
     if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
         return;
     }
@@ -133,6 +148,7 @@ export async function openApplyTemplateDialog(runtime, controllers, paneId) {
 
     const compatibleTemplates = collectTemplates(state.allEntities, {
         compatibleDirective: activeDirective,
+        preferredFolder: parentFolderPath(pane.activeDetail.relativePath),
     });
     if (compatibleTemplates.length === 0) {
         controllers.save.setNotice(
@@ -165,6 +181,8 @@ export async function openApplyTemplateDialog(runtime, controllers, paneId) {
                 controllers,
                 dialogBody,
                 documentObject,
+                initialTemplateDetail: options.initialTemplateDetail ?? null,
+                initialTemplateId: options.initialTemplateId ?? null,
                 pane,
                 runtime,
                 targetEntityId,
@@ -383,6 +401,8 @@ function buildDialogTextField(documentObject, config) {
  *   controllers: AppBaseControllers,
  *   dialogBody: HTMLElement,
  *   documentObject: Document,
+ *   initialTemplateDetail: EntityDetail | null,
+ *   initialTemplateId: string | null,
  *   pane: AppBasePaneRuntime,
  *   runtime: AppBaseRuntime,
  *   targetEntityId: string,
@@ -398,6 +418,8 @@ function mountApplyTemplateModalBody(params) {
         controllers,
         dialogBody,
         documentObject,
+        initialTemplateDetail,
+        initialTemplateId,
         pane,
         runtime,
         targetEntityId,
@@ -405,8 +427,12 @@ function mountApplyTemplateModalBody(params) {
     } = params;
 
     let disposed = false;
+    const applyNow = new Date();
+    const isEmptyTarget = (pane.activeDetail?.file.entity.blocks?.length ?? 0) === 0;
     /** @type {"append" | "prepend" | "replace"} */
     let selectedMode = "append";
+    let userToggledMove = false;
+    let preferredMoveChecked = true;
     /** @type {Map<string, string>} */
     const promptValues = new Map();
 
@@ -424,13 +450,86 @@ function mountApplyTemplateModalBody(params) {
         "submit",
         "apply-template-submit"
     );
+
+    const moveRow = documentObject.createElement("div");
+    moveRow.className = "template-dialog-move-row";
+    moveRow.hidden = true;
+    const moveLabel = documentObject.createElement("label");
+    moveLabel.className = "template-dialog-checkbox";
+    const moveCheckbox = documentObject.createElement("input");
+    moveCheckbox.type = "checkbox";
+    moveCheckbox.id = "apply-template-move-checkbox";
+    moveCheckbox.checked = true;
+    const moveText = documentObject.createElement("span");
+    moveText.textContent = "Move to default folder";
+    moveLabel.append(moveCheckbox, moveText);
+    const moveNote = documentObject.createElement("p");
+    moveNote.className = "muted-note template-dialog-move-note";
+    moveNote.hidden = true;
+    moveRow.append(moveLabel, moveNote);
+
+    const expandLabel = documentObject.createElement("label");
+    expandLabel.className = "template-dialog-checkbox";
+    const expandCheckbox = documentObject.createElement("input");
+    expandCheckbox.type = "checkbox";
+    expandCheckbox.id = "apply-template-expand-checkbox";
+    expandCheckbox.checked = true;
+    const expandText = documentObject.createElement("span");
+    expandText.textContent = "Expand placeholders ({{title}}, {{date}}, prompts)";
+    expandLabel.append(expandCheckbox, expandText);
+
+    const syncMoveOption = (detail) => {
+        if (detail === null || pane.activeDetail === null) {
+            moveRow.hidden = true;
+            return;
+        }
+        const movePlan = resolveTemplateMovePlan(pane.activeDetail, detail, runtime.state, {
+            expandPlaceholders: Boolean(expandCheckbox.checked),
+            now: applyNow,
+            promptValues,
+        });
+        if (!movePlan.needsMove) {
+            moveRow.hidden = true;
+            return;
+        }
+        moveRow.hidden = false;
+        moveText.textContent = `Move to ${movePlan.destinationFolder}/`;
+        if (movePlan.collisionPath !== null) {
+            moveCheckbox.checked = false;
+            moveCheckbox.disabled = true;
+            moveNote.textContent = `Cannot move: ${movePlan.collisionPath} already exists. Blocks will be applied in place.`;
+            moveNote.hidden = false;
+            return;
+        }
+        if (movePlan.pathTooLong) {
+            moveCheckbox.checked = false;
+            moveCheckbox.disabled = true;
+            moveNote.textContent =
+                "Cannot move: destination path exceeds the 1024-byte limit. Blocks will be applied in place.";
+            moveNote.hidden = false;
+            return;
+        }
+        moveCheckbox.disabled = false;
+        moveCheckbox.checked = userToggledMove ? preferredMoveChecked : true;
+        moveNote.hidden = true;
+    };
+
     const picker = createTemplatePickerController({
         capturedGeneration,
         documentObject,
         errorBanner,
         form,
+        includeTitlePatternPrompts: false,
+        initialTemplateDetail,
+        initialTemplateId,
         isDisposed: () => disposed,
         listAriaLabel: "Compatible templates",
+        onDetailReady: (detail) => syncMoveOption(detail),
+        onPromptChange: () => syncMoveOption(picker.getSelectedDetail()),
+        onSelectionChanged: () => {
+            userToggledMove = false;
+            preferredMoveChecked = true;
+        },
         promptValues,
         runtime,
         submitButton,
@@ -440,6 +539,7 @@ function mountApplyTemplateModalBody(params) {
 
     const modeSection = documentObject.createElement("div");
     modeSection.className = "template-dialog-mode-section";
+    modeSection.hidden = isEmptyTarget;
     const modeHeading = documentObject.createElement("div");
     modeHeading.className = "template-dialog-section-label";
     modeHeading.textContent = "Insertion mode";
@@ -486,7 +586,15 @@ function mountApplyTemplateModalBody(params) {
     const mergeTagsText = documentObject.createElement("span");
     mergeTagsText.textContent = "Merge template tags";
     mergeTagsLabel.append(mergeTagsCheckbox, mergeTagsText);
-    form.append(mergeTagsLabel, errorBanner);
+    form.append(moveRow, expandLabel, mergeTagsLabel, errorBanner);
+
+    moveCheckbox.addEventListener("change", () => {
+        userToggledMove = true;
+        preferredMoveChecked = Boolean(moveCheckbox.checked);
+    });
+    expandCheckbox.addEventListener("change", () => {
+        syncMoveOption(picker.getSelectedDetail());
+    });
 
     const actions = documentObject.createElement("div");
     actions.className = "inline-group template-dialog-actions";
@@ -501,102 +609,47 @@ function mountApplyTemplateModalBody(params) {
     actions.append(submitButton, cancelButton);
     form.appendChild(actions);
 
-    const isApplyStillValid = () =>
-        !disposed &&
-        !runtime.disposed &&
-        runtime.state.vaultGeneration === capturedGeneration &&
-        !pane.rawMode &&
-        pane.activeDetail?.file.entity.id === targetEntityId;
-
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
         const selectedDetail = picker.getSelectedDetail();
-        if (!isApplyStillValid() || selectedDetail === null || pane.activeDetail === null) {
+        if (
+            disposed ||
+            runtime.disposed ||
+            runtime.state.vaultGeneration !== capturedGeneration ||
+            selectedDetail === null ||
+            pane.activeDetail?.file.entity.id !== targetEntityId
+        ) {
             return;
         }
         errorBanner.hidden = true;
         submitButton.disabled = true;
-        /** @type {string | null} */
-        let changeGroupId = null;
-        try {
-            const applied = applyTemplateToEntityFile(
-                pane.activeDetail,
-                selectedDetail,
-                runtime.state.activeSchema,
-                {
-                    mergeTags: Boolean(mergeTagsCheckbox.checked),
-                    mode: selectedMode,
-                    promptValues,
-                }
-            );
-            const templateLabel = selectedDetail.title || selectedDetail.file.entity.id;
-            if (
-                typeof transport.beginChangeGroup === "function" &&
-                typeof transport.finishChangeGroup === "function"
-            ) {
-                try {
-                    const group = await transport.beginChangeGroup({
-                        origin: "user",
-                        plannedCount: 1,
-                        title: `Apply template "${templateLabel}"`,
-                    });
-                    changeGroupId = group?.changeGroupId ?? null;
-                } catch {
-                    changeGroupId = null;
-                }
+        const result = await executeApplyTemplateToActiveEntity(
+            runtime,
+            controllers,
+            pane,
+            selectedDetail,
+            {
+                capturedGeneration,
+                expandPlaceholders: Boolean(expandCheckbox.checked),
+                isAborted: () => disposed,
+                mergeTags: Boolean(mergeTagsCheckbox.checked),
+                mode: isEmptyTarget ? "append" : selectedMode,
+                moveToDefaultFolder:
+                    !moveRow.hidden && !moveCheckbox.disabled && Boolean(moveCheckbox.checked),
+                now: applyNow,
+                promptValues,
             }
-            if (!isApplyStillValid()) {
-                if (changeGroupId !== null) {
-                    await transport.cancelChangeGroup?.(changeGroupId, "aborted").catch(() => {});
-                }
-                return;
-            }
-            const saved = await controllers.save.saveStructuredEntity(
-                applied.file,
-                `Applied template "${templateLabel}".`,
-                null,
-                pane.paneId,
-                { changeGroupId }
-            );
-            if (changeGroupId !== null) {
-                try {
-                    if (saved) {
-                        await transport.finishChangeGroup?.(changeGroupId);
-                    } else {
-                        await transport.cancelChangeGroup?.(changeGroupId, "save_failed");
-                    }
-                } catch {
-                    // Best-effort change group finalization.
-                }
-            }
-            if (!saved) {
-                if (!disposed) {
-                    submitButton.disabled = false;
-                }
-                return;
-            }
+        );
+        if (result.saved) {
             closeActiveTemplateDialog(runtime);
-            if (!runtime.disposed && runtime.state.vaultGeneration === capturedGeneration) {
-                if (!pane.editMode) {
-                    await controllers.navigation.setEditMode(true, pane.paneId);
-                }
-                const focusBlockId = applied.cursorBlockId ?? applied.firstInsertedBlockId;
-                if (focusBlockId !== null) {
-                    await controllers.inline.startInlineEdit(
-                        { blockId: focusBlockId, focusHint: null, kind: "block" },
-                        pane.paneId
-                    );
-                }
-            }
-        } catch (error) {
-            if (changeGroupId !== null) {
-                await transport.cancelChangeGroup?.(changeGroupId, "apply_failed").catch(() => {});
-            }
-            if (!disposed) {
-                errorBanner.textContent = formatErrorMessage(error);
+            return;
+        }
+        if (!disposed) {
+            if (result.errorMessage) {
+                errorBanner.textContent = result.errorMessage;
                 errorBanner.hidden = false;
-                submitButton.disabled = false;
             }
+            submitButton.disabled = false;
         }
     });
 
@@ -763,6 +816,7 @@ function mountNewFromTemplateModalBody(params) {
         documentObject,
         errorBanner,
         form,
+        includeTitlePatternPrompts: false,
         initialTemplateDetail,
         initialTemplateId,
         isDisposed: () => disposed,

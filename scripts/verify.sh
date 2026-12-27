@@ -660,6 +660,7 @@ tests_for_core_plugin() {
                 tests/frontend/app_entity_aliases.test.mjs \
                 tests/frontend/app_inline_editing.test.mjs \
                 tests/frontend/app_occ_revisions.test.mjs \
+                tests/frontend/app_stub_templates.test.mjs \
                 tests/frontend/app_workspace_blocks.test.mjs \
                 tests/frontend/app_workspace_navigation.test.mjs \
                 tests/frontend/block_drag.test.mjs \

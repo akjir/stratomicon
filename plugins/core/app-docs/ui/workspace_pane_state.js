@@ -78,6 +78,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         },
         inlineOriginFile: null,
         inlineTarget: null,
+        isApplyingTemplate: false,
         isCommittingInline: false,
         isPreservingDisplayScroll: false,
         isPrimaryDom: false,
@@ -196,6 +197,7 @@ export function resetPaneRuntimeState(pane) {
     pane.inlineAutoSaved = false;
     pane.inlineOriginFile = null;
     pane.inlineTarget = null;
+    pane.isApplyingTemplate = false;
     pane.isCommittingInline = false;
     pane.isPreservingDisplayScroll = false;
     pane.lastSavedRawSource = "";

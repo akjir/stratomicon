@@ -19,6 +19,7 @@ import {
 } from "./nom_ast_queries.js";
 import {
     allocateBase62BlockId,
+    findBlockRule,
     findEntityRule,
     scaffoldEntityRequest,
     scaffoldFieldsFromRules,
@@ -62,21 +63,25 @@ export {
 /**
  * Applies a compatible `templateDetail` onto an existing `.nom` entity (`append`, `prepend`, or
  * `replace`), allocating fresh Base62 block and sub-block IDs disjoint from live blocks and active
- * tombstones, expanding placeholders, optionally merging starter tags, and preserving identity,
- * aliases, and unrecognized fields (`STRAT-DOC-008`, `NOM-SYNC-008`, `NOM-EXT-001`).
+ * tombstones, optionally expanding placeholders (skipping `code` blocks), optionally merging
+ * starter tags, and preserving identity, aliases, and unrecognized fields (`STRAT-DOC-008`,
+ * `NOM-SYNC-008`, `NOM-EXT-001`).
  * @param {EntityDetail} targetDetail Loaded existing target entity detail.
  * @param {EntityDetail} templateDetail Loaded source template entity detail.
  * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.
  * @param {{
+ *   expandPlaceholders?: boolean,
  *   mergeTags?: boolean,
  *   mode?: "append" | "prepend" | "replace",
  *   now?: Date,
  *   promptValues?: Map<string, string> | Record<string, string> | null,
+ *   targetRelativePath?: string | null,
  * }} [options] Application options.
  * @returns {{
  *   addedBlockCount: number,
  *   cursorBlockId: string | null,
  *   file: NomFile,
+ *   firstEditableBlockId: string | null,
  *   firstInsertedBlockId: string | null,
  * }}
  */
@@ -96,21 +101,27 @@ export function applyTemplateToEntityFile(targetDetail, templateDetail, schema, 
     const mode =
         options.mode === "prepend" || options.mode === "replace" ? options.mode : "append";
     const mergeTags = options.mergeTags !== false;
+    const expandPlaceholders = options.expandPlaceholders !== false;
+    const effectiveRelativePath =
+        typeof options.targetRelativePath === "string" && options.targetRelativePath.length > 0
+            ? options.targetRelativePath
+            : (targetDetail.relativePath ?? null);
     const nextFile = cloneNomAst(targetDetail.file);
     const usedIds = collectUsedBlockIds(nextFile);
     const expansionContext = buildExpansionContext(
         templateDetail,
         targetDetail.title ||
-            extractStemFromRelativePath(targetDetail.relativePath) ||
+            extractStemFromRelativePath(effectiveRelativePath) ||
             targetEntity.id,
-        targetDetail.relativePath ?? null,
+        effectiveRelativePath,
         options
     );
 
     const { blocks: clonedBlocks, cursorBlockId } = cloneAndExpandTemplateBlocks(
         templateEntity.blocks ?? [],
         usedIds,
-        expansionContext
+        expansionContext,
+        expandPlaceholders
     );
 
     const existingBlocks = Array.isArray(nextFile.entity.blocks) ? nextFile.entity.blocks : [];
@@ -138,13 +149,13 @@ export function applyTemplateToEntityFile(targetDetail, templateDetail, schema, 
     nextFile.entity.blocks = combinedBlocks;
 
     if (mergeTags) {
-        const expandedTags = expandTemplateTags(
-            getEntityTags(templateEntity.fields),
-            expansionContext
-        );
-        if (expandedTags.length > 0) {
+        const rawTemplateTags = getEntityTags(templateEntity.fields);
+        const incomingTags = expandPlaceholders
+            ? expandTemplateTags(rawTemplateTags, expansionContext)
+            : sanitizeRawTemplateTags(rawTemplateTags);
+        if (incomingTags.length > 0) {
             const existingTags = getEntityTags(nextFile.entity.fields);
-            const mergedTags = mergeOrderedTags(existingTags, expandedTags);
+            const mergedTags = mergeOrderedTags(existingTags, incomingTags);
             setEntityTags(nextFile.entity, mergedTags);
         }
     }
@@ -160,6 +171,7 @@ export function applyTemplateToEntityFile(targetDetail, templateDetail, schema, 
         addedBlockCount: clonedBlocks.length,
         cursorBlockId,
         file: nextFile,
+        firstEditableBlockId: findFirstEditableBlockId(clonedBlocks, targetEntity.directive, schema),
         firstInsertedBlockId: clonedBlocks[0]?.id ?? null,
     };
 }
@@ -249,16 +261,18 @@ export function buildTemplateFromEntity(sourceDetail, schema, options) {
 
 /**
  * Extracts unique `{{prompt:<label>[|<default>]}}` variables from a template in deterministic
- * declaration order (`default_folder`, `title_pattern`, `tags`, blocks/sub-blocks), skipping
- * escaped `\{{...}}` tokens and verbatim `code.body` payloads (`STRAT-DOC-005`).
+ * declaration order (`default_folder`, optional `title_pattern`, `tags`, blocks/sub-blocks),
+ * skipping escaped `\{{...}}` tokens and entire verbatim `code` blocks (`STRAT-DOC-005`).
  * @param {EntityDetail | NomEntity | null | undefined} templateSource Loaded template detail or entity.
+ * @param {{ includeTitlePattern?: boolean }} [options] Optional scan scope overrides.
  * @returns {Array<TemplatePromptVariable>}
  */
-export function extractTemplatePrompts(templateSource) {
+export function extractTemplatePrompts(templateSource, options = {}) {
     const templateEntity = resolveTemplateEntityNode(templateSource);
     if (templateEntity === null) {
         return [];
     }
+    const includeTitlePattern = options.includeTitlePattern !== false;
     /** @type {Map<string, TemplatePromptVariable>} */
     const collected = new Map();
 
@@ -266,9 +280,11 @@ export function extractTemplatePrompts(templateSource) {
     if (defaultFolder.length > 0) {
         scanPromptsInString(defaultFolder, collected);
     }
-    const titlePattern = getDirectFieldString(templateEntity.fields, "title_pattern", "");
-    if (titlePattern.length > 0) {
-        scanPromptsInString(titlePattern, collected);
+    if (includeTitlePattern) {
+        const titlePattern = getDirectFieldString(templateEntity.fields, "title_pattern", "");
+        if (titlePattern.length > 0) {
+            scanPromptsInString(titlePattern, collected);
+        }
     }
     for (const tag of getEntityTags(templateEntity.fields)) {
         scanPromptsInString(tag, collected);
@@ -479,13 +495,14 @@ function clearCoreBlockContentForTemplate(block) {
 
 /**
  * Clones every Top-Level Block in `sourceBlocks`, allocating fresh Base62 IDs across top-level and
- * nested sub-blocks disjoint from `usedIds` and expanding placeholders across non-code strings.
+ * nested sub-blocks disjoint from `usedIds` and optionally expanding placeholders across non-code blocks.
  * @param {Array<NomBlock>} sourceBlocks Source template blocks.
  * @param {Set<string>} usedIds Mutable set of reserved block IDs.
  * @param {TemplateExpansionContext} context Expansion context.
+ * @param {boolean} [expandPlaceholders] Whether to expand `{{...}}` tokens (default `true`).
  * @returns {{ blocks: Array<NomBlock>, cursorBlockId: string | null }}
  */
-function cloneAndExpandTemplateBlocks(sourceBlocks, usedIds, context) {
+function cloneAndExpandTemplateBlocks(sourceBlocks, usedIds, context, expandPlaceholders = true) {
     /** @type {Array<NomBlock>} */
     const blocks = [];
     /** @type {string | null} */
@@ -494,13 +511,36 @@ function cloneAndExpandTemplateBlocks(sourceBlocks, usedIds, context) {
     for (const sourceBlock of sourceBlocks) {
         const cloned = cloneNomAst(sourceBlock);
         reassignBlockTreeIds(cloned, usedIds, 0);
-        const blockHadCursor = expandPlaceholdersInBlock(cloned, 0, context);
-        if (blockHadCursor && cursorBlockId === null) {
-            cursorBlockId = cloned.id;
+        if (expandPlaceholders) {
+            const blockHadCursor = expandPlaceholdersInBlock(cloned, 0, context);
+            if (blockHadCursor && cursorBlockId === null) {
+                cursorBlockId = cloned.id;
+            }
         }
         blocks.push(cloned);
     }
     return { blocks, cursorBlockId };
+}
+
+/**
+ * Finds the first block ID in `blocks` that supports visual inline editing (skipping zero-field
+ * `divider` blocks and blocks without a compiled `BlockRule` in `schema`).
+ * @param {Array<NomBlock>} blocks Cloned template blocks.
+ * @param {string} targetDirective Target entity directive.
+ * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.
+ * @returns {string | null}
+ */
+function findFirstEditableBlockId(blocks, targetDirective, schema) {
+    for (const block of blocks) {
+        if (!block || typeof block.id !== "string" || block.directive === "divider") {
+            continue;
+        }
+        if (schema && findBlockRule(schema, targetDirective, block.directive) === null) {
+            continue;
+        }
+        return block.id;
+    }
+    return null;
 }
 
 /**
@@ -522,24 +562,25 @@ function entitySupportsTemplateProvenance(targetDirective, targetRule) {
 
 /**
  * Recursively expands placeholders across `QuotedString` field arguments in `block`, skipping
- * verbatim `code.body` payloads (`STRAT-DOC-005`).
+ * entire verbatim `code` blocks (`STRAT-DOC-005`).
  * @param {NomBlock} block Mutable block AST node.
  * @param {number} depth Current nesting depth.
  * @param {TemplateExpansionContext} context Expansion context.
  * @returns {boolean} True when `{{cursor}}` was found in this block or a descendant.
  */
 function expandPlaceholdersInBlock(block, depth, context) {
-    if (!block || !Array.isArray(block.children) || depth > MAX_NESTED_BLOCK_DEPTH) {
+    if (
+        !block ||
+        !Array.isArray(block.children) ||
+        depth > MAX_NESTED_BLOCK_DEPTH ||
+        block.directive === "code"
+    ) {
         return false;
     }
-    const isCodeBlock = block.directive === "code";
     let foundCursor = false;
 
     for (const member of block.children) {
         if (member?.kind === "field") {
-            if (isCodeBlock && member.name === "body") {
-                continue;
-            }
             for (const token of member.arguments ?? []) {
                 if (token?.kind !== "quoted" || typeof token.value !== "string") {
                     continue;
@@ -565,6 +606,29 @@ function expandPlaceholdersInBlock(block, depth, context) {
         }
     }
     return foundCursor;
+}
+
+/**
+ * Sanitizes and bounds starter template tags without expanding `{{...}}` placeholders.
+ * @param {Array<string>} rawTags Template starter tags.
+ * @returns {Array<string>}
+ */
+function sanitizeRawTemplateTags(rawTags) {
+    /** @type {Array<string>} */
+    const result = [];
+    const seen = new Set();
+    for (const rawTag of rawTags) {
+        if (result.length >= MAX_TAG_COUNT) {
+            break;
+        }
+        const cleaned = sanitizeExpandedSingleLine(String(rawTag ?? "")).trim();
+        if (cleaned.length === 0 || countUnicodeScalars(cleaned) > MAX_TAG_SCALARS || seen.has(cleaned)) {
+            continue;
+        }
+        seen.add(cleaned);
+        result.push(cleaned);
+    }
+    return result;
 }
 
 /**
@@ -712,7 +776,7 @@ function resolveTemplateTargetDirective(templateEntity) {
 }
 
 /**
- * Recursively collects `{{prompt:...}}` variables from one block and its sub-blocks (skipping `code.body`).
+ * Recursively collects `{{prompt:...}}` variables from one block and its sub-blocks (skipping entire `code` blocks).
  * @param {NomBlock} block Block AST node.
  * @param {number} depth Current nesting depth.
  * @param {Map<string, TemplatePromptVariable>} collected Deduplicated prompt map.
@@ -722,19 +786,16 @@ function scanPromptsInBlock(block, depth, collected) {
         !block ||
         !Array.isArray(block.children) ||
         depth > MAX_NESTED_BLOCK_DEPTH ||
-        collected.size >= MAX_TEMPLATE_PROMPTS
+        collected.size >= MAX_TEMPLATE_PROMPTS ||
+        block.directive === "code"
     ) {
         return;
     }
-    const isCodeBlock = block.directive === "code";
     for (const member of block.children) {
         if (collected.size >= MAX_TEMPLATE_PROMPTS) {
             break;
         }
         if (member?.kind === "field") {
-            if (isCodeBlock && member.name === "body") {
-                continue;
-            }
             for (const token of member.arguments ?? []) {
                 if (token?.kind === "quoted" && typeof token.value === "string") {
                     scanPromptsInString(token.value, collected);

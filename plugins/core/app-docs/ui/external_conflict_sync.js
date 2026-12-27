@@ -402,6 +402,9 @@ export function showExternalChangeBanner(runtime, paneId, message, conflictInfo)
     viewport.externalChangeMessage.textContent = message;
     viewport.externalChangeReloadButton.hidden = Boolean(conflictInfo?.deleted);
     viewport.externalChangeBanner.hidden = false;
+    if (viewport.stubTemplateBar) {
+        viewport.stubTemplateBar.hidden = true;
+    }
 }
 
 /**
@@ -483,6 +486,7 @@ function clearPaneExternalConflictBanner(runtime, controllers, pane) {
     if (pane.viewport?.externalChangeBanner) {
         pane.viewport.externalChangeBanner.hidden = true;
     }
+    controllers?.renderer?.syncStubTemplateBar?.(pane.paneId);
 }
 
 /**

@@ -364,20 +364,25 @@ export function buildWorkspaceMenuItems(context) {
     if (hasNomFile) {
         const rawLocked = isRawModeLocked(pane);
         items.push({ type: "separator" });
-        if (pane.activeDetail !== null && pane.editMode && !pane.rawMode) {
+        if (pane.activeDetail !== null && !pane.rawMode) {
             const activeEntity = pane.draftFile?.entity ?? pane.activeDetail.file.entity;
-            const quickAddDirective = resolveQuickAddBlockDirective(
-                context.state.activeSchema,
-                activeEntity
-            );
-            if (quickAddDirective !== null) {
-                items.push({
-                    label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()}`,
-                    onSelect: () => actions.addBlock(quickAddDirective, null, paneId),
-                });
+            if (pane.editMode) {
+                const quickAddDirective = resolveQuickAddBlockDirective(
+                    context.state.activeSchema,
+                    activeEntity
+                );
+                if (quickAddDirective !== null) {
+                    items.push({
+                        label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()}`,
+                        onSelect: () => actions.addBlock(quickAddDirective, null, paneId),
+                    });
+                }
             }
+            const isEmptyNonTemplate =
+                activeEntity.directive !== "template" && (activeEntity.blocks?.length ?? 0) === 0;
             if (
                 activeEntity.directive !== "template" &&
+                (pane.editMode || isEmptyNonTemplate) &&
                 typeof actions.applyTemplate === "function"
             ) {
                 items.push({

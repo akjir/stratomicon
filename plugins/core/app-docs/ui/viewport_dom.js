@@ -111,10 +111,11 @@ export function buildMoveFileForm(documentObject, elementId) {
 }
 
 /**
- * Builds the structured Display/Edit `.nom` entity pane (header, validation banner, block stack, add bar).
+ * Builds the structured Display/Edit `.nom` entity pane (header, validation banner, block stack,
+ * empty-stub template bar, and add block bar).
  * @param {Document} documentObject DOM document factory.
  * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
- * @returns {{ addBlockBar: HTMLDivElement, addBlockButtons: HTMLDivElement, displayBlocks: HTMLDivElement, displayHeaderMetaSlot: HTMLDivElement, displayPane: HTMLDivElement, displayTitleSlot: HTMLDivElement, displayValidationBanner: HTMLDivElement, emptyDocApplyTemplateButton: HTMLButtonElement }}
+ * @returns {{ addBlockBar: HTMLDivElement, addBlockButtons: HTMLDivElement, displayBlocks: HTMLDivElement, displayHeaderMetaSlot: HTMLDivElement, displayPane: HTMLDivElement, displayTitleSlot: HTMLDivElement, displayValidationBanner: HTMLDivElement, emptyDocApplyTemplateButton: HTMLButtonElement, stubTemplateBar: HTMLDivElement, stubTemplateLabel: HTMLSpanElement, stubTemplatePicks: HTMLDivElement }}
  */
 export function buildViewportDisplayPane(documentObject, elementId) {
     const displayPane = documentObject.createElement("div");
@@ -144,6 +145,34 @@ export function buildViewportDisplayPane(documentObject, elementId) {
     displayBlocks.id = elementId("display-blocks");
     displayPane.appendChild(displayBlocks);
 
+    const stubTemplateBar = documentObject.createElement("div");
+    stubTemplateBar.className = "stub-template-bar";
+    stubTemplateBar.id = elementId("stub-template-bar");
+    stubTemplateBar.setAttribute("role", "region");
+    stubTemplateBar.setAttribute("aria-label", "Apply template");
+    stubTemplateBar.hidden = true;
+
+    const stubTemplateLabel = documentObject.createElement("span");
+    stubTemplateLabel.className = "stub-template-bar-label muted-note";
+    stubTemplateLabel.textContent = "Start from a template:";
+    stubTemplateBar.appendChild(stubTemplateLabel);
+
+    const stubTemplatePicks = documentObject.createElement("div");
+    stubTemplatePicks.className = "inline-group stub-template-bar-picks";
+    stubTemplatePicks.id = elementId("stub-template-picks");
+    stubTemplateBar.appendChild(stubTemplatePicks);
+
+    const emptyDocApplyTemplateButton = buildTextButton(
+        documentObject,
+        "Apply template...",
+        "btn btn-subtle btn-xs stub-template-more-btn",
+        "button",
+        elementId("empty-doc-apply-template-button")
+    );
+    emptyDocApplyTemplateButton.hidden = true;
+    stubTemplateBar.appendChild(emptyDocApplyTemplateButton);
+    displayPane.appendChild(stubTemplateBar);
+
     const addBlockBar = documentObject.createElement("div");
     addBlockBar.className = "add-block-bar add-block-bar-quiet";
     addBlockBar.id = elementId("display-add-block-bar");
@@ -155,15 +184,6 @@ export function buildViewportDisplayPane(documentObject, elementId) {
     const addBlockButtons = documentObject.createElement("div");
     addBlockButtons.className = "inline-group add-block-buttons";
     addBlockBar.appendChild(addBlockButtons);
-    const emptyDocApplyTemplateButton = buildTextButton(
-        documentObject,
-        "Apply template...",
-        "btn btn-subtle btn-xs add-block-template-btn",
-        "button",
-        elementId("empty-doc-apply-template-button")
-    );
-    emptyDocApplyTemplateButton.hidden = true;
-    addBlockBar.appendChild(emptyDocApplyTemplateButton);
     displayPane.appendChild(addBlockBar);
 
     return {
@@ -175,6 +195,9 @@ export function buildViewportDisplayPane(documentObject, elementId) {
         displayTitleSlot,
         displayValidationBanner,
         emptyDocApplyTemplateButton,
+        stubTemplateBar,
+        stubTemplateLabel,
+        stubTemplatePicks,
     };
 }
 

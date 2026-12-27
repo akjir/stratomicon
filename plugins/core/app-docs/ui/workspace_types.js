@@ -168,6 +168,7 @@
  *   },
  *   inlineOriginFile: NomFile | null,
  *   inlineTarget: AppBaseInlineTarget | null,
+ *   isApplyingTemplate?: boolean,
  *   isCommittingInline: boolean,
  *   isPreservingDisplayScroll?: boolean,
  *   isPrimaryDom: boolean,
@@ -421,6 +422,7 @@
 /**
  * @typedef {{
  *   applySearchAndFilter: (paneId?: string) => Promise<void>,
+ *   applyTemplateQuickById?: (templateId: string, paneId?: string) => Promise<void>,
  *   cancelInlineFileRename: () => void,
  *   cancelInlineFolderRename: () => void,
  *   closeQuickSwitcher: () => void,
@@ -442,7 +444,7 @@
  *   moveFileToFolder: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean>,
  *   moveFolderToFolder?: (sourceFolderPath: string, targetParentFolderPath: string) => Promise<boolean>,
  *   moveVaultFileToPath: (oldRelativePath: string, newRelativePath: string, options?: { actionVerb?: string }) => Promise<boolean>,
- *   openApplyTemplateDialog?: (paneId?: string) => Promise<void>,
+ *   openApplyTemplateDialog?: (paneId?: string, options?: { initialTemplateDetail?: EntityDetail | null, initialTemplateId?: string | null }) => Promise<void>,
  *   openCreateDrawer: (preset?: string, folderPrefix?: string, paneId?: string) => void,
  *   openFolderDrawer: (folderPrefix?: string, paneId?: string) => void,
  *   openNewFromTemplateDialog?: (options?: { folderPrefix?: string, initialTemplateDetail?: EntityDetail | null, initialTemplateId?: string | null, initialTitle?: string, lockedTemplate?: boolean, paneId?: string }) => Promise<void>,
@@ -539,6 +541,7 @@
  *   renderActiveVaultFilePane: (paneId?: string) => void,
  *   renderActiveWorkspace: (paneId?: string, optionsObject?: { focusInlineTarget?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
  *   syncEntityChrome: (paneId?: string, syncRawText?: boolean) => void,
+ *   syncStubTemplateBar?: (paneId?: string) => void,
  *   updateActiveWorkspaceTheme: (paneId: string | undefined, nextTheme: string) => void,
  * }} AppBaseRendererController
  */
