@@ -7,6 +7,7 @@ Details for Sections 4 and 5 of [SKILL.md](../SKILL.md).
 - Build multi-node subtrees in `DocumentFragment` or array passed once to `replaceChildren(...nodes)` / `append(fragment)`; prefer `classList` + CSS custom properties over repeated `.style.*`.
 - Keep hot objects monomorphic (identical property init order, `null`/defaults for optional fields); never `delete` hot properties (assign `null`/`undefined` or use `Map`).
 - Avoid short-lived allocs in tight loops, pointer/scroll/resize handlers, and `requestAnimationFrame`; hoist static `Set`/`Map`/`RegExp`; use `Uint8Array`/`Float64Array` for binary/numeric data; use `Map`/`Set` over `Array.includes()`/`find()` in loops.
+- Memoize per-`Document` DOM capability probes (such as offscreen `<canvas>` `getContext`/`toBlob` support) in a `WeakMap<Document, boolean>` rather than allocating throwaway probe elements on every item load.
 
 ## 2. Events, Lists & Disposal (`P-EVENT-PERF`, `P-LAZY-LISTS`, `P-DISPOSE-RESOURCES`)
 - Delegate dynamic-list events via ancestor listener + `event.target.closest(...)`; pass `{ passive: true }` on `scroll`/`wheel`/`touchstart`/`touchmove` when not calling `preventDefault()`.
@@ -27,6 +28,7 @@ Never sacrifice `P-VERTICAL-CLARITY` or security (`P-NO-INNER-HTML`, `P-PROTO-SA
 
 ## 5. Testing (`P-TEST-MIRROR`, `M-*`)
 - Mirror prod modules (no line caps); parallel-safe deterministic tests with injected clocks, DOM/window adapters, `AbortController`, mock transports (no `Date.now()` flakiness, external net, or shared globals). Semantic assertions + concise context messages in loops/tables.
+- In custom DOM event dispatch shims, explicitly copy non-enumerable `Event`/`CustomEvent` prototype properties (`type`, `bubbles`, `cancelable`, `detail`) when normalizing native event instances; `{ ...rawEvent }` spread silently drops prototype getters.
 - `M-EXHAUSTIVE-STATE-TESTS` & `M-FALLBACK-TESTS`: every state transition, error branch, default `switch` arm.
 - `M-EXTREME-BOUND-TESTS`: `0`, negatives, `NaN`, `Infinity`, `Number.MAX_SAFE_INTEGER`, empty strings/arrays, max payload bounds.
 - `M-XSS-PROTO-INJECT-TESTS`: `<img src=x onerror=...>`, `<svg onload=...>`, `javascript:alert(1)`, `//evil.example`, `__proto__`/`constructor`/`prototype`, ReDoS inputs inert or rejected.
