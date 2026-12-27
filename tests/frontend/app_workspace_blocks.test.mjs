@@ -620,19 +620,30 @@ test("heading building blocks render H1 to H6 borderlessly with numbering, inlin
         assert.equal(getBlockFieldBool(addedBlock, "continuous", true), true);
         assert.equal(getBlockFieldString(addedBlock, "text", ""), "Added **numbered** H3");
 
-        // 6. Verify block context menu exposes Add heading below and inserts immediately after block 0
+        // 6. Verify block context menu exposes Insert block below... and opens inline block picker after block 0
         const firstCard = displayBlocks.querySelector(".block-card");
         firstCard.dispatchEvent({ clientX: 400, clientY: 200, type: "contextmenu" });
         const menu = documentObject.body.querySelector(".context-menu");
         assert.ok(menu, "Custom context menu must exist in document body");
         const blockMenuItems = menu.querySelectorAll(".context-menu-item");
-        const addBelowItem = blockMenuItems.find((item) => item.textContent === "Add heading below");
-        assert.ok(addBelowItem, "Block context menu must include Add heading below");
-        addBelowItem.dispatchEvent({ type: "click" });
+        const insertBelowItem = blockMenuItems.find(
+            (item) => item.textContent === "Insert block below..."
+        );
+        assert.ok(insertBelowItem, "Block context menu must include Insert block below...");
+        insertBelowItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const inlinePicker = displayBlocks.querySelector(".block-insert-picker");
+        assert.ok(inlinePicker, "Insert block below... must open the inline block picker");
+        const pickHeadingOption = inlinePicker.querySelector(
+            '[data-insert-block-directive="heading"]'
+        );
+        assert.ok(pickHeadingOption, "Inline block picker must expose Heading option");
+        pickHeadingOption.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
         const insertedEditingCard = displayBlocks.querySelector(".block-card-editing");
-        assert.ok(insertedEditingCard, "Add heading below must open inserted heading inline");
+        assert.ok(insertedEditingCard, "Selecting Heading from picker must open inserted heading inline");
         const insertedInput = insertedEditingCard.querySelector('input[type="text"]');
         insertedInput.value = "Inserted";
         insertedInput.selectionStart = 0;

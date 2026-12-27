@@ -499,10 +499,15 @@ function syncSiblingViewOnSaveSucceeded(
         const siblingTarget = pane.inlineTarget;
         const siblingEditingSurvives =
             siblingTarget !== null &&
-            (siblingTarget.kind !== "block" ||
-                docState.detail.file.entity.blocks.some(
-                    (block) => block.id === siblingTarget.blockId
-                ));
+            (siblingTarget.kind === "insert_block"
+                ? typeof siblingTarget.anchorBlockId === "string" &&
+                  docState.detail.file.entity.blocks.some(
+                      (block) => block.id === siblingTarget.anchorBlockId
+                  )
+                : siblingTarget.kind !== "block" ||
+                  docState.detail.file.entity.blocks.some(
+                      (block) => block.id === siblingTarget.blockId
+                  ));
         if (isClean && !siblingEditingSurvives) {
             pane.inlineTarget = null;
             pane.draftTitle = null;

@@ -20,10 +20,13 @@ import {
     isPaneEntityStillActive,
 } from "./inline_edit_session.js";
 import {
+    allocateBase62BlockId,
     findBlockRule,
+    findBlockRulesForEntityNode,
     formatDirectiveLabel,
     getEntityAliases,
     getEntityTags,
+    scaffoldBlockFromRule,
     setEntityAliases,
     setEntityTags,
 } from "./nom_ast_helpers.js";
@@ -68,20 +71,23 @@ export async function handleDisplayAddBlock(
     }
     const originFile = cloneNomFile(pane.activeDetail.file);
     const draft = cloneNomFile(pane.activeDetail.file);
-    const blockRule = findBlockRule(
+    const blockRule = resolveBlockRuleForEntity(
         runtime.state.activeSchema,
-        draft.entity.directive,
+        draft.entity,
         blockDirective
     );
-    const newBlock = createBlockForEntity(
-        runtime.state.activeSchema,
-        draft.entity.directive,
-        blockDirective,
-        draft
-    );
+    const newBlock =
+        blockRule !== null
+            ? scaffoldBlockFromRule(blockRule, allocateBase62BlockId(draft), blockDirective)
+            : createBlockForEntity(
+                  runtime.state.activeSchema,
+                  draft.entity.directive,
+                  blockDirective,
+                  draft
+              );
     if (
         Number.isSafeInteger(insertAfterIndex) &&
-        insertAfterIndex >= 0 &&
+        insertAfterIndex >= -1 &&
         insertAfterIndex < draft.entity.blocks.length
     ) {
         draft.entity.blocks.splice(insertAfterIndex + 1, 0, newBlock);
@@ -243,6 +249,86 @@ export async function handleMutateFile(runtime, controllers, updatedFile, paneId
         null,
         pane.paneId
     );
+}
+
+/**
+ * Opens (or toggles closed) the ephemeral inline block picker anchored above or below one block
+ * in `paneId`, committing any active inline edit first.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} anchorBlockId Stable ID of the block anchoring the picker.
+ * @param {number} blockIndex Fallback zero-based block index.
+ * @param {"above" | "below"} [insertPosition] Side relative to the anchored block.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @param {{ allowToggleClose?: boolean }} [options] Toggle behavior options.
+ * @returns {Promise<void>}
+ */
+export async function handleOpenInlineBlockPicker(
+    runtime,
+    controllers,
+    anchorBlockId,
+    blockIndex,
+    insertPosition = "below",
+    paneId,
+    options = {}
+) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || pane.activeDetail === null || !pane.editMode || pane.rawMode) {
+        return;
+    }
+    clearPendingInlineBlur(runtime, pane.paneId);
+    const position = insertPosition === "above" ? "above" : "below";
+    const allowToggleClose = options.allowToggleClose !== false;
+    if (
+        allowToggleClose &&
+        pane.inlineTarget?.kind === "insert_block" &&
+        pane.inlineTarget.anchorBlockId === anchorBlockId &&
+        (pane.inlineTarget.insertPosition ?? "below") === position
+    ) {
+        pane.inlineTarget = null;
+        pane.inlineOriginFile = null;
+        pane.inlineAutoSaved = false;
+        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        return;
+    }
+
+    if (pane.inlineTarget?.kind !== "insert_block") {
+        const capturedGeneration = runtime.state.vaultGeneration;
+        const expectedEntityId = pane.activeDetail.file.entity.id;
+        if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
+            return;
+        }
+        if (
+            !isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId) ||
+            !pane.editMode ||
+            pane.rawMode
+        ) {
+            return;
+        }
+    }
+
+    const activeEntity = pane.activeDetail.file.entity;
+    const allowedRules = findBlockRulesForEntityNode(runtime.state.activeSchema, activeEntity);
+    if (allowedRules.length === 0) {
+        return;
+    }
+    const resolvedIndex = resolveAnchorBlockIndex(activeEntity.blocks, anchorBlockId, blockIndex);
+    if (resolvedIndex === -1) {
+        return;
+    }
+    if (pane.draftFile === null) {
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
+    }
+    pane.inlineOriginFile = null;
+    pane.inlineAutoSaved = false;
+    pane.highlightedBlockId = null;
+    pane.inlineTarget = {
+        anchorBlockId: activeEntity.blocks[resolvedIndex].id,
+        insertAfterIndex: resolvedIndex,
+        insertPosition: position,
+        kind: "insert_block",
+    };
+    controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
 }
 
 /**
@@ -465,6 +551,46 @@ export async function handleQuickRemoveTag(runtime, controllers, tagToRemove, pa
 }
 
 /**
+ * Confirms a block type selected from the active ephemeral inline block picker in `paneId`,
+ * resolving the live anchor index and delegating insertion to `handleDisplayAddBlock`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} blockDirective Selected block directive identifier.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @returns {Promise<void>}
+ */
+export async function handleSelectInlineBlockPicker(runtime, controllers, blockDirective, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (
+        pane === null ||
+        pane.activeDetail === null ||
+        !pane.editMode ||
+        pane.rawMode ||
+        pane.inlineTarget?.kind !== "insert_block"
+    ) {
+        return;
+    }
+    clearPendingInlineBlur(runtime, pane.paneId);
+    const pickerTarget = pane.inlineTarget;
+    const blocks = pane.activeDetail.file.entity.blocks;
+    const resolvedAnchorIndex = resolveAnchorBlockIndex(
+        blocks,
+        pickerTarget.anchorBlockId ?? null,
+        pickerTarget.insertAfterIndex ?? -1
+    );
+    const insertAfterIndex =
+        resolvedAnchorIndex === -1
+            ? null
+            : pickerTarget.insertPosition === "above"
+              ? resolvedAnchorIndex - 1
+              : resolvedAnchorIndex;
+    pane.inlineTarget = null;
+    pane.inlineOriginFile = null;
+    pane.inlineAutoSaved = false;
+    await handleDisplayAddBlock(runtime, controllers, blockDirective, insertAfterIndex, pane.paneId);
+}
+
+/**
  * Returns true when `blockRule` declares zero named/wildcard fields and closed zero sub-blocks
  * (such as `divider`), so adding the block persists immediately without an empty inline editor.
  * @param {BlockRule | null} blockRule Active compiled block rule.
@@ -478,4 +604,49 @@ function isZeroFieldClosedBlockRule(blockRule) {
         blockRule.subBlocksMode === "closed" &&
         (blockRule.subBlockRefs?.length ?? 0) === 0
     );
+}
+
+/**
+ * Resolves the live zero-based index of `anchorBlockId` inside `blocks`, falling back to `fallbackIndex`.
+ * @param {Array<NomBlock>} blocks Ordered Top-Level Blocks.
+ * @param {string | null} anchorBlockId Stable block identifier.
+ * @param {number} fallbackIndex Fallback index captured before async work.
+ * @returns {number}
+ */
+function resolveAnchorBlockIndex(blocks, anchorBlockId, fallbackIndex) {
+    if (!Array.isArray(blocks) || blocks.length === 0) {
+        return -1;
+    }
+    if (typeof anchorBlockId === "string" && anchorBlockId.length > 0) {
+        const matchedIndex = blocks.findIndex((candidate) => candidate.id === anchorBlockId);
+        if (matchedIndex !== -1) {
+            return matchedIndex;
+        }
+    }
+    if (
+        Number.isSafeInteger(fallbackIndex) &&
+        fallbackIndex >= 0 &&
+        fallbackIndex < blocks.length
+    ) {
+        return fallbackIndex;
+    }
+    return -1;
+}
+
+/**
+ * Resolves the compiled `BlockRule` for `blockDirective` inside `entity`, supporting template
+ * entities targeting another entity directive.
+ * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.
+ * @param {NomEntity} entity Active root entity AST node.
+ * @param {string} blockDirective Target block directive.
+ * @returns {BlockRule | null}
+ */
+function resolveBlockRuleForEntity(schema, entity, blockDirective) {
+    const allowedRules = findBlockRulesForEntityNode(schema, entity);
+    for (const rule of allowedRules) {
+        if (rule.directive === blockDirective) {
+            return rule;
+        }
+    }
+    return findBlockRule(schema, entity.directive, blockDirective);
 }

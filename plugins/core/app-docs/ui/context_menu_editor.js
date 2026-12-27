@@ -95,10 +95,23 @@ export function buildBlockMenuItems(blockId, context) {
         }
     );
     if (quickAddDirective !== null) {
-        items.push({
-            label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()} below`,
-            onSelect: () => actions.addBlock(quickAddDirective, blockIndex, paneId),
-        });
+        if (typeof actions.openBlockInsertPicker === "function") {
+            items.push(
+                {
+                    label: "Insert block above...",
+                    onSelect: () => actions.openBlockInsertPicker(blockId, blockIndex, "above", paneId),
+                },
+                {
+                    label: "Insert block below...",
+                    onSelect: () => actions.openBlockInsertPicker(blockId, blockIndex, "below", paneId),
+                }
+            );
+        } else {
+            items.push({
+                label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()} below`,
+                onSelect: () => actions.addBlock(quickAddDirective, blockIndex, paneId),
+            });
+        }
     }
     items.push(
         { type: "separator" },

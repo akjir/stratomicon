@@ -9,11 +9,13 @@ import {
     handleDisplayAddBlock,
     handleMutateBlock,
     handleMutateFile,
+    handleOpenInlineBlockPicker,
     handleQuickDuplicateBlock,
     handleQuickMoveBlock,
     handleQuickRemoveAlias,
     handleQuickRemoveBlock,
     handleQuickRemoveTag,
+    handleSelectInlineBlockPicker,
 } from "./block_mutation_actions.js";
 import {
     cancelInlineEdit,
@@ -64,6 +66,22 @@ export function createInlineController(runtime, controllers) {
             handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId, expectedBlockId),
         handleMutateFile: (updatedFile, paneId) =>
             handleMutateFile(runtime, controllers, updatedFile, paneId),
+        handleOpenInlineBlockPicker: (
+            anchorBlockId,
+            blockIndex,
+            insertPosition = "below",
+            paneId,
+            options = {}
+        ) =>
+            handleOpenInlineBlockPicker(
+                runtime,
+                controllers,
+                anchorBlockId,
+                blockIndex,
+                insertPosition,
+                paneId,
+                options
+            ),
         handleQuickDuplicateBlock: (blockIndex, paneId) =>
             handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneId),
         handleQuickMoveBlock: (blockIndex, delta, paneId) =>
@@ -74,6 +92,8 @@ export function createInlineController(runtime, controllers) {
             handleQuickRemoveBlock(runtime, controllers, blockIndex, paneId),
         handleQuickRemoveTag: (tagToRemove, paneId) =>
             handleQuickRemoveTag(runtime, controllers, tagToRemove, paneId),
+        handleSelectInlineBlockPicker: (blockDirective, paneId) =>
+            handleSelectInlineBlockPicker(runtime, controllers, blockDirective, paneId),
         startInlineEdit: (nextTarget, paneId) =>
             startInlineEdit(runtime, controllers, nextTarget, paneId),
     };

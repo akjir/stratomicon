@@ -121,6 +121,20 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
                       targetWindowId: paneId,
                   })
                 : false,
+        onOpenInlineBlockPicker: (
+            blockId,
+            blockIndex,
+            insertPosition = "below",
+            pickerOptions = {}
+        ) => {
+            void controllers.inline.handleOpenInlineBlockPicker(
+                blockId,
+                blockIndex,
+                insertPosition,
+                paneId,
+                pickerOptions
+            );
+        },
         onQuickDuplicateBlock: (blockIndex) => {
             void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId);
         },
@@ -144,6 +158,9 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
                 };
             }
             renderActiveWorkspace(runtime, controllers, paneId, { focusInlineTarget: true });
+        },
+        onSelectInlineBlockPicker: (blockDirective) => {
+            void controllers.inline.handleSelectInlineBlockPicker(blockDirective, paneId);
         },
         onSelectTag: (tag) => {
             controllers.bookmarksTags?.openTagInSearch(tag, paneId);

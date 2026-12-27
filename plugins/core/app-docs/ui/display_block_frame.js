@@ -7,6 +7,7 @@
  */
 
 import { buildBlockReorderHandle } from "./block_drag.js";
+import { buildBlockInsertHandle, buildInlineBlockPickerCard } from "./block_insert_picker.js";
 import { preventMouseDownFocusLoss } from "./block_ui_helpers.js";
 import { MAX_HEADING_LEVEL, MIN_HEADING_LEVEL } from "./editor_model.js";
 import { hasSelectedText } from "./inline.js";
@@ -31,6 +32,7 @@ const EMPTY_DIAGNOSTICS = Object.freeze([]);
  * @param {{
  *   activeEntity: NomEntity,
  *   activeFile: NomFile,
+ *   allowedBlockRules?: Array<BlockRule> | null,
  *   block: NomBlock,
  *   blockIndex: number,
  *   callbacks: AppBaseDisplayCallbacks,
@@ -55,6 +57,7 @@ export async function mountDisplayBlockCard(parameters) {
     const {
         activeEntity,
         activeFile,
+        allowedBlockRules = null,
         block,
         blockIndex,
         callbacks,
@@ -84,6 +87,18 @@ export async function mountDisplayBlockCard(parameters) {
         !isUnsupportedBlock &&
         editingTarget?.kind === "block" &&
         editingTarget.blockId === block.id;
+    const resolvedAllowedBlockRules = Array.isArray(allowedBlockRules) ? allowedBlockRules : [];
+    const isInsertPickerHost =
+        !readOnly &&
+        resolvedAllowedBlockRules.length > 0 &&
+        editingTarget?.kind === "insert_block" &&
+        (typeof editingTarget.anchorBlockId === "string" && editingTarget.anchorBlockId.length > 0
+            ? editingTarget.anchorBlockId === block.id
+            : editingTarget.insertAfterIndex === blockIndex);
+    const canInsertBlocks =
+        !readOnly &&
+        resolvedAllowedBlockRules.length > 0 &&
+        typeof callbacks.onOpenInlineBlockPicker === "function";
     const isHighlighted = viewState.highlightedBlockId === block.id;
     const card = createBlockCardShell(
         documentObject,
@@ -92,7 +107,9 @@ export async function mountDisplayBlockCard(parameters) {
         isBlockEditing,
         isHighlighted,
         readOnly,
-        callbacks
+        callbacks,
+        canInsertBlocks,
+        isInsertPickerHost
     );
     if (isUnsupportedBlock) {
         card.classList.add("block-card-unsupported");
@@ -188,7 +205,32 @@ export async function mountDisplayBlockCard(parameters) {
         vaultEpoch: viewState.vaultEpoch ?? null,
     };
 
-    slotContainer.replaceChildren(card);
+    if (isInsertPickerHost) {
+        const insertPosition = editingTarget?.insertPosition === "above" ? "above" : "below";
+        const pickerBundle = buildInlineBlockPickerCard(documentObject, {
+            blockRules: resolvedAllowedBlockRules,
+            insertPosition,
+            onCancel: () => callbacks.onCancelInline(),
+            onChangePosition: (nextPosition) =>
+                callbacks.onOpenInlineBlockPicker?.(block.id, blockIndex, nextPosition, {
+                    allowToggleClose: false,
+                }),
+            onFocusOut: (pickerRoot, event) => {
+                callbacks.onInlineFocusOut(pickerRoot, event, () => callbacks.onCancelInline());
+            },
+            onSelectBlock: (blockDirective) => {
+                callbacks.onSelectInlineBlockPicker?.(blockDirective);
+            },
+        });
+        registerFocusTarget(pickerBundle.focusTarget);
+        if (insertPosition === "above") {
+            slotContainer.replaceChildren(pickerBundle.card, card);
+        } else {
+            slotContainer.replaceChildren(card, pickerBundle.card);
+        }
+    } else {
+        slotContainer.replaceChildren(card);
+    }
 
     if (hasBlockHandler && typeof viewState.nomViews?.mountBlockView === "function") {
         const handle = await viewState.nomViews.mountBlockView(
@@ -423,6 +465,8 @@ function buildInlineEditorFooter(documentObject, blockDirective, callbacks) {
  * @param {boolean} isHighlighted True when deep-linked or outline-selected.
  * @param {boolean} readOnly True in Display mode.
  * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
+ * @param {boolean} canInsertBlocks True when the entity accepts inserting new blocks in Edit mode.
+ * @param {boolean} isInsertPickerHost True when the inline block picker is anchored to this card.
  * @returns {HTMLElement}
  */
 function createBlockCardShell(
@@ -432,7 +476,9 @@ function createBlockCardShell(
     isBlockEditing,
     isHighlighted,
     readOnly,
-    callbacks
+    callbacks,
+    canInsertBlocks,
+    isInsertPickerHost
 ) {
     const card = documentObject.createElement("section");
     const classNames = ["block-card"];
@@ -466,6 +512,22 @@ function createBlockCardShell(
                 onKeyboardMove: (delta) => callbacks.onQuickMoveBlock(blockIndex, delta),
                 onStartDrag: (event, cardElement, sourceIndex) =>
                     callbacks.onStartBlockDrag(event, cardElement, sourceIndex),
+            })
+        );
+    }
+    if (canInsertBlocks) {
+        card.appendChild(
+            buildBlockInsertHandle(documentObject, {
+                blockId: block.id,
+                blockIndex,
+                isActive: isInsertPickerHost,
+                onOpenPicker: (event) =>
+                    callbacks.onOpenInlineBlockPicker?.(
+                        block.id,
+                        blockIndex,
+                        event?.shiftKey ? "above" : "below",
+                        { allowToggleClose: true }
+                    ),
             })
         );
     }

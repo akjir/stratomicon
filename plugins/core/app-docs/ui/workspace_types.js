@@ -61,9 +61,12 @@
 
 /**
  * @typedef {{
+ *   anchorBlockId?: string | null,
  *   blockId?: string | null,
  *   focusHint?: { entryIndex?: number, field?: string } | null,
- *   kind: "aliases" | "block" | "tags" | "title",
+ *   insertAfterIndex?: number | null,
+ *   insertPosition?: "above" | "below" | null,
+ *   kind: "aliases" | "block" | "insert_block" | "tags" | "title",
  * }} AppBaseInlineTarget
  */
 
@@ -236,6 +239,7 @@
  *   moveFolder?: (folderPath: string, paneId?: string) => void,
  *   navigateLink: (targetId: string, blockId: string | null, paneId?: string, inNewWindow?: boolean) => void,
  *   newWindow: (sourcePaneId?: string) => void,
+ *   openBlockInsertPicker?: (blockId: string, blockIndex: number, insertPosition?: "above" | "below", paneId?: string) => void,
  *   openBookmarkTarget?: (item: { kind: "entity" | "file" | "folder", target: string }, openInNewWindow: boolean, paneId?: string) => void,
  *   openCreateDrawer: (preset: string, folderPath?: string, paneId?: string) => void,
  *   openEditorSettings: () => void,
@@ -289,12 +293,14 @@
  *   onMutateFile: (updatedFile: NomFile) => Promise<boolean> | void,
  *   onNavigateLink: (targetId: string, blockId: string | null) => void,
  *   onOpenExternalLink?: (kind: LinkTargetKind, target: string, options?: ShellOpenExternalLinkOptions) => Promise<boolean> | boolean,
+ *   onOpenInlineBlockPicker?: (blockId: string, blockIndex: number, insertPosition?: "above" | "below", options?: { allowToggleClose?: boolean }) => void,
  *   onQuickDuplicateBlock: (blockIndex: number) => void,
  *   onQuickMoveBlock: (blockIndex: number, delta: number) => void,
  *   onQuickRemoveAlias?: (aliasToRemove: string) => void,
  *   onQuickRemoveBlock: (blockIndex: number) => void,
  *   onQuickRemoveTag: (tagToRemove: string) => void,
  *   onRerender: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => void,
+ *   onSelectInlineBlockPicker?: (blockDirective: string) => void,
  *   onSelectTag?: (tag: string) => void,
  *   onStartBlockDrag: (event: PointerEvent, cardElement: HTMLElement, sourceIndex: number) => void,
  *   onStartInlineAliases?: () => void,
@@ -463,11 +469,13 @@
  *   handleInputFile: (updatedFile: NomFile, paneId?: string) => void,
  *   handleMutateBlock: (blockIndex: number, updatedBlock: NomBlock, paneId?: string, expectedBlockId?: string | null) => Promise<boolean>,
  *   handleMutateFile: (updatedFile: NomFile, paneId?: string) => Promise<boolean>,
+ *   handleOpenInlineBlockPicker: (anchorBlockId: string, blockIndex: number, insertPosition?: "above" | "below", paneId?: string, options?: { allowToggleClose?: boolean }) => Promise<void>,
  *   handleQuickDuplicateBlock: (blockIndex: number, paneId?: string) => Promise<void>,
  *   handleQuickMoveBlock: (blockIndex: number, delta: number, paneId?: string) => Promise<void>,
  *   handleQuickRemoveAlias: (aliasToRemove: string, paneId?: string) => Promise<void>,
  *   handleQuickRemoveBlock: (blockIndex: number, paneId?: string) => Promise<void>,
  *   handleQuickRemoveTag: (tagToRemove: string, paneId?: string) => Promise<void>,
+ *   handleSelectInlineBlockPicker: (blockDirective: string, paneId?: string) => Promise<void>,
  *   startInlineEdit: (nextTarget: AppBaseInlineTarget, paneId?: string) => Promise<void>,
  * }} AppBaseInlineController
  */

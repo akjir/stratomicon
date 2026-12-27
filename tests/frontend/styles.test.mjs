@@ -32,6 +32,9 @@ const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--header-height", "--ribbon-width"]);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
+const BLOCK_INSERT_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-insert-gutter\s*\{([^}]*)\}/;
+const BLOCK_INSERT_HANDLE_RULE_PATTERN = /(?:^|\n)\.block-insert-handle\s*\{([^}]*)\}/;
+const BLOCK_INSERT_PICKER_RULE_PATTERN = /(?:^|\n)\.block-insert-picker\s*\{([^}]*)\}/;
 const BLOCK_REORDER_HANDLE_RULE_PATTERN = /(?:^|\n)\.block-reorder-handle\s*\{([^}]*)\}/;
 const ERROR_BANNER_RULE_PATTERN = /(?:^|\n)\.error-banner\s*\{([^}]*)\}/;
 const HOVER_NONE_MEDIA_PATTERN = /@media\s*\(hover:\s*none\)\s*\{([\s\S]*?\n)\}/;
@@ -312,6 +315,59 @@ test("block reorder handle sits in an absolute outer left gutter and reveals on 
     assert.ok(
         touchMediaBody.includes(".block-reorder-handle"),
         "touch devices without hover must keep .block-reorder-handle accessible"
+    );
+});
+
+test("block insert handle mirrors drag handle in an outer right gutter and styles inline block picker with Tier 2 tokens", () => {
+    const stylesheet = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const gutterBody = extractRuleBody(
+        stylesheet,
+        BLOCK_INSERT_GUTTER_RULE_PATTERN,
+        ".block-insert-gutter"
+    );
+    assert.ok(
+        gutterBody.includes("position: absolute;"),
+        ".block-insert-gutter must be positioned out of layout flow so blocks remain centered"
+    );
+    assert.ok(
+        gutterBody.includes("left: 100%;"),
+        ".block-insert-gutter must attach flush to the right outer edge of the block card"
+    );
+
+    const handleBody = extractRuleBody(
+        stylesheet,
+        BLOCK_INSERT_HANDLE_RULE_PATTERN,
+        ".block-insert-handle"
+    );
+    assert.ok(
+        handleBody.includes("opacity: 0;"),
+        ".block-insert-handle must stay hidden until hovered, focused, or active"
+    );
+    assert.ok(
+        stylesheet.includes(".block-card:hover .block-insert-handle"),
+        "stylesheet must reveal .block-insert-handle on .block-card:hover"
+    );
+
+    const pickerBody = extractRuleBody(
+        stylesheet,
+        BLOCK_INSERT_PICKER_RULE_PATTERN,
+        ".block-insert-picker"
+    );
+    assert.ok(
+        pickerBody.includes("border: 1px solid var(--accent);") &&
+            pickerBody.includes("background: var(--surface);"),
+        ".block-insert-picker must use Tier 2 semantic surface and accent tokens"
+    );
+
+    const touchMediaBody = extractRuleBody(
+        stylesheet,
+        HOVER_NONE_MEDIA_PATTERN,
+        "@media (hover: none)"
+    );
+    assert.ok(
+        touchMediaBody.includes(".block-insert-handle"),
+        "touch devices without hover must keep .block-insert-handle accessible"
     );
 });
 

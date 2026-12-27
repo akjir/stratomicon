@@ -10,7 +10,7 @@
 import { mountDisplayBlockCard } from "./display_block_frame.js";
 import { renderInlineTitle, renderValidationBanner } from "./display_header_view.js";
 import { computeHeadingNumbers } from "./editor_model.js";
-import { findEntityRule } from "./nom_ast_helpers.js";
+import { findBlockRulesForEntityNode, findEntityRule } from "./nom_ast_helpers.js";
 import { renderGenericEntityView } from "./schema_form_view.js";
 import { syncAutoSizeTextareas } from "./views.js";
 
@@ -70,6 +70,9 @@ export function renderDisplayWorkspace(
     /** @type {Array<Promise<void>>} */
     const pendingMounts = [];
     const headingNumberMap = computeHeadingNumbers(activeEntity.blocks);
+    const allowedBlockRules = !readOnly
+        ? findBlockRulesForEntityNode(viewState.activeSchema, activeEntity)
+        : [];
     const entities = Array.from(entityLookup.values());
     const diagnosticsByBlockId = groupDiagnosticsByBlockId(
         detail.validation?.diagnostics,
@@ -123,6 +126,7 @@ export function renderDisplayWorkspace(
         const mountTask = mountDisplayBlockCard({
             activeEntity,
             activeFile,
+            allowedBlockRules,
             block,
             blockIndex,
             callbacks,
@@ -146,13 +150,21 @@ export function renderDisplayWorkspace(
     };
 
     const entityRule = findEntityRule(viewState.activeSchema, activeEntity.directive);
+    const entityEditingTarget =
+        editingTarget && editingTarget.kind !== "insert_block"
+            ? {
+                  blockId: editingTarget.blockId ?? null,
+                  focusHint: editingTarget.focusHint ?? null,
+                  kind: editingTarget.kind,
+              }
+            : null;
     /** @type {NomHandlerViewContext} */
     const entityNomContext = {
         activeSchema: viewState.activeSchema ?? null,
         createIcon: viewState.createIcon ?? null,
         detail,
         diagnostics: detail.validation?.diagnostics ?? [],
-        editingTarget,
+        editingTarget: entityEditingTarget,
         entities,
         entityLookup,
         entityRule,

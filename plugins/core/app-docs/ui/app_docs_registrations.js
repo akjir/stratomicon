@@ -184,6 +184,14 @@ export function buildContextMenuActions(runtime, controllers) {
         navigateLink: (targetId, blockId, paneId, inNewWindow = false) =>
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId, inNewWindow),
         newWindow: (sourcePaneId) => controllers.navigation.handleNewEmptyWindow(sourcePaneId),
+        openBlockInsertPicker: (blockId, blockIndex, insertPosition = "below", paneId) =>
+            void controllers.inline.handleOpenInlineBlockPicker(
+                blockId,
+                blockIndex,
+                insertPosition,
+                paneId,
+                { allowToggleClose: false }
+            ),
         openBookmarkTarget: (item, openInNewWindow, paneId) =>
             void controllers.bookmarksTags?.openBookmarkTarget(item, openInNewWindow, paneId),
         openCreateDrawer: (preset, folderPath, paneId) =>

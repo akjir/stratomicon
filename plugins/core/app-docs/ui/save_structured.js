@@ -298,7 +298,8 @@ async function autoSaveInlineDraft(runtime, controllers, pane) {
         pane.draftFile === null ||
         !pane.editMode ||
         pane.rawMode ||
-        pane.inlineTarget?.kind === "title"
+        pane.inlineTarget?.kind === "title" ||
+        pane.inlineTarget?.kind === "insert_block"
     ) {
         return false;
     }
@@ -505,7 +506,8 @@ async function flushPaneAutoSave(runtime, controllers, pane) {
         !pane.editMode ||
         pane.rawMode ||
         pane.activeDetail === null ||
-        pane.inlineTarget?.kind === "title"
+        pane.inlineTarget?.kind === "title" ||
+        pane.inlineTarget?.kind === "insert_block"
     ) {
         return;
     }

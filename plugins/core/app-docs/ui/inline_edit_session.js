@@ -48,6 +48,13 @@ export function cancelInlineEdit(runtime, controllers, paneId) {
         return;
     }
     autocomplete.close();
+    if (pane.inlineTarget?.kind === "insert_block") {
+        pane.inlineTarget = null;
+        pane.inlineOriginFile = null;
+        pane.inlineAutoSaved = false;
+        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        return;
+    }
     const wasTitleEdit = pane.inlineTarget?.kind === "title";
     const originFile = pane.inlineOriginFile;
     const needsDiskRevert =
@@ -223,6 +230,13 @@ export async function commitInlineEdit(runtime, controllers, paneId) {
     if (pane.activeDetail === null || pane.draftFile === null) {
         return false;
     }
+    if (pane.inlineTarget?.kind === "insert_block") {
+        pane.inlineTarget = null;
+        pane.inlineOriginFile = null;
+        pane.inlineAutoSaved = false;
+        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        return true;
+    }
     const capturedGeneration = state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
     pane.isCommittingInline = true;
@@ -343,6 +357,12 @@ export async function ensureInlineCommitted(runtime, controllers, pane) {
     }
     if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
         return false;
+    }
+    if (pane.inlineTarget?.kind === "insert_block") {
+        pane.inlineTarget = null;
+        pane.inlineOriginFile = null;
+        pane.inlineAutoSaved = false;
+        return true;
     }
     if (pane.inlineTarget?.kind === "title") {
         if (controllers.save.isTitleDirty(pane.paneId)) {
@@ -797,7 +817,7 @@ function isInsideEditorOrOverlay(runtime, candidateNode, editorRoot) {
  * @returns {boolean}
  */
 function needsAsyncCommitForPriorTarget(controllers, pane) {
-    if (pane.inlineTarget === null) {
+    if (pane.inlineTarget === null || pane.inlineTarget.kind === "insert_block") {
         return false;
     }
     if (pane.inlineTarget.kind === "title") {

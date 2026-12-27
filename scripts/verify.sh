@@ -628,6 +628,7 @@ tests_for_core_plugin() {
                 tests/frontend/app_workspace_blocks.test.mjs \
                 tests/frontend/app_workspace_navigation.test.mjs \
                 tests/frontend/block_drag.test.mjs \
+                tests/frontend/block_insert_picker.test.mjs \
                 tests/frontend/bookmarks_model.test.mjs \
                 tests/frontend/document_split_sync.test.mjs \
                 tests/frontend/document_state_machine.test.mjs \
