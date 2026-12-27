@@ -55,7 +55,7 @@ const VAULTS_LOCAL_SUBDIRECTORY: &str = "vaults";
 pub struct MemoryTrimReport {
     /// Number of compiled WASM modules evicted from the LRU module cache.
     pub cleared_wasm_modules: usize,
-    /// True when an open vault's `SQLite` index ran `wal_checkpoint(PASSIVE)` and `shrink_memory`.
+    /// True when an open vault's `SQLite` index ran non-blocking `wal_checkpoint(TRUNCATE)` and `shrink_memory`.
     pub trimmed_index: bool,
 }
 
@@ -157,6 +157,9 @@ impl VaultSession {
 
         let had_external_plugins = deps.plugins.clear_external_plugins();
         self.read_handle.clear_active_vault();
+        if let Some(vault) = self.active.as_mut() {
+            vault.index_mut().prepare_for_close();
+        }
         self.active = None;
         self.in_flight_rebuilds.clear();
         self.committed_rebuild_watermark = 0;

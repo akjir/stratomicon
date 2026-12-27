@@ -4,6 +4,7 @@
 //! Coalesced desktop OS directory watcher registry and lossless revocation reconciliation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
@@ -32,11 +33,17 @@ const WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(40);
 const WATCH_EVENT_QUEUE_CAPACITY: usize = 1_024;
 
 /// Off-lock registry managing active desktop OS directory watchers and coalesced event delivery.
+///
+/// Multiplexes all watched directories onto one lazily created [`RecommendedWatcher`] with
+/// reference-counted paths so multiple watches never spawn redundant OS watcher threads or
+/// `inotify` file descriptors. Lock ordering is strictly `core -> watcher_driver -> watches`,
+/// and dropping [`RecommendedWatcher`] always happens outside all locks.
 pub(super) struct WatchRegistry {
     revocation_signal: Arc<RevocationSignal>,
     watch_counter: AtomicU64,
     watch_event_sender: Mutex<Option<SyncSender<WatchWorkerMessage>>>,
-    watches: Arc<Mutex<BTreeMap<String, ActiveWatch>>>,
+    watcher_driver: Mutex<Option<RecommendedWatcher>>,
+    watches: Arc<Mutex<WatchTable>>,
 }
 
 impl WatchRegistry {
@@ -47,8 +54,25 @@ impl WatchRegistry {
             revocation_signal: Arc::new(RevocationSignal::new()),
             watch_counter: AtomicU64::new(1),
             watch_event_sender: Mutex::new(None),
-            watches: Arc::new(Mutex::new(BTreeMap::new())),
+            watcher_driver: Mutex::new(None),
+            watches: Arc::new(Mutex::new(WatchTable::new())),
         }
+    }
+
+    /// Returns the total count of active registered watches (unit tests only).
+    #[cfg(test)]
+    #[must_use]
+    fn active_watch_count(&self) -> usize {
+        self.watches.lock().map_or(0, |table| table.len())
+    }
+
+    /// Returns true when the shared OS watcher driver is currently alive (unit tests only).
+    #[cfg(test)]
+    #[must_use]
+    fn has_active_driver(&self) -> bool {
+        self.watcher_driver
+            .lock()
+            .is_ok_and(|driver| driver.is_some())
     }
 
     /// Returns true when the specific watcher identifier is currently active.
@@ -57,13 +81,13 @@ impl WatchRegistry {
     pub(super) fn has_active_watch(&self, watch_id: &str) -> bool {
         self.watches
             .lock()
-            .is_ok_and(|watches| watches.contains_key(watch_id))
+            .is_ok_and(|table| table.contains_key(watch_id))
     }
 
     /// Returns true when at least one OS directory watcher is currently registered.
     #[must_use]
     pub(super) fn has_active_watches(&self) -> bool {
-        self.watches.lock().is_ok_and(|watches| !watches.is_empty())
+        self.watches.lock().is_ok_and(|table| !table.is_empty())
     }
 
     /// Schedules an off-lock plugin permission and active-state reconciliation for active watchers.
@@ -86,35 +110,27 @@ impl WatchRegistry {
 
     /// Stops and removes all currently registered directory watchers across all plugins.
     pub(super) fn unwatch_all(&self) {
-        let removed = {
-            let Ok(mut watches) = self.watches.lock() else {
+        let driver_to_drop = {
+            let Ok(mut driver_guard) = self.watcher_driver.lock() else {
                 return;
             };
-            std::mem::take(&mut *watches)
+            let Ok(mut table) = self.watches.lock() else {
+                return;
+            };
+            let _ = table.remove_all();
+            drop(table);
+            driver_guard.take()
         };
-        drop(removed);
+        drop(driver_to_drop);
     }
 
     /// Stops and removes all directory watchers currently registered for `plugin_id`.
     pub(super) fn unwatch_all_for_plugin(&self, plugin_id: &str) {
-        let removed = {
-            let Ok(mut watches) = self.watches.lock() else {
-                return;
-            };
-            let keys_to_remove: Vec<String> = watches
-                .iter()
-                .filter(|(_, active)| active.plugin_id == plugin_id)
-                .map(|(watch_id, _)| watch_id.clone())
-                .collect();
-            let mut detached = Vec::with_capacity(keys_to_remove.len());
-            for key in keys_to_remove {
-                if let Some(entry) = watches.remove(&key) {
-                    detached.push(entry);
-                }
-            }
-            detached
-        };
-        drop(removed);
+        let driver_to_drop =
+            detach_watches_matching(&self.watcher_driver, &self.watches, |entry| {
+                entry.plugin_id == plugin_id
+            });
+        drop(driver_to_drop);
     }
 
     /// Stops and removes all directory watchers owned by any plugin in `plugin_ids` under one lock.
@@ -123,24 +139,11 @@ impl WatchRegistry {
             return;
         }
         let target_ids: BTreeSet<&str> = plugin_ids.iter().map(String::as_str).collect();
-        let removed = {
-            let Ok(mut watches) = self.watches.lock() else {
-                return;
-            };
-            let keys_to_remove: Vec<String> = watches
-                .iter()
-                .filter(|(_, active)| target_ids.contains(active.plugin_id.as_str()))
-                .map(|(watch_id, _)| watch_id.clone())
-                .collect();
-            let mut detached = Vec::with_capacity(keys_to_remove.len());
-            for key in keys_to_remove {
-                if let Some(entry) = watches.remove(&key) {
-                    detached.push(entry);
-                }
-            }
-            detached
-        };
-        drop(removed);
+        let driver_to_drop =
+            detach_watches_matching(&self.watcher_driver, &self.watches, |entry| {
+                target_ids.contains(entry.plugin_id.as_str())
+            });
+        drop(driver_to_drop);
     }
 
     /// Stops and removes one watcher belonging to `plugin_id`, returning true if it existed.
@@ -157,22 +160,32 @@ impl WatchRegistry {
         if trimmed.is_empty() || trimmed.chars().any(is_forbidden_control_or_bidi) {
             return Err(IpcError::SystemFsInvalidPath);
         }
-        let removed = {
-            let mut watches = self
-                .watches
+        let (existed, driver_to_drop) = {
+            let mut driver_guard = self
+                .watcher_driver
                 .lock()
                 .map_err(|_| IpcError::StateUnavailable)?;
-            let owned = watches
-                .get(trimmed)
-                .is_some_and(|active| active.plugin_id == plugin_id);
-            if owned {
-                watches.remove(trimmed)
-            } else {
-                None
-            }
+            let (removed_dirs, is_empty, existed) = {
+                let mut table = self
+                    .watches
+                    .lock()
+                    .map_err(|_| IpcError::StateUnavailable)?;
+                let owned = table
+                    .by_id
+                    .get(trimmed)
+                    .is_some_and(|active| active.plugin_id == plugin_id);
+                if owned {
+                    let removed_dirs = table.remove_ids(&[trimmed.to_owned()]);
+                    (removed_dirs, table.is_empty(), true)
+                } else {
+                    (Vec::new(), table.is_empty(), false)
+                }
+            };
+            let driver_to_drop =
+                sync_driver_after_removals(&mut driver_guard, &removed_dirs, is_empty);
+            (existed, driver_to_drop)
         };
-        let existed = removed.is_some();
-        drop(removed);
+        drop(driver_to_drop);
         Ok(existed)
     }
 
@@ -191,62 +204,99 @@ impl WatchRegistry {
         if !directory.is_dir() {
             return Err(IpcError::SystemFsNotFound);
         }
-        {
-            let watch_registry = self
-                .watches
-                .lock()
-                .map_err(|_| IpcError::StateUnavailable)?;
-            if watch_registry.len() >= MAX_ACTIVE_WATCHES {
-                return Err(IpcError::SystemFsOperationFailed);
-            }
-        }
 
         let event_sender = self.ensure_watch_event_sender()?;
         let sequence = self.watch_counter.fetch_add(1, Ordering::Relaxed);
         let watch_id = format!("sysfs-watch-{sequence}");
-        let emit_watch_id = watch_id.clone();
         let fallback_path = directory.to_string_lossy().into_owned();
 
-        let mut watcher =
-            notify::recommended_watcher(move |event_result: notify::Result<Event>| {
-                if let Ok(event) = event_result {
-                    enqueue_notify_event(
-                        &event_sender,
-                        &core,
-                        &emit_watch_id,
-                        &fallback_path,
-                        &event,
-                    );
+        let mut abandoned_driver = None;
+        let register_result = {
+            let mut driver_guard = self
+                .watcher_driver
+                .lock()
+                .map_err(|_| IpcError::StateUnavailable)?;
+            let needs_os_watch = {
+                let table = self
+                    .watches
+                    .lock()
+                    .map_err(|_| IpcError::StateUnavailable)?;
+                if table.len() >= MAX_ACTIVE_WATCHES {
+                    return Err(IpcError::SystemFsOperationFailed);
                 }
-            })
-            .map_err(|_| IpcError::SystemFsOperationFailed)?;
-        watcher
-            .watch(&directory, RecursiveMode::NonRecursive)
-            .map_err(|_| IpcError::SystemFsOperationFailed)?;
+                !table.by_directory.contains_key(&directory)
+            };
 
-        let inserted = {
-            let mut watch_registry = self
+            if driver_guard.is_none() {
+                let weak_table = Arc::downgrade(&self.watches);
+                let callback_sender = event_sender.clone();
+                let shared_driver =
+                    notify::recommended_watcher(move |event_result: notify::Result<Event>| {
+                        if let Ok(event) = event_result {
+                            enqueue_shared_notify_event(&callback_sender, &weak_table, &event);
+                        }
+                    })
+                    .map_err(|_| IpcError::SystemFsOperationFailed)?;
+                *driver_guard = Some(shared_driver);
+            }
+
+            if needs_os_watch {
+                let watch_outcome = driver_guard
+                    .as_mut()
+                    .ok_or(IpcError::SystemFsOperationFailed)?
+                    .watch(&directory, RecursiveMode::NonRecursive);
+                if watch_outcome.is_err() {
+                    let is_empty = self.watches.lock().map_or(true, |table| table.is_empty());
+                    if is_empty {
+                        abandoned_driver = driver_guard.take();
+                    }
+                    Err(IpcError::SystemFsOperationFailed)
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }?;
+
+            let mut table = self
                 .watches
                 .lock()
                 .map_err(|_| IpcError::StateUnavailable)?;
-            if watch_registry.len() >= MAX_ACTIVE_WATCHES {
-                Err(watcher)
+            if table.len() >= MAX_ACTIVE_WATCHES {
+                if needs_os_watch {
+                    if let Some(driver) = driver_guard.as_mut() {
+                        let _ = driver.unwatch(&directory);
+                    }
+                }
+                if table.is_empty() {
+                    abandoned_driver = driver_guard.take();
+                }
+                Err(IpcError::SystemFsOperationFailed)
             } else {
-                watch_registry.insert(
+                table.insert(
                     watch_id.clone(),
                     ActiveWatch {
+                        core,
+                        directory,
+                        fallback_path,
                         plugin_id: plugin_id.to_owned(),
-                        _watcher: watcher,
                     },
                 );
                 Ok(())
             }
         };
-        if let Err(excess_watcher) = inserted {
-            drop(excess_watcher);
-            return Err(IpcError::SystemFsOperationFailed);
-        }
+        drop(abandoned_driver);
+        register_result?;
         Ok(watch_id)
+    }
+
+    /// Returns the number of unique OS directories currently registered (unit tests only).
+    #[cfg(test)]
+    #[must_use]
+    fn watched_directory_count(&self) -> usize {
+        self.watches
+            .lock()
+            .map_or(0, |table| table.by_directory.len())
     }
 
     /// Lazily spawns the bounded watcher coalescer thread and returns a cloned sender handle.
@@ -270,10 +320,134 @@ impl WatchRegistry {
     }
 }
 
-/// Active OS directory watcher entry owned by a single plugin.
+/// Active OS directory watcher entry owned by a single plugin and multiplexed onto one shared driver.
 struct ActiveWatch {
+    core: Arc<Mutex<CoreApi>>,
+    directory: PathBuf,
+    fallback_path: String,
     plugin_id: String,
-    _watcher: RecommendedWatcher,
+}
+
+/// Synchronized lookup tables mapping watch IDs and reference-counted watched directories.
+struct WatchTable {
+    by_directory: BTreeMap<PathBuf, Vec<String>>,
+    by_id: BTreeMap<String, ActiveWatch>,
+}
+
+impl WatchTable {
+    /// Creates empty watch lookup tables.
+    const fn new() -> Self {
+        Self {
+            by_directory: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+        }
+    }
+
+    /// Returns true when `watch_id` is currently registered.
+    fn contains_key(&self, watch_id: &str) -> bool {
+        self.by_id.contains_key(watch_id)
+    }
+
+    /// Inserts a validated watch entry and registers its directory reference.
+    fn insert(&mut self, watch_id: String, entry: ActiveWatch) {
+        self.by_directory
+            .entry(entry.directory.clone())
+            .or_default()
+            .push(watch_id.clone());
+        self.by_id.insert(watch_id, entry);
+    }
+
+    /// Returns true when zero active watches remain.
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// Returns the total count of registered watch entries.
+    fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// Collects matching `(watch_id, core, target_path)` tuples for a raw OS `notify` event.
+    fn matching_targets_for_event(
+        &self,
+        event: &Event,
+    ) -> Vec<(String, Arc<Mutex<CoreApi>>, String)> {
+        if self.by_directory.is_empty() || event.paths.is_empty() {
+            return Vec::new();
+        }
+        let mut seen_watch_ids = BTreeSet::new();
+        let mut matches = Vec::new();
+        for event_path in &event.paths {
+            let target_path = event_path.to_string_lossy().into_owned();
+            for watch_id in self.watch_ids_matching_path(event_path) {
+                if !seen_watch_ids.insert(watch_id) {
+                    continue;
+                }
+                if let Some(entry) = self.by_id.get(watch_id) {
+                    let resolved_path = if target_path.is_empty() {
+                        entry.fallback_path.clone()
+                    } else {
+                        target_path.clone()
+                    };
+                    matches.push((watch_id.to_owned(), Arc::clone(&entry.core), resolved_path));
+                }
+            }
+        }
+        matches
+    }
+
+    /// Removes all active watches and returns every directory that was watched.
+    fn remove_all(&mut self) -> Vec<PathBuf> {
+        self.by_id.clear();
+        std::mem::take(&mut self.by_directory).into_keys().collect()
+    }
+
+    /// Removes `watch_ids` and returns any directories whose reference count dropped to zero.
+    fn remove_ids(&mut self, watch_ids: &[String]) -> Vec<PathBuf> {
+        let mut released_directories = Vec::new();
+        for watch_id in watch_ids {
+            let Some(removed) = self.by_id.remove(watch_id) else {
+                continue;
+            };
+            let should_remove_dir = if let Some(ids) = self.by_directory.get_mut(&removed.directory)
+            {
+                ids.retain(|existing| existing != watch_id);
+                ids.is_empty()
+            } else {
+                false
+            };
+            if should_remove_dir {
+                self.by_directory.remove(&removed.directory);
+                released_directories.push(removed.directory);
+            }
+        }
+        released_directories
+    }
+
+    /// Returns all active `watch_id`s whose watched directory equals `event_path` or its parent.
+    fn watch_ids_matching_path<'a>(&'a self, event_path: &Path) -> Vec<&'a str> {
+        let mut matched = Vec::new();
+        if let Some(ids) = self.by_directory.get(event_path) {
+            matched.extend(ids.iter().map(String::as_str));
+        }
+        if let Some(parent) = event_path.parent() {
+            if let Some(ids) = self.by_directory.get(parent) {
+                matched.extend(ids.iter().map(String::as_str));
+            }
+        }
+        #[cfg(windows)]
+        if matched.is_empty() {
+            let parent = event_path.parent();
+            for (watched_dir, ids) in &self.by_directory {
+                if paths_eq_case_insensitive(watched_dir, event_path)
+                    || parent.is_some_and(|dir| paths_eq_case_insensitive(watched_dir, dir))
+                {
+                    matched.extend(ids.iter().map(String::as_str));
+                }
+            }
+        }
+        matched
+    }
 }
 
 /// Coalesced watcher records grouped for emission against a single shared [`CoreApi`].
@@ -373,6 +547,32 @@ fn collect_coalesced_watch_events(
     }
 }
 
+/// Removes every watch matching `predicate` under `watcher_driver -> watches`, unwatches any
+/// directory whose refcount reached zero, and returns the driver to drop off-lock if empty.
+fn detach_watches_matching(
+    watcher_driver: &Mutex<Option<RecommendedWatcher>>,
+    watches: &Mutex<WatchTable>,
+    mut predicate: impl FnMut(&ActiveWatch) -> bool,
+) -> Option<RecommendedWatcher> {
+    let Ok(mut driver_guard) = watcher_driver.lock() else {
+        return None;
+    };
+    let (removed_dirs, is_empty) = {
+        let Ok(mut table) = watches.lock() else {
+            return None;
+        };
+        let keys_to_remove: Vec<String> = table
+            .by_id
+            .iter()
+            .filter(|(_, active)| predicate(active))
+            .map(|(watch_id, _)| watch_id.clone())
+            .collect();
+        let removed_dirs = table.remove_ids(&keys_to_remove);
+        (removed_dirs, table.is_empty())
+    };
+    sync_driver_after_removals(&mut driver_guard, &removed_dirs, is_empty)
+}
+
 /// Executes a queued plugin revocation check when [`RevocationSignal`] is flagged.
 fn drain_pending_revocation(revocation_signal: &RevocationSignal) {
     if let Some(target) = revocation_signal.take_pending() {
@@ -385,10 +585,10 @@ fn drain_pending_revocation(revocation_signal: &RevocationSignal) {
 fn emit_watch_event_batch(
     core: &Arc<Mutex<CoreApi>>,
     events: Vec<WatchEmitRecord>,
-    watches: &Mutex<BTreeMap<String, ActiveWatch>>,
+    watches: &Mutex<WatchTable>,
     revocation_signal: &RevocationSignal,
 ) {
-    let mut detached_watches = Vec::new();
+    let mut detached_driver = None;
     let mut deferred_revocation = None;
     {
         let Ok(mut core_guard) = core.lock() else {
@@ -397,10 +597,11 @@ fn emit_watch_event_batch(
         if let Some(target) = revocation_signal.take_pending() {
             if Arc::ptr_eq(&target.core, core) {
                 if let Some(target_registry) = target.registry.upgrade() {
-                    detached_watches.extend(reconcile_watches_under_core_lock(
+                    detached_driver = reconcile_watches_under_core_lock(
                         &core_guard,
+                        &target_registry.watcher_driver,
                         &target_registry.watches,
-                    ));
+                    );
                 }
             } else {
                 deferred_revocation = Some(target);
@@ -408,10 +609,10 @@ fn emit_watch_event_batch(
         }
         let surviving: Vec<WatchEmitRecord> = watches.lock().map_or_else(
             |_| Vec::new(),
-            |watch_guard| {
+            |table| {
                 events
                     .into_iter()
-                    .filter(|record| watch_guard.contains_key(&record.watch_id))
+                    .filter(|record| table.contains_key(&record.watch_id))
                     .collect()
             },
         );
@@ -423,33 +624,39 @@ fn emit_watch_event_batch(
             );
         }
     }
-    drop(detached_watches);
+    drop(detached_driver);
     if let Some(target) = deferred_revocation {
         reconcile_plugin_watchers(&target.core, &target.registry);
     }
 }
 
-/// Enqueues a translated `notify` event onto the bounded coalescer channel without locking `CoreApi`.
-fn enqueue_notify_event(
+/// Translates one raw OS `notify` event from the shared watcher into per-watch queued messages
+/// without locking `CoreApi` or `watcher_driver`.
+fn enqueue_shared_notify_event(
     sender: &SyncSender<WatchWorkerMessage>,
-    core: &Arc<Mutex<CoreApi>>,
-    watch_id: &str,
-    fallback_path: &str,
+    weak_watches: &Weak<Mutex<WatchTable>>,
     event: &Event,
 ) {
     let Some(change_kind) = map_notify_event_kind(event.kind) else {
         return;
     };
-    let target_path = event.paths.first().map_or_else(
-        || fallback_path.to_owned(),
-        |path| path.to_string_lossy().into_owned(),
-    );
-    let _ = sender.try_send(WatchWorkerMessage::Event(PendingWatchEvent {
-        change_kind,
-        core: Arc::clone(core),
-        path: target_path,
-        watch_id: watch_id.to_owned(),
-    }));
+    let Some(watches) = weak_watches.upgrade() else {
+        return;
+    };
+    let targets = {
+        let Ok(table) = watches.lock() else {
+            return;
+        };
+        table.matching_targets_for_event(event)
+    };
+    for (watch_id, core, path) in targets {
+        let _ = sender.try_send(WatchWorkerMessage::Event(PendingWatchEvent {
+            change_kind,
+            core,
+            path,
+            watch_id,
+        }));
+    }
 }
 
 /// Groups `batch` by `CoreApi` instance, then verifies watcher membership and pending revocations
@@ -457,7 +664,7 @@ fn enqueue_notify_event(
 fn flush_coalesced_watch_events(
     batch: &mut WatchEventBatch,
     revocation_signal: &RevocationSignal,
-    weak_watches: &Weak<Mutex<BTreeMap<String, ActiveWatch>>>,
+    weak_watches: &Weak<Mutex<WatchTable>>,
 ) {
     let drained = std::mem::take(batch);
     if drained.is_empty() {
@@ -507,6 +714,13 @@ const fn map_notify_event_kind(kind: EventKind) -> Option<&'static str> {
     }
 }
 
+/// Case-insensitive Windows path comparison fallback for `notify` event path matching.
+#[cfg(windows)]
+fn paths_eq_case_insensitive(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
 /// Unwatches any plugin whose active state or `system_fs:read` approval was revoked.
 fn reconcile_plugin_watchers(core: &Arc<Mutex<CoreApi>>, weak_registry: &Weak<WatchRegistry>) {
     let Some(registry) = weak_registry.upgrade() else {
@@ -515,26 +729,24 @@ fn reconcile_plugin_watchers(core: &Arc<Mutex<CoreApi>>, weak_registry: &Weak<Wa
     if !registry.has_active_watches() {
         return;
     }
-    let detached = {
+    let detached_driver = {
         let Ok(core_guard) = core.lock() else {
             return;
         };
-        reconcile_watches_under_core_lock(&core_guard, &registry.watches)
+        reconcile_watches_under_core_lock(&core_guard, &registry.watcher_driver, &registry.watches)
     };
-    drop(detached);
+    drop(detached_driver);
 }
 
-/// Detaches watchers whose owning plugin is inactive or lacks `system_fs:read` under `core -> watches`.
+/// Detaches watchers whose owning plugin is inactive or lacks `system_fs:read` under
+/// `core -> watcher_driver -> watches`, returning any driver to drop off-lock.
 fn reconcile_watches_under_core_lock(
     core_guard: &CoreApi,
-    watches: &Mutex<BTreeMap<String, ActiveWatch>>,
-) -> Vec<ActiveWatch> {
-    let Ok(mut watch_map) = watches.lock() else {
-        return Vec::new();
-    };
+    watcher_driver: &Mutex<Option<RecommendedWatcher>>,
+    watches: &Mutex<WatchTable>,
+) -> Option<RecommendedWatcher> {
     let mut authorized_by_plugin = BTreeMap::<String, bool>::new();
-    let mut keys_to_remove = Vec::new();
-    for (watch_id, active) in watch_map.iter() {
+    detach_watches_matching(watcher_driver, watches, |active| {
         let authorized = *authorized_by_plugin
             .entry(active.plugin_id.clone())
             .or_insert_with(|| {
@@ -542,24 +754,15 @@ fn reconcile_watches_under_core_lock(
                     .approved_host_permissions_for_active(&active.plugin_id)
                     .is_ok_and(|approved| approved.contains(&PluginPermission::SystemFsRead))
             });
-        if !authorized {
-            keys_to_remove.push(watch_id.clone());
-        }
-    }
-    let mut detached = Vec::with_capacity(keys_to_remove.len());
-    for key in keys_to_remove {
-        if let Some(removed) = watch_map.remove(&key) {
-            detached.push(removed);
-        }
-    }
-    detached
+        !authorized
+    })
 }
 
 /// Runs the background watcher coalescer loop until all runtime senders drop.
 fn run_watch_event_coalescer(
     receiver: &Receiver<WatchWorkerMessage>,
     revocation_signal: &RevocationSignal,
-    weak_watches: &Weak<Mutex<BTreeMap<String, ActiveWatch>>>,
+    weak_watches: &Weak<Mutex<WatchTable>>,
 ) {
     let mut batch: WatchEventBatch = BTreeMap::new();
     while let Ok(message) = receiver.recv() {
@@ -576,6 +779,24 @@ fn run_watch_event_coalescer(
             }
         }
     }
+}
+
+/// Unwatches directories whose refcount reached zero, or takes the shared driver for off-lock drop
+/// once zero active watches remain.
+fn sync_driver_after_removals(
+    driver_guard: &mut Option<RecommendedWatcher>,
+    removed_dirs: &[PathBuf],
+    is_empty: bool,
+) -> Option<RecommendedWatcher> {
+    if is_empty {
+        return driver_guard.take();
+    }
+    if let Some(driver) = driver_guard.as_mut() {
+        for directory in removed_dirs {
+            let _ = driver.unwatch(directory);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -911,6 +1132,145 @@ mod tests {
             "revoked plugin must never emit buffered watch events after PluginsChanged: {emitted:?}"
         );
 
+        drop(registry);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_watcher_multiplexes_directories_refcounts_shared_paths_and_tears_down_at_zero() {
+        let root = unique_temp_dir("shared-multiplex");
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("beta");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+
+        let registry = Arc::new(WatchRegistry::new());
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        assert!(!registry.has_active_driver());
+
+        let watch_a1 = registry
+            .watch_directory(
+                "plugin-one",
+                dir_a.to_str().expect("utf8 a"),
+                Arc::clone(&core),
+            )
+            .expect("watch dir_a #1");
+        let watch_a2 = registry
+            .watch_directory(
+                "plugin-two",
+                dir_a.to_str().expect("utf8 a"),
+                Arc::clone(&core),
+            )
+            .expect("watch dir_a #2");
+        let watch_b = registry
+            .watch_directory(
+                "plugin-one",
+                dir_b.to_str().expect("utf8 b"),
+                Arc::clone(&core),
+            )
+            .expect("watch dir_b");
+
+        assert!(registry.has_active_driver());
+        assert_eq!(registry.active_watch_count(), 3);
+        assert_eq!(registry.watched_directory_count(), 2);
+
+        // Removing one of two watches on dir_a keeps dir_a registered for plugin-two.
+        assert!(registry
+            .unwatch_directory("plugin-one", &watch_a1)
+            .expect("unwatch a1"));
+        assert_eq!(registry.active_watch_count(), 2);
+        assert_eq!(registry.watched_directory_count(), 2);
+        assert!(registry.has_active_driver());
+
+        // Removing the second watch on dir_a releases dir_a while dir_b stays active.
+        assert!(registry
+            .unwatch_directory("plugin-two", &watch_a2)
+            .expect("unwatch a2"));
+        assert_eq!(registry.active_watch_count(), 1);
+        assert_eq!(registry.watched_directory_count(), 1);
+        assert!(registry.has_active_driver());
+
+        // Removing the final watch tears down the shared OS watcher driver completely.
+        assert!(registry
+            .unwatch_directory("plugin-one", &watch_b)
+            .expect("unwatch b"));
+        assert_eq!(registry.active_watch_count(), 0);
+        assert_eq!(registry.watched_directory_count(), 0);
+        assert!(
+            !registry.has_active_driver(),
+            "shared RecommendedWatcher must drop when zero watches remain"
+        );
+
+        drop(registry);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_watcher_fans_out_events_only_to_matching_directory_watches() {
+        let root = unique_temp_dir("shared-fanout");
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("beta");
+        fs::create_dir_all(&dir_a).expect("create dir_a");
+        fs::create_dir_all(&dir_b).expect("create dir_b");
+
+        let registry = Arc::new(WatchRegistry::new());
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+
+        let watch_a1 = registry
+            .watch_directory(
+                "plugin-one",
+                dir_a.to_str().expect("utf8 a"),
+                Arc::clone(&core),
+            )
+            .expect("watch dir_a #1");
+        let watch_a2 = registry
+            .watch_directory(
+                "plugin-two",
+                dir_a.to_str().expect("utf8 a"),
+                Arc::clone(&core),
+            )
+            .expect("watch dir_a #2");
+        let watch_b = registry
+            .watch_directory(
+                "plugin-one",
+                dir_b.to_str().expect("utf8 b"),
+                Arc::clone(&core),
+            )
+            .expect("watch dir_b");
+
+        let (sender, receiver) = mpsc::sync_channel::<WatchWorkerMessage>(16);
+        let weak_watches = Arc::downgrade(&registry.watches);
+
+        let file_in_a = dir_a.join("child.txt");
+        let event_a = Event::new(EventKind::Create(CreateKind::File)).add_path(file_in_a.clone());
+        enqueue_shared_notify_event(&sender, &weak_watches, &event_a);
+
+        let mut received_ids = BTreeSet::new();
+        while let Ok(WatchWorkerMessage::Event(pending)) = receiver.try_recv() {
+            assert_eq!(pending.change_kind, "created");
+            assert_eq!(pending.path, file_in_a.to_string_lossy());
+            received_ids.insert(pending.watch_id);
+        }
+        assert_eq!(
+            received_ids,
+            BTreeSet::from([watch_a1, watch_a2]),
+            "event in dir_a must fan out to both watches on dir_a and exclude dir_b"
+        );
+
+        let file_in_b = dir_b.join("note.txt");
+        let event_b = Event::new(EventKind::Remove(RemoveKind::File)).add_path(file_in_b.clone());
+        enqueue_shared_notify_event(&sender, &weak_watches, &event_b);
+
+        let mut received_b = Vec::new();
+        while let Ok(WatchWorkerMessage::Event(pending)) = receiver.try_recv() {
+            received_b.push((pending.watch_id, pending.change_kind, pending.path));
+        }
+        assert_eq!(
+            received_b,
+            vec![(watch_b, "deleted", file_in_b.to_string_lossy().into_owned())]
+        );
+
+        registry.unwatch_all();
         drop(registry);
         let _ = fs::remove_dir_all(&root);
     }

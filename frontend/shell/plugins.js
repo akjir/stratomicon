@@ -67,7 +67,7 @@ export function createShellPluginManager(context) {
     const declarativeViews = createShellDeclarativeViewsManager(context);
     /** @type {Promise<void> | null} */
     let activeReconcilePromise = null;
-    /** @type {{ mode: "load" | "reconcile", plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
+    /** @type {{ mode: "load" | "reconcile", plugins: Array<PluginDescriptor>, prefetchCoreModules: boolean, skipDefaultWindow: boolean } | null} */
     let queuedReconcile = null;
     /** @type {Map<string, symbol>} */
     const loadingTokensByPluginId = new Map();
@@ -187,6 +187,9 @@ export function createShellPluginManager(context) {
         const activeDescriptors = [...state.pluginDescriptors.values()];
         declarativeViews.reconcile(activeDescriptors);
         const candidates = sortPluginsForLoad(activeDescriptors);
+        const prefetchedModules = loadOptions?.prefetchCoreModules
+            ? prefetchEligibleCorePluginModules(context, candidates)
+            : null;
         for (const plugin of candidates) {
             if (runtimeState.disposed) {
                 return;
@@ -201,7 +204,8 @@ export function createShellPluginManager(context) {
                 createShellApiForPlugin,
                 loadingTokensByPluginId,
                 0,
-                skipDefaultWindow
+                skipDefaultWindow,
+                prefetchedModules
             );
         }
         if (!runtimeState.disposed) {
@@ -266,6 +270,8 @@ export function createShellPluginManager(context) {
         }
         const pluginList = Array.isArray(plugins) ? [...plugins] : [];
         const skipDefaultWindow = Boolean(passOptions?.skipDefaultWindow);
+        const prefetchCoreModules =
+            mode === "load" && Boolean(passOptions?.prefetchCoreModules);
         syncPluginDescriptors(state, pluginList);
 
         if (activeReconcilePromise !== null) {
@@ -273,13 +279,20 @@ export function createShellPluginManager(context) {
                 queuedReconcile?.mode === "reconcile" || mode === "reconcile"
                     ? "reconcile"
                     : "load";
-            queuedReconcile = { mode: nextMode, plugins: pluginList, skipDefaultWindow };
+            queuedReconcile = {
+                mode: nextMode,
+                plugins: pluginList,
+                prefetchCoreModules:
+                    nextMode === "load" &&
+                    Boolean(queuedReconcile?.prefetchCoreModules || prefetchCoreModules),
+                skipDefaultWindow,
+            };
             return activeReconcilePromise;
         }
 
         const runLoop = async () => {
-            /** @type {{ mode: "load" | "reconcile", plugins: Array<PluginDescriptor>, skipDefaultWindow: boolean } | null} */
-            let current = { mode, plugins: pluginList, skipDefaultWindow };
+            /** @type {{ mode: "load" | "reconcile", plugins: Array<PluginDescriptor>, prefetchCoreModules: boolean, skipDefaultWindow: boolean } | null} */
+            let current = { mode, plugins: pluginList, prefetchCoreModules, skipDefaultWindow };
             while (current !== null && !runtimeState.disposed) {
                 queuedReconcile = null;
                 if (current.mode === "reconcile") {
@@ -289,7 +302,10 @@ export function createShellPluginManager(context) {
                 } else {
                     await loadUiPluginsInternal(
                         current.plugins,
-                        { skipDefaultWindow: current.skipDefaultWindow },
+                        {
+                            prefetchCoreModules: current.prefetchCoreModules,
+                            skipDefaultWindow: current.skipDefaultWindow,
+                        },
                         false
                     );
                 }
@@ -478,6 +494,10 @@ function isPluginLoadStillEligible(runtimeState, plugin, captured) {
 }
 
 /**
+ * @typedef {Promise<{ error?: unknown, module?: unknown, ok: boolean }>} PrefetchedModuleOutcome
+ */
+
+/**
  * Dynamically imports and activates a single eligible UI plugin module under a scoped capability
  * context, aborting and re-reconciling cleanly if host permissions, package hash, or vault/host
  * lifecycle state change mid-load.
@@ -487,6 +507,7 @@ function isPluginLoadStillEligible(runtimeState, plugin, captured) {
  * @param {Map<string, symbol>} loadingTokensByPluginId Per-plugin active load token registry.
  * @param {number} retryDepth Bounded mid-load re-reconcile recursion depth.
  * @param {boolean} [skipDefaultWindow] Whether to skip auto-opening a default window after retries.
+ * @param {Map<string, PrefetchedModuleOutcome> | null} [prefetchedModules] Pass-scoped concurrent Core module prefetch map.
  * @returns {Promise<void>}
  */
 async function loadSingleUiPlugin(
@@ -495,7 +516,8 @@ async function loadSingleUiPlugin(
     createShellApiForPlugin,
     loadingTokensByPluginId,
     retryDepth,
-    skipDefaultWindow = false
+    skipDefaultWindow = false,
+    prefetchedModules = null
 ) {
     const {
         autoSaveDebounceMs,
@@ -520,12 +542,7 @@ async function loadSingleUiPlugin(
     ) {
         return;
     }
-    const uiEntry = plugin.ui?.entry;
-    const rawEntryUrl =
-        typeof uiEntry === "string" && typeof state.transport?.resolvePluginAssetUrl === "function"
-            ? state.transport.resolvePluginAssetUrl(plugin.id, uiEntry)
-            : null;
-    const entryUrl = appendPackageVersionQuery(rawEntryUrl, plugin.packageSha256);
+    const entryUrl = resolvePluginUiEntryUrl(state.transport, plugin);
     if (!entryUrl) {
         return;
     }
@@ -591,8 +608,18 @@ async function loadSingleUiPlugin(
             }
         } else {
             styleLink = attachPluginStylesheet(documentObject, state.transport, plugin);
+            const prefetchedOutcome =
+                retryDepth === 0 && prefetchedModules?.has(entryUrl)
+                    ? prefetchedModules.get(entryUrl)
+                    : null;
+            if (prefetchedOutcome) {
+                prefetchedModules?.delete(entryUrl);
+            }
+            const rawLoadedModule = prefetchedOutcome
+                ? await resolvePrefetchedModule(prefetchedOutcome)
+                : await importPluginModule(entryUrl);
             const loadedModule = /** @type {{ activate?: (context: ShellPluginContext) => Promise<{ dispose?: (() => void) | { dispose: () => void } } | null | undefined> | { dispose?: (() => void) | { dispose: () => void } } | null | undefined } | null} */ (
-                await importPluginModule(entryUrl)
+                rawLoadedModule
             );
             if (!isStillEligible()) {
                 staleTeardown = true;
@@ -732,6 +759,46 @@ async function loadSingleUiPlugin(
 }
 
 /**
+ * Starts ES-module imports concurrently for all eligible Core UI plugins in the current load pass
+ * so WebKit resolves module graphs in parallel while `activate()` runs in topological order.
+ * @param {ShellPluginManagerContext} context Shell plugin manager context.
+ * @param {Array<PluginDescriptor>} candidates Topologically sorted plugin descriptors.
+ * @returns {Map<string, PrefetchedModuleOutcome>}
+ */
+function prefetchEligibleCorePluginModules(context, candidates) {
+    const { importPluginModule, state } = context;
+    /** @type {Map<string, PrefetchedModuleOutcome>} */
+    const prefetched = new Map();
+    if (typeof importPluginModule !== "function") {
+        return prefetched;
+    }
+    for (const plugin of candidates) {
+        const latest = state.pluginDescriptors.get(plugin.id);
+        if (
+            !latest ||
+            latest.origin !== "core" ||
+            state.loadedPlugins.has(latest.id) ||
+            state.loadingPlugins.has(latest.id) ||
+            !shouldActivateUiPlugin(latest)
+        ) {
+            continue;
+        }
+        const entryUrl = resolvePluginUiEntryUrl(state.transport, latest);
+        if (!entryUrl || prefetched.has(entryUrl)) {
+            continue;
+        }
+        const outcomePromise = Promise.resolve()
+            .then(() => importPluginModule(entryUrl))
+            .then(
+                (loadedModule) => ({ module: loadedModule, ok: true }),
+                (error) => ({ error, ok: false })
+            );
+        prefetched.set(entryUrl, outcomePromise);
+    }
+    return prefetched;
+}
+
+/**
  * Detaches a plugin `<link>` element from its parent node when mounted.
  * @param {HTMLLinkElement | null | undefined} styleLink Plugin stylesheet link element.
  */
@@ -739,6 +806,34 @@ function removeStylesheetLink(styleLink) {
     if (styleLink && styleLink.parentNode) {
         styleLink.parentNode.removeChild(styleLink);
     }
+}
+
+/**
+ * Resolves a plugin's cache-busted UI ES-module entry URL when declared and addressable.
+ * @param {StratomiconTransport | null | undefined} transport Active backend transport adapter.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor.
+ * @returns {string | null}
+ */
+function resolvePluginUiEntryUrl(transport, plugin) {
+    const uiEntry = plugin.ui?.entry;
+    const rawEntryUrl =
+        typeof uiEntry === "string" && typeof transport?.resolvePluginAssetUrl === "function"
+            ? transport.resolvePluginAssetUrl(plugin.id, uiEntry)
+            : null;
+    return appendPackageVersionQuery(rawEntryUrl, plugin.packageSha256);
+}
+
+/**
+ * Unwraps a captured prefetch promise outcome, re-throwing the original import error on failure.
+ * @param {PrefetchedModuleOutcome} outcomePromise Captured prefetch promise.
+ * @returns {Promise<unknown>}
+ */
+async function resolvePrefetchedModule(outcomePromise) {
+    const result = await outcomePromise;
+    if (!result.ok) {
+        throw result.error;
+    }
+    return result.module;
 }
 
 /**

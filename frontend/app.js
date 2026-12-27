@@ -11,7 +11,7 @@ import { createTransport } from "./transport/index.js";
 
 /**
  * Mounts the Stratomicon App Shell skeleton, connects transport, and activates discovered UI plugins.
- * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, transport?: StratomiconTransport }} [options] Mount options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, transport?: StratomiconTransport, unfocusedMemoryTrimDelayMs?: number }} [options] Mount options.
  * @returns {{ dispose: () => void, ready: Promise<void> }}
  */
 export function mountApp(options = {}) {
@@ -27,6 +27,7 @@ export function mountApp(options = {}) {
         importPluginModule: options.importPluginModule,
         onSandboxIframeMounted: options.onSandboxIframeMounted,
         sessionStateDebounceMs: options.sessionStateDebounceMs,
+        unfocusedMemoryTrimDelayMs: options.unfocusedMemoryTrimDelayMs,
     });
 
     /** Release the initial overlay once, even if disposal precedes bootstrap completion. */

@@ -2020,7 +2020,7 @@ interface ShellPluginManager {
     ) => Readonly<ShellPluginApi>;
     loadUiPlugins: (
         plugins: PluginDescriptor[],
-        loadOptions?: { skipDefaultWindow?: boolean }
+        loadOptions?: { prefetchCoreModules?: boolean; skipDefaultWindow?: boolean }
     ) => Promise<void>;
     reconcileUiPlugins: (
         plugins: PluginDescriptor[],

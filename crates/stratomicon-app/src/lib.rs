@@ -53,6 +53,15 @@ pub const WINDOW_CLOSE_REQUESTED_IPC_CHANNEL: &str = "stratomicon://window-close
 pub const WINDOW_STATE_CHANGED_IPC_CHANNEL: &str = "stratomicon://window-state-changed";
 
 #[cfg(not(target_os = "android"))]
+const DESKTOP_TOKIO_MAX_BLOCKING_THREADS: usize = 32;
+
+#[cfg(not(target_os = "android"))]
+const DESKTOP_TOKIO_THREAD_KEEP_ALIVE_SECS: u64 = 15;
+
+#[cfg(not(target_os = "android"))]
+const DESKTOP_TOKIO_WORKER_THREADS: usize = 2;
+
+#[cfg(not(target_os = "android"))]
 const WINDOW_CLOSE_FLUSH_FALLBACK_MS: u64 = 700;
 
 /// Launches the Tauri v2 application shell and exits with status 1 on startup failure.
@@ -71,6 +80,8 @@ pub fn run() {
 /// Returns [`tauri::Error`] if Tauri fails to initialize the runtime or main webview window.
 pub fn try_run() -> Result<(), tauri::Error> {
     commands::log_debug("transport", "Starting Stratomicon Tauri v2 shell.");
+    #[cfg(not(target_os = "android"))]
+    let _desktop_async_runtime = install_bounded_desktop_async_runtime();
     let context = bootstrap::build_runtime_context();
     let app_state = AppState::new(RuntimeMode::LocalVault);
     install_crash_panic_hook(&app_state);
@@ -242,6 +253,37 @@ fn install_crash_panic_hook(app_state: &AppState) {
     }));
 }
 
+/// Builds a compact bounded Tokio multi-thread runtime for the desktop Tauri shell so high-core
+/// hosts do not spawn dozens of idle async worker threads alongside `spawn_blocking` IPC handlers.
+#[cfg(not(target_os = "android"))]
+fn build_desktop_async_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(DESKTOP_TOKIO_WORKER_THREADS)
+        .max_blocking_threads(DESKTOP_TOKIO_MAX_BLOCKING_THREADS)
+        .thread_keep_alive(Duration::from_secs(DESKTOP_TOKIO_THREAD_KEEP_ALIVE_SECS))
+        .thread_name("stratomicon-async")
+        .enable_all()
+        .build()
+}
+
+/// Registers the bounded desktop Tokio runtime with Tauri before `Builder::default()` initializes
+/// the default runtime, returning the owning [`tokio::runtime::Runtime`] handle to keep alive.
+#[cfg(not(target_os = "android"))]
+fn install_bounded_desktop_async_runtime() -> Option<tokio::runtime::Runtime> {
+    match build_desktop_async_runtime() {
+        Ok(runtime) => {
+            tauri::async_runtime::set(runtime.handle().clone());
+            Some(runtime)
+        }
+        Err(error) => {
+            eprintln!(
+                "[warn][transport] Failed to initialize bounded desktop Tokio runtime; falling back to Tauri default: {error}"
+            );
+            None
+        }
+    }
+}
+
 /// Extracts a short static or owned panic payload string without allocating on unknown types.
 fn extract_panic_payload<'a>(panic_info: &'a panic::PanicHookInfo<'a>) -> &'a str {
     if let Some(message) = panic_info.payload().downcast_ref::<&str>() {
@@ -335,5 +377,22 @@ mod panic_hook_tests {
 
         drop(shared);
         assert!(!record_panic_crash_nonblocking(&weak, None, "dropped"));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_async_runtime_uses_bounded_two_worker_pool() {
+        let runtime = build_desktop_async_runtime().expect("build bounded desktop tokio runtime");
+        assert_eq!(
+            runtime.metrics().num_workers(),
+            DESKTOP_TOKIO_WORKER_THREADS,
+            "desktop Tauri Tokio runtime must stay bounded at DESKTOP_TOKIO_WORKER_THREADS"
+        );
+        let sum = runtime.block_on(async {
+            tokio::task::spawn_blocking(|| 21_u32 + 21_u32)
+                .await
+                .expect("blocking task completes")
+        });
+        assert_eq!(sum, 42);
     }
 }

@@ -69,7 +69,7 @@ const TRANSPORT_UNSUBSCRIBE_KEYS = Object.freeze([
 
 /**
  * Creates the 3-Region Tile App Shell skeleton and Plugin GUI Framework runtime.
- * @param {{ autoSaveDebounceMs?: number, documentObject: Document, dropCommitTimeoutMs?: number, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, hoverProbeTimeoutMs?: number, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, workspaceHoverSwitchDelayMs?: number }} options Shell host options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject: Document, dropCommitTimeoutMs?: number, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, hoverProbeTimeoutMs?: number, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, unfocusedMemoryTrimDelayMs?: number, workspaceHoverSwitchDelayMs?: number }} options Shell host options.
  * @returns {ShellHost}
  */
 export function createShellHost(options) {
@@ -563,6 +563,7 @@ export function createShellHost(options) {
         pluginManager,
         sessionStateController,
         state,
+        unfocusedMemoryTrimDelayMs: options.unfocusedMemoryTrimDelayMs,
     });
 
     bindShellChromeListeners({
@@ -693,7 +694,10 @@ async function bootstrapShellHost(hostDeps, transport) {
         });
     }
 
-    await pluginManager.loadUiPlugins(plugins, { skipDefaultWindow: true });
+    await pluginManager.loadUiPlugins(plugins, {
+        prefetchCoreModules: true,
+        skipDefaultWindow: true,
+    });
     if (state.disposed) {
         return;
     }

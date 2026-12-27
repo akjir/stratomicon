@@ -14,6 +14,7 @@ import { formatShellError } from "./dom.js";
 
 const CLOSING_PRUNE_REASONS = new Set(["hydrate", "plugin-unloaded", "reset", "window-closed"]);
 const DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS = 30_000;
+const DEFAULT_UNFOCUSED_BACKEND_TRIM_DELAY_MS = 60_000;
 const DIRTY_SESSION_REASONS = new Set([
     "layout",
     "mode",
@@ -45,8 +46,9 @@ const STRUCTURAL_CANCEL_REASONS = new Set([
 const TOPBAR_HEIGHT_PX = 36;
 
 /**
- * Binds `visibilitychange`, `pagehide`, `beforeunload`, idle memory trimming, and global UI error listeners.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, disposers: Array<() => void>, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, pluginManager: ShellPluginManager, sessionStateController: any, state: ShellHostState }} context Lifecycle observer context.
+ * Binds `visibilitychange`, `blur`/`focus`, `pagehide`, `beforeunload`, idle memory trimming,
+ * and global UI error listeners.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, disposers: Array<() => void>, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, pluginManager: ShellPluginManager, sessionStateController: any, state: ShellHostState, unfocusedMemoryTrimDelayMs?: number }} context Lifecycle observer context.
  */
 export function bindLifecycleUnloadListeners(context) {
     const {
@@ -58,6 +60,7 @@ export function bindLifecycleUnloadListeners(context) {
         pluginManager,
         sessionStateController,
         state,
+        unfocusedMemoryTrimDelayMs,
     } = context;
     const delayMs =
         typeof idleMemoryTrimDelayMs === "number" &&
@@ -65,8 +68,17 @@ export function bindLifecycleUnloadListeners(context) {
         idleMemoryTrimDelayMs >= 0
             ? idleMemoryTrimDelayMs
             : DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS;
+    const unfocusedDelayMs =
+        typeof unfocusedMemoryTrimDelayMs === "number" &&
+        Number.isFinite(unfocusedMemoryTrimDelayMs) &&
+        unfocusedMemoryTrimDelayMs >= 0
+            ? unfocusedMemoryTrimDelayMs
+            : DEFAULT_UNFOCUSED_BACKEND_TRIM_DELAY_MS;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let idleMemoryTrimTimer = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let unfocusedBackendTrimTimer = null;
+    let isWindowFocused = true;
 
     const clearIdleMemoryTrimTimer = () => {
         if (idleMemoryTrimTimer !== null) {
@@ -75,14 +87,22 @@ export function bindLifecycleUnloadListeners(context) {
         }
     };
 
+    const clearUnfocusedBackendTrimTimer = () => {
+        if (unfocusedBackendTrimTimer !== null) {
+            clearTimeout(unfocusedBackendTrimTimer);
+            unfocusedBackendTrimTimer = null;
+        }
+    };
+
     const scheduleIdleMemoryTrim = () => {
         clearIdleMemoryTrimTimer();
+        clearUnfocusedBackendTrimTimer();
         if (documentObject.visibilityState !== "hidden") {
             return;
         }
         idleMemoryTrimTimer = setTimeout(() => {
             idleMemoryTrimTimer = null;
-            if (documentObject.visibilityState === "hidden") {
+            if (!state.disposed && documentObject.visibilityState === "hidden") {
                 pluginManager.trimLazyPluginRuntimes();
                 if (typeof state.transport?.trimMemory === "function") {
                     void state.transport.trimMemory().catch(() => {});
@@ -91,14 +111,47 @@ export function bindLifecycleUnloadListeners(context) {
         }, delayMs);
     };
 
+    const scheduleUnfocusedBackendTrim = () => {
+        clearUnfocusedBackendTrimTimer();
+        if (isWindowFocused || documentObject.visibilityState === "hidden") {
+            return;
+        }
+        unfocusedBackendTrimTimer = setTimeout(() => {
+            unfocusedBackendTrimTimer = null;
+            if (!state.disposed && !isWindowFocused && documentObject.visibilityState !== "hidden") {
+                if (typeof state.transport?.trimMemory === "function") {
+                    void state.transport.trimMemory().catch(() => {});
+                }
+            }
+        }, unfocusedDelayMs);
+    };
+
+    const markWindowActive = () => {
+        isWindowFocused = true;
+        clearUnfocusedBackendTrimTimer();
+    };
+
     addListener(documentObject, "visibilitychange", () => {
         if (documentObject.visibilityState === "hidden") {
             void sessionStateController.flush({ immediate: true });
             scheduleIdleMemoryTrim();
         } else {
             clearIdleMemoryTrimTimer();
+            if (!isWindowFocused) {
+                scheduleUnfocusedBackendTrim();
+            }
         }
     });
+    addListener(globalObject, "blur", () => {
+        if (documentObject.activeElement?.tagName?.toUpperCase() === "IFRAME") {
+            return;
+        }
+        isWindowFocused = false;
+        scheduleUnfocusedBackendTrim();
+    });
+    addListener(globalObject, "focus", markWindowActive);
+    addListener(documentObject, "pointerdown", markWindowActive, true);
+    addListener(documentObject, "keydown", markWindowActive, true);
     addListener(globalObject, "pagehide", () => {
         void sessionStateController.flush({ immediate: true, keepalive: true });
     });
@@ -107,7 +160,7 @@ export function bindLifecycleUnloadListeners(context) {
     });
 
     bindGlobalUiErrorHandlers(addListener, globalObject, state);
-    disposers.push(clearIdleMemoryTrimTimer);
+    disposers.push(clearIdleMemoryTrimTimer, clearUnfocusedBackendTrimTimer);
 }
 
 /**

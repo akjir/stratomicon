@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use stratomicon_library::nom_base::FileNode;
@@ -41,6 +42,9 @@ use super::sync::{
     rebuild_connection_from_vault_directory, rebuild_staging_bulk_from_vault_directory,
     sync_connection_from_vault_directory,
 };
+
+/// Default `SQLite` busy wait timeout (milliseconds) restored after non-blocking WAL checkpoints.
+const INDEX_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Read-only `SQLite` WAL query connection strictly enforcing `SQLITE_OPEN_READ_ONLY` and
 /// `PRAGMA query_only = ON` so parallel reader threads can never mutate the disposable cache.
@@ -928,14 +932,35 @@ impl VaultIndex {
         self.get_stats()
     }
 
-    /// Releases unused `SQLite` page cache memory and passively checkpoints WAL frames.
+    /// Releases unused `SQLite` page cache memory and attempts a non-blocking WAL truncate checkpoint.
+    ///
+    /// Temporarily sets `busy_timeout = 0` so an active external or pooled reader pinning a WAL
+    /// snapshot never stalls the writer mutex, always restoring `busy_timeout = 5000` afterward.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::IndexFailure`] when `SQLite` fails to run memory trim pragmas.
     pub(crate) fn trim_memory(&mut self) -> Result<(), CoreError> {
         self.connection
-            .execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;")
+            .busy_timeout(Duration::ZERO)
+            .map_err(wrap_sqlite_error)?;
+        let checkpoint_result = self
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let restore_result = self
+            .connection
+            .busy_timeout(Duration::from_millis(INDEX_BUSY_TIMEOUT_MS));
+        restore_result.map_err(wrap_sqlite_error)?;
+        if let Err(error) = checkpoint_result {
+            if !matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            ) {
+                return Err(wrap_sqlite_error(error));
+            }
+        }
+        self.connection
+            .execute_batch("PRAGMA shrink_memory;")
             .map_err(wrap_sqlite_error)
     }
 
@@ -1927,5 +1952,111 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
             finalize_result.is_err(),
             "finalize_for_rename must return Err when WAL checkpoint is blocked by an active reader"
         );
+    }
+
+    #[test]
+    fn open_applies_journal_size_limit_and_trim_memory_truncates_wal_without_blocking_readers() {
+        let database_path = temp_index_path("trim-truncate-wal");
+        let parent_directory = database_path.parent().expect("parent").to_path_buf();
+        let wal_path = PathBuf::from(format!("{}-wal", database_path.display()));
+        let mut index = VaultIndex::open(&database_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+
+        let expected_limit: i64 = if cfg!(target_os = "android") {
+            1_048_576
+        } else {
+            2_097_152
+        };
+        let journal_limit: i64 = index
+            .connection
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .expect("query journal_size_limit");
+        assert_eq!(
+            journal_limit, expected_limit,
+            "VaultIndex::open must configure a bounded PRAGMA journal_size_limit"
+        );
+
+        let alpha_path = RelativeNomPath::parse("Alpha.nom").expect("parse Alpha.nom");
+        let alpha_file =
+            parse_nom_base_str("NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n")
+                .expect("parse Alpha");
+        index
+            .upsert_entity(
+                &alpha_path,
+                &alpha_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:alpha",
+            )
+            .expect("upsert Alpha");
+        let wal_len_before = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        assert!(
+            wal_len_before > 0,
+            "WAL file should contain frames before trim_memory"
+        );
+
+        index
+            .trim_memory()
+            .expect("trim_memory truncates unblocked WAL");
+        let wal_len_after = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        assert_eq!(
+            wal_len_after, 0,
+            "trim_memory must truncate unpinned WAL file to 0 bytes"
+        );
+
+        // Pin WAL read mark with an external reader and verify trim_memory does not fail or stall.
+        let external_reader = Connection::open_with_flags(
+            &database_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open external reader");
+        external_reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM entities;")
+            .expect("pin WAL snapshot");
+
+        let beta_path = RelativeNomPath::parse("Beta.nom").expect("parse Beta.nom");
+        let beta_file =
+            parse_nom_base_str("NOM 1.0.0\n\nrecord 5bEtAb0002 2026-12-23T09:01:00Z {\n}\n")
+                .expect("parse Beta");
+        index
+            .upsert_entity(
+                &beta_path,
+                &beta_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:beta",
+            )
+            .expect("upsert Beta while reader pins WAL");
+
+        let started = std::time::Instant::now();
+        index
+            .trim_memory()
+            .expect("trim_memory must remain non-fatal when WAL is pinned by a reader");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "trim_memory must not stall on busy_timeout while a reader pins WAL"
+        );
+
+        let restored_timeout: i64 = index
+            .connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("query busy_timeout");
+        assert_eq!(
+            restored_timeout, 5_000,
+            "trim_memory must restore PRAGMA busy_timeout after checkpoint"
+        );
+
+        drop(external_reader);
+        index
+            .trim_memory()
+            .expect("trim_memory truncates WAL after reader releases snapshot");
+        let wal_len_final = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        assert_eq!(
+            wal_len_final, 0,
+            "trim_memory must truncate WAL once external reader closes"
+        );
+
+        drop(index);
+        let _ = fs::remove_dir_all(&parent_directory);
     }
 }

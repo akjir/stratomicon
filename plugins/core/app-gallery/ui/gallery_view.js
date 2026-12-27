@@ -27,10 +27,14 @@ import {
     isImageRelativePath,
     splitStemExtension,
 } from "./gallery_model.js";
-import { createManagedGalleryLoader } from "./gallery_source_loader.js";
+import {
+    clearGalleryThumbnailCache,
+    createManagedGalleryLoader,
+} from "./gallery_source_loader.js";
 
 const EAGER_THUMBNAIL_FALLBACK_CAP = 60;
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
+const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 const SEARCH_DEBOUNCE_MS = 120;
 const SORT_LABELS = Object.freeze([
     ["name_asc", "Name A-Z"],
@@ -51,6 +55,8 @@ const SORT_LABELS = Object.freeze([
  *   fileInput: HTMLInputElement,
  *   foldersDrawerContainer: HTMLElement | null,
  *   gridElement: HTMLElement | null,
+ *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
+ *   isTileHidden: boolean,
  *   searchDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   searchQuery: string,
  *   selectedPath: string | null,
@@ -70,11 +76,18 @@ const SORT_LABELS = Object.freeze([
  *   documentObject: Document,
  *   getPreferences: () => import("./gallery_model.js").GalleryPreferences,
  *   globalObject: StratomiconGlobalObject,
+ *   hiddenTileTrimDelayMs?: number,
  *   onStateChanged: () => void,
  * }} options Controller dependencies.
  */
 export function createGalleryWorkspaceController(options) {
     const { context, documentObject, getPreferences, globalObject, onStateChanged } = options;
+    const hiddenTileTrimDelayMs =
+        typeof options.hiddenTileTrimDelayMs === "number" &&
+        Number.isFinite(options.hiddenTileTrimDelayMs) &&
+        options.hiddenTileTrimDelayMs >= 0
+            ? options.hiddenTileTrimDelayMs
+            : HIDDEN_TILE_TRIM_DELAY_MS;
     const shell = context.shell;
     const transport = context.transport;
     const filesApi = context.files;
@@ -109,6 +122,13 @@ export function createGalleryWorkspaceController(options) {
         if (eventRefreshTimerId !== null) {
             clearTimeout(eventRefreshTimerId);
             eventRefreshTimerId = null;
+        }
+    };
+
+    const clearPaneHiddenTrimTimer = (pane) => {
+        if (pane.hiddenTileTrimTimerId !== null) {
+            clearTimeout(pane.hiddenTileTrimTimerId);
+            pane.hiddenTileTrimTimerId = null;
         }
     };
 
@@ -159,6 +179,7 @@ export function createGalleryWorkspaceController(options) {
             cacheBustSequence += 1;
             globalCacheBustToken = cacheBustSequence;
             dimensionsByPath.clear();
+            clearGalleryThumbnailCache();
         }
         loadGeneration += 1;
         const currentGeneration = loadGeneration;
@@ -588,6 +609,7 @@ export function createGalleryWorkspaceController(options) {
     };
 
     const cleanupPane = (pane) => {
+        clearPaneHiddenTrimTimer(pane);
         clearPaneSearchTimer(pane);
         disposeThumbnailResources(pane);
         pane.container.classList?.remove("app-gallery-drop-active");
@@ -627,6 +649,8 @@ export function createGalleryWorkspaceController(options) {
             fileInput,
             foldersDrawerContainer: null,
             gridElement: null,
+            hiddenTileTrimTimerId: null,
+            isTileHidden: false,
             searchDebounceTimerId: null,
             searchQuery: typeof saved?.searchQuery === "string" ? saved.searchQuery : "",
             selectedPath:
@@ -749,15 +773,37 @@ export function createGalleryWorkspaceController(options) {
             fileInput.value = "";
         });
 
+        const onTileVisibility = (event) => {
+            const visible = Boolean(/** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible);
+            pane.isTileHidden = !visible;
+            clearPaneHiddenTrimTimer(pane);
+            if (!visible) {
+                pane.hiddenTileTrimTimerId = setTimeout(() => {
+                    pane.hiddenTileTrimTimerId = null;
+                    if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
+                        for (const loader of pane.thumbnailLoaders) {
+                            loader.trimMemory();
+                        }
+                    }
+                }, hiddenTileTrimDelayMs);
+            } else {
+                for (const loader of pane.thumbnailLoaders) {
+                    loader.restoreIfTrimmed();
+                }
+            }
+        };
+
         container.addEventListener("paste", onPaste);
         container.addEventListener("dragover", onDragOver);
         container.addEventListener("dragleave", onDragLeave);
         container.addEventListener("drop", onDrop);
+        container.addEventListener("stratomicon:tile-visibility", onTileVisibility);
         pane.disposers.push(
             () => container.removeEventListener("paste", onPaste),
             () => container.removeEventListener("dragover", onDragOver),
             () => container.removeEventListener("dragleave", onDragLeave),
-            () => container.removeEventListener("drop", onDrop)
+            () => container.removeEventListener("drop", onDrop),
+            () => container.removeEventListener("stratomicon:tile-visibility", onTileVisibility)
         );
 
         syncWindowView(pane);

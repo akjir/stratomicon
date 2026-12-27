@@ -26,6 +26,8 @@ import {
     disposePluginRuntime,
     trimPluginMemory,
 } from "../../plugins/core/app-gallery/ui/app-gallery.js";
+import { createManagedGalleryLoader } from "../../plugins/core/app-gallery/ui/gallery_source_loader.js";
+import { createGalleryWorkspaceController } from "../../plugins/core/app-gallery/ui/gallery_view.js";
 import { handleExternalOsDrop } from "../../plugins/core/app-gallery/ui/gallery_actions.js";
 import {
     buildNomImageBlockSnippet,
@@ -759,4 +761,232 @@ test("handleExternalOsDrop strips Windows verbatim/UNC prefixes and routes in-va
         assert.equal(ctx.importedCalls.length, 1);
         assert.equal(ctx.importedCalls[0].targetRelativePath, "assets/images/sunset.webp");
     }
+});
+
+test("gallery_source_loader downscales large raster thumbnails via offscreen canvas, caches/revokes Blob URLs, skips SVG/GIF, and falls back on canvas errors", async (t) => {
+    const doc = createMockDocument();
+    const createdImages = [];
+    const drawCalls = [];
+    let canvasCreateCount = 0;
+    let throwOnDraw = false;
+    let blobSeq = 0;
+    const revokedUrls = [];
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const element = origCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "img") {
+            createdImages.push(element);
+        } else if (String(tagName).toLowerCase() === "canvas") {
+            canvasCreateCount += 1;
+            element.width = 0;
+            element.height = 0;
+            element.getContext = () => ({
+                drawImage(source, dx, dy, dw, dh) {
+                    if (throwOnDraw) {
+                        throw new Error("SecurityError: tainted canvas");
+                    }
+                    drawCalls.push({ dh, dw, dx, dy, src: source.src });
+                },
+            });
+            element.toBlob = (callback, mimeType) => {
+                callback(new Blob([new Uint8Array([1, 2, 3])], { type: mimeType }));
+            };
+        }
+        return element;
+    };
+
+    const globalObject = {
+        Blob,
+        URL: {
+            createObjectURL() {
+                blobSeq += 1;
+                return `blob:gallery-thumb-${blobSeq}`;
+            },
+            revokeObjectURL(url) {
+                revokedUrls.push(url);
+            },
+        },
+        document: doc,
+    };
+    const transport = {
+        resolveVaultFileUrl(relativePath) {
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+    };
+
+    t.after(() => {
+        disposePluginRuntime();
+    });
+
+    // 1. Oversized 2736x3648 JPEG downscales to 384x512 Blob URL while reporting original dimensions.
+    const targetImg = doc.createElement("img");
+    let reportedMetrics = null;
+    const loader = createManagedGalleryLoader({
+        globalObject,
+        imageElement: targetImg,
+        onLoaded: (metrics) => {
+            reportedMetrics = metrics;
+        },
+        transport,
+    });
+    loader.load("photos/camera.jpg");
+    const probeImg = createdImages.at(-1);
+    assert.notEqual(probeImg, targetImg, "raster load must probe offscreen before assigning src");
+    assert.equal(probeImg.crossOrigin, "anonymous");
+    probeImg.naturalWidth = 2736;
+    probeImg.naturalHeight = 3648;
+    probeImg.dispatchEvent({ type: "load" });
+
+    assert.equal(drawCalls.length, 1);
+    assert.equal(drawCalls[0].dw, 384);
+    assert.equal(drawCalls[0].dh, 512);
+    assert.equal(probeImg.getAttribute("src"), null, "full-res probe image must be cleared immediately");
+    assert.equal(targetImg.src, "blob:gallery-thumb-1");
+
+    // Display image load reports original unscaled dimensions.
+    targetImg.naturalWidth = 384;
+    targetImg.naturalHeight = 512;
+    targetImg.dispatchEvent({ type: "load" });
+    assert.deepEqual(reportedMetrics, { naturalHeight: 3648, naturalWidth: 2736 });
+
+    // 2. Second loader for the same URL hits LRU cache without re-running canvas drawImage.
+    const secondImg = doc.createElement("img");
+    let secondMetrics = null;
+    const secondLoader = createManagedGalleryLoader({
+        globalObject,
+        imageElement: secondImg,
+        onLoaded: (metrics) => {
+            secondMetrics = metrics;
+        },
+        transport,
+    });
+    secondLoader.load("photos/camera.jpg");
+    assert.equal(drawCalls.length, 1, "cache hit must avoid re-encoding thumbnail");
+    assert.equal(secondImg.src, "blob:gallery-thumb-1");
+    secondImg.dispatchEvent({ type: "load" });
+    assert.deepEqual(secondMetrics, { naturalHeight: 3648, naturalWidth: 2736 });
+
+    // 3. SVG and GIF bypass canvas downscaling completely.
+    const svgImg = doc.createElement("img");
+    const svgLoader = createManagedGalleryLoader({ globalObject, imageElement: svgImg, transport });
+    svgLoader.load("icons/logo.svg");
+    assert.equal(svgImg.src, "stratomicon-plugin://localhost/vault/icons/logo.svg");
+
+    const gifImg = doc.createElement("img");
+    const gifLoader = createManagedGalleryLoader({ globalObject, imageElement: gifImg, transport });
+    gifLoader.load("anim/loop.gif");
+    assert.equal(gifImg.src, "stratomicon-plugin://localhost/vault/anim/loop.gif");
+
+    // 4. Canvas SecurityError falls back cleanly to direct URL.
+    throwOnDraw = true;
+    const fallbackImg = doc.createElement("img");
+    const fallbackLoader = createManagedGalleryLoader({
+        globalObject,
+        imageElement: fallbackImg,
+        transport,
+    });
+    fallbackLoader.load("photos/tainted.png");
+    const taintedProbe = createdImages.at(-1);
+    taintedProbe.naturalWidth = 2000;
+    taintedProbe.naturalHeight = 1000;
+    taintedProbe.dispatchEvent({ type: "load" });
+    assert.equal(fallbackImg.src, "stratomicon-plugin://localhost/vault/photos/tainted.png");
+    throwOnDraw = false;
+
+    // 5. Concurrent uncached loads reuse a single Blob URL and memoized canvas capability probes.
+    const concurrentImgA = doc.createElement("img");
+    const concurrentImgB = doc.createElement("img");
+    const concurrentLoaderA = createManagedGalleryLoader({
+        globalObject,
+        imageElement: concurrentImgA,
+        transport,
+    });
+    const concurrentLoaderB = createManagedGalleryLoader({
+        globalObject,
+        imageElement: concurrentImgB,
+        transport,
+    });
+    const canvasCountBeforeConcurrent = canvasCreateCount;
+    concurrentLoaderA.load("photos/concurrent.jpg");
+    const probeA = createdImages.at(-1);
+    concurrentLoaderB.load("photos/concurrent.jpg");
+    const probeB = createdImages.at(-1);
+    assert.equal(
+        canvasCreateCount,
+        canvasCountBeforeConcurrent,
+        "cached canvas feature detection must not allocate probe canvases per image"
+    );
+    probeA.naturalWidth = 2000;
+    probeA.naturalHeight = 1000;
+    probeB.naturalWidth = 2000;
+    probeB.naturalHeight = 1000;
+    probeA.dispatchEvent({ type: "load" });
+    probeB.dispatchEvent({ type: "load" });
+    assert.equal(
+        concurrentImgB.src,
+        concurrentImgA.src,
+        "concurrent completion for the same URL must reuse the first cached Blob URL"
+    );
+
+    // 6. trimPluginMemory releases references and revokes cached Blob URLs.
+    trimPluginMemory();
+    assert.deepEqual(revokedUrls, ["blob:gallery-thumb-1", "blob:gallery-thumb-2"]);
+    assert.equal(targetImg.getAttribute("src"), null);
+    assert.equal(secondImg.getAttribute("src"), null);
+
+    loader.dispose();
+    secondLoader.dispose();
+    svgLoader.dispose();
+    gifLoader.dispose();
+    fallbackLoader.dispose();
+    concurrentLoaderA.dispose();
+    concurrentLoaderB.dispose();
+});
+
+test("gallery_view trims hidden workspace tiles after grace delay and restores thumbnails when visible again", async (t) => {
+    const harness = createFakeGalleryShellHarness([makeImageEntry("assets/one.png", 1024, 1000)]);
+    const controller = createGalleryWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({ galleryDensity: "medium", importFolder: "assets/images" }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => {
+        controller.dispose();
+        disposePluginRuntime();
+    });
+
+    const container = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmount = controller.mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-hide",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    const thumbImg = container.querySelector("img.app-gallery-card-img");
+    assert.ok(thumbImg);
+    assert.equal(thumbImg.src, "stratomicon-plugin://localhost/vault/assets/one.png");
+
+    container.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(
+        thumbImg.getAttribute("src"),
+        null,
+        "hidden gallery tile must trim decoded thumbnail src after grace delay"
+    );
+
+    container.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        thumbImg.src,
+        "stratomicon-plugin://localhost/vault/assets/one.png",
+        "returning to gallery tile must restore thumbnail src immediately"
+    );
 });

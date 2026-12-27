@@ -40,6 +40,7 @@ import {
     stepZoomPercent,
 } from "../../plugins/core/app-images/ui/image_model.js";
 import { createManagedImageLoader } from "../../plugins/core/app-images/ui/image_source_loader.js";
+import { createImageViewerWorkspaceController } from "../../plugins/core/app-images/ui/image_viewer_workspace.js";
 import { createImageViewportController } from "../../plugins/core/app-images/ui/image_viewport.js";
 import { createMockDocument, MockElement } from "./helpers/mock_dom.mjs";
 
@@ -1081,4 +1082,140 @@ test("app-images:viewer renders host-granted out-of-vault system images via <img
     // Closing the viewer window revokes the active system grant cleanly.
     unmountPane();
     assert.deepEqual(revokedTokens, [svgToken, secondToken], "closing viewer must revoke active system grant");
+});
+
+test("image_source_loader downscales oversized block previews when maxEdgePx is set, keeps viewer full-res, and trims hidden viewer tiles", async (t) => {
+    const doc = createMockDocument();
+    const createdImages = [];
+    const drawCalls = [];
+    let blobSeq = 0;
+    const revokedUrls = [];
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const element = origCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "img") {
+            createdImages.push(element);
+        } else if (String(tagName).toLowerCase() === "canvas") {
+            element.width = 0;
+            element.height = 0;
+            element.getContext = () => ({
+                drawImage(source, dx, dy, dw, dh) {
+                    drawCalls.push({ dh, dw, src: source.src });
+                },
+            });
+            element.toBlob = (callback, mimeType) => {
+                callback(new Blob([new Uint8Array([9, 8, 7])], { type: mimeType }));
+            };
+        }
+        return element;
+    };
+
+    const globalObject = {
+        Blob,
+        URL: {
+            createObjectURL() {
+                blobSeq += 1;
+                return `blob:image-preview-${blobSeq}`;
+            },
+            revokeObjectURL(url) {
+                revokedUrls.push(url);
+            },
+        },
+        document: doc,
+    };
+    const transport = {
+        resolveVaultFileUrl(relativePath) {
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+    };
+
+    t.after(() => {
+        disposePluginRuntime();
+    });
+
+    // Block preview (maxEdgePx = 1280) downscales 2736x3648 JPEG to 960x1280.
+    const blockImg = doc.createElement("img");
+    let reportedMetrics = null;
+    const blockLoader = createManagedImageLoader({
+        globalObject,
+        imageElement: blockImg,
+        maxEdgePx: 1280,
+        onLoaded: (metrics) => {
+            reportedMetrics = metrics;
+        },
+        scope: "lazy",
+        transport,
+    });
+    blockLoader.load("photos/big.jpg");
+    const probeImg = createdImages.at(-1);
+    probeImg.naturalWidth = 2736;
+    probeImg.naturalHeight = 3648;
+    probeImg.dispatchEvent({ type: "load" });
+    assert.equal(drawCalls.length, 1);
+    assert.equal(drawCalls[0].dw, 960);
+    assert.equal(drawCalls[0].dh, 1280);
+    assert.equal(blockImg.src, "blob:image-preview-1");
+    blockImg.dispatchEvent({ type: "load" });
+    assert.deepEqual(reportedMetrics, { naturalHeight: 3648, naturalWidth: 2736 });
+
+    // Viewer loader (no maxEdgePx) loads full-resolution URL directly.
+    const viewerImg = doc.createElement("img");
+    const viewerLoader = createManagedImageLoader({
+        globalObject,
+        imageElement: viewerImg,
+        scope: "workspace",
+        transport,
+    });
+    viewerLoader.load("photos/big.jpg");
+    assert.equal(viewerImg.src, "stratomicon-plugin://localhost/vault/photos/big.jpg");
+    assert.equal(drawCalls.length, 1);
+
+    trimPluginMemory();
+    assert.deepEqual(revokedUrls, ["blob:image-preview-1"]);
+    blockLoader.dispose();
+    viewerLoader.dispose();
+
+    // Hidden Image viewer tile trims after grace delay and restores on visibility return.
+    const harness = createFakeImagesShellHarness([makeImageEntry("photos/big.jpg", 2_000_000, 1000)]);
+    const workspace = createImageViewerWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({
+            defaultBackdrop: "theme",
+            defaultFitMode: "fit",
+            pixelatedRendering: false,
+        }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+
+    const paneContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmount = workspace.mount({
+        container: paneContainer,
+        launchParams: { relativePath: "photos/big.jpg" },
+        restoredState: null,
+        windowId: "win-viewer-hide",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    const mountedImg = paneContainer.querySelector("img.image-viewer-img");
+    assert.ok(mountedImg);
+    assert.equal(mountedImg.src, "stratomicon-plugin://localhost/vault/photos/big.jpg");
+
+    paneContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(mountedImg.getAttribute("src"), null, "hidden viewer tile must trim image src");
+
+    paneContainer.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        mountedImg.src,
+        "stratomicon-plugin://localhost/vault/photos/big.jpg",
+        "visible viewer tile must restore image src immediately"
+    );
 });

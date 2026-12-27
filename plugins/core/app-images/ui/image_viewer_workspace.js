@@ -16,6 +16,7 @@ import {
 import { createImageViewportController } from "./image_viewport.js";
 
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
+const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 
 /**
  * @typedef {{
@@ -23,6 +24,8 @@ const EVENT_REFRESH_DEBOUNCE_MS = 120;
  *   disposers: Array<() => void>,
  *   explicitSiblingPaths: Array<string> | null,
  *   fileName: string,
+ *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
+ *   isTileHidden: boolean,
  *   relativePath: string | null,
  *   sizeBytes: number,
  *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
@@ -39,11 +42,18 @@ const EVENT_REFRESH_DEBOUNCE_MS = 120;
  *   documentObject: Document,
  *   getPreferences: () => import("./image_model.js").ImagePreferences,
  *   globalObject: StratomiconGlobalObject,
+ *   hiddenTileTrimDelayMs?: number,
  *   onStateChanged: () => void,
  * }} options Controller dependencies.
  */
 export function createImageViewerWorkspaceController(options) {
     const { context, documentObject, getPreferences, globalObject, onStateChanged } = options;
+    const hiddenTileTrimDelayMs =
+        typeof options.hiddenTileTrimDelayMs === "number" &&
+        Number.isFinite(options.hiddenTileTrimDelayMs) &&
+        options.hiddenTileTrimDelayMs >= 0
+            ? options.hiddenTileTrimDelayMs
+            : HIDDEN_TILE_TRIM_DELAY_MS;
     const shell = context.shell;
     const transport = context.transport;
 
@@ -328,7 +338,15 @@ export function createImageViewerWorkspaceController(options) {
         }, EVENT_REFRESH_DEBOUNCE_MS);
     };
 
+    const clearPaneHiddenTrimTimer = (pane) => {
+        if (pane.hiddenTileTrimTimerId !== null) {
+            clearTimeout(pane.hiddenTileTrimTimerId);
+            pane.hiddenTileTrimTimerId = null;
+        }
+    };
+
     const cleanupPane = (pane) => {
+        clearPaneHiddenTrimTimer(pane);
         disposeViewport(pane);
         revokePaneSystemFile(pane);
         for (const dispose of pane.disposers) {
@@ -392,6 +410,8 @@ export function createImageViewerWorkspaceController(options) {
             disposers: [],
             explicitSiblingPaths,
             fileName: seededFileName,
+            hiddenTileTrimTimerId: null,
+            isTileHidden: false,
             relativePath: seededPath,
             sizeBytes: seededSizeBytes,
             systemFile: seededSystemFile,
@@ -406,6 +426,28 @@ export function createImageViewerWorkspaceController(options) {
                 windowShell.onCaptureCloseState(() => serializePaneState(pane))
             );
         }
+
+        const onTileVisibility = (event) => {
+            const visible = Boolean(
+                /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible
+            );
+            pane.isTileHidden = !visible;
+            clearPaneHiddenTrimTimer(pane);
+            if (!visible) {
+                pane.hiddenTileTrimTimerId = setTimeout(() => {
+                    pane.hiddenTileTrimTimerId = null;
+                    if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
+                        pane.viewportController?.trimMemory();
+                    }
+                }, hiddenTileTrimDelayMs);
+            } else {
+                pane.viewportController?.restoreIfTrimmed();
+            }
+        };
+        container.addEventListener("stratomicon:tile-visibility", onTileVisibility);
+        pane.disposers.push(() =>
+            container.removeEventListener("stratomicon:tile-visibility", onTileVisibility)
+        );
 
         syncWindowView(pane);
         if (pane.systemFile === null) {

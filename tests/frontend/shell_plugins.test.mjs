@@ -1331,3 +1331,111 @@ test("sortPluginsForLoad topologically orders dependencies before dependents and
         "disabled toggle tooltip must identify the missing prerequisite plugin"
     );
 });
+
+test("loadUiPlugins prefetches eligible Core ES modules concurrently while activating in deterministic topological order", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const importOrder = [];
+    const activateOrder = [];
+    /** @type {Map<string, { promise: Promise<unknown>, reject: (err: Error) => void, resolve: (mod: unknown) => void }>} */
+    const deferredByUrl = new Map();
+
+    const makeCoreDescriptor = (id, entry, options = {}) => ({
+        active: true,
+        enabled: true,
+        id,
+        name: id,
+        origin: "core",
+        packageSha256: "1111111111111111111111111111111111111111111111111111111111111111",
+        required: Boolean(options.required),
+        requires: options.requires ?? [],
+        riskLevel: "low",
+        status: "active",
+        ui: { entry, styles: null, tagName: null },
+        uiSlots: [
+            {
+                default: Boolean(options.required),
+                id: `${id}-win`,
+                placement: "top",
+                region: "window",
+                title: id,
+                windowMode: "multi",
+            },
+        ],
+    });
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                makeCoreDescriptor("core-c", "ui/c.js", { requires: ["core-b"] }),
+                makeCoreDescriptor("core-broken", "ui/broken.js"),
+                makeCoreDescriptor("core-b", "ui/b.js"),
+                makeCoreDescriptor("core-a", "ui/a.js", { required: true }),
+            ];
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        importPluginModule: (url) => {
+            importOrder.push(url);
+            const existing = deferredByUrl.get(url);
+            if (existing) {
+                return existing.promise;
+            }
+            /** @type {(mod: unknown) => void} */
+            let resolve = () => {};
+            /** @type {(err: Error) => void} */
+            let reject = () => {};
+            const promise = new Promise((resolvePromise, rejectPromise) => {
+                resolve = resolvePromise;
+                reject = rejectPromise;
+            });
+            deferredByUrl.set(url, { promise, reject, resolve });
+            return promise;
+        },
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await flushMicrotasks();
+    assert.equal(
+        importOrder.length,
+        4,
+        "all 4 eligible Core plugin ES modules must begin importing concurrently before any resolves"
+    );
+
+    const urlFor = (pluginId) => importOrder.find((url) => url.includes(`/${pluginId}/`));
+    // Resolve modules in reverse topological order plus one rejection to prove deterministic activation.
+    deferredByUrl.get(urlFor("core-c")).resolve({
+        activate() {
+            activateOrder.push("core-c");
+            return { dispose() {} };
+        },
+    });
+    deferredByUrl.get(urlFor("core-broken")).reject(new Error("boom import"));
+    deferredByUrl.get(urlFor("core-b")).resolve({
+        activate() {
+            activateOrder.push("core-b");
+            return { dispose() {} };
+        },
+    });
+    deferredByUrl.get(urlFor("core-a")).resolve({
+        activate() {
+            activateOrder.push("core-a");
+            return { dispose() {} };
+        },
+    });
+
+    await app.ready;
+    assert.deepEqual(
+        activateOrder,
+        ["core-a", "core-b", "core-c"],
+        "Core plugins must still activate in strict topological order despite out-of-order concurrent module resolution"
+    );
+});

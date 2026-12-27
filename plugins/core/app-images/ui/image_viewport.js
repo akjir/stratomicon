@@ -523,6 +523,9 @@ export function createImageViewportController(options) {
         reload(cacheBustToken = Date.now()) {
             loadFile(currentFile, { cacheBustToken });
         },
+        restoreIfTrimmed() {
+            loader.restoreIfTrimmed();
+        },
         setSiblings(nextSiblings) {
             siblings = Array.isArray(nextSiblings) ? nextSiblings : [];
             updateSiblingControls();

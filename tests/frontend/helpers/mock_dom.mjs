@@ -1186,10 +1186,13 @@ function createCustomElementInstance(documentObject, tagName, customElementClass
  * @returns {object}
  */
 function createDispatchedEvent(target, rawEvent) {
-    return {
+    const bubbles = typeof rawEvent?.bubbles === "boolean" ? rawEvent.bubbles : true;
+    const cancelable = typeof rawEvent?.cancelable === "boolean" ? rawEvent.cancelable : false;
+    const dispatchedEvent = {
         altKey: false,
-        bubbles: true,
+        bubbles,
         button: 0,
+        cancelable,
         ctrlKey: false,
         currentTarget: target,
         defaultPrevented: false,
@@ -1212,6 +1215,10 @@ function createDispatchedEvent(target, rawEvent) {
         _immediateStopped: false,
         _stopped: false,
     };
+    if (rawEvent && "detail" in rawEvent) {
+        dispatchedEvent.detail = rawEvent.detail;
+    }
+    return dispatchedEvent;
 }
 
 /**

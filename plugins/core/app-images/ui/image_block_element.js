@@ -25,6 +25,7 @@ import { createManagedImageLoader } from "./image_source_loader.js";
 export const IMAGE_BLOCK_TAG_NAME = "stratomicon-image-block";
 
 const COPY_FEEDBACK_MS = 1500;
+const IMAGE_BLOCK_MAX_PREVIEW_EDGE_PX = 1280;
 const MAX_FIELD_SCALARS = 512;
 const MAX_PICKER_VISIBLE_ITEMS = 60;
 const PICKER_FILTER_DEBOUNCE_MS = 100;
@@ -432,6 +433,7 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
         const loader = createManagedImageLoader({
             globalObject: nom.globalObject ?? globalThis,
             imageElement: image,
+            maxEdgePx: IMAGE_BLOCK_MAX_PREVIEW_EDGE_PX,
             onError: () => {
                 const notice = documentObject.createElement("div");
                 notice.className = "image-block-missing";

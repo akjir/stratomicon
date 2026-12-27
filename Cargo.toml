@@ -55,4 +55,15 @@ debug = false
 [profile.release]
 codegen-units = 1
 lto = true
+opt-level = "s"
+panic = "abort"
 strip = "symbols"
+
+[profile.release.package.stratomicon-core]
+opt-level = 3
+
+[profile.release.package.stratomicon-library]
+opt-level = 3
+
+[profile.release.package.stratomicon-ruleset]
+opt-level = 3

@@ -13,6 +13,14 @@
 import { decodeBase64ToBytes, mimeTypeForImagePath } from "./image_model.js";
 
 /**
+ * @typedef {{
+ *   blobUrl: string,
+ *   cached: boolean,
+ *   naturalHeight: number,
+ *   naturalWidth: number,
+ *   refCount: number,
+ *   urlBridge: { createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | null | undefined,
+ * }} CachedImagePreview
  * @typedef {"lazy" | "workspace"} ImageLoaderScope
  * @typedef {{
  *   displayPath?: string,
@@ -34,17 +42,29 @@ import { decodeBase64ToBytes, mimeTypeForImagePath } from "./image_model.js";
 /** @type {Set<ManagedImageEntry>} */
 const ACTIVE_MANAGED_LOADERS = new Set();
 
+/** @type {WeakMap<Document, boolean>} */
+const CANVAS_SUPPORT_BY_DOCUMENT = new WeakMap();
+
+const JPEG_PREVIEW_QUALITY = 0.88;
+const MAX_IMAGE_PREVIEW_CACHE_ENTRIES = 32;
+const SKIP_DOWNSCALE_EXTENSIONS = new Set([".gif", ".svg"]);
+
+/** @type {Map<string, CachedImagePreview>} */
+const PREVIEW_BLOB_CACHE = new Map();
+
 /** @type {Map<Document, { cleanup: () => void, count: number }>} */
 const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
 
 /**
  * Creates a leak-safe image source controller bound to one `<img>` element and transport scope.
- * Resolves direct `stratomicon-plugin://` or `/api/files/raw/` URLs first, falling back to
- * `readVaultFileBase64` (`bytesBase64`) Blob URLs with monotonic generation cancellation and
- * automatic `trimPluginMemory()` / `visibilitychange` recovery.
+ * Resolves direct `stratomicon-plugin://` or `/api/files/raw/` URLs first, optionally downscaling
+ * oversized raster previews when `maxEdgePx` is configured, falling back to `readVaultFileBase64`
+ * (`bytesBase64`) Blob URLs with monotonic generation cancellation and automatic
+ * `trimPluginMemory()` / `visibilitychange` recovery.
  * @param {{
  *   globalObject?: StratomiconGlobalObject,
  *   imageElement: HTMLImageElement,
+ *   maxEdgePx?: number | null,
  *   onError?: (message: string) => void,
  *   onLoaded?: (metrics: { naturalHeight: number, naturalWidth: number }) => void,
  *   scope?: ImageLoaderScope,
@@ -56,9 +76,19 @@ export function createManagedImageLoader(options) {
     const imageElement = options.imageElement;
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
+    const maxEdgePx =
+        typeof options.maxEdgePx === "number" &&
+        Number.isFinite(options.maxEdgePx) &&
+        options.maxEdgePx > 0
+            ? Math.round(options.maxEdgePx)
+            : null;
 
     /** @type {string | null} */
     let activeBlobUrl = null;
+    /** @type {CachedImagePreview | null} */
+    let activeCachedEntry = null;
+    /** @type {(() => void) | null} */
+    let activeProbeCleanup = null;
     /** @type {ManagedImageSource | null} */
     let currentSource = null;
     let disposed = false;
@@ -68,11 +98,30 @@ export function createManagedImageLoader(options) {
     let generation = 0;
     /** @type {string | number | null} */
     let lastCacheBustToken = null;
+    /** @type {{ naturalHeight: number, naturalWidth: number } | null} */
+    let overrideNaturalMetrics = null;
     let trimmed = false;
 
     const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | null | undefined} */ (
         globalObject?.URL
     );
+
+    const clearActiveProbe = () => {
+        if (activeProbeCleanup !== null) {
+            const cleanup = activeProbeCleanup;
+            activeProbeCleanup = null;
+            cleanup();
+        }
+    };
+
+    const releaseActiveCachedEntry = () => {
+        if (activeCachedEntry === null) {
+            return;
+        }
+        const entryToRelease = activeCachedEntry;
+        activeCachedEntry = null;
+        releaseCachedPreview(entryToRelease);
+    };
 
     const revokeActiveBlobUrl = () => {
         if (activeBlobUrl === null) {
@@ -80,13 +129,7 @@ export function createManagedImageLoader(options) {
         }
         const urlToRevoke = activeBlobUrl;
         activeBlobUrl = null;
-        if (typeof urlBridge?.revokeObjectURL === "function") {
-            try {
-                urlBridge.revokeObjectURL(urlToRevoke);
-            } catch {
-                // Ignore mock or already-revoked object URLs during teardown.
-            }
-        }
+        revokeObjectUrlSafely(urlBridge, urlToRevoke);
     };
 
     const setImageSrc = (nextSrc) => {
@@ -96,6 +139,7 @@ export function createManagedImageLoader(options) {
 
     const clearImageSrc = () => {
         expectedSrc = null;
+        overrideNaturalMetrics = null;
         imageElement.removeAttribute("src");
     };
 
@@ -174,9 +218,17 @@ export function createManagedImageLoader(options) {
         if (disposed || trimmed || currentSource === null || !matchesExpectedSrc()) {
             return;
         }
+        const naturalWidth =
+            overrideNaturalMetrics !== null
+                ? overrideNaturalMetrics.naturalWidth
+                : Number(imageElement.naturalWidth ?? 0);
+        const naturalHeight =
+            overrideNaturalMetrics !== null
+                ? overrideNaturalMetrics.naturalHeight
+                : Number(imageElement.naturalHeight ?? 0);
         options.onLoaded?.({
-            naturalHeight: Number(imageElement.naturalHeight ?? 0),
-            naturalWidth: Number(imageElement.naturalWidth ?? 0),
+            naturalHeight,
+            naturalWidth,
         });
     };
 
@@ -184,6 +236,7 @@ export function createManagedImageLoader(options) {
         if (disposed || trimmed || currentSource === null || !matchesExpectedSrc()) {
             return;
         }
+        releaseActiveCachedEntry();
         const sourceSnapshot = currentSource;
         if (fallbackAttempted) {
             options.onError?.(loadErrorMessage(sourceSnapshot));
@@ -202,6 +255,108 @@ export function createManagedImageLoader(options) {
     imageElement.addEventListener("load", handleImageLoad);
     imageElement.addEventListener("error", handleImageError);
 
+    const loadDownscaledDirectUrl = (directUrl, relativePath, targetEdgePx, loadGeneration) => {
+        if (!ownerDocument || typeof ownerDocument.createElement !== "function") {
+            setImageSrc(directUrl);
+            return;
+        }
+        const cacheKey = `${targetEdgePx}:${directUrl}`;
+        const probeImage = ownerDocument.createElement("img");
+        probeImage.decoding = "async";
+        probeImage.crossOrigin = "anonymous";
+
+        const cleanupProbe = () => {
+            probeImage.removeEventListener("load", onProbeLoad);
+            probeImage.removeEventListener("error", onProbeError);
+            probeImage.removeAttribute("src");
+        };
+
+        const fallbackToDirect = () => {
+            clearActiveProbe();
+            if (disposed || trimmed || loadGeneration !== generation) {
+                return;
+            }
+            overrideNaturalMetrics = null;
+            setImageSrc(directUrl);
+        };
+
+        const onProbeLoad = () => {
+            if (disposed || trimmed || loadGeneration !== generation) {
+                clearActiveProbe();
+                return;
+            }
+            const naturalWidth = Number(probeImage.naturalWidth ?? 0);
+            const naturalHeight = Number(probeImage.naturalHeight ?? 0);
+            if (
+                naturalWidth <= 0 ||
+                naturalHeight <= 0 ||
+                Math.max(naturalWidth, naturalHeight) <= targetEdgePx
+            ) {
+                fallbackToDirect();
+                return;
+            }
+            const outputMime = resolveDownscaledOutputMime(relativePath);
+            renderDownscaledCanvasBlob(
+                ownerDocument,
+                probeImage,
+                naturalWidth,
+                naturalHeight,
+                targetEdgePx,
+                outputMime,
+                () => {
+                    clearActiveProbe();
+                },
+                (blob) => {
+                    if (disposed || trimmed || loadGeneration !== generation) {
+                        return;
+                    }
+                    const createObjectURL = urlBridge?.createObjectURL;
+                    if (!blob || typeof createObjectURL !== "function") {
+                        overrideNaturalMetrics = null;
+                        setImageSrc(directUrl);
+                        return;
+                    }
+                    const existingCached = acquireCachedPreview(cacheKey);
+                    if (existingCached !== null) {
+                        releaseActiveCachedEntry();
+                        activeCachedEntry = existingCached;
+                        overrideNaturalMetrics = {
+                            naturalHeight: existingCached.naturalHeight,
+                            naturalWidth: existingCached.naturalWidth,
+                        };
+                        setImageSrc(existingCached.blobUrl);
+                        return;
+                    }
+                    const blobUrl = createObjectURL(blob);
+                    if (disposed || trimmed || loadGeneration !== generation) {
+                        revokeObjectUrlSafely(urlBridge, blobUrl);
+                        return;
+                    }
+                    const cachedEntry = putCachedPreview(
+                        cacheKey,
+                        blobUrl,
+                        naturalWidth,
+                        naturalHeight,
+                        urlBridge
+                    );
+                    releaseActiveCachedEntry();
+                    activeCachedEntry = cachedEntry;
+                    overrideNaturalMetrics = { naturalHeight, naturalWidth };
+                    setImageSrc(cachedEntry.blobUrl);
+                }
+            );
+        };
+
+        const onProbeError = () => {
+            fallbackToDirect();
+        };
+
+        probeImage.addEventListener("load", onProbeLoad);
+        probeImage.addEventListener("error", onProbeError);
+        activeProbeCleanup = cleanupProbe;
+        probeImage.src = directUrl;
+    };
+
     /**
      * Loads a vault-relative path or host-brokered system image descriptor into the bound `<img>`,
      * cancelling any earlier in-flight request.
@@ -218,6 +373,9 @@ export function createManagedImageLoader(options) {
         lastCacheBustToken = loadOptions.cacheBustToken ?? null;
         fallbackAttempted = false;
         trimmed = false;
+        overrideNaturalMetrics = null;
+        clearActiveProbe();
+        releaseActiveCachedEntry();
         revokeActiveBlobUrl();
 
         if (currentSource === null) {
@@ -234,6 +392,28 @@ export function createManagedImageLoader(options) {
                       lastCacheBustToken
                   );
         if (directUrl !== null) {
+            if (maxEdgePx !== null && currentSource.kind === "vault") {
+                const cacheKey = `${maxEdgePx}:${directUrl}`;
+                const cachedEntry = acquireCachedPreview(cacheKey);
+                if (cachedEntry !== null) {
+                    activeCachedEntry = cachedEntry;
+                    overrideNaturalMetrics = {
+                        naturalHeight: cachedEntry.naturalHeight,
+                        naturalWidth: cachedEntry.naturalWidth,
+                    };
+                    setImageSrc(cachedEntry.blobUrl);
+                    return;
+                }
+                if (canDownscaleRaster(ownerDocument, urlBridge, currentSource.relativePath)) {
+                    loadDownscaledDirectUrl(
+                        directUrl,
+                        currentSource.relativePath,
+                        maxEdgePx,
+                        loadGeneration
+                    );
+                    return;
+                }
+            }
             setImageSrc(directUrl);
             return;
         }
@@ -249,6 +429,8 @@ export function createManagedImageLoader(options) {
     };
 
     const trimMemory = () => {
+        clearActiveProbe();
+        releaseActiveCachedEntry();
         if (disposed || currentSource === null) {
             revokeActiveBlobUrl();
             return;
@@ -267,6 +449,8 @@ export function createManagedImageLoader(options) {
         currentSource = null;
         lastCacheBustToken = null;
         trimmed = false;
+        clearActiveProbe();
+        releaseActiveCachedEntry();
         revokeActiveBlobUrl();
         clearImageSrc();
     };
@@ -287,6 +471,8 @@ export function createManagedImageLoader(options) {
         disposed = true;
         generation += 1;
         trimmed = false;
+        clearActiveProbe();
+        releaseActiveCachedEntry();
         ACTIVE_MANAGED_LOADERS.delete(registryEntry);
         releaseVisibilityListener(ownerDocument);
         imageElement.removeEventListener("load", handleImageLoad);
@@ -312,6 +498,19 @@ export function createManagedImageLoader(options) {
 }
 
 /**
+ * Evicts and revokes all unreferenced cached downscaled preview Blob URLs.
+ */
+export function clearImagePreviewCache() {
+    for (const [cacheKey, entry] of [...PREVIEW_BLOB_CACHE.entries()]) {
+        PREVIEW_BLOB_CACHE.delete(cacheKey);
+        entry.cached = false;
+        if (entry.refCount <= 0) {
+            revokeObjectUrlSafely(entry.urlBridge, entry.blobUrl);
+        }
+    }
+}
+
+/**
  * Disposes managed image loaders matching `scopeFilter` (or all loaders when omitted).
  * @param {ImageLoaderScope | null} [scopeFilter] Optional scope filter (`"lazy"` or `"workspace"`).
  */
@@ -320,6 +519,9 @@ export function disposeAllImageLoaders(scopeFilter = null) {
         if (scopeFilter === null || entry.scope === scopeFilter) {
             entry.dispose();
         }
+    }
+    if (scopeFilter === null || scopeFilter === "lazy") {
+        clearImagePreviewCache();
     }
 }
 
@@ -388,11 +590,197 @@ function normalizeManagedImageSource(rawSource) {
 }
 
 /**
- * Reclaims active Blob URLs and detached image decode buffers across all live image views.
+ * Reclaims active Blob URLs, cached preview Blobs, and detached image decode buffers across all live views.
  */
 export function trimAllImageMemory() {
     for (const entry of [...ACTIVE_MANAGED_LOADERS]) {
         entry.trimMemory();
+    }
+    clearImagePreviewCache();
+}
+
+/**
+ * Acquires a cached downscaled preview entry on LRU hit and bumps its recency and refCount.
+ * @param {string} cacheKey Edge-scoped vault image URL.
+ * @returns {CachedImagePreview | null}
+ */
+function acquireCachedPreview(cacheKey) {
+    const existing = PREVIEW_BLOB_CACHE.get(cacheKey);
+    if (!existing) {
+        return null;
+    }
+    PREVIEW_BLOB_CACHE.delete(cacheKey);
+    PREVIEW_BLOB_CACHE.set(cacheKey, existing);
+    existing.refCount += 1;
+    return existing;
+}
+
+/**
+ * Returns true when the runtime supports offscreen 2D canvas downscaling for `relativePath`.
+ * @param {Document | null} documentObject Owner document.
+ * @param {{ createObjectURL?: (blob: Blob) => string } | null | undefined} urlBridge URL bridge.
+ * @param {string} relativePath Vault-relative image path.
+ * @returns {boolean}
+ */
+function canDownscaleRaster(documentObject, urlBridge, relativePath) {
+    if (
+        !documentObject ||
+        typeof documentObject.createElement !== "function" ||
+        typeof urlBridge?.createObjectURL !== "function"
+    ) {
+        return false;
+    }
+    const dotIndex = relativePath.lastIndexOf(".");
+    if (dotIndex >= 0 && SKIP_DOWNSCALE_EXTENSIONS.has(relativePath.slice(dotIndex).toLowerCase())) {
+        return false;
+    }
+    const cachedSupport = CANVAS_SUPPORT_BY_DOCUMENT.get(documentObject);
+    if (typeof cachedSupport === "boolean") {
+        return cachedSupport;
+    }
+    const probeCanvas = documentObject.createElement("canvas");
+    const supported =
+        typeof probeCanvas?.getContext === "function" &&
+        typeof probeCanvas?.toBlob === "function";
+    CANVAS_SUPPORT_BY_DOCUMENT.set(documentObject, supported);
+    return supported;
+}
+
+/**
+ * Stores a newly encoded downscaled preview in the bounded LRU cache with initial refCount 1.
+ * @param {string} cacheKey Edge-scoped vault image URL.
+ * @param {string} blobUrl Newly created ObjectURL.
+ * @param {number} naturalWidth Original unscaled image width.
+ * @param {number} naturalHeight Original unscaled image height.
+ * @param {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | null | undefined} urlBridge URL bridge.
+ * @returns {CachedImagePreview}
+ */
+function putCachedPreview(cacheKey, blobUrl, naturalWidth, naturalHeight, urlBridge) {
+    const previous = PREVIEW_BLOB_CACHE.get(cacheKey);
+    if (previous) {
+        PREVIEW_BLOB_CACHE.delete(cacheKey);
+        previous.cached = false;
+        if (previous.refCount <= 0) {
+            revokeObjectUrlSafely(previous.urlBridge, previous.blobUrl);
+        }
+    }
+    /** @type {CachedImagePreview} */
+    const entry = {
+        blobUrl,
+        cached: true,
+        naturalHeight,
+        naturalWidth,
+        refCount: 1,
+        urlBridge,
+    };
+    PREVIEW_BLOB_CACHE.set(cacheKey, entry);
+    while (PREVIEW_BLOB_CACHE.size > MAX_IMAGE_PREVIEW_CACHE_ENTRIES) {
+        const oldestKey = PREVIEW_BLOB_CACHE.keys().next().value;
+        if (oldestKey === undefined) {
+            break;
+        }
+        const evicted = PREVIEW_BLOB_CACHE.get(oldestKey);
+        PREVIEW_BLOB_CACHE.delete(oldestKey);
+        if (evicted) {
+            evicted.cached = false;
+            if (evicted.refCount <= 0) {
+                revokeObjectUrlSafely(evicted.urlBridge, evicted.blobUrl);
+            }
+        }
+    }
+    return entry;
+}
+
+/**
+ * Decrements `entry.refCount` and revokes its Blob URL once evicted and unreferenced.
+ * @param {CachedImagePreview} entry Active preview cache record.
+ */
+function releaseCachedPreview(entry) {
+    entry.refCount = Math.max(0, entry.refCount - 1);
+    if (entry.refCount <= 0 && !entry.cached) {
+        revokeObjectUrlSafely(entry.urlBridge, entry.blobUrl);
+    }
+}
+
+/**
+ * Draws `probeImage` onto a downscaled offscreen `<canvas>`, releases `probeImage`, encodes to Blob,
+ * and clears the temporary canvas backing store.
+ * @param {Document} documentObject Owner document.
+ * @param {HTMLImageElement} probeImage Loaded full-resolution probe image.
+ * @param {number} naturalWidth Original width.
+ * @param {number} naturalHeight Original height.
+ * @param {number} targetEdgePx Maximum preview edge length in pixels.
+ * @param {string} outputMime Encoded output MIME type.
+ * @param {() => void} onSourceConsumed Invoked immediately after `drawImage` to drop full-res decode.
+ * @param {(blob: Blob | null) => void} onBlobReady Callback receiving encoded preview or `null`.
+ */
+function renderDownscaledCanvasBlob(
+    documentObject,
+    probeImage,
+    naturalWidth,
+    naturalHeight,
+    targetEdgePx,
+    outputMime,
+    onSourceConsumed,
+    onBlobReady
+) {
+    const scale = targetEdgePx / Math.max(naturalWidth, naturalHeight);
+    const targetWidth = Math.max(1, Math.round(naturalWidth * scale));
+    const targetHeight = Math.max(1, Math.round(naturalHeight * scale));
+    const canvas = documentObject.createElement("canvas");
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    let drawingContext = null;
+    try {
+        drawingContext = canvas.getContext("2d");
+        if (!drawingContext || typeof drawingContext.drawImage !== "function") {
+            onSourceConsumed();
+            canvas.width = 0;
+            canvas.height = 0;
+            onBlobReady(null);
+            return;
+        }
+        drawingContext.drawImage(probeImage, 0, 0, targetWidth, targetHeight);
+        onSourceConsumed();
+        canvas.toBlob(
+            (blob) => {
+                canvas.width = 0;
+                canvas.height = 0;
+                onBlobReady(blob ?? null);
+            },
+            outputMime,
+            JPEG_PREVIEW_QUALITY
+        );
+    } catch {
+        onSourceConsumed();
+        canvas.width = 0;
+        canvas.height = 0;
+        onBlobReady(null);
+    }
+}
+
+/**
+ * Selects `"image/jpeg"` for opaque JPEG sources and `"image/png"` for alpha-capable formats.
+ * @param {string} relativePath Vault-relative image path.
+ * @returns {string}
+ */
+function resolveDownscaledOutputMime(relativePath) {
+    const lower = relativePath.toLowerCase();
+    return lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "image/jpeg" : "image/png";
+}
+
+/**
+ * Revokes an ObjectURL without throwing in mock or already-revoked environments.
+ * @param {{ revokeObjectURL?: (url: string) => void } | null | undefined} urlBridge URL bridge.
+ * @param {string} blobUrl ObjectURL to revoke.
+ */
+function revokeObjectUrlSafely(urlBridge, blobUrl) {
+    if (typeof urlBridge?.revokeObjectURL === "function") {
+        try {
+            urlBridge.revokeObjectURL(blobUrl);
+        } catch {
+            // Ignore mock or already-revoked object URLs during teardown.
+        }
     }
 }
 

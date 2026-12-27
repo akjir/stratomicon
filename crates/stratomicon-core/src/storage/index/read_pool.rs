@@ -19,13 +19,8 @@ use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus};
 
 use super::store::ReadOnlyVaultIndex;
 
-/// Maximum number of idle read-only `SQLite` WAL connections retained per open vault on Android.
-#[cfg(target_os = "android")]
+/// Maximum number of idle read-only `SQLite` WAL connections retained per open vault.
 const MAX_POOLED_READ_CONNECTIONS: usize = 4;
-
-/// Maximum number of idle read-only `SQLite` WAL connections retained per open vault on desktop.
-#[cfg(not(target_os = "android"))]
-const MAX_POOLED_READ_CONNECTIONS: usize = 8;
 
 /// RAII drain guard held exclusively by the single writer during an atomic staging index swap.
 ///
@@ -556,6 +551,34 @@ mod tests {
             pool.idle_connection_count(),
             0,
             "dropping an in-flight reader while Degraded must close it instead of returning it to idle"
+        );
+
+        pool.close_and_drain();
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_pool_capacity_is_capped_at_four_connections() {
+        let (dir, db_path) = temp_db_path("pool-cap");
+        let writer = VaultIndex::open(&db_path).expect("open WAL writer");
+        let pool = Arc::new(IndexReadPool::new(
+            db_path.clone(),
+            true,
+            IndexHealthSnapshot::current(),
+        ));
+
+        let mut active = Vec::with_capacity(6);
+        for _ in 0..6 {
+            active.push(pool.acquire().expect("acquire reader").0);
+        }
+        assert_eq!(pool.active_reader_count(), 6);
+        drop(active);
+
+        assert_eq!(
+            pool.idle_connection_count(),
+            4,
+            "idle WAL read pool must cap retained connections at 4 to bound SQLite page cache RAM"
         );
 
         pool.close_and_drain();

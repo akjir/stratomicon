@@ -2210,3 +2210,144 @@ test("shell_plugins isolates throwing overlay/contextMenu teardown, freezes plug
     manager.unloadAllPlugins();
     disposeAllLazyPluginRuntimes();
 });
+
+test("window blur schedules backend-only trimMemory without blanking visible plugins, cancels on focus, and workspace switches dispatch tile visibility", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalListeners = new Map();
+    const globalObject = {
+        addEventListener(type, handler) {
+            if (!globalListeners.has(type)) {
+                globalListeners.set(type, new Set());
+            }
+            globalListeners.get(type).add(handler);
+        },
+        dispatch(type) {
+            for (const handler of [...(globalListeners.get(type) ?? [])]) {
+                handler({ type });
+            }
+        },
+        innerHeight: 860,
+        innerWidth: 1344,
+        removeEventListener(type, handler) {
+            globalListeners.get(type)?.delete(handler);
+        },
+    };
+
+    let backendTrimCalls = 0;
+    let pluginTrimCalls = 0;
+    const tileVisibilityEvents = [];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "vis-core",
+                    name: "Vis core",
+                    origin: "core",
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/vis.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "vis-win",
+                            placement: "top",
+                            region: "window",
+                            title: "Vis",
+                            windowMode: "multi",
+                        },
+                    ],
+                },
+            ];
+        },
+        async trimMemory() {
+            backendTrimCalls += 1;
+            return { clearedWasmModules: 0, trimmedIndex: true };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        idleMemoryTrimDelayMs: 20,
+        importPluginModule: async () => ({
+            activate(context) {
+                const disposeWindow = context.shell.registerWindowType({
+                    default: true,
+                    id: "vis-core:vis-win",
+                    mount({ container }) {
+                        const onVisibility = (event) => {
+                            tileVisibilityEvents.push(Boolean(event?.detail?.visible));
+                        };
+                        container.addEventListener("stratomicon:tile-visibility", onVisibility);
+                        return () =>
+                            container.removeEventListener(
+                                "stratomicon:tile-visibility",
+                                onVisibility
+                            );
+                    },
+                    order: 10,
+                    title: "Vis",
+                    windowMode: "multi",
+                });
+                return {
+                    dispose() {
+                        disposeWindow();
+                    },
+                    trimMemory() {
+                        pluginTrimCalls += 1;
+                    },
+                };
+            },
+        }),
+        transport,
+        unfocusedMemoryTrimDelayMs: 25,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+    await flushMicrotasks();
+
+    // Blur while focus is inside an embedded plugin iframe must not trigger unfocused trimMemory.
+    const embeddedIframe = doc.createElement("iframe");
+    doc.activeElement = embeddedIframe;
+    globalObject.dispatch("blur");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(
+        backendTrimCalls,
+        0,
+        "blur caused by focusing an embedded plugin iframe must not trigger backend trimMemory"
+    );
+    doc.activeElement = null;
+
+    // Blur followed by prompt focus must cancel backend-only trimMemory.
+    globalObject.dispatch("blur");
+    globalObject.dispatch("focus");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(backendTrimCalls, 0, "regaining focus must cancel unfocused backend trimMemory");
+
+    // Sustained blur triggers backend-only trimMemory without blanking visible plugin UI.
+    globalObject.dispatch("blur");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(backendTrimCalls, 1, "sustained blur must run backend transport.trimMemory()");
+    assert.equal(
+        pluginTrimCalls,
+        0,
+        "unfocused visible window must not blank visible plugin surfaces"
+    );
+
+    // Switching workspaces emits stratomicon:tile-visibility false then true on the tile surface.
+    const workspace2Button = doc.querySelector('.tile-ws-pill[data-workspace-id="2"]');
+    const workspace1Button = doc.querySelector('.tile-ws-pill[data-workspace-id="1"]');
+    assert.ok(workspace2Button && workspace1Button, "workspace pills must exist");
+    workspace2Button.click();
+    workspace1Button.click();
+    assert.deepEqual(
+        tileVisibilityEvents,
+        [false, true],
+        "switching away and back must emit tile visibility false then true"
+    );
+});

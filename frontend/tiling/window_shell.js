@@ -212,6 +212,30 @@ export function createWindowShell(options) {
         return Object.freeze(aggregated);
     };
 
+    const dispatchTileVisibility = (visible) => {
+        if (isDisposed || typeof surface.dispatchEvent !== "function") {
+            return;
+        }
+        const CustomEventCtor =
+            /** @type {{ CustomEvent?: typeof CustomEvent } | null | undefined} */ (
+                documentObject.defaultView ?? globalThis
+            )?.CustomEvent;
+        const event =
+            typeof CustomEventCtor === "function"
+                ? new CustomEventCtor("stratomicon:tile-visibility", {
+                      bubbles: false,
+                      detail: { visible },
+                  })
+                : /** @type {Event} */ (
+                      /** @type {unknown} */ ({
+                          bubbles: false,
+                          detail: { visible },
+                          type: "stratomicon:tile-visibility",
+                      })
+                  );
+        surface.dispatchEvent(event);
+    };
+
     const syncHiddenPresentation = () => {
         const keepAliveWhileHidden = lastHidden && dragSourceKeepAlive;
         root.classList.toggle("is-hidden-tile", lastHidden && !keepAliveWhileHidden);
@@ -587,6 +611,7 @@ export function createWindowShell(options) {
             if (nextHidden !== lastHidden) {
                 lastHidden = nextHidden;
                 syncHiddenPresentation();
+                dispatchTileVisibility(!nextHidden);
             }
         },
         setTransferDropState(nextState) {

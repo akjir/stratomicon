@@ -607,6 +607,15 @@ impl IndexService {
     /// # Errors
     ///
     /// Returns [`CoreError::IndexDegraded`], [`CoreError::IndexFailure`], or containment/I/O errors.
+    /// Drains all pooled read-only connections and performs a best-effort WAL truncate checkpoint
+    /// prior to closing the active vault so stale WAL files do not linger on disk.
+    pub(crate) fn prepare_for_close(&mut self) {
+        self.read_pool.close_and_drain();
+        if let Some(index) = self.index.as_mut() {
+            let _ = index.trim_memory();
+        }
+    }
+
     pub(crate) fn reconcile_folder_relocation(
         &mut self,
         source_folder: &RelativeFolderPath,
@@ -878,7 +887,7 @@ impl IndexService {
     }
 
     /// Releases unused `SQLite` page cache memory, evicts idle read-pool connections, and
-    /// passively checkpoints WAL frames.
+    /// performs a non-blocking WAL truncate checkpoint.
     ///
     /// # Errors
     ///

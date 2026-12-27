@@ -746,6 +746,29 @@ fn core_api_trim_memory_clears_wasm_cache_and_trims_open_index() {
     assert_eq!(second_trim.cleared_wasm_modules, 0);
     assert!(second_trim.trimmed_index);
 
+    // Create an entity to populate the WAL, then confirm close_vault checkpoints and truncates it.
+    let _ = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "note".into(),
+            fields: Vec::new(),
+            relative_path: None,
+            title: "CloseWal".into(),
+        })
+        .expect("create entity");
+    let wal_path = vault_dir.join(".stratomicon").join("index.sqlite3-wal");
+    assert!(
+        fs::metadata(&wal_path).map_or(0, |meta| meta.len()) > 0,
+        "WAL file should be populated after entity mutation"
+    );
+
+    assert!(core.close_vault(), "close_vault must report closed vault");
+    let wal_after_close = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    assert_eq!(
+        wal_after_close, 0,
+        "close_vault must checkpoint and truncate the WAL file on disk"
+    );
+
     let _ = fs::remove_dir_all(&vault_dir);
 }
 
