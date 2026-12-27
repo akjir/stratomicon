@@ -600,7 +600,13 @@ impl DocumentService {
         rulesets: &CompiledRegistry,
     ) -> Result<RawNomValidation, CoreError> {
         let validated_path = match relative_path {
-            Some(raw_path) => Some(RelativeNomPath::parse(raw_path)?),
+            Some(raw_path) => {
+                let parsed = RelativeNomPath::parse(raw_path)?;
+                open_vault
+                    .files()
+                    .ensure_file_not_excluded(parsed.as_str())?;
+                Some(parsed)
+            }
             None => None,
         };
         match validate_layer1_for_path(

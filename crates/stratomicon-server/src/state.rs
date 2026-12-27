@@ -490,7 +490,8 @@ impl ServerState {
         }
     }
 
-    /// Rejects HTTP mutations targeting `server.allow_remote_vault_switch` in embedded mode.
+    /// Rejects HTTP mutations targeting `server.allow_remote_vault_switch` or `core.excluded_paths`
+    /// in embedded mode.
     pub(crate) fn ensure_config_option_mutation_allowed(
         &self,
         scope_dto: &ConfigScopeDto,
@@ -502,6 +503,9 @@ impl ServerState {
         let scope = ConfigScope::try_from(scope_dto.clone())?;
         if security::is_remote_vault_switch_option(&scope, key) {
             return Err(ServerError::VaultSwitchLockedByApp);
+        }
+        if security::is_vault_exclusions_option(&scope, key) {
+            return Err(ServerError::VaultExclusionsLockedByApp);
         }
         Ok(())
     }
@@ -551,7 +555,7 @@ impl ServerState {
     }
 
     /// Saves raw `config.nom` text while blocking changes to `server.allow_remote_vault_switch`
-    /// in embedded mode.
+    /// and `core.excluded_paths` in embedded mode.
     pub(crate) fn save_raw_config_nom(
         &self,
         raw_source: &str,
@@ -560,6 +564,7 @@ impl ServerState {
             return Ok(self.bridge.save_raw_config_nom(raw_source)?);
         }
         let incoming_allowed = security::extract_raw_remote_vault_switch(raw_source);
+        let incoming_exclusions = security::extract_raw_vault_excluded_paths(raw_source);
         let snapshot = {
             let mut core = self.lock_core()?;
             let current_allowed = core
@@ -568,6 +573,13 @@ impl ServerState {
                 .unwrap_or(false);
             if incoming_allowed.is_some_and(|flag| flag != current_allowed) {
                 return Err(ServerError::VaultSwitchLockedByApp);
+            }
+            let current_exclusions = core.device_vault_excluded_paths();
+            if incoming_exclusions
+                .as_deref()
+                .is_some_and(|paths| paths != current_exclusions.as_slice())
+            {
+                return Err(ServerError::VaultExclusionsLockedByApp);
             }
             core.with_mutation_source(self.bridge.source(), |api| {
                 api.save_raw_config_nom(raw_source)

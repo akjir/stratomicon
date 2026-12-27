@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::nom_base::model::MAX_BLOCKS_PER_FILE;
-use stratomicon_library::{is_valid_sha256_hex, NomUtcTimestamp};
+use stratomicon_library::{is_valid_sha256_hex, NomUtcTimestamp, PathExclusionSet};
 
 use crate::error::CoreError;
 use crate::fs_util::{
@@ -522,19 +522,46 @@ impl SyncLocalStore {
         Ok(())
     }
 
-    /// Computes an aggregate [`SyncStatusSnapshot`] from persisted baseline and conflict state.
+    /// Computes an aggregate [`SyncStatusSnapshot`] from persisted baseline and conflict state,
+    /// omitting entries matched by active vault `exclusions`.
     ///
     /// # Errors
     ///
     /// Returns [`SyncError`] when loading `baseline.json` or `conflicts.json` fails.
-    pub(crate) fn status_snapshot(&self) -> Result<SyncStatusSnapshot, SyncError> {
+    pub(crate) fn status_snapshot(
+        &self,
+        exclusions: &PathExclusionSet,
+    ) -> Result<SyncStatusSnapshot, SyncError> {
         let baseline = self.load_baseline_state()?;
         let conflicts = self.load_conflict_map()?;
+        let baseline_entry_count = if exclusions.is_empty() {
+            baseline.entries.len()
+        } else {
+            baseline
+                .entries
+                .iter()
+                .filter(|(path, entry)| {
+                    !exclusions.is_file_excluded(path)
+                        && !entry
+                            .resolved_remote_path
+                            .as_deref()
+                            .is_some_and(|remote_path| exclusions.is_file_excluded(remote_path))
+                })
+                .count()
+        };
+        let unresolved_conflict_count = if exclusions.is_empty() {
+            conflicts.len()
+        } else {
+            conflicts
+                .values()
+                .filter(|report| !report.matches_exclusions(exclusions))
+                .count()
+        };
         Ok(SyncStatusSnapshot {
-            baseline_entry_count: baseline.entries.len(),
+            baseline_entry_count,
             last_sync_generation: baseline.last_sync_generation,
             last_synced_at: baseline.last_synced_at,
-            unresolved_conflict_count: conflicts.len(),
+            unresolved_conflict_count,
             ..SyncStatusSnapshot::default()
         })
     }
@@ -1330,7 +1357,9 @@ mod tests {
 
         let listed = store.list_conflicts().expect("list conflicts");
         assert_eq!(listed, vec![report.clone()]);
-        let status = store.status_snapshot().expect("status");
+        let status = store
+            .status_snapshot(&PathExclusionSet::empty())
+            .expect("status");
         assert_eq!(status.baseline_entry_count, 1);
         assert_eq!(status.last_sync_generation, 4);
         assert_eq!(status.unresolved_conflict_count, 1);

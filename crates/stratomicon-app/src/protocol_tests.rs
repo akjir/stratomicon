@@ -405,6 +405,7 @@ fn protocol_status_code_maps_413_409_and_403_ipc_errors() {
             }),
             413,
         ),
+        (IpcError::Core(CoreError::PathExcluded), 403),
         (IpcError::Core(CoreError::StaleVaultEpoch), 409),
         (
             IpcError::Core(CoreError::Plugin(PluginError::CorePluginHashMismatch)),

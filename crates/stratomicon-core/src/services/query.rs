@@ -141,7 +141,11 @@ impl<'a> QueryService<'a> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(raw_prefix) => Some(RelativeFolderPath::parse(raw_prefix)?),
+            Some(raw_prefix) => {
+                let parsed = RelativeFolderPath::parse(raw_prefix)?;
+                self.files.ensure_dir_not_excluded(parsed.as_str())?;
+                Some(parsed)
+            }
             None => None,
         };
 

@@ -93,7 +93,7 @@
   <text x="40" y="292" class="label-muted">• constant-time equality</text>
   <text x="40" y="310" class="label-muted">• http (ETag / Range)</text>
   <text x="40" y="328" class="label-muted">• time/ (UTC ISO-8601)</text>
-  <text x="40" y="346" class="label-muted">• base64 / path / uri</text>
+  <text x="40" y="346" class="label-muted">• base64 / path / exclusions</text>
   <text x="40" y="364" class="label-muted">• identifier &amp; tag rules</text>
 
   <rect x="40" y="458" width="154" height="44" rx="5" class="sub-card" />
@@ -168,7 +168,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 161 commands / 192 errs</text>
+  <text x="732" y="254" class="label-muted">• 161 commands / 194 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>
@@ -208,7 +208,7 @@
   <text x="938" y="436" class="mono-purple">Stateless MCP 2026-07-28</text>
   <text x="938" y="456" class="label-muted">• POST /mcp or --stdio JSON-RPC</text>
   <text x="938" y="473" class="label-muted">• 43 tools + stratomicon:// URIs</text>
-  <text x="938" y="490" class="label-muted">• Blocks config/plugin/WS writes</text>
+  <text x="938" y="490" class="label-muted">• Blocks excluded/config/WS writes</text>
 
   <!-- ================= BOTTOM PANEL: TRANSPORT & CONCURRENCY ================= -->
   <rect x="28" y="540" width="1144" height="214" rx="10" class="panel" />
@@ -238,7 +238,7 @@
 
   <text x="58" y="694" class="label-muted">• Zero UI code ever touches window.__TAURI__ or fetch() outside frontend/transport/.</text>
   <text x="58" y="712" class="label-muted">• scripts/check-rules.py verifies 1:1 parity across api-contract.json, Bridge, IPC, HTTP, MCP.</text>
-  <text x="58" y="728" class="mono-muted">• Embedded server locks remote vault switching (409 vault_switch_locked_by_app).</text>
+  <text x="58" y="728" class="mono-muted">• Embedded server locks vault switching &amp; core.excluded_paths (409).</text>
 
   <!-- Bottom Right: Concurrency Model -->
   <rect x="608" y="582" width="548" height="156" rx="7" class="sub-card" />

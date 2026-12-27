@@ -8,7 +8,9 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use stratomicon_library::{sanitize_single_line_label, truncate_utf8, NomUtcTimestamp, Sha256};
+use stratomicon_library::{
+    sanitize_single_line_label, truncate_utf8, NomUtcTimestamp, PathExclusionSet, Sha256,
+};
 
 use crate::sync::webdav_config::{WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS};
 
@@ -204,6 +206,27 @@ impl SyncConflictReport {
             remote_path: builder.remote_path,
             remote_revision,
         }
+    }
+
+    /// Returns `true` when any path referenced by this conflict matches active vault `exclusions`.
+    #[must_use]
+    pub(crate) fn matches_exclusions(&self, exclusions: &PathExclusionSet) -> bool {
+        if exclusions.is_empty() {
+            return false;
+        }
+        exclusions.is_file_excluded(&self.relative_path)
+            || self
+                .local_path
+                .as_deref()
+                .is_some_and(|path| exclusions.is_file_excluded(path))
+            || self
+                .remote_path
+                .as_deref()
+                .is_some_and(|path| exclusions.is_file_excluded(path))
+            || self
+                .conflict_copy_path
+                .as_deref()
+                .is_some_and(|path| exclusions.is_file_excluded(path))
     }
 }
 

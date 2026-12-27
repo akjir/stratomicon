@@ -6,6 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+
+use stratomicon_library::PathExclusionSet;
 
 use crate::api::CoreApi;
 use crate::config::{
@@ -22,6 +25,12 @@ impl CoreApi {
     #[must_use]
     pub const fn config_document(&self) -> &ConfigDocument {
         self.config.document()
+    }
+
+    /// Returns the `core.excluded_paths` patterns configured in the `device` tier `config.nom`.
+    #[must_use]
+    pub fn device_vault_excluded_paths(&self) -> Vec<String> {
+        self.config.device_vault_excluded_paths()
     }
 
     /// Attaches an on-disk `config.nom` path, loading existing options or writing built-in defaults.
@@ -48,6 +57,16 @@ impl CoreApi {
             );
             self.workspace
                 .clear_when_disabled(restore_enabled, &mut sink);
+        }
+        let exclusions_changed = self.vault_session.sync_exclusions_from_config(
+            &self.config,
+            &self.plugins,
+            &mut self.events,
+            &mut self.logging,
+            self.active_source,
+        );
+        if exclusions_changed {
+            self.notify_visible_sync_conflicts_if_present();
         }
         if self.plugins.sync_policy_from_config(&self.config) {
             let open_vault = self.vault_session.optional_open_vault_mut();
@@ -302,6 +321,31 @@ impl CoreApi {
         Ok(snapshot)
     }
 
+    /// Returns `true` when file `relative_path` matches active vault path exclusion rules.
+    #[must_use]
+    pub(crate) fn is_path_excluded(&self, relative_path: &str) -> bool {
+        if let Ok(open_vault) = self.vault_session.open_vault_ref() {
+            open_vault
+                .files()
+                .exclusions()
+                .is_file_excluded(relative_path)
+        } else {
+            self.config
+                .vault_exclusion_rules()
+                .is_file_excluded(relative_path)
+        }
+    }
+
+    /// Returns a shared handle to the active vault path exclusion rules.
+    #[must_use]
+    pub(crate) fn vault_exclusions_arc(&self) -> Arc<PathExclusionSet> {
+        if let Ok(open_vault) = self.vault_session.open_vault_ref() {
+            open_vault.files().exclusions_arc()
+        } else {
+            Arc::new(self.config.vault_exclusion_rules())
+        }
+    }
+
     /// Synchronizes `WebDAV` credentials, workspace state, logging, plugin policy/rulesets, and domain events after config writes.
     fn apply_post_config_mutation_effects(
         &mut self,
@@ -324,15 +368,33 @@ impl CoreApi {
         }
         self.logging.sync_from_config(self.config.document());
         let plugins_changed = self.plugins.sync_policy_from_config(&self.config);
-        let open_vault = self.vault_session.optional_open_vault_mut();
-        let mut sink = EventLogSink::new(
+        {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            sink.emit(CoreEvent::ConfigChanged { keys, scope });
+        }
+        let exclusions_changed = self.vault_session.sync_exclusions_from_config(
+            &self.config,
+            &self.plugins,
             &mut self.events,
-            self.logging.store_mut(),
-            vault_epoch,
+            &mut self.logging,
             self.active_source,
         );
-        sink.emit(CoreEvent::ConfigChanged { keys, scope });
+        if exclusions_changed {
+            self.notify_visible_sync_conflicts_if_present();
+        }
         if plugins_changed {
+            let open_vault = self.vault_session.optional_open_vault_mut();
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
             self.plugins.sync_active_rulesets(open_vault, &mut sink);
             sink.emit(CoreEvent::PluginsChanged);
         }

@@ -9,6 +9,7 @@
 import { applyEntityDetailCatalogDelta, commitCatalogDeltaUi } from "./catalog_store.js";
 import { renderValidationBanner } from "./display_header_view.js";
 import {
+    detachPaneFromDocument,
     getPanesForDocument,
     reconcileDocumentDirtyFromPanes,
 } from "./document_pane_sync.js";
@@ -17,6 +18,11 @@ import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
 import { resolveLinkDisplayText } from "./inline.js";
 import { recordEntityRevision } from "./save_queue.js";
 import { formatErrorMessage } from "./workspace_helpers.js";
+import {
+    removeEntityFromWorkspace,
+    removeVaultFileFromWorkspace,
+} from "./workspace_model.js";
+import { resetPaneRuntimeState } from "./workspace_pane_state.js";
 
 const EXTERNAL_CHANGE_CONFLICT_MESSAGE =
     "This file changed outside the editor. Unsaved local edits are preserved.";
@@ -279,8 +285,14 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
                         vaultGeneration: capturedGeneration,
                     });
                 } catch (error) {
+                    const errorCode = /** @type {{ code?: string }} */ (error)?.code ?? null;
+                    if (errorCode === "path_excluded") {
+                        clearExcludedVaultFilePanes(runtime, controllers, reloadPath, doc);
+                        controllers.save.setNotice("Closed excluded file.", "info");
+                        continue;
+                    }
                     doc.transition({
-                        code: /** @type {{ code?: string }} */ (error)?.code ?? null,
+                        code: errorCode,
                         loadSeq: reloadSeq,
                         message: formatErrorMessage(error),
                         type: DOCUMENT_EVENTS.LOAD_FAILED,
@@ -821,9 +833,19 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
                     );
                     return;
                 }
-            } catch {
+            } catch (fallbackError) {
+                if (/** @type {{ code?: string }} */ (fallbackError)?.code === "path_excluded") {
+                    clearExcludedEntityPanes(runtime, controllers, activeId, doc);
+                    controllers.save.setNotice("Closed excluded file.", "info");
+                    return;
+                }
                 // Fall through to report the reload failure.
             }
+        }
+        if (/** @type {{ code?: string }} */ (error)?.code === "path_excluded") {
+            clearExcludedEntityPanes(runtime, controllers, activeId, doc);
+            controllers.save.setNotice("Closed excluded file.", "info");
+            return;
         }
         if (doc !== null && doc.status === DOCUMENT_STATES.LOADING) {
             doc.transition({
@@ -836,6 +858,75 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
         }
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
+}
+
+/**
+ * Clears visible panes and workspace references for an entity that became excluded by vault rules.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} entityId Excluded entity ID.
+ * @param {import("./document_store.js").DocumentInstance | null} doc Shared document handle.
+ */
+function clearExcludedEntityPanes(runtime, controllers, entityId, doc) {
+    const affectedPanes = [];
+    for (const candidate of runtime.getVisiblePanes()) {
+        if (
+            candidate.activeDetail?.file.entity.id === entityId ||
+            (doc !== null && candidate.document === doc)
+        ) {
+            affectedPanes.push(candidate);
+            controllers.save.clearAutoSaveTimer(candidate.paneId);
+            controllers.save.clearRawValidationTimer(candidate.paneId);
+            controllers.renderer.disposeActiveDisplayView(candidate.paneId);
+            detachPaneFromDocument(runtime, candidate);
+            resetPaneRuntimeState(candidate);
+            hideExternalChangeBanner(runtime, controllers, candidate.paneId);
+        }
+    }
+    if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+        doc.close();
+    }
+    removeEntityFromWorkspace(runtime.state.workspace, entityId);
+    for (const candidate of affectedPanes) {
+        controllers.renderer.renderActiveWorkspace(candidate.paneId, { syncRawText: true });
+        controllers.navigation.syncWindowShellMeta(candidate.paneId);
+    }
+    runtime.markSessionStateDirty();
+}
+
+/**
+ * Clears visible panes and workspace references for a non-`.nom` file that became excluded.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} relativePath Excluded vault-relative file path.
+ * @param {import("./document_store.js").DocumentInstance | null} doc Shared document handle.
+ */
+function clearExcludedVaultFilePanes(runtime, controllers, relativePath, doc) {
+    const affectedPanes = [];
+    for (const candidate of runtime.getVisiblePanes()) {
+        if (
+            candidate.activeVaultFile?.relativePath === relativePath ||
+            candidate.activeInvalidNom?.relativePath === relativePath ||
+            (doc !== null && candidate.document === doc)
+        ) {
+            affectedPanes.push(candidate);
+            controllers.save.clearAutoSaveTimer(candidate.paneId);
+            controllers.save.clearRawValidationTimer(candidate.paneId);
+            controllers.renderer.disposeActiveDisplayView(candidate.paneId);
+            detachPaneFromDocument(runtime, candidate);
+            resetPaneRuntimeState(candidate);
+            hideExternalChangeBanner(runtime, controllers, candidate.paneId);
+        }
+    }
+    if (doc !== null && doc.status !== DOCUMENT_STATES.CLOSED) {
+        doc.close();
+    }
+    removeVaultFileFromWorkspace(runtime.state.workspace, relativePath);
+    for (const candidate of affectedPanes) {
+        controllers.renderer.renderActiveWorkspace(candidate.paneId, { syncRawText: true });
+        controllers.navigation.syncWindowShellMeta(candidate.paneId);
+    }
+    runtime.markSessionStateDirty();
 }
 
 function preserveDirtyDraftAsReloadConflict(

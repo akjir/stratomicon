@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 
 use stratomicon_library::{decode_base64_strict, Base64DecodeError};
-use stratomicon_plugin::{has_nom_extension, PluginError, PluginPermission, ResolvedSyncRules};
+use stratomicon_plugin::{
+    has_nom_extension, PluginError, PluginPermission, ResolvedSyncRules, SyncRuleSpec, SyncStrategy,
+};
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
@@ -163,6 +165,28 @@ impl CoreApi {
     /// Returns [`CoreError::InvalidRelativeVaultPath`] when `relative_path` fails validation.
     pub fn get_sync_rules_for(&self, relative_path: &str) -> Result<ResolvedSyncRules, CoreError> {
         let validated = RelativeVaultPath::parse(relative_path)?;
+        let is_excluded = self.vault_session.open_vault_ref().map_or_else(
+            |_| {
+                self.config
+                    .vault_exclusion_rules()
+                    .is_file_excluded(validated.as_str())
+            },
+            |open_vault| {
+                open_vault
+                    .files()
+                    .exclusions()
+                    .is_file_excluded(validated.as_str())
+            },
+        );
+        if is_excluded {
+            return Ok(ResolvedSyncRules {
+                plugin_id: None,
+                rules: SyncRuleSpec {
+                    strategy: SyncStrategy::Ignore,
+                    ..SyncRuleSpec::default_binary()
+                },
+            });
+        }
         Ok(self.plugins.sync_rules_for(validated.as_str()))
     }
 
@@ -338,11 +362,20 @@ impl CoreApi {
     ///
     /// Returns [`CoreError::VaultNotOpen`] or [`CoreError::InvalidRelativeVaultPath`].
     pub fn preflight_binary_vault_file(&self, relative_path: &str) -> Result<u64, CoreError> {
-        let _ = self.vault_session.open_vault_ref()?;
+        let open_vault = self.vault_session.open_vault_ref()?;
         let validated = RelativeVaultPath::parse(relative_path)?;
         if has_nom_extension(validated.as_str()) {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
+        open_vault
+            .files()
+            .ensure_file_not_excluded(validated.as_str())?;
+        let canonical_parent_target = open_vault
+            .files()
+            .canonicalize_existing_target_parent_path(validated.as_str());
+        open_vault
+            .files()
+            .ensure_file_not_excluded(&canonical_parent_target)?;
         Ok(self.vault_epoch())
     }
 

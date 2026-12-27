@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use stratomicon_library::PathExclusionSet;
 use stratomicon_plugin::ActiveCoreVaultSeed;
 use stratomicon_ruleset::CompiledRegistry;
 
@@ -53,15 +54,46 @@ impl OpenVault {
     ///
     /// Returns [`CoreError`] when path validation, directory setup, or seeding fails. `SQLite`
     /// index failures are recovered automatically or reported through [`StartupRecoveryOutcome`].
+    #[cfg(test)]
     pub(crate) fn open(
         raw_vault_path: &str,
         core_seeds: &[ActiveCoreVaultSeed],
         registry: &CompiledRegistry,
     ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
-        let files = Arc::new(FileStore::open(raw_vault_path, core_seeds)?);
+        Self::open_with_exclusions(
+            raw_vault_path,
+            core_seeds,
+            registry,
+            Arc::new(PathExclusionSet::empty()),
+        )
+    }
+
+    /// Opens the vault root via [`FileStore`] with compiled vault-level path exclusions, seeds
+    /// optional starter `.nom` files when empty, and initializes the disposable `SQLite` cache
+    /// with automatic crash recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when path validation, directory setup, or seeding fails. `SQLite`
+    /// index failures are recovered automatically or reported through [`StartupRecoveryOutcome`].
+    pub(crate) fn open_with_exclusions(
+        raw_vault_path: &str,
+        core_seeds: &[ActiveCoreVaultSeed],
+        registry: &CompiledRegistry,
+        exclusions: Arc<PathExclusionSet>,
+    ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
+        let files = Arc::new(FileStore::open_with_exclusions(
+            raw_vault_path,
+            core_seeds,
+            Arc::clone(&exclusions),
+        )?);
         let history = HistoryStore::new(files.root_directory());
         let sync_store = SyncLocalStore::new(files.root_directory());
-        let (index, recovery) = IndexService::open_with_recovery(files.root_directory(), registry);
+        let (index, recovery) = IndexService::open_with_recovery_and_exclusions(
+            files.root_directory(),
+            registry,
+            exclusions,
+        );
         Ok((
             Self {
                 files,
@@ -71,6 +103,17 @@ impl OpenVault {
             },
             recovery,
         ))
+    }
+
+    /// Replaces the compiled vault-level path exclusion matcher on both [`FileStore`] and
+    /// [`IndexService`], returning `true` only when the exclusion fingerprint changed.
+    pub(crate) fn update_exclusions(&mut self, exclusions: Arc<PathExclusionSet>) -> bool {
+        if self.files.exclusions().fingerprint() == exclusions.fingerprint() {
+            return false;
+        }
+        self.files = Arc::new(self.files.with_exclusions(Arc::clone(&exclusions)));
+        self.index.set_exclusions(exclusions);
+        true
     }
 
     /// Borrows the encapsulated [`FileStore`] for physical vault operations.

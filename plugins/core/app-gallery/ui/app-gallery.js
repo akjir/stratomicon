@@ -197,6 +197,9 @@ export async function activate(context) {
             shell.on("core:folder:deleted", (event) =>
                 workspaceController.handleVaultFileEvent(event)
             ),
+            shell.on("core:index:rebuilt", () =>
+                void workspaceController.refreshVaultImages({ bustCache: true })
+            ),
             shell.on("core:sync:completed", () =>
                 void workspaceController.refreshVaultImages({ bustCache: true })
             ),

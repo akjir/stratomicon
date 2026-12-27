@@ -248,6 +248,12 @@ impl ConfigStore {
         Ok(self.snapshot())
     }
 
+    /// Returns the `core.excluded_paths` patterns persisted in the `device` tier `config.nom`.
+    #[must_use]
+    pub(crate) fn device_vault_excluded_paths(&self) -> Vec<String> {
+        self.stored.to_effective_document().vault_excluded_paths()
+    }
+
     /// Returns a read-only reference to the effective resolved [`ConfigDocument`].
     #[must_use]
     pub(crate) const fn document(&self) -> &ConfigDocument {

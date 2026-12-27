@@ -16,6 +16,7 @@ pub mod identifier;
 pub mod nom_base;
 pub mod nom_id;
 pub mod path;
+pub mod path_exclusion;
 pub mod semver;
 pub mod sha256;
 pub mod time;
@@ -53,6 +54,10 @@ pub use crate::path::{
     has_unsafe_relative_path_pattern, is_forbidden_control_or_bidi, is_valid_folder_name,
     is_valid_relative_path_segment, join_relative_path, mime_type_for_path,
     rewrite_relative_path_prefix, split_file_name_stem_extension, MAX_FOLDER_NAME_BYTES,
+};
+pub use crate::path_exclusion::{
+    default_path_case_insensitive, is_path_excluded_by_patterns, is_valid_path_exclusion_pattern,
+    PathExclusionSet, MAX_PATH_EXCLUSION_PATTERNS, MAX_PATH_EXCLUSION_PATTERN_BYTES,
 };
 pub use crate::semver::{
     is_valid_semver, PreReleaseIdentifier, SemVer, SemVerError, MAX_SEMVER_BYTES,

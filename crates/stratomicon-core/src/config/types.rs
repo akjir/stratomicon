@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
-use stratomicon_library::{is_valid_entity_id, is_valid_identifier, NomUtcTimestamp};
+use stratomicon_library::{
+    is_valid_entity_id, is_valid_identifier, NomUtcTimestamp, PathExclusionSet,
+};
 
 use crate::error::CoreError;
 use crate::history::{
@@ -115,6 +117,10 @@ impl ConfigDocument {
         sections.insert(ConfigScope::Module("global".to_owned()), global);
 
         let mut core = BTreeMap::new();
+        core.insert(
+            "excluded_paths".to_owned(),
+            ConfigValue::StringList(Vec::new()),
+        );
         core.insert("seed_starter_vault".to_owned(), ConfigValue::Bool(true));
         sections.insert(ConfigScope::Module("core".to_owned()), core);
 
@@ -537,6 +543,31 @@ impl ConfigDocument {
         match self.get_module_i64("sync", "tombstone_retention_days") {
             Some(days) if days >= 1 => days.clamp(1, 3_650),
             _ => 30,
+        }
+    }
+
+    /// Resolves raw vault-level path exclusion patterns configured under `core.excluded_paths`.
+    #[must_use]
+    pub(crate) fn vault_excluded_paths(&self) -> Vec<String> {
+        match self
+            .get_module_section("core")
+            .and_then(|map| map.get("excluded_paths"))
+        {
+            Some(ConfigValue::StringList(items)) => items.clone(),
+            Some(ConfigValue::String(single)) if !single.trim().is_empty() => vec![single.clone()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Builds a compiled [`PathExclusionSet`] from effective `core.excluded_paths` using OS-native
+    /// path case sensitivity.
+    #[must_use]
+    pub(crate) fn vault_exclusion_rules(&self) -> PathExclusionSet {
+        let patterns = self.vault_excluded_paths();
+        if patterns.is_empty() {
+            PathExclusionSet::empty()
+        } else {
+            PathExclusionSet::new(&patterns)
         }
     }
 

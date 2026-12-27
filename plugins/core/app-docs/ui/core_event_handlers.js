@@ -995,12 +995,13 @@ function handleCoreIndexHealthChanged(runtime, controllers, envelope) {
  */
 function handleCoreIndexRebuilt(runtime, controllers) {
     controllers.hoverPreview?.clearCache?.();
-    const hasOpenNom = runtime
-        .getVisiblePanes()
-        .some((pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null);
+    const visiblePanes = runtime.getVisiblePanes();
     scheduleReactiveSync(runtime, controllers, {
         fullCatalogResync: true,
-        refreshActiveEntity: hasOpenNom,
+        refreshActiveEntity: visiblePanes.some(
+            (pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null
+        ),
+        refreshActiveFile: visiblePanes.some((pane) => pane.activeVaultFile !== null),
     });
 }
 
@@ -1050,7 +1051,11 @@ async function handleIndexRebuiltEvent(runtime, controllers) {
         if (isPaneDirty(controllers, pane)) {
             continue;
         }
-        if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
+        if (
+            pane.activeDetail !== null ||
+            pane.activeInvalidNom !== null ||
+            pane.activeVaultFile !== null
+        ) {
             await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
             if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
                 return;

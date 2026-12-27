@@ -6,7 +6,7 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use stratomicon_library::{encode_base64, NomUtcTimestamp};
+use stratomicon_library::{encode_base64, is_path_excluded_by_patterns, NomUtcTimestamp};
 
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
@@ -281,36 +281,7 @@ impl HistorySnapshot {
 /// and `?` for one non-`/` byte).
 #[must_use]
 pub fn is_history_path_excluded(relative_path: &str, excluded_paths: &[String]) -> bool {
-    let normalized_path = normalize_relative_pattern(relative_path);
-    if normalized_path.is_empty() {
-        return false;
-    }
-    for raw_pattern in excluded_paths {
-        if matches_exclusion_pattern(&normalized_path, raw_pattern) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Validates one exclusion pattern stored in `history.excluded_paths` config.
-#[must_use]
-pub(crate) fn is_valid_history_exclusion_pattern(pattern: &str) -> bool {
-    if pattern.len() > 512
-        || pattern
-            .bytes()
-            .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
-    {
-        return false;
-    }
-    let trimmed = pattern.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let normalized = trimmed.replace('\\', "/");
-    !normalized
-        .split('/')
-        .any(|segment| segment == ".." || segment == ".")
+    is_path_excluded_by_patterns(relative_path, excluded_paths, false, false)
 }
 
 /// Validates a caller-provided history `entry_id` rejecting empty, oversized, or traversal tokens.
@@ -333,117 +304,6 @@ pub(crate) fn validate_history_entry_id(entry_id: &str) -> Result<&str, CoreErro
         return Err(CoreError::HistoryInvalidInput);
     }
     Ok(trimmed)
-}
-
-/// Deterministic `O(P * T)` dynamic-programming glob matcher (`*` non-slash, `**` any, `?` non-slash).
-fn glob_match_path(pattern: &[u8], text: &[u8]) -> bool {
-    let pattern_len = pattern.len();
-    let text_len = text.len();
-    let mut prev_row = vec![false; text_len + 1];
-    let mut curr_row = vec![false; text_len + 1];
-    prev_row[0] = true;
-
-    let mut pattern_index = 0;
-    while pattern_index < pattern_len {
-        curr_row.fill(false);
-        let is_double_star =
-            pattern[pattern_index] == b'*' && pattern.get(pattern_index + 1) == Some(&b'*');
-        if is_double_star {
-            // `**` matches zero or more bytes including `/`.
-            let mut any_prev = false;
-            for text_index in 0..=text_len {
-                if prev_row[text_index] {
-                    any_prev = true;
-                }
-                curr_row[text_index] = any_prev;
-            }
-            pattern_index += 2;
-            // Optional trailing `/` after `**` (e.g. `**/foo.nom` matching root `foo.nom`).
-            if pattern.get(pattern_index) == Some(&b'/') {
-                std::mem::swap(&mut prev_row, &mut curr_row);
-                curr_row.fill(false);
-                // Allow skipping the `/` when `**` matched empty prefix at start or right after `/`.
-                for text_index in 0..=text_len {
-                    if prev_row[text_index]
-                        && (text_index == 0 || text.get(text_index.wrapping_sub(1)) == Some(&b'/'))
-                    {
-                        curr_row[text_index] = true;
-                    }
-                    if text_index > 0 && text[text_index - 1] == b'/' && prev_row[text_index - 1] {
-                        curr_row[text_index] = true;
-                    }
-                }
-                pattern_index += 1;
-            }
-        } else if pattern[pattern_index] == b'*' {
-            // Single `*` matches zero or more non-`/` bytes.
-            for text_index in 0..=text_len {
-                if prev_row[text_index]
-                    || (text_index > 0 && text[text_index - 1] != b'/' && curr_row[text_index - 1])
-                {
-                    curr_row[text_index] = true;
-                }
-            }
-            pattern_index += 1;
-        } else if pattern[pattern_index] == b'?' {
-            for text_index in 1..=text_len {
-                if text[text_index - 1] != b'/' && prev_row[text_index - 1] {
-                    curr_row[text_index] = true;
-                }
-            }
-            pattern_index += 1;
-        } else {
-            let expected = pattern[pattern_index];
-            for text_index in 1..=text_len {
-                if text[text_index - 1] == expected && prev_row[text_index - 1] {
-                    curr_row[text_index] = true;
-                }
-            }
-            pattern_index += 1;
-        }
-        std::mem::swap(&mut prev_row, &mut curr_row);
-    }
-
-    prev_row[text_len]
-}
-
-/// Evaluates one normalized exclusion pattern against `normalized_path`.
-fn matches_exclusion_pattern(normalized_path: &str, raw_pattern: &str) -> bool {
-    let trimmed = raw_pattern.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let has_trailing_slash = trimmed.ends_with('/') || trimmed.ends_with('\\');
-    let pattern = normalize_relative_pattern(trimmed);
-    if pattern.is_empty() {
-        return false;
-    }
-    let has_glob = pattern.contains('*') || pattern.contains('?');
-    if has_glob {
-        if has_trailing_slash {
-            let directory_glob = format!("{pattern}/**");
-            return glob_match_path(directory_glob.as_bytes(), normalized_path.as_bytes());
-        }
-        return glob_match_path(pattern.as_bytes(), normalized_path.as_bytes());
-    }
-    if normalized_path == pattern {
-        return true;
-    }
-    normalized_path
-        .strip_prefix(&pattern)
-        .is_some_and(|remainder| remainder.starts_with('/'))
-}
-
-/// Normalizes slashes and trims leading/trailing `/` from a vault-relative path or pattern.
-fn normalize_relative_pattern(raw: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
-    while normalized.starts_with('/') {
-        normalized.remove(0);
-    }
-    while normalized.ends_with('/') {
-        normalized.pop();
-    }
-    normalized
 }
 
 #[cfg(test)]
@@ -528,15 +388,16 @@ mod tests {
 
     #[test]
     fn exclusion_pattern_validator_rejects_leading_trailing_newlines_and_oversized_padding() {
-        assert!(!is_valid_history_exclusion_pattern("private/\n"));
-        assert!(!is_valid_history_exclusion_pattern("\nprivate/"));
-        assert!(!is_valid_history_exclusion_pattern("private/\r\n"));
-        assert!(!is_valid_history_exclusion_pattern("\rprivate/"));
-        assert!(!is_valid_history_exclusion_pattern("private/\0"));
+        use stratomicon_library::is_valid_path_exclusion_pattern;
+        assert!(!is_valid_path_exclusion_pattern("private/\n"));
+        assert!(!is_valid_path_exclusion_pattern("\nprivate/"));
+        assert!(!is_valid_path_exclusion_pattern("private/\r\n"));
+        assert!(!is_valid_path_exclusion_pattern("\rprivate/"));
+        assert!(!is_valid_path_exclusion_pattern("private/\0"));
         let padded_oversized = format!("{}private/", " ".repeat(600));
-        assert!(!is_valid_history_exclusion_pattern(&padded_oversized));
-        assert!(is_valid_history_exclusion_pattern(&"a".repeat(512)));
-        assert!(!is_valid_history_exclusion_pattern(&"a".repeat(513)));
-        assert!(is_valid_history_exclusion_pattern("**/secrets/"));
+        assert!(!is_valid_path_exclusion_pattern(&padded_oversized));
+        assert!(is_valid_path_exclusion_pattern(&"a".repeat(512)));
+        assert!(!is_valid_path_exclusion_pattern(&"a".repeat(513)));
+        assert!(is_valid_path_exclusion_pattern("**/secrets/"));
     }
 }

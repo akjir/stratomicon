@@ -13,12 +13,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base};
 use stratomicon_library::{
     is_forbidden_control_or_bidi, is_valid_folder_name, is_valid_relative_path_segment,
-    rewrite_relative_path_prefix,
+    rewrite_relative_path_prefix, PathExclusionSet,
 };
 use stratomicon_plugin::{has_nom_extension, ActiveCoreVaultSeed, MAX_RAW_TEXT_FILE_BYTES};
 
@@ -76,6 +77,7 @@ const MAX_DERIVED_FILENAME_STEM_BYTES: usize = 200;
 /// to [`FileStore`].
 pub(crate) struct FileStore {
     canonical_root: PathBuf,
+    exclusions: Arc<PathExclusionSet>,
     root_directory: PathBuf,
     #[cfg(all(test, unix))]
     simulate_case_insensitive_mount: AtomicBool,
@@ -91,9 +93,27 @@ impl FileStore {
     /// # Errors
     ///
     /// Returns [`CoreError`] when `raw_vault_path` is invalid, directory setup fails, or seeding fails.
+    #[cfg(test)]
     pub(crate) fn open(
         raw_vault_path: &str,
         core_seeds: &[ActiveCoreVaultSeed],
+    ) -> Result<Self, CoreError> {
+        Self::open_with_exclusions(
+            raw_vault_path,
+            core_seeds,
+            Arc::new(PathExclusionSet::empty()),
+        )
+    }
+
+    /// Opens and canonicalizes a vault root directory with compiled vault-level path exclusions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `raw_vault_path` is invalid, directory setup fails, or seeding fails.
+    pub(crate) fn open_with_exclusions(
+        raw_vault_path: &str,
+        core_seeds: &[ActiveCoreVaultSeed],
+        exclusions: Arc<PathExclusionSet>,
     ) -> Result<Self, CoreError> {
         let vault_path = VaultPath::parse(raw_vault_path)?;
         let root_directory = PathBuf::from(vault_path.as_str());
@@ -106,6 +126,7 @@ impl FileStore {
 
         Ok(Self {
             canonical_root,
+            exclusions,
             root_directory,
             #[cfg(all(test, unix))]
             simulate_case_insensitive_mount: AtomicBool::new(false),
@@ -113,6 +134,62 @@ impl FileStore {
             simulate_case_insensitive_parent_lookup: AtomicBool::new(false),
             vault_path,
         })
+    }
+
+    /// Clones this [`FileStore`] handle with an updated immutable [`PathExclusionSet`].
+    #[must_use]
+    pub(crate) fn with_exclusions(&self, exclusions: Arc<PathExclusionSet>) -> Self {
+        Self {
+            canonical_root: self.canonical_root.clone(),
+            exclusions,
+            root_directory: self.root_directory.clone(),
+            #[cfg(all(test, unix))]
+            simulate_case_insensitive_mount: AtomicBool::new(
+                self.simulate_case_insensitive_mount.load(Ordering::Relaxed),
+            ),
+            #[cfg(all(test, unix))]
+            simulate_case_insensitive_parent_lookup: AtomicBool::new(
+                self.simulate_case_insensitive_parent_lookup
+                    .load(Ordering::Relaxed),
+            ),
+            vault_path: self.vault_path.clone(),
+        }
+    }
+
+    /// Rejects `relative_folder` with [`CoreError::PathExcluded`] when matched by active exclusions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::PathExcluded`] when `relative_folder` is excluded.
+    pub(crate) fn ensure_dir_not_excluded(&self, relative_folder: &str) -> Result<(), CoreError> {
+        if self.exclusions.is_dir_excluded(relative_folder) {
+            return Err(CoreError::PathExcluded);
+        }
+        Ok(())
+    }
+
+    /// Rejects `relative_path` with [`CoreError::PathExcluded`] when matched by active exclusions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::PathExcluded`] when `relative_path` is excluded.
+    pub(crate) fn ensure_file_not_excluded(&self, relative_path: &str) -> Result<(), CoreError> {
+        if self.exclusions.is_file_excluded(relative_path) {
+            return Err(CoreError::PathExcluded);
+        }
+        Ok(())
+    }
+
+    /// Borrows the active compiled vault-level path exclusion matcher.
+    #[must_use]
+    pub(crate) fn exclusions(&self) -> &PathExclusionSet {
+        self.exclusions.as_ref()
+    }
+
+    /// Clones the shared [`Arc`] handle to the active vault-level path exclusion matcher.
+    #[must_use]
+    pub(crate) fn exclusions_arc(&self) -> Arc<PathExclusionSet> {
+        Arc::clone(&self.exclusions)
     }
 
     // --- Path, metadata, and read-only operations ---
@@ -221,6 +298,7 @@ impl FileStore {
             &self.root_directory,
             MAX_VAULT_FOLDERS,
             entity_meta_by_path,
+            self.exclusions.as_ref(),
         )
     }
 
@@ -229,7 +307,7 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when `folder_prefix` is invalid, symlinked, escapes containment, or I/O fails.
+    /// Returns [`CoreError`] when `folder_prefix` is invalid, excluded, symlinked, escapes containment, or I/O fails.
     pub(crate) fn discover_files_scoped(
         &self,
         folder_prefix: Option<&str>,
@@ -247,9 +325,11 @@ impl FileStore {
                 recursive,
                 MAX_VAULT_FOLDERS,
                 entity_meta_by_path,
+                self.exclusions.as_ref(),
             );
         };
         let validated = RelativeFolderPath::parse(raw_prefix)?;
+        self.ensure_dir_not_excluded(validated.as_str())?;
         let mut current = self.root_directory.clone();
         for segment in validated.as_str().split('/') {
             current.push(segment);
@@ -279,6 +359,9 @@ impl FileStore {
         {
             return Err(CoreError::InvalidRelativeFolderPath);
         }
+        if let Some(canonical_relative) = self.canonical_relative_path(&canonical_dir) {
+            self.ensure_dir_not_excluded(&canonical_relative)?;
+        }
         discover_vault_files_scoped(
             &self.canonical_root,
             &self.root_directory,
@@ -286,6 +369,7 @@ impl FileStore {
             recursive,
             MAX_VAULT_FOLDERS,
             entity_meta_by_path,
+            self.exclusions.as_ref(),
         )
     }
 
@@ -303,6 +387,7 @@ impl FileStore {
             &self.root_directory,
             entity_meta_by_path,
             MAX_VAULT_FOLDERS,
+            self.exclusions.as_ref(),
         )
     }
 
@@ -312,14 +397,22 @@ impl FileStore {
     ///
     /// Returns [`CoreError`] when directory traversal or folder bounds fail.
     pub(crate) fn discover_folders(&self) -> Result<Vec<String>, CoreError> {
-        discover_vault_folders(&self.canonical_root, &self.root_directory)
+        discover_vault_folders(
+            &self.canonical_root,
+            &self.root_directory,
+            self.exclusions.as_ref(),
+        )
     }
 
     /// Discovers readable non-hidden relative folder paths best-effort, skipping unreadable
     /// subdirectories and capping cleanly at [`MAX_VAULT_FOLDERS`] without failing committed writes.
     #[must_use]
     pub(crate) fn discover_folders_best_effort(&self) -> Vec<String> {
-        discover_vault_folders_best_effort(&self.canonical_root, &self.root_directory)
+        discover_vault_folders_best_effort(
+            &self.canonical_root,
+            &self.root_directory,
+            self.exclusions.as_ref(),
+        )
     }
 
     /// Returns true when every segment of `relative_path` still matches an exact on-disk directory
@@ -366,6 +459,7 @@ impl FileStore {
         source_folder: &RelativeFolderPath,
         target_folder: &RelativeFolderPath,
     ) -> Result<ResolvedFolderRename, CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(source_folder, Some(target_folder))?;
         prepare_contained_folder_rename(
             &self.canonical_root,
             &self.root_directory,
@@ -429,28 +523,36 @@ impl FileStore {
         &self,
         folder_path: &RelativeFolderPath,
     ) -> Result<RelativeFolderPath, CoreError> {
-        resolve_canonical_vault_folder_relative(
+        self.ensure_dir_not_excluded(folder_path.as_str())?;
+        let resolved = resolve_canonical_vault_folder_relative(
             &self.canonical_root,
             &self.root_directory,
             folder_path,
-        )
+        )?;
+        self.ensure_dir_not_excluded(resolved.as_str())?;
+        Ok(resolved)
     }
 
     /// Resolves and canonicalizes an existing regular non-symlink file strictly inside the vault.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::FileNotFound`] when missing or [`CoreError::InvalidRelativeVaultPath`]
-    /// when symlinked or escaping containment.
+    /// Returns [`CoreError::PathExcluded`] when excluded, [`CoreError::FileNotFound`] when missing,
+    /// or [`CoreError::InvalidRelativeVaultPath`] when symlinked or escaping containment.
     pub(crate) fn resolve_contained_file(
         &self,
         relative_path: &RelativeVaultPath,
     ) -> Result<PathBuf, CoreError> {
-        resolve_contained_vault_file_with_root(
+        self.ensure_file_not_excluded(relative_path.as_str())?;
+        let canonical_target = resolve_contained_vault_file_with_root(
             &self.canonical_root,
             &self.root_directory,
             relative_path,
-        )
+        )?;
+        if let Some(canonical_relative) = self.canonical_relative_path(&canonical_target) {
+            self.ensure_file_not_excluded(&canonical_relative)?;
+        }
+        Ok(canonical_target)
     }
 
     /// Resolves an existing contained file and reports whether it refers to the same physical
@@ -646,6 +748,10 @@ impl FileStore {
         &self,
         folder_path: &RelativeFolderPath,
     ) -> Result<bool, CoreError> {
+        self.ensure_dir_not_excluded(folder_path.as_str())?;
+        let canonical_parent_target =
+            self.canonicalize_existing_target_parent_path(folder_path.as_str());
+        self.ensure_dir_not_excluded(&canonical_parent_target)?;
         verify_contained_target_parent_readonly(
             &self.canonical_root,
             &self.root_directory,
@@ -661,11 +767,15 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidRelativeVaultPath`] or [`CoreError::Io`] on ancestor escape or I/O failure.
+    /// Returns [`CoreError::PathExcluded`], [`CoreError::InvalidRelativeVaultPath`], or [`CoreError::Io`].
     pub(crate) fn verify_create_target_parent_and_exists(
         &self,
         target_relative: &str,
     ) -> Result<bool, CoreError> {
+        self.ensure_file_not_excluded(target_relative)?;
+        let canonical_parent_target =
+            self.canonicalize_existing_target_parent_path(target_relative);
+        self.ensure_file_not_excluded(&canonical_parent_target)?;
         verify_contained_target_parent_readonly(
             &self.canonical_root,
             &self.root_directory,
@@ -679,13 +789,14 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::FolderNotFound`], [`CoreError::FolderNotEmpty`], or
-    /// [`CoreError::InvalidRelativeFolderPath`].
+    /// Returns [`CoreError::PathExcluded`], [`CoreError::FolderNotFound`],
+    /// [`CoreError::FolderNotEmpty`], or [`CoreError::InvalidRelativeFolderPath`].
     pub(crate) fn verify_delete_folder_preconditions(
         &self,
         folder_path: &RelativeFolderPath,
         recursive: bool,
     ) -> Result<(), CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(folder_path, None)?;
         verify_delete_folder_preconditions(
             &self.canonical_root,
             &self.root_directory,
@@ -698,12 +809,13 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on self-move, missing source, collision, or containment escape.
+    /// Returns [`CoreError`] on exclusion, self-move, missing source, collision, or containment escape.
     pub(crate) fn verify_folder_move_preconditions(
         &self,
         source_folder: &RelativeFolderPath,
         target_folder: &RelativeFolderPath,
     ) -> Result<(), CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(source_folder, Some(target_folder))?;
         verify_folder_move_preconditions_without_mkdir(
             &self.canonical_root,
             &self.root_directory,
@@ -716,13 +828,18 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::TargetPathExists`] or [`CoreError::InvalidRelativeVaultPath`].
+    /// Returns [`CoreError::PathExcluded`], [`CoreError::TargetPathExists`], or [`CoreError::InvalidRelativeVaultPath`].
     pub(crate) fn verify_move_target_preconditions(
         &self,
         source_canonical: &Path,
         source_relative: &str,
         target_relative: &str,
     ) -> Result<(), CoreError> {
+        self.ensure_file_not_excluded(source_relative)?;
+        self.ensure_file_not_excluded(target_relative)?;
+        let canonical_parent_target =
+            self.canonicalize_existing_target_parent_path(target_relative);
+        self.ensure_file_not_excluded(&canonical_parent_target)?;
         #[cfg(all(test, unix))]
         if self.simulate_case_insensitive_mount.load(Ordering::Relaxed) {
             return verify_move_target_without_mkdir_simulating_case_insensitive_mount(
@@ -748,8 +865,12 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when ancestors escape containment, the folder already exists, or creation fails.
+    /// Returns [`CoreError`] when excluded, ancestors escape containment, the folder already exists, or creation fails.
     pub(crate) fn create_folder(&self, folder_path: &RelativeFolderPath) -> Result<(), CoreError> {
+        self.ensure_dir_not_excluded(folder_path.as_str())?;
+        let canonical_parent_target =
+            self.canonicalize_existing_target_parent_path(folder_path.as_str());
+        self.ensure_dir_not_excluded(&canonical_parent_target)?;
         ensure_contained_target_parent(
             &self.canonical_root,
             &self.root_directory,
@@ -814,6 +935,7 @@ impl FileStore {
         folder_path: &RelativeFolderPath,
         recursive: bool,
     ) -> Result<(), CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(folder_path, None)?;
         delete_contained_vault_folder(
             &self.canonical_root,
             &self.root_directory,
@@ -826,11 +948,15 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::TargetPathExists`] or [`CoreError::InvalidRelativeVaultPath`].
+    /// Returns [`CoreError::PathExcluded`], [`CoreError::TargetPathExists`], or [`CoreError::InvalidRelativeVaultPath`].
     pub(crate) fn prepare_create_target_for_write(
         &self,
         target_relative: &str,
     ) -> Result<PathBuf, CoreError> {
+        self.ensure_file_not_excluded(target_relative)?;
+        let canonical_parent_target =
+            self.canonicalize_existing_target_parent_path(target_relative);
+        self.ensure_file_not_excluded(&canonical_parent_target)?;
         ensure_safe_create_target_with_root(
             &self.canonical_root,
             &self.root_directory,
@@ -842,12 +968,13 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on containment, collision, or I/O failure.
+    /// Returns [`CoreError`] on exclusion, containment, collision, or I/O failure.
     pub(crate) fn prepare_folder_move_for_write(
         &self,
         source_folder: &RelativeFolderPath,
         target_folder: &RelativeFolderPath,
     ) -> Result<ResolvedFolderRename, CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(source_folder, Some(target_folder))?;
         prepare_contained_folder_move(
             &self.canonical_root,
             &self.root_directory,
@@ -860,13 +987,18 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::TargetPathExists`] or [`CoreError::InvalidRelativeVaultPath`].
+    /// Returns [`CoreError::PathExcluded`], [`CoreError::TargetPathExists`], or [`CoreError::InvalidRelativeVaultPath`].
     pub(crate) fn prepare_move_target_for_write(
         &self,
         source_canonical: &Path,
         source_relative: &str,
         target_relative: &str,
     ) -> Result<PathBuf, CoreError> {
+        self.ensure_file_not_excluded(source_relative)?;
+        self.ensure_file_not_excluded(target_relative)?;
+        let canonical_parent_target =
+            self.canonicalize_existing_target_parent_path(target_relative);
+        self.ensure_file_not_excluded(&canonical_parent_target)?;
         ensure_safe_move_target_with_root(
             &self.canonical_root,
             &self.root_directory,
@@ -888,7 +1020,8 @@ impl FileStore {
         target_relative: &str,
         expected: Option<&Revision>,
     ) -> Result<(), CoreError> {
-        self.ensure_within_vault_root(absolute_path)?;
+        self.ensure_file_not_excluded(target_relative)?;
+        self.ensure_within_vault_root_and_not_excluded(absolute_path, false)?;
         if let Some(expected_revision) = expected {
             verify_expected_vault_file_revision(absolute_path, target_relative, expected_revision)?;
         }
@@ -909,8 +1042,9 @@ impl FileStore {
         target_absolute: &Path,
         expected: Option<&Revision>,
     ) -> Result<FileStatSignature, CoreError> {
-        self.ensure_within_vault_root(source_absolute)?;
-        self.ensure_within_vault_root(target_absolute)?;
+        self.ensure_file_not_excluded(source_relative)?;
+        self.ensure_within_vault_root_and_not_excluded(source_absolute, false)?;
+        self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
         if let Some(expected_revision) = expected {
             verify_expected_vault_file_revision(
                 source_absolute,
@@ -931,8 +1065,8 @@ impl FileStore {
         &self,
         resolved: &ResolvedFolderRename,
     ) -> Result<(), CoreError> {
-        self.ensure_within_vault_root(&resolved.source_absolute)?;
-        self.ensure_within_vault_root(&resolved.target_absolute)?;
+        self.ensure_within_vault_root_and_not_excluded(&resolved.source_absolute, true)?;
+        self.ensure_within_vault_root_and_not_excluded(&resolved.target_absolute, true)?;
         rename_directory_on_disk(
             &resolved.source_absolute,
             &resolved.target_absolute,
@@ -954,7 +1088,8 @@ impl FileStore {
         bytes: &[u8],
         expected: &Revision,
     ) -> Result<FileStatSignature, CoreError> {
-        self.ensure_within_vault_root(target_absolute)?;
+        self.ensure_file_not_excluded(target_relative)?;
+        self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
         crate::fs_util::write_bytes_atomically_checked(
             target_absolute,
             "stratomicon-restore-tmp",
@@ -978,7 +1113,7 @@ impl FileStore {
         target_absolute: &Path,
         bytes: &[u8],
     ) -> Result<(), CoreError> {
-        self.ensure_within_vault_root(target_absolute)?;
+        self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
         write_bytes_atomically_new(
             target_absolute,
             "stratomicon-copy",
@@ -1003,7 +1138,8 @@ impl FileStore {
         content: &str,
         expected: &Revision,
     ) -> Result<FileStatSignature, CoreError> {
-        self.ensure_within_vault_root(target_absolute)?;
+        self.ensure_file_not_excluded(target_relative)?;
+        self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
         write_utf8_atomically_checked(
             target_absolute,
             "stratomicon-nom-tmp",
@@ -1035,7 +1171,7 @@ impl FileStore {
         target_absolute: &Path,
         content: &str,
     ) -> Result<FileStatSignature, CoreError> {
-        self.ensure_within_vault_root(target_absolute)?;
+        self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
         write_bytes_atomically_new(
             target_absolute,
             "stratomicon-nom-tmp",
@@ -1061,7 +1197,8 @@ impl FileStore {
         content: &str,
         expected: &Revision,
     ) -> Result<FileStatSignature, CoreError> {
-        self.ensure_within_vault_root(target_absolute)?;
+        self.ensure_file_not_excluded(target_relative)?;
+        self.ensure_within_vault_root_and_not_excluded(target_absolute, false)?;
         write_utf8_atomically_checked(
             target_absolute,
             "stratomicon-raw-tmp",
@@ -1082,12 +1219,151 @@ impl FileStore {
         Ok(FileStatSignature::from_path(target_absolute))
     }
 
-    /// Defense-in-depth prefix check guaranteeing every physical write targets this open vault.
-    fn ensure_within_vault_root(&self, path: &Path) -> Result<(), CoreError> {
-        if path.starts_with(&self.canonical_root) || path.starts_with(&self.root_directory) {
+    /// Rejects folder delete, rename, or move operations when the source folder, target folder, or
+    /// any descendant inside the source subtree is excluded (or would become excluded under `target_folder`).
+    fn ensure_folder_subtree_has_no_exclusions(
+        &self,
+        source_folder: &RelativeFolderPath,
+        target_folder: Option<&RelativeFolderPath>,
+    ) -> Result<(), CoreError> {
+        self.ensure_dir_not_excluded(source_folder.as_str())?;
+        if let Some(target) = target_folder {
+            self.ensure_dir_not_excluded(target.as_str())?;
+            let canonical_target_parent =
+                self.canonicalize_existing_target_parent_path(target.as_str());
+            self.ensure_dir_not_excluded(&canonical_target_parent)?;
+        }
+        if self.exclusions.is_empty() {
             return Ok(());
         }
-        Err(CoreError::InvalidRelativeVaultPath)
+
+        let source_root = self.root_directory.join(source_folder.as_str());
+        if let Ok(canonical_source) = fs::canonicalize(&source_root) {
+            if let Some(canonical_relative) = self.canonical_relative_path(&canonical_source) {
+                self.ensure_dir_not_excluded(&canonical_relative)?;
+            }
+        }
+        if !is_safe_contained_subdirectory(
+            &self.canonical_root,
+            &self.root_directory,
+            &source_root,
+        )? {
+            return Ok(());
+        }
+
+        let mut pending = vec![source_root];
+        let mut visited_folders: usize = 0;
+        while let Some(directory) = pending.pop() {
+            if !is_safe_contained_subdirectory(
+                &self.canonical_root,
+                &self.root_directory,
+                &directory,
+            )? {
+                continue;
+            }
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            for entry_result in entries {
+                let entry = match entry_result {
+                    Ok(entry) => entry,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => return Err(CoreError::Io(error)),
+                };
+                let file_type = match entry.file_type() {
+                    Ok(file_type) => file_type,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => return Err(CoreError::Io(error)),
+                };
+                if is_symlink_file_type(file_type) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
+                    continue;
+                };
+                if !is_valid_relative_path_segment(name_str) {
+                    continue;
+                }
+                let entry_path = entry.path();
+                let Ok(relative) = entry_path.strip_prefix(&self.root_directory) else {
+                    continue;
+                };
+                let Some(relative_str) = relative.to_str() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
+                        continue;
+                    };
+                    self.ensure_dir_not_excluded(validated.as_str())?;
+                    if let Some(target) = target_folder {
+                        if let Some(rewritten) = rewrite_relative_path_prefix(
+                            validated.as_str(),
+                            source_folder.as_str(),
+                            target.as_str(),
+                        ) {
+                            self.ensure_dir_not_excluded(&rewritten)?;
+                        }
+                    }
+                    if visited_folders >= MAX_VAULT_FOLDERS {
+                        return Err(CoreError::VaultFileLimitExceeded {
+                            max_files: MAX_VAULT_FOLDERS,
+                        });
+                    }
+                    visited_folders += 1;
+                    pending.push(entry_path);
+                } else if file_type.is_file() {
+                    let Ok(validated) = RelativeVaultPath::parse(relative_str) else {
+                        continue;
+                    };
+                    self.ensure_file_not_excluded(validated.as_str())?;
+                    if let Some(target) = target_folder {
+                        if let Some(rewritten) = rewrite_relative_path_prefix(
+                            validated.as_str(),
+                            source_folder.as_str(),
+                            target.as_str(),
+                        ) {
+                            self.ensure_file_not_excluded(&rewritten)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Defense-in-depth prefix and exclusion check guaranteeing every physical write targets an
+    /// allowed non-excluded path inside this open vault.
+    fn ensure_within_vault_root_and_not_excluded(
+        &self,
+        path: &Path,
+        is_dir: bool,
+    ) -> Result<(), CoreError> {
+        let stripped = path
+            .strip_prefix(&self.canonical_root)
+            .or_else(|_| path.strip_prefix(&self.root_directory))
+            .map_err(|_| CoreError::InvalidRelativeVaultPath)?;
+        if self.exclusions.is_empty() {
+            return Ok(());
+        }
+        let mut parts = Vec::new();
+        for component in stripped.components() {
+            if let std::path::Component::Normal(segment) = component {
+                if let Some(text) = segment.to_str() {
+                    parts.push(text);
+                }
+            }
+        }
+        if !parts.is_empty() {
+            let relative = parts.join("/");
+            if self.exclusions.is_path_excluded(&relative, is_dir) {
+                return Err(CoreError::PathExcluded);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1182,6 +1458,7 @@ fn directory_has_nom_files_bounded(
 fn discover_vault_folders(
     canonical_root: &Path,
     vault_root: &Path,
+    exclusions: &PathExclusionSet,
 ) -> Result<Vec<String>, CoreError> {
     let mut pending = vec![vault_root.to_path_buf()];
     let mut discovered = Vec::new();
@@ -1189,6 +1466,7 @@ fn discover_vault_folders(
         scan_dir_for_folders(
             canonical_root,
             vault_root,
+            exclusions,
             &directory,
             &mut pending,
             &mut discovered,
@@ -1199,8 +1477,12 @@ fn discover_vault_folders(
 }
 
 /// Discovers readable non-hidden directories inside `vault_root` best-effort, skipping unreadable,
-/// symlinked, or escaped subdirectories and stopping cleanly at [`MAX_VAULT_FOLDERS`].
-fn discover_vault_folders_best_effort(canonical_root: &Path, vault_root: &Path) -> Vec<String> {
+/// excluded, symlinked, or escaped subdirectories and stopping cleanly at [`MAX_VAULT_FOLDERS`].
+fn discover_vault_folders_best_effort(
+    canonical_root: &Path,
+    vault_root: &Path,
+    exclusions: &PathExclusionSet,
+) -> Vec<String> {
     let mut pending = vec![vault_root.to_path_buf()];
     let mut discovered = Vec::new();
     while let Some(directory) = pending.pop() {
@@ -1244,6 +1526,9 @@ fn discover_vault_folders_best_effort(canonical_root: &Path, vault_root: &Path) 
             let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
                 continue;
             };
+            if exclusions.is_dir_excluded(validated.as_str()) {
+                continue;
+            }
             discovered.push(validated.as_str().to_owned());
             pending.push(entry_path);
         }
@@ -1325,6 +1610,7 @@ fn read_bounded_nom_file(path: &Path) -> Result<String, CoreError> {
 /// Validates and records one discovered folder path enforcing [`MAX_VAULT_FOLDERS`].
 fn record_discovered_folder(
     vault_root: &Path,
+    exclusions: &PathExclusionSet,
     entry_path: PathBuf,
     pending: &mut Vec<PathBuf>,
     discovered: &mut Vec<String>,
@@ -1338,6 +1624,9 @@ fn record_discovered_folder(
     let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
         return Ok(());
     };
+    if exclusions.is_dir_excluded(validated.as_str()) {
+        return Ok(());
+    }
     if discovered.len() >= MAX_VAULT_FOLDERS {
         return Err(CoreError::VaultFileLimitExceeded {
             max_files: MAX_VAULT_FOLDERS,
@@ -1409,10 +1698,11 @@ fn scan_dir_for_any_nom(
 }
 
 /// Scans one verified contained directory for non-hidden child folders, enforcing
-/// [`MAX_VAULT_FOLDERS`] and skipping vanished entries.
+/// [`MAX_VAULT_FOLDERS`] and skipping vanished or excluded entries.
 fn scan_dir_for_folders(
     canonical_root: &Path,
     vault_root: &Path,
+    exclusions: &PathExclusionSet,
     directory: &Path,
     pending: &mut Vec<PathBuf>,
     discovered: &mut Vec<String>,
@@ -1448,7 +1738,7 @@ fn scan_dir_for_folders(
         if !is_valid_relative_path_segment(name_str) {
             continue;
         }
-        record_discovered_folder(vault_root, entry.path(), pending, discovered)?;
+        record_discovered_folder(vault_root, exclusions, entry.path(), pending, discovered)?;
     }
     Ok(())
 }
@@ -1743,8 +2033,9 @@ mod tests {
         fs::create_dir_all(vault_dir.join("a\\b")).expect("create backslash dir");
 
         let canonical_root = fs::canonicalize(&vault_dir).expect("canonicalize vault dir");
-        let discovered =
-            discover_vault_folders(&canonical_root, &vault_dir).expect("discover folders");
+        let empty_exclusions = PathExclusionSet::empty();
+        let discovered = discover_vault_folders(&canonical_root, &vault_dir, &empty_exclusions)
+            .expect("discover folders");
         assert_eq!(discovered, vec!["valid".to_owned()]);
 
         let _ = fs::remove_dir_all(&vault_dir);
@@ -1794,11 +2085,13 @@ mod tests {
             "symlink-swapped nom dir must not queue pending dirs: {nom_pending:?}"
         );
 
+        let empty_exclusions = PathExclusionSet::empty();
         let mut folder_pending = Vec::new();
         let mut folders = Vec::new();
         scan_dir_for_folders(
             &canonical_root,
             &vault_root,
+            &empty_exclusions,
             &swapped,
             &mut folder_pending,
             &mut folders,
@@ -1813,7 +2106,8 @@ mod tests {
             "symlink-swapped folder dir must not queue pending dirs: {folder_pending:?}"
         );
 
-        let best_effort_folders = discover_vault_folders_best_effort(&canonical_root, &vault_root);
+        let best_effort_folders =
+            discover_vault_folders_best_effort(&canonical_root, &vault_root, &empty_exclusions);
         assert!(
             best_effort_folders.is_empty(),
             "discover_vault_folders_best_effort must not disclose symlinked subdirs: {best_effort_folders:?}"
@@ -1840,11 +2134,13 @@ mod tests {
         let vanished_subdir = vault_root.join("deleted_concurrently");
 
         let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
+        let empty_exclusions = PathExclusionSet::empty();
         let mut pending = Vec::new();
         let mut folders = Vec::new();
         let folder_result = scan_dir_for_folders(
             &canonical_root,
             &vault_root,
+            &empty_exclusions,
             &vanished_subdir,
             &mut pending,
             &mut folders,

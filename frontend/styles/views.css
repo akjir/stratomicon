@@ -671,6 +671,135 @@
     color: var(--text);
 }
 
+[data-section="file-handling"] .file-handling-row-list {
+    max-height: min(360px, 46vh);
+    overflow-y: auto;
+}
+
+.vault-exclusions-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 10px 14px;
+    border: none;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.vault-exclusions-toggle:hover {
+    background: var(--surface-hover);
+}
+
+.vault-exclusions-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.vault-exclusions-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.vault-exclusions-chevron {
+    color: var(--text-muted);
+    flex-shrink: 0;
+    transition: transform 0.14s ease;
+}
+
+.vault-exclusions-panel.is-expanded .vault-exclusions-chevron {
+    transform: rotate(90deg);
+}
+
+.vault-exclusions-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.vault-exclusions-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.vault-exclusions-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--surface-alt);
+}
+
+.vault-exclusions-body[hidden] {
+    display: none;
+}
+
+.vault-exclusions-help {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.vault-exclusions-input {
+    width: 100%;
+    min-height: 84px;
+    max-height: 180px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.vault-exclusions-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.vault-exclusions-input:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+}
+
+.vault-exclusions-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.vault-exclusions-status {
+    margin: 0;
+    font-size: 12px;
+}
+
+.vault-exclusions-status.vault-exclusions-error {
+    color: var(--danger);
+}
+
+.vault-exclusions-save {
+    flex-shrink: 0;
+}
+
 .plugin-mounted-element {
     display: block;
     width: 100%;

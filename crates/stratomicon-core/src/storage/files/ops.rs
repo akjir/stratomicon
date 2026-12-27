@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 use stratomicon_library::{
     extract_relative_file_name, extract_relative_parent_folder, is_valid_relative_path_segment,
-    mime_type_for_path, system_time_to_unix_ms,
+    mime_type_for_path, system_time_to_unix_ms, PathExclusionSet,
 };
 use stratomicon_plugin::{has_nom_extension, TEXT_SNIFF_BYTES};
 
@@ -32,6 +32,7 @@ use super::types::{VaultFileEntry, MAX_VAULT_LISTED_FILES};
 struct EntryScanContext<'a> {
     canonical_root: &'a Path,
     entity_meta_by_path: &'a HashMap<&'a str, (&'a str, &'a str)>,
+    exclusions: &'a PathExclusionSet,
     vault_root: &'a Path,
 }
 
@@ -105,6 +106,7 @@ pub(crate) fn discover_vault_files(
     vault_root: &Path,
     max_folders: usize,
     entity_meta_by_path: &HashMap<&str, (&str, &str)>,
+    exclusions: &PathExclusionSet,
 ) -> Result<Vec<VaultFileEntry>, CoreError> {
     discover_vault_files_scoped(
         canonical_root,
@@ -113,6 +115,7 @@ pub(crate) fn discover_vault_files(
         true,
         max_folders,
         entity_meta_by_path,
+        exclusions,
     )
 }
 
@@ -126,6 +129,7 @@ pub(crate) fn discover_vault_files_and_folders(
     vault_root: &Path,
     entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     max_folders: usize,
+    exclusions: &PathExclusionSet,
 ) -> Result<(Vec<VaultFileEntry>, Vec<String>), CoreError> {
     let mut pending = vec![vault_root.to_path_buf()];
     let mut discovered_files = Vec::new();
@@ -133,6 +137,7 @@ pub(crate) fn discover_vault_files_and_folders(
     let context = EntryScanContext {
         canonical_root,
         entity_meta_by_path,
+        exclusions,
         vault_root,
     };
     let mut folder_tracking = FolderTracking::Collect {
@@ -167,6 +172,7 @@ pub(crate) fn discover_vault_files_scoped(
     recursive: bool,
     max_folders: usize,
     entity_meta_by_path: &HashMap<&str, (&str, &str)>,
+    exclusions: &PathExclusionSet,
 ) -> Result<Vec<VaultFileEntry>, CoreError> {
     let mut pending = vec![start_directory.to_path_buf()];
     let mut discovered = Vec::new();
@@ -174,6 +180,7 @@ pub(crate) fn discover_vault_files_scoped(
     let context = EntryScanContext {
         canonical_root,
         entity_meta_by_path,
+        exclusions,
         vault_root,
     };
     let mut folder_tracking = if recursive {
@@ -754,7 +761,13 @@ fn handle_discovered_entry(
     }
     let entry_path = entry.path();
     if file_type.is_dir() {
-        record_discovered_folder_entry(context.vault_root, entry_path, folder_tracking, pending)?;
+        record_discovered_folder_entry(
+            context.vault_root,
+            context.exclusions,
+            entry_path,
+            folder_tracking,
+            pending,
+        )?;
     } else if file_type.is_file() {
         record_discovered_file(context, entry, &entry_path, discovered_files)?;
     }
@@ -900,6 +913,9 @@ fn record_discovered_file(
     let Ok(validated) = RelativeVaultPath::parse(relative_str) else {
         return Ok(());
     };
+    if context.exclusions.is_file_excluded(validated.as_str()) {
+        return Ok(());
+    }
     let metadata = match entry.metadata() {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -931,6 +947,7 @@ fn record_discovered_file(
 /// relative-path length bounds before queueing it for traversal.
 fn record_discovered_folder_entry(
     vault_root: &Path,
+    exclusions: &PathExclusionSet,
     entry_path: PathBuf,
     folder_tracking: &mut FolderTracking<'_>,
     pending: &mut Vec<PathBuf>,
@@ -947,6 +964,9 @@ fn record_discovered_folder_entry(
     let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
         return Ok(());
     };
+    if exclusions.is_dir_excluded(validated.as_str()) {
+        return Ok(());
+    }
     match folder_tracking {
         FolderTracking::Collect {
             folders,
@@ -1193,9 +1213,15 @@ mod tests {
 
         let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
         let empty_meta = HashMap::new();
-        let (files, folders) =
-            discover_vault_files_and_folders(&canonical_root, &vault_root, &empty_meta, 100)
-                .expect("discover files and folders");
+        let empty_exclusions = PathExclusionSet::empty();
+        let (files, folders) = discover_vault_files_and_folders(
+            &canonical_root,
+            &vault_root,
+            &empty_meta,
+            100,
+            &empty_exclusions,
+        )
+        .expect("discover files and folders");
         let file_paths: Vec<&str> = files
             .iter()
             .map(|entry| entry.relative_path.as_str())
@@ -1266,9 +1292,11 @@ mod tests {
 
         let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
         let empty_meta = HashMap::new();
+        let empty_exclusions = PathExclusionSet::empty();
         let context = EntryScanContext {
             canonical_root: &canonical_root,
             entity_meta_by_path: &empty_meta,
+            exclusions: &empty_exclusions,
             vault_root: &vault_root,
         };
         let mut pending = Vec::new();
@@ -1319,9 +1347,11 @@ mod tests {
 
         let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
         let empty_meta = HashMap::new();
+        let empty_exclusions = PathExclusionSet::empty();
         let context = EntryScanContext {
             canonical_root: &canonical_root,
             entity_meta_by_path: &empty_meta,
+            exclusions: &empty_exclusions,
             vault_root: &vault_root,
         };
         let mut pending = Vec::new();
@@ -1403,6 +1433,7 @@ mod tests {
         fs::write(vault_root.join("dir_one").join("a.txt"), "a").expect("write a.txt");
         let canonical_root = fs::canonicalize(&vault_root).expect("canonicalize vault root");
         let empty_meta = HashMap::new();
+        let empty_exclusions = PathExclusionSet::empty();
 
         // Exact N=2 folders must succeed.
         let exact = discover_vault_files_scoped(
@@ -1412,6 +1443,7 @@ mod tests {
             true,
             2,
             &empty_meta,
+            &empty_exclusions,
         )
         .expect("exact folder limit must succeed");
         assert_eq!(exact.len(), 1);
@@ -1425,6 +1457,7 @@ mod tests {
             true,
             2,
             &empty_meta,
+            &empty_exclusions,
         );
         assert!(
             matches!(
@@ -1442,6 +1475,7 @@ mod tests {
             false,
             2,
             &empty_meta,
+            &empty_exclusions,
         )
         .expect("non-recursive scan must not descend into subdirectories");
         assert!(
@@ -1463,6 +1497,7 @@ mod tests {
             true,
             100,
             &empty_meta,
+            &empty_exclusions,
         )
         .expect("discovery with deep unindexable folder must succeed");
         assert_eq!(bounded.len(), 1);

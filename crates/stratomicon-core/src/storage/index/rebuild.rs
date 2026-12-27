@@ -11,6 +11,7 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use stratomicon_library::PathExclusionSet;
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
@@ -37,6 +38,7 @@ pub struct BuiltIndexRebuild {
     committed: bool,
     content_revision: u64,
     database_path: PathBuf,
+    exclusion_fingerprint: String,
     rebuild_id: Option<u64>,
     staging_path: PathBuf,
     stats: IndexStats,
@@ -75,6 +77,12 @@ impl BuiltIndexRebuild {
         self.database_path.as_path()
     }
 
+    /// Returns the compiled vault exclusion fingerprint captured when this rebuild started.
+    #[must_use]
+    pub(crate) fn exclusion_fingerprint(&self) -> &str {
+        self.exclusion_fingerprint.as_str()
+    }
+
     /// Marks the staging file as atomically moved into place so `Drop` skips cleanup.
     pub(crate) const fn mark_committed(&mut self) {
         self.committed = true;
@@ -99,6 +107,7 @@ impl Drop for BuiltIndexRebuild {
 pub struct PreparedIndexRebuild {
     content_revision: u64,
     database_path: PathBuf,
+    exclusions: Arc<PathExclusionSet>,
     rebuild_id: Option<u64>,
     root_directory: PathBuf,
     rulesets: Arc<CompiledRegistry>,
@@ -118,9 +127,11 @@ impl PreparedIndexRebuild {
         ensure_safe_internal_metadata_dir(&metadata_dir, true)?;
         cleanup_sqlite_files(&self.staging_path);
         let mut staging_index = VaultIndex::open_staging_bulk(&self.staging_path)?;
-        let stats = match staging_index
-            .rebuild_staging_bulk_from_vault_directory(&self.root_directory, self.rulesets.as_ref())
-        {
+        let stats = match staging_index.rebuild_staging_bulk_from_vault_directory(
+            &self.root_directory,
+            self.rulesets.as_ref(),
+            self.exclusions.as_ref(),
+        ) {
             Ok(stats) => stats,
             Err(error) => {
                 drop(staging_index);
@@ -136,6 +147,7 @@ impl PreparedIndexRebuild {
             committed: false,
             content_revision: self.content_revision,
             database_path: self.database_path,
+            exclusion_fingerprint: self.exclusions.fingerprint().to_owned(),
             rebuild_id: self.rebuild_id,
             staging_path: self.staging_path,
             stats,
@@ -164,6 +176,7 @@ impl PreparedIndexRebuild {
         root_directory: PathBuf,
         database_path: PathBuf,
         rulesets: Arc<CompiledRegistry>,
+        exclusions: Arc<PathExclusionSet>,
     ) -> Self {
         let sequence = next_staging_sequence();
         let staging_path = root_directory
@@ -175,6 +188,7 @@ impl PreparedIndexRebuild {
         Self {
             content_revision,
             database_path,
+            exclusions,
             rebuild_id,
             root_directory,
             rulesets,
@@ -360,6 +374,7 @@ mod tests {
             vault_root.clone(),
             vault_root.join(".stratomicon").join("index.sqlite3"),
             Arc::new(CompiledRegistry::empty()),
+            Arc::new(PathExclusionSet::empty()),
         );
         assert!(
             prepared.build_staging().is_err(),

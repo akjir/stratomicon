@@ -351,6 +351,7 @@
         "file_not_found",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "target_path_exists",
         "vault_file_limit_exceeded",
@@ -394,6 +395,7 @@
         "invalid_binary_content",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "payload_too_large",
         "stale_vault_epoch",
         "state_unavailable",
@@ -440,6 +442,7 @@
         "invalid_tool_arguments",
         "io_error",
         "nom_file_too_large",
+        "path_excluded",
         "schema_validation_failed",
         "state_unavailable",
         "target_path_exists",
@@ -488,6 +491,7 @@
         "invalid_relative_folder_path",
         "invalid_tool_arguments",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "target_path_is_file",
         "vault_not_open"
@@ -532,6 +536,7 @@
         "invalid_raw_text_path",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "raw_text_file_too_large",
         "raw_text_invalid_content",
         "state_unavailable",
@@ -725,6 +730,7 @@
         "folder_not_found",
         "invalid_relative_folder_path",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -766,6 +772,7 @@
         "invalid_relative_vault_path",
         "invalid_revision",
         "io_error",
+        "path_excluded",
         "revision_conflict",
         "state_unavailable",
         "vault_not_open"
@@ -1575,6 +1582,7 @@
       "errorCodes": [
         "invalid_plugin_command",
         "invalid_tool_arguments",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -1631,6 +1639,7 @@
         "invalid_relative_vault_path",
         "invalid_tool_arguments",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -1982,6 +1991,7 @@
         "invalid_identifier",
         "invalid_relative_folder_path",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -2158,6 +2168,7 @@
         "invalid_revision",
         "invalid_tool_arguments",
         "io_error",
+        "path_excluded",
         "revision_conflict",
         "state_unavailable",
         "target_path_exists",
@@ -2206,6 +2217,7 @@
         "folder_not_found",
         "invalid_relative_folder_path",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "target_path_is_file",
         "vault_not_open"
@@ -2294,6 +2306,7 @@
         "invalid_revision",
         "invalid_tool_arguments",
         "io_error",
+        "path_excluded",
         "revision_conflict",
         "state_unavailable",
         "target_path_exists",
@@ -2378,6 +2391,7 @@
         "external_open_unsupported",
         "file_not_found",
         "invalid_relative_vault_path",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -2503,6 +2517,7 @@
         "invalid_tool_arguments",
         "io_error",
         "nom_file_too_large",
+        "path_excluded",
         "raw_text_file_too_large",
         "state_unavailable",
         "vault_not_open"
@@ -2737,6 +2752,7 @@
         "file_not_found",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -2783,6 +2799,7 @@
         "invalid_binary_content",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "payload_too_large",
         "plugin_disabled",
         "plugin_not_found",
@@ -2829,6 +2846,7 @@
         "invalid_raw_text_path",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -2876,6 +2894,7 @@
         "folder_not_found",
         "invalid_relative_folder_path",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -2920,6 +2939,7 @@
         "invalid_relative_vault_path",
         "invalid_revision",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -3205,6 +3225,7 @@
         "binary_file_too_large",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_origin_mismatch",
@@ -3375,6 +3396,7 @@
         "folder_not_found",
         "invalid_relative_folder_path",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -3420,6 +3442,7 @@
         "invalid_relative_vault_path",
         "invalid_revision",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -3508,6 +3531,7 @@
         "file_not_found",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -3556,6 +3580,7 @@
         "plugin_not_found",
         "plugin_permission_denied",
         "state_unavailable",
+        "vault_exclusions_locked_by_app",
         "vault_switch_locked_by_app"
       ],
       "frontend": {
@@ -3597,6 +3622,7 @@
         "invalid_folder_name",
         "invalid_relative_folder_path",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -3726,6 +3752,7 @@
         "invalid_relative_vault_path",
         "invalid_revision",
         "io_error",
+        "path_excluded",
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
@@ -3824,6 +3851,7 @@
         "plugin_not_found",
         "plugin_permission_denied",
         "state_unavailable",
+        "vault_exclusions_locked_by_app",
         "vault_switch_locked_by_app"
       ],
       "frontend": {
@@ -4912,6 +4940,7 @@
         "history_invalid_input",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -5031,6 +5060,7 @@
         "file_not_found",
         "invalid_relative_vault_path",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -5113,6 +5143,7 @@
         "config_invalid_scope",
         "io_error",
         "state_unavailable",
+        "vault_exclusions_locked_by_app",
         "vault_switch_locked_by_app"
       ],
       "frontend": {
@@ -5251,6 +5282,7 @@
         "invalid_relative_folder_path",
         "invalid_tool_arguments",
         "io_error",
+        "path_excluded",
         "state_unavailable",
         "target_path_is_file",
         "vault_not_open"
@@ -5431,6 +5463,7 @@
         "nom_unexpected_token",
         "nom_unsupported_version",
         "nom_unterminated_string",
+        "path_excluded",
         "revision_conflict",
         "schema_validation_failed",
         "state_unavailable",
@@ -5485,6 +5518,7 @@
         "invalid_tool_arguments",
         "io_error",
         "nom_file_too_large",
+        "path_excluded",
         "revision_conflict",
         "schema_validation_failed",
         "state_unavailable",
@@ -5531,6 +5565,7 @@
         "external_open_unsupported",
         "file_not_found",
         "invalid_relative_vault_path",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -5712,6 +5747,7 @@
         "config_value_too_large",
         "io_error",
         "state_unavailable",
+        "vault_exclusions_locked_by_app",
         "vault_switch_locked_by_app"
       ],
       "frontend": {
@@ -5819,6 +5855,7 @@
         "invalid_revision",
         "io_error",
         "nom_file_too_large",
+        "path_excluded",
         "revision_conflict",
         "state_unavailable",
         "vault_not_open"
@@ -5863,6 +5900,7 @@
         "invalid_revision",
         "invalid_tool_arguments",
         "io_error",
+        "path_excluded",
         "raw_text_file_too_large",
         "raw_text_invalid_content",
         "revision_conflict",
@@ -6037,6 +6075,7 @@
         "config_value_too_large",
         "io_error",
         "state_unavailable",
+        "vault_exclusions_locked_by_app",
         "vault_switch_locked_by_app"
       ],
       "frontend": {
@@ -6669,6 +6708,7 @@
       "errorCodes": [
         "invalid_relative_nom_path",
         "nom_file_too_large",
+        "path_excluded",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -7565,6 +7605,12 @@
       "source": "app"
     },
     {
+      "code": "path_excluded",
+      "description": "Vault path is excluded by core.excluded_paths vault configuration.",
+      "httpStatus": 403,
+      "source": "core"
+    },
+    {
       "code": "payload_too_large",
       "description": "HTTP or MCP request body exceeded MAX_HTTP_BODY_BYTES.",
       "httpStatus": 413,
@@ -7905,6 +7951,12 @@
       "description": "Declarative view declared an unsupported view_spec version.",
       "httpStatus": 400,
       "source": "plugin"
+    },
+    {
+      "code": "vault_exclusions_locked_by_app",
+      "description": "Modifying core.excluded_paths over HTTP is blocked while embedded in desktop app.",
+      "httpStatus": 409,
+      "source": "server"
     },
     {
       "code": "vault_file_limit_exceeded",

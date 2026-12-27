@@ -360,6 +360,7 @@ mod tests {
             ServerError::StateUnavailable,
             ServerError::StaticAssetNotFound,
             ServerError::UnsupportedMediaType,
+            ServerError::VaultExclusionsLockedByApp,
             ServerError::VaultSwitchLockedByApp,
         ];
 

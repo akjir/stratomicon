@@ -92,6 +92,13 @@ export function createShellSettingsController(options) {
         serverStatus: null,
         /** @type {StratomiconTransport | null} */
         transport: null,
+        /** @type {string | null} */
+        vaultContextKey: null,
+        /** @type {Array<string>} */
+        vaultExcludedPaths: [],
+        /** @type {string | null} */
+        vaultExcludedPathsError: null,
+        vaultExcludedPathsSaving: false,
         windowAvailable: false,
     };
 
@@ -390,11 +397,42 @@ export function createShellSettingsController(options) {
             if (state.disposed) {
                 return;
             }
+            const previousHasVault = state.hasActiveVault;
             state.restoreWorkspaceState = Boolean(enabled);
             if (typeof hasActiveVault === "boolean") {
                 state.hasActiveVault = hasActiveVault;
             }
             syncRestoreWorkspaceStateControls(elements, state);
+            if (state.hasActiveVault !== previousHasVault) {
+                fileHandlingPane.renderFileHandlers();
+            }
+        },
+        setVaultExcludedPaths(patterns, hasActiveVault, vaultKey) {
+            if (state.disposed) {
+                return;
+            }
+            const previousVaultKey = state.vaultContextKey;
+            const previousHasVault = state.hasActiveVault;
+            state.vaultExcludedPaths = Array.isArray(patterns)
+                ? patterns.filter((item) => typeof item === "string")
+                : [];
+            if (typeof hasActiveVault === "boolean") {
+                state.hasActiveVault = hasActiveVault;
+            }
+            if (!state.hasActiveVault) {
+                state.vaultContextKey = null;
+            } else if (vaultKey !== undefined) {
+                state.vaultContextKey =
+                    typeof vaultKey === "string" && vaultKey.length > 0 ? vaultKey : null;
+            }
+            if (
+                state.hasActiveVault !== previousHasVault ||
+                state.vaultContextKey !== previousVaultKey
+            ) {
+                state.vaultExcludedPathsSaving = false;
+            }
+            state.vaultExcludedPathsError = null;
+            fileHandlingPane.renderFileHandlers();
         },
         setTheme(theme) {
             if (!state.disposed && elements.settingsThemeSelect) {

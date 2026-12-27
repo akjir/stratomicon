@@ -737,13 +737,21 @@ fn project_scalar_fields(
         {
             continue;
         }
-        let Some(value) = parse_field_to_config_value(field) else {
+        let Some(mut value) = parse_field_to_config_value(field) else {
             continue;
         };
         if matches!(scope, ConfigScope::Module(_))
             && validate_core_option_value(directive, &field.name, &value).is_err()
         {
             continue;
+        }
+        if matches!(
+            (directive, field.name.as_str()),
+            ("core" | "history", "excluded_paths")
+        ) {
+            if let ConfigValue::String(single) = value {
+                value = ConfigValue::StringList(vec![single]);
+            }
         }
         let _ = document.upsert_resolved_option(scope.clone(), &field.name, value);
     }

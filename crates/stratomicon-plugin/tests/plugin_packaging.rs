@@ -323,7 +323,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     zip_entries.push(ZipTestEntry::deflated("pdf_toolkit.wasm", &wasm_bytes));
 
     let archive_bytes = build_zip_bytes(&zip_entries).expect("build app-pdf zip");
-    fs::write(temp.join("app-pdf-0.11.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
+    fs::write(temp.join("app-pdf-0.12.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
@@ -334,7 +334,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     let list = registry.list_plugins();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, "app-pdf");
-    assert_eq!(list[0].version, "0.11.0");
+    assert_eq!(list[0].version, "0.12.0");
     assert_eq!(list[0].package_format, PluginPackageFormat::Archive);
     assert!(list[0].wasm_artifact_available);
     assert!(list[0].wasm_enabled);

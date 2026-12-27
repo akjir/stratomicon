@@ -327,7 +327,7 @@ fn prepare_external_nom_reconcile(
     let requested_path_str = relative_path.as_str().to_owned();
     let canonical_file = match files.resolve_contained_nom_file(relative_path) {
         Ok(path) => path,
-        Err(CoreError::FileNotFound) => {
+        Err(CoreError::FileNotFound | CoreError::PathExcluded) => {
             let existing = index
                 .find_entity_id_by_path(&requested_path_str)?
                 .map(|entity_id| (entity_id, requested_path_str.clone()));
@@ -493,6 +493,20 @@ fn prepare_external_reconcile(
     raw_relative_path: &str,
 ) -> Result<PreparedStage<PreparedExternalReconcile>, CoreError> {
     let validated = RelativeVaultPath::parse(raw_relative_path)?;
+    if files.exclusions().is_file_excluded(validated.as_str()) {
+        if has_nom_extension(validated.as_str()) {
+            let path_str = validated.as_str().to_owned();
+            let existing = index
+                .find_entity_id_by_path(&path_str)?
+                .map(|entity_id| (entity_id, path_str.clone()));
+            return Ok(plan_missing_nom_reconcile(existing, path_str));
+        }
+        return Ok(PreparedStage::new(
+            validated.as_str().to_owned(),
+            ObservedRevision::absent(),
+            PreparedExternalReconcile::Unchanged,
+        ));
+    }
     if has_nom_extension(validated.as_str()) {
         let nom_path = RelativeNomPath::parse(validated.as_str())?;
         return prepare_external_nom_reconcile(files, index, &nom_path);
@@ -503,6 +517,13 @@ fn prepare_external_reconcile(
             VaultFileChangeKind::Modified,
             ObservedRevision::UncheckedExisting,
         ),
+        Err(CoreError::PathExcluded) => {
+            return Ok(PreparedStage::new(
+                validated.as_str().to_owned(),
+                ObservedRevision::absent(),
+                PreparedExternalReconcile::Unchanged,
+            ));
+        }
         Err(_) => (VaultFileChangeKind::Deleted, ObservedRevision::absent()),
     };
     let normalized = validated.as_str().to_owned();

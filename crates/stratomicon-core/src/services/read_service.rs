@@ -448,7 +448,11 @@ impl CoreReadSession {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(raw_prefix) => Some(RelativeFolderPath::parse(raw_prefix)?),
+            Some(raw_prefix) => {
+                let parsed = RelativeFolderPath::parse(raw_prefix)?;
+                snapshot.files.ensure_dir_not_excluded(parsed.as_str())?;
+                Some(parsed)
+            }
             None => None,
         };
 
@@ -662,7 +666,11 @@ impl CoreReadSession {
         let snapshot = self.active_vault_snapshot()?;
         let rulesets = self.ruleset_registry();
         let validated_path = match relative_path {
-            Some(raw_path) => Some(RelativeNomPath::parse(raw_path)?),
+            Some(raw_path) => {
+                let parsed = RelativeNomPath::parse(raw_path)?;
+                snapshot.files.ensure_file_not_excluded(parsed.as_str())?;
+                Some(parsed)
+            }
             None => None,
         };
         let file = match parse_nom_base_str(raw_source) {

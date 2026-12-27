@@ -17,7 +17,6 @@ mod store;
 mod types;
 
 pub(crate) use self::store::{HistoryCaptureInput, HistoryStore};
-pub(crate) use self::types::is_valid_history_exclusion_pattern;
 pub use self::types::{
     is_history_path_excluded, HistoryDocumentTarget, HistoryEntryMeta, HistoryListRequest,
     HistoryListResult, HistoryOrigin, HistoryPurgeResult, HistoryRestoreRequest,

@@ -78,6 +78,8 @@ pub enum ServerError {
     StaticAssetNotFound,
     /// Incoming `Content-Type` header is missing, non-JSON, or uses a non-UTF-8 charset (`415`).
     UnsupportedMediaType,
+    /// Modifying `core.excluded_paths` via HTTP is disabled while the desktop app owns the process.
+    VaultExclusionsLockedByApp,
     /// Remote HTTP or MCP active-vault switching is disabled while the desktop app owns the process.
     VaultSwitchLockedByApp,
 }
@@ -103,6 +105,7 @@ impl ServerError {
             Self::StateUnavailable => "state_unavailable",
             Self::StaticAssetNotFound => "not_found",
             Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::VaultExclusionsLockedByApp => "vault_exclusions_locked_by_app",
             Self::VaultSwitchLockedByApp => "vault_switch_locked_by_app",
         }
     }
@@ -133,6 +136,9 @@ impl ServerError {
             Self::UnsupportedMediaType => {
                 "Request Content-Type must be application/json with UTF-8 encoding."
             }
+            Self::VaultExclusionsLockedByApp => {
+                "Modifying vault path exclusions via HTTP is disabled while the desktop app is running."
+            }
             Self::VaultSwitchLockedByApp => {
                 "Active vault switching via HTTP or MCP is disabled while the desktop app is running."
             }
@@ -159,6 +165,7 @@ impl ServerError {
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
             | Self::UnsupportedMediaType
+            | Self::VaultExclusionsLockedByApp
             | Self::VaultSwitchLockedByApp => self.public_message().to_owned(),
         }
     }
@@ -182,7 +189,7 @@ impl ServerError {
             Self::SseConnectionLimitExceeded => StatusCode::SERVICE_UNAVAILABLE,
             Self::StaticAssetNotFound => StatusCode::NOT_FOUND,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Self::VaultSwitchLockedByApp => StatusCode::CONFLICT,
+            Self::VaultExclusionsLockedByApp | Self::VaultSwitchLockedByApp => StatusCode::CONFLICT,
         }
     }
 }
@@ -212,6 +219,7 @@ impl Error for ServerError {
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
             | Self::UnsupportedMediaType
+            | Self::VaultExclusionsLockedByApp
             | Self::VaultSwitchLockedByApp => None,
         }
     }
@@ -327,7 +335,7 @@ const fn is_internal_mcp_server_error(error: &ServerError) -> bool {
 /// Maps access, lookup, and conflict [`CoreError`] variants to HTTP status codes.
 const fn core_error_access_or_resource_status(error: &CoreError) -> Option<StatusCode> {
     match error {
-        CoreError::ConfigScopeForbidden => Some(StatusCode::FORBIDDEN),
+        CoreError::ConfigScopeForbidden | CoreError::PathExcluded => Some(StatusCode::FORBIDDEN),
         CoreError::BlockNotFound
         | CoreError::ChangeGroupNotFound
         | CoreError::EntityNotFound
@@ -452,7 +460,7 @@ mod tests {
 
     fn assert_core_error_variants_classified(error: &CoreError) -> StatusCode {
         match error {
-            CoreError::ConfigScopeForbidden => StatusCode::FORBIDDEN,
+            CoreError::ConfigScopeForbidden | CoreError::PathExcluded => StatusCode::FORBIDDEN,
             CoreError::BlockNotFound
             | CoreError::ChangeGroupNotFound
             | CoreError::EntityNotFound

@@ -28,6 +28,7 @@ mod ruleset_conformance;
 mod state_events;
 mod sync_conflict_resolution;
 mod sync_simulator;
+mod vault_exclusions;
 mod version_history;
 #[cfg(test)]
 mod webdav_server;

@@ -120,6 +120,7 @@ mod tests {
                 max_length: 1,
             },
             CoreError::NullByteInVaultPath,
+            CoreError::PathExcluded,
             CoreError::Plugin(PluginError::PluginNotFound),
             CoreError::RawTextFileTooLarge {
                 length: 2,

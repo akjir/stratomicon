@@ -272,7 +272,7 @@ async function buildLiveOccComparison(runtime, pane) {
         }
     } catch (error) {
         const code = /** @type {{ code?: string }} */ (error)?.code ?? "";
-        if (code === "entity_not_found" || code === "file_not_found") {
+        if (code === "entity_not_found" || code === "file_not_found" || code === "path_excluded") {
             deletedOnDisk = true;
             currentDiskRevision = null;
             diskText = null;

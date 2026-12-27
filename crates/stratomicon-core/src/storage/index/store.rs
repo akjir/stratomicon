@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use stratomicon_library::nom_base::FileNode;
-use stratomicon_library::rewrite_relative_path_prefix;
+use stratomicon_library::{rewrite_relative_path_prefix, PathExclusionSet};
 use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 
 use crate::error::CoreError;
@@ -32,9 +32,10 @@ use super::query_engine_exec::execute_vault_query_on_connection;
 use super::schema::{
     encode_offset_cursor, ensure_safe_internal_metadata_dir, register_unicode_lower_function,
     resolve_pagination_offset, wrap_sqlite_error, EntityFilter, EntityPage, EntityPathMetadata,
-    InsertStatements, ReadSnapshotGuard, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_READ_ONLY_PRAGMAS_SQL,
-    INDEX_RESET_SQL, INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL,
-    MAX_SEARCH_RESULTS, MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
+    InsertStatements, ReadSnapshotGuard, EXCLUSION_FINGERPRINT_META_KEY,
+    INDEX_CONNECTION_PRAGMAS_SQL, INDEX_READ_ONLY_PRAGMAS_SQL, INDEX_RESET_SQL,
+    INDEX_SCHEMA_VERSION, INDEX_SECONDARY_INDEXES_SQL, INDEX_TABLES_SQL, MAX_SEARCH_RESULTS,
+    MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
 };
 use super::sync::{
     rebuild_connection_from_vault_directory, rebuild_staging_bulk_from_vault_directory,
@@ -282,8 +283,14 @@ impl VaultIndex {
         &mut self,
         vault_root: &Path,
         registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
     ) -> Result<IndexStats, CoreError> {
-        rebuild_staging_bulk_from_vault_directory(&mut self.connection, vault_root, registry)?;
+        rebuild_staging_bulk_from_vault_directory(
+            &mut self.connection,
+            vault_root,
+            registry,
+            exclusions,
+        )?;
         self.get_stats()
     }
 
@@ -584,6 +591,30 @@ impl VaultIndex {
         })
     }
 
+    /// Returns true when the stored `SQLite` exclusion fingerprint matches `exclusions`
+    /// (treating an absent metadata key as current when `exclusions` is empty for backward compatibility).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when reading `index_meta` fails.
+    pub(crate) fn is_exclusion_fingerprint_current(
+        &self,
+        exclusions: &PathExclusionSet,
+    ) -> Result<bool, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT value FROM index_meta WHERE key = ?1")
+            .map_err(wrap_sqlite_error)?;
+        let stored: Option<String> = statement
+            .query_row(params![EXCLUSION_FINGERPRINT_META_KEY], |row| row.get(0))
+            .optional()
+            .map_err(wrap_sqlite_error)?;
+        Ok(match stored.as_deref() {
+            Some(value) => value == exclusions.fingerprint(),
+            None => exclusions.is_empty(),
+        })
+    }
+
     /// Returns true when the stored `SQLite` ruleset fingerprint matches the active `registry`.
     ///
     /// # Errors
@@ -832,18 +863,25 @@ impl VaultIndex {
         Ok(planned)
     }
 
-    /// Rebuilds the disposable `SQLite` cache completely from all `.nom` files under `vault_root`
-    /// using chunked `rayon` parallel parsing so peak heap usage stays bounded at `O(INDEX_BATCH_SIZE)`.
+    /// Rebuilds the disposable `SQLite` cache completely from all non-excluded `.nom` files under
+    /// `vault_root` using chunked `rayon` parallel parsing so peak heap usage stays bounded at
+    /// `O(INDEX_BATCH_SIZE)`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when directory scanning or `SQLite` indexing fails.
-    pub fn rebuild_from_vault_directory(
+    pub(crate) fn rebuild_from_vault_directory_with_exclusions(
         &mut self,
         vault_root: &Path,
         registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
     ) -> Result<IndexStats, CoreError> {
-        rebuild_connection_from_vault_directory(&mut self.connection, vault_root, registry)?;
+        rebuild_connection_from_vault_directory(
+            &mut self.connection,
+            vault_root,
+            registry,
+            exclusions,
+        )?;
         self.get_stats()
     }
 
@@ -856,12 +894,37 @@ impl VaultIndex {
     /// # Errors
     ///
     /// Returns [`CoreError`] when directory scanning or `SQLite` synchronization fails.
+    #[cfg(test)]
     pub fn sync_from_vault_directory(
         &mut self,
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> Result<IndexStats, CoreError> {
-        sync_connection_from_vault_directory(&mut self.connection, vault_root, registry)?;
+        self.sync_from_vault_directory_with_exclusions(
+            vault_root,
+            registry,
+            &PathExclusionSet::empty(),
+        )
+    }
+
+    /// Incrementally synchronizes the disposable `SQLite` cache against `vault_root` honoring
+    /// active vault-level path `exclusions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when directory scanning or `SQLite` synchronization fails.
+    pub(crate) fn sync_from_vault_directory_with_exclusions(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
+    ) -> Result<IndexStats, CoreError> {
+        sync_connection_from_vault_directory(
+            &mut self.connection,
+            vault_root,
+            registry,
+            exclusions,
+        )?;
         self.get_stats()
     }
 

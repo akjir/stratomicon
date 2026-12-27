@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
-use stratomicon_library::{generate_unique_entity_id, is_valid_entity_id};
+use stratomicon_library::{generate_unique_entity_id, is_valid_entity_id, PathExclusionSet};
 use stratomicon_ruleset::{CompiledRegistry, ValidationReport};
 
 use crate::error::CoreError;
@@ -85,6 +85,7 @@ pub(crate) enum InjectedIndexFault {
 /// `MutationCoordinator` and `VaultSession` repair/rebuild/lifecycle transitions).
 pub(crate) struct IndexService {
     database_path: PathBuf,
+    exclusions: Arc<PathExclusionSet>,
     health: IndexHealthTracker,
     index: Option<VaultIndex>,
     #[cfg(test)]
@@ -94,19 +95,35 @@ pub(crate) struct IndexService {
 }
 
 impl IndexService {
-    /// Opens the disposable `SQLite` index for `vault_root` with automatic startup crash recovery:
-    ///
-    /// - **Case A (Clean):** No recovery ledger and intact `SQLite` -> normal incremental sync -> `Current`.
-    /// - **Case B (Stage 3->4 Crash):** Recovery ledger holds dirty paths/prefixes with intact `SQLite`
-    ///   and matching ruleset fingerprint -> targeted single-file/prefix repair -> `Current` (or
-    ///   escalates to Case C if targeted repair fails).
-    /// - **Case C (Interrupted Rebuild / Corrupt Ledger or DB):** `rebuilding` marker, corrupt ledger,
-    ///   missing/corrupt `SQLite` file, or failed integrity check -> atomic staging rebuild -> `Current`,
-    ///   falling back honestly to `Degraded` without panicking if rebuilding also fails.
+    /// Opens the disposable `SQLite` index for `vault_root` with automatic startup crash recovery.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn open_with_recovery(
         vault_root: &Path,
         registry: &CompiledRegistry,
+    ) -> (Self, StartupRecoveryOutcome) {
+        Self::open_with_recovery_and_exclusions(
+            vault_root,
+            registry,
+            Arc::new(PathExclusionSet::empty()),
+        )
+    }
+
+    /// Opens the disposable `SQLite` index for `vault_root` with compiled vault path exclusions
+    /// and automatic startup crash recovery:
+    ///
+    /// - **Case A (Clean):** No recovery ledger and intact `SQLite` -> normal incremental sync -> `Current`.
+    /// - **Case B (Stage 3->4 Crash):** Recovery ledger holds dirty paths/prefixes with intact `SQLite`
+    ///   and matching ruleset/exclusion fingerprints -> targeted single-file/prefix repair -> `Current`
+    ///   (or escalates to Case C if targeted repair fails).
+    /// - **Case C (Interrupted Rebuild / Corrupt Ledger or DB):** `rebuilding` marker, corrupt ledger,
+    ///   missing/corrupt `SQLite` file, or failed integrity check -> atomic staging rebuild -> `Current`,
+    ///   falling back honestly to `Degraded` without panicking if rebuilding also fails.
+    #[must_use]
+    pub(crate) fn open_with_recovery_and_exclusions(
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+        exclusions: Arc<PathExclusionSet>,
     ) -> (Self, StartupRecoveryOutcome) {
         cleanup_orphaned_staging_files(vault_root);
         let database_path = vault_root
@@ -116,23 +133,39 @@ impl IndexService {
 
         match RecoveryLedgerState::load(&ledger_path) {
             RecoveryLedgerLoadOutcome::Clean => {
-                Self::open_case_a_clean(vault_root, database_path, registry)
+                Self::open_case_a_clean(vault_root, database_path, registry, exclusions)
             }
             RecoveryLedgerLoadOutcome::Loaded(ledger)
                 if !ledger.rebuilding && !ledger.full_rebuild_required =>
             {
-                Self::open_case_b_dirty_ledger(vault_root, database_path, ledger, registry)
+                Self::open_case_b_dirty_ledger(
+                    vault_root,
+                    database_path,
+                    ledger,
+                    registry,
+                    exclusions,
+                )
             }
             RecoveryLedgerLoadOutcome::Loaded(_) => Self::open_case_c_full_rebuild(
                 vault_root,
                 database_path,
                 registry,
+                exclusions,
                 "Recovered from interrupted SQLite index rebuild.".to_owned(),
             ),
-            RecoveryLedgerLoadOutcome::Corrupt(reason) => {
-                Self::open_case_c_full_rebuild(vault_root, database_path, registry, reason)
-            }
+            RecoveryLedgerLoadOutcome::Corrupt(reason) => Self::open_case_c_full_rebuild(
+                vault_root,
+                database_path,
+                registry,
+                exclusions,
+                reason,
+            ),
         }
+    }
+
+    /// Replaces the compiled vault-level path exclusion matcher used by future syncs and repairs.
+    pub(crate) fn set_exclusions(&mut self, exclusions: Arc<PathExclusionSet>) {
+        self.exclusions = exclusions;
     }
 
     // --- Read-only index queries (`&self`) ---
@@ -429,6 +462,7 @@ impl IndexService {
             root_directory,
             self.database_path.clone(),
             rulesets,
+            Arc::clone(&self.exclusions),
         )
     }
 
@@ -547,9 +581,14 @@ impl IndexService {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> Result<(IndexStats, Option<IndexHealthSnapshot>), CoreError> {
+        let exclusions = Arc::clone(&self.exclusions);
         let mut stats = self
             .require_index_mut()?
-            .rebuild_from_vault_directory(vault_root, registry)?;
+            .rebuild_from_vault_directory_with_exclusions(
+                vault_root,
+                registry,
+                exclusions.as_ref(),
+            )?;
         let health_change = self.health.mark_current();
         if self.health.status() == IndexHealthStatus::Degraded {
             self.index = None;
@@ -580,7 +619,11 @@ impl IndexService {
             &self.vault_root,
             target_folder.as_str(),
         )? {
-            Some(target_absolute) => discover_nom_files_under(&self.vault_root, &target_absolute)?,
+            Some(target_absolute) => discover_nom_files_under(
+                &self.vault_root,
+                &target_absolute,
+                self.exclusions.as_ref(),
+            )?,
             None => Vec::new(),
         };
 
@@ -826,9 +869,10 @@ impl IndexService {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> Result<IndexStats, CoreError> {
+        let exclusions = Arc::clone(&self.exclusions);
         let mut stats = self
             .require_index_mut()?
-            .sync_from_vault_directory(vault_root, registry)?;
+            .sync_from_vault_directory_with_exclusions(vault_root, registry, exclusions.as_ref())?;
         stats.index_status = self.health.status();
         Ok(stats)
     }
@@ -927,10 +971,15 @@ impl IndexService {
         vault_root: &Path,
         database_path: PathBuf,
         registry: &CompiledRegistry,
+        exclusions: Arc<PathExclusionSet>,
     ) -> (Self, StartupRecoveryOutcome) {
         let open_result = VaultIndex::open(&database_path).and_then(|mut index| {
             index.check_integrity()?;
-            let _ = index.sync_from_vault_directory(vault_root, registry)?;
+            let _ = index.sync_from_vault_directory_with_exclusions(
+                vault_root,
+                registry,
+                exclusions.as_ref(),
+            )?;
             Ok(index)
         });
         match open_result {
@@ -945,6 +994,7 @@ impl IndexService {
                 (
                     Self {
                         database_path,
+                        exclusions,
                         health,
                         index: Some(index),
                         #[cfg(test)]
@@ -964,6 +1014,7 @@ impl IndexService {
                 Self::open_degraded_without_rebuild(
                     vault_root,
                     database_path,
+                    exclusions,
                     sanitize_index_error(&error),
                 )
             }
@@ -971,32 +1022,36 @@ impl IndexService {
                 vault_root,
                 database_path,
                 registry,
+                exclusions,
                 sanitize_index_error(&error),
             ),
         }
     }
 
     /// Case B startup path: dirty recovery ledger without rebuild flag -> run targeted single-file
-    /// and folder-prefix repair when `SQLite` is intact and ruleset fingerprint matches, or escalate
-    /// cleanly to Case C full staging rebuild.
+    /// and folder-prefix repair when `SQLite` is intact and ruleset/exclusion fingerprints match,
+    /// or escalate cleanly to Case C full staging rebuild.
     fn open_case_b_dirty_ledger(
         vault_root: &Path,
         database_path: PathBuf,
         ledger: RecoveryLedgerState,
         registry: &CompiledRegistry,
+        exclusions: Arc<PathExclusionSet>,
     ) -> (Self, StartupRecoveryOutcome) {
         let open_result = VaultIndex::open(&database_path).and_then(|index| {
             index.check_integrity()?;
             let current_rulesets = index.is_ruleset_fingerprint_current(registry)?;
-            Ok((index, current_rulesets))
+            let current_exclusions = index.is_exclusion_fingerprint_current(exclusions.as_ref())?;
+            Ok((index, current_rulesets && current_exclusions))
         });
 
-        let (index, current_rulesets) = match open_result {
+        let (index, fingerprints_current) = match open_result {
             Ok(pair) => pair,
             Err(error) if is_unsafe_database_path_error(&error) => {
                 return Self::open_degraded_without_rebuild(
                     vault_root,
                     database_path,
+                    exclusions,
                     sanitize_index_error(&error),
                 );
             }
@@ -1005,17 +1060,19 @@ impl IndexService {
                     vault_root,
                     database_path,
                     registry,
+                    exclusions,
                     sanitize_index_error(&error),
                 );
             }
         };
-        if !current_rulesets {
+        if !fingerprints_current {
             let _ = index.finalize_for_rename();
             return Self::open_case_c_full_rebuild(
                 vault_root,
                 database_path,
                 registry,
-                "Active rulesets changed while pending index recovery entries existed.".to_owned(),
+                exclusions,
+                "Active rulesets or vault exclusions changed while pending index recovery entries existed.".to_owned(),
             );
         }
 
@@ -1032,6 +1089,7 @@ impl IndexService {
         ));
         let mut service = Self {
             database_path,
+            exclusions,
             health,
             index: Some(index),
             #[cfg(test)]
@@ -1084,6 +1142,7 @@ impl IndexService {
         vault_root: &Path,
         database_path: PathBuf,
         registry: &CompiledRegistry,
+        exclusions: Arc<PathExclusionSet>,
         reason: String,
     ) -> (Self, StartupRecoveryOutcome) {
         let health = IndexHealthTracker::new(vault_root);
@@ -1094,6 +1153,7 @@ impl IndexService {
         ));
         let mut service = Self {
             database_path,
+            exclusions,
             health,
             index: None,
             #[cfg(test)]
@@ -1120,6 +1180,7 @@ impl IndexService {
     fn open_degraded_without_rebuild(
         vault_root: &Path,
         database_path: PathBuf,
+        exclusions: Arc<PathExclusionSet>,
         reason: String,
     ) -> (Self, StartupRecoveryOutcome) {
         let mut health = IndexHealthTracker::new(vault_root);
@@ -1133,6 +1194,7 @@ impl IndexService {
         (
             Self {
                 database_path,
+                exclusions,
                 health,
                 index: None,
                 #[cfg(test)]
@@ -1186,6 +1248,7 @@ impl IndexService {
             self.vault_root.clone(),
             self.database_path.clone(),
             Arc::new(registry.clone()),
+            Arc::clone(&self.exclusions),
         )
         .build_staging()
         .and_then(|mut built| {
@@ -1260,7 +1323,11 @@ impl IndexService {
                 prefix.as_str(),
             ) {
                 Ok(Some(folder_absolute)) => {
-                    let discovered = discover_nom_files_under(&self.vault_root, &folder_absolute)?;
+                    let discovered = discover_nom_files_under(
+                        &self.vault_root,
+                        &folder_absolute,
+                        self.exclusions.as_ref(),
+                    )?;
                     if discovered.is_empty() {
                         repaired_paths.insert(prefix.as_str().to_owned());
                     } else {
@@ -1327,6 +1394,9 @@ impl IndexService {
         seen_canonical_paths: Option<&mut BTreeSet<String>>,
     ) -> Result<bool, CoreError> {
         let relative_path = RelativeNomPath::parse(raw_relative_path)?;
+        if self.exclusions.is_file_excluded(relative_path.as_str()) {
+            return Ok(false);
+        }
         let (absolute_path, resolved_relative_path, metadata) =
             match resolve_contained_vault_nom_file(canonical_root, &self.vault_root, &relative_path)
             {
@@ -1334,6 +1404,12 @@ impl IndexService {
                 Ok(None) | Err(CoreError::InvalidRelativeVaultPath) => return Ok(false),
                 Err(error) => return Err(error),
             };
+        if self
+            .exclusions
+            .is_file_excluded(resolved_relative_path.as_str())
+        {
+            return Ok(false);
+        }
         if let Some(seen_paths) = seen_canonical_paths {
             if !seen_paths.insert(resolved_relative_path.as_str().to_owned()) {
                 return Ok(false);

@@ -15,7 +15,8 @@ use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseErrorCode};
 use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::{
-    has_nom_extension, PluginSyncReconcileRequest, ResolvedSyncRules, SyncDecision,
+    has_nom_extension, PluginSyncReconcileRequest, ResolvedSyncRules, SyncDecision, SyncRuleSpec,
+    SyncStrategy,
 };
 
 use crate::api::CoreApi;
@@ -94,15 +95,28 @@ impl CoreApi {
     /// Returns [`SyncError`] when no vault is open, a sync cycle is currently running
     /// ([`CoreError::SyncInProgress`]), or updating the conflict store fails.
     pub fn clear_sync_conflict(&mut self, conflict_id: &str) -> Result<bool, SyncError> {
-        let _ = self.vault_session.open_vault_ref()?;
+        let exclusions = self
+            .vault_session
+            .open_vault_ref()?
+            .files()
+            .exclusions_arc();
         if self.sync_in_progress {
             return Err(SyncError::Core(CoreError::SyncInProgress));
         }
-        let (removed, remaining_ids) = {
+        let target_is_excluded = self
+            .sync_store()?
+            .get_conflict(conflict_id)?
+            .is_some_and(|report| report.matches_exclusions(&exclusions));
+        if target_is_excluded {
+            return Ok(false);
+        }
+        let removed = {
             let store = self.sync_store()?;
-            store.clear_conflict(conflict_id)?
+            let (was_removed, _) = store.clear_conflict(conflict_id)?;
+            was_removed
         };
         if removed {
+            let remaining_ids = self.visible_sync_conflict_ids()?;
             self.emit_sync_conflicts_changed(remaining_ids);
         }
         Ok(removed)
@@ -120,10 +134,16 @@ impl CoreApi {
         if !is_valid_conflict_id(conflict_id) {
             return Err(CoreError::SyncConflictInvalidInput);
         }
+        let exclusions = self
+            .vault_session
+            .open_vault_ref()?
+            .files()
+            .exclusions_arc();
         let report = self
             .sync_store()?
             .get_conflict(conflict_id)
             .map_err(SyncError::into_core_error)?
+            .filter(|candidate| !candidate.matches_exclusions(&exclusions))
             .ok_or(CoreError::SyncConflictNotFound)?;
 
         let local_path = effective_local_path(&report);
@@ -232,7 +252,12 @@ impl CoreApi {
     ///
     /// Returns [`SyncError`] when no vault is open or reading `.stratomicon/sync/` fails.
     pub fn get_sync_status(&self) -> Result<SyncStatusSnapshot, SyncError> {
-        let base = self.sync_store()?.status_snapshot()?;
+        let exclusions = self
+            .vault_session
+            .open_vault_ref()?
+            .files()
+            .exclusions_arc();
+        let base = self.sync_store()?.status_snapshot(&exclusions)?;
         self.enrich_sync_status(base).map_err(SyncError::Core)
     }
 
@@ -256,8 +281,20 @@ impl CoreApi {
     ///
     /// Returns [`SyncError`] when no vault is open or reading `.stratomicon/sync/conflicts.json` fails.
     pub fn list_sync_conflicts(&self) -> Result<Vec<SyncConflictReport>, SyncError> {
+        let exclusions = self
+            .vault_session
+            .open_vault_ref()?
+            .files()
+            .exclusions_arc();
         let store = self.sync_store()?;
-        store.list_conflicts()
+        let conflicts = store.list_conflicts()?;
+        if exclusions.is_empty() {
+            return Ok(conflicts);
+        }
+        Ok(conflicts
+            .into_iter()
+            .filter(|report| !report.matches_exclusions(&exclusions))
+            .collect())
     }
 
     /// Resolves one persisted synchronization conflict atomically through
@@ -281,7 +318,11 @@ impl CoreApi {
         if !is_valid_conflict_id(&request.conflict_id) {
             return Err(CoreError::SyncConflictInvalidInput);
         }
-        let _ = self.vault_session.open_vault_ref()?;
+        let exclusions = self
+            .vault_session
+            .open_vault_ref()?
+            .files()
+            .exclusions_arc();
         if self.sync_in_progress {
             return Err(CoreError::SyncInProgress);
         }
@@ -289,6 +330,7 @@ impl CoreApi {
             .sync_store()?
             .get_conflict(&request.conflict_id)
             .map_err(SyncError::into_core_error)?
+            .filter(|candidate| !candidate.matches_exclusions(&exclusions))
             .ok_or(CoreError::SyncConflictNotFound)?;
 
         let local_path = effective_local_path(&report).to_owned();
@@ -379,12 +421,15 @@ impl CoreApi {
             now_utc,
         )?;
 
-        let (_, remaining_ids) = {
+        {
             let store = self.sync_store()?;
-            store
+            let _ = store
                 .clear_conflict(&request.conflict_id)
-                .map_err(SyncError::into_core_error)?
-        };
+                .map_err(SyncError::into_core_error)?;
+        }
+        let remaining_ids = self
+            .visible_sync_conflict_ids()
+            .map_err(SyncError::into_core_error)?;
         let remaining_conflict_count = remaining_ids.len();
         self.emit_sync_conflicts_changed(remaining_ids);
 
@@ -508,10 +553,56 @@ impl CoreApi {
         }
     }
 
-    /// Resolves declarative plugin sync rules (`sync_strategy`, `on_conflict`, owner plugin ID) for `path`.
+    /// Emits [`CoreEvent::SyncConflictsChanged`] with visible conflict IDs when a vault has
+    /// persisted sync conflicts and active path exclusions just changed.
+    pub(crate) fn notify_visible_sync_conflicts_if_present(&mut self) {
+        let Ok(exclusions) = self
+            .vault_session
+            .open_vault_ref()
+            .map(|vault| vault.files().exclusions_arc())
+        else {
+            return;
+        };
+        let Ok(conflicts) = self
+            .sync_store()
+            .and_then(|store| store.list_conflicts().map_err(SyncError::into_core_error))
+        else {
+            return;
+        };
+        if conflicts.is_empty() {
+            return;
+        }
+        let visible_ids: Vec<String> = conflicts
+            .into_iter()
+            .filter(|report| !report.matches_exclusions(&exclusions))
+            .map(|report| report.conflict_id)
+            .collect();
+        self.emit_sync_conflicts_changed(visible_ids);
+    }
+
+    /// Resolves declarative plugin sync rules (`sync_strategy`, `on_conflict`, owner plugin ID) for `path`,
+    /// enforcing vault-level path exclusions as [`SyncStrategy::Ignore`].
     #[must_use]
     pub(crate) fn sync_rules_for_path(&self, normalized_path: &str) -> ResolvedSyncRules {
+        if self.is_path_excluded(normalized_path) {
+            return ResolvedSyncRules {
+                plugin_id: None,
+                rules: SyncRuleSpec {
+                    strategy: SyncStrategy::Ignore,
+                    ..SyncRuleSpec::default_binary()
+                },
+            };
+        }
         self.plugins.sync_rules_for(normalized_path)
+    }
+
+    /// Returns sorted conflict IDs for unresolved conflicts not hidden by active vault exclusions.
+    pub(crate) fn visible_sync_conflict_ids(&self) -> Result<Vec<String>, SyncError> {
+        Ok(self
+            .list_sync_conflicts()?
+            .into_iter()
+            .map(|report| report.conflict_id)
+            .collect())
     }
 
     /// Borrows the open vault's encapsulated [`SyncLocalStore`].

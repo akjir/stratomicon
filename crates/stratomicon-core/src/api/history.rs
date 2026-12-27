@@ -28,7 +28,9 @@ impl CoreApi {
     /// [`CoreError::HistoryEntryNotFound`], [`CoreError::HistorySnapshotCorrupt`], or [`CoreError::Io`].
     pub fn get_history_snapshot(&self, entry_id: &str) -> Result<HistorySnapshot, CoreError> {
         let open_vault = self.vault_session.open_vault_ref()?;
-        open_vault.history().get_snapshot(entry_id)
+        open_vault
+            .history()
+            .get_snapshot_with_exclusions(entry_id, open_vault.files().exclusions())
     }
 
     /// Lists local version history entries matching optional `entity_id`, `relative_path`, and
@@ -46,7 +48,11 @@ impl CoreApi {
         let normalized_entity_id = normalize_optional_entity_id(request.entity_id.as_deref())?;
         let normalized_path = match request.relative_path.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
-                Some(RelativeVaultPath::parse(raw)?.as_str().to_owned())
+                let parsed = RelativeVaultPath::parse(raw)?;
+                open_vault
+                    .files()
+                    .ensure_file_not_excluded(parsed.as_str())?;
+                Some(parsed.as_str().to_owned())
             }
             _ => None,
         };
@@ -62,12 +68,14 @@ impl CoreApi {
         };
 
         let policy = self.config.history_retention_policy();
-        let (entries, total_count, total_bytes) = open_vault.history().list_entries(
-            normalized_entity_id.as_deref(),
-            normalized_path.as_deref(),
-            normalized_group_id.as_deref(),
-            limit,
-        )?;
+        let (entries, total_count, total_bytes) =
+            open_vault.history().list_entries_with_exclusions(
+                normalized_entity_id.as_deref(),
+                normalized_path.as_deref(),
+                normalized_group_id.as_deref(),
+                limit,
+                open_vault.files().exclusions(),
+            )?;
         let truncated = total_count > entries.len();
         Ok(HistoryListResult {
             enabled: policy.enabled,
@@ -104,6 +112,10 @@ impl CoreApi {
         let active_source = self.active_source;
         let result = {
             let open_vault = self.vault_session.open_vault_mut()?;
+            if let Some(path) = normalized_path.as_deref() {
+                open_vault.files().ensure_file_not_excluded(path)?;
+            }
+            let exclusions = open_vault.files().exclusions().clone();
             // If only entity_id was given and the entity is currently indexed, also include its
             // current path so legacy or unindexed entries at that path are purged cleanly.
             let expanded_path = match (&normalized_path, &normalized_entity_id) {
@@ -115,9 +127,11 @@ impl CoreApi {
                     .map(|path| path.as_str().to_owned()),
                 (None, None) => None,
             };
-            open_vault
-                .history_mut()
-                .purge_document(normalized_entity_id.as_deref(), expanded_path.as_deref())?
+            open_vault.history_mut().purge_document_with_exclusions(
+                normalized_entity_id.as_deref(),
+                expanded_path.as_deref(),
+                &exclusions,
+            )?
         };
         let mut sink = EventLogSink::new(
             &mut self.events,

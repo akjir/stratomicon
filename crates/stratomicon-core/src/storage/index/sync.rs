@@ -9,6 +9,7 @@ use std::path::Path;
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use stratomicon_library::PathExclusionSet;
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
@@ -19,7 +20,8 @@ use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::collect_rows;
 use super::schema::{
     discover_nom_files, wrap_sqlite_error, DiscoveredNomFile, InsertStatements, PreparedEntityRows,
-    INDEX_BATCH_SIZE, INDEX_SECONDARY_INDEXES_SQL, RULESET_FINGERPRINT_META_KEY,
+    EXCLUSION_FINGERPRINT_META_KEY, INDEX_BATCH_SIZE, INDEX_SECONDARY_INDEXES_SQL,
+    RULESET_FINGERPRINT_META_KEY,
 };
 
 /// Existing `SQLite` stat state loaded for one relative `.nom` path during incremental sync.
@@ -43,8 +45,9 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
     connection: &mut Connection,
     vault_root: &Path,
     registry: &CompiledRegistry,
+    exclusions: &PathExclusionSet,
 ) -> Result<(), CoreError> {
-    let discovered = discover_nom_files(vault_root)?;
+    let discovered = discover_nom_files(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
@@ -63,6 +66,12 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
             .map_err(wrap_sqlite_error)?;
         meta_statement
             .execute(params![RULESET_FINGERPRINT_META_KEY, fingerprint])
+            .map_err(wrap_sqlite_error)?;
+        meta_statement
+            .execute(params![
+                EXCLUSION_FINGERPRINT_META_KEY,
+                exclusions.fingerprint()
+            ])
             .map_err(wrap_sqlite_error)?;
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
@@ -83,8 +92,9 @@ pub(super) fn rebuild_connection_from_vault_directory(
     connection: &mut Connection,
     vault_root: &Path,
     registry: &CompiledRegistry,
+    exclusions: &PathExclusionSet,
 ) -> Result<(), CoreError> {
-    let discovered = discover_nom_files(vault_root)?;
+    let discovered = discover_nom_files(vault_root, exclusions)?;
     let fingerprint = compute_ruleset_fingerprint(registry);
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
@@ -115,6 +125,12 @@ pub(super) fn rebuild_connection_from_vault_directory(
         meta_statement
             .execute(params![RULESET_FINGERPRINT_META_KEY, fingerprint])
             .map_err(wrap_sqlite_error)?;
+        meta_statement
+            .execute(params![
+                EXCLUSION_FINGERPRINT_META_KEY,
+                exclusions.fingerprint()
+            ])
+            .map_err(wrap_sqlite_error)?;
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
     // Bounded query-planner statistics allow SQLite to pick selective covering indexes over table scans.
@@ -131,23 +147,35 @@ pub(super) fn sync_connection_from_vault_directory(
     connection: &mut Connection,
     vault_root: &Path,
     registry: &CompiledRegistry,
+    exclusions: &PathExclusionSet,
 ) -> Result<(), CoreError> {
     let fingerprint = compute_ruleset_fingerprint(registry);
     let stored_fingerprint = read_meta(connection, RULESET_FINGERPRINT_META_KEY)?;
     if stored_fingerprint.as_deref() != Some(fingerprint.as_str()) {
-        return rebuild_connection_from_vault_directory(connection, vault_root, registry);
+        return rebuild_connection_from_vault_directory(
+            connection, vault_root, registry, exclusions,
+        );
     }
 
-    let discovered = discover_nom_files(vault_root)?;
+    let stored_exclusion_fingerprint = read_meta(connection, EXCLUSION_FINGERPRINT_META_KEY)?;
+    let exclusion_fingerprint_changed = match stored_exclusion_fingerprint.as_deref() {
+        Some(stored) => stored != exclusions.fingerprint(),
+        None => !exclusions.is_empty(),
+    };
+
+    let discovered = discover_nom_files(vault_root, exclusions)?;
     let indexed_by_path = load_indexed_path_states(connection)?;
     let partition = partition_incremental_changes(&discovered, &indexed_by_path);
 
-    if partition.to_parse.is_empty() && partition.stale_ids.is_empty() {
+    if partition.to_parse.is_empty()
+        && partition.stale_ids.is_empty()
+        && !exclusion_fingerprint_changed
+    {
         return Ok(());
     }
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
-    // Pass 1: remove every deleted or modified path's previous row before inserting any replacement.
+    // Pass 1: remove every deleted, excluded, or modified path's previous row before inserting replacements.
     delete_entity_ids_in_tx(&transaction, &partition.stale_ids)?;
     // Pass 2: parse changed/added files in bounded parallel chunks and insert non-colliding entities.
     {
@@ -165,6 +193,17 @@ pub(super) fn sync_connection_from_vault_directory(
                 &batch,
             )?;
         }
+    }
+    if exclusion_fingerprint_changed || stored_exclusion_fingerprint.is_none() {
+        let mut meta_statement = transaction
+            .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
+            .map_err(wrap_sqlite_error)?;
+        meta_statement
+            .execute(params![
+                EXCLUSION_FINGERPRINT_META_KEY,
+                exclusions.fingerprint()
+            ])
+            .map_err(wrap_sqlite_error)?;
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
     let _ = connection.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;");

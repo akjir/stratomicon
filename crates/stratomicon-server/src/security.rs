@@ -16,8 +16,8 @@ use stratomicon_library::nom_base::{
     parse_nom_base, parse_nom_base_str, ArgumentToken, BlockMember, BlockNode,
 };
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, mime_type_for_path,
-    percent_decode_utf8 as library_percent_decode_utf8,
+    has_unsafe_relative_path_pattern, is_valid_path_exclusion_pattern, mime_type_for_path,
+    percent_decode_utf8 as library_percent_decode_utf8, MAX_PATH_EXCLUSION_PATTERNS,
 };
 
 use crate::error::ServerError;
@@ -235,11 +235,48 @@ pub(crate) fn extract_raw_remote_vault_switch(raw_source: &str) -> Option<bool> 
     Some(effective_value)
 }
 
+/// Inspects raw `STRAT-CONFIG` source and returns the effective `core.excluded_paths` string list
+/// when the input parses cleanly as a `config` document without duplicate `core` blocks.
+///
+/// Returns `None` when the input fails size/parse/value checks so `CoreApi::save_raw_config_nom`
+/// can report the exact underlying configuration validation error.
+#[must_use]
+pub(crate) fn extract_raw_vault_excluded_paths(raw_source: &str) -> Option<Vec<String>> {
+    if raw_source.len() > MAX_CONFIG_FILE_BYTES {
+        return None;
+    }
+    let file_node = parse_nom_base_str(raw_source).ok()?;
+    if file_node.entity.directive != "config" {
+        return None;
+    }
+    let mut core_blocks: usize = 0;
+    let mut effective_paths = Vec::new();
+    for block in &file_node.entity.blocks {
+        if block.directive != "core" {
+            continue;
+        }
+        core_blocks += 1;
+        if core_blocks > 1 {
+            return None;
+        }
+        if let Some(parsed) = extract_core_block_excluded_paths(block).ok()? {
+            effective_paths = parsed;
+        }
+    }
+    Some(effective_paths)
+}
+
 /// Returns true when `(scope, key)` targets `server.allow_remote_vault_switch`.
 #[must_use]
 pub(crate) fn is_remote_vault_switch_option(scope: &ConfigScope, key: &str) -> bool {
     matches!(scope, ConfigScope::Module(name) if name == "server")
         && key == "allow_remote_vault_switch"
+}
+
+/// Returns true when `(scope, key)` targets `core.excluded_paths`.
+#[must_use]
+pub(crate) fn is_vault_exclusions_option(scope: &ConfigScope, key: &str) -> bool {
+    matches!(scope, ConfigScope::Module(name) if name == "core") && key == "excluded_paths"
 }
 
 /// Reads a bounded static frontend file strictly contained inside an already-canonicalized `canonical_root`.
@@ -282,6 +319,51 @@ fn apply_nofollow_open_flags(options: &mut OpenOptions) {
     {
         let _ = options;
     }
+}
+
+/// Extracts the `excluded_paths` string list inside a single `core` config block.
+///
+/// Returns `Err(())` when an `excluded_paths` field is duplicated, malformed, oversized, or holds
+/// invalid exclusion patterns so callers can defer to core's typed validation error.
+fn extract_core_block_excluded_paths(block: &BlockNode) -> Result<Option<Vec<String>>, ()> {
+    let mut resolved = None;
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        if field.name != "excluded_paths" {
+            continue;
+        }
+        if resolved.is_some() || field.arguments.is_empty() {
+            return Err(());
+        }
+        let items: Vec<String> = if field.arguments.len() == 1 {
+            match &field.arguments[0] {
+                ArgumentToken::QuotedString(text) => vec![text.clone()],
+                ArgumentToken::BareWord(raw) => {
+                    if raw == "true" || raw == "false" || raw.parse::<i64>().is_ok() {
+                        return Err(());
+                    }
+                    vec![raw.clone()]
+                }
+            }
+        } else {
+            field
+                .arguments
+                .iter()
+                .map(|token| token.as_str().to_owned())
+                .collect()
+        };
+        if items.len() > MAX_PATH_EXCLUSION_PATTERNS
+            || !items
+                .iter()
+                .all(|item| is_valid_path_exclusion_pattern(item))
+        {
+            return Err(());
+        }
+        resolved = Some(items);
+    }
+    Ok(resolved)
 }
 
 /// Extracts the final `allow_remote_vault_switch` boolean inside a single `server` config block.
@@ -807,6 +889,84 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 ";
         assert_eq!(extract_raw_remote_vault_switch(invalid_type), None);
         assert_eq!(extract_raw_remote_vault_switch("not valid nom"), None);
+    }
+
+    #[test]
+    fn raw_vault_excluded_paths_extractor_handles_defaults_lists_single_values_and_invalid_shapes()
+    {
+        let without_core = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+}
+";
+        assert_eq!(
+            extract_raw_vault_excluded_paths(without_core),
+            Some(Vec::new())
+        );
+
+        let single_pattern = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+
+    core 4cOrEbLk01 2026-04-01T00:00:00Z {
+        excluded_paths \"Notizen/\"
+    }
+}
+";
+        assert_eq!(
+            extract_raw_vault_excluded_paths(single_pattern),
+            Some(vec!["Notizen/".to_owned()])
+        );
+
+        let list_patterns = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+
+    core 4cOrEbLk01 2026-04-01T00:00:00Z {
+        excluded_paths \"Agents/\" \"AGENTS.md\" \"Notizen/\"
+    }
+}
+";
+        assert_eq!(
+            extract_raw_vault_excluded_paths(list_patterns),
+            Some(vec![
+                "Agents/".to_owned(),
+                "AGENTS.md".to_owned(),
+                "Notizen/".to_owned(),
+            ])
+        );
+
+        let invalid_traversal = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+
+    core 4cOrEbLk01 2026-04-01T00:00:00Z {
+        excluded_paths \"../secret\"
+    }
+}
+";
+        assert_eq!(extract_raw_vault_excluded_paths(invalid_traversal), None);
+        assert_eq!(extract_raw_vault_excluded_paths("not valid nom"), None);
+        assert!(is_vault_exclusions_option(
+            &ConfigScope::module("core").expect("core scope"),
+            "excluded_paths"
+        ));
+        assert!(!is_vault_exclusions_option(
+            &ConfigScope::module("history").expect("history scope"),
+            "excluded_paths"
+        ));
     }
 
     #[test]

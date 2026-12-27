@@ -82,7 +82,7 @@
   <text x="854" y="178" class="mono">• config.nom (tier device)</text>
   <text x="854" y="194" class="label-muted">  Vault registry, theme, trust, server, hashes</text>
   <text x="854" y="214" class="mono">• vaults/&lt;vault_id&gt;/config.nom (vault_local)</text>
-  <text x="854" y="230" class="label-muted">  restore_workspace_state, sync.*, bookmarks</text>
+  <text x="854" y="230" class="label-muted">  excluded_paths, restore_state, sync.*, bookmarks</text>
   <text x="854" y="250" class="mono-purple">• vaults/&lt;vault_id&gt;/workspace_state.json</text>
   <text x="854" y="266" class="label-muted">  Disposable v2 flat BSP &amp; plugin slices</text>
   <text x="854" y="286" class="mono-amber">• logs/ (7-day / 5-file) + OS Keychain</text>
@@ -133,8 +133,8 @@
   <text x="56" y="560" class="mono">WebDavRemote PROPFIND</text>
   <text x="56" y="582" class="label-muted">• Zero-dep XXE-safe XML</text>
   <text x="56" y="599" class="label-muted">• Strict TLS https:// only</text>
-  <text x="56" y="616" class="label-muted">• Rejects URL userinfo &amp;</text>
-  <text x="56" y="631" class="label-muted">  silent http:// downgrades</text>
+  <text x="56" y="616" class="label-muted">• Applies core.excluded_paths</text>
+  <text x="56" y="631" class="label-muted">  (never deletes remote files)</text>
   <text x="56" y="650" class="label-muted">• 3-layer rollback guard:</text>
   <text x="56" y="666" class="mono">  sync_generation, ETag</text>
   <text x="56" y="681" class="mono">  ring, monotonic UTC</text>

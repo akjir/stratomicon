@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.31.0");
+    assert_eq!(app_docs.version, "0.32.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -848,7 +848,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.14.0");
+    assert_eq!(app_images.version, "0.15.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
@@ -898,7 +898,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.3.0");
+    assert_eq!(app_gallery.version, "0.4.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
@@ -928,7 +928,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.11.0");
+    assert_eq!(app_pdf.version, "0.12.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);

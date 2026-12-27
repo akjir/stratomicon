@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::{
-    generate_base62_id, is_valid_sha256_hex, NomUtcTimestamp, SECONDS_PER_DAY,
+    generate_base62_id, is_valid_sha256_hex, NomUtcTimestamp, PathExclusionSet, SECONDS_PER_DAY,
 };
 
 use crate::error::CoreError;
@@ -109,13 +109,32 @@ impl HistoryStore {
     ///
     /// Returns [`CoreError::HistoryInvalidInput`], [`CoreError::HistoryEntryNotFound`],
     /// [`CoreError::HistorySnapshotCorrupt`], or [`CoreError::Io`].
+    #[cfg(test)]
     pub(crate) fn get_snapshot(&self, entry_id: &str) -> Result<HistorySnapshot, CoreError> {
+        self.get_snapshot_with_exclusions(entry_id, &PathExclusionSet::empty())
+    }
+
+    /// Reads one historical snapshot by `entry_id`, hiding entries whose path matches `exclusions`
+    /// as [`CoreError::HistoryEntryNotFound`] before reading snapshot bytes from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::HistoryInvalidInput`], [`CoreError::HistoryEntryNotFound`],
+    /// [`CoreError::HistorySnapshotCorrupt`], or [`CoreError::Io`].
+    pub(crate) fn get_snapshot_with_exclusions(
+        &self,
+        entry_id: &str,
+        exclusions: &PathExclusionSet,
+    ) -> Result<HistorySnapshot, CoreError> {
         let validated_id = validate_history_entry_id(entry_id)?;
         let (entries, _) = self.load_manifest()?;
         let entry = entries
             .into_iter()
             .find(|item| item.entry_id == validated_id)
             .ok_or(CoreError::HistoryEntryNotFound)?;
+        if exclusions.is_file_excluded(&entry.path) {
+            return Err(CoreError::HistoryEntryNotFound);
+        }
         let blob_hex = extract_revision_hex(&entry.previous_revision)
             .ok_or(CoreError::HistorySnapshotCorrupt)?;
         let blob_path = self.blob_path(blob_hex);
@@ -138,6 +157,7 @@ impl HistoryStore {
     /// # Errors
     ///
     /// Returns [`CoreError::Io`] if reading the manifest fails unexpectedly.
+    #[cfg(test)]
     pub(crate) fn list_entries(
         &self,
         entity_id: Option<&str>,
@@ -145,9 +165,40 @@ impl HistoryStore {
         change_group_id: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<HistoryEntryMeta>, usize, u64), CoreError> {
+        self.list_entries_with_exclusions(
+            entity_id,
+            relative_path,
+            change_group_id,
+            limit,
+            &PathExclusionSet::empty(),
+        )
+    }
+
+    /// Lists retained history entries matching filters while omitting any entries whose path
+    /// matches `exclusions` prior to totals and pagination truncation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] if reading the manifest fails unexpectedly.
+    pub(crate) fn list_entries_with_exclusions(
+        &self,
+        entity_id: Option<&str>,
+        relative_path: Option<&str>,
+        change_group_id: Option<&str>,
+        limit: usize,
+        exclusions: &PathExclusionSet,
+    ) -> Result<(Vec<HistoryEntryMeta>, usize, u64), CoreError> {
         let (entries, _) = self.load_manifest()?;
-        let total_bytes = compute_unique_blob_bytes(&entries);
-        let mut matched: Vec<HistoryEntryMeta> = entries
+        let visible: Vec<HistoryEntryMeta> = if exclusions.is_empty() {
+            entries
+        } else {
+            entries
+                .into_iter()
+                .filter(|entry| !exclusions.is_file_excluded(&entry.path))
+                .collect()
+        };
+        let total_bytes = compute_unique_blob_bytes(&visible);
+        let mut matched: Vec<HistoryEntryMeta> = visible
             .into_iter()
             .filter(|entry| {
                 let entity_matches = (entity_id.is_none() && relative_path.is_none())
@@ -169,10 +220,26 @@ impl HistoryStore {
     /// # Errors
     ///
     /// Returns [`CoreError::Io`] when removing files or persisting the updated manifest fails.
+    #[cfg(test)]
     pub(crate) fn purge_document(
         &mut self,
         entity_id: Option<&str>,
         relative_path: Option<&str>,
+    ) -> Result<HistoryPurgeResult, CoreError> {
+        self.purge_document_with_exclusions(entity_id, relative_path, &PathExclusionSet::empty())
+    }
+
+    /// Permanently deletes all visible history entries and orphaned blobs matching `entity_id`
+    /// and/or `relative_path`, preserving any entries whose path matches `exclusions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] when removing files or persisting the updated manifest fails.
+    pub(crate) fn purge_document_with_exclusions(
+        &mut self,
+        entity_id: Option<&str>,
+        relative_path: Option<&str>,
+        exclusions: &PathExclusionSet,
     ) -> Result<HistoryPurgeResult, CoreError> {
         let (entries, next_sequence) = self.load_manifest()?;
         if entries.is_empty() {
@@ -181,7 +248,9 @@ impl HistoryStore {
         let original_count = entries.len();
         let mut surviving = Vec::with_capacity(original_count);
         for entry in entries {
-            if matches_document_target(&entry, entity_id, relative_path) {
+            if !exclusions.is_file_excluded(&entry.path)
+                && matches_document_target(&entry, entity_id, relative_path)
+            {
                 continue;
             }
             surviving.push(entry);

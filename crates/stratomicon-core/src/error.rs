@@ -243,6 +243,8 @@ pub enum CoreError {
     },
     /// Vault path contained a null byte.
     NullByteInVaultPath,
+    /// Target vault path matches an active `core.excluded_paths` vault exclusion rule.
+    PathExcluded,
     /// Plugin subsystem validation, policy, or sandbox execution failed.
     Plugin(PluginError),
     /// Raw text file exceeded the maximum editable byte limit.
@@ -826,6 +828,9 @@ const fn vault_and_file_error_presentation(error: &CoreError) -> Option<ErrorPre
             "null_byte_in_vault_path",
             "Vault path must not contain null bytes.",
         ),
+        CoreError::PathExcluded => {
+            ErrorPresentation::new("path_excluded", "Path is excluded by vault configuration.")
+        }
         CoreError::RawTextFileTooLarge { .. } => ErrorPresentation::new(
             "raw_text_file_too_large",
             "Raw text file exceeds the maximum allowed size.",
@@ -953,6 +958,7 @@ mod tests {
             CoreError::NomBase(nom_error) => nom_base_code_str(nom_error.code),
             CoreError::NomFileTooLarge { .. } => "nom_file_too_large",
             CoreError::NullByteInVaultPath => "null_byte_in_vault_path",
+            CoreError::PathExcluded => "path_excluded",
             CoreError::Plugin(plugin_error) => plugin_error.code(),
             CoreError::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
             CoreError::RawTextInvalidContent => "raw_text_invalid_content",
@@ -1075,6 +1081,7 @@ mod tests {
             CoreError::NomBase(nom_error) => nom_base_public_message(nom_error.code),
             CoreError::NomFileTooLarge { .. } => "NOM file exceeds the maximum allowed size.",
             CoreError::NullByteInVaultPath => "Vault path must not contain null bytes.",
+            CoreError::PathExcluded => "Path is excluded by vault configuration.",
             CoreError::Plugin(plugin_error) => plugin_error.public_message(),
             CoreError::RawTextFileTooLarge { .. } => {
                 "Raw text file exceeds the maximum allowed size."
@@ -1214,6 +1221,7 @@ mod tests {
                 max_length: 4_194_304,
             },
             CoreError::NullByteInVaultPath,
+            CoreError::PathExcluded,
             CoreError::Plugin(PluginError::PluginNotFound),
             CoreError::RawTextFileTooLarge {
                 length: 2_000_000,
@@ -1391,6 +1399,7 @@ mod tests {
                 "null_byte_in_vault_path",
                 "null",
             ),
+            (CoreError::PathExcluded, "path_excluded", "excluded"),
             (CoreError::TargetPathExists, "target_path_exists", "exists"),
             (
                 CoreError::VaultFileLimitExceeded { max_files: 10_000 },

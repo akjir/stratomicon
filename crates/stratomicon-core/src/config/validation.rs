@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use stratomicon_library::nom_base::{ArgumentToken, BlockMember, BlockNode, FieldNode, FileNode};
-use stratomicon_library::{is_valid_config_section_suffix, is_valid_entity_id};
+use stratomicon_library::{
+    is_valid_config_section_suffix, is_valid_entity_id, is_valid_path_exclusion_pattern,
+    MAX_PATH_EXCLUSION_PATTERNS,
+};
 
 use crate::error::CoreError;
 use crate::history::{
-    is_valid_history_exclusion_pattern, MAX_HISTORY_AGE_DAYS, MAX_HISTORY_ENTRIES_PER_DOCUMENT,
-    MAX_HISTORY_TOTAL_BYTES, MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT,
-    MIN_HISTORY_TOTAL_BYTES,
+    MAX_HISTORY_AGE_DAYS, MAX_HISTORY_ENTRIES_PER_DOCUMENT, MAX_HISTORY_TOTAL_BYTES,
+    MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT, MIN_HISTORY_TOTAL_BYTES,
 };
 use crate::sync::webdav_config::{
     normalize_webdav_base_path, validate_webdav_url, validate_webdav_username,
@@ -438,12 +440,13 @@ pub(super) fn validate_core_option_value(
                 _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
             }
         }
-        ("history", "excluded_paths") => match value {
-            ConfigValue::String(single) if is_valid_history_exclusion_pattern(single) => Ok(()),
+        ("core" | "history", "excluded_paths") => match value {
+            ConfigValue::String(single) if is_valid_path_exclusion_pattern(single) => Ok(()),
             ConfigValue::StringList(items)
-                if items
-                    .iter()
-                    .all(|item| is_valid_history_exclusion_pattern(item)) =>
+                if items.len() <= MAX_PATH_EXCLUSION_PATTERNS
+                    && items
+                        .iter()
+                        .all(|item| is_valid_path_exclusion_pattern(item)) =>
             {
                 Ok(())
             }

@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, Statement, Transaction};
-use stratomicon_library::is_valid_relative_path_segment;
+use stratomicon_library::{is_valid_relative_path_segment, PathExclusionSet};
 
 use crate::error::CoreError;
 #[cfg(unix)]
@@ -26,7 +26,7 @@ use crate::fs_util::{
     strip_path_prefix_with_case, FileStatSignature,
 };
 use crate::nom::{EntityLink, EntitySummary};
-use crate::runtime::{strip_nom_extension, RelativeNomPath};
+use crate::runtime::{strip_nom_extension, RelativeFolderPath, RelativeNomPath};
 
 /// Canonical filename of the disposable `SQLite` database inside `.stratomicon/`.
 pub const INDEX_FILE_NAME: &str = "index.sqlite3";
@@ -266,6 +266,9 @@ CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_code ON entity_diagnostics
 
 /// Current `PRAGMA user_version` for the disposable `SQLite` cache schema.
 pub(super) const INDEX_SCHEMA_VERSION: i64 = 6;
+
+/// Metadata key storing the active [`PathExclusionSet`] fingerprint in `index_meta`.
+pub(super) const EXCLUSION_FINGERPRINT_META_KEY: &str = "exclusion_fingerprint";
 
 /// Metadata key storing the active [`stratomicon_ruleset::CompiledRegistry`] fingerprint in `index_meta`.
 pub(super) const RULESET_FINGERPRINT_META_KEY: &str = "ruleset_fingerprint";
@@ -681,20 +684,35 @@ pub(super) struct PreparedEntityRows {
     pub(super) validation_warning_count: i64,
 }
 
-/// Discovers all non-hidden regular `.nom` files inside `vault_root` sorted by relative path.
-pub(super) fn discover_nom_files(vault_root: &Path) -> Result<Vec<DiscoveredNomFile>, CoreError> {
-    discover_nom_files_under(vault_root, vault_root)
+/// Discovers all non-hidden, non-excluded regular `.nom` files inside `vault_root` sorted by relative path.
+pub(super) fn discover_nom_files(
+    vault_root: &Path,
+    exclusions: &PathExclusionSet,
+) -> Result<Vec<DiscoveredNomFile>, CoreError> {
+    discover_nom_files_under(vault_root, vault_root, exclusions)
 }
 
-/// Discovers all non-hidden regular `.nom` files under `start_directory` relative to `vault_root`,
-/// rejecting symlinked or escaped ancestor directories and deduplicating canonical paths.
+/// Discovers all non-hidden, non-excluded regular `.nom` files under `start_directory` relative to
+/// `vault_root`, rejecting symlinked or escaped ancestor directories and deduplicating canonical paths.
 pub(super) fn discover_nom_files_under(
     vault_root: &Path,
     start_directory: &Path,
+    exclusions: &PathExclusionSet,
 ) -> Result<Vec<DiscoveredNomFile>, CoreError> {
     let canonical_root = fs::canonicalize(vault_root)?;
     let validated_start =
         verify_contained_start_directory(&canonical_root, vault_root, start_directory)?;
+    if validated_start != vault_root {
+        if let Ok(relative) = validated_start.strip_prefix(vault_root) {
+            if let Some(relative_str) = relative.to_str() {
+                if let Ok(validated_folder) = RelativeFolderPath::parse(relative_str) {
+                    if exclusions.is_dir_excluded(validated_folder.as_str()) {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        }
+    }
 
     let mut pending = vec![validated_start];
     let mut discovered = Vec::new();
@@ -702,6 +720,7 @@ pub(super) fn discover_nom_files_under(
         scan_dir_for_nom_files(
             vault_root,
             &canonical_root,
+            exclusions,
             &directory,
             &mut pending,
             &mut discovered,
@@ -1048,15 +1067,11 @@ fn os_relative_path_matches_normalized(relative: &Path, normalized: &str) -> boo
 /// Validates and records one discovered `.nom` file candidate enforcing [`MAX_VAULT_FILES`].
 fn record_nom_file_candidate(
     vault_root: &Path,
+    exclusions: &PathExclusionSet,
     entry: &DirEntry,
     entry_path: PathBuf,
     discovered: &mut Vec<DiscoveredNomFile>,
 ) -> Result<(), CoreError> {
-    if discovered.len() >= MAX_VAULT_FILES {
-        return Err(CoreError::VaultFileLimitExceeded {
-            max_files: MAX_VAULT_FILES,
-        });
-    }
     let Ok(relative) = entry_path.strip_prefix(vault_root) else {
         return Ok(());
     };
@@ -1068,6 +1083,14 @@ fn record_nom_file_candidate(
     };
     if !os_relative_path_matches_normalized(relative, validated.as_str()) {
         return Ok(());
+    }
+    if exclusions.is_file_excluded(validated.as_str()) {
+        return Ok(());
+    }
+    if discovered.len() >= MAX_VAULT_FILES {
+        return Err(CoreError::VaultFileLimitExceeded {
+            max_files: MAX_VAULT_FILES,
+        });
     }
     let Ok(metadata) = entry.metadata() else {
         return Ok(());
@@ -1191,6 +1214,7 @@ fn resolve_unix_segment_casing_in_directory(
 fn scan_dir_for_nom_files(
     vault_root: &Path,
     canonical_root: &Path,
+    exclusions: &PathExclusionSet,
     directory: &Path,
     pending: &mut Vec<PathBuf>,
     discovered: &mut Vec<DiscoveredNomFile>,
@@ -1227,9 +1251,20 @@ fn scan_dir_for_nom_files(
         }
         let path = entry.path();
         if file_type.is_dir() {
+            if !exclusions.is_empty() {
+                let is_excluded_dir = path
+                    .strip_prefix(vault_root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .and_then(|raw| RelativeFolderPath::parse(raw).ok())
+                    .is_some_and(|folder| exclusions.is_dir_excluded(folder.as_str()));
+                if is_excluded_dir {
+                    continue;
+                }
+            }
             pending.push(path);
         } else if file_type.is_file() && strip_nom_extension(name_str).is_some() {
-            record_nom_file_candidate(vault_root, &entry, path, discovered)?;
+            record_nom_file_candidate(vault_root, exclusions, &entry, path, discovered)?;
         }
     }
     Ok(())
@@ -1346,7 +1381,8 @@ mod tests {
                 .expect("write posix backslash file");
         }
 
-        let discovered = discover_nom_files(&vault_root).expect("discover nom files");
+        let empty = PathExclusionSet::empty();
+        let discovered = discover_nom_files(&vault_root, &empty).expect("discover nom files");
         let paths: Vec<&str> = discovered
             .iter()
             .map(|item| item.relative_path.as_str())
@@ -1377,7 +1413,9 @@ mod tests {
         .expect("write outside secret");
         symlink(base.join("outside"), vault_root.join("notes")).expect("create notes symlink");
 
-        let discovered = discover_nom_files_under(&vault_root, &vault_root.join("notes/sub"));
+        let empty = PathExclusionSet::empty();
+        let discovered =
+            discover_nom_files_under(&vault_root, &vault_root.join("notes/sub"), &empty);
         assert!(
             discovered.is_err() || discovered.as_ref().is_ok_and(Vec::is_empty),
             "discover_nom_files_under must never traverse or return files across a symlinked ancestor"

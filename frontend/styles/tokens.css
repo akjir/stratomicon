@@ -114,6 +114,7 @@ html[data-density="compact"] body {
     html:not([data-motion="no-preference"]) .vault-list-row,
     html:not([data-motion="no-preference"]) .toggle-switch,
     html:not([data-motion="no-preference"]) .toggle-switch-thumb,
+    html:not([data-motion="no-preference"]) .vault-exclusions-chevron,
     html:not([data-motion="no-preference"]) .plugin-row-card {
         transition: none;
     }
@@ -143,6 +144,7 @@ html[data-motion="reduce"] .vault-switcher-item,
 html[data-motion="reduce"] .vault-list-row,
 html[data-motion="reduce"] .toggle-switch,
 html[data-motion="reduce"] .toggle-switch-thumb,
+html[data-motion="reduce"] .vault-exclusions-chevron,
 html[data-motion="reduce"] .plugin-row-card {
     transition: none;
 }

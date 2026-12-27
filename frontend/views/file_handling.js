@@ -8,6 +8,10 @@
  */
 
 import { createShellIcon } from "../shared/icons.js";
+import {
+    createVaultExclusionsSection,
+    normalizeVaultExclusionList,
+} from "./vault_exclusions.js";
 
 const HANDLER_EXTERNAL = "external";
 const HANDLER_NONE = "none";
@@ -25,6 +29,7 @@ const MOUNT_STATE_BY_CONTAINER = new WeakMap();
  *   onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void,
  *   onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void,
  *   onNotify: (message: string, tone?: string) => void,
+ *   onVaultExcludedPathsChanged?: (patterns: Array<string>) => void,
  *   state: Record<string, any>,
  * }} context Pane dependencies.
  * @returns {{ refreshFileHandlers: () => Promise<Array<FileHandlerPreference>>, refreshLinkHandlers: () => Promise<Array<LinkHandlerPreference>>, renderFileHandlers: () => void }}
@@ -37,6 +42,7 @@ export function createSettingsFileHandlingController(context) {
         onLinkHandlersChanged,
         onLinkHandlersSync,
         onNotify,
+        onVaultExcludedPathsChanged,
         state,
     } = context;
 
@@ -45,7 +51,11 @@ export function createSettingsFileHandlingController(context) {
             return;
         }
         renderFileHandlingOverview(elements.fileHandlingListContainer, state.fileHandlers, {
+            hasActiveVault: Boolean(state.hasActiveVault),
             linkHandlers: state.linkHandlers,
+            onSaveVaultExcludedPaths: (patterns) => {
+                void handleSaveVaultExcludedPaths(patterns);
+            },
             onSearchChange: (query) => {
                 state.fileHandlingSearchQuery = query;
             },
@@ -56,6 +66,12 @@ export function createSettingsFileHandlingController(context) {
                 void handleSelectLinkHandler(target, nextHandler);
             },
             searchQuery: state.fileHandlingSearchQuery,
+            vaultContextKey: state.vaultContextKey ?? null,
+            vaultExcludedPaths: Array.isArray(state.vaultExcludedPaths)
+                ? state.vaultExcludedPaths
+                : [],
+            vaultExcludedPathsError: state.vaultExcludedPathsError ?? null,
+            vaultExcludedPathsSaving: Boolean(state.vaultExcludedPathsSaving),
         });
     };
 
@@ -114,6 +130,62 @@ export function createSettingsFileHandlingController(context) {
             }
         }
         return state.fileHandlers;
+    };
+
+    const handleSaveVaultExcludedPaths = async (patterns) => {
+        if (
+            state.disposed ||
+            !state.hasActiveVault ||
+            !state.transport ||
+            typeof state.transport.setConfigOption !== "function"
+        ) {
+            return;
+        }
+        const savedVaultKey = state.vaultContextKey ?? null;
+        state.vaultExcludedPathsSaving = true;
+        state.vaultExcludedPathsError = null;
+        renderFileHandlers();
+        try {
+            const snapshot = await state.transport.setConfigOption(
+                { kind: "module", name: "core" },
+                "excluded_paths",
+                patterns
+            );
+            if (
+                state.disposed ||
+                !state.hasActiveVault ||
+                (state.vaultContextKey ?? null) !== savedVaultKey
+            ) {
+                return;
+            }
+            const persisted = normalizeVaultExclusionList(
+                snapshot?.modules?.core?.excluded_paths ?? patterns
+            );
+            state.vaultExcludedPaths = persisted;
+            state.vaultExcludedPathsError = null;
+            state.vaultExcludedPathsSaving = false;
+            renderFileHandlers();
+            onVaultExcludedPathsChanged?.(persisted);
+            onNotify(
+                persisted.length === 0
+                    ? "Cleared excluded vault paths."
+                    : "Updated excluded vault paths.",
+                "info"
+            );
+        } catch (error) {
+            if (
+                state.disposed ||
+                !state.hasActiveVault ||
+                (state.vaultContextKey ?? null) !== savedVaultKey
+            ) {
+                return;
+            }
+            const formatted = formatError(error);
+            state.vaultExcludedPathsSaving = false;
+            state.vaultExcludedPathsError = formatted;
+            renderFileHandlers();
+            onNotify(formatted, "error");
+        }
     };
 
     const handleSelectFileHandler = async (extension, nextHandler) => {
@@ -184,12 +256,18 @@ export function createSettingsFileHandlingController(context) {
  * @param {HTMLElement} container Target pane container.
  * @param {Array<FileHandlerPreference>} entries File handler preference DTOs returned by `listFileHandlers`.
  * @param {{
+ *   hasActiveVault?: boolean,
  *   linkHandlers?: Array<LinkHandlerPreference>,
+ *   onSaveVaultExcludedPaths?: (patterns: Array<string>) => void,
  *   onSearchChange?: (query: string) => void,
  *   onSelectHandler?: (extension: string, handler: string) => void,
  *   onSelectLinkHandler?: (target: LinkTargetKind, handler: string) => void,
  *   searchQuery?: string,
- * }} [options] Interaction callbacks, link preferences, and query state.
+ *   vaultContextKey?: string | null,
+ *   vaultExcludedPaths?: Array<string>,
+ *   vaultExcludedPathsError?: string | null,
+ *   vaultExcludedPathsSaving?: boolean,
+ * }} [options] Interaction callbacks, link preferences, exclusion rules, and query state.
  */
 export function renderFileHandlingOverview(container, entries, options = {}) {
     const documentObject = container.ownerDocument;
@@ -197,6 +275,17 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     const sortedLinkEntries = sortLinkHandlingEntries(
         Array.isArray(options.linkHandlers) ? options.linkHandlers : []
     );
+    const exclusionSnapshot = {
+        errorMessage: options.vaultExcludedPathsError ?? null,
+        hasActiveVault: Boolean(options.hasActiveVault),
+        isSaving: Boolean(options.vaultExcludedPathsSaving),
+        patterns: normalizeVaultExclusionList(options.vaultExcludedPaths),
+        vaultKey: options.vaultContextKey ?? null,
+    };
+    const showExclusionsSection =
+        typeof options.onSaveVaultExcludedPaths === "function" ||
+        Array.isArray(options.vaultExcludedPaths) ||
+        typeof options.hasActiveVault === "boolean";
     const existing = MOUNT_STATE_BY_CONTAINER.get(container) ?? null;
 
     if (existing !== null && existing.fileSection.parentNode === container) {
@@ -214,6 +303,10 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
             existing.linkRowList,
             existing.currentLinkEntries
         );
+        existing.exclusionsSection.element.hidden = !showExclusionsSection;
+        if (showExclusionsSection) {
+            existing.exclusionsSection.sync(exclusionSnapshot);
+        }
         renderFileHandlingRows(existing.rowList, existing.currentEntries, existing.currentQuery);
         return;
     }
@@ -243,6 +336,17 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     linkPanel.appendChild(linkRowList);
     linkSection.appendChild(linkPanel);
     fragment.appendChild(linkSection);
+
+    const exclusionsSection = createVaultExclusionsSection(documentObject, {
+        onSave: (patterns) => {
+            const onSave = mountState.currentOptions?.onSaveVaultExcludedPaths;
+            if (typeof onSave === "function") {
+                onSave(patterns);
+            }
+        },
+    });
+    exclusionsSection.element.hidden = !showExclusionsSection;
+    fragment.appendChild(exclusionsSection.element);
 
     const fileSection = documentObject.createElement("section");
     fileSection.className = "file-handling-section";
@@ -289,6 +393,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         currentLinkEntries: sortedLinkEntries,
         currentOptions: options,
         currentQuery: initialQuery,
+        exclusionsSection,
         fileSection,
         linkRowList,
         linkSection,
@@ -344,6 +449,9 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     });
 
     syncLinkHandlingSection(linkSection, linkRowList, mountState.currentLinkEntries);
+    if (showExclusionsSection) {
+        exclusionsSection.sync(exclusionSnapshot);
+    }
     renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
     container.replaceChildren(fragment);
     MOUNT_STATE_BY_CONTAINER.set(container, mountState);

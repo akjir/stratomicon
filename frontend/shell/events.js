@@ -172,6 +172,7 @@ export function createShellEventController(options) {
         vaultController.setVaultPath(null);
         settingsController.setExternalPluginsPath(null);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
+        settingsController.setVaultExcludedPaths?.([], false, null);
     };
 
     const runtimeContext = {
@@ -616,6 +617,20 @@ function applyConfigSnapshot(context, config, applyOptions) {
         ) {
             void sessionStateController?.captureAndFlushAll();
         }
+    }
+    const coreConfiguration = config?.modules?.core;
+    if (coreConfiguration && typeof coreConfiguration === "object") {
+        const rawExcluded = coreConfiguration.excluded_paths;
+        const normalizedExcluded = Array.isArray(rawExcluded)
+            ? rawExcluded.filter((item) => typeof item === "string")
+            : typeof rawExcluded === "string" && rawExcluded.trim().length > 0
+              ? [rawExcluded.trim()]
+              : [];
+        settingsController.setVaultExcludedPaths?.(
+            normalizedExcluded,
+            state.vaultSnapshot !== null,
+            state.vaultSnapshot?.vaultPath ?? null
+        );
     }
     const pluginsConfiguration = config?.modules?.plugins;
     if (pluginsConfiguration && typeof pluginsConfiguration === "object") {

@@ -621,7 +621,8 @@ tests_for_frontend_layer() {
                 tests/frontend/shell_overlays.test.mjs \
                 tests/frontend/shell_i18n_and_a11y.test.mjs \
                 tests/frontend/plugins_and_files.test.mjs \
-                tests/frontend/tile_workspace_store.test.mjs
+                tests/frontend/tile_workspace_store.test.mjs \
+                tests/frontend/vault_exclusions.test.mjs
             ;;
         shell|root|styles)
             printf '%s\n' \
@@ -636,6 +637,7 @@ tests_for_frontend_layer() {
                 tests/frontend/frontend_0_10_integration.test.mjs \
                 tests/frontend/tile_shell_integration.test.mjs \
                 tests/frontend/workspace_session_state.test.mjs \
+                tests/frontend/vault_exclusions.test.mjs \
                 tests/frontend/styles.test.mjs
             ;;
         all)
@@ -679,6 +681,7 @@ tests_for_core_plugin() {
                 tests/frontend/schema_and_components.test.mjs \
                 tests/frontend/tags_model.test.mjs \
                 tests/frontend/template_ux.test.mjs \
+                tests/frontend/vault_exclusions.test.mjs \
                 tests/frontend/wiki_authoring_aids.test.mjs \
                 tests/frontend/workspace_model.test.mjs
             ;;

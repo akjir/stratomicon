@@ -707,6 +707,7 @@ async function bootstrapShellHost(hostDeps, transport) {
     if (openedVault === null) {
         vaultController.setVaultPath(null);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
+        settingsController.setVaultExcludedPaths?.([], false);
         vaultController.openVaultManager();
         reconcileShellView();
         if (startupTarget === null && alreadyOpenVaultPath === null) {

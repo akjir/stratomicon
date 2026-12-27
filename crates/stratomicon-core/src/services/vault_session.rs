@@ -220,9 +220,13 @@ impl VaultSession {
             return Err(CoreError::StaleVaultEpoch);
         }
         let content_changed = events.content_revision() != built.content_revision();
+        let exclusions_changed = self.active.as_ref().is_some_and(|vault| {
+            vault.files().exclusions().fingerprint() != built.exclusion_fingerprint()
+        });
+        let needs_catchup_sync = content_changed || exclusions_changed;
         let rebuild_id = built.rebuild_id();
         if let Some(token) = rebuild_id {
-            if token <= self.committed_rebuild_watermark && !content_changed {
+            if token <= self.committed_rebuild_watermark && !needs_catchup_sync {
                 if let Some(vault) = self.active.as_ref() {
                     if vault.index().health_status() == IndexHealthStatus::Current {
                         return vault.index().get_stats();
@@ -240,10 +244,11 @@ impl VaultSession {
                 &staging_path,
                 |swapped_index| {
                     built.mark_committed();
-                    if content_changed {
-                        swapped_index.sync_from_vault_directory(
+                    if needs_catchup_sync {
+                        swapped_index.sync_from_vault_directory_with_exclusions(
                             files.root_directory(),
                             plugins.ruleset_registry(),
+                            files.exclusions(),
                         )
                     } else {
                         Ok(built.stats().clone())
@@ -756,9 +761,20 @@ impl VaultSession {
             deps.workspace.detach_vault();
         }
         let mut plugin_policy_changed = false;
+        let mut vault_local_detached = false;
         if deps.config.vault_local_id() == Some(vault_id) {
             deps.config.detach_vault_local();
+            vault_local_detached = true;
             plugin_policy_changed = deps.plugins.sync_policy_from_config(deps.config);
+        }
+        if vault_local_detached {
+            let _ = self.sync_exclusions_from_config(
+                deps.config,
+                deps.plugins,
+                deps.events,
+                deps.logging,
+                deps.active_source,
+            );
         }
         let mut sink = EventLogSink::new(
             deps.events,
@@ -854,6 +870,85 @@ impl VaultSession {
         let _ = self.close_vault(deps);
         let _ = self.session.configure_vault_path(validated.as_str())?;
         Ok(())
+    }
+
+    /// Synchronizes active vault-level path exclusion rules from effective `core.excluded_paths`,
+    /// atomically swapping [`FileStore`] / [`CoreReadHandle`] and reconciling the `SQLite` index.
+    pub(crate) fn sync_exclusions_from_config(
+        &mut self,
+        config: &ConfigService,
+        plugins: &PluginService,
+        events: &mut EventBus,
+        logging: &mut LogService,
+        active_source: MutationSource,
+    ) -> bool {
+        let Some(vault) = self.active.as_mut() else {
+            return false;
+        };
+        let next_exclusions = std::sync::Arc::new(config.vault_exclusion_rules());
+        let pattern_count = next_exclusions.patterns().len();
+        if !vault.update_exclusions(next_exclusions) {
+            return false;
+        }
+        let vault_epoch = self.session.vault_epoch();
+        self.read_handle.publish_active_vault(
+            vault_epoch,
+            vault.files_arc(),
+            vault.index().read_pool_arc(),
+        );
+
+        let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
+        let (files, index, _history) = vault.parts_mut();
+        match index.health_status() {
+            IndexHealthStatus::Degraded => {
+                sink.emit(CoreEvent::IndexRebuilt {
+                    stats: IndexStats {
+                        index_status: IndexHealthStatus::Degraded,
+                        ..IndexStats::default()
+                    },
+                });
+                return true;
+            }
+            IndexHealthStatus::Rebuilding => {
+                if let Some(health) = index.mark_full_rebuild_required_during_rebuild() {
+                    sink.emit(CoreEvent::IndexHealthChanged { health });
+                }
+                return true;
+            }
+            IndexHealthStatus::Current | IndexHealthStatus::Dirty => {}
+        }
+
+        match index.sync_from_vault_directory(files.root_directory(), plugins.ruleset_registry()) {
+            Ok(stats) => {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.exclusions_synced",
+                    None,
+                    |fields| {
+                        fields.insert("entities".to_owned(), stats.entity_count.to_string());
+                        fields.insert("patterns".to_owned(), pattern_count.to_string());
+                    },
+                );
+                sink.emit(CoreEvent::IndexRebuilt { stats });
+            }
+            Err(error) => {
+                let transition = index.mark_degraded(sanitize_index_error(&error));
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.exclusions_sync_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                    },
+                );
+                if let Some(health) = transition {
+                    sink.emit(CoreEvent::IndexHealthChanged { health });
+                }
+            }
+        }
+        true
     }
 
     /// Releases reclaimable runtime caches (WASM LRU cache and `SQLite` page cache).
@@ -1145,14 +1240,19 @@ impl VaultSession {
         } else {
             Vec::new()
         };
-        let (opened, recovery) =
-            match OpenVault::open(validated.as_str(), &seeds, deps.plugins.ruleset_registry()) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    rollback_failed_vault_open(deps, pre_open_epoch);
-                    return Err(error);
-                }
-            };
+        let exclusions = std::sync::Arc::new(deps.config.vault_exclusion_rules());
+        let (opened, recovery) = match OpenVault::open_with_exclusions(
+            validated.as_str(),
+            &seeds,
+            deps.plugins.ruleset_registry(),
+            exclusions,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                rollback_failed_vault_open(deps, pre_open_epoch);
+                return Err(error);
+            }
+        };
         let snapshot = match QueryService::new(&opened).snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {

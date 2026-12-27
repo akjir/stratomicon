@@ -1791,6 +1791,11 @@ interface ShellSettingsController {
     setTheme: (theme: string) => void;
     setTransport: (transport: StratomiconTransport | null) => void;
     setUiDensity?: (density: string) => void;
+    setVaultExcludedPaths?: (
+        patterns: string[],
+        hasActiveVault?: boolean,
+        vaultKey?: string | null
+    ) => void;
     setWindowHeaderMode?: (mode: "auto" | "pinned") => void;
     setWindowState: (windowState: WindowState) => void;
 }

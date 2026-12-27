@@ -638,6 +638,7 @@ fn status_code_for_ipc_error(error: &IpcError) -> u16 {
     match error.code() {
         "core_plugin_hash_mismatch"
         | "core_plugin_not_whitelisted"
+        | "path_excluded"
         | "plugin_disabled"
         | "plugin_permission_denied" => 403,
         "file_not_found" | "plugin_asset_not_found" | "plugin_not_found" => 404,

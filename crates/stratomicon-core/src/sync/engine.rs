@@ -20,7 +20,7 @@ use std::sync::Arc;
 use stratomicon_library::nom_base::{parse_nom_base_str, validate_nom_base_in_memory, FileNode};
 use stratomicon_library::{
     extract_relative_file_name, extract_relative_parent_folder, sha256_hex,
-    split_file_name_stem_extension, NomUtcTimestamp,
+    split_file_name_stem_extension, NomUtcTimestamp, PathExclusionSet,
 };
 use stratomicon_plugin::{has_nom_extension, ConflictResolutionPolicy, PluginError, SyncStrategy};
 
@@ -245,32 +245,47 @@ impl SyncEngine {
         core_access: &mut A,
         remote: &dyn SyncRemote,
     ) -> Result<SyncCycleSummary, SyncError> {
-        let (mut baseline_state, local_handles, retention_days, unresolved_rollback_paths) =
-            core_access.with_core(|core| {
-                let baseline = core.sync_store()?.load_baseline_state()?;
-                let listed = core.list_vault_files()?;
-                let mut handles = Vec::with_capacity(listed.len());
-                for entry in listed {
-                    if self.is_path_ignored_by_core(core, &entry.relative_path) {
-                        continue;
-                    }
-                    match core.resolve_vault_file_handle(&entry.relative_path) {
-                        Ok(handle) => handles.push(handle),
-                        Err(CoreError::FileNotFound) => {}
-                        Err(error) => return Err(SyncError::Core(error)),
-                    }
+        let (
+            mut baseline_state,
+            exclusions,
+            local_handles,
+            retention_days,
+            unresolved_rollback_paths,
+        ) = core_access.with_core(|core| {
+            let exclusions = core.vault_exclusions_arc();
+            let baseline = core.sync_store()?.load_baseline_state()?;
+            let listed = core.list_vault_files()?;
+            let mut handles = Vec::with_capacity(listed.len());
+            for entry in listed {
+                if self.is_path_ignored_by_core(core, &entry.relative_path) {
+                    continue;
                 }
-                let retention = core.config_document().tombstone_retention_days();
-                let unresolved_rollback_paths: BTreeSet<String> = core
-                    .sync_store()?
-                    .list_conflicts()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|report| report.kind == ConflictKind::SyncGenerationRollback)
-                    .map(|report| report.relative_path)
-                    .collect();
-                Ok((baseline, handles, retention, unresolved_rollback_paths))
-            })?;
+                match core.resolve_vault_file_handle(&entry.relative_path) {
+                    Ok(handle) => handles.push(handle),
+                    Err(CoreError::FileNotFound | CoreError::PathExcluded) => {}
+                    Err(error) => return Err(SyncError::Core(error)),
+                }
+            }
+            let retention = core.config_document().tombstone_retention_days();
+            let unresolved_rollback_paths: BTreeSet<String> = core
+                .sync_store()?
+                .list_conflicts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|report| {
+                    report.kind == ConflictKind::SyncGenerationRollback
+                        && !report.matches_exclusions(&exclusions)
+                })
+                .map(|report| report.relative_path)
+                .collect();
+            Ok((
+                baseline,
+                exclusions,
+                handles,
+                retention,
+                unresolved_rollback_paths,
+            ))
+        })?;
 
         // Off-lock remote listing: treat missing non-root base_path as empty ONLY when the local
         // baseline is empty (initial sync on a fresh subfolder), never wiping a tracked vault.
@@ -287,6 +302,7 @@ impl SyncEngine {
 
         let remote_metas: BTreeMap<String, RemoteObjectMeta> = remote_list
             .into_iter()
+            .filter(|meta| !exclusions.is_file_excluded(&meta.path))
             .map(|meta| (meta.path.clone(), meta))
             .collect();
         let local_files = scan_local_vault_handles(local_handles)?;
@@ -298,6 +314,9 @@ impl SyncEngine {
         if !rollback_detected {
             for (path, entry) in &baseline_state.entries {
                 let remote_path = entry.effective_remote_path(path);
+                if exclusions.is_file_excluded(path) || exclusions.is_file_excluded(remote_path) {
+                    continue;
+                }
                 if let Some(meta) = remote_metas.get(remote_path) {
                     if entry.has_prior_etag(&meta.etag) {
                         rollback_detected = true;
@@ -318,6 +337,7 @@ impl SyncEngine {
             duplicate_local_entity_ids: local_entity_index.duplicate_ids,
             effective_generation,
             engine: self,
+            exclusions,
             handled_paths: BTreeSet::new(),
             local_entity_paths: local_entity_index.unique_paths,
             local_files,
@@ -394,8 +414,12 @@ impl SyncEngine {
         Ok(summary)
     }
 
-    /// Returns `true` when `path` is excluded by an active plugin `sync_strategy ignore` rule.
+    /// Returns `true` when `path` is excluded by vault path exclusions or an active plugin
+    /// `sync_strategy ignore` rule.
     fn is_path_ignored_by_core(&self, core: &CoreApi, path: &str) -> bool {
+        if core.is_path_excluded(path) {
+            return true;
+        }
         if has_nom_extension(path) {
             return false;
         }
@@ -675,6 +699,7 @@ struct SyncCycleRunner<'a, A: SyncCoreAccess> {
     duplicate_local_entity_ids: BTreeMap<String, Vec<String>>,
     effective_generation: u64,
     engine: &'a SyncEngine,
+    exclusions: Arc<PathExclusionSet>,
     handled_paths: BTreeSet<String>,
     local_entity_paths: BTreeMap<String, String>,
     local_files: BTreeMap<String, LocalTrackedMeta>,
@@ -738,7 +763,7 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             if self.handled_paths.contains(path.as_str()) {
                 continue;
             }
-            if self.should_ignore_path(&path)? {
+            if self.is_path_or_baseline_excluded(&path) || self.should_ignore_path(&path)? {
                 continue;
             }
             let outcome = self.sync_single_path(&path);
@@ -746,6 +771,25 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             outcome?;
         }
         Ok(())
+    }
+
+    /// Returns `true` when `path` or `entry.resolved_remote_path` matches active vault exclusions.
+    fn is_baseline_entry_excluded(&self, path: &str, entry: &PersistentBaselineEntry) -> bool {
+        self.exclusions.is_file_excluded(path)
+            || entry
+                .resolved_remote_path
+                .as_deref()
+                .is_some_and(|remote_path| self.exclusions.is_file_excluded(remote_path))
+    }
+
+    /// Returns `true` when `path` itself or its persisted baseline entry matches vault exclusions.
+    fn is_path_or_baseline_excluded(&self, path: &str) -> bool {
+        self.exclusions.is_file_excluded(path)
+            || self
+                .baseline_state
+                .entries
+                .get(path)
+                .is_some_and(|entry| self.is_baseline_entry_excluded(path, entry))
     }
 
     /// Reads the current core UTC timestamp via a short-lived lock scope.
@@ -844,7 +888,10 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                 .baseline_state
                 .entries
                 .iter()
-                .find(|(_, entry)| entry.entity_id.as_deref() == Some(entity_id.as_str()))
+                .find(|(path, entry)| {
+                    !self.is_baseline_entry_excluded(path, entry)
+                        && entry.entity_id.as_deref() == Some(entity_id.as_str())
+                })
                 .map(|(path, entry)| (path.clone(), entry.clone()));
             let primary_path = baseline_match
                 .as_ref()
@@ -901,8 +948,12 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         Ok(())
     }
 
-    /// Returns `true` when `path` is excluded by an active plugin `sync_strategy ignore` rule.
+    /// Returns `true` when `path` is excluded by vault path exclusions or an active plugin
+    /// `sync_strategy ignore` rule.
     fn should_ignore_path(&mut self, path: &str) -> Result<bool, SyncError> {
+        if self.exclusions.is_file_excluded(path) {
+            return Ok(true);
+        }
         if has_nom_extension(path) {
             return Ok(false);
         }
@@ -983,6 +1034,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             .entries
             .iter()
             .filter_map(|(path, entry)| {
+                if self.is_baseline_entry_excluded(path, entry) {
+                    return None;
+                }
                 let remote_path = entry.effective_remote_path(path);
                 if has_nom_extension(remote_path)
                     && self
@@ -1241,6 +1295,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             .entries
             .iter()
             .filter_map(|(path, entry)| {
+                if self.is_baseline_entry_excluded(path, entry) {
+                    return None;
+                }
                 entry
                     .entity_id
                     .as_ref()
@@ -1253,6 +1310,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
             .entries
             .iter()
             .filter_map(|(path, entry)| {
+                if self.is_baseline_entry_excluded(path, entry) {
+                    return None;
+                }
                 if entry.entity_id.is_none() {
                     entry
                         .resolved_remote_path
@@ -1430,6 +1490,9 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                                     && self.baseline_state.entries.iter().any(
                                         |(peer_path, peer_base)| {
                                             peer_path != &base_path
+                                                && !self.is_baseline_entry_excluded(
+                                                    peer_path, peer_base,
+                                                )
                                                 && peer_base.resolved_remote_path.is_none()
                                                 && peer_base.entity_id.as_deref()
                                                     == Some(other_id.as_str())
@@ -6365,7 +6428,12 @@ fn persist_cycle_conflicts(
         } else {
             core.sync_store()?.save_conflict_map_without_gc(&next)?;
         }
-        let conflict_ids: Vec<String> = next.keys().cloned().collect();
+        let exclusions = core.vault_exclusions_arc();
+        let conflict_ids: Vec<String> = next
+            .values()
+            .filter(|report| !report.matches_exclusions(&exclusions))
+            .map(|report| report.conflict_id.clone())
+            .collect();
         core.emit_sync_conflicts_changed(conflict_ids);
     }
     Ok(())
@@ -6753,6 +6821,7 @@ document 1234567890 2026-01-01T00:00:00Z {
             duplicate_local_entity_ids: local_entity_index.duplicate_ids,
             effective_generation: 1,
             engine: &engine,
+            exclusions: Arc::new(PathExclusionSet::empty()),
             handled_paths: BTreeSet::new(),
             local_entity_paths: local_entity_index.unique_paths,
             local_files,
@@ -6834,6 +6903,7 @@ document 1234567890 2026-01-01T00:00:00Z {
             duplicate_local_entity_ids: BTreeMap::new(),
             effective_generation: 1,
             engine: &engine,
+            exclusions: Arc::new(PathExclusionSet::empty()),
             handled_paths: BTreeSet::new(),
             local_entity_paths: BTreeMap::new(),
             local_files: BTreeMap::new(),
@@ -6964,6 +7034,7 @@ document 1234567890 2026-01-01T00:00:00Z {
             duplicate_local_entity_ids: BTreeMap::new(),
             effective_generation: 1,
             engine: &engine,
+            exclusions: Arc::new(PathExclusionSet::empty()),
             handled_paths: BTreeSet::new(),
             local_entity_paths: BTreeMap::new(),
             local_files,

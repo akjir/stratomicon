@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use stratomicon_library::PathExclusionSet;
 use stratomicon_plugin::{
     ConfigTierPolicy, FileClassifier, FileDispatchResult, LinkTargetKind, PluginPermission,
     PluginRegistry, KNOWN_HANDLED_EXTENSIONS, KNOWN_LINK_TARGETS,
@@ -183,6 +184,12 @@ impl ConfigService {
     /// Detaches any active per-vault `vault_local` configuration overlay.
     pub(crate) fn detach_vault_local(&mut self) {
         self.store.detach_vault_local();
+    }
+
+    /// Returns the `core.excluded_paths` patterns persisted in the `device` tier `config.nom`.
+    #[must_use]
+    pub(crate) fn device_vault_excluded_paths(&self) -> Vec<String> {
+        self.store.device_vault_excluded_paths()
     }
 
     /// Returns a read-only reference to the active resolved [`ConfigDocument`].
@@ -697,6 +704,12 @@ impl ConfigService {
         self.store.document().tombstone_retention_days()
     }
 
+    /// Returns the compiled vault-level path exclusion matcher from effective `core.excluded_paths`.
+    #[must_use]
+    pub(crate) fn vault_exclusion_rules(&self) -> PathExclusionSet {
+        self.store.document().vault_exclusion_rules()
+    }
+
     /// Returns the currently attached `vault_local` vault identifier, if any.
     #[must_use]
     pub(crate) fn vault_local_id(&self) -> Option<&str> {
@@ -740,12 +753,18 @@ impl ConfigService {
     fn targets_vault_local(&self, scope: &ConfigScope, key: &str) -> bool {
         let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
             && key == "restore_workspace_state";
+        let is_vault_local_exclusions = matches!(scope, ConfigScope::Module(name) if name == "core")
+            && key == "excluded_paths"
+            && self.store.vault_local_id().is_some();
         let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
             && self.store.vault_local_id().is_some();
         let is_vault_local_webdav = matches!(scope, ConfigScope::Module(name) if name == "sync")
             && key.starts_with("webdav_")
             && self.store.vault_local_id().is_some();
-        is_vault_local_restore || is_vault_local_history || is_vault_local_webdav
+        is_vault_local_restore
+            || is_vault_local_exclusions
+            || is_vault_local_history
+            || is_vault_local_webdav
     }
 }
 

@@ -17,3 +17,4 @@ mod pagination_telemetry;
 mod query_transport;
 mod reactive_events;
 mod sync_conflict_transport;
+mod vault_exclusions;

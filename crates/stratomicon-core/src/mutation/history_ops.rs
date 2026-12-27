@@ -128,7 +128,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         request: &HistoryRestoreRequest,
     ) -> Result<HistoryRestoreResult, CoreError> {
         let parsed_expected = Revision::parse_optional(request.expected_revision.as_deref())?;
-        let snapshot = self.history().get_snapshot(&request.entry_id)?;
+        let snapshot = self
+            .history()
+            .get_snapshot_with_exclusions(&request.entry_id, self.files().exclusions())?;
         let restored_from_entry_id = snapshot.entry.entry_id.clone();
 
         // If the entity is currently indexed at a moved/renamed path, restore at its live path to
@@ -175,6 +177,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
             None => snapshot.entry.path.clone(),
         };
+        self.files()
+            .ensure_file_not_excluded(&resolved_target_path)?;
 
         let history_policy = self.history_policy().clone();
         let max_capture_bytes = usize::try_from(history_policy.max_total_bytes)
