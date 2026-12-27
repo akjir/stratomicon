@@ -809,12 +809,12 @@ plugin 9aCmEbRd01 2026-12-06T00:00:00Z {
     }
 
     entity_handler eh-board 2026-12-06T00:00:00Z {
-        directive acme-board_board
+        directive acme-board::board
         tag_name acme-board-view
     }
 
     block_handler bh-card 2026-12-06T00:00:00Z {
-        directive acme-board_card
+        directive acme-board::card
         tag_name acme-card-block
     }
 }
@@ -863,7 +863,7 @@ plugin 9aCmEbRd03 2026-12-06T00:00:00Z {
     origin external
 
     block_handler bh-noui 2026-12-06T00:00:00Z {
-        directive acme-board_card
+        directive acme-board::card
         tag_name acme-card-block
     }
 }
@@ -1032,7 +1032,7 @@ plugin 6gAlTeSt01 2026-12-27T00:00:00Z {
     }
 
     block_handler bh-img 2026-12-27T00:00:00Z {
-        directive app-viewer_block
+        directive app-viewer::block
         applies_to *
         tag_name app-viewer-block
     }
@@ -1045,9 +1045,9 @@ plugin 6gAlTeSt01 2026-12-27T00:00:00Z {
             valid.file_handlers[0].window_slot.as_deref(),
             Some("viewer")
         );
-        assert_eq!(valid.block_handlers[0].directive, "app-viewer_block");
+        assert_eq!(valid.block_handlers[0].directive, "app-viewer::block");
 
-        // Optional Core (required false) must enforce <plugin_id>_<noun> just like External plugins.
+        // Optional Core (required false) must enforce <plugin_id>::<noun> just like External plugins.
         let unprefixed_optional_core = r#"NOM 1.0.0
 
 plugin 6gAlTeSt02 2026-12-27T00:00:00Z {
@@ -1074,6 +1074,16 @@ plugin 6gAlTeSt02 2026-12-27T00:00:00Z {
                 Err(PluginError::InvalidDirectiveNamespace)
             ),
             "optional Core plugin declaring unprefixed block_handler directive must fail with InvalidDirectiveNamespace"
+        );
+
+        let underscore_optional_core =
+            unprefixed_optional_core.replace("directive table", "directive app-tables_table");
+        assert!(
+            matches!(
+                parse_plugin_manifest(&underscore_optional_core),
+                Err(PluginError::InvalidDirectiveNamespace)
+            ),
+            "optional Core plugin declaring legacy underscore prefix must fail with InvalidDirectiveNamespace"
         );
 
         // Self-dependency, duplicate dependency, invalid/core dependency, and required+requires must fail.

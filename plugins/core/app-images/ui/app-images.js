@@ -8,7 +8,7 @@
  * - Multi-window `Image viewer` Tile Window (`app-images:viewer`, `window_mode multi`, `placement none`, no Ribbon icon)
  * - Viewer-only `Settings -> Images` preference section (`images-settings`)
  * - Embedded `<stratomicon-image-viewer>` `file_handler` fallback custom element
- * - `.nom` `app-images_image` `<stratomicon-image-block>` `block_handler` custom element
+ * - `.nom` `app-images::image` `<stratomicon-image-block>` `block_handler` custom element
  * - Unified `trimPluginMemory()` and `disposePluginRuntime()` lifecycle hooks
  */
 

@@ -36,7 +36,7 @@ function makeTableViewSpec(overrides = {}) {
         actions: [
             { kind: "open_entity", label: "Open task" },
             {
-                entityType: "acme_task",
+                entityType: "acme::task",
                 kind: "create_entity",
                 label: "New task",
                 targetFolder: "tasks",
@@ -67,7 +67,7 @@ function makeTableViewSpec(overrides = {}) {
         pageSize: 2,
         source: {
             blockType: null,
-            entityType: "acme_task",
+            entityType: "acme::task",
             filters: [
                 {
                     blockDirective: null,
@@ -96,7 +96,7 @@ function makeTaskHit(id, title, fieldsObj, revision = "sha256:aaa111") {
     }));
     return {
         blockCount: 1,
-        directive: "acme_task",
+        directive: "acme::task",
         fields,
         hasMissingRequiredFields: false,
         hasValidationErrors: false,
@@ -140,7 +140,7 @@ test("compileDeclarativeViewQuery compiles filters, sorts, selectFields, and pag
     assert.deepEqual(compiled.sort, [{ by: "field", direction: "asc", field: "due_date" }]);
     assert.deepEqual(compiled.filter, {
         filters: [
-            { directive: "acme_task", kind: "entity_type" },
+            { directive: "acme::task", kind: "entity_type" },
             { kind: "path_prefix", prefix: "tasks" },
             {
                 caseSensitive: false,
@@ -401,7 +401,7 @@ test("create_entity instantiates template and opens entity; set_entity_field enf
                         ],
                         directive: "template",
                         fields: [
-                            { arguments: [{ kind: "bare", value: "acme_task" }], name: "target_entity" },
+                            { arguments: [{ kind: "bare", value: "acme::task" }], name: "target_entity" },
                             { arguments: [{ kind: "bare", value: "todo" }], name: "status" },
                         ],
                         id: "Tmpl000001",
@@ -452,7 +452,7 @@ test("create_entity instantiates template and opens entity; set_entity_field enf
     await flushMicrotasks();
 
     assert.equal(createdRequests.length, 1);
-    assert.equal(createdRequests[0].directive, "acme_task");
+    assert.equal(createdRequests[0].directive, "acme::task");
     assert.match(createdRequests[0].relativePath, /^tasks\//);
     assert.equal(createdRequests[0].blocks.length, 1);
     assert.notEqual(createdRequests[0].blocks[0].id, "orig01");
@@ -587,7 +587,7 @@ test("EventBus triggers one debounced refresh for matching entity updates and ig
     );
     assert.equal(
         isCoreEventRelevantToView(viewSpec, "core:entity:updated", {
-            event: { entityDirective: "acme_task", relativePath: "tasks/One.nom", type: "entity_updated" },
+            event: { entityDirective: "acme::task", relativePath: "tasks/One.nom", type: "entity_updated" },
         }),
         true
     );
@@ -623,17 +623,17 @@ test("EventBus triggers one debounced refresh for matching entity updates and ig
         event: { entityDirective: "document", relativePath: "tasks/Doc.nom", type: "entity_updated" },
     });
     emit("core:entity:updated", {
-        event: { entityDirective: "acme_task", relativePath: "archive/Old.nom", type: "entity_updated" },
+        event: { entityDirective: "acme::task", relativePath: "archive/Old.nom", type: "entity_updated" },
     });
     await waitMs(80);
     assert.equal(queryCalls, 1);
 
     // Multiple rapid relevant updates coalesce into a single debounced refresh.
     emit("core:entity:updated", {
-        event: { entityDirective: "acme_task", relativePath: "tasks/A.nom", type: "entity_updated" },
+        event: { entityDirective: "acme::task", relativePath: "tasks/A.nom", type: "entity_updated" },
     });
     emit("core:entity:updated", {
-        event: { entityDirective: "acme_task", relativePath: "tasks/B.nom", type: "entity_updated" },
+        event: { entityDirective: "acme::task", relativePath: "tasks/B.nom", type: "entity_updated" },
     });
     await waitMs(80);
     assert.equal(queryCalls, 2);
@@ -641,7 +641,7 @@ test("EventBus triggers one debounced refresh for matching entity updates and ig
     // Dispose cancels listeners and timers cleanly.
     handle.dispose();
     emit("core:entity:updated", {
-        event: { entityDirective: "acme_task", relativePath: "tasks/C.nom", type: "entity_updated" },
+        event: { entityDirective: "acme::task", relativePath: "tasks/C.nom", type: "entity_updated" },
     });
     await waitMs(80);
     assert.equal(queryCalls, 2);
@@ -1052,7 +1052,7 @@ test("declarative_view_controller guards post-await vaultEpoch, handles vault op
 
     const spec = makeTableViewSpec({
         actions: [
-            { entityType: "acme_task", kind: "create_entity", label: "New task", targetFolder: "/tasks/" },
+            { entityType: "acme::task", kind: "create_entity", label: "New task", targetFolder: "/tasks/" },
             { field: "status", kind: "set_entity_field", label: "Mark done", value: { kind: "bare", value: "done" } },
         ],
     });
@@ -1199,7 +1199,7 @@ test("declarative template creation strips targetFolder slashes, avoids nested s
                             },
                         ],
                         directive: "template",
-                        fields: [{ arguments: [{ kind: "bare", value: "acme_task" }], name: "target_entity" }],
+                        fields: [{ arguments: [{ kind: "bare", value: "acme::task" }], name: "target_entity" }],
                         id: "Tmpl000099",
                     },
                 },
@@ -1225,7 +1225,7 @@ test("declarative template creation strips targetFolder slashes, avoids nested s
         makeTableViewSpec({
             actions: [
                 {
-                    entityType: "acme_task",
+                    entityType: "acme::task",
                     kind: "create_entity",
                     label: "New task",
                     targetFolder: "///tasks/nested///",
@@ -1478,7 +1478,7 @@ test("board view supports pointerDrag card moves via patchEntityField and saveEn
                 file: {
                     entity: {
                         blocks: [],
-                        directive: "acme_task",
+                        directive: "acme::task",
                         fields: [
                             { arguments: [{ kind: "bare", value: "todo" }], name: "status" },
                             { arguments: [{ kind: "bare", value: "high" }], name: "priority" },
@@ -1733,7 +1733,7 @@ test("declarative board guards OCC fallback without wiping blocks, disables drag
                 file: {
                     entity: {
                         blocks: [{ children: [], directive: "text", id: "blk001" }],
-                        directive: "acme_task",
+                        directive: "acme::task",
                         fields: [{ arguments: [{ kind: "bare", value: "todo" }], name: "status" }],
                         id: sampleHit.id,
                     },
@@ -1768,7 +1768,7 @@ test("declarative board guards OCC fallback without wiping blocks, disables drag
                 file: {
                     entity: {
                         blocks: [{ children: [], directive: "text", id: "keep01" }],
-                        directive: "acme_task",
+                        directive: "acme::task",
                         fields: [{ arguments: [{ kind: "bare", value: "todo" }], name: "status" }],
                         id: sampleHit.id,
                     },
@@ -1832,7 +1832,7 @@ test("declarative board guards OCC fallback without wiping blocks, disables drag
             container,
             makeTableViewSpec({
                 groupBy: builtinField,
-                groupOrder: ["acme_task", "valid"],
+                groupOrder: ["acme::task", "valid"],
                 id: `board-${builtinField}`,
                 viewType: "board",
             }),

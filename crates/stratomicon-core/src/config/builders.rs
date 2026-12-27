@@ -204,12 +204,12 @@ pub(super) fn build_vault_registry_children(
     children
 }
 
-/// Enforces `MAX_PLUGIN_CONFIG_BYTES` across all `<plugin_id>_*` blocks owned by one External plugin.
+/// Enforces `MAX_PLUGIN_CONFIG_BYTES` across all `<plugin_id>::*` blocks owned by one External plugin.
 pub(super) fn enforce_plugin_byte_quota(
     file_node: &FileNode,
     plugin_id: &str,
 ) -> Result<(), CoreError> {
-    let prefix = format!("{plugin_id}_");
+    let prefix = format!("{plugin_id}::");
     let mut owned_blocks = Vec::new();
     for block in &file_node.entity.blocks {
         if block.directive.starts_with(&prefix) {

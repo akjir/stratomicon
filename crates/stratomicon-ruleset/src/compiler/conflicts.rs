@@ -429,7 +429,7 @@ mod tests {
             let namespace = format!("{prefix}-a{ruleset_index:03}");
             let mut blocks = Vec::with_capacity(MAX_RULES_PER_RULESET);
             for rule_index in 0..MAX_RULES_PER_RULESET {
-                let parent_name = format!("{namespace}_r{rule_index}");
+                let parent_name = format!("{namespace}::r{rule_index}");
                 blocks.push(BlockNode {
                     children: vec![
                         BlockMember::Field(bare_field("directive", &["shared"])),
@@ -464,7 +464,7 @@ mod tests {
         for ruleset_index in 0..half_rulesets {
             let namespace = format!("{prefix}-b{ruleset_index:03}");
             let mut blocks = Vec::with_capacity(MAX_RULES_PER_RULESET);
-            let root_parent = format!("{namespace}_root");
+            let root_parent = format!("{namespace}::root");
             blocks.push(BlockNode {
                 children: vec![
                     BlockMember::Field(bare_field("directive", &["shared"])),
@@ -676,7 +676,7 @@ ruleset 2a2b3c4d5e 2026-12-05T12:00:00Z {
     namespace acme
     sub_block_rule s1 2026-12-05T12:00:00Z {
         directive shared
-        parent acme_root
+        parent acme::root
         sub_blocks closed
     }
 }
@@ -692,7 +692,7 @@ ruleset 3a2b3c4d5e 2026-12-05T12:00:00Z {
     namespace beta
     sub_block_rule s1 2026-12-05T12:00:00Z {
         directive shared
-        parent beta_root
+        parent beta::root
         sub_blocks open
     }
     sub_block_rule s2 2026-12-05T12:00:00Z {
@@ -728,7 +728,7 @@ ruleset 4a2b3c4d5e 2026-12-05T12:00:00Z {
     version 1.0.0
     namespace beta
     sub_block_rule s1 2026-12-05T12:00:00Z {
-        directive beta_item
+        directive beta::item
         parent shared
     }
 }

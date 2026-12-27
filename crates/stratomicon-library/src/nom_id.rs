@@ -152,18 +152,19 @@ pub fn is_valid_block_id(candidate: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
 }
 
-/// Validates a `NOM Base 1.0.0` `<directive_name>` (`[a-zA-Z_][a-zA-Z0-9_-]{0,63}`).
+/// Validates a `NOM Base 1.0.0` `<directive_name>` (`<ident-seg> [ "::" <ident-seg> ]`, `1..=64`
+/// ASCII bytes, where `<ident-seg>` matches `[a-zA-Z_][a-zA-Z0-9_-]*`).
 #[must_use]
 pub fn is_valid_directive_name(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    let Some((&first, rest)) = bytes.split_first() else {
-        return false;
-    };
-    if bytes.len() > NOM_MAX_DIRECTIVE_LEN || !(first.is_ascii_alphabetic() || first == b'_') {
+    if candidate.is_empty() || candidate.len() > NOM_MAX_DIRECTIVE_LEN {
         return false;
     }
-    rest.iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+    match candidate.split_once("::") {
+        Some((namespace_part, local_part)) => {
+            is_valid_directive_segment(namespace_part) && is_valid_directive_segment(local_part)
+        }
+        None => is_valid_directive_segment(candidate),
+    }
 }
 
 /// Validates a `NOM Base 1.0.0` 10-character Base62 `<entity_id>` or Vault ID (`[0-9A-Za-z]{10}`).
@@ -266,6 +267,18 @@ fn collect_os_entropy_seed() -> [u8; SHA256_DIGEST_BYTES] {
     hasher.finalize()
 }
 
+/// Validates one `<ident-seg>` (`[a-zA-Z_][a-zA-Z0-9_-]*`) inside a `NOM Base 1.0.0` `<directive_name>`.
+fn is_valid_directive_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && rest
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+}
+
 /// Draws 64 bits from a fresh OS-seeded `RandomState` instance.
 fn sample_random_state_u64(salt: u64) -> u64 {
     let state = RandomState::new();
@@ -330,11 +343,29 @@ mod tests {
         assert!(is_valid_directive_name("NOM"));
         assert!(is_valid_directive_name("_private"));
         assert!(is_valid_directive_name("file-handling"));
+        assert!(is_valid_directive_name("app-images::image"));
+        assert!(is_valid_directive_name("acme-ext::item_ref"));
+        assert!(is_valid_directive_name("_ns::_priv"));
         assert!(is_valid_directive_name(&"a".repeat(NOM_MAX_DIRECTIVE_LEN)));
+        assert!(is_valid_directive_name(&format!(
+            "a::{}",
+            "b".repeat(NOM_MAX_DIRECTIVE_LEN - 3)
+        )));
         assert!(!is_valid_directive_name(""));
         assert!(!is_valid_directive_name("7z"));
         assert!(!is_valid_directive_name("-leading"));
         assert!(!is_valid_directive_name("has:colon"));
+        assert!(!is_valid_directive_name("::leading"));
+        assert!(!is_valid_directive_name("trailing::"));
+        assert!(!is_valid_directive_name("triple:::colon"));
+        assert!(!is_valid_directive_name("a::b::c"));
+        assert!(!is_valid_directive_name("a:b::c"));
+        assert!(!is_valid_directive_name("a::0bad"));
+        assert!(!is_valid_directive_name("a::-bad"));
+        assert!(!is_valid_directive_name(&format!(
+            "a::{}",
+            "b".repeat(NOM_MAX_DIRECTIVE_LEN - 2)
+        )));
         assert!(!is_valid_directive_name(
             &"a".repeat(NOM_MAX_DIRECTIVE_LEN + 1)
         ));

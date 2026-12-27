@@ -1,0 +1,656 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
+set -euo pipefail
+
+# Manages local-only wt/<slug> Git branches and sibling worktrees for isolated agent tasks.
+# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard> [args]
+
+DEFAULT_BASE_REF="main"
+
+print_usage() {
+    cat <<'EOF'
+Usage: scripts/wt.sh <command> [options]
+
+Commands:
+  create <slug> [--base <ref>]          Create local wt/<slug> branch and sibling worktree from <ref> (default: main).
+  list [--base <ref>] [--porcelain]     List active wt/* worktrees with ahead/behind and dirty status.
+  status <slug> [--base <ref>]          Show metadata, commits, and diff stat for wt/<slug>.
+  preflight-merge <slug> [--base <ref>] Verify main and wt/<slug> satisfy all merge safety preconditions.
+  merge-squash <slug> [--base <ref>]    Run preflight and squash-merge wt/<slug> into main (clean rollback on conflict).
+  rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/target).
+  cleanup <slug> [--base <ref>]         Remove clean wt/<slug> worktree and delete local branch after main commit.
+  discard <slug> [--force]              Remove wt/<slug> worktree and delete local branch without touching main.
+
+Environment:
+  STRATOMICON_WT_DIR                    Override sibling worktree root (default: <parent>/<repo>-wt).
+EOF
+}
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+init_repo_context() {
+    if ! command -v git >/dev/null 2>&1; then
+        die "git is required."
+    fi
+    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        die "Must run inside a Git repository."
+    fi
+
+    PRIMARY_ROOT=""
+    local line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ "$line" == worktree\ * ]]; then
+            PRIMARY_ROOT="${line#worktree }"
+            break
+        fi
+    done < <(git worktree list --porcelain)
+
+    if [[ -z "$PRIMARY_ROOT" || ! -d "$PRIMARY_ROOT" ]]; then
+        die "Unable to resolve primary Git worktree root."
+    fi
+
+    local repo_name parent_dir
+    repo_name="$(basename "$PRIMARY_ROOT")"
+    parent_dir="$(dirname "$PRIMARY_ROOT")"
+    WT_BASE_DIR="${STRATOMICON_WT_DIR:-${parent_dir}/${repo_name}-wt}"
+    CARGO_CACHE_DIR="${WT_BASE_DIR}/.target"
+}
+
+normalize_slug() {
+    local raw="${1:-}"
+    if [[ "$raw" == wt/* ]]; then
+        raw="${raw#wt/}"
+    fi
+    if [[ -z "$raw" ]]; then
+        die "Worktree slug must not be empty."
+    fi
+    if ((${#raw} > 64)); then
+        die "Worktree slug exceeds 64 characters: '$raw'."
+    fi
+    if [[ ! "$raw" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+        die "Invalid slug '$raw'. Use lowercase [a-z0-9._-] starting with an alphanumeric character (only wt/<slug> branches are managed)."
+    fi
+    if [[ "$raw" == *..* || "$raw" == *. || "$raw" == *.lock ]]; then
+        die "Invalid Git branch slug: '$raw'."
+    fi
+    printf '%s\n' "$raw"
+}
+
+branch_exists() {
+    local branch="$1"
+    git -C "$PRIMARY_ROOT" show-ref --verify --quiet "refs/heads/${branch}"
+}
+
+branch_has_upstream() {
+    local branch="$1"
+    if git -C "$PRIMARY_ROOT" rev-parse --abbrev-ref "${branch}@{upstream}" >/dev/null 2>&1; then
+        return 0
+    fi
+    local remote_cfg merge_cfg
+    remote_cfg="$(git -C "$PRIMARY_ROOT" config --get "branch.${branch}.remote" 2>/dev/null || true)"
+    merge_cfg="$(git -C "$PRIMARY_ROOT" config --get "branch.${branch}.merge" 2>/dev/null || true)"
+    [[ -n "$remote_cfg" || -n "$merge_cfg" ]]
+}
+
+find_worktree_for_branch() {
+    local target_ref="refs/heads/$1"
+    local current_path=""
+    local line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ -z "$line" ]]; then
+            current_path=""
+            continue
+        fi
+        case "$line" in
+            worktree\ *)
+                current_path="${line#worktree }"
+                ;;
+            branch\ *)
+                if [[ "${line#branch }" == "$target_ref" ]]; then
+                    printf '%s\n' "$current_path"
+                    return 0
+                fi
+                ;;
+        esac
+    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain)
+    return 1
+}
+
+is_dir_dirty() {
+    local dir="$1"
+    local status_out
+    status_out="$(git -C "$dir" status --porcelain)"
+    [[ -n "$status_out" ]]
+}
+
+require_base_commit() {
+    local base_ref="$1"
+    if ! git -C "$PRIMARY_ROOT" rev-parse --verify "${base_ref}^{commit}" >/dev/null 2>&1; then
+        die "Base ref '$base_ref' does not resolve to a commit."
+    fi
+}
+
+cmd_create() {
+    if (($# < 1)); then
+        die "Missing <slug>. Usage: scripts/wt.sh create <slug> [--base <ref>]"
+    fi
+    local raw_slug="$1"
+    shift
+    local base_ref="$DEFAULT_BASE_REF"
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            *)
+                die "Unknown option for create: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local slug branch wt_path base_commit
+    slug="$(normalize_slug "$raw_slug")"
+    branch="wt/${slug}"
+    wt_path="${WT_BASE_DIR}/${slug}"
+
+    require_base_commit "$base_ref"
+    if branch_exists "$branch"; then
+        die "Local branch '$branch' already exists."
+    fi
+    if [[ -e "$wt_path" ]]; then
+        die "Worktree directory already exists: $wt_path"
+    fi
+
+    mkdir -p "$WT_BASE_DIR" "$CARGO_CACHE_DIR"
+    git -C "$PRIMARY_ROOT" worktree add --no-track -b "$branch" "$wt_path" "$base_ref" >&2
+    base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
+
+    cat <<EOF
+slug=${slug}
+branch=${branch}
+base_ref=${base_ref}
+base_commit=${base_commit}
+worktree=${wt_path}
+cargo_target_dir=${CARGO_CACHE_DIR}
+EOF
+}
+
+cmd_list() {
+    local base_ref="$DEFAULT_BASE_REF"
+    local porcelain=false
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            --porcelain)
+                porcelain=true
+                ;;
+            *)
+                die "Unknown option for list: $1"
+                ;;
+        esac
+        shift
+    done
+
+    require_base_commit "$base_ref"
+
+    local current_path="" current_branch="" line
+    local found=0
+    local rows=()
+
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ -z "$line" ]]; then
+            if [[ "$current_branch" == refs/heads/wt/* && -n "$current_path" ]]; then
+                local branch="${current_branch#refs/heads/}"
+                local slug="${branch#wt/}"
+                local ahead behind dirty_state head_info
+                ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
+                behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+                if [[ -d "$current_path" ]] && is_dir_dirty "$current_path"; then
+                    dirty_state="dirty"
+                elif [[ ! -d "$current_path" ]]; then
+                    dirty_state="missing"
+                else
+                    dirty_state="clean"
+                fi
+                head_info="$(git -C "$PRIMARY_ROOT" log -n 1 --format='%h %s' "$branch" | tr -d '\r')"
+                rows+=("${slug}"$'\t'"${branch}"$'\t'"${current_path}"$'\t'"${ahead}"$'\t'"${behind}"$'\t'"${dirty_state}"$'\t'"${head_info}")
+                found=$((found + 1))
+            fi
+            current_path=""
+            current_branch=""
+            continue
+        fi
+        case "$line" in
+            worktree\ *)
+                current_path="${line#worktree }"
+                ;;
+            branch\ *)
+                current_branch="${line#branch }"
+                ;;
+        esac
+    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain; printf '\n')
+
+    if ((found == 0)); then
+        if [[ "$porcelain" == "false" ]]; then
+            echo "No active wt/* worktrees."
+        fi
+        return 0
+    fi
+
+    if [[ "$porcelain" == "true" ]]; then
+        local row
+        for row in "${rows[@]}"; do
+            printf '%s\n' "$row"
+        done
+        return 0
+    fi
+
+    printf '%-24s %-7s %-7s %-8s %s\n' "SLUG" "AHEAD" "BEHIND" "STATE" "WORKTREE"
+    local row slug branch path ahead behind state head_info
+    for row in "${rows[@]}"; do
+        IFS=$'\t' read -r slug branch path ahead behind state head_info <<<"$row"
+        printf '%-24s %-7s %-7s %-8s %s (%s)\n' "$slug" "$ahead" "$behind" "$state" "$path" "$head_info"
+    done
+}
+
+cmd_status() {
+    if (($# < 1)); then
+        die "Missing <slug>. Usage: scripts/wt.sh status <slug> [--base <ref>]"
+    fi
+    local raw_slug="$1"
+    shift
+    local base_ref="$DEFAULT_BASE_REF"
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            *)
+                die "Unknown option for status: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local slug branch wt_path
+    slug="$(normalize_slug "$raw_slug")"
+    branch="wt/${slug}"
+    require_base_commit "$base_ref"
+
+    branch_exists "$branch" || die "Local branch '$branch' does not exist."
+    wt_path="$(find_worktree_for_branch "$branch" || true)"
+    [[ -n "$wt_path" && -d "$wt_path" ]] || die "No active worktree directory registered for '$branch'."
+
+    local ahead behind wt_dirty primary_branch primary_dirty upstream_state base_commit
+    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
+    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+    base_commit="$(git -C "$PRIMARY_ROOT" merge-base "$base_ref" "$branch" | cut -c1-12 | tr -d '\r')"
+    if is_dir_dirty "$wt_path"; then
+        wt_dirty="dirty"
+    else
+        wt_dirty="clean"
+    fi
+    primary_branch="$(git -C "$PRIMARY_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null | tr -d '\r' || echo "DETACHED")"
+    if is_dir_dirty "$PRIMARY_ROOT"; then
+        primary_dirty="dirty"
+    else
+        primary_dirty="clean"
+    fi
+    if branch_has_upstream "$branch"; then
+        upstream_state="yes"
+    else
+        upstream_state="no"
+    fi
+
+    cat <<EOF
+slug=${slug}
+branch=${branch}
+worktree=${wt_path}
+cargo_target_dir=${CARGO_CACHE_DIR}
+base_ref=${base_ref}
+base_commit=${base_commit}
+ahead=${ahead}
+behind=${behind}
+worktree_dirty=${wt_dirty}
+primary_branch=${primary_branch}
+primary_dirty=${primary_dirty}
+has_upstream=${upstream_state}
+EOF
+
+    if ((ahead > 0)); then
+        echo ""
+        echo "Commits (${base_ref}..${branch}):"
+        git -C "$PRIMARY_ROOT" log --oneline "${base_ref}..${branch}"
+        echo ""
+        echo "Diff stat (${base_ref}...${branch}):"
+        git -C "$PRIMARY_ROOT" diff --stat "${base_ref}...${branch}"
+    fi
+}
+
+verify_merge_preflight() {
+    local slug="$1"
+    local base_ref="$2"
+    local branch="wt/${slug}"
+
+    require_base_commit "$base_ref"
+
+    local primary_branch
+    primary_branch="$(git -C "$PRIMARY_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$primary_branch" != "$base_ref" ]]; then
+        die "Primary checkout must be on '$base_ref' (currently '${primary_branch:-DETACHED}')."
+    fi
+
+    if is_dir_dirty "$PRIMARY_ROOT"; then
+        die "Primary checkout '$PRIMARY_ROOT' has uncommitted changes. Commit or stash before merging."
+    fi
+
+    if ! branch_exists "$branch"; then
+        die "Local branch '$branch' does not exist."
+    fi
+
+    if branch_has_upstream "$branch"; then
+        die "Temporary branch '$branch' has an upstream tracking configuration. Refusing to merge non-local temp branch."
+    fi
+
+    local wt_path
+    wt_path="$(find_worktree_for_branch "$branch" || true)"
+    if [[ -z "$wt_path" || ! -d "$wt_path" ]]; then
+        die "No active worktree registered for '$branch'."
+    fi
+    if [[ "$wt_path" == "$PRIMARY_ROOT" ]]; then
+        die "Refusing to operate on '$branch' checked out in primary root."
+    fi
+
+    if is_dir_dirty "$wt_path"; then
+        echo "Uncommitted changes inside worktree '$wt_path':" >&2
+        git -C "$wt_path" status --short >&2
+        die "Worktree '$wt_path' must be clean before merging."
+    fi
+
+    local ahead behind
+    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
+    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+    if ((ahead == 0)); then
+        die "Branch '$branch' has 0 commits ahead of '$base_ref'. Nothing to merge."
+    fi
+
+    PREFLIGHT_WT_PATH="$wt_path"
+    PREFLIGHT_AHEAD="$ahead"
+    PREFLIGHT_BEHIND="$behind"
+}
+
+cmd_preflight_merge() {
+    if (($# < 1)); then
+        die "Missing <slug>. Usage: scripts/wt.sh preflight-merge <slug> [--base <ref>]"
+    fi
+    local raw_slug="$1"
+    shift
+    local base_ref="$DEFAULT_BASE_REF"
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            *)
+                die "Unknown option for preflight-merge: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local slug
+    slug="$(normalize_slug "$raw_slug")"
+    verify_merge_preflight "$slug" "$base_ref"
+
+    cat <<EOF
+slug=${slug}
+branch=wt/${slug}
+base_ref=${base_ref}
+worktree=${PREFLIGHT_WT_PATH}
+ahead=${PREFLIGHT_AHEAD}
+behind=${PREFLIGHT_BEHIND}
+EOF
+}
+
+cmd_merge_squash() {
+    if (($# < 1)); then
+        die "Missing <slug>. Usage: scripts/wt.sh merge-squash <slug> [--base <ref>]"
+    fi
+    local raw_slug="$1"
+    shift
+    local base_ref="$DEFAULT_BASE_REF"
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            *)
+                die "Unknown option for merge-squash: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local slug branch
+    slug="$(normalize_slug "$raw_slug")"
+    branch="wt/${slug}"
+    verify_merge_preflight "$slug" "$base_ref"
+
+    local merge_out
+    if ! merge_out="$(git -C "$PRIMARY_ROOT" merge --squash "$branch" 2>&1)"; then
+        local conflicts
+        conflicts="$(git -C "$PRIMARY_ROOT" diff --name-only --diff-filter=U || true)"
+        git -C "$PRIMARY_ROOT" reset --merge >/dev/null 2>&1 || git -C "$PRIMARY_ROOT" reset --hard HEAD >/dev/null 2>&1
+        git -C "$PRIMARY_ROOT" clean -fd >/dev/null 2>&1
+        echo "Squash merge of '$branch' into '$base_ref' conflicted; restored '$base_ref' cleanly." >&2
+        if [[ -n "$conflicts" ]]; then
+            echo "Conflicting files:" >&2
+            printf '%s\n' "$conflicts" >&2
+        else
+            printf '%s\n' "$merge_out" >&2
+        fi
+        echo "Resolve conflicts inside '$PREFLIGHT_WT_PATH' via: git -C \"$PREFLIGHT_WT_PATH\" rebase \"$base_ref\"" >&2
+        exit 1
+    fi
+
+    if git -C "$PRIMARY_ROOT" diff --cached --quiet; then
+        echo "Notice: squashed diff for '$branch' is empty; no file changes staged on '$base_ref'."
+        return 0
+    fi
+
+    echo "Squash-merged '$branch' into '$base_ref' (staged, uncommitted)."
+    git -C "$PRIMARY_ROOT" diff --cached --stat
+}
+
+cmd_rollback_main() {
+    local base_ref="$DEFAULT_BASE_REF"
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            *)
+                die "Unknown option for rollback-main: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local primary_branch
+    primary_branch="$(git -C "$PRIMARY_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$primary_branch" != "$base_ref" ]]; then
+        die "Primary checkout must be on '$base_ref' before rollback (currently '${primary_branch:-DETACHED}')."
+    fi
+
+    git -C "$PRIMARY_ROOT" reset --hard HEAD >/dev/null
+    git -C "$PRIMARY_ROOT" clean -fd >/dev/null
+    local head_sha
+    head_sha="$(git -C "$PRIMARY_ROOT" rev-parse --short HEAD | tr -d '\r')"
+    echo "Rolled back '$base_ref' to clean HEAD (${head_sha})."
+}
+
+cmd_cleanup() {
+    if (($# < 1)); then
+        die "Missing <slug>. Usage: scripts/wt.sh cleanup <slug> [--base <ref>]"
+    fi
+    local raw_slug="$1"
+    shift
+    local base_ref="$DEFAULT_BASE_REF"
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            *)
+                die "Unknown option for cleanup: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local slug branch wt_path
+    slug="$(normalize_slug "$raw_slug")"
+    branch="wt/${slug}"
+
+    local primary_branch
+    primary_branch="$(git -C "$PRIMARY_ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$primary_branch" != "$base_ref" ]]; then
+        die "Primary checkout must be on '$base_ref' for cleanup (currently '${primary_branch:-DETACHED}')."
+    fi
+    if is_dir_dirty "$PRIMARY_ROOT"; then
+        die "Primary checkout '$PRIMARY_ROOT' is dirty. Commit or roll back before cleaning up '$branch'."
+    fi
+
+    branch_exists "$branch" || die "Local branch '$branch' does not exist."
+    wt_path="$(find_worktree_for_branch "$branch" || true)"
+    if [[ -n "$wt_path" ]]; then
+        if [[ "$wt_path" == "$PRIMARY_ROOT" ]]; then
+            die "Refusing to remove primary checkout root."
+        fi
+        if [[ -d "$wt_path" ]]; then
+            if is_dir_dirty "$wt_path"; then
+                die "Worktree '$wt_path' has uncommitted files. Use 'discard --force' if intentional."
+            fi
+            git -C "$PRIMARY_ROOT" worktree remove "$wt_path"
+        fi
+    fi
+
+    git -C "$PRIMARY_ROOT" worktree prune
+    git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
+    echo "Removed worktree and deleted local branch '$branch' (preserved cache '$CARGO_CACHE_DIR')."
+}
+
+cmd_discard() {
+    if (($# < 1)); then
+        die "Missing <slug>. Usage: scripts/wt.sh discard <slug> [--force]"
+    fi
+    local raw_slug="$1"
+    shift
+    local force=false
+    while (($# > 0)); do
+        case "$1" in
+            --force)
+                force=true
+                ;;
+            *)
+                die "Unknown option for discard: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local slug branch wt_path has_branch=false
+    slug="$(normalize_slug "$raw_slug")"
+    branch="wt/${slug}"
+    if branch_exists "$branch"; then
+        has_branch=true
+    fi
+    wt_path="$(find_worktree_for_branch "$branch" || true)"
+
+    if [[ "$has_branch" == "false" && -z "$wt_path" ]]; then
+        die "No local branch or worktree found for '$branch'."
+    fi
+
+    if [[ -n "$wt_path" ]]; then
+        if [[ "$wt_path" == "$PRIMARY_ROOT" ]]; then
+            die "Refusing to discard primary checkout root."
+        fi
+        if [[ -d "$wt_path" ]]; then
+            if is_dir_dirty "$wt_path" && [[ "$force" != "true" ]]; then
+                echo "Worktree '$wt_path' has uncommitted changes:" >&2
+                git -C "$wt_path" status --short >&2
+                die "Re-run with --force to discard uncommitted changes in '$wt_path'."
+            fi
+            git -C "$PRIMARY_ROOT" worktree remove --force "$wt_path"
+        fi
+    fi
+
+    git -C "$PRIMARY_ROOT" worktree prune
+    if [[ "$has_branch" == "true" ]]; then
+        git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
+    fi
+    echo "Discarded local worktree and branch '$branch'."
+}
+
+main() {
+    if (($# == 0)); then
+        print_usage >&2
+        exit 2
+    fi
+
+    local command="$1"
+    shift
+
+    case "$command" in
+        -h|--help|help)
+            print_usage
+            exit 0
+            ;;
+        create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard)
+            init_repo_context
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            print_usage >&2
+            exit 2
+            ;;
+    esac
+
+    case "$command" in
+        create)          cmd_create "$@" ;;
+        list)            cmd_list "$@" ;;
+        status)          cmd_status "$@" ;;
+        preflight-merge) cmd_preflight_merge "$@" ;;
+        merge-squash)    cmd_merge_squash "$@" ;;
+        rollback-main)   cmd_rollback_main "$@" ;;
+        cleanup)         cmd_cleanup "$@" ;;
+        discard)         cmd_discard "$@" ;;
+    esac
+}
+
+main "$@"

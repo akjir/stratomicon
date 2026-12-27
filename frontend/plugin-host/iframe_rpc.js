@@ -697,7 +697,7 @@ function isReadableExternalConfigScope(scope, pluginId) {
         if (typeof pluginId !== "string" || pluginId.length === 0) {
             return false;
         }
-        return scope.name === pluginId || scope.name.startsWith(`${pluginId}_`);
+        return scope.name === pluginId || scope.name.startsWith(`${pluginId}::`);
     }
     if (scope.kind === "module" || scope.kind === "section") {
         return PUBLIC_EXTERNAL_CONFIG_MODULES.has(scope.name);

@@ -373,7 +373,7 @@ impl PluginRegistry {
         })
     }
 
-    /// Returns the declared [`ConfigTierPolicy`] for `<plugin_id>_<section>`, defaulting to `Portable` (`STRAT-PLUGIN-015`).
+    /// Returns the declared [`ConfigTierPolicy`] for `<plugin_id>::<section>`, defaulting to `Portable` (`STRAT-PLUGIN-015`).
     #[must_use]
     pub fn plugin_config_tier_policy(&self, plugin_id: &str, section: &str) -> ConfigTierPolicy {
         let Some(entry) = self.plugins.get(plugin_id) else {

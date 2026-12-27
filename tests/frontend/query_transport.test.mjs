@@ -17,7 +17,7 @@ const SAMPLE_ENTITY_RESULT = {
     items: [
         {
             blockCount: 2,
-            directive: "acme_task",
+            directive: "acme::task",
             fields: [{ arguments: [{ kind: "bare", value: "open" }], name: "status" }],
             hasMissingRequiredFields: false,
             hasValidationErrors: false,
@@ -49,8 +49,8 @@ const SAMPLE_BLOCK_RESULT = {
         {
             blockId: "u1",
             blockPath: "u1",
-            directive: "acme_update",
-            entityDirective: "acme_task",
+            directive: "acme::update",
+            entityDirective: "acme::task",
             entityId: "4tSkAlP001",
             entityTitlePlain: "DeployApi",
             fields: [{ arguments: [{ kind: "quoted", value: "Ready" }], name: "summary" }],
@@ -101,7 +101,7 @@ test("HTTP and Tauri transports execute and normalize queryVault identically", a
     });
 
     const entityQuery = {
-        filter: { directive: "acme_task", kind: "entity_type" },
+        filter: { directive: "acme::task", kind: "entity_type" },
         pagination: { limit: 1 },
         target: "entities",
     };

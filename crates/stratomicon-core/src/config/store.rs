@@ -931,7 +931,7 @@ mod tests {
         assert!(migrated.raw_nom.contains(
             "handler pdf {\n            action plugin\n            plugin_id pdf\n        }\n"
         ));
-        assert!(migrated.raw_nom.contains("pdf_config "));
+        assert!(migrated.raw_nom.contains("pdf::config "));
         assert!(migrated.raw_nom.contains("default_zoom 135\n"));
 
         let (active_id, vaults) = store.stored().read_vault_entries();
@@ -1610,12 +1610,12 @@ mod tests {
         let config_path = temp_dir.join(CONFIG_FILE_NAME);
 
         let mut raw = String::from(
-            "NOM 1.0.0\n\nconfig 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n    config_spec 0.8.0\n    tier device\n\n    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "NOM 1.0.0\n\nconfig 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n    config_spec 0.8.0\n    tier device\n\n    sample::config 3xN9rT 2026-12-06T12:00:00Z {\n",
         );
         for index in 0..80 {
             let _ = writeln!(raw, "        k_{index:03} {index}");
         }
-        raw.push_str("    }\n\n    sample_config 8pQr2m 2026-12-06T12:05:00Z {\n");
+        raw.push_str("    }\n\n    sample::config 8pQr2m 2026-12-06T12:05:00Z {\n");
         for index in 80..160 {
             let _ = writeln!(raw, "        k_{index:03} {index}");
         }
@@ -1917,7 +1917,7 @@ mod tests {
             "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
             "    config_spec 0.8.0\n",
             "    tier device\n\n",
-            "    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "    sample::config 3xN9rT 2026-12-06T12:00:00Z {\n",
         ));
         for index in 0..25 {
             let _ = writeln!(plugin_raw, "        item \"{index:02}\"");
@@ -1965,7 +1965,7 @@ mod tests {
             let suffix = char::from(b'a' + u8::try_from(index).expect("small index"));
             let _ = write!(
                 raw,
-                "    sample_{suffix} b0000{index} 2026-12-06T12:00:00Z {{\n        k 1\n    }}\n\n"
+                "    sample::{suffix} b0000{index} 2026-12-06T12:00:00Z {{\n        k 1\n    }}\n\n"
             );
         }
         raw.push_str("}\n");
@@ -1982,7 +1982,7 @@ mod tests {
                 store.set_option(&scope, "flag", ConfigValue::Bool(true)),
                 Err(CoreError::ConfigMaxScopesExceeded { max_scopes: 8 })
             ),
-            "creating a 9th sample_* block must be rejected before persisting"
+            "creating a 9th sample::* block must be rejected before persisting"
         );
 
         let mut reloaded = ConfigStore::new();

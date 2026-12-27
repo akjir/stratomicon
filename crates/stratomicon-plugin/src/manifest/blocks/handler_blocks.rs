@@ -6,7 +6,8 @@
 use std::collections::HashSet;
 
 use stratomicon_library::{
-    is_valid_lowercase_identifier, ArgumentToken, BlockMember, BlockNode, FieldNode,
+    is_valid_lowercase_directive, is_valid_lowercase_identifier, ArgumentToken, BlockMember,
+    BlockNode, FieldNode,
 };
 
 use crate::error::PluginError;
@@ -329,7 +330,7 @@ fn parse_extensions_field(field: &FieldNode) -> Result<Vec<String>, PluginError>
 fn parse_handler_directive_argument(field: &FieldNode) -> Result<String, PluginError> {
     let line = field.location().line;
     let raw = args::single_bare_argument(field)?;
-    if validate::is_reserved_handler_directive(raw) || !is_valid_lowercase_identifier(raw) {
+    if validate::is_reserved_handler_directive(raw) || !is_valid_lowercase_directive(raw) {
         return Err(PluginError::ManifestInvalidValue { line });
     }
     Ok(raw.to_owned())
@@ -378,7 +379,7 @@ fn validate_applies_to_token<'a>(
         *saw_explicit = true;
         if *saw_wildcard
             || validate::is_reserved_handler_directive(raw)
-            || !is_valid_lowercase_identifier(raw)
+            || !is_valid_lowercase_directive(raw)
         {
             return Err(PluginError::ManifestInvalidValue { line });
         }

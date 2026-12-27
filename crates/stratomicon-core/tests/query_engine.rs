@@ -53,7 +53,7 @@ ruleset 9aCmErUl01 2026-12-01T00:00:00Z {
     namespace acme
 
     entity_rule ent-task 2026-12-01T00:00:00Z {
-        directive acme_task
+        directive acme::task
         blocks open
 
         field status {
@@ -124,7 +124,7 @@ ruleset 9aCmErUl01 2026-12-01T00:00:00Z {
     }
 
     entity_rule ent-contract 2026-12-01T00:00:00Z {
-        directive acme_contract
+        directive acme::contract
         blocks open
 
         field customer {
@@ -153,8 +153,8 @@ ruleset 9aCmErUl01 2026-12-01T00:00:00Z {
     }
 
     block_rule blk-update 2026-12-01T00:00:00Z {
-        directive acme_update
-        applies_to acme_task
+        directive acme::update
+        applies_to acme::task
 
         field severity {
             name severity
@@ -274,7 +274,7 @@ document 4dOcOrP003 2026-12-02T09:00:00Z {
             "tasks/DeployApi.nom",
             r#"NOM 1.0.0
 
-acme_task 4tSkAlP001 2026-12-14T11:00:00Z {
+acme::task 4tSkAlP001 2026-12-14T11:00:00Z {
     status open
     assignee "Alice"
     priority 10
@@ -285,7 +285,7 @@ acme_task 4tSkAlP001 2026-12-14T11:00:00Z {
     tags "backend"
     tags "urgent"
 
-    acme_update u1 2026-12-16T09:00:00Z {
+    acme::update u1 2026-12-16T09:00:00Z {
         severity 3
         summary "API deployment checklist ready."
     }
@@ -297,7 +297,7 @@ acme_task 4tSkAlP001 2026-12-14T11:00:00Z {
             "tasks/FixLogin.nom",
             r#"NOM 1.0.0
 
-acme_task 4tSkBeT002 2026-12-15T12:00:00Z {
+acme::task 4tSkBeT002 2026-12-15T12:00:00Z {
     status open
     assignee "alice"
     priority 2
@@ -307,7 +307,7 @@ acme_task 4tSkBeT002 2026-12-15T12:00:00Z {
     project 4dOcHuB001
     tags "security"
 
-    acme_update u2 2026-12-19T17:45:00Z {
+    acme::update u2 2026-12-19T17:45:00Z {
         severity 5
         summary "Login token race reproduced."
     }
@@ -319,7 +319,7 @@ acme_task 4tSkBeT002 2026-12-15T12:00:00Z {
             "tasks/ClosedTask.nom",
             r#"NOM 1.0.0
 
-acme_task 4tSkGaM003 2026-12-03T12:00:00Z {
+acme::task 4tSkGaM003 2026-12-03T12:00:00Z {
     status done
     assignee "alice"
     priority 1
@@ -333,7 +333,7 @@ acme_task 4tSkGaM003 2026-12-03T12:00:00Z {
             "tasks/BobTask.nom",
             r#"NOM 1.0.0
 
-acme_task 4tSkDeL004 2026-12-11T12:00:00Z {
+acme::task 4tSkDeL004 2026-12-11T12:00:00Z {
     status in_progress
     assignee "bob"
     priority 5
@@ -348,7 +348,7 @@ acme_task 4tSkDeL004 2026-12-11T12:00:00Z {
             "tasks/BrokenTask.nom",
             r"NOM 1.0.0
 
-acme_task 4tSkBrK005 2026-12-13T12:00:00Z {
+acme::task 4tSkBrK005 2026-12-13T12:00:00Z {
     status invalid_state
 }
 ",
@@ -360,7 +360,7 @@ acme_task 4tSkBrK005 2026-12-13T12:00:00Z {
             "contracts/Northwind.nom",
             r#"NOM 1.0.0
 
-acme_contract 4cNtNrT001 2026-12-01T00:00:00Z {
+acme::contract 4cNtNrT001 2026-12-01T00:00:00Z {
     customer "Northwind GmbH"
     expires_on 2026-06-15
     annual_value 12500.5
@@ -372,7 +372,7 @@ acme_contract 4cNtNrT001 2026-12-01T00:00:00Z {
             "contracts/Contoso.nom",
             r#"NOM 1.0.0
 
-acme_contract 4cNtCnT002 2026-12-01T00:00:00Z {
+acme::contract 4cNtCnT002 2026-12-01T00:00:00Z {
     customer "Contoso AG"
     expires_on 2026-09-30
     annual_value 48000.0
@@ -384,7 +384,7 @@ acme_contract 4cNtCnT002 2026-12-01T00:00:00Z {
             "contracts/Fabrikam.nom",
             r#"NOM 1.0.0
 
-acme_contract 4cNtFbK003 2026-12-01T00:00:00Z {
+acme::contract 4cNtFbK003 2026-12-01T00:00:00Z {
     customer "Fabrikam Ltd"
     expires_on 2027-01-15
     annual_value 9500.0
@@ -443,7 +443,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
         let all_contracts = core
             .query_vault(&VaultQuery {
                 filter: Some(QueryFilter::EntityType {
-                    directive: "acme_contract".to_owned(),
+                    directive: "acme::contract".to_owned(),
                 }),
                 sort: vec![QuerySort {
                     block_directive: None,
@@ -467,7 +467,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::EntityType {
-                            directive: "acme_task".to_owned(),
+                            directive: "acme::task".to_owned(),
                         },
                         QueryFilter::Field {
                             arg_index: None,
@@ -546,7 +546,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::EntityType {
-                            directive: "acme_contract".to_owned(),
+                            directive: "acme::contract".to_owned(),
                         },
                         QueryFilter::Field {
                             arg_index: None,
@@ -649,13 +649,13 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
             vec!["4tSkBeT002:u2", "4tSkAlP001:u1", "4dOcRef002:b2"]
         );
 
-        // Block-level numeric field filter on `acme_update` blocks (`severity >= 4`).
+        // Block-level numeric field filter on `acme::update` blocks (`severity >= 4`).
         let high_sev_blocks = core
             .query_vault(&VaultQuery {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::BlockType {
-                            directive: "acme_update".to_owned(),
+                            directive: "acme::update".to_owned(),
                         },
                         QueryFilter::Field {
                             arg_index: None,
@@ -698,7 +698,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::EntityType {
-                            directive: "acme_task".to_owned(),
+                            directive: "acme::task".to_owned(),
                         },
                         QueryFilter::HasValidationErrors { value: false },
                     ],
@@ -739,7 +739,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::EntityType {
-                            directive: "acme_task".to_owned(),
+                            directive: "acme::task".to_owned(),
                         },
                         QueryFilter::Not {
                             filter: Box::new(QueryFilter::Field {
@@ -834,14 +834,14 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
                 let content = format!(
                     concat!(
                         "NOM 1.0.0\n\n",
-                        "acme_task {entity_id} 2026-12-10T00:00:00Z {{\n",
+                        "acme::task {entity_id} 2026-12-10T00:00:00Z {{\n",
                         "    status open\n",
                         "    assignee \"team\"\n",
                         "    priority {priority}\n",
-                        "    acme_update blkA 2026-12-10T00:00:00Z {{\n",
+                        "    acme::update blkA 2026-12-10T00:00:00Z {{\n",
                         "        summary \"First block {idx}\"\n",
                         "    }}\n",
-                        "    acme_update blkB 2026-12-11T00:00:00Z {{\n",
+                        "    acme::update blkB 2026-12-11T00:00:00Z {{\n",
                         "        summary \"Second block {idx}\"\n",
                         "    }}\n",
                         "}}\n"
@@ -862,7 +862,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
             let page = core
                 .query_vault(&VaultQuery {
                     filter: Some(QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     }),
                     pagination: QueryPagination {
                         cursor: cursor.clone(),
@@ -901,7 +901,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
         let full = core
             .query_vault(&VaultQuery {
                 filter: Some(QueryFilter::EntityType {
-                    directive: "acme_task".to_owned(),
+                    directive: "acme::task".to_owned(),
                 }),
                 pagination: QueryPagination {
                     cursor: None,
@@ -1008,7 +1008,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
             },
             VaultQuery {
                 filter: Some(QueryFilter::EntityType {
-                    directive: "acme_task; DROP TABLE entities".to_owned(),
+                    directive: "acme::task; DROP TABLE entities".to_owned(),
                 }),
                 ..VaultQuery::default()
             },
@@ -1187,7 +1187,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::EntityType {
-                            directive: "acme_task".to_owned(),
+                            directive: "acme::task".to_owned(),
                         },
                         QueryFilter::Field {
                             arg_index: None,
@@ -1218,7 +1218,7 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
         // 1. Parallel CoreReadHandle queries across 6 threads return identical results.
         let query = VaultQuery {
             filter: Some(QueryFilter::EntityType {
-                directive: "acme_task".to_owned(),
+                directive: "acme::task".to_owned(),
             }),
             sort: vec![QuerySort {
                 block_directive: None,
@@ -1664,7 +1664,7 @@ ruleset 9wDgRuL001 2026-12-01T00:00:00Z {
     namespace widget
 
     entity_rule ent-widget 2026-12-01T00:00:00Z {
-        directive widget_item
+        directive widget::item
         blocks open
         field meta {
             name meta
@@ -1694,17 +1694,17 @@ ruleset 9wDgRuL001 2026-12-01T00:00:00Z {
         write_file(
             &vault_dir,
             "widgets/Small.nom",
-            "NOM 1.0.0\n\nwidget_item 4wDgSmL001 2026-12-20T00:00:00Z {\n    meta 2\n}\n",
+            "NOM 1.0.0\n\nwidget::item 4wDgSmL001 2026-12-20T00:00:00Z {\n    meta 2\n}\n",
         );
         write_file(
             &vault_dir,
             "widgets/Large.nom",
-            "NOM 1.0.0\n\nwidget_item 4wDgLrG002 2026-12-20T00:00:00Z {\n    meta 10\n}\n",
+            "NOM 1.0.0\n\nwidget::item 4wDgLrG002 2026-12-20T00:00:00Z {\n    meta 10\n}\n",
         );
         write_file(
             &vault_dir,
             "widgets/Flagged.nom",
-            "NOM 1.0.0\n\nwidget_item 4wDgFlG003 2026-12-20T00:00:00Z {\n    meta true\n}\n",
+            "NOM 1.0.0\n\nwidget::item 4wDgFlG003 2026-12-20T00:00:00Z {\n    meta true\n}\n",
         );
 
         let mut core = common::core_with_app_plugins();
@@ -1724,7 +1724,7 @@ ruleset 9wDgRuL001 2026-12-01T00:00:00Z {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::EntityType {
-                            directive: "widget_item".to_owned(),
+                            directive: "widget::item".to_owned(),
                         },
                         QueryFilter::Field {
                             arg_index: None,
@@ -1747,7 +1747,7 @@ ruleset 9wDgRuL001 2026-12-01T00:00:00Z {
                 filter: Some(QueryFilter::And {
                     filters: vec![
                         QueryFilter::EntityType {
-                            directive: "widget_item".to_owned(),
+                            directive: "widget::item".to_owned(),
                         },
                         QueryFilter::Field {
                             arg_index: None,
@@ -1768,7 +1768,7 @@ ruleset 9wDgRuL001 2026-12-01T00:00:00Z {
         let sorted = core
             .query_vault(&VaultQuery {
                 filter: Some(QueryFilter::EntityType {
-                    directive: "widget_item".to_owned(),
+                    directive: "widget::item".to_owned(),
                 }),
                 sort: vec![QuerySort {
                     block_directive: None,
@@ -1809,7 +1809,7 @@ view 7vIwPrJ001 2026-12-23T00:00:00Z {
 
     source src001 2026-12-23T00:00:00Z {
         target entities
-        entity_type acme_task
+        entity_type acme::task
 
         filter flt001 {
             field project
@@ -1832,7 +1832,7 @@ view 7vIwPrJ001 2026-12-23T00:00:00Z {
                 "tasks/UpperProject.nom",
                 r#"NOM 1.0.0
 
-acme_task 4tSkUpP001 2026-12-20T00:00:00Z {
+acme::task 4tSkUpP001 2026-12-20T00:00:00Z {
     status open
     assignee "alice"
     project 000000000A
@@ -1844,7 +1844,7 @@ acme_task 4tSkUpP001 2026-12-20T00:00:00Z {
                 "tasks/LowerProject.nom",
                 r#"NOM 1.0.0
 
-acme_task 4tSkLoW002 2026-12-20T00:00:00Z {
+acme::task 4tSkLoW002 2026-12-20T00:00:00Z {
     status open
     assignee "alice"
     project 000000000a
@@ -2118,12 +2118,12 @@ document 4mXdBlK002 2026-12-20T00:00:00Z {
 document 4dOcMtr001 2026-12-20T00:00:00Z {
     doc_spec 0.1.0
 
-    acme_metric m1 2026-12-20T00:00:00Z {
+    acme::metric m1 2026-12-20T00:00:00Z {
         score 2
         enabled true
     }
 
-    acme_metric m2 2026-12-20T00:00:00Z {
+    acme::metric m2 2026-12-20T00:00:00Z {
         score 10
         enabled false
     }
@@ -2234,7 +2234,7 @@ custom_note 4cStTmP002 2026-12-20T00:00:00Z {
 
         let _ = fs::remove_dir_all(vault_dir);
 
-        // 4. With plugin ruleset declaring `acme_task.priority: int`, un-narrowed Entities queries
+        // 4. With plugin ruleset declaring `acme::task.priority: int`, un-narrowed Entities queries
         //    must still match string `priority` fields on open `document` entities without error or drop.
         let (acme_vault_dir, acme_core) =
             open_acme_vault("unnarrowed-entity-priority", |directory| {
@@ -2458,7 +2458,7 @@ ruleset 9aDrRuL001 2026-12-01T00:00:00Z {
     namespace addr
 
     entity_rule ent-bookmark 2026-12-01T00:00:00Z {
-        directive addr_bookmark
+        directive addr::bookmark
         blocks open
         field anchor {
             name anchor
@@ -2495,12 +2495,12 @@ ruleset 9aDrRuL001 2026-12-01T00:00:00Z {
         write_file(
             &vault_dir,
             "bookmarks/UpperAnchor.nom",
-            "NOM 1.0.0\n\naddr_bookmark 4bMkUpP003 2026-12-20T00:00:00Z {\n    anchor 000000000A:b1\n}\n",
+            "NOM 1.0.0\n\naddr::bookmark 4bMkUpP003 2026-12-20T00:00:00Z {\n    anchor 000000000A:b1\n}\n",
         );
         write_file(
             &vault_dir,
             "bookmarks/LowerAnchor.nom",
-            "NOM 1.0.0\n\naddr_bookmark 4bMkLoW004 2026-12-20T00:00:00Z {\n    anchor 000000000a:b1\n}\n",
+            "NOM 1.0.0\n\naddr::bookmark 4bMkLoW004 2026-12-20T00:00:00Z {\n    anchor 000000000a:b1\n}\n",
         );
 
         let mut core = common::core_with_app_plugins();
@@ -2546,7 +2546,7 @@ ruleset 9aDrRuL001 2026-12-01T00:00:00Z {
                     filter: Some(QueryFilter::And {
                         filters: vec![
                             QueryFilter::EntityType {
-                                directive: "addr_bookmark".to_owned(),
+                                directive: "addr::bookmark".to_owned(),
                             },
                             QueryFilter::Field {
                                 arg_index: None,
@@ -2561,11 +2561,11 @@ ruleset 9aDrRuL001 2026-12-01T00:00:00Z {
                     }),
                     ..VaultQuery::default()
                 })
-                .expect("query addr_bookmark.anchor contains");
+                .expect("query addr::bookmark.anchor contains");
             assert_eq!(
                 entity_ids(&bookmark_result),
                 vec!["4bMkUpP003"],
-                "addr_bookmark.anchor Contains must not collide across Base62 case (case_sensitive={case_sensitive:?})"
+                "addr::bookmark.anchor Contains must not collide across Base62 case (case_sensitive={case_sensitive:?})"
             );
         }
 

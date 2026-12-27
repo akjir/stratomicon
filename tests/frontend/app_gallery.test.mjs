@@ -3,7 +3,7 @@
 
 /**
  * Comprehensive unit and integration tests for Stratomicon's optional Core `app-gallery` (`0.1.0`):
- * - Pure model helpers (filtering, sorting, unique import paths, base64 codecs, `app-images_image`
+ * - Pure model helpers (filtering, sorting, unique import paths, base64 codecs, `app-images::image`
  *   `.nom` snippet builder, filename sanitization, and gallery preference normalization)
  * - Single-window `app-gallery:gallery` registration (`windowMode: "single"`, Ribbon `placement: "top"`,
  *   `icon: "gallery"`) with zero internal lightbox
@@ -345,7 +345,7 @@ function createFakeGalleryShellHarness(initialFiles) {
     };
 }
 
-test("gallery_model hardens filename sanitization, strict Base64, chunked encoding, and app-images_image .nom snippets", () => {
+test("gallery_model hardens filename sanitization, strict Base64, chunked encoding, and app-images::image .nom snippets", () => {
     for (let i = 0; i < 4; i += 1) {
         assert.equal(normalizeImportFolder("bad:folder"), "assets/images");
         assert.equal(normalizeImportFolder("media/screenshots"), "media/screenshots");
@@ -483,7 +483,7 @@ test("app-gallery registers single-window workspace, routes opens via shell.open
         detailsDrawer.querySelector('[data-action="copy-nom-block"]').click();
         await flushMicrotasks();
         assert.equal(harness.copiedTexts[0], "assets/hero.png");
-        assert.ok(harness.copiedTexts[1].startsWith("app-images_image "));
+        assert.ok(harness.copiedTexts[1].startsWith("app-images::image "));
         assert.ok(harness.copiedTexts[1].includes('src "assets/hero.png"'));
 
         detailsDrawer.querySelector('[data-action="duplicate-image"]').click();

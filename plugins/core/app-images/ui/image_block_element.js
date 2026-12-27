@@ -3,7 +3,7 @@
 
 /**
  * `<stratomicon-image-block>` `.nom` `block_handler` Web Component for optional Core `app-images`
- * (`app-images_image`).
+ * (`app-images::image`).
  * Renders a Canonical Framed Block Card in Display/Edit resting mode and an inline editor
  * with searchable existing-vault image picker, default-omitting canonical AST updates, and
  * lossless `NOM-EXT-001` unknown-field preservation. Image file import lives in `app-gallery`.
@@ -51,7 +51,7 @@ let activeShellHandle = null;
  */
 
 /**
- * Registers the active Shell API so resting `app-images_image` blocks route `Open` via Shell file handling.
+ * Registers the active Shell API so resting `app-images::image` blocks route `Open` via Shell file handling.
  * @param {Readonly<ShellPluginApi> | null} shellApi Active Shell API or `null` on teardown.
  */
 export function setBlockActiveShellHandle(shellApi) {
@@ -822,7 +822,7 @@ function normalizeEnum(rawValue, allowedValues, fallback) {
 }
 
 /**
- * Extracts and normalizes all six typed `app-images_image` block fields once for editor or resting views.
+ * Extracts and normalizes all six typed `app-images::image` block fields once for editor or resting views.
  * @param {NomBlock} block Block AST node.
  */
 function readImageBlockFields(block) {

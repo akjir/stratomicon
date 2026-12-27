@@ -65,7 +65,7 @@ view 7vIwTab001 2026-12-23T00:00:00Z {
 
     source src001 2026-12-23T00:00:00Z {
         target entities
-        entity_type acme_task
+        entity_type acme::task
         path_prefix "tasks"
 
         filter flt001 {
@@ -143,7 +143,7 @@ view 7vIwTab001 2026-12-23T00:00:00Z {
         kind create_entity
         label "New task"
         template "templates/Task Template.nom"
-        entity_type acme_task
+        entity_type acme::task
         target_folder "tasks"
     }
 
@@ -166,7 +166,7 @@ view 7vIwLst001 2026-12-23T00:00:00Z {
     order 30
 
     source src001 2026-12-23T00:00:00Z {
-        entity_type acme_task
+        entity_type acme::task
 
         sort srt001 {
             by modified
@@ -206,7 +206,7 @@ view 7vIwBrd001 2026-12-23T00:00:00Z {
     group_order todo in_progress "Waiting review" done
 
     source src001 2026-12-23T00:00:00Z {
-        entity_type acme_task
+        entity_type acme::task
 
         filter flt001 {
             field archived
@@ -344,7 +344,7 @@ ruleset 7rLsTsk001 2026-12-23T00:00:00Z {
         assert_eq!(table.page_size, 25);
         assert_eq!(table.order, 20);
         assert_eq!(table.source.target, DeclarativeViewTarget::Entities);
-        assert_eq!(table.source.entity_type.as_deref(), Some("acme_task"));
+        assert_eq!(table.source.entity_type.as_deref(), Some("acme::task"));
         assert_eq!(table.source.path_prefix.as_deref(), Some("tasks"));
         assert_eq!(table.source.filters.len(), 2);
         assert_eq!(table.source.filters[0].op, DeclarativeFilterOp::Eq);

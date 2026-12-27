@@ -138,10 +138,10 @@ export function describeUnsupportedNode(kind, directive, inactiveHandler) {
         };
     }
 
-    const underscoreIndex = directive.indexOf("_");
+    const separatorIndex = directive.indexOf("::");
     const fallbackBadge = kind === "entity" ? "Unsupported entity" : "Unsupported block";
-    if (underscoreIndex > 0) {
-        const prefix = directive.slice(0, underscoreIndex);
+    if (separatorIndex > 0) {
+        const prefix = directive.slice(0, separatorIndex);
         return {
             badge: fallbackBadge,
             message: `No active plugin handles "${directive}" (plugin prefix "${prefix}"). Edit in Raw .nom mode. Raw fields are preserved below.`,

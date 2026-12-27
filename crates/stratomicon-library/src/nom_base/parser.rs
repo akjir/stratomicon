@@ -812,6 +812,22 @@ mod tests {
                 NomBaseErrorCode::InvalidDirectiveName,
             ),
             (
+                "NOM 1.0.0\nns:bad 8jKaCdOkD2 2026-12-05T12:00:00Z {\n}\n",
+                NomBaseErrorCode::InvalidDirectiveName,
+            ),
+            (
+                "NOM 1.0.0\nns:: 8jKaCdOkD2 2026-12-05T12:00:00Z {\n}\n",
+                NomBaseErrorCode::InvalidDirectiveName,
+            ),
+            (
+                "NOM 1.0.0\n::bad 8jKaCdOkD2 2026-12-05T12:00:00Z {\n}\n",
+                NomBaseErrorCode::InvalidDirectiveName,
+            ),
+            (
+                "NOM 1.0.0\na::b::c 8jKaCdOkD2 2026-12-05T12:00:00Z {\n}\n",
+                NomBaseErrorCode::InvalidDirectiveName,
+            ),
+            (
                 "NOM 1.0.0\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z{\n}\n",
                 NomBaseErrorCode::InvalidBlockHeader,
             ),
@@ -890,6 +906,32 @@ mod tests {
 
     #[test]
     fn records_one_based_source_spans_without_affecting_structural_equality() {
+        let source = concat!(
+            "NOM 1.0.0\n",
+            "\n",
+            "task-tracker::task 8jKaCdOkD2 2026-12-05T12:10:00Z {\n",
+            "    acme::meta \"alpha\" beta\n",
+            "\n",
+            "    app-images::image intro 2026-12-05T11:30:00Z {\n",
+            "        src \"images/pic.png\"\n",
+            "        sub_block item {\n",
+            "            flag true\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let parsed_qualified = parse_nom_base_str(source).expect("qualified :: directives parse");
+        assert_eq!(parsed_qualified.entity.directive, "task-tracker::task");
+        assert_eq!(parsed_qualified.entity.fields[0].name, "acme::meta");
+        assert_eq!(
+            parsed_qualified.entity.blocks[0].directive,
+            "app-images::image"
+        );
+        let serialized_qualified =
+            crate::nom_base::serializer::serialize_nom_base(&parsed_qualified)
+                .expect("qualified :: directives serialize");
+        assert_eq!(serialized_qualified, source);
+
         let source = concat!(
             "NOM 1.0.0\n",
             "\n",

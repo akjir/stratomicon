@@ -490,7 +490,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
     namespace acme
 
     entity_rule ent-task 2026-12-23T00:00:00Z {
-        directive acme_task
+        directive acme::task
         blocks open
         field status {
             name status
@@ -532,7 +532,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
     }
 
     entity_rule ent-contract 2026-12-23T00:00:00Z {
-        directive acme_contract
+        directive acme::contract
         blocks open
         field customer {
             name customer
@@ -551,8 +551,8 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
     }
 
     block_rule blk-update 2026-12-23T00:00:00Z {
-        directive acme_update
-        applies_to acme_task
+        directive acme::update
+        applies_to acme::task
         field severity {
             name severity
             cardinality 0 1
@@ -631,7 +631,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                     format!("    status {status}\n")
                 };
                 let raw = format!(
-                    "NOM 1.0.0\n\nacme_task {id} 2026-{month:02}-{day:02}T10:00:00Z {{\n{status_line}    assignee \"{assignee}\"\n    priority {priority}\n    due_date 2026-{month:02}-{day:02}\n    archived {archived}\n    acme_update u1 {block_mod} {{\n        severity {priority}\n        owner \"{assignee}\"\n    }}\n    text t1 2026-01-10T00:00:00Z {{\n        body \"See [[{target_doc}]]\"\n    }}\n}}\n"
+                    "NOM 1.0.0\n\nacme::task {id} 2026-{month:02}-{day:02}T10:00:00Z {{\n{status_line}    assignee \"{assignee}\"\n    priority {priority}\n    due_date 2026-{month:02}-{day:02}\n    archived {archived}\n    acme::update u1 {block_mod} {{\n        severity {priority}\n        owner \"{assignee}\"\n    }}\n    text t1 2026-01-10T00:00:00Z {{\n        body \"See [[{target_doc}]]\"\n    }}\n}}\n"
                 );
                 let file = parse_nom_base_str(&raw).expect("parse task");
                 let rel =
@@ -652,7 +652,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
                 let month = (idx % 12) + 1;
                 let day = (idx % 28) + 1;
                 let raw = format!(
-                    "NOM 1.0.0\n\nacme_contract {id} 2026-{month:02}-{day:02}T09:00:00Z {{\n    customer \"Customer {idx}\"\n    expires_on {year:04}-{month:02}-{day:02}\n}}\n"
+                    "NOM 1.0.0\n\nacme::contract {id} 2026-{month:02}-{day:02}T09:00:00Z {{\n    customer \"Customer {idx}\"\n    expires_on {year:04}-{month:02}-{day:02}\n}}\n"
                 );
                 let file = parse_nom_base_str(&raw).expect("parse contract");
                 let rel = RelativeNomPath::parse(&format!("contracts/Contract-{idx:04}.nom"))
@@ -734,7 +734,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -807,7 +807,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_contract".to_owned(),
+                        directive: "acme::contract".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -865,7 +865,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -1020,7 +1020,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::BlockType {
-                        directive: "acme_update".to_owned(),
+                        directive: "acme::update".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -1107,7 +1107,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -1173,7 +1173,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
         // 12. Large match with ORDER BY + LIMIT defers link-count subqueries outside CO-ROUTINE p.
         let top_tasks = VaultQuery {
             filter: Some(QueryFilter::EntityType {
-                directive: "acme_task".to_owned(),
+                directive: "acme::task".to_owned(),
             }),
             pagination: QueryPagination {
                 limit: Some(20),
@@ -1226,7 +1226,7 @@ ruleset 9pLaNrS001 2026-12-23T00:00:00Z {
         let base_filter = QueryFilter::And {
             filters: vec![
                 QueryFilter::EntityType {
-                    directive: "acme_task".to_owned(),
+                    directive: "acme::task".to_owned(),
                 },
                 QueryFilter::Field {
                     arg_index: None,

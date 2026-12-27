@@ -6,7 +6,7 @@
  * helpers for Stratomicon's optional Core `app-images` plugin.
  */
 
-export const APP_IMAGES_BLOCK_DIRECTIVE = "app-images_image";
+export const APP_IMAGES_BLOCK_DIRECTIVE = "app-images::image";
 export const APP_IMAGES_PLUGIN_ID = "app-images";
 export const APP_IMAGES_SETTINGS_SECTION_ID = "images-settings";
 export const APP_IMAGES_VIEWER_WINDOW_TYPE_ID = "app-images:viewer";

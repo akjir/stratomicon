@@ -46,7 +46,7 @@ ruleset 9aCmErUl02 2026-12-01T00:00:00Z {
     namespace acme
 
     entity_rule ent-task 2026-12-01T00:00:00Z {
-        directive acme_task
+        directive acme::task
         blocks open
 
         field status {
@@ -147,7 +147,7 @@ document 4hTpDoC002 2026-12-18T12:00:00Z {
             "tasks/TaskOne.nom",
             r#"NOM 1.0.0
 
-acme_task 4hTpTsK001 2026-12-10T10:00:00Z {
+acme::task 4hTpTsK001 2026-12-10T10:00:00Z {
     status open
     assignee "alice"
     due_date 2026-12-20
@@ -159,7 +159,7 @@ acme_task 4hTpTsK001 2026-12-10T10:00:00Z {
             "tasks/TaskTwo.nom",
             r#"NOM 1.0.0
 
-acme_task 4hTpTsK002 2026-12-12T10:00:00Z {
+acme::task 4hTpTsK002 2026-12-12T10:00:00Z {
     status open
     assignee "alice"
     due_date 2026-12-15
@@ -171,7 +171,7 @@ acme_task 4hTpTsK002 2026-12-12T10:00:00Z {
             "tasks/BrokenTask.nom",
             r"NOM 1.0.0
 
-acme_task 4hTpTsK003 2026-12-13T10:00:00Z {
+acme::task 4hTpTsK003 2026-12-13T10:00:00Z {
     status open
 }
 ",
@@ -288,7 +288,7 @@ acme_task 4hTpTsK003 2026-12-13T10:00:00Z {
                 "filter": {
                     "kind": "and",
                     "filters": [
-                        { "kind": "entity_type", "directive": "acme_task" },
+                        { "kind": "entity_type", "directive": "acme::task" },
                         { "kind": "field", "field": "status", "op": "eq", "value": "open" },
                         { "kind": "field", "field": "assignee", "op": "eq", "value": "alice" }
                     ]
@@ -360,7 +360,7 @@ acme_task 4hTpTsK003 2026-12-13T10:00:00Z {
                 "filter": {
                     "kind": "and",
                     "filters": [
-                        { "kind": "entity_type", "directive": "acme_task" },
+                        { "kind": "entity_type", "directive": "acme::task" },
                         { "kind": "field", "field": "assignee", "op": "eq", "value": "alice" }
                     ]
                 },
@@ -382,7 +382,7 @@ acme_task 4hTpTsK003 2026-12-13T10:00:00Z {
                 "filter": {
                     "kind": "and",
                     "filters": [
-                        { "kind": "entity_type", "directive": "acme_task" },
+                        { "kind": "entity_type", "directive": "acme::task" },
                         { "kind": "field", "field": "assignee", "op": "eq", "value": "alice" }
                     ]
                 },
@@ -464,7 +464,7 @@ acme_task 4hTpTsK003 2026-12-13T10:00:00Z {
         let invalid_mixed_payloads = [
             json!({
                 "query": { "target": "entities" },
-                "filter": { "kind": "entity_type", "directive": "acme_task" },
+                "filter": { "kind": "entity_type", "directive": "acme::task" },
                 "pagination": { "limit": 1 }
             }),
             json!({

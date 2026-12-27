@@ -6,7 +6,6 @@
 
 use stratomicon_library::identifier;
 use stratomicon_library::nom_base::model::ArgumentToken;
-use stratomicon_library::NOM_MAX_DIRECTIVE_LEN;
 
 use crate::model::MAX_URL_BYTES;
 
@@ -25,10 +24,11 @@ pub(crate) fn is_reserved_directive(directive: &str) -> bool {
     matches!(directive, "NOM" | "deleted" | "ruleset")
 }
 
-/// Returns true when `raw` matches `[a-z][a-z0-9_-]{0,63}` (`STRAT-RULESET-005`).
+/// Returns true when `raw` matches a lowercase Layer 2 directive (`<seg>` or `<seg>::<seg>`,
+/// `1..=64` ASCII bytes, where `<seg>` matches `[a-z][a-z0-9_-]*`) (`STRAT-RULESET-005`).
 #[must_use]
 pub(crate) fn is_valid_lowercase_directive(raw: &str) -> bool {
-    identifier::is_valid_lowercase_identifier(raw)
+    identifier::is_valid_lowercase_directive(raw)
 }
 
 /// Returns true when `raw` matches `<namespace>` (`[a-z][a-z0-9-]{0,31}`, `_` forbidden).
@@ -63,19 +63,10 @@ pub(crate) fn is_valid_url(raw: &str) -> bool {
     is_valid_url_authority(authority)
 }
 
-/// Returns true when `directive` is validly prefixed `<namespace>_[a-z][a-z0-9_-]*` (`<= 64` bytes).
+/// Returns true when `directive` is validly prefixed `<namespace>::[a-z][a-z0-9_-]*` (`<= 64` bytes).
 #[must_use]
 pub(crate) fn is_validly_prefixed_directive(directive: &str, namespace: &str) -> bool {
-    if directive.len() > NOM_MAX_DIRECTIVE_LEN || !is_valid_namespace(namespace) {
-        return false;
-    }
-    let Some(after_namespace) = directive.strip_prefix(namespace) else {
-        return false;
-    };
-    let Some(local_suffix) = after_namespace.strip_prefix('_') else {
-        return false;
-    };
-    is_valid_lowercase_directive(local_suffix)
+    identifier::is_validly_prefixed_directive(directive, namespace)
 }
 
 /// Parses exact lowercase `true` or `false` (`STRAT-RULESET-008`).
@@ -349,13 +340,15 @@ mod tests {
         assert!(!is_valid_namespace("1acme"));
         assert!(!is_valid_namespace(&"a".repeat(33)));
 
-        assert!(is_validly_prefixed_directive("acme_card", "acme"));
+        assert!(is_validly_prefixed_directive("acme::card", "acme"));
         assert!(is_validly_prefixed_directive(
-            "acme-ext_item_ref",
+            "acme-ext::item_ref",
             "acme-ext"
         ));
-        assert!(!is_validly_prefixed_directive("acme_", "acme"));
-        assert!(!is_validly_prefixed_directive("acme_0", "acme"));
-        assert!(!is_validly_prefixed_directive("acme-ext_card", "acme"));
+        assert!(!is_validly_prefixed_directive("acme_card", "acme"));
+        assert!(!is_validly_prefixed_directive("acme::", "acme"));
+        assert!(!is_validly_prefixed_directive("acme::0", "acme"));
+        assert!(!is_validly_prefixed_directive("acme-ext::card", "acme"));
+        assert!(!is_validly_prefixed_directive("core::card", "core"));
     }
 }

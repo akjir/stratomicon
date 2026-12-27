@@ -442,7 +442,7 @@ function createBlockCardShell(
         classNames.push("block-card-editing");
     } else {
         classNames.push(readOnly ? "block-card-readonly" : "block-card-resting");
-        classNames.push(`block-card-${block.directive}`);
+        classNames.push(`block-card-${block.directive.replace("::", "--")}`);
         if (block.directive === "callout") {
             classNames.push(`callout-${getBlockFieldString(block, "tone", "info")}`);
         } else if (block.directive === "heading") {

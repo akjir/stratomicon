@@ -7,7 +7,7 @@ ruleset 6iMgRs0100 2026-12-27T00:00:00Z {
     description "Optional core image embed block schema provided by app-images."
 
     block_rule blk-image 2026-12-27T00:00:00Z {
-        directive app-images_image
+        directive app-images::image
         applies_to *
         description "Embedded vault image block."
         sub_blocks closed

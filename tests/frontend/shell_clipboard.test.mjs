@@ -518,7 +518,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                     blockHandlers: [
                         {
                             appliesTo: ["document"],
-                            directive: "acme_widget",
+                            directive: "acme::widget",
                             priority: 100,
                             tagName: "acme-widget-block",
                         },
@@ -610,7 +610,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
             trapTriggered = true;
         };
         assert.equal(
-            await coreShell.nomViews.mountBlockView(trappedDiv, "document", "acme_widget", {}),
+            await coreShell.nomViews.mountBlockView(trappedDiv, "document", "acme::widget", {}),
             null,
             "Container with forged own-property replaceChildren must be rejected"
         );
@@ -653,7 +653,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         const mountedExtBlock = await coreShell.nomViews.mountBlockView(
             blockHost,
             "document",
-            "acme_widget",
+            "acme::widget",
             {
                 onCopyText: () => Promise.resolve(true),
                 vaultEpoch: coreShell.getVaultEpoch(),

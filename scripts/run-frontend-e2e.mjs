@@ -1222,8 +1222,14 @@ function listVaultNomFiles(dirPath) {
  */
 function resolveSiblingMermaidNompPath() {
     const envPath = process.env.STRATOMICON_MERMAID_NOMP;
-    if (typeof envPath === "string" && envPath.trim().length > 0 && existsSync(envPath.trim())) {
-        return envPath.trim();
+    if (typeof envPath === "string") {
+        const trimmed = envPath.trim();
+        if (trimmed === "0" || trimmed.toLowerCase() === "false" || trimmed.toLowerCase() === "none") {
+            return null;
+        }
+        if (trimmed.length > 0 && existsSync(trimmed)) {
+            return trimmed;
+        }
     }
     const siblingCandidate = path.resolve(
         REPO_ROOT,
@@ -1269,7 +1275,7 @@ function seedMultiModuleBlockE2ePlugin(externalPluginsDir) {
             "    }",
             "",
             "    block_handler bh-card 2026-12-09T00:00:00Z {",
-            "        directive multi-block-e2e_card",
+            "        directive multi-block-e2e::card",
             "        applies_to *",
             "        tag_name multi-block-e2e-view",
             "        priority 100",
@@ -1292,7 +1298,7 @@ function seedMultiModuleBlockE2ePlugin(externalPluginsDir) {
             '    description "Multi-module E2E card block."',
             "",
             "    block_rule blk-card 2026-12-09T00:00:00Z {",
-            "        directive multi-block-e2e_card",
+            "        directive multi-block-e2e::card",
             "        applies_to *",
             '        description "Multi-module test card block."',
             "        sub_blocks closed",
@@ -1451,13 +1457,13 @@ async function runExternalMultiModuleNomBlockCheck(deps) {
     const { activeFrameSessions, cdp, vaultDir } = deps;
     await ensureAppDocsInEditMode(cdp);
 
-    // Click the Add block button for multi-block-e2e_card.
+    // Click the Add block button for multi-block-e2e::card.
     await cdp.waitFor(
-        `Boolean(document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="multi-block-e2e_card"]'))`,
-        "multi-block-e2e_card button in Add block bar"
+        `Boolean(document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="multi-block-e2e::card"]'))`,
+        "multi-block-e2e::card button in Add block bar"
     );
     await cdp.evaluate(`(() => {
-        const btn = document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="multi-block-e2e_card"]');
+        const btn = document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="multi-block-e2e::card"]');
         btn?.click();
     })()`);
 
@@ -1481,7 +1487,7 @@ async function runExternalMultiModuleNomBlockCheck(deps) {
 
     // Click Done on the enclosing editing block card in the host DOM.
     await cdp.evaluate(`(() => {
-        const card = document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e_card"]');
+        const card = document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e::card"]');
         const doneBtn = Array.from(card?.querySelectorAll(".inline-editor-footer button") ?? []).find(
             (btn) => btn.textContent?.trim() === "Done"
         );
@@ -1505,7 +1511,7 @@ async function runExternalMultiModuleNomBlockCheck(deps) {
     // Verify automatic ResizeObserver -> nom.reportHeight resized the host iframe > 100px.
     await cdp.waitFor(
         `(() => {
-            const iframe = document.querySelector('.block-card[data-block-directive="multi-block-e2e_card"] iframe.plugin-sandbox-iframe-nom_block');
+            const iframe = document.querySelector('.block-card[data-block-directive="multi-block-e2e::card"] iframe.plugin-sandbox-iframe-nom_block');
             return Boolean(iframe && iframe.getBoundingClientRect().height >= 100);
         })()`,
         "auto-resized nom_block iframe height >= 100px"
@@ -1514,7 +1520,7 @@ async function runExternalMultiModuleNomBlockCheck(deps) {
     // Verify persisted `.nom` file on disk contains the edited block content.
     const savedOnDisk = listVaultNomFiles(vaultDir).some((filePath) => {
         const text = readFileSync(filePath, "utf8");
-        return text.includes("multi-block-e2e_card") && text.includes("MultiModuleLiveValue");
+        return text.includes("multi-block-e2e::card") && text.includes("MultiModuleLiveValue");
     });
     assert.equal(savedOnDisk, true, "saved .nom document on disk must contain MultiModuleLiveValue");
 
@@ -1527,12 +1533,12 @@ async function runExternalMultiModuleNomBlockCheck(deps) {
         })()`
     );
     await cdp.waitFor(
-        `Boolean(document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e_card"]'))`,
+        `Boolean(document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e::card"]'))`,
         "resting iframe click transitioning host block card into inline edit mode"
     );
     // Cancel edit to return to clean state.
     await cdp.evaluate(`(() => {
-        const card = document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e_card"]');
+        const card = document.querySelector('.block-card-editing[data-block-directive="multi-block-e2e::card"]');
         const cancelBtn = Array.from(card?.querySelectorAll(".inline-editor-footer button") ?? []).find(
             (btn) => btn.textContent?.trim() === "Cancel"
         );
@@ -1550,11 +1556,11 @@ async function runExternalMermaidNompCheck(deps) {
     await ensureAppDocsInEditMode(cdp);
 
     await cdp.waitFor(
-        `Boolean(document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="stratomicon-mermaid_diagram"]'))`,
-        "stratomicon-mermaid_diagram button in Add block bar"
+        `Boolean(document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="stratomicon-mermaid::diagram"]'))`,
+        "stratomicon-mermaid::diagram button in Add block bar"
     );
     await cdp.evaluate(`(() => {
-        const btn = document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="stratomicon-mermaid_diagram"]');
+        const btn = document.querySelector('.tile-window[data-plugin-id="app-docs"] .add-block-bar button[data-display-add-block="stratomicon-mermaid::diagram"]');
         btn?.click();
     })()`);
 
@@ -1619,7 +1625,7 @@ async function runExternalMermaidNompCheck(deps) {
 
     // Commit inline edit via Done button.
     await cdp.evaluate(`(() => {
-        const card = document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid_diagram"]');
+        const card = document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid::diagram"]');
         const doneBtn = Array.from(card?.querySelectorAll(".inline-editor-footer button") ?? []).find(
             (btn) => btn.textContent?.trim() === "Done"
         );
@@ -1650,7 +1656,7 @@ async function runExternalMermaidNompCheck(deps) {
 
     await cdp.waitFor(
         `(() => {
-            const iframe = document.querySelector('.block-card[data-block-directive="stratomicon-mermaid_diagram"] iframe.plugin-sandbox-iframe-nom_block');
+            const iframe = document.querySelector('.block-card[data-block-directive="stratomicon-mermaid::diagram"] iframe.plugin-sandbox-iframe-nom_block');
             return Boolean(iframe && iframe.getBoundingClientRect().height >= 100);
         })()`,
         "stratomicon-mermaid resting iframe auto-height >= 100px"
@@ -1659,9 +1665,9 @@ async function runExternalMermaidNompCheck(deps) {
     // Verify saved .nom file on disk contains the Mermaid block and diagram source.
     const savedOnDisk = listVaultNomFiles(vaultDir).some((filePath) => {
         const text = readFileSync(filePath, "utf8");
-        return text.includes("stratomicon-mermaid_diagram") && text.includes("Alpha[Start] --> Beta[Verified]");
+        return text.includes("stratomicon-mermaid::diagram") && text.includes("Alpha[Start] --> Beta[Verified]");
     });
-    assert.equal(savedOnDisk, true, "saved .nom file must persist stratomicon-mermaid_diagram source");
+    assert.equal(savedOnDisk, true, "saved .nom file must persist stratomicon-mermaid::diagram source");
 
     // Verify clicking the resting Mermaid card inside the sandbox iframe re-opens edit mode,
     // typing a draft edit, and pressing Escape inside the iframe cancels cleanly without saving.
@@ -1673,7 +1679,7 @@ async function runExternalMermaidNompCheck(deps) {
         })()`
     );
     await cdp.waitFor(
-        `Boolean(document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid_diagram"]'))`,
+        `Boolean(document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid::diagram"]'))`,
         "stratomicon-mermaid resting click transitioning host block card into inline edit mode"
     );
     const reopenEditFrame = await waitForMatchingFrameSession(
@@ -1693,7 +1699,7 @@ async function runExternalMermaidNompCheck(deps) {
         })()`
     );
     await cdp.waitFor(
-        `document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid_diagram"]') === null`,
+        `document.querySelector('.block-card-editing[data-block-directive="stratomicon-mermaid::diagram"]') === null`,
         "Escape inside stratomicon-mermaid sandbox textarea cancelling inline edit"
     );
     const revertedOnDisk = listVaultNomFiles(vaultDir).every(

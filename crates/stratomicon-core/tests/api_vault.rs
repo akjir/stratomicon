@@ -1315,7 +1315,7 @@ fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_
         .join(".stratomicon")
         .join("plugins")
         .join("ext-demo");
-    write_test_external_plugin_with_ruleset(&ext_plugin_dir, "ext-demo", "ext-demo_item")
+    write_test_external_plugin_with_ruleset(&ext_plugin_dir, "ext-demo", "ext-demo::item")
         .expect("write ext-demo plugin");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
@@ -1364,7 +1364,7 @@ fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_
     assert!(
         core.read_handle()
             .ruleset_registry()
-            .entity_rule("ext-demo_item")
+            .entity_rule("ext-demo::item")
             .is_some(),
         "ext-demo ruleset must be active on CoreReadHandle before removal"
     );
@@ -1387,7 +1387,7 @@ fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_
     assert!(
         core.read_handle()
             .ruleset_registry()
-            .entity_rule("ext-demo_item")
+            .entity_rule("ext-demo::item")
             .is_none(),
         "external ruleset enabled only by detached vault_local must be removed from CoreReadHandle"
     );

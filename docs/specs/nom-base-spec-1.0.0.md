@@ -189,7 +189,7 @@ Token forms (`BareWord` vs. `QuotedString`), direct Entity Field order, Top-Leve
 ### 3.3 Delimiters, Directive Names, and Argument Forms (`NOM-LEX-003`)
 
 - **Reserved Punctuation:** Outside `"..."`, exactly four ASCII characters have syntactic meaning: `{`, `}`, `#`, and `"`. Single quotes (`'`) and semicolons (`;`) are ordinary bare-word characters outside `"..."`.
-- **Directive Names (`<directive_name>`):** Unquoted ASCII bare word of `1..=MAX_IDENTIFIER_LENGTH` (`64`) bytes matching `[a-zA-Z_][a-zA-Z0-9_-]*`, exact case-sensitive (`NOM` differs from `nom`; `deleted` differs from `Deleted`). After optional leading horizontal whitespace, a statement starting with `{`, `"`, or a bare word not matching this pattern MUST fail with `InvalidDirectiveName`; an unquoted leading bare word longer than `64` bytes MUST fail with `LimitExceeded`.
+- **Directive Names (`<directive_name>`):** Unquoted ASCII bare word of `1..=MAX_IDENTIFIER_LENGTH` (`64`) bytes matching `<ident-seg>` or `<ident-seg>::<ident-seg>` where `<ident-seg>` matches `[a-zA-Z_][a-zA-Z0-9_-]*` (at most one `::` namespace separator; single `:`, leading or trailing `::`, and `:::` are invalid), exact case-sensitive (`NOM` differs from `nom`; `deleted` differs from `Deleted`). After optional leading horizontal whitespace, a statement starting with `{`, `"`, or a bare word not matching this pattern MUST fail with `InvalidDirectiveName`; an unquoted leading bare word longer than `64` bytes MUST fail with `LimitExceeded`.
 - **Argument Lexical Forms:** An opening `"` immediately following a bare word or closing `"` without separating whitespace, or a closing `"` immediately followed by any byte other than `' '`, `'\t'`, `\r`, `\n`, `#`, or `EOF`, MUST fail with `UnexpectedToken`:
   1. **Bare Word:** One or more contiguous printable ASCII bytes (`0x21..=0x7E`) excluding `{`, `}`, `"`, `#`. Used for versions, IDs, UTC timestamps, canonical addresses, keywords, booleans, and numbers.
   2. **Double-Quoted String (`"..."`):** Enclosed in `"`. Contains zero or more valid UTF-8 scalars subject to `NOM-LEX-001` (including `' '`, raw `HT` `U+0009`, non-ASCII Unicode, `#`, `{`, `}`, `'`). Any raw `\r`, raw `\n`, or `EOF` before the closing `"` MUST fail with `UnterminatedString` (including immediately after `\`). Backslash (`\`) introduces one of five escapes: `\"` (`"`), `\\` (`\`), `\n` (`LF`), `\r` (`CR`), `\t` (`HT`). Any other escape MUST fail with `InvalidEscapeSequence`.
@@ -268,7 +268,8 @@ field-stmt     = { ws } directive-name ws { ws } argument { ws { ws } argument }
                  { ws } [ comment ] newline ;
 
 (* Lexical Tokens *)
-directive-name = dir-start { dir-continue } ; (* 1..=64 ASCII bytes *)
+directive-name = ident-seg [ "::" ident-seg ] ; (* 1..=64 ASCII bytes *)
+ident-seg      = dir-start { dir-continue } ;
 dir-start      = "a".."z" | "A".."Z" | "_" ;
 dir-continue   = dir-start | "0".."9" | "-" ;
 
@@ -410,7 +411,7 @@ A Canonical Serializer (`NOM-SER-001`) reuses every applicable code below at `(1
 | `UnexpectedToken` | Invalid UTF-8, `U+FEFF`, disallowed C0/C1/DEL control, BiDi override/isolate, standalone `CR`, non-ASCII byte outside `"..."`/comments, attached `"`, trailing tokens after `{`/`}`, stray `}` on a Field line, wrong non-zero arg count on `deleted` `block`, or invalid in-memory `BareWord`/`QuotedString`. | `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001` |
 | `UnterminatedString` | Double-quoted string reaches raw `\r`, raw `\n`, or `EOF` before closing `"` (including after `\`). | `NOM-LEX-003` |
 | `InvalidEscapeSequence` | Unsupported backslash escape inside `"..."` outside `\"`, `\\`, `\n`, `\r`, `\t`. | `NOM-LEX-003` |
-| `InvalidDirectiveName` | Line starting with `{`, `"`, or a malformed leading directive name not matching `[a-zA-Z_][a-zA-Z0-9_-]*`. | `NOM-LEX-003`, `NOM-GRAM-001` |
+| `InvalidDirectiveName` | Line starting with `{`, `"`, or a malformed leading directive name not matching `<ident-seg> [ "::" <ident-seg> ]` (`<ident-seg> = [a-zA-Z_][a-zA-Z0-9_-]*`). | `NOM-LEX-003`, `NOM-GRAM-001` |
 | `InvalidBlockHeader` | Attached `{` without horizontal whitespace, wrong header token count on Entity (`!= 2`), Top-Level Block (`!= 2`), Nested Sub-Block (`!= 1`), or `deleted` (`!= 0`), or mismatched in-memory `modified` presence. | `NOM-GRAM-001` |
 | `InvalidStructure` | Unmatched `}` at `depth == 0`, missing or multiple Entities, root Field after `NOM 1.0.0`, Entity named `deleted`, direct Entity Field after a Top-Level Block, duplicate `deleted` block, or nested block / non-`block` Field inside `deleted`. | `NOM-MODEL-002`, `NOM-GRAM-001` |
 | `UnclosedBlock` | `EOF` reached while `depth > 0`. | `NOM-GRAM-001` |

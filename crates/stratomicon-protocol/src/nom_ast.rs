@@ -514,11 +514,11 @@ mod tests {
                             modified: None,
                         }),
                     ],
-                    directive: "acme_card".to_owned(),
+                    directive: "acme::card".to_owned(),
                     id: "c1".to_owned(),
                     modified: Some("2026-12-06T12:00:00Z".to_owned()),
                 }],
-                directive: "acme_board".to_owned(),
+                directive: "acme::board".to_owned(),
                 fields: vec![NomFieldDto {
                     arguments: vec![NomArgTokenDto::Bare("1.0.0".to_owned())],
                     name: "board_spec".to_owned(),
@@ -543,7 +543,7 @@ mod tests {
             deleted: Vec::new(),
             entity: NomEntityDto {
                 blocks: vec![build_nested_block_chain(7)],
-                directive: "acme_board".to_owned(),
+                directive: "acme::board".to_owned(),
                 fields: Vec::new(),
                 id: "4bOaRd0001".to_owned(),
                 modified: Some("2026-12-06T12:00:00Z".to_owned()),
@@ -560,7 +560,7 @@ mod tests {
             deleted: Vec::new(),
             entity: NomEntityDto {
                 blocks: vec![build_nested_block_chain(8)],
-                directive: "acme_board".to_owned(),
+                directive: "acme::board".to_owned(),
                 fields: Vec::new(),
                 id: "4bOaRd0001".to_owned(),
                 modified: Some("2026-12-06T12:00:00Z".to_owned()),
@@ -579,7 +579,7 @@ mod tests {
             deleted: Vec::new(),
             entity: NomEntityDto {
                 blocks: Vec::new(),
-                directive: "acme_board".to_owned(),
+                directive: "acme::board".to_owned(),
                 fields: vec![NomFieldDto {
                     arguments: Vec::new(),
                     name: "status".to_owned(),
@@ -602,7 +602,7 @@ mod tests {
             deleted: Vec::new(),
             entity: NomEntityDto {
                 blocks: Vec::new(),
-                directive: "acme_board".to_owned(),
+                directive: "acme::board".to_owned(),
                 fields: vec![NomFieldDto {
                     arguments: vec![
                         NomArgTokenDto::Bare("a".to_owned());
@@ -627,7 +627,7 @@ mod tests {
             deleted: Vec::new(),
             entity: NomEntityDto {
                 blocks: Vec::new(),
-                directive: "acme_board".to_owned(),
+                directive: "acme::board".to_owned(),
                 fields: Vec::new(),
                 id: "4bOaRd0001".to_owned(),
                 modified: Some("not-a-timestamp".to_owned()),

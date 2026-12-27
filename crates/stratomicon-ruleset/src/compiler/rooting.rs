@@ -195,7 +195,7 @@ fn finalize_one_sub_block(
         Some(pending.parts.common.ruleset_id),
         Some(pending.parts.common.rule_id),
         format!(
-            "External sub_block_rule `{}` must be prefixed `{}_` or inductively rooted under a prefixed parent.",
+            "External sub_block_rule `{}` must be prefixed `{}::` or inductively rooted under a prefixed parent.",
             pending.parts.common.directive, pending.parts.common.namespace
         ),
     ));
@@ -246,7 +246,7 @@ fn solve_namespace_rooting(
     let mut visited_local: Vec<bool> = vec![false; refs.len()];
 
     for (local_index, item) in refs.iter().enumerate() {
-        if is_validly_prefixed_directive(item.directive, namespace) {
+        if item.directive.contains("::") {
             continue;
         }
         let TargetSelector::Explicit(parents) = item.parents else {

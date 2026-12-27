@@ -712,7 +712,7 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
     namespace acme
 
     entity_rule ent-board 2026-12-06T00:00:00Z {
-        directive acme_board
+        directive acme::board
         blocks open
         field owner_ref {
             name owner_ref
@@ -724,8 +724,8 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
     }
 
     block_rule blk-card 2026-12-06T00:00:00Z {
-        directive acme_card
-        applies_to acme_board
+        directive acme::card
+        applies_to acme::board
         sub_blocks open
         field related {
             name related
@@ -745,7 +745,7 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
 
     sub_block_rule sub-detail 2026-12-06T00:00:00Z {
         directive detail
-        parent acme_card
+        parent acme::card
         field target {
             name target
             cardinality 0 1
@@ -769,10 +769,10 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
 
         let board_source = r#"NOM 1.0.0
 
-acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
+acme::board 4bOaRd0001 2026-12-06T12:00:00Z {
     owner_ref 5cOrEdEs1g
 
-    acme_card c1 2026-12-06T12:00:00Z {
+    acme::card c1 2026-12-06T12:00:00Z {
         related 6tSkMv01aB:b2sTp1
         note "See [[4wElC0mE1a|Home]] for context."
         detail d1 {

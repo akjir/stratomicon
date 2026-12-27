@@ -7,7 +7,7 @@ ruleset 7rLsTskEx1 2026-12-23T00:00:00Z {
     description "Declarative task entity schema for the zero-code task-tracker example plugin."
 
     entity_rule ent-task 2026-12-23T00:00:00Z {
-        directive task-tracker_task
+        directive task-tracker::task
         description "Actionable task item rendered by declarative table, list, and board views."
         blocks open
         unknown_blocks preserve

@@ -43,7 +43,7 @@ ruleset 9pIpErS001 2026-12-06T00:00:00Z {
     namespace pipe-board
 
     entity_rule ent-board 2026-12-06T00:00:00Z {
-        directive pipe-board_board
+        directive pipe-board::board
         blocks open
         field board_spec {
             name board_spec
@@ -88,7 +88,7 @@ fn install_pipe_board_plugin(vault_dir: &Path) {
 fn valid_board_request(relative_path: &str) -> CreateEntityRequest {
     CreateEntityRequest {
         blocks: Vec::new(),
-        directive: "pipe-board_board".into(),
+        directive: "pipe-board::board".into(),
         fields: vec![FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::BareWord("1.0.0".into())],
@@ -416,7 +416,7 @@ fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
     // 1. Failing structured create into a non-existent folder must leave no stray folder, index row, or event.
     let bad_create = core.create_entity(&CreateEntityRequest {
         blocks: Vec::new(),
-        directive: "pipe-board_board".into(),
+        directive: "pipe-board::board".into(),
         fields: Vec::new(),
         relative_path: Some("ghost-folder/Invalid.nom".into()),
         title: "Invalid".into(),
@@ -535,7 +535,7 @@ fn structured_raw_and_external_mutations_preserve_separate_semantic_rules() {
 
     // Deliberate raw `.nom` file edit allows Layer 2 violation (non-blocking) and surfaces diagnostics.
     let raw_without_required_field = format!(
-        "NOM 1.0.0\n\npipe-board_board {} 2026-12-06T00:00:00Z {{\n}}\n",
+        "NOM 1.0.0\n\npipe-board::board {} 2026-12-06T00:00:00Z {{\n}}\n",
         created.file.entity.id
     );
     let raw_result = core
@@ -548,7 +548,7 @@ fn structured_raw_and_external_mutations_preserve_separate_semantic_rules() {
 
     // External reconciliation of a Layer-1-invalid file never rewrites disk, drops stale index entry,
     // and emits VaultFileChanged(Modified).
-    let corrupt_disk = "NOM 1.0.0\n\npipe-board_board broken {\n";
+    let corrupt_disk = "NOM 1.0.0\n\npipe-board::board broken {\n";
     fs::write(vault_dir.join("Board.nom"), corrupt_disk).expect("simulate external corruption");
     let seq_before_reconcile = core.current_event_seq();
     let reconcile = core

@@ -130,7 +130,7 @@ pub struct BlockHandlerSpec {
 pub struct ConfigSectionSpec {
     /// Optional plain-text documentation for Settings UI and MCP schema inspection.
     pub description: Option<String>,
-    /// Validated `<section>` suffix (`[a-z][a-z0-9-]{0,30}`, zero `_`) owning `<plugin_id>_<section>`.
+    /// Validated `<section>` suffix (`[a-z][a-z0-9-]{0,29}`, zero `_`) owning `<plugin_id>::<section>`.
     pub section: String,
     /// Storage tier restriction enforced by `STRAT-CONFIG 0.8.0` (`portable`, `local_only`, or `device_only`).
     pub tier_policy: ConfigTierPolicy,

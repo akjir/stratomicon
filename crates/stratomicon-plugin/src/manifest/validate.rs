@@ -9,7 +9,8 @@ use stratomicon_library::semver::is_valid_semver;
 use stratomicon_library::{
     is_valid_config_section_suffix,
     is_valid_custom_element_tag as library_is_valid_custom_element_tag, is_valid_entity_id,
-    is_valid_lowercase_identifier, is_valid_plugin_id,
+    is_valid_lowercase_directive, is_valid_lowercase_identifier, is_valid_plugin_id,
+    is_validly_prefixed_directive,
 };
 
 use crate::error::PluginError;
@@ -444,26 +445,20 @@ fn validate_file_handlers(
     Ok(())
 }
 
-/// Validates a handler directive name and External/Optional-Core `<plugin_id>_` namespace ownership (`STRAT-PLUGIN-005`).
+/// Validates a handler directive name and External/Optional-Core `<plugin_id>::` namespace ownership (`STRAT-PLUGIN-005`).
 fn validate_handler_directive(
     directive: &str,
     plugin_id: &str,
     origin: PluginOrigin,
     required: bool,
 ) -> Result<(), PluginError> {
-    if is_reserved_handler_directive(directive) || !is_valid_lowercase_identifier(directive) {
+    if is_reserved_handler_directive(directive) || !is_valid_lowercase_directive(directive) {
         return Err(PluginError::ManifestInvalidValue { line: 1 });
     }
-    if origin == PluginOrigin::External || !required {
-        let Some(rest) = directive
-            .strip_prefix(plugin_id)
-            .and_then(|after_id| after_id.strip_prefix('_'))
-        else {
-            return Err(PluginError::InvalidDirectiveNamespace);
-        };
-        if !rest.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
-            return Err(PluginError::InvalidDirectiveNamespace);
-        }
+    if (origin == PluginOrigin::External || !required)
+        && !is_validly_prefixed_directive(directive, plugin_id)
+    {
+        return Err(PluginError::InvalidDirectiveNamespace);
     }
     Ok(())
 }
@@ -665,7 +660,7 @@ fn validate_single_block_target<'a>(
         *has_explicit = true;
         if *has_wildcard
             || is_reserved_handler_directive(target)
-            || !is_valid_lowercase_identifier(target)
+            || !is_valid_lowercase_directive(target)
             || seen_wildcards.contains(directive)
         {
             return Err(PluginError::ManifestInvalidValue { line: 1 });

@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.11.0");
+    assert_eq!(app_docs.version, "0.12.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -848,7 +848,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.11.0");
+    assert_eq!(app_images.version, "0.12.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
@@ -873,7 +873,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
             && handler.extensions.iter().any(|ext| ext == ".jpg")
     }));
     assert!(app_images.block_handlers.iter().any(|handler| {
-        handler.directive == "app-images_image" && handler.tag_name == "stratomicon-image-block"
+        handler.directive == "app-images::image" && handler.tag_name == "stratomicon-image-block"
     }));
     assert!(registry
         .resolve_file_handler("diagram.png", Some("image/png"))
@@ -898,7 +898,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.1.0");
+    assert_eq!(app_gallery.version, "0.2.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
@@ -2209,7 +2209,7 @@ plugin 9eXtWlD001 2026-12-06T00:00:00Z {
     }
 
     block_handler bh-card 2026-12-06T00:00:00Z {
-        directive acme_card
+        directive acme::card
         applies_to *
         tag_name acme-card-generic
         priority 200
@@ -2235,7 +2235,7 @@ plugin 9cOrOvR002 2026-12-06T00:00:00Z {
     }
 
     block_handler bh-card-doc 2026-12-06T00:00:00Z {
-        directive acme_card
+        directive acme::card
         applies_to document
         tag_name core-card-doc
         priority 50
@@ -2254,18 +2254,18 @@ plugin 9cOrOvR002 2026-12-06T00:00:00Z {
 
     // External inactive before allow_external_plugins -> wildcard on template is None.
     assert!(registry
-        .resolve_block_handler("template", "acme_card")
+        .resolve_block_handler("template", "acme::card")
         .is_none());
 
     registry.set_allow_external_plugins(true);
     let resolved_template = registry
-        .resolve_block_handler("template", "acme_card")
+        .resolve_block_handler("template", "acme::card")
         .expect("wildcard handler must match template");
     assert_eq!(resolved_template.tag_name, "acme-card-generic");
     assert!(!resolved_template.explicit_match);
 
     let resolved_document = registry
-        .resolve_block_handler("document", "acme_card")
+        .resolve_block_handler("document", "acme::card")
         .expect("explicit applies_to must outrank higher-priority wildcard");
     assert_eq!(resolved_document.tag_name, "core-card-doc");
     assert!(resolved_document.explicit_match);
@@ -3221,7 +3221,7 @@ fn disabling_app_images_automatically_deactivates_app_gallery_and_handles_chains
         .resolve_file_handler("photo.jpg", Some("image/jpeg"))
         .is_none());
     assert!(registry
-        .resolve_block_handler("document", "app-images_image")
+        .resolve_block_handler("document", "app-images::image")
         .is_none());
 
     let gallery_after = registry

@@ -102,7 +102,7 @@ pub enum CompileErrorCode {
     DuplicateWildcardField,
     /// `arg` `<block_id>` is neither decimal `1..=64` (no leading zeros) nor `rest`.
     InvalidArgSlot,
-    /// External rule violates `<verified_namespace>_` prefix or inductive plugin-private rooting.
+    /// Core rule contains `::`, or External rule violates `<verified_namespace>::` prefix or inductive plugin-private rooting.
     InvalidDirectiveNamespace,
     /// Wrong token form, arity, scalar syntax, empty `description`, or malformed directive name.
     InvalidMetaArgument,

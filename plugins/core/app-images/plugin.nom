@@ -4,8 +4,8 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.4.0
     id app-images
     name "Images"
-    version 0.11.0
-    description "Optional core multi-window image viewer, standalone image viewer fallback, and .nom app-images_image embed block."
+    version 0.12.0
+    description "Optional core multi-window image viewer, standalone image viewer fallback, and .nom app-images::image embed block."
     origin core
     permissions config:read config:write file:read
 
@@ -47,7 +47,7 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
     }
 
     block_handler bh-image 2026-12-27T00:00:00Z {
-        directive app-images_image
+        directive app-images::image
         applies_to *
         tag_name stratomicon-image-block
         priority 100

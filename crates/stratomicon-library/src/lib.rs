@@ -30,7 +30,8 @@ pub use crate::http::{
 };
 pub use crate::identifier::{
     is_valid_config_section_suffix, is_valid_custom_element_tag, is_valid_identifier,
-    is_valid_lowercase_identifier, is_valid_namespace, is_valid_plugin_id, sanitize_slug_token,
+    is_valid_lowercase_directive, is_valid_lowercase_identifier, is_valid_namespace,
+    is_valid_plugin_id, is_validly_prefixed_directive, sanitize_slug_token,
     MAX_CONFIG_SECTION_SUFFIX_BYTES, MAX_IDENTIFIER_BYTES, MAX_PLUGIN_ID_BYTES,
 };
 pub use crate::nom_base::{

@@ -49,14 +49,14 @@ Base lexical syntax, four-level structural framing, identifier generation, canon
 `STRAT-CONFIG 0.10.0-draft` specifies how Stratomicon stores, validates, resolves, mediates, and synchronizes application, vault, and plugin configuration using standard `NOM 1.0.0` files rather than a bespoke syntax.
 
 > [!NOTE]
-> **`0.10.0-draft` Scope and Ongoing Roadmap:** `stratomicon-core` implements the `device` and `vault_local` tiers (including `global.theme = system`, `device_only` `app.ui_density`, `device_only` `app.reduced_motion`, per-vault `app.restore_workspace_state`, `app.window_header_mode`, `history.*`, `sync.webdav_*`, and `vault_local` `plugins` policy overrides), Core module option and raw-save validation (`editor.tab_width`, `global.language`, `global.theme`, `app.ui_density`, `app.reduced_motion`, loopback `server.bind_address` port `1..=65535`, `file-handling` numeric-leading extensions and removals, hash-pinned `plugin <id>` invariants), manifest-declared Core `config_modules` write authorization (`app-docs` -> `editor` and `history`, `app-log` -> `logging`, `app-sync` -> `sync`), and primary `<plugin_id>_config` reads/writes. `vault_shared` tier loading/resolution, multi-section `<plugin_id>_<section>` sub-block APIs, `STRAT-RULESET` write validation on config blocks, fine-grained Appendix A.1 error variant splits, and key-wise `STRAT-CONFIG-015` merge remain forward-compatible `0.10.0` roadmap extensions.
+> **`0.10.0-draft` Scope and Ongoing Roadmap:** `stratomicon-core` implements the `device` and `vault_local` tiers (including `global.theme = system`, `device_only` `app.ui_density`, `device_only` `app.reduced_motion`, per-vault `app.restore_workspace_state`, `app.window_header_mode`, `history.*`, `sync.webdav_*`, and `vault_local` `plugins` policy overrides), Core module option and raw-save validation (`editor.tab_width`, `global.language`, `global.theme`, `app.ui_density`, `app.reduced_motion`, loopback `server.bind_address` port `1..=65535`, `file-handling` numeric-leading extensions and removals, hash-pinned `plugin <id>` invariants), manifest-declared Core `config_modules` write authorization (`app-docs` -> `editor` and `history`, `app-log` -> `logging`, `app-sync` -> `sync`), and primary `<plugin_id>::config` reads/writes. `vault_shared` tier loading/resolution, multi-section `<plugin_id>::<section>` sub-block APIs, `STRAT-RULESET` write validation on config blocks, fine-grained Appendix A.1 error variant splits, and key-wise `STRAT-CONFIG-015` merge remain forward-compatible `0.10.0` roadmap extensions.
 
 ### 1.1 Design Principles
 
 1. **First-Class `NOM Base 1.0.0` Citizens:** Every configuration file is a strictly conformant `NOM 1.0.0` file (`NOM 1.0.0` header, single `config` Entity with Base62 `<entity_id>` and UTC `<modified_utc>`, Top-Level Scope Blocks with standard `NOM Base` `<block_id>` and `<modified_utc>`, direct Fields, Nested Sub-Blocks, and optional trailing `deleted` tombstones). One lexer, parser, serializer, and sync engine serves documents, rulesets, and configuration alike.
-2. **Namespace-Partitioned Directives:** Core module blocks use unprefixed directives containing zero underscores (`[a-z][a-z0-9-]{0,31}`), while every plugin config block (Core or External) uses `<plugin_id>_<section>` (primary `<plugin_id>_config`). Because `<plugin_id>` forbids `_` (`STRAT-RULESET-010`), Core modules and plugins can never collide, and every scope maps directly to a `STRAT-RULESET 0.5.0` `block_rule` targeting `applies_to config`.
+2. **Namespace-Partitioned Directives:** Core module blocks use unprefixed directives (`[a-z][a-z0-9-]{0,31}`, zero `::` or `_`), while every plugin config block (Core or External) uses `<plugin_id>::<section>` (primary `<plugin_id>::config`). Because `<plugin_id>` forbids `_` and `:` (`STRAT-RULESET-010`), Core modules and plugins can never collide, and every scope maps directly to a `STRAT-RULESET` `block_rule` targeting `applies_to config`.
 3. **Security-Isolated Three-Tier Cascade:** Local device preferences and security trust decisions (`device` and `vault_local`) are strictly isolated from sync-eligible vault settings (`vault_shared`). A synced file can never escalate plugin trust, WASM approval, server exposure, OS file handlers, or local filesystem paths.
-4. **Dual-Mode Plugin Extensibility:** Plugins MAY ship a `STRAT-RULESET 0.5.0` `block_rule` for automatic write-time validation, typed defaults, generic Settings UI fallback, and MCP schema discovery, OR persist schemaless settings directly inside `<plugin_id>_config` with graceful degradation when disabled or uninstalled.
+4. **Dual-Mode Plugin Extensibility:** Plugins MAY ship a `STRAT-RULESET 0.5.0` `block_rule` for automatic write-time validation, typed defaults, generic Settings UI fallback, and MCP schema discovery, OR persist schemaless settings directly inside `<plugin_id>::config` with graceful degradation when disabled or uninstalled.
 5. **Sparse Override Persistence and Read-Only Load Neutrality:** Loading configuration never mutates files on disk or injects defaults (`NOM-MODEL-001`). Effective values resolve dynamically from explicit overrides over schema and built-in defaults.
 6. **Least-Privilege Mediation and Zero Secrets:** Plugins never touch config files directly on disk. External plugins read only their own config plus an explicit safe public host slice (`global`, `editor`) and write only to their own bounded byte quota. Secrets are strictly forbidden in all configuration tiers.
 
@@ -147,11 +147,11 @@ Unscoped options at `depth == 1` are never resolved as configuration keys. Every
    - Existing `<block_id>` values MUST be preserved verbatim across edits, reloads, and sync (`NOM-ID-001`). Hand-authored config files MAY use any valid `[0-9A-Za-z_-]{1,64}` `<block_id>`.
 2. **Disjoint Directive Namespace Partition:**
    Every Top-Level Block is identified by its `<scope_directive>`, which MUST match `[a-z][a-z0-9_-]{0,63}` (`InvalidConfigScope` otherwise) and falls into one of exactly two mutually exclusive ownership classes determined solely by presence of `_` (`U+005F`):
-   - **Core Module Scope (Zero `_`):** Matches `[a-z][a-z0-9-]{0,31}` (`1..=32` lowercase ASCII bytes; digits and hyphens `-` allowed; underscores `_` forbidden). Examples: `app`, `global`, `core`, `editor`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`.
-   - **Plugin Scope (Contains `_`):** Matches `<plugin_id>_<section>` where:
-     - `<plugin_id>` (prefix before the **first** `_`) matches `[a-z][a-z0-9-]{0,31}` (`1..=32` bytes, zero `_`) and MUST NOT equal `"core"` (`InvalidConfigScope`);
-     - `<section>` (suffix after the **first** `_`) matches `[a-z][a-z0-9-]{0,30}` (`1..=31` bytes, zero `_`; total `<scope_directive>` length `<= 64` bytes).
-     - The canonical primary section for every plugin is `<plugin_id>_config` (for example `pdf_config`, `app-docs_config`, `sample_config`).
+   - **Core Module Scope (Zero `::` or `_`):** Matches `[a-z][a-z0-9-]{0,31}` (`1..=32` lowercase ASCII bytes; digits and hyphens `-` allowed; underscores `_` and colons `:` forbidden). Examples: `app`, `global`, `core`, `editor`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`.
+   - **Plugin Scope (Contains `::`):** Matches `<plugin_id>::<section>` where:
+     - `<plugin_id>` (prefix before `::`) matches `[a-z][a-z0-9-]{0,31}` (`1..=32` bytes, zero `_` or `:`) and MUST NOT equal `"core"` (`InvalidConfigScope`);
+     - `<section>` (suffix after `::`) matches `[a-z][a-z0-9-]{0,29}` (`1..=30` bytes, zero `_` or `:`; total `<scope_directive>` length `<= 64` bytes).
+     - The canonical primary section for every plugin is `<plugin_id>::config` (for example `app-pdf::config`, `app-docs::config`, `sample::config`).
 3. **Singleton Scope Uniqueness:**
    - Each `<scope_directive>` SHOULD appear at most once per config file.
    - Host raw saves (`save_raw_config`) MUST reject duplicate Top-Level Blocks sharing the same `<scope_directive>` with `DuplicateConfigScope`.
@@ -322,21 +322,21 @@ Managed automatically by host vault lifecycle operations (never writable by plug
 
 Every active plugin (`Core` or `External`) with verified identifier `<plugin_id>` (`[a-z][a-z0-9-]{0,31}`, zero `_`) owns a collision-free slice of the `config` entity namespace:
 
-1. **Primary Config Block (`<plugin_id>_config`):**
-   - Every plugin automatically owns `<plugin_id>_config` without requiring any manifest or ruleset boilerplate.
-   - Default plugin API calls that omit a sub-section name target `<plugin_id>_config`.
-2. **Optional Additional Plugin Config Blocks (`<plugin_id>_<section>`):**
-   - A plugin MAY declare up to `MAX_BLOCKS_PER_PLUGIN` (`8`) total Top-Level Config Blocks named `<plugin_id>_<section>` (where `<section>` matches `[a-z][a-z0-9-]{0,30}`, total length `<= 64` bytes), for example `sample_config` for vault-shared domain settings and `sample_ui` for device-local UI state.
-   - Because `<plugin_id>` contains zero underscores `_`, splitting any plugin `<scope_directive>` on its **first** `_` unambiguously determines its sole owning `<plugin_id>`.
+1. **Primary Config Block (`<plugin_id>::config`):**
+   - Every plugin automatically owns `<plugin_id>::config` without requiring any manifest or ruleset boilerplate.
+   - Default plugin API calls that omit a sub-section name target `<plugin_id>::config`.
+2. **Optional Additional Plugin Config Blocks (`<plugin_id>::<section>`):**
+   - A plugin MAY declare up to `MAX_BLOCKS_PER_PLUGIN` (`8`) total Top-Level Config Blocks named `<plugin_id>::<section>` (where `<section>` matches `[a-z][a-z0-9-]{0,29}`, total length `<= 64` bytes), for example `sample::config` for vault-shared domain settings and `sample::ui` for device-local UI state.
+   - Splitting any plugin `<scope_directive>` on `::` unambiguously determines its sole owning `<plugin_id>` and `<section>`.
 3. **Optional `STRAT-RULESET 0.5.0` Schema Integration:**
    - A plugin MAY include one or more `block_rule` definitions with `applies_to config` (and accompanying plugin-private `sub_block_rule` definitions per `STRAT-RULESET-010`) inside its active plugin `ruleset` `.nom` file (see [Appendix B.4](#b4-core-config-ruleset-and-external-plugin-config-ruleset-strat-ruleset-050)):
      - **Write-Time Enforcement:** When an active `block_rule` matches `<scope_directive>`, the **Config Writer** MUST validate the full candidate block against the compiled `CompiledRegistry` before committing; any `Error`-severity diagnostic rejects the write atomically with `ConfigValidationFailed`.
      - **Default Resolution:** When resolving `EffectiveConfig`, omitted optional fields (`cardinality 0 1`) or omitted optional positional arguments expose their ruleset-declared `default` value via read-only Schema Introspection (`STRAT-RULESET-009`), without writing defaults into `config.nom`.
      - **Generic Fallback UI and AI Introspection:** Downstream host Settings modals MAY render generic forms from compiled `block_rule` descriptors (`name`, `type`, `range`, `length`, `values`, `default`, `description`) when a plugin registers no custom `settings` UI slot, and read-only MCP schema endpoints MAY expose the same descriptors.
-   - **Schemaless Mode:** If a plugin ships no `block_rule` for `<plugin_id>_config`, the host permits arbitrary valid `NOM Base 1.0.0` Fields and Nested Sub-Blocks inside `<plugin_id>_config` (subject to `STRAT-CONFIG-006`, `STRAT-CONFIG-012`, and `STRAT-CONFIG-013`). Additional named blocks `<plugin_id>_<section>` beyond `<plugin_id>_config` SHOULD declare a matching `block_rule` (or a `config_section` block in `plugin.nom` per [`STRAT-PLUGIN 0.4.0`](strat-plugin-spec-0.4.0.md)) so host tooling can inspect their tier policy and schema.
+   - **Schemaless Mode:** If a plugin ships no `block_rule` for `<plugin_id>::config`, the host permits arbitrary valid `NOM Base 1.0.0` Fields and Nested Sub-Blocks inside `<plugin_id>::config` (subject to `STRAT-CONFIG-006`, `STRAT-CONFIG-012`, and `STRAT-CONFIG-013`). Additional named blocks `<plugin_id>::<section>` beyond `<plugin_id>::config` SHOULD declare a matching `block_rule` (or a `config_section` block in `plugin.nom` per [`STRAT-PLUGIN 0.4.0`](strat-plugin-spec-0.4.0.md)) so host tooling can inspect their tier policy and schema.
 4. **Plugin Tier Policy:**
-   - By default, `<plugin_id>_*` blocks carry `portable` tier policy (writable in `device`, `vault_shared` when a vault is open, and `vault_local` when a vault is open).
-   - A plugin MAY restrict a specific `<plugin_id>_<section>` block to `device_only` or `local_only` via a `config_section` manifest declaration ([`STRAT-PLUGIN 0.4.0`](strat-plugin-spec-0.4.0.md)), causing the Config Resolver and Writer to reject that block in `vault_shared` identically to Core `device_only`/`local_only` sections.
+   - By default, `<plugin_id>::*` blocks carry `portable` tier policy (writable in `device`, `vault_shared` when a vault is open, and `vault_local` when a vault is open).
+   - A plugin MAY restrict a specific `<plugin_id>::<section>` block to `device_only` or `local_only` via a `config_section` manifest declaration ([`STRAT-PLUGIN 0.4.0`](strat-plugin-spec-0.4.0.md)), causing the Config Resolver and Writer to reject that block in `vault_shared` identically to Core `device_only`/`local_only` sections.
    - A plugin MUST specify (or default to) an explicit target tier on every write (`device` default when no vault is open, or explicit `device` | `vault_shared` | `vault_local`). Writing to `vault_shared` or `vault_local` while no vault is open MUST fail with `NoActiveVault`.
 
 ### 4.2 Capability-Gated Plugin Access Control and Least-Privilege Read Policy (`STRAT-CONFIG-010`)
@@ -347,15 +347,15 @@ Plugins MUST NEVER access `config.nom` files directly on disk. Every configurati
 2. **Read Permission (`config:read`, `PluginPermission::ConfigRead`):**
    - Required for any plugin to read configuration via `plugin_get_config_option`, `plugin_get_config_block`, or WASM guest `"config"` snapshot injection.
    - **Least-Privilege External Read Scope:** An **External** plugin holding `config:read` MUST ONLY be permitted to read:
-     1. Its own `<plugin_id>_*` block(s) (resolved `EffectiveConfig` or explicit tier view);
+     1. Its own `<plugin_id>::*` block(s) (resolved `EffectiveConfig` or explicit tier view);
      2. The safe public host sections: `global` (`language`, `theme`) and `editor` (`auto_format`, `auto_indent`, `tab_width`).
    - Attempts by an **External** plugin to read `app`, `core`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`, or any other plugin's `<other_id>_*` scope MUST fail with `ConfigScopeForbidden`.
-   - WASM guest payload injection (`"config"`) for External plugins MUST include ONLY that plugin's own resolved `<plugin_id>_*` scopes plus the read-only `global` and `editor` slices.
-   - **Verified Core Plugin Read Scope:** Verified first-party **Core** plugins (`origin == Core`, verified against the host Core SHA-256 whitelist) holding `config:read` MAY read Core module sections required by first-party UI surfaces (`app`, `global`, `core`, `editor`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`) and their own `<plugin_id>_*` scopes.
+   - WASM guest payload injection (`"config"`) for External plugins MUST include ONLY that plugin's own resolved `<plugin_id>::*` scopes plus the read-only `global` and `editor` slices.
+   - **Verified Core Plugin Read Scope:** Verified first-party **Core** plugins (`origin == Core`, verified against the host Core SHA-256 whitelist) holding `config:read` MAY read Core module sections required by first-party UI surfaces (`app`, `global`, `core`, `editor`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`) and their own `<plugin_id>::*` scopes.
 3. **Write Permission (`config:write`, `PluginPermission::ConfigWrite`):**
    - Required for any plugin to mutate configuration via `plugin_set_config_option`, `plugin_remove_config_option`, `plugin_upsert_config_sub_block`, `plugin_remove_config_sub_block`, `plugin_replace_config_block`, `plugin_reset_config_block`, or WASM guest-emitted `"configMutations"`.
-   - **External Plugins:** MAY mutate ONLY their own `<plugin_id>_*` scope(s), subject to tier policy (`STRAT-CONFIG-009`), active `STRAT-RULESET` validation, and per-plugin byte quotas (`STRAT-CONFIG-012`).
-   - **Verified Core Plugins:** MAY mutate their own `<plugin_id>_*` scope(s) AND any Core module section explicitly declared in their verified `plugin.nom` `config_modules` field (`app-docs` -> `editor` and `history`; `app-log` -> `logging`, which immediately synchronizes the live logger; `app-sync` -> `sync`). Core plugins without `config_modules` receive zero Core module write access.
+   - **External Plugins:** MAY mutate ONLY their own `<plugin_id>::*` scope(s), subject to tier policy (`STRAT-CONFIG-009`), active `STRAT-RULESET` validation, and per-plugin byte quotas (`STRAT-CONFIG-012`).
+   - **Verified Core Plugins:** MAY mutate their own `<plugin_id>::*` scope(s) AND any Core module section explicitly declared in their verified `plugin.nom` `config_modules` field (`app-docs` -> `editor` and `history`; `app-log` -> `logging`, which immediately synchronizes the live logger; `app-sync` -> `sync`). Core plugins without `config_modules` receive zero Core module write access.
    - Any plugin write targeting an unauthorized Core module, another plugin's scope, or a forbidden tier MUST fail with `ConfigScopeForbidden` or `ConfigTierForbidden` (and UI sandboxes SHOULD additionally fail fast before IPC/HTTP dispatch).
 4. **MCP Read-Only Boundary:** MCP interfaces (`get_config`, `stratomicon://config`) are strictly read-only. All configuration writes, plugin trust policy toggles, and `file-handling` overrides MUST remain excluded from the MCP mutation surface.
 
@@ -365,10 +365,10 @@ Plugins MUST NEVER access `config.nom` files directly on disk. Every configurati
    - Any plugin config block MAY store a direct `schema_version <semver>` Field (`STRAT-RULESET-008` `semver`, for example `schema_version 1.0.0`).
    - When an upgraded plugin detects an older `schema_version` (or legacy keys), it computes migrated state in memory and commits the upgraded block atomically via `plugin_replace_config_block` (requiring `config:write`). Hosts MUST NOT auto-migrate plugin data during read-only loading.
 2. **Non-Destructive Graceful Degradation (`NOM-EXT-001`):**
-   - Disabling, blocking (`DisabledByExternalPolicy`, `DisabledByWasm`), or uninstalling a plugin MUST NOT delete or alter its `<plugin_id>_*` blocks in any tier file.
+   - Disabling, blocking (`DisabledByExternalPolicy`, `DisabledByWasm`), or uninstalling a plugin MUST NOT delete or alter its `<plugin_id>::*` blocks in any tier file.
    - Because `config` uses `blocks open` and `unknown_blocks preserve`, inactive or uninstalled plugin blocks remain valid Layer 1 `NOM 1.0.0` blocks, round-trip losslessly across unrelated edits, and continue to reconcile under `NOM Sync 1.0.0`.
 3. **Explicit Host-Only Orphan Cleanup:**
-   - Hosts SHOULD expose a host-only maintenance operation (never callable by plugins or MCP) that identifies `<plugin_id>_*` blocks whose `<plugin_id>` matches no currently installed plugin and deletes selected orphan blocks ONLY after explicit user confirmation.
+   - Hosts SHOULD expose a host-only maintenance operation (never callable by plugins or MCP) that identifies `<plugin_id>::*` blocks whose `<plugin_id>` matches no currently installed plugin and deletes selected orphan blocks ONLY after explicit user confirmation.
    - Deleting an orphan block from `vault_shared` MUST record a `deleted` tombstone per `NOM-SYNC-007` so cleanup propagates cleanly across synced devices.
 
 ## 5. Bounds, Security, Resolution, Transactions, and Sync
@@ -382,14 +382,14 @@ Every **Config Reader** and **Config Writer** MUST enforce all bounds below befo
 | `MAX_CONFIG_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum raw or canonical UTF-8 byte size of one config tier file (`<= 4 MiB` `NOM-VAL-002`). |
 | `MAX_CONFIG_DEPTH` | `6` | Maximum open-brace `depth` in a config file (`0` File, `1` `config`, `2` Top-Level Scope Block, `3..=6` Nested Sub-Blocks; `<= 8` `NOM-VAL-002`). |
 | `MAX_CONFIG_SCOPES` | `128` | Maximum Top-Level Scope Blocks inside one config tier file (`<= 4_096` `NOM-VAL-002`). |
-| `MAX_BLOCKS_PER_PLUGIN` | `8` | Maximum Top-Level `<plugin_id>_*` Scope Blocks owned by a single plugin inside one config tier file. |
+| `MAX_BLOCKS_PER_PLUGIN` | `8` | Maximum Top-Level `<plugin_id>::*` Scope Blocks owned by a single plugin inside one config tier file. |
 | `MAX_CONFIG_STMTS_PER_BLOCK` | `128` | Maximum direct statements (Fields plus direct Nested Sub-Blocks) inside one Top-Level Scope Block or Nested Sub-Block (`<= 2_048` `NOM-VAL-002`). |
 | `MAX_SUB_BLOCKS_PER_SCOPE` | `128` | Maximum total Nested Sub-Blocks (all depths `3..=6`) inside one Top-Level Scope Block. |
 | `MAX_CONFIG_BLOCKS_TOTAL` | `1_024` | Maximum total Block nodes (Top-Level plus Nested Sub-Blocks) inside one config tier file (`<= 4_096` `NOM-VAL-002`). |
 | `MAX_CONFIG_DELETED_RECORDS` | `256` | Maximum `block` tombstones inside `deleted` of one config tier file (`<= 4_096` `NOM-VAL-002`). |
 | `MAX_CONFIG_LIST_ITEMS` | `64` | Maximum argument tokens per Field statement (`== MAX_ARGS_PER_STMT` `NOM-VAL-002`). |
 | `MAX_CONFIG_STRING_BYTES` | `4_096` (`4 KiB`) | Maximum decoded UTF-8 byte length of any single string value (`QuotedString` content). (Layer 2 `STRAT-RULESET` `length` constraints measure decoded Unicode scalars per `NOM-TYPE-001`.) |
-| `MAX_PLUGIN_CONFIG_BYTES` | `16_384` (`16 KiB`) | Anti-DoS quota: maximum combined canonical UTF-8 byte length of all Top-Level `<plugin_id>_*` blocks owned by one **External** plugin inside one config tier file. Exceeding this cap on write MUST fail with `PluginConfigQuotaExceeded` so no plugin can exhaust `MAX_CONFIG_FILE_BYTES` and starve Core config writes. |
+| `MAX_PLUGIN_CONFIG_BYTES` | `16_384` (`16 KiB`) | Anti-DoS quota: maximum combined canonical UTF-8 byte length of all Top-Level `<plugin_id>::*` blocks owned by one **External** plugin inside one config tier file. Exceeding this cap on write MUST fail with `PluginConfigQuotaExceeded` so no plugin can exhaust `MAX_CONFIG_FILE_BYTES` and starve Core config writes. |
 
 ### 5.2 Secret Hygiene and Security Invariants (`STRAT-CONFIG-013`)
 
@@ -418,7 +418,7 @@ Given optional loaded tier trees `(device?, vault_shared?, vault_local?)`, activ
 
 - **No Default Dumping:** Read-only loading and write transactions MUST NOT inject unchanged schema or built-in defaults into any tier file. Only explicitly configured overrides are persisted.
 - **First-Time Initialization:** When `device` `config.nom` does not yet exist on disk, a host MAY create a valid minimal file (`NOM 1.0.0`, `config <new_entity_id> <now_utc> { config_spec 0.8.0; tier device }`) with zero blocks until the user or host mutates an option. `vault_shared` and `vault_local` files are created lazily on first write to that tier.
-- **Empty Scope Pruning:** When a mutation removes the final Field and final Nested Sub-Block from a plugin scope block (`<plugin_id>_*`) or an optional Core scope block, the **Config Writer** removes the empty Top-Level Block from that tier file (advancing `Entity.modified` per `NOM-SYNC-005` and recording a `deleted` tombstone when `tier == vault_shared` per `NOM-SYNC-007`).
+- **Empty Scope Pruning:** When a mutation removes the final Field and final Nested Sub-Block from a plugin scope block (`<plugin_id>::*`) or an optional Core scope block, the **Config Writer** removes the empty Top-Level Block from that tier file (advancing `Entity.modified` per `NOM-SYNC-005` and recording a `deleted` tombstone when `tier == vault_shared` per `NOM-SYNC-007`).
 
 #### 3. Atomic Write Transaction Model
 
@@ -462,7 +462,7 @@ Config Writers MUST preserve Layer 1 formatting (`NOM-SER-002`) and apply determ
 
 `vault_shared` configuration files (`<vault>/.stratomicon/config.nom`) participate directly in [`NOM Sync 1.0.0`](nom-sync-spec-1.0.0.md) reconciliation with zero special-case Layer 1 rules.
 
-To prevent unnecessary last-writer-wins loss when two devices concurrently edit **different options** inside the same `vault_shared` scope block (such as `editor` or `sample_config`), an implementation claiming the optional **Config Block Merge Extension** role registers the following pure, clock-free `NOM-SYNC-017` block-internal merge rule for `entity.directive == "config"` across all Top-Level Scope Blocks where `L_block.directive == R_block.directive`:
+To prevent unnecessary last-writer-wins loss when two devices concurrently edit **different options** inside the same `vault_shared` scope block (such as `editor` or `sample::config`), an implementation claiming the optional **Config Block Merge Extension** role registers the following pure, clock-free `NOM-SYNC-017` block-internal merge rule for `entity.directive == "config"` across all Top-Level Scope Blocks where `L_block.directive == R_block.directive`:
 
 ```text
 merge_block(B_block?, L_block, R_block) -> Merged(children) | Fallback
@@ -513,7 +513,7 @@ Layer 1 parsing/serialization failures reuse [NOM Base Appendix A.1 (`NOM-ERR-00
 | `DuplicateConfigField` | Framing Error | Duplicate known direct Entity Field (`config_spec`, `tier`, `vault_id`). | `STRAT-CONFIG-004` |
 | `InvalidConfigField` | Validation Error | Invalid or disallowed direct Entity Field (such as `vault_id` outside `vault_local` or mismatched `vault_id`), or invalid Core field constraint (such as non-loopback `server.bind_address`). | `STRAT-CONFIG-004`, `STRAT-CONFIG-008` |
 | `DuplicateConfigScope` | Resolver Diagnostic (`Warning`) / Write Error | Multiple Top-Level Scope Blocks share the same `<scope_directive>` within one config file (folded with warning on read; rejected on `save_raw_config`). | `STRAT-CONFIG-005`, `STRAT-CONFIG-014` |
-| `InvalidConfigScope` | Validation Error | Scope directive fails Core (`[a-z][a-z0-9-]{0,31}`) or Plugin (`<plugin_id>_<section>`) syntax, uses reserved directive, or uses `core` as plugin ID. | `STRAT-CONFIG-005`, `STRAT-CONFIG-009` |
+| `InvalidConfigScope` | Validation Error | Scope directive fails Core (`[a-z][a-z0-9-]{0,31}`) or Plugin (`<plugin_id>::<section>`) syntax, uses reserved directive, or uses `core` as plugin ID. | `STRAT-CONFIG-005`, `STRAT-CONFIG-009` |
 | `InvalidConfigKey` | Validation Error | Option key or sub-block directive does not match lowercase `[a-z][a-z0-9_-]{0,63}`. | `STRAT-CONFIG-006` |
 | `ConfigTierForbidden` | Write Error | Attempt to write a `device_only` or `local_only` scope/field into a disallowed tier. | `STRAT-CONFIG-007`, `STRAT-CONFIG-009`, `STRAT-CONFIG-014` |
 | `DisallowedConfigTier` | Resolver Diagnostic (`Warning`) | A `device_only` or `local_only` scope/field was encountered in a lower-trust tier file (`vault_shared` or `vault_local`) and ignored during resolution. | `STRAT-CONFIG-007`, `STRAT-CONFIG-014` |
@@ -624,12 +624,12 @@ config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
         }
     }
 
-    pdf_config 7rP2xQ 2026-12-05T12:00:00Z {
+    pdf::config 7rP2xQ 2026-12-05T12:00:00Z {
         default_zoom 100
         recent_tags "core" "guide"
     }
 
-    sample_ui 4dN8sK 2026-12-05T12:00:00Z {
+    sample::ui 4dN8sK 2026-12-05T12:00:00Z {
         bottom_panel_open true
         compact_layout false
     }
@@ -655,7 +655,7 @@ config 7nW3zKp8Qv 2026-12-05T12:10:00Z {
         tombstone_retention_days 45
     }
 
-    sample_config 6jK8mN 2026-12-05T12:10:00Z {
+    sample::config 6jK8mN 2026-12-05T12:10:00Z {
         default_mode compact
         pinned_tags "alpha" "beta"
         refresh_seconds 30
@@ -1005,7 +1005,7 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
     description "Sample external plugin configuration schema."
 
     block_rule cfg-sample 2026-12-05T12:00:00Z {
-        directive sample_config
+        directive sample::config
         applies_to config
         sub_blocks closed
         sub_block preset 0 32
@@ -1051,7 +1051,7 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
 
     sub_block_rule sub-preset 2026-12-05T12:00:00Z {
         directive preset
-        parent sample_config
+        parent sample::config
         unknown_fields preserve
         field label {
             name label
@@ -1081,7 +1081,7 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
     }
 
     block_rule cfg-sample-ui 2026-12-05T12:00:00Z {
-        directive sample_ui
+        directive sample::ui
         applies_to config
         max_stmts 32
         unknown_fields preserve
@@ -1128,7 +1128,7 @@ Hosts upgrading an existing pre-1.0 Draft v0.1 `config.nom` perform a one-time a
 | Root `config { ... }` (no header) | `NOM 1.0.0` + `config <new_entity_id> <now_utc> { config_spec 0.8.0; tier device; ... }` |
 | `section "<module>" { ... }` (except `file_handling`) | `<module> <new_block_id> <now_utc> { ... }` |
 | `section "file_handling" { option "<ext>" "<val>" }` | `file-handling <new_block_id> <now_utc> { handler <ext> { action <external\|none\|plugin>; [plugin_id <id>] } }` |
-| `plugin "<plugin_id>" { ... }` | `<plugin_id>_config <new_block_id> <now_utc> { ... }` |
+| `plugin "<plugin_id>" { ... }` | `<plugin_id>::config <new_block_id> <now_utc> { ... }` |
 | `option "<key>" <val>` | `<key> <val>` (enums such as `reduced_motion`, `ui_density`, `window_frame`, `window_header_mode`, `theme`, `level` convert from `QuotedString` to `BareWord`) |
 | `option_list "<key>" "a" "b"` (non-empty) | `<key> "a" "b"` |
 | `option_list "<key>"` (empty) | Omitted (`NOM-GRAM-001`) |

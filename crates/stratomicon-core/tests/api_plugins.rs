@@ -619,7 +619,7 @@ fn active_plugin_rulesets_compile_strictly_while_active_and_remove_on_disable_or
         .ruleset_registry()
         .all_block_rules()
         .iter()
-        .any(|rule| rule.directive() == "mock-external_config"));
+        .any(|rule| rule.directive() == "mock-external::config"));
 
     // Disabling mock-external immediately recompiles without its ruleset.
     let _ = core
@@ -922,7 +922,7 @@ fn write_synthetic_optional_block_plugin(core_dir: &Path) -> std::io::Result<()>
             "        path \"rulesets/diagram.nom\"\n",
             "    }\n\n",
             "    block_handler bh-diagram 2026-12-09T00:00:00Z {\n",
-            "        directive diagram-opt_card\n",
+            "        directive diagram-opt::card\n",
             "        applies_to *\n",
             "        tag_name stratomicon-diagram-block\n",
             "        priority 100\n",
@@ -940,7 +940,7 @@ fn write_synthetic_optional_block_plugin(core_dir: &Path) -> std::io::Result<()>
             "    namespace diagram-opt\n",
             "    description \"Optional diagram block schema.\"\n\n",
             "    block_rule blk-diagram-card 2026-12-09T00:00:00Z {\n",
-            "        directive diagram-opt_card\n",
+            "        directive diagram-opt::card\n",
             "        applies_to *\n",
             "        sub_blocks closed\n",
             "        unknown_fields preserve\n",
@@ -990,7 +990,7 @@ fn assert_optional_block_plugin_descriptor(core: &CoreApi) {
         assert_eq!(plugin.rulesets.len(), 1);
         assert_eq!(plugin.rulesets[0].path, "rulesets/diagram.nom");
         assert_eq!(plugin.block_handlers.len(), 1);
-        assert_eq!(plugin.block_handlers[0].directive, "diagram-opt_card");
+        assert_eq!(plugin.block_handlers[0].directive, "diagram-opt::card");
         assert_eq!(plugin.block_handlers[0].applies_to, vec!["*"]);
         assert_eq!(
             plugin.block_handlers[0].tag_name,
@@ -1026,22 +1026,22 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
     // 1. Optional plugin loads with zero permissions, ruleset, and block_handler.
     assert_optional_block_plugin_descriptor(&core);
 
-    // 2. Compiled ActiveSchema includes diagram-opt_card under External-parity namespace diagram-opt.
+    // 2. Compiled ActiveSchema includes diagram-opt::card under External-parity namespace diagram-opt.
     let active_schema = core.ruleset_registry();
     let diagram_rule = active_schema
         .all_block_rules()
         .iter()
-        .find(|rule| rule.directive() == "diagram-opt_card")
-        .expect("active schema must include diagram-opt_card block rule");
+        .find(|rule| rule.directive() == "diagram-opt::card")
+        .expect("active schema must include diagram-opt::card block rule");
     assert_eq!(diagram_rule.namespace(), "diagram-opt");
     assert_eq!(diagram_rule.origin(), RulesetOrigin::External);
 
-    // 3. Valid diagram-opt_card block saves and validates cleanly inside a STRAT-DOC document.
+    // 3. Valid diagram-opt::card block saves and validates cleanly inside a STRAT-DOC document.
     let valid_raw = concat!(
         "NOM 1.0.0\n\n",
         "document 7dOcM3rM01 2026-12-09T00:00:00Z {\n",
         "    doc_spec 0.1.0\n",
-        "    diagram-opt_card dRg1 2026-12-09T00:00:00Z {\n",
+        "    diagram-opt::card dRg1 2026-12-09T00:00:00Z {\n",
         "        body \"flowchart TD\\n    A[Start] --> B[End]\"\n",
         "        caption \"Architecture overview\"\n",
         "    }\n",
@@ -1085,28 +1085,28 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 
-    // 4. Disabling plugin removes diagram-opt_card from ActiveSchema while preserving descriptor metadata and Layer 1 document content.
+    // 4. Disabling plugin removes diagram-opt::card from ActiveSchema while preserving descriptor metadata and Layer 1 document content.
     let disabled = core
         .set_plugin_enabled("diagram-opt", false)
         .expect("disable diagram-opt");
     assert!(!disabled.active);
     assert!(!disabled.enabled);
     assert_eq!(disabled.block_handlers.len(), 1);
-    assert_eq!(disabled.block_handlers[0].directive, "diagram-opt_card");
+    assert_eq!(disabled.block_handlers[0].directive, "diagram-opt::card");
     assert!(
         !core
             .ruleset_registry()
             .all_block_rules()
             .iter()
-            .any(|rule| rule.directive() == "diagram-opt_card"),
-        "disabling diagram-opt must remove diagram-opt_card from active CompiledRegistry"
+            .any(|rule| rule.directive() == "diagram-opt::card"),
+        "disabling diagram-opt must remove diagram-opt::card from active CompiledRegistry"
     );
     let lossless_detail = core
         .get_entity("7dOcM3rM01")
         .expect("existing diagram document must stay readable when plugin is disabled");
     assert_eq!(
         lossless_detail.file.entity.blocks[0].directive,
-        "diagram-opt_card"
+        "diagram-opt::card"
     );
 
     // 5. Re-enabling plugin restores schema cleanly.
@@ -1118,7 +1118,7 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
         .ruleset_registry()
         .all_block_rules()
         .iter()
-        .any(|rule| rule.directive() == "diagram-opt_card"));
+        .any(|rule| rule.directive() == "diagram-opt::card"));
 
     let _ = fs::remove_dir_all(&workspace);
 }

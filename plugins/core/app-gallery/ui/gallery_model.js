@@ -3,14 +3,14 @@
 
 /**
  * Pure domain model, filtering, sorting, formatting, path sanitization, base64 codecs, clipboard
- * extraction, `.nom` `app-images_image` snippet generation, and preference helpers for
+ * extraction, `.nom` `app-images::image` snippet generation, and preference helpers for
  * Stratomicon's optional Core `app-gallery` plugin.
  */
 
 export const APP_GALLERY_PLUGIN_ID = "app-gallery";
 export const APP_GALLERY_SETTINGS_SECTION_ID = "gallery-settings";
 export const APP_GALLERY_WINDOW_TYPE_ID = "app-gallery:gallery";
-export const APP_IMAGES_BLOCK_DIRECTIVE = "app-images_image";
+export const APP_IMAGES_BLOCK_DIRECTIVE = "app-images::image";
 
 export const MAX_VAULT_BINARY_BYTES = 32 * 1024 * 1024;
 
@@ -83,7 +83,7 @@ const WINDOWS_RESERVED_NAME_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
  */
 
 /**
- * Builds a minimal canonical `NOM Base 1.0.0` `app-images_image` block snippet omitting default enum fields.
+ * Builds a minimal canonical `NOM Base 1.0.0` `app-images::image` block snippet omitting default enum fields.
  * @param {string} relativePath Vault-relative image path.
  * @param {string} [altText] Optional alt description.
  * @returns {string}

@@ -7,7 +7,7 @@ ruleset 9mCkExRs01 2026-12-06T00:00:00Z {
     description "Declarative configuration schema for the mock-external example plugin."
 
     block_rule cfg-mock-external 2026-12-06T00:00:00Z {
-        directive mock-external_config
+        directive mock-external::config
         applies_to config
         description "Persisted ping counter configuration for mock-external."
         unknown_fields reject

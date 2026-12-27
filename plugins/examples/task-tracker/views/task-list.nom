@@ -12,7 +12,7 @@ view 7vIwTskLs1 2026-12-23T00:00:00Z {
 
     source src001 2026-12-23T00:00:00Z {
         target entities
-        entity_type task-tracker_task
+        entity_type task-tracker::task
 
         filter flt001 {
             field status

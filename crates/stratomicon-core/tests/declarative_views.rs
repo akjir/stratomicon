@@ -443,7 +443,7 @@ plugin 7pLgExt001 2026-12-23T00:00:00Z {
 
         assert!(
             core.ruleset_registry()
-                .entity_rule("task-tracker_task")
+                .entity_rule("task-tracker::task")
                 .is_some(),
             "task-tracker ruleset must compile cleanly into ActiveSchema"
         );

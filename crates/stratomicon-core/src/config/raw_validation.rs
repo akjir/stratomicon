@@ -38,7 +38,7 @@ pub(super) fn validate_raw_config_blocks(
 ) -> Result<(), CoreError> {
     for block in blocks {
         ensure_tier_allows_directive(tier, &block.directive)?;
-        if block.directive.contains('_') {
+        if block.directive.contains("::") {
             validate_raw_plugin_scope_block(block)?;
             continue;
         }
@@ -244,7 +244,7 @@ fn validate_raw_plugin_policy_sub_block(sub_block: &BlockNode) -> Result<(), Cor
 }
 
 /// Validates field keys, value bounds, and nested sub-block directives inside a
-/// `<plugin_id>_<section>` Top-Level Block (`STRAT-CONFIG-006`) while permitting repeatable fields.
+/// `<plugin_id>::<section>` Top-Level Block (`STRAT-CONFIG-006`) while permitting repeatable fields.
 fn validate_raw_plugin_scope_block(block: &BlockNode) -> Result<(), CoreError> {
     for member in &block.children {
         match member {
@@ -376,7 +376,7 @@ mod tests {
                 "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
                 "    config_spec 0.8.0\n",
                 "    tier device\n\n",
-                "    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+                "    sample::config 3xN9rT 2026-12-06T12:00:00Z {\n",
                 "        BadKey \"ghost\"\n",
                 "    }\n",
                 "}\n",
@@ -386,7 +386,7 @@ mod tests {
                 "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
                 "    config_spec 0.8.0\n",
                 "    tier device\n\n",
-                "    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+                "    sample::config 3xN9rT 2026-12-06T12:00:00Z {\n",
                 "        _lead \"ghost\"\n",
                 "    }\n",
                 "}\n",
@@ -396,7 +396,7 @@ mod tests {
                 "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
                 "    config_spec 0.8.0\n",
                 "    tier device\n\n",
-                "    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+                "    sample::config 3xN9rT 2026-12-06T12:00:00Z {\n",
                 "        _HiddenSub sub1 {\n",
                 "            _InnerKey \"ghost\"\n",
                 "        }\n",
@@ -408,7 +408,7 @@ mod tests {
                 "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
                 "    config_spec 0.8.0\n",
                 "    tier device\n\n",
-                "    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+                "    sample::config 3xN9rT 2026-12-06T12:00:00Z {\n",
                 "        preset sub1 {\n",
                 "            BadNested \"ghost\"\n",
                 "        }\n",
@@ -428,7 +428,7 @@ mod tests {
             "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
             "    config_spec 0.8.0\n",
             "    tier device\n\n",
-            "    sample_config 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "    sample::config 3xN9rT 2026-12-06T12:00:00Z {\n",
             "        item \"one\"\n",
             "        item \"two\"\n",
             "        preset Compact_1 {\n",

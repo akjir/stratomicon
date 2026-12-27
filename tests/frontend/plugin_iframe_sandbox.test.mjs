@@ -2823,7 +2823,7 @@ test("RPC dispatcher caps concurrent modals, clamps payload strings, forwards se
     assert.equal(
         filterCoreEventForPlugin(
             {
-                event: { scope: { kind: "plugin", name: "_other" }, type: "config_changed" },
+                event: { scope: { kind: "plugin", name: "::other" }, type: "config_changed" },
                 seq: 1,
                 source: "core",
                 vaultEpoch: 1,
@@ -2831,7 +2831,7 @@ test("RPC dispatcher caps concurrent modals, clamps payload strings, forwards se
             { id: "", permissions: ["config:read"] }
         ),
         null,
-        "empty pluginId must never match _-prefixed plugin config scopes"
+        "empty pluginId must never match ::-prefixed plugin config scopes"
     );
     dispatcher.dispose();
 });

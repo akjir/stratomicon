@@ -78,7 +78,7 @@ pub(super) fn parse_block_ref_field<'a>(
             field.argument_location(0),
             entity_id,
             rule_id,
-            "Block reference directive must match [a-z][a-z0-9_-]{0,63}.",
+            "Block reference directive must be a valid lowercase directive (<seg> or <seg>::<seg>, 1..=64 bytes).",
         );
         return;
     };
@@ -503,7 +503,7 @@ fn parse_one_target_selector_token<'a>(
             field.argument_location(index),
             entity_id,
             rule_id,
-            "Target directive must be * or match [a-z][a-z0-9_-]{0,63}.",
+            "Target directive must be * or a valid lowercase directive (<seg> or <seg>::<seg>, 1..=64 bytes).",
         );
         return None;
     }
@@ -554,8 +554,18 @@ fn parse_rule_directive_field(
             field.argument_location(0),
             context.entity_id,
             rule_id,
-            "Target directive must match [a-z][a-z0-9_-]{0,63}.",
+            "Target directive must be a valid lowercase directive (<seg> or <seg>::<seg>, 1..=64 bytes).",
         );
+        return None;
+    }
+    if context.origin == Some(RulesetOrigin::Core) && raw.contains("::") {
+        sink.push(CompileError::new(
+            CompileErrorCode::InvalidDirectiveNamespace,
+            field.argument_location(0),
+            Some(context.entity_id.to_owned()),
+            Some(rule_id.to_owned()),
+            format!("Core directive `{raw}` must be unprefixed and must not contain `::`."),
+        ));
         return None;
     }
     if enforce_external_prefix && context.origin == Some(RulesetOrigin::External) {
@@ -566,7 +576,7 @@ fn parse_rule_directive_field(
                     field.argument_location(0),
                     Some(context.entity_id.to_owned()),
                     Some(rule_id.to_owned()),
-                    format!("External directive `{raw}` must start with `{namespace}_`."),
+                    format!("External directive `{raw}` must start with `{namespace}::`."),
                 ));
                 return None;
             }
@@ -824,5 +834,115 @@ ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
         exact_fields.push_str("    }\n}\n");
         let fields_ast = parse_nom_base_str(&exact_fields).expect("valid L1");
         assert!(check_ruleset(&fields_ast, Some((RulesetOrigin::Core, "core"))).is_ok());
+    }
+
+    #[test]
+    fn enforces_double_colon_namespace_qualification_for_core_and_external_rules() {
+        let valid_external = parse_nom_base_str(
+            "\
+NOM 1.0.0
+ruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace acme-ext
+    entity_rule e1 2026-12-05T12:00:00Z {
+        directive acme-ext::board
+        blocks closed
+        allow_block acme-ext::card 0 10
+    }
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive acme-ext::card
+        applies_to document acme-ext::board
+        sub_blocks closed
+        sub_block item 0 10
+    }
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive item
+        parent acme-ext::card
+    }
+}
+",
+        )
+        .expect("valid L1");
+        assert!(
+            check_ruleset(&valid_external, Some((RulesetOrigin::External, "acme-ext"))).is_ok()
+        );
+
+        let legacy_underscore = parse_nom_base_str(
+            "\
+NOM 1.0.0
+ruleset 2a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace acme-ext
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive acme-ext_card
+        applies_to *
+    }
+}
+",
+        )
+        .expect("valid L1");
+        let legacy_errors = check_ruleset(
+            &legacy_underscore,
+            Some((RulesetOrigin::External, "acme-ext")),
+        )
+        .expect_err("underscore prefix must fail");
+        assert_eq!(
+            legacy_errors[0].code,
+            CompileErrorCode::InvalidDirectiveNamespace
+        );
+
+        let core_qualified = parse_nom_base_str(
+            "\
+NOM 1.0.0
+ruleset 3a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace core
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive core::card
+        applies_to *
+    }
+}
+",
+        )
+        .expect("valid L1");
+        let core_errors = check_ruleset(&core_qualified, Some((RulesetOrigin::Core, "core")))
+            .expect_err("core directive with :: must fail");
+        assert_eq!(
+            core_errors[0].code,
+            CompileErrorCode::InvalidDirectiveNamespace
+        );
+
+        let foreign_sub_block = parse_nom_base_str(
+            "\
+NOM 1.0.0
+ruleset 4a2b3c4d5e 2026-12-05T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 1.0.0
+    namespace acme-ext
+    block_rule b1 2026-12-05T12:00:00Z {
+        directive acme-ext::card
+        applies_to *
+        sub_blocks open
+    }
+    sub_block_rule s1 2026-12-05T12:00:00Z {
+        directive other::item
+        parent acme-ext::card
+    }
+}
+",
+        )
+        .expect("valid L1");
+        let foreign_errors = check_ruleset(
+            &foreign_sub_block,
+            Some((RulesetOrigin::External, "acme-ext")),
+        )
+        .expect_err("foreign-namespaced sub_block_rule must not be treated as private");
+        assert_eq!(
+            foreign_errors[0].code,
+            CompileErrorCode::InvalidDirectiveNamespace
+        );
     }
 }

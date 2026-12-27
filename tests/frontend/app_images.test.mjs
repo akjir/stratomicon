@@ -10,7 +10,7 @@
  * - Multi-window `app-images:viewer` Tile Window (`windowMode: "multi"`, `placement: "none"`,
  *   `ribbonVisible: false`, `findWindowForVaultFile`, `onOpenVaultFile`, sibling nav, reactive move/
  *   change/delete, per-window `context.state`, and viewer-only `Settings -> Images`)
- * - `.nom` `app-images_image` `<stratomicon-image-block>` `block_handler` (Canonical Framed Block
+ * - `.nom` `app-images::image` `<stratomicon-image-block>` `block_handler` (Canonical Framed Block
  *   Card, resting `Open` via `shell.openVaultFile`, existing-vault image picker without inline import,
  *   missing-file error, `NOM-LEX-001` guards, and lossless `NOM-EXT-001` unknown-field preservation)
  */
@@ -272,7 +272,7 @@ function createFakeImagesShellHarness(initialFiles) {
 }
 
 test("image_model pure helpers handle binary sizes, aspect ratios, zoom steps, strict base64, and viewer preferences", () => {
-    assert.equal(APP_IMAGES_BLOCK_DIRECTIVE, "app-images_image");
+    assert.equal(APP_IMAGES_BLOCK_DIRECTIVE, "app-images::image");
     assert.equal(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, "app-images:viewer");
     assert.equal(formatByteSize(512), "512 B");
     assert.equal(formatByteSize(2048), "2.0 KiB");
@@ -575,7 +575,7 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
     }
 });
 
-test("stratomicon-image-block renders app-images_image card, routes Open via shell.openVaultFile, picks existing vault images without inline import, and preserves NOM-EXT-001", async () => {
+test("stratomicon-image-block renders app-images::image card, routes Open via shell.openVaultFile, picks existing vault images without inline import, and preserves NOM-EXT-001", async () => {
     const harness = createFakeImagesShellHarness([
         makeImageEntry("assets/arch.png", 4096),
         makeImageEntry("assets/logo.webp", 2048),

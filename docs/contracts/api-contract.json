@@ -7098,7 +7098,7 @@
     },
     {
       "code": "invalid_plugin_directive_namespace",
-      "description": "External plugin handler directive missing <plugin_id>_ prefix.",
+      "description": "External or optional Core plugin handler directive missing <plugin_id>:: prefix.",
       "httpStatus": 400,
       "source": "plugin"
     },

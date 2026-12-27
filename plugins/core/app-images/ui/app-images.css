@@ -224,7 +224,7 @@ html[data-theme="light"] .image-block-stage[data-backdrop="light"] .inline-place
     gap: 12px;
 }
 
-/* .nom app-images_image block (Canonical Framed Block Card) */
+/* .nom app-images::image block (Canonical Framed Block Card) */
 
 .image-block-resting {
     display: flex;

@@ -86,7 +86,7 @@
     <line x1="14" y1="28" x2="344" y2="28" class="divider" />
     <text x="14" y="45" class="mono-green">ruleset_file { path } (STRAT-RULESET 0.5.0)</text>
     <text x="14" y="61" class="mono-green">view_file { path } (table | list | board)</text>
-    <text x="14" y="76" class="mono-purple">entity/block_handler (&lt;id&gt;_&lt;noun&gt; Opt Core + Ext)</text>
+    <text x="14" y="76" class="mono-purple">entity/block_handler (&lt;id&gt;::&lt;noun&gt; Opt Core + Ext)</text>
     <text x="14" y="91" class="mono-purple">file_handler { extensions, mime_types, window_slot }</text>
   </g>
 

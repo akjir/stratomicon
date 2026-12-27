@@ -98,7 +98,7 @@ pub struct EntityLink {
 pub struct EntitySummary {
     /// Number of Top-Level Blocks inside the entity.
     pub block_count: usize,
-    /// Root `<entity_directive>` name (for example `document`, `template`, or `<plugin_id>_*`).
+    /// Root `<entity_directive>` name (for example `document`, `template`, or `<plugin_id>::*`).
     pub directive: String,
     /// Direct Entity Fields stored on the root Entity node in declaration order.
     pub fields: Vec<FieldNode>,

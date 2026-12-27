@@ -46,7 +46,7 @@ pub enum PluginError {
     },
     /// Requested or declared command/hook name is invalid or undeclared.
     InvalidCommandName,
-    /// External `entity_handler` or `block_handler` directive did not start with `<plugin_id>_`.
+    /// External or optional Core `entity_handler` or `block_handler` directive did not start with `<plugin_id>::`.
     InvalidDirectiveNamespace,
     /// Plugin identifier failed `[a-z][a-z0-9-]{0,31}` or reserved `"core"` validation.
     InvalidIdentifier,

@@ -222,7 +222,7 @@ view 7vIwCas001 2026-12-23T00:00:00Z {
 
     source src001 2026-12-23T00:00:00Z {
         target entities
-        entity_type acme_task
+        entity_type acme::task
 
         filter flt001 {
             field project
@@ -259,7 +259,7 @@ view 7vIwCas001 2026-12-23T00:00:00Z {
             Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,

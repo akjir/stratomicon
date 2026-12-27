@@ -1236,7 +1236,7 @@ mod tests {
         for index in 0..120 {
             let _ = write!(
                 many_scopes,
-                "    p-{index:03}_config b{index:05} 2026-12-06T12:00:00Z {{\n        k 1\n    }}\n\n"
+                "    p-{index:03}::config b{index:05} 2026-12-06T12:00:00Z {{\n        k 1\n    }}\n\n"
             );
         }
         many_scopes.push_str(

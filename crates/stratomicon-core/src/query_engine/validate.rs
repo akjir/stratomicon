@@ -775,7 +775,7 @@ mod tests {
                         filters: vec![QueryFilter::Not {
                             filter: Box::new(QueryFilter::Not {
                                 filter: Box::new(QueryFilter::EntityType {
-                                    directive: "acme_task".to_owned(),
+                                    directive: "acme::task".to_owned(),
                                 }),
                             }),
                         }],
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(
             validated.filter,
             Some(ValidatedFilter::And(vec![
-                ValidatedFilter::EntityType("acme_task".to_owned()),
+                ValidatedFilter::EntityType("acme::task".to_owned()),
                 ValidatedFilter::Field(ValidatedFieldFilter {
                     arg_index: None,
                     block_directive: None,

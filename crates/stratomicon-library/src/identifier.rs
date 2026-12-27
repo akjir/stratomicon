@@ -5,8 +5,9 @@
 
 use crate::uri;
 
-/// Maximum permitted byte length for a Stratomicon config section suffix (`STRAT-CONFIG-005`).
-pub const MAX_CONFIG_SECTION_SUFFIX_BYTES: usize = 31;
+/// Maximum permitted byte length for a Stratomicon config section suffix (`STRAT-CONFIG-005`:
+/// `32` `<plugin_id>` + `2` `"::"` + `30` `<section>` = `64` `MAX_IDENTIFIER_BYTES`).
+pub const MAX_CONFIG_SECTION_SUFFIX_BYTES: usize = 30;
 
 /// Maximum permitted byte length for a Stratomicon identifier.
 pub const MAX_IDENTIFIER_BYTES: usize = 64;
@@ -14,7 +15,7 @@ pub const MAX_IDENTIFIER_BYTES: usize = 64;
 /// Maximum permitted byte length for a canonical plugin ID or ruleset namespace (`STRAT-PLUGIN-004`).
 pub const MAX_PLUGIN_ID_BYTES: usize = 32;
 
-/// Validates a `STRAT-CONFIG 0.8.0` plugin section suffix (`[a-z][a-z0-9-]{0,30}`, zero `_`).
+/// Validates a `STRAT-CONFIG 0.10.0` plugin section suffix (`[a-z][a-z0-9-]{0,29}`, zero `_`).
 #[must_use]
 pub fn is_valid_config_section_suffix(candidate: &str) -> bool {
     is_valid_lowercase_hyphen_identifier(candidate, MAX_CONFIG_SECTION_SUFFIX_BYTES)
@@ -72,7 +73,23 @@ pub fn is_valid_identifier(candidate: &str) -> bool {
     })
 }
 
-/// Validates a lowercase letter-prefixed identifier (`[a-z][a-z0-9_-]{0,63}`).
+/// Validates a lowercase Layer 2 `.nom` directive (`<seg>` or `<seg>::<seg>`, `1..=64` ASCII bytes,
+/// where `<seg>` matches `[a-z][a-z0-9_-]*`).
+#[must_use]
+pub fn is_valid_lowercase_directive(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.len() > MAX_IDENTIFIER_BYTES {
+        return false;
+    }
+    match candidate.split_once("::") {
+        Some((namespace_part, local_part)) => {
+            is_valid_lowercase_identifier(namespace_part)
+                && is_valid_lowercase_identifier(local_part)
+        }
+        None => is_valid_lowercase_identifier(candidate),
+    }
+}
+
+/// Validates a lowercase letter-prefixed single-segment identifier (`[a-z][a-z0-9_-]{0,63}`).
 #[must_use]
 pub fn is_valid_lowercase_identifier(candidate: &str) -> bool {
     let bytes = candidate.as_bytes();
@@ -87,16 +104,32 @@ pub fn is_valid_lowercase_identifier(candidate: &str) -> bool {
     })
 }
 
-/// Validates a canonical `STRAT-RULESET 0.5.0` namespace (`[a-z][a-z0-9-]{0,31}`, zero `_`).
+/// Validates a canonical `STRAT-RULESET` namespace (`[a-z][a-z0-9-]{0,31}`, zero `_`).
 #[must_use]
 pub fn is_valid_namespace(candidate: &str) -> bool {
     is_valid_lowercase_hyphen_identifier(candidate, MAX_PLUGIN_ID_BYTES)
 }
 
-/// Validates a canonical `STRAT-PLUGIN 0.2.0` plugin identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
+/// Validates a canonical `STRAT-PLUGIN` plugin identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
 #[must_use]
 pub fn is_valid_plugin_id(candidate: &str) -> bool {
     is_valid_namespace(candidate) && candidate != "core"
+}
+
+/// Validates an external or optional-Core namespaced directive (`<namespace>::[a-z][a-z0-9_-]*`,
+/// `<= 64` ASCII bytes, where `namespace` is a valid non-`"core"` plugin identifier).
+#[must_use]
+pub fn is_validly_prefixed_directive(directive: &str, namespace: &str) -> bool {
+    if directive.len() > MAX_IDENTIFIER_BYTES || !is_valid_plugin_id(namespace) {
+        return false;
+    }
+    let Some(local_suffix) = directive
+        .strip_prefix(namespace)
+        .and_then(|after_namespace| after_namespace.strip_prefix("::"))
+    else {
+        return false;
+    };
+    is_valid_lowercase_identifier(local_suffix)
 }
 
 /// Sanitizes an arbitrary string into a safe lowercase filename slug token (`[a-z0-9_-]+`).
@@ -267,6 +300,37 @@ mod tests {
         assert!(is_valid_lowercase_identifier("blocks-outline"));
         assert!(!is_valid_lowercase_identifier("0invalid"));
         assert!(!is_valid_lowercase_identifier("_invalid"));
+        assert!(!is_valid_lowercase_identifier("app-images::image"));
+
+        assert!(is_valid_lowercase_directive("document"));
+        assert!(is_valid_lowercase_directive("app-images::image"));
+        assert!(is_valid_lowercase_directive("acme-ext::item_ref"));
+        assert!(!is_valid_lowercase_directive("app-images:image"));
+        assert!(!is_valid_lowercase_directive("app-images::"));
+        assert!(!is_valid_lowercase_directive("::image"));
+        assert!(!is_valid_lowercase_directive("app-images::0bad"));
+        assert!(!is_valid_lowercase_directive("app-images::a::b"));
+        assert!(!is_valid_lowercase_directive("App::image"));
+
+        assert!(is_validly_prefixed_directive(
+            "app-images::image",
+            "app-images"
+        ));
+        assert!(is_validly_prefixed_directive(
+            "acme-ext::item_ref",
+            "acme-ext"
+        ));
+        assert!(!is_validly_prefixed_directive(
+            "app-images_image",
+            "app-images"
+        ));
+        assert!(!is_validly_prefixed_directive("app-images::", "app-images"));
+        assert!(!is_validly_prefixed_directive(
+            "app-images::0bad",
+            "app-images"
+        ));
+        assert!(!is_validly_prefixed_directive("core::doc", "core"));
+        assert!(!is_validly_prefixed_directive("acme-ext::card", "acme"));
     }
 
     #[test]

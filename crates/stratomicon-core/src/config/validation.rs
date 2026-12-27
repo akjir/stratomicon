@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use stratomicon_library::is_valid_entity_id;
 use stratomicon_library::nom_base::{ArgumentToken, BlockMember, BlockNode, FieldNode, FileNode};
+use stratomicon_library::{is_valid_config_section_suffix, is_valid_entity_id};
 
 use crate::error::CoreError;
 use crate::history::{
@@ -27,7 +27,7 @@ use super::types::{
 /// Canonical `STRAT-CONFIG` entity schema version (`STRAT-CONFIG-004`).
 pub(super) const CONFIG_SPEC_VERSION: &str = "0.8.0";
 
-/// Maximum Top-Level `<plugin_id>_*` blocks owned by one plugin per config file (`STRAT-CONFIG-012`).
+/// Maximum Top-Level `<plugin_id>::*` blocks owned by one plugin per config file (`STRAT-CONFIG-012`).
 pub(super) const MAX_BLOCKS_PER_PLUGIN: usize = 8;
 
 /// Maximum combined canonical UTF-8 bytes owned by one External plugin per tier file (`STRAT-CONFIG-012`).
@@ -76,9 +76,9 @@ struct ParsedConfigHeaders {
     vault_id: Option<String>,
 }
 
-/// Maps a `<scope_directive>` back into [`ConfigScope`] (primary `<plugin_id>_config` -> `Plugin`).
+/// Maps a `<scope_directive>` back into [`ConfigScope`] (primary `<plugin_id>::config` -> `Plugin`).
 pub(super) fn directive_to_scope(directive: &str) -> Option<ConfigScope> {
-    if let Some((plugin_id, section)) = directive.split_once('_') {
+    if let Some((plugin_id, section)) = directive.split_once("::") {
         if section == "config" && is_valid_plugin_namespace(plugin_id) {
             return Some(ConfigScope::Plugin(plugin_id.to_owned()));
         }
@@ -282,7 +282,7 @@ pub(super) fn scope_to_directive(scope: &ConfigScope) -> Result<String, CoreErro
             if !is_valid_plugin_namespace(plugin_id) {
                 return Err(CoreError::ConfigInvalidScope);
             }
-            Ok(format!("{plugin_id}_config"))
+            Ok(format!("{plugin_id}::config"))
         }
     }
 }
@@ -629,16 +629,10 @@ fn is_valid_loopback_bind_address(raw: &str) -> bool {
     port != 0 && matches!(host, "127.0.0.1" | "[::1]" | "localhost")
 }
 
-/// Returns true when `section` is a valid plugin config section suffix (`[a-z][a-z0-9-]{0,30}`).
+/// Returns true when `section` is a valid plugin config section suffix (`[a-z][a-z0-9-]{0,29}`).
 #[must_use]
 fn is_valid_plugin_section_suffix(section: &str) -> bool {
-    let bytes = section.as_bytes();
-    if bytes.is_empty() || bytes.len() > 31 || !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    is_valid_config_section_suffix(section)
 }
 
 /// Recursively enforces depth, statement count, sub-block count, and string byte bounds inside a block.
@@ -723,7 +717,7 @@ fn validate_single_scope_block<'a>(
     if reject_duplicate_scopes && !seen_directives.insert(block.directive.as_str()) {
         return Err(CoreError::ConfigInvalidScope);
     }
-    let Some((plugin_id, section)) = block.directive.split_once('_') else {
+    let Some((plugin_id, section)) = block.directive.split_once("::") else {
         if !is_valid_core_module_name(&block.directive) {
             return Err(CoreError::ConfigInvalidScope);
         }

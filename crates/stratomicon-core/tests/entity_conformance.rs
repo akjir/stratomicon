@@ -41,7 +41,7 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
     namespace acme-board
 
     entity_rule ent-board 2026-12-06T00:00:00Z {
-        directive acme-board_board
+        directive acme-board::board
         blocks open
         field board_spec {
             name board_spec
@@ -55,8 +55,8 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
     }
 
     block_rule blk-card 2026-12-06T00:00:00Z {
-        directive acme-board_card
-        applies_to acme-board_board document
+        directive acme-board::card
+        applies_to acme-board::board document
         sub_blocks open
         field status {
             name status
@@ -85,7 +85,7 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
 
     sub_block_rule sub-detail 2026-12-06T00:00:00Z {
         directive detail
-        parent acme-board_card
+        parent acme-board::card
         field note {
             name note
             cardinality 1 1
@@ -150,12 +150,12 @@ fn sample_acme_board_request() -> CreateEntityRequest {
                     span: None,
                 }),
             ],
-            directive: "acme-board_card".into(),
+            directive: "acme-board::card".into(),
             id: "c1aBcD".into(),
             modified: None,
             span: None,
         }],
-        directive: "acme-board_board".into(),
+        directive: "acme-board::board".into(),
         fields: vec![FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::BareWord("1.0.0".into())],
@@ -196,7 +196,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .expect("core plugins must load");
 
     // Verify Schema Introspection exposes app-docs's 6 STRAT-DOC blocks plus optional Core
-    // app-images's external-namespaced app-images_image block.
+    // app-images's external-namespaced app-images::image block.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
     assert!(registry.entity_rule("template").is_some());
@@ -208,7 +208,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     assert_eq!(
         doc_blocks,
         vec![
-            "app-images_image",
+            "app-images::image",
             "callout",
             "checklist",
             "code",
@@ -220,8 +220,8 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     let image_rule = registry
         .block_rules_for_entity("document")
         .into_iter()
-        .find(|rule| rule.directive() == "app-images_image")
-        .expect("app-images_image block rule must exist when app-images is active");
+        .find(|rule| rule.directive() == "app-images::image")
+        .expect("app-images::image block rule must exist when app-images is active");
     assert_eq!(image_rule.namespace(), "app-images");
     assert_eq!(image_rule.origin(), RulesetOrigin::External);
     let tpl_blocks: Vec<&str> = registry
@@ -316,13 +316,13 @@ fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_d
 
     assert!(core
         .ruleset_registry()
-        .entity_rule("acme-board_board")
+        .entity_rule("acme-board::board")
         .is_some());
 
     // 1. Decision 4A: structured write missing required `board_spec` MUST fail with SchemaValidationFailed.
     let invalid_create = core.create_entity(&CreateEntityRequest {
         blocks: Vec::new(),
-        directive: "acme-board_board".into(),
+        directive: "acme-board::board".into(),
         fields: Vec::new(),
         relative_path: Some("boards/Bad.nom".into()),
         title: "Bad".into(),
@@ -337,15 +337,15 @@ fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_d
         .create_entity(&sample_acme_board_request())
         .expect("valid external entity must create");
     assert!(created.validation.is_conformant());
-    assert_eq!(created.file.entity.directive, "acme-board_board");
+    assert_eq!(created.file.entity.directive, "acme-board::board");
 
     // 3. Universal SQLite query matches external block_fields & FieldRef backlinks automatically.
     let filtered = core
         .list_entities(&EntityFilter {
-            block_directive: Some("acme-board_card".into()),
+            block_directive: Some("acme-board::card".into()),
             block_field_name: Some("status".into()),
             block_field_value: Some("open".into()),
-            directive: Some("acme-board_board".into()),
+            directive: Some("acme-board::board".into()),
             ..EntityFilter::default()
         })
         .expect("query external entity");
@@ -378,7 +378,7 @@ fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_d
     assert_eq!(moved.file.entity.id, created.file.entity.id);
     let rebuilt = core.rebuild_index().expect("rebuild sqlite");
     assert_eq!(
-        rebuilt.entity_counts_by_directive.get("acme-board_board"),
+        rebuilt.entity_counts_by_directive.get("acme-board::board"),
         Some(&1)
     );
 
@@ -825,7 +825,7 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
                         span: None,
                     }),
                 ],
-                directive: "app-images_image".into(),
+                directive: "app-images::image".into(),
                 id: "imgBlk0001".into(),
                 modified: None,
                 span: None,
@@ -875,8 +875,8 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
         vec!["src", "alt", "caption", "align", "width", "backdrop", "x_custom"]
     );
 
-    // Disabling optional Core app-images removes app-images_image from CompiledRegistry,
-    // deactivates app-gallery, and preserves existing app-images_image blocks losslessly.
+    // Disabling optional Core app-images removes app-images::image from CompiledRegistry,
+    // deactivates app-gallery, and preserves existing app-images::image blocks losslessly.
     let config_file = vault_dir.join(".stratomicon").join("test-config.nom");
     core.configure_config_path(&config_file)
         .expect("configure config path");
@@ -889,8 +889,8 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
             .ruleset_registry()
             .block_rules_for_entity("document")
             .into_iter()
-            .any(|rule| rule.directive() == "app-images_image"),
-        "disabling app-images must unload app-images_image ruleset"
+            .any(|rule| rule.directive() == "app-images::image"),
+        "disabling app-images must unload app-images::image ruleset"
     );
     let gallery_after = core
         .list_plugins()
@@ -902,11 +902,11 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
         stratomicon_core::PluginStatus::DisabledByDependency
     );
     let reloaded_without_images = core.get_entity(&created.file.entity.id).expect(
-        "existing document with app-images_image must stay readable when app-images is disabled",
+        "existing document with app-images::image must stay readable when app-images is disabled",
     );
     assert_eq!(
         reloaded_without_images.file.entity.blocks[0].directive,
-        "app-images_image"
+        "app-images::image"
     );
     assert!(reloaded_without_images.validation.is_conformant());
 

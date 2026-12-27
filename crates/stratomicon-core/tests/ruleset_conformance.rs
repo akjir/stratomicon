@@ -209,7 +209,7 @@ ruleset 3tTmPqR8Wz 2026-12-05T12:00:00Z {
     description "Fictional external plugin ruleset extending record with nested sub-blocks."
 
     block_rule blk-card 2026-12-05T12:00:00Z {
-        directive acme_card
+        directive acme::card
         applies_to record
         sub_blocks closed
         sub_block detail 0 64
@@ -241,7 +241,7 @@ ruleset 3tTmPqR8Wz 2026-12-05T12:00:00Z {
 
     sub_block_rule sub-detail 2026-12-05T12:00:00Z {
         directive detail
-        parent acme_card detail
+        parent acme::card detail
         sub_blocks closed
         sub_block detail 0 32
         field complete {
@@ -451,7 +451,7 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
     description "Sample external plugin configuration schema."
 
     block_rule cfg-sample 2026-12-05T12:00:00Z {
-        directive sample_config
+        directive sample::config
         applies_to config
         sub_blocks closed
         sub_block preset 0 32
@@ -497,7 +497,7 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
 
     sub_block_rule sub-preset 2026-12-05T12:00:00Z {
         directive preset
-        parent sample_config
+        parent sample::config
         unknown_fields preserve
         field label {
             name label
@@ -527,7 +527,7 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
     }
 
     block_rule cfg-sample-ui 2026-12-05T12:00:00Z {
-        directive sample_ui
+        directive sample::ui
         applies_to config
         max_stmts 32
         unknown_fields preserve
@@ -632,16 +632,16 @@ fn compiles_appendix_b_examples_with_introspection_and_order_independence() {
     assert_eq!(weight_slot.default_value(), Some(&DefaultValue::Float(0.5)));
 
     let detail_rule = reg_a
-        .resolve_sub_block_rule("acme", "acme_card", "detail", false)
+        .resolve_sub_block_rule("acme", "acme::card", "detail", false)
         .expect("plugin-private detail");
     assert!(detail_rule.is_plugin_private());
     assert_eq!(
         detail_rule.parents(),
-        &TargetSelector::Explicit(vec!["acme_card".to_owned(), "detail".to_owned()])
+        &TargetSelector::Explicit(vec!["acme::card".to_owned(), "detail".to_owned()])
     );
     assert!(
         reg_a
-            .resolve_sub_block_rule("other", "acme_card", "detail", true)
+            .resolve_sub_block_rule("other", "acme::card", "detail", true)
             .is_none(),
         "plugin-private rule must not attach to a different owner namespace"
     );
@@ -676,7 +676,7 @@ fn validates_appendix_b2_record_depth_8_recursion_and_concurrent_reentrancy() {
     let deep_record = r#"NOM 1.0.0
 
 record 8jKaCdOkD2 2026-12-05T12:05:00Z {
-    acme_card c1 2026-12-05T12:00:00Z {
+    acme::card c1 2026-12-05T12:00:00Z {
         state active
         deadline 2026-12-31
         related 8jKaCdOkD2:c1:d1
@@ -777,7 +777,7 @@ config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
         }
     }
 
-    sample_config b-sc 2026-12-05T12:00:00Z {
+    sample::config b-sc 2026-12-05T12:00:00Z {
         schema_version 1.0.0
         default_mode detailed
         refresh_seconds 30
@@ -789,7 +789,7 @@ config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
         }
     }
 
-    sample_ui b-su 2026-12-05T12:00:00Z {
+    sample::ui b-su 2026-12-05T12:00:00Z {
         bottom_panel_open false
         compact_layout true
     }
@@ -1178,14 +1178,14 @@ ruleset 2a2b3c4d5e 2026-12-05T12:00:00Z {
     version 1.0.0
     namespace acme
     block_rule b1 2026-12-05T12:00:00Z {
-        directive acme_box
+        directive acme::box
         applies_to doc
         sub_blocks closed
         sub_block item 0 10
     }
     sub_block_rule s1 2026-12-05T12:00:00Z {
         directive item
-        parent acme_box
+        parent acme::box
         sub_blocks closed
         sub_block leaf 0 10
         field value {
@@ -1224,14 +1224,14 @@ ruleset 4a2b3c4d5e 2026-12-05T12:00:00Z {
     version 1.0.0
     namespace beta
     block_rule b1 2026-12-05T12:00:00Z {
-        directive beta_box
+        directive beta::box
         applies_to doc
         sub_blocks closed
         sub_block item 0 10
     }
     sub_block_rule s1 2026-12-05T12:00:00Z {
         directive item
-        parent beta_box
+        parent beta::box
         sub_blocks closed
         sub_block leaf 0 10
         field value {
@@ -1269,7 +1269,7 @@ fn isolates_plugin_private_sub_blocks_across_namespaces_and_supports_cross_rules
 
     let doc = r"NOM 1.0.0
 doc 9z8y7x6w5v 2026-12-05T12:00:00Z {
-    acme_box b1 2026-12-05T12:00:00Z {
+    acme::box b1 2026-12-05T12:00:00Z {
         item i1 {
             value 42
             leaf l1 {
@@ -1277,7 +1277,7 @@ doc 9z8y7x6w5v 2026-12-05T12:00:00Z {
             }
         }
     }
-    beta_box b2 2026-12-05T12:00:00Z {
+    beta::box b2 2026-12-05T12:00:00Z {
         item i1 {
             value true
             leaf l1 {

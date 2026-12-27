@@ -23,7 +23,7 @@ Every Stratomicon plugin belongs to exactly one of three tiers:
 | **Tier 2: Optional Core** | `origin core`, `required false` | Yes (Settings -> Plugins) | Excluded from mandatory `STRAT-DOC` core blocks; documented in `plugins/core/<id>/README.md` and `docs/guides/plugins.md` | Permitted with explicit user approval and `vendor/` manifest |
 | **Tier 3: External** | `origin external` | Yes (opt-in trust policy) | Self-contained outside Stratomicon core specs | Permitted (`vendor/` convention recommended) |
 
-Optional Core plugins (`app-images`, `app-gallery`, `app-pdf`, and future first-party integrations such as a table plugin) MUST NOT add domain entities or blocks to `STRAT-DOC`'s mandatory core set or `plugins/core/app-docs/`. Under this tier model, `app-images` operates as an Optional Core plugin owning the prefixed `app-images_image` block (`plugins/core/app-images/rulesets/image.nom` under `namespace app-images`) with strict external-plugin parity, while `app-gallery` operates as an Optional Core plugin declaring `requires app-images`. Mermaid diagrams were extracted under this tier model into the standalone Tier 3 external plugin repository `stratomicon-mermaid`.
+Optional Core plugins (`app-images`, `app-gallery`, `app-pdf`, and future first-party integrations such as a table plugin) MUST NOT add domain entities or blocks to `STRAT-DOC`'s mandatory core set or `plugins/core/app-docs/`. Under this tier model, `app-images` operates as an Optional Core plugin owning the prefixed `app-images::image` block (`plugins/core/app-images/rulesets/image.nom` under `namespace app-images`) with strict external-plugin parity, while `app-gallery` operates as an Optional Core plugin declaring `requires app-images`. Mermaid diagrams were extracted under this tier model into the standalone Tier 3 external plugin repository `stratomicon-mermaid`.
 
 ### 1.1 Separation of Code Auditability and Technical Runtime Isolation
 
@@ -39,9 +39,9 @@ Ownership tiers (`Core` vs `External`) are complemented by an orthogonal trust p
 
 All external JavaScript UI plugins execute inside isolated `<iframe sandbox="allow-scripts">` contexts communicating solely over permission-checked `plugin-bridge/1` `MessageChannel` RPC (never via main-realm ES-module `import()`). Verified Core plugins remain directly integrated in the App Shell, and declarative-only plugins (including `.nom` views) execute zero JavaScript. UI labels, warnings, and documentation MUST continue disclosing remaining risks honestly: isolated external UI plugins can still exercise explicitly granted permissions and control content (including potential UI spoofing) inside their own panel.
 
-### 2. Directive Naming Blueprint (`<plugin_id>_<noun>`)
+### 2. Directive Naming Blueprint (`<plugin_id>::<noun>`)
 
-All Optional Core plugins (`origin == Core && !required`) and External plugins defining `.nom` entities or Top-Level Blocks MUST name directives using `<plugin_id>_<noun>` (for example `app-images_image`, `stratomicon-mermaid_diagram`, `acme_card`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and compiled by `stratomicon-core` under `(RulesetOrigin::External, plugin_id)`:
+All Optional Core plugins (`origin == Core && !required`) and External plugins defining `.nom` entities or Top-Level Blocks MUST name directives using `<plugin_id>::<noun>` (for example `app-images::image`, `stratomicon-mermaid::diagram`, `acme::card`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and compiled by `stratomicon-core` under `(RulesetOrigin::External, plugin_id)`:
 
 - Visually distinguishes optional or third-party blocks from universal `STRAT-DOC` blocks.
 - Preserves lossless portability between Tier 2 (Optional Core) and Tier 3 (External) without vault migration under `STRAT-RULESET-010`.
@@ -66,7 +66,7 @@ All Optional Core plugins (`origin == Core && !required`) and External plugins d
 When no active `block_handler` (or `entity_handler`) claims a node and no active `STRAT-RULESET` rule governs it:
 
 - The App Shell exposes read-only inactive-handler metadata (`shell.nomViews.resolveInactiveBlockHandler` / `resolveInactiveEntityHandler`) from discovered plugin descriptors without activating the plugin.
-- `app-docs` renders a visually distinct non-editable read-only fallback card with a notice banner identifying the exact inactive plugin and status (with a direct **Open plugin settings** button), or the `<plugin_id>_` directive prefix when uninstalled, blocking visual inline edit while preserving all raw Layer 1 `.nom` fields losslessly for Raw `.nom` editing (`NOM-EXT-001`).
+- `app-docs` renders a visually distinct non-editable read-only fallback card with a notice banner identifying the exact inactive plugin and status (with a direct **Open plugin settings** button), or the `<plugin_id>::` directive prefix when uninstalled, blocking visual inline edit while preserving all raw Layer 1 `.nom` fields losslessly for Raw `.nom` editing (`NOM-EXT-001`).
 
 ## Consequences
 

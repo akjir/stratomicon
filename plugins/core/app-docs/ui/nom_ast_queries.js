@@ -7,8 +7,9 @@
 
 const BASE62_ENTITY_ID_PATTERN = /^[0-9A-Za-z]{10}$/;
 const BLOCK_ID_PATTERN = /^[0-9A-Za-z][0-9A-Za-z_-]{0,63}$/;
-const DIRECTIVE_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const DIRECTIVE_SEGMENT_PATTERN = /^[a-z][a-z0-9_-]*$/;
 const MAX_ADDRESS_BLOCK_DEPTH = 7;
+const MAX_DIRECTIVE_LENGTH = 64;
 
 /**
  * Produces a deep mutable clone of any JSON-serializable `.nom` AST node or array.
@@ -58,7 +59,7 @@ export function collectUsedBlockIds(file) {
 }
 
 /**
- * Formats a snake_case or kebab-case `.nom` directive name as a clean Sentence-case UI label.
+ * Formats a snake_case, kebab-case, or `::`-qualified `.nom` directive name as a clean Sentence-case UI label.
  * @param {string | null | undefined} directive Lowercase `.nom` directive identifier.
  * @returns {string}
  */
@@ -66,12 +67,12 @@ export function formatDirectiveLabel(directive) {
     if (typeof directive !== "string" || directive.trim().length === 0) {
         return "Block";
     }
-    const words = directive.trim().replace(/[_-]+/g, " ");
+    const words = directive.trim().replace(/::|[_-]+/g, " ");
     return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 /**
- * Formats a possibly `<namespace>_<local>` plugin directive as a clean UI label, stripping the
+ * Formats a possibly `<namespace>::<local>` plugin directive as a clean UI label, stripping the
  * non-core namespace prefix when unique and appending ` (${namespace})` only on collisions.
  * @param {string | null | undefined} directive Lowercase `.nom` directive identifier.
  * @param {string | null | undefined} [namespace] Owning ruleset namespace (`"core"` or `<plugin_id>`).
@@ -84,8 +85,8 @@ export function formatNamespacedDirectiveLabel(directive, namespace = null, disa
     }
     const trimmed = directive.trim();
     const ns = typeof namespace === "string" ? namespace.trim() : "";
-    if (ns.length > 0 && ns !== "core" && trimmed.startsWith(`${ns}_`)) {
-        const localPart = trimmed.slice(ns.length + 1);
+    if (ns.length > 0 && ns !== "core" && trimmed.startsWith(`${ns}::`)) {
+        const localPart = trimmed.slice(ns.length + 2);
         if (localPart.length > 0) {
             const baseLabel = formatDirectiveLabel(localPart);
             return disambiguate ? `${baseLabel} (${ns})` : baseLabel;
@@ -261,12 +262,28 @@ export function isValidBlockId(candidate) {
 }
 
 /**
- * Returns true when `candidate` is a valid `NOM Base 1.0.0` lowercase `<directive_name>` or `<field_name>`.
+ * Returns true when `candidate` is a valid `NOM Base 1.0.0` lowercase `<directive_name>` or `<field_name>`
+ * (`<seg>` or `<seg>::<seg>`, `1..=64` ASCII bytes, `<seg> = [a-z][a-z0-9_-]*`).
  * @param {unknown} candidate Candidate directive string.
  * @returns {boolean}
  */
 export function isValidDirectiveName(candidate) {
-    return typeof candidate === "string" && DIRECTIVE_NAME_PATTERN.test(candidate);
+    if (
+        typeof candidate !== "string" ||
+        candidate.length === 0 ||
+        candidate.length > MAX_DIRECTIVE_LENGTH
+    ) {
+        return false;
+    }
+    const separatorIndex = candidate.indexOf("::");
+    if (separatorIndex === -1) {
+        return DIRECTIVE_SEGMENT_PATTERN.test(candidate);
+    }
+    const namespacePart = candidate.slice(0, separatorIndex);
+    const localPart = candidate.slice(separatorIndex + 2);
+    return (
+        DIRECTIVE_SEGMENT_PATTERN.test(namespacePart) && DIRECTIVE_SEGMENT_PATTERN.test(localPart)
+    );
 }
 
 /**

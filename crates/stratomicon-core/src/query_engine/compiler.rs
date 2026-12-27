@@ -1591,7 +1591,7 @@ ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
     namespace acme
 
     entity_rule ent-task 2026-12-23T00:00:00Z {
-        directive acme_task
+        directive acme::task
         blocks open
         field status {
             name status
@@ -1638,7 +1638,7 @@ ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -1674,7 +1674,7 @@ ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
 
         assert!(
             !compiled.select_sql.contains("DROP TABLE")
-                && !compiled.select_sql.contains("acme_task")
+                && !compiled.select_sql.contains("acme::task")
                 && !compiled.select_sql.contains("priority")
                 && !compiled.select_sql.contains("assignee"),
             "SQL text must never contain user-supplied identifiers or filter values: {}",
@@ -1703,7 +1703,7 @@ ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -1734,7 +1734,7 @@ ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -1779,7 +1779,7 @@ ruleset 9tAsKrS001 2026-12-23T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::EntityType {
-                        directive: "acme_task".to_owned(),
+                        directive: "acme::task".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -2629,7 +2629,7 @@ ruleset 9eXtRs0001 2026-12-23T00:00:00Z {
             compiled_project.select_sql
         );
 
-        // Un-narrowed Entities query must NOT inherit acme_task.priority (Int).
+        // Un-narrowed Entities query must NOT inherit acme::task.priority (Int).
         let tasks = task_registry();
         let unnarrowed_priority = VaultQuery {
             filter: Some(QueryFilter::And {

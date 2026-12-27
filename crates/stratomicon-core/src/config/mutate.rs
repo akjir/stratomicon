@@ -432,7 +432,7 @@ impl StoredConfigFile {
         let Some(&winner_index) = ordered_indices.last() else {
             return Ok(());
         };
-        let preserve_repeatable_fields = directive.contains('_');
+        let preserve_repeatable_fields = directive.contains("::");
         let mut merged_children = Vec::new();
         for &block_index in &ordered_indices {
             overlay_block_children(
@@ -467,7 +467,7 @@ impl StoredConfigFile {
                 max_scopes: MAX_CONFIG_SCOPES,
             });
         }
-        if let Some((plugin_id, _)) = directive.split_once('_') {
+        if let Some((plugin_id, _)) = directive.split_once("::") {
             let plugin_block_count = self
                 .file_node
                 .entity
@@ -476,7 +476,7 @@ impl StoredConfigFile {
                 .filter(|block| {
                     block
                         .directive
-                        .split_once('_')
+                        .split_once("::")
                         .is_some_and(|(existing_plugin_id, _)| existing_plugin_id == plugin_id)
                 })
                 .count();
@@ -1178,7 +1178,7 @@ fn sanitize_plugin_policy_sub_block(
 
 /// Sort key placing Core module blocks (group 0) before Plugin blocks (group 1), alphabetically.
 fn scope_sort_key(directive: &str) -> (u8, &str) {
-    let group = u8::from(directive.contains('_'));
+    let group = u8::from(directive.contains("::"));
     (group, directive)
 }
 
@@ -1980,7 +1980,7 @@ mod tests {
             "config 4kM9pQr2Tx 2026-12-06T12:10:00Z {\n",
             "    config_spec 0.8.0\n",
             "    tier device\n\n",
-            "    sample_config blk001 2026-12-06T12:00:00Z {\n",
+            "    sample::config blk001 2026-12-06T12:00:00Z {\n",
             "        kept \"a\"\n",
             "        kept \"b\"\n",
             "        item \"old-1\"\n",
@@ -1992,7 +1992,7 @@ mod tests {
             "            rule \"old-r2\"\n",
             "        }\n",
             "    }\n\n",
-            "    sample_config blk002 2026-12-06T12:05:00Z {\n",
+            "    sample::config blk002 2026-12-06T12:05:00Z {\n",
             "        item \"new-1\"\n",
             "        item \"new-2\"\n",
             "        item \"new-3\"\n",
@@ -2015,7 +2015,7 @@ mod tests {
                 false,
                 now,
             )
-            .expect("unrelated write consolidates sample_config");
+            .expect("unrelated write consolidates sample::config");
 
         let rendered = stored.to_canonical_nom().expect("serialize");
         assert!(

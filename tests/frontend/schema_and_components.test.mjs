@@ -29,6 +29,7 @@ import {
     getEntityTags,
     instantiateTemplateRequest,
     isValidBlockId,
+    isValidDirectiveName,
     scaffoldBlockFromRule,
     scaffoldEntityRequest,
 } from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
@@ -71,7 +72,7 @@ function makeExternalBoardSchema() {
                     restArg: null,
                     uniqueKeys: true,
                 },
-                appliesTo: { directives: ["acme_board"], kind: "explicit" },
+                appliesTo: { directives: ["acme::board"], kind: "explicit" },
                 description: "Kanban lane block",
                 directive: "lane",
                 fields: [
@@ -185,7 +186,7 @@ function makeExternalBoardSchema() {
                 anyField: null,
                 blocksMode: "open",
                 description: "External ruleset-only kanban board",
-                directive: "acme_board",
+                directive: "acme::board",
                 fields: [
                     {
                         description: "Board due date",
@@ -324,7 +325,7 @@ test("nom_ast_helpers scaffolds entities from ActiveSchema, avoids tombstones, a
                     modified: null,
                 },
             ],
-            directive: "acme_board",
+            directive: "acme::board",
             fields: [],
             id: "1bOaRdId01",
         },
@@ -419,7 +420,7 @@ test("schema_form_view renders and edits external ruleset-only entities, typed f
         deleted: [],
         entity: {
             blocks: [laneBlock],
-            directive: "acme_board",
+            directive: "acme::board",
             fields: [
                 { arguments: [{ kind: "bare", value: "2026-12-31" }], name: "due_date" },
                 { arguments: [{ kind: "bare", value: WELCOME_ENTITY_ID }], name: "owner" },
@@ -1135,10 +1136,10 @@ test("schema_form_view renders distinct unsupported notices for disabled plugins
     assert.equal(bubbleStopped, true, "Open plugin settings button must stop click propagation");
     assert.equal(settingsOpened, 1);
 
-    // 2. Uninstalled plugin with <plugin_id>_<noun> prefix identifies the plugin prefix.
+    // 2. Uninstalled plugin with <plugin_id>::<noun> prefix identifies the plugin prefix.
     const prefixedHost = doc.createElement("div");
     renderGenericBlockView(prefixedHost, {
-        block: makeBlock("acme_kanban", "kNb1", [
+        block: makeBlock("acme::kanban", "kNb1", [
             { arguments: [{ kind: "quoted", value: "Sprint 1" }], name: "title" },
         ]),
         blockRule: null,
@@ -1153,10 +1154,10 @@ test("schema_form_view renders distinct unsupported notices for disabled plugins
     assert.ok(prefixedNotice.textContent.includes('plugin prefix "acme"'));
     assert.ok(prefixedHost.textContent.includes("Sprint 1"));
 
-    // 3. Uninstalled unprefixed block shows generic unsupported notice.
+    // 3. Uninstalled unprefixed block (including snake_case) shows generic unsupported notice without guessing a plugin prefix.
     const unknownHost = doc.createElement("div");
     renderGenericBlockView(unknownHost, {
-        block: makeBlock("customchart", "cHr1", [
+        block: makeBlock("custom_chart", "cHr1", [
             { arguments: [{ kind: "quoted", value: "data" }], name: "source" },
         ]),
         blockRule: null,
@@ -1166,20 +1167,22 @@ test("schema_form_view renders distinct unsupported notices for disabled plugins
     });
     const unknownNotice = unknownHost.querySelector(".schema-unsupported-notice");
     assert.ok(unknownNotice);
+    assert.equal(unknownNotice.getAttribute("data-unsupported-reason"), "unsupported");
     assert.ok(unknownNotice.textContent.includes("Unsupported block"));
-    assert.ok(unknownNotice.textContent.includes("customchart"));
+    assert.ok(unknownNotice.textContent.includes("custom_chart"));
+    assert.equal(unknownNotice.textContent.includes("plugin prefix"), false);
 
     // 4. Active ruleset-only block (blockRule !== null) renders cleanly without unsupported warning.
     const validHost = doc.createElement("div");
     renderGenericBlockView(validHost, {
-        block: makeBlock("acme_note", "nOt1", [
+        block: makeBlock("acme::note", "nOt1", [
             { arguments: [{ kind: "quoted", value: "Schema-driven content" }], name: "summary" },
         ]),
         blockRule: {
             anyField: null,
             appliesTo: ["*"],
             description: "Acme note",
-            directive: "acme_note",
+            directive: "acme::note",
             fields: [],
             id: "blk-acme-note",
             maxStmts: 16,
@@ -1718,7 +1721,7 @@ test("interaction and accessibility guards suppress edit on text selection and s
             deleted: [],
             entity: {
                 blocks: [],
-                directive: "acme_board",
+                directive: "acme::board",
                 fields: [{ arguments: [{ kind: "bare", value: WELCOME_ENTITY_ID }], name: "owner" }],
                 id: "2bOaRdEx02",
             },
@@ -1925,21 +1928,30 @@ test("renderDisplayWorkspace hoists entities array once and pre-groups per-block
     handle.dispose();
 });
 
-test("disabled optional Core app-images_image blocks stay non-editable in visual Display mode while active namespaced directives label cleanly", async () => {
+test("disabled optional Core app-images::image blocks stay non-editable in visual Display mode while active namespaced directives label cleanly", async () => {
     // Active namespaced directive labels strip the plugin prefix cleanly unless colliding.
     assert.equal(
-        formatNamespacedDirectiveLabel("app-images_image", "app-images", false),
+        formatNamespacedDirectiveLabel("app-images::image", "app-images", false),
         "Image"
     );
     assert.equal(
-        formatNamespacedDirectiveLabel("app-images_image", "app-images", true),
+        formatNamespacedDirectiveLabel("app-images::image", "app-images", true),
         "Image (app-images)"
     );
+    assert.equal(isValidDirectiveName("document"), true);
+    assert.equal(isValidDirectiveName("app-images::image"), true);
+    assert.equal(isValidDirectiveName("acme-ext::item_ref"), true);
+    assert.equal(isValidDirectiveName("app-images:image"), false);
+    assert.equal(isValidDirectiveName("app-images::"), false);
+    assert.equal(isValidDirectiveName("::image"), false);
+    assert.equal(isValidDirectiveName("a::b::c"), false);
+    assert.equal(isValidDirectiveName("app-images::0bad"), false);
+    assert.equal(isValidDirectiveName(`a::${"b".repeat(62)}`), false);
 
     const documentObject = createMockDocument();
     const slotContainer = documentObject.createElement("div");
     const activeSchema = createDefaultActiveSchema();
-    const imageBlock = makeBlock("app-images_image", "iMg1", [
+    const imageBlock = makeBlock("app-images::image", "iMg1", [
         { arguments: [{ kind: "quoted", value: "assets/hero.png" }], name: "src" },
     ]);
     const activeEntity = {
@@ -2011,7 +2023,7 @@ test("disabled optional Core app-images_image blocks stay non-editable in visual
                 mountBlockView: async () => null,
                 resolveBlockHandler: () => null,
                 resolveInactiveBlockHandler: (_entityDir, blockDir) =>
-                    blockDir === "app-images_image"
+                    blockDir === "app-images::image"
                         ? { pluginId: "app-images", pluginName: "Images", status: "disabled" }
                         : null,
             },
@@ -2020,6 +2032,12 @@ test("disabled optional Core app-images_image blocks stay non-editable in visual
 
     const card = slotContainer.querySelector(".block-card");
     assert.ok(card);
+    assert.equal(card.dataset.blockDirective, "app-images::image");
+    assert.equal(
+        card.classList.contains("block-card-app-images--image"),
+        true,
+        "namespaced block card CSS class must sanitize :: into CSS-safe --"
+    );
     assert.equal(card.getAttribute("data-unsupported-block"), "true");
     assert.equal(
         card.classList.contains("block-card-editing"),

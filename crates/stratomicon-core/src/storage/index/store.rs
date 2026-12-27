@@ -1160,7 +1160,7 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
     namespace acme
 
     entity_rule ent-board 2026-12-06T00:00:00Z {
-        directive acme_board
+        directive acme::board
         blocks open
         field parent_board {
             name parent_board
@@ -1184,10 +1184,10 @@ ruleset 9aCmErS001 2026-12-06T00:00:00Z {
         let root_board = parse_nom_base_str(
             r#"NOM 1.0.0
 
-acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
+acme::board 4bOaRd0001 2026-12-06T12:00:00Z {
     tags "roadmap" "q4"
 
-    acme_card c1 2026-12-06T12:00:00Z {
+    acme::card c1 2026-12-06T12:00:00Z {
         state open
         summary "Ship universal index"
     }
@@ -1198,10 +1198,10 @@ acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
         let child_board = parse_nom_base_str(
             r#"NOM 1.0.0
 
-acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
+acme::board 5bOaRd0002 2026-12-06T12:00:00Z {
     parent_board 4bOaRd0001
 
-    acme_card c2 2026-12-06T12:00:00Z {
+    acme::card c2 2026-12-06T12:00:00Z {
         state done
         summary "References [[4bOaRd0001:c1|Root card]]"
     }
@@ -1233,7 +1233,10 @@ acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
 
         let stats = index.get_stats().expect("stats");
         assert_eq!(stats.entity_count, 2);
-        assert_eq!(stats.entity_counts_by_directive.get("acme_board"), Some(&2));
+        assert_eq!(
+            stats.entity_counts_by_directive.get("acme::board"),
+            Some(&2)
+        );
         assert_eq!(stats.block_count, 2);
         assert_eq!(stats.link_count, 2);
         assert_eq!(stats.broken_link_count, 0);
@@ -1250,10 +1253,10 @@ acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
 
         let open_cards = index
             .list_entities(&EntityFilter {
-                block_directive: Some("acme_card".to_owned()),
+                block_directive: Some("acme::card".to_owned()),
                 block_field_name: Some("state".to_owned()),
                 block_field_value: Some("OPEN".to_owned()),
-                directive: Some("acme_board".to_owned()),
+                directive: Some("acme::board".to_owned()),
                 ..EntityFilter::default()
             })
             .expect("filter by custom block field case-insensitively");
