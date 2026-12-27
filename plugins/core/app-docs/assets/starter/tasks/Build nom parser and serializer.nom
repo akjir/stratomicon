@@ -11,9 +11,9 @@ document 6tSkPr01aA 2026-12-06T12:00:00Z {
         project "[[5cOrEdEs1g]]"
     }
 
-    checklist b2sTp1 2026-12-06T12:00:00Z {
-        item true "Build single-pass `.nom` lexer, parser, and canonical serializer"
-        item true "Index entities, blocks, fields, and interlinks in `SQLite`"
+    list b2sTp1 2026-12-06T12:00:00Z {
+        item 0 checked "Build single-pass `.nom` lexer, parser, and canonical serializer"
+        item 0 checked "Index entities, blocks, fields, and interlinks in `SQLite`"
     }
 
     text b3nOt1 2026-12-06T12:00:00Z {

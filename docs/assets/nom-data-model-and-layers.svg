@@ -84,10 +84,10 @@
 
   <text x="364" y="272" class="label-md">Level 2: Blocks (+ Sub-Blocks)</text>
   <text x="364" y="290" class="label-muted">Sibling Block ID + UTC stamp</text>
-  <text x="364" y="314" class="label-muted">STRAT-DOC 8 core blocks:</text>
+  <text x="364" y="314" class="label-muted">STRAT-DOC 7 core blocks:</text>
   <text x="364" y="330" class="mono">text, heading, properties,</text>
-  <text x="364" y="346" class="mono">checklist, callout, code,</text>
-  <text x="364" y="362" class="mono">list, divider</text>
+  <text x="364" y="346" class="mono">callout, code, list,</text>
+  <text x="364" y="362" class="mono">divider</text>
   <text x="364" y="382" class="label-muted">Fixed minimal inline set:</text>
   <text x="364" y="398" class="mono-green">bold, italic, strike, mark, code, links</text>
 

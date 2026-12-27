@@ -1537,8 +1537,8 @@ custom_note 4cStMlT002 2026-12-20T00:00:00Z {
     }
 
     #[test]
-    fn heterogeneous_checklist_item_matches_string_and_bool_slots_without_arg_index() {
-        let vault_dir = common::unique_temp_vault("checklist-multi-arg");
+    fn heterogeneous_list_item_matches_depth_kind_and_text_slots_with_and_without_arg_index() {
+        let vault_dir = common::unique_temp_vault("list-multi-arg");
         fs::create_dir_all(&vault_dir).expect("create temp vault dir");
         write_file(
             &vault_dir,
@@ -1548,9 +1548,10 @@ custom_note 4cStMlT002 2026-12-20T00:00:00Z {
 document 4gRoCrY001 2026-12-20T00:00:00Z {
     doc_spec 0.1.0
 
-    checklist c1 2026-12-20T00:00:00Z {
-        item false "Buy milk"
-        item true "Bake bread"
+    list l1 2026-12-20T00:00:00Z {
+        item 0 unchecked "Buy milk"
+        item 1 ordered "Compare organic brands"
+        item 0 checked "Bake bread"
     }
 }
 "#,
@@ -1565,7 +1566,7 @@ document 4gRoCrY001 2026-12-20T00:00:00Z {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::BlockType {
-                        directive: "checklist".to_owned(),
+                        directive: "list".to_owned(),
                     },
                     QueryFilter::Field {
                         arg_index: None,
@@ -1583,8 +1584,8 @@ document 4gRoCrY001 2026-12-20T00:00:00Z {
         };
         let contains_result = core
             .query_vault(&contains_query)
-            .expect("must match string arg 2 of checklist item");
-        assert_eq!(block_ids(&contains_result), vec!["4gRoCrY001:c1"]);
+            .expect("must match string arg 3 of list item");
+        assert_eq!(block_ids(&contains_result), vec!["4gRoCrY001:l1"]);
 
         let entity_eq_query = VaultQuery {
             filter: Some(QueryFilter::And {
@@ -1594,7 +1595,7 @@ document 4gRoCrY001 2026-12-20T00:00:00Z {
                     },
                     QueryFilter::Field {
                         arg_index: None,
-                        block_directive: Some("checklist".to_owned()),
+                        block_directive: Some("list".to_owned()),
                         case_sensitive: None,
                         field: "item".to_owned(),
                         op: FieldFilterOp::Eq,
@@ -1608,22 +1609,22 @@ document 4gRoCrY001 2026-12-20T00:00:00Z {
         };
         let entity_eq_result = core
             .query_vault(&entity_eq_query)
-            .expect("entity block_directive checklist.item eq string");
+            .expect("entity block_directive list.item eq string");
         assert_eq!(entity_ids(&entity_eq_result), vec!["4gRoCrY001"]);
 
-        let bool_eq_query = VaultQuery {
+        let checked_kind_query = VaultQuery {
             filter: Some(QueryFilter::And {
                 filters: vec![
                     QueryFilter::BlockType {
-                        directive: "checklist".to_owned(),
+                        directive: "list".to_owned(),
                     },
                     QueryFilter::Field {
-                        arg_index: None,
+                        arg_index: Some(1),
                         block_directive: None,
                         case_sensitive: None,
                         field: "item".to_owned(),
                         op: FieldFilterOp::Eq,
-                        value: Some(QueryValue::Bool(true)),
+                        value: Some(QueryValue::String("checked".to_owned())),
                         values: None,
                     },
                 ],
@@ -1631,10 +1632,35 @@ document 4gRoCrY001 2026-12-20T00:00:00Z {
             target: QueryTarget::Blocks,
             ..VaultQuery::default()
         };
-        let bool_eq_result = core
-            .query_vault(&bool_eq_query)
-            .expect("checklist.item eq bool");
-        assert_eq!(block_ids(&bool_eq_result), vec!["4gRoCrY001:c1"]);
+        let checked_kind_result = core
+            .query_vault(&checked_kind_query)
+            .expect("list.item arg_index 1 eq checked");
+        assert_eq!(block_ids(&checked_kind_result), vec!["4gRoCrY001:l1"]);
+
+        let depth_int_query = VaultQuery {
+            filter: Some(QueryFilter::And {
+                filters: vec![
+                    QueryFilter::BlockType {
+                        directive: "list".to_owned(),
+                    },
+                    QueryFilter::Field {
+                        arg_index: Some(0),
+                        block_directive: None,
+                        case_sensitive: None,
+                        field: "item".to_owned(),
+                        op: FieldFilterOp::Eq,
+                        value: Some(QueryValue::Int(1)),
+                        values: None,
+                    },
+                ],
+            }),
+            target: QueryTarget::Blocks,
+            ..VaultQuery::default()
+        };
+        let depth_int_result = core
+            .query_vault(&depth_int_query)
+            .expect("list.item arg_index 0 eq int depth 1");
+        assert_eq!(block_ids(&depth_int_result), vec!["4gRoCrY001:l1"]);
 
         let _ = fs::remove_dir_all(vault_dir);
     }

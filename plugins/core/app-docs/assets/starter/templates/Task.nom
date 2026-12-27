@@ -13,8 +13,8 @@ template 8tPlT4sK1b 2026-12-06T12:00:00Z {
         created "{{date}}"
     }
 
-    checklist tpl-steps 2026-12-06T12:00:00Z {
-        item false "Define acceptance criteria"
+    list tpl-steps 2026-12-06T12:00:00Z {
+        item 0 unchecked "Define acceptance criteria"
     }
 
     text tpl-notes 2026-12-06T12:00:00Z {

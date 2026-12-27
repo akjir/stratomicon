@@ -238,60 +238,6 @@ export function createDefaultActiveSchema(overrides = {}) {
             {
                 anyField: null,
                 appliesTo: { directives: ["document", "template"], kind: "explicit" },
-                description: "Interactive checklist items",
-                directive: "checklist",
-                fields: [
-                    {
-                        description: "Checklist item",
-                        fixedArgs: [
-                            {
-                                defaultValue: { type: "bool", value: false },
-                                description: null,
-                                enumValues: [],
-                                floatRange: null,
-                                intRange: null,
-                                kind: "fixed",
-                                lengthRange: null,
-                                maxArgs: null,
-                                minArgs: null,
-                                optional: false,
-                                position: 1,
-                                primitiveType: "bool",
-                            },
-                            {
-                                defaultValue: null,
-                                description: null,
-                                enumValues: [],
-                                floatRange: null,
-                                intRange: null,
-                                kind: "fixed",
-                                lengthRange: null,
-                                maxArgs: null,
-                                minArgs: null,
-                                optional: false,
-                                position: 2,
-                                primitiveType: "string",
-                            },
-                        ],
-                        maxOccurrences: 256,
-                        minOccurrences: 0,
-                        name: "item",
-                        restArg: null,
-                    },
-                ],
-                maxStmts: null,
-                namespace: "document",
-                origin: "core",
-                ruleId: "cHk1",
-                rulesetId: "dOcRulE001",
-                subBlockRefs: [],
-                subBlocksMode: "closed",
-                unknownFields: "preserve",
-                unknownSubBlocks: "preserve",
-            },
-            {
-                anyField: null,
-                appliesTo: { directives: ["document", "template"], kind: "explicit" },
                 description: "Highlighted callout box",
                 directive: "callout",
                 fields: [
@@ -441,34 +387,11 @@ export function createDefaultActiveSchema(overrides = {}) {
             {
                 anyField: null,
                 appliesTo: { directives: ["document", "template"], kind: "explicit" },
-                description: "Unordered or ordered list block with nested items.",
+                description: "Hierarchical list block mixing bullet, ordered, and checkable items.",
                 directive: "list",
                 fields: [
                     {
-                        description: "List marker style (unordered or ordered).",
-                        fixedArgs: [
-                            {
-                                defaultValue: { type: "enum", value: "unordered" },
-                                description: null,
-                                enumValues: ["unordered", "ordered"],
-                                floatRange: null,
-                                intRange: null,
-                                kind: "fixed",
-                                lengthRange: null,
-                                maxArgs: null,
-                                minArgs: null,
-                                optional: false,
-                                position: 1,
-                                primitiveType: "enum",
-                            },
-                        ],
-                        maxOccurrences: 1,
-                        minOccurrences: 1,
-                        name: "style",
-                        restArg: null,
-                    },
-                    {
-                        description: "Single list item pairing nesting depth (0..=6) with inline-formatted text.",
+                        description: "Single list item pairing nesting depth (0 to 6), item kind (bullet, ordered, unchecked, checked), and inline-formatted text.",
                         fixedArgs: [
                             {
                                 defaultValue: { type: "int", value: 0 },
@@ -485,6 +408,20 @@ export function createDefaultActiveSchema(overrides = {}) {
                                 primitiveType: "int",
                             },
                             {
+                                defaultValue: { type: "enum", value: "bullet" },
+                                description: null,
+                                enumValues: ["bullet", "ordered", "unchecked", "checked"],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 2,
+                                primitiveType: "enum",
+                            },
+                            {
                                 defaultValue: { type: "string", value: "" },
                                 description: null,
                                 enumValues: [],
@@ -495,7 +432,7 @@ export function createDefaultActiveSchema(overrides = {}) {
                                 maxArgs: null,
                                 minArgs: null,
                                 optional: false,
-                                position: 2,
+                                position: 3,
                                 primitiveType: "string",
                             },
                         ],
@@ -838,12 +775,6 @@ export function createAppBasePluginDescriptor() {
                 directive: "properties",
                 priority: 0,
                 tagName: "stratomicon-properties-block",
-            },
-            {
-                appliesTo: ["document", "template"],
-                directive: "checklist",
-                priority: 0,
-                tagName: "stratomicon-checklist-block",
             },
             {
                 appliesTo: ["document", "template"],
@@ -2166,10 +2097,11 @@ function createInitialEntities(extraEntities = []) {
                 makeBlock("text", "tXt1", [
                     { arguments: [{ kind: "quoted", value: "Initial body text." }], name: "body" },
                 ]),
-                makeBlock("checklist", "cHk1", [
+                makeBlock("list", "lSt1", [
                     {
                         arguments: [
-                            { kind: "bare", value: "false" },
+                            { kind: "bare", value: "0" },
+                            { kind: "bare", value: "unchecked" },
                             { kind: "quoted", value: "First step" },
                         ],
                         name: "item",
@@ -2217,10 +2149,11 @@ function createInitialEntities(extraEntities = []) {
                 makeBlock("text", "tTx1", [
                     { arguments: [{ kind: "quoted", value: "Template body text." }], name: "body" },
                 ]),
-                makeBlock("checklist", "tCh1", [
+                makeBlock("list", "tLs1", [
                     {
                         arguments: [
-                            { kind: "bare", value: "false" },
+                            { kind: "bare", value: "0" },
+                            { kind: "bare", value: "unchecked" },
                             { kind: "quoted", value: "Template step" },
                         ],
                         name: "item",

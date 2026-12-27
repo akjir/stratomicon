@@ -26,10 +26,12 @@ document 4wElC0mE1a 2026-12-06T12:00:00Z {
         numbered true
     }
 
-    checklist b4cHk1 2026-12-06T12:00:00Z {
-        item true "Inspect canonical `.nom` source using the Raw toggle"
-        item false "Move [[6tSkMv01aB]] to a new folder without breaking links"
-        item false "Create a new document from the [[8tPlT4sK1b|Task]] template"
+    list b4cHk1 2026-12-06T12:00:00Z {
+        item 0 checked "Inspect canonical `.nom` source using the Raw toggle"
+        item 0 unchecked "Move [[6tSkMv01aB]] to a new folder without breaking links"
+        item 1 ordered "Drag or rename the file in the Explorer drawer"
+        item 1 ordered "Confirm backlinks stay resolved via Base62 IDs"
+        item 0 unchecked "Create a new document from the [[8tPlT4sK1b|Task]] template"
     }
 
     heading b7hEd3 2026-12-06T12:00:00Z {

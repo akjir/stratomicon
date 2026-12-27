@@ -630,7 +630,7 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
         const outlineFilter = winTwo.querySelector(
             '.tile-drawer-view-pane[data-drawer-view-id="blocks-outline"] input'
         );
-        outlineFilter.value = "checklist";
+        outlineFilter.value = "list";
         outlineFilter.dispatchEvent({ type: "input" });
         await flushMicrotasks();
 
@@ -723,7 +723,7 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
             winTwo.querySelector(
                 '.tile-drawer-view-pane[data-drawer-view-id="blocks-outline"] input'
             )?.value,
-            "checklist",
+            "list",
             "Window 2 Right drawer outline filter must restore"
         );
 

@@ -14,8 +14,8 @@ document 5cOrEdEs1g 2026-12-06T12:00:00Z {
         body "All canonical knowledge lives in plain-text `.nom` files. The `SQLite` database under `.stratomicon/index.sqlite3` is strictly disposable and rebuilt with `rayon`."
     }
 
-    checklist b3tSk1 2026-12-06T12:00:00Z {
-        item true "Implement single-pass parser in [[6tSkPr01aA]]"
-        item false "Try moving [[6tSkMv01aB]] to another folder"
+    list b3tSk1 2026-12-06T12:00:00Z {
+        item 0 checked "Implement single-pass parser in [[6tSkPr01aA]]"
+        item 0 unchecked "Try moving [[6tSkMv01aB]] to another folder"
     }
 }

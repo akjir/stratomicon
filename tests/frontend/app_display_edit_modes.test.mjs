@@ -142,7 +142,7 @@ test("existing documents open in read-only Display mode with single Display/Edit
             "Clicking path chip in Display mode must not open Move form"
         );
 
-        // Clicking title, text, properties, or checklist text does not enter inline edit
+        // Clicking title, text, properties, or list item text does not enter inline edit
         const titleHeading = documentObject.getElementById("display-title-slot").querySelector("h1");
         assert.equal(titleHeading.classList.contains("doc-title"), true);
         assert.equal(titleHeading.classList.contains("doc-title-readonly"), true);
@@ -159,8 +159,8 @@ test("existing documents open in read-only Display mode with single Display/Edit
         textBody.dispatchEvent({ key: "Enter", type: "keydown" });
         const propertyValue = displayBlocks.querySelector("dd");
         propertyValue.dispatchEvent({ type: "click" });
-        const checklistText = displayBlocks.querySelector(".checklist-text");
-        checklistText.dispatchEvent({ type: "click" });
+        const listItemText = displayBlocks.querySelector(".list-block-item-text");
+        listItemText.dispatchEvent({ type: "click" });
         assert.equal(
             displayBlocks.querySelector(".block-card-editing"),
             null,
@@ -169,18 +169,18 @@ test("existing documents open in read-only Display mode with single Display/Edit
 
         // Checkboxes stay interactive and toggleable directly in Display mode without entering Edit mode
         const checkbox = displayBlocks.querySelector('input[type="checkbox"]');
-        assert.equal(checkbox.disabled, false, "Display checklist checkboxes must stay clickable");
+        assert.equal(checkbox.disabled, false, "Display list checkboxes must stay clickable");
         assert.equal(checkbox.checked, false);
         checkbox.dispatchEvent({ type: "change" });
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
             1,
-            "Toggling a checklist checkbox in Display mode must persist changes"
+            "Toggling a list checkbox in Display mode must persist changes"
         );
         assert.equal(
-            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[0].value,
-            "true"
+            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[1].value,
+            "checked"
         );
         assert.equal(
             modeToggleButton.textContent,
@@ -200,8 +200,8 @@ test("existing documents open in read-only Display mode with single Display/Edit
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 2);
         assert.equal(
-            getBlockFieldsByName(transport.calls.saveEntity[1].entity.blocks[2], "item")[0].arguments[0].value,
-            "false"
+            getBlockFieldsByName(transport.calls.saveEntity[1].entity.blocks[2], "item")[0].arguments[1].value,
+            "unchecked"
         );
         assert.equal(displayBlocks.querySelector('input[type="checkbox"]').checked, false);
 
@@ -737,12 +737,12 @@ test("adding, duplicating, and reordering blocks never leaves a persistent highl
             "Newly added text block must not keep a highlight border after finishing edit"
         );
 
-        // Add a checklist block, switch straight to Display mode -> no highlight border
-        const addChecklistButton = documentObject
+        // Add a list block, switch straight to Display mode -> no highlight border
+        const addListButton = documentObject
             .getElementById("display-add-block-bar")
             .querySelectorAll("button")
-            .find((button) => button.getAttribute("data-display-add-block") === "checklist");
-        addChecklistButton.dispatchEvent({ type: "click" });
+            .find((button) => button.getAttribute("data-display-add-block") === "list");
+        addListButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
         modeToggleButton.dispatchEvent({ type: "click" });
@@ -1050,10 +1050,11 @@ test("Edit mode immediately persists added divider block, opens list block on st
         // Display context menu formats list display text and omits Copy text for divider.
         const savedEntity = transport.calls.saveEntity.at(-1).entity;
         const savedDivider = savedEntity.blocks.find((block) => block.directive === "divider");
-        const savedList = savedEntity.blocks.find((block) => block.directive === "list");
+        const savedList = savedEntity.blocks.find((block) => block.directive === "list" && block.id !== "lSt1");
         savedList.children.push({
             arguments: [
                 { kind: "bare", value: "1" },
+                { kind: "bare", value: "bullet" },
                 { kind: "quoted", value: "Nested child" },
             ],
             kind: "field",

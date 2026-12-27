@@ -65,7 +65,7 @@ test("Notes and templates both support unlocked block add, remove, Up/Down, and 
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.deepEqual(
             transport.calls.saveEntity[0].entity.blocks.map((block) => block.id),
-            ["tXt1", "pRp1", "cHk1"]
+            ["tXt1", "pRp1", "lSt1"]
         );
 
         // 2. Adding a block in Display mode auto-saves on blur without a manual Save button
@@ -157,7 +157,7 @@ test("Display resting blocks show minimal content without metadata chrome and ex
         assert.equal(
             displayBlocks.querySelector(".inline-quick-add-input"),
             null,
-            "Resting checklist block must not show quick-add input chrome"
+            "Resting list block must not show quick-add input chrome"
         );
 
         // Resting text block shows only its text content
@@ -165,20 +165,20 @@ test("Display resting blocks show minimal content without metadata chrome and ex
         assert.equal(textCard.dataset.blockId, "tXt1");
         assert.equal(textCard.textContent.trim(), "Initial body text.");
 
-        // Resting checklist checkbox still toggles immediately without entering edit mode
-        const checklistCheckbox = cards[2].querySelector('input[type="checkbox"]');
-        assert.ok(checklistCheckbox, "Resting checklist must keep live toggleable checkboxes");
-        checklistCheckbox.dispatchEvent({ type: "change" });
+        // Resting list checkbox still toggles immediately without entering edit mode
+        const listCheckbox = cards[2].querySelector('input[type="checkbox"]');
+        assert.ok(listCheckbox, "Resting list task item must keep live toggleable checkboxes");
+        listCheckbox.dispatchEvent({ type: "change" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
-            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[0].value,
-            "true"
+            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[1].value,
+            "checked"
         );
         assert.equal(
             displayBlocks.querySelector(".block-card-editing"),
             null,
-            "Toggling a resting checklist checkbox must stay in resting view"
+            "Toggling a resting list checkbox must stay in resting view"
         );
 
         // Clicking the text block opens a compact expanded edit view with Cancel/Done and no Save button
@@ -274,7 +274,7 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
         assert.equal(transport.calls.saveEntity.length, 0);
 
-        // 2. Drag block 0 (pRp1) downward past block 2 (cHk1) -> persists [tXt1, cHk1, pRp1]
+        // 2. Drag block 0 (pRp1) downward past block 2 (lSt1) -> persists [tXt1, lSt1, pRp1]
         firstHandle.dispatchEvent({ button: 0, clientX: 40, clientY: 130, pointerId: 2, type: "pointerdown" });
         documentObject.body.dispatchEvent({ clientX: 40, clientY: 295, pointerId: 2, type: "pointermove" });
         assert.equal(initialCards[0].classList.contains("block-card-dragging"), true);
@@ -285,14 +285,14 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.deepEqual(
             transport.calls.saveEntity[0].entity.blocks.map((block) => block.id),
-            ["tXt1", "cHk1", "pRp1"]
+            ["tXt1", "lSt1", "pRp1"]
         );
 
         // 3. Drag bottom block (pRp1, index 2) upward above top block (tXt1, index 0)
         const cardsAfterDown = displayBlocks.querySelectorAll(".block-card");
         assert.deepEqual(
             cardsAfterDown.map((card) => card.dataset.blockId),
-            ["tXt1", "cHk1", "pRp1"]
+            ["tXt1", "lSt1", "pRp1"]
         );
         assignStackedRects(cardsAfterDown);
 
@@ -306,7 +306,7 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         assert.equal(transport.calls.saveEntity.length, 2);
         assert.deepEqual(
             transport.calls.saveEntity[1].entity.blocks.map((block) => block.id),
-            ["pRp1", "tXt1", "cHk1"]
+            ["pRp1", "tXt1", "lSt1"]
         );
 
         // 4. Escape cancels an in-progress Display drag without saving
@@ -328,7 +328,7 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         assert.equal(transport.calls.saveEntity.length, 3);
         assert.deepEqual(
             transport.calls.saveEntity[2].entity.blocks.map((block) => block.id),
-            ["tXt1", "pRp1", "cHk1"]
+            ["tXt1", "pRp1", "lSt1"]
         );
     } finally {
         app.dispose();
@@ -927,7 +927,7 @@ test("Blocks outline highlight toggles in place without tearing down active inli
     }
 });
 
-test("resting checklist optimistic toggle reverts checkbox state when app-base saveEntity fails", async () => {
+test("resting list checkbox optimistic toggle reverts state when app-base saveEntity fails", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const baseTransport = createFakeTransport();
     const transport = {
@@ -952,9 +952,9 @@ test("resting checklist optimistic toggle reverts checkbox state when app-base s
         await flushMicrotasks();
 
         const displayBlocks = documentObject.getElementById("display-blocks");
-        const checklistCard = displayBlocks.querySelector(".block-card-checklist");
-        assert.ok(checklistCard, "Welcome document must render a checklist block");
-        const firstRow = checklistCard.querySelector(".checklist-row");
+        const listCard = displayBlocks.querySelector(".block-card-list");
+        assert.ok(listCard, "Welcome document must render a list block");
+        const firstRow = listCard.querySelector(".list-block-row");
         const firstCheckbox = firstRow?.querySelector('input[type="checkbox"]');
         assert.ok(firstRow && firstCheckbox);
         const initialChecked = firstCheckbox.checked;
@@ -968,12 +968,12 @@ test("resting checklist optimistic toggle reverts checkbox state when app-base s
         assert.equal(
             firstCheckbox.checked,
             initialChecked,
-            "resting checklist checkbox must revert when app-base saveEntity rejects"
+            "resting list checkbox must revert when app-base saveEntity rejects"
         );
         assert.equal(
-            firstRow.classList.contains("checklist-row-done"),
+            firstRow.classList.contains("list-block-row-done"),
             initialChecked,
-            "resting checklist row done class must revert on save failure"
+            "resting list row done class must revert on save failure"
         );
     } finally {
         app.dispose();

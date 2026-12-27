@@ -168,7 +168,7 @@ export function applyTemplateToEntityFile(targetDetail, templateDetail, schema, 
  * Converts an existing `.nom` entity into a `CreateEntityRequest` for a reusable `template` entity.
  * Strips document-only fields (`doc_spec`, `template`, `aliases`), sets `template_spec` and
  * `target_entity`, copies tags, and clones blocks (and nested sub-blocks) with fresh Base62 IDs
- * (optionally clearing prose bodies, property values, and checklist completion states).
+ * (optionally clearing prose bodies, property values, and checked list task states).
  * @param {EntityDetail} sourceDetail Existing entity detail to convert.
  * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.
  * @param {{
@@ -440,7 +440,7 @@ function buildExpansionContext(templateDetail, title, relativePath, options) {
 
 /**
  * Clears mutable prose/data values inside core `STRAT-DOC` blocks for structure-only templates
- * while preserving headings, property keys, list/checklist items, and unknown plugin blocks.
+ * while preserving headings, property keys, list items, and unknown plugin blocks.
  * @param {NomBlock} block Cloned mutable block node.
  */
 function clearCoreBlockContentForTemplate(block) {
@@ -463,10 +463,15 @@ function clearCoreBlockContentForTemplate(block) {
         }
         return;
     }
-    if (block.directive === "checklist") {
+    if (block.directive === "list") {
         for (const member of block.children) {
-            if (member?.kind === "field" && member.name === "item" && member.arguments?.[0]) {
-                member.arguments[0] = { kind: "bare", value: "false" };
+            if (
+                member?.kind === "field" &&
+                member.name === "item" &&
+                member.arguments?.[1]?.kind === "bare" &&
+                member.arguments[1].value === "checked"
+            ) {
+                member.arguments[1] = { kind: "bare", value: "unchecked" };
             }
         }
     }

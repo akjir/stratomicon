@@ -385,8 +385,31 @@ test("buildTemplateFromEntity converts a document into a template with full or s
             makeBlock("text", "t1", [
                 { arguments: [{ kind: "quoted", value: "Detailed notes." }], name: "body" },
             ]),
-            makeBlock("checklist", "c1", [
-                { arguments: [{ kind: "bare", value: "true" }, { kind: "quoted", value: "Ship release" }], name: "item" },
+            makeBlock("list", "l1", [
+                {
+                    arguments: [
+                        { kind: "bare", value: "0" },
+                        { kind: "bare", value: "checked" },
+                        { kind: "quoted", value: "Ship release" },
+                    ],
+                    name: "item",
+                },
+                {
+                    arguments: [
+                        { kind: "bare", value: "1" },
+                        { kind: "bare", value: "bullet" },
+                        { kind: "quoted", value: "Keep bullet kind" },
+                    ],
+                    name: "item",
+                },
+                {
+                    arguments: [
+                        { kind: "bare", value: "1" },
+                        { kind: "bare", value: "ordered" },
+                        { kind: "quoted", value: "Keep ordered step" },
+                    ],
+                    name: "item",
+                },
             ]),
             makeBlock("callout", "k1", [
                 { arguments: [{ kind: "bare", value: "info" }], name: "tone" },
@@ -434,8 +457,14 @@ test("buildTemplateFromEntity converts a document into a template with full or s
     );
     assert.equal(getBlockFieldString(structureOnly.blocks[1], "text", ""), "Summary");
     assert.equal(getBlockFieldString(structureOnly.blocks[2], "body", ""), "");
-    assert.equal(structureOnly.blocks[3].children[0].arguments[0].value, "false");
-    assert.equal(structureOnly.blocks[3].children[0].arguments[1].value, "Ship release");
+    assert.deepEqual(
+        structureOnly.blocks[3].children.map((item) => item.arguments.map((arg) => arg.value)),
+        [
+            ["0", "unchecked", "Ship release"],
+            ["1", "bullet", "Keep bullet kind"],
+            ["1", "ordered", "Keep ordered step"],
+        ]
+    );
     assert.equal(getBlockFieldString(structureOnly.blocks[4], "heading", ""), "Context");
     assert.equal(getBlockFieldString(structureOnly.blocks[4], "body", ""), "");
     assert.equal(getBlockFieldString(structureOnly.blocks[5], "language", ""), "rust");

@@ -60,7 +60,7 @@ This specification depends normatively on:
 
 - **[UI Framework 0.2.0](strat-ui-framework-spec-0.2.0.md):** Three-region Tile App Shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
 - **[UI Kit 0.1.0](strat-ui-kit-spec-0.1.0.md):** Built-in `stratomicon-ui` (`context.ui`) safe-DOM components, `.skit-*` shared stylesheet ownership, Tier 2 token readers, and plugin style scoping.
-- **[STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) / [STRAT-DOC 0.3.0-draft](strat-document-spec-0.3.0-draft.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `checklist`, `callout` tones, verbatim `code`, `list`, `divider`) and minimal inline markup (`bold`, `italic`, `strikethrough`, `highlight`, `code`, internal and external `links`).
+- **[STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) / [STRAT-DOC 0.3.0-draft](strat-document-spec-0.3.0-draft.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `callout` tones, verbatim `code`, unified heterogeneous `list`, `divider`) and minimal inline markup (`bold`, `italic`, `strikethrough`, `highlight`, `code`, internal and external `links`).
 - **[STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md):** Plugin stylesheet scoping, `block_handler`/`entity_handler` lifecycle, and inactive-plugin fallback states.
 
 Cohesive normative rules carry chapter-independent identifiers of the form `STRAT-UI-*`, indexed in [Appendix A](#appendix-a-normative-rule-id-index-strat-ui-trace-001). Moving or renumbering sections MUST NOT alter locked Rule IDs, and Rule IDs MUST NOT be reassigned to unrelated semantics.
@@ -173,7 +173,7 @@ Stratomicon binds typography exclusively to native OS sans-serif and monospace s
 | **View Heading** | `--font-sans` | `18px` | `600` | `1.32` | `--text`; primary title inside dedicated full-viewport plugin views. |
 | **Section H2** | `--font-sans` | `17px` | `620` | `1.32` | `--text`; second-level document section heading. |
 | **Section H3 / Dialog Title** | `--font-sans` | `15px` | `600` | `1.32` | `--text`; third-level document section heading, modal dialog titles, and media viewer headers. |
-| **Prose Body** | `--font-sans` | `15px` | `400` | `1.68` | `--text`; flowing document paragraphs; checklists use `15px / 1.56`; callout prose uses `14.5px / 1.62`. |
+| **Prose Body** | `--font-sans` | `15px` | `400` | `1.68` | `--text`; flowing document paragraphs; list rows use `15px / 1.56`; callout prose uses `14.5px / 1.62`. |
 | **Interface Body / Section H4** | `--font-sans` | `14px` | `400` (`600` H4) | `1.50` (`1.32` H4) | `--text`; root shell baseline body text and fourth-level document headings. |
 | **Control Label / Section H5** | `--font-sans` | `13px` | `400` to `600` | `1.40` (`1.32` H5) | `--text` for buttons, menu items, and bar titles (`600`); `--text-muted` for fifth-level headings (`600`). |
 | **Monospace Source** | `--font-mono` | `13px` | `400` | `1.55` | `--text`; verbatim code blocks, schema/diagram source editors, and raw `.nom` editors (fixed `21px` line height where synchronized with a line-number gutter). |
@@ -285,7 +285,7 @@ Every Top-Level `.nom` building block rendered inside a document workspace MUST 
 
 | # | Archetype | Applicable Block Category | Outer `.block-card` State | Resting Visual Role |
 | :-: | :--- | :--- | :--- | :--- |
-| 1 | **Borderless Prose** | Flowing narrative text, unordered/ordered lists, interactive checklist blocks, and horizontal dividers | `background: transparent; border-color: transparent; padding: 2px 0;` | Calm flowing document text, lists, and hairline dividers with zero card chrome at rest. |
+| 1 | **Borderless Prose** | Flowing narrative text, unified heterogeneous lists (bullets, ordered items, interactive task checkboxes), and horizontal dividers | `background: transparent; border-color: transparent; padding: 2px 0;` | Calm flowing document text, lists, and hairline dividers with zero card chrome at rest. |
 | 2 | **Borderless Heading** | Hierarchical section headings (H1 to H6) | `background: transparent; border-color: transparent; padding: 0 2px;` + level margins (`H1: 20px 0 4px` to `H6: 6px 0 1px`) | Typographic hierarchy with tabular H1 to H3 numbering and zero box chrome. |
 | 3 | **Standard Contained Card** | Key-value properties, generic `ActiveSchema` forms, and all active inline editors (`.block-card-editing`) | Resting: `1px solid var(--border-subtle)`, `padding: 12px 16px`, `--surface-alt`. Editing: `1px solid var(--accent)`, `--surface`, `0 0 0 2px var(--accent-soft)`. | Structured property blocks, schema-generated forms, and every block while actively edited. |
 | 4 | **Accent-Rail Callout** | Semantic callouts (`info`, `warn`, `note`) | Standard card + `border-left-width: 3px` (`info`: `--accent`/`--accent-soft`; `warn`: `--warn`/`--warn-soft`; `note`: `--text-muted`/`--surface`). | Semantic highlight containers differentiated by left accent rail and soft fill. |
@@ -374,7 +374,7 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 Before merging a new App Shell surface or Core/External UI plugin, verify:
 
 1. **Semantic tokens only:** Zero hardcoded UI color values or font stacks outside `frontend/styles/tokens.css` root polarity blocks; visually verified in both Dark (`:root`) and Light (`html[data-theme="light"]`) modes.
-2. **Intentional block archetype:** Flowing prose and checklists use Borderless Prose; headings use Borderless Heading; key-value and schema forms use Standard Contained Card; verbatim code, diagrams, visualizations, tables, and embedded media adopt Archetype 5 (**Canonical Framed Block Card**) via `nom.onRegisterCardChrome?.("framed")` at rest and `"default"` while editing with zero double borders.
+2. **Intentional block archetype:** Flowing prose, lists, and dividers use Borderless Prose; headings use Borderless Heading; key-value and schema forms use Standard Contained Card; verbatim code, diagrams, visualizations, tables, and embedded media adopt Archetype 5 (**Canonical Framed Block Card**) via `nom.onRegisterCardChrome?.("framed")` at rest and `"default"` while editing with zero double borders.
 3. **Framed header parity:** `min-height: 32px`, `padding: 4px 10px`, `--surface` header with `--border-subtle` bottom hairline, `11px` monospace `--surface-alt` left chip (`4px` radius), right ghost action control with `13px x 13px` icon, and `--surface-alt` body (`padding: 12px 14px`).
 4. **Zero layout shift:** Resting geometry stays aligned across Display and Edit modes; outer drag gutters are never clipped by `overflow: hidden` on `.block-card`.
 5. **Accessible states and copy:** Visible keyboard focus indicators, muted disabled states with `:not(:disabled)` hover guards, strict Sentence case on all UI strings, and `tabular-nums` on dynamic numeric counters.

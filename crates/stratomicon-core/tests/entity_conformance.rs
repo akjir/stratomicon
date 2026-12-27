@@ -197,7 +197,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     core.configure_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Verify Schema Introspection exposes app-docs's 8 STRAT-DOC blocks plus optional Core
+    // Verify Schema Introspection exposes app-docs's 7 STRAT-DOC blocks plus optional Core
     // app-images's external-namespaced app-images::image block.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
@@ -214,7 +214,6 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "app-table::query",
             "app-table::table",
             "callout",
-            "checklist",
             "code",
             "divider",
             "heading",
@@ -246,7 +245,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .collect();
     assert_eq!(doc_blocks, tpl_blocks);
 
-    // Excluding optional Core plugins proves mandatory Core owns strictly the 8 STRAT-DOC blocks.
+    // Excluding optional Core plugins proves mandatory Core owns strictly the 7 STRAT-DOC blocks.
     let mut base_only_core = CoreApi::new(RuntimeMode::LocalVault);
     base_only_core
         .configure_core_plugins_dir_excluding(
@@ -264,7 +263,6 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         base_doc_blocks,
         vec![
             "callout",
-            "checklist",
             "code",
             "divider",
             "heading",
@@ -944,14 +942,9 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         children: vec![
             BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
-                arguments: vec![ArgumentToken::BareWord("ordered".into())],
-                name: "style".into(),
-                span: None,
-            }),
-            BlockMember::Field(FieldNode {
-                argument_spans: Vec::new(),
                 arguments: vec![
                     ArgumentToken::BareWord("0".into()),
+                    ArgumentToken::BareWord("unchecked".into()),
                     ArgumentToken::QuotedString("Review [[4wElC0mE1a|Welcome]]".into()),
                 ],
                 name: "item".into(),
@@ -961,6 +954,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
                 argument_spans: Vec::new(),
                 arguments: vec![
                     ArgumentToken::BareWord("1".into()),
+                    ArgumentToken::BareWord("ordered".into()),
                     ArgumentToken::QuotedString("Nested **detail**".into()),
                 ],
                 name: "item".into(),
@@ -969,7 +963,18 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
             BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![
+                    ArgumentToken::BareWord("1".into()),
+                    ArgumentToken::BareWord("checked".into()),
+                    ArgumentToken::QuotedString("Verified step".into()),
+                ],
+                name: "item".into(),
+                span: None,
+            }),
+            BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![
                     ArgumentToken::BareWord("6".into()),
+                    ArgumentToken::BareWord("bullet".into()),
                     ArgumentToken::QuotedString("Max depth item".into()),
                 ],
                 name: "item".into(),
@@ -1062,28 +1067,33 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         "list item inline link must survive full SQLite rebuild"
     );
 
-    // Layer 2 write-gate rejects invalid list style, out-of-range depth (< 0 or > 6),
-    // wrong token form, and disallowed sub-blocks on divider.
-    let mut invalid_style = reloaded.file.clone();
-    invalid_style.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
+    // Layer 2 write-gate rejects invalid item kind, out-of-range depth (< 0 or > 6),
+    // wrong arity, wrong token form, excessive items, and disallowed sub-blocks on divider.
+    let mut invalid_kind = reloaded.file.clone();
+    invalid_kind.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
-        arguments: vec![ArgumentToken::BareWord("roman".into())],
-        name: "style".into(),
+        arguments: vec![
+            ArgumentToken::BareWord("0".into()),
+            ArgumentToken::BareWord("roman".into()),
+            ArgumentToken::QuotedString("Invalid kind".into()),
+        ],
+        name: "item".into(),
         span: None,
     });
     assert!(
         matches!(
-            core.save_entity(&invalid_style, &reloaded.revision),
+            core.save_entity(&invalid_kind, &reloaded.revision),
             Err(CoreError::SchemaValidationFailed { .. })
         ),
-        "invalid list style enum must fail Layer 2 write-gate"
+        "invalid list item kind enum must fail Layer 2 write-gate"
     );
 
     let mut invalid_depth_high = reloaded.file.clone();
-    invalid_depth_high.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+    invalid_depth_high.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
         arguments: vec![
             ArgumentToken::BareWord("7".into()),
+            ArgumentToken::BareWord("bullet".into()),
             ArgumentToken::QuotedString("Too deep".into()),
         ],
         name: "item".into(),
@@ -1098,10 +1108,11 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
     );
 
     let mut invalid_depth_negative = reloaded.file.clone();
-    invalid_depth_negative.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+    invalid_depth_negative.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
         arguments: vec![
             ArgumentToken::BareWord("-1".into()),
+            ArgumentToken::BareWord("bullet".into()),
             ArgumentToken::QuotedString("Negative depth".into()),
         ],
         name: "item".into(),
@@ -1115,21 +1126,30 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         "negative list item depth must fail Layer 2 write-gate"
     );
 
-    let mut missing_style = reloaded.file.clone();
-    missing_style.entity.blocks[0].children.remove(0);
+    let mut missing_kind_arg = reloaded.file.clone();
+    missing_kind_arg.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![
+            ArgumentToken::BareWord("0".into()),
+            ArgumentToken::QuotedString("Missing kind slot".into()),
+        ],
+        name: "item".into(),
+        span: None,
+    });
     assert!(
         matches!(
-            core.save_entity(&missing_style, &reloaded.revision),
+            core.save_entity(&missing_kind_arg, &reloaded.revision),
             Err(CoreError::SchemaValidationFailed { .. })
         ),
-        "list block missing required style field must fail Layer 2 write-gate"
+        "legacy 2-arg list item missing kind slot must fail Layer 2 write-gate"
     );
 
     let mut invalid_depth_token_form = reloaded.file.clone();
-    invalid_depth_token_form.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+    invalid_depth_token_form.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
         arguments: vec![
             ArgumentToken::QuotedString("0".into()),
+            ArgumentToken::BareWord("bullet".into()),
             ArgumentToken::QuotedString("Quoted depth rejected".into()),
         ],
         name: "item".into(),
@@ -1143,25 +1163,40 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         "quoted list depth token must fail Layer 2 write-gate (requires BareWord int)"
     );
 
-    let mut excessive_items = reloaded.file.clone();
-    excessive_items.entity.blocks[0].children = std::iter::once(BlockMember::Field(FieldNode {
+    let mut invalid_kind_token_form = reloaded.file.clone();
+    invalid_kind_token_form.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
-        arguments: vec![ArgumentToken::BareWord("unordered".into())],
-        name: "style".into(),
+        arguments: vec![
+            ArgumentToken::BareWord("0".into()),
+            ArgumentToken::QuotedString("unchecked".into()),
+            ArgumentToken::QuotedString("Quoted kind rejected".into()),
+        ],
+        name: "item".into(),
         span: None,
-    }))
-    .chain((0..257).map(|index| {
-        BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![
-                ArgumentToken::BareWord("0".into()),
-                ArgumentToken::QuotedString(format!("Item {index}")),
-            ],
-            name: "item".into(),
-            span: None,
+    });
+    assert!(
+        matches!(
+            core.save_entity(&invalid_kind_token_form, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "quoted list item kind token must fail Layer 2 write-gate (requires BareWord enum)"
+    );
+
+    let mut excessive_items = reloaded.file.clone();
+    excessive_items.entity.blocks[0].children = (0..257)
+        .map(|index| {
+            BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![
+                    ArgumentToken::BareWord("0".into()),
+                    ArgumentToken::BareWord("bullet".into()),
+                    ArgumentToken::QuotedString(format!("Item {index}")),
+                ],
+                name: "item".into(),
+                span: None,
+            })
         })
-    }))
-    .collect();
+        .collect();
     assert!(
         matches!(
             core.save_entity(&excessive_items, &reloaded.revision),
@@ -1188,7 +1223,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         "divider must reject nested sub-blocks (sub_blocks closed)"
     );
 
-    // Template entity containing both list and divider blocks creates and validates cleanly.
+    // Template entity containing both mixed list and divider blocks creates and validates cleanly.
     let created_template = core
         .create_entity(&CreateEntityRequest {
             blocks: vec![
@@ -1196,15 +1231,20 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
                     children: vec![
                         BlockMember::Field(FieldNode {
                             argument_spans: Vec::new(),
-                            arguments: vec![ArgumentToken::BareWord("unordered".into())],
-                            name: "style".into(),
+                            arguments: vec![
+                                ArgumentToken::BareWord("0".into()),
+                                ArgumentToken::BareWord("unchecked".into()),
+                                ArgumentToken::QuotedString("Template task".into()),
+                            ],
+                            name: "item".into(),
                             span: None,
                         }),
                         BlockMember::Field(FieldNode {
                             argument_spans: Vec::new(),
                             arguments: vec![
-                                ArgumentToken::BareWord("0".into()),
-                                ArgumentToken::QuotedString("Template bullet".into()),
+                                ArgumentToken::BareWord("1".into()),
+                                ArgumentToken::BareWord("ordered".into()),
+                                ArgumentToken::QuotedString("Template ordered substep".into()),
                             ],
                             name: "item".into(),
                             span: None,

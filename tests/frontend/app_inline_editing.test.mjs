@@ -34,7 +34,7 @@ import {
     waitMs,
 } from "./helpers/mock_dom.mjs";
 
-test("inline Display editing supports title, text with autocomplete, checklist quick-add, validation, Undo, Raw error guard, and safe delete", async () => {
+test("inline Display editing supports title, text with autocomplete, list quick-add, validation, Undo, Raw error guard, and safe delete", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const app = mountApp({
@@ -111,36 +111,36 @@ test("inline Display editing supports title, text with autocomplete, checklist q
             `Link to [[${CORE_DESIGN_ENTITY_ID}]]`
         );
 
-        // 3. Inline checklist block edit and adding an item
-        const checklistText = documentObject
+        // 3. Inline list block edit and adding a task item via quick-add button
+        const listText = documentObject
             .getElementById("display-blocks")
-            .querySelector(".checklist-text");
-        checklistText.dispatchEvent({ type: "click" });
+            .querySelector(".list-block-item-text");
+        listText.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const addChecklistItemButton = documentObject
+        const addListTaskButton = documentObject
             .getElementById("display-blocks")
             .querySelector(".block-card-editing")
-            .querySelectorAll("button")
-            .find((button) => button.textContent === "Add item");
-        assert.ok(addChecklistItemButton, "Expanded checklist editor must expose Add item button");
-        addChecklistItemButton.dispatchEvent({ type: "click" });
+            .querySelector('button[data-list-add-kind="unchecked"]');
+        assert.ok(addListTaskButton, "Expanded list editor must expose + Task button");
+        addListTaskButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const checklistInputs = documentObject
+        const listInputs = documentObject
             .getElementById("display-blocks")
             .querySelector(".block-card-editing")
             .querySelectorAll('input[type="text"]');
-        const secondItemInput = checklistInputs[checklistInputs.length - 1];
+        const secondItemInput = listInputs[listInputs.length - 1];
         secondItemInput.value = "Second **step**";
         secondItemInput.dispatchEvent({ type: "input" });
         secondItemInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 2);
-        const savedChecklistItems = getBlockFieldsByName(
+        const savedListItems = getBlockFieldsByName(
             transport.calls.saveEntity[1].entity.blocks[2],
             "item"
         );
-        assert.equal(savedChecklistItems.length, 2);
-        assert.equal(savedChecklistItems[1].arguments[1].value, "Second **step**");
+        assert.equal(savedListItems.length, 2);
+        assert.equal(savedListItems[1].arguments[1].value, "unchecked");
+        assert.equal(savedListItems[1].arguments[2].value, "Second **step**");
 
         // 4. Inline property validation rejects invalid key and keeps inline editor open
         const propertyCell = documentObject
@@ -260,7 +260,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
     }
 });
 
-test("Display inline checklist item edit, tag add/remove, add-block cancel/save, Ctrl+B, and Display-to-Raw auto-save", async () => {
+test("Display inline list item edit, tag add/remove, add-block cancel/save, Ctrl+B, and Display-to-Raw auto-save", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const app = mountApp({
@@ -274,10 +274,10 @@ test("Display inline checklist item edit, tag add/remove, add-block cancel/save,
         documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        // 1. Inline checklist item text edit inside expanded checklist editor
+        // 1. Inline list item text edit inside expanded list editor
         const displayBlocks = documentObject.getElementById("display-blocks");
-        const checklistText = displayBlocks.querySelector(".checklist-text");
-        checklistText.dispatchEvent({ type: "click" });
+        const listText = displayBlocks.querySelector(".list-block-item-text");
+        listText.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const itemInput = displayBlocks
             .querySelector(".block-card-editing")
@@ -289,7 +289,7 @@ test("Display inline checklist item edit, tag add/remove, add-block cancel/save,
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
-            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[1].value,
+            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[2].value,
             "First **updated** step"
         );
 
@@ -2276,7 +2276,7 @@ test("app-docs forward-link workflow creates minimal vault-root document stubs i
     }
 });
 
-test("list, checklist, and properties Add item/Remove rerender in place without spurious focusout commits or scroll jumps", async () => {
+test("list and properties quick-add/Remove rerender in place without spurious focusout commits or scroll jumps", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport({
         extraEntities: [
@@ -2292,27 +2292,29 @@ test("list, checklist, and properties Add item/Remove rerender in place without 
                             makeBlock("text", "tXt1", [
                                 { arguments: [{ kind: "quoted", value: "Top prose block." }], name: "body" },
                             ]),
-                            makeBlock("checklist", "cHk1", [
+                            makeBlock("list", "lSt2", [
                                 {
                                     arguments: [
-                                        { kind: "bare", value: "false" },
+                                        { kind: "bare", value: "0" },
+                                        { kind: "bare", value: "unchecked" },
                                         { kind: "quoted", value: "Check one" },
                                     ],
                                     name: "item",
                                 },
                                 {
                                     arguments: [
-                                        { kind: "bare", value: "false" },
+                                        { kind: "bare", value: "0" },
+                                        { kind: "bare", value: "unchecked" },
                                         { kind: "quoted", value: "Check two" },
                                     ],
                                     name: "item",
                                 },
                             ]),
                             makeBlock("list", "lSt1", [
-                                { arguments: [{ kind: "bare", value: "unordered" }], name: "style" },
                                 {
                                     arguments: [
                                         { kind: "bare", value: "0" },
+                                        { kind: "bare", value: "bullet" },
                                         { kind: "quoted", value: "First item" },
                                     ],
                                     name: "item",
@@ -2320,6 +2322,7 @@ test("list, checklist, and properties Add item/Remove rerender in place without 
                                 {
                                     arguments: [
                                         { kind: "bare", value: "0" },
+                                        { kind: "bare", value: "bullet" },
                                         { kind: "quoted", value: "Second item" },
                                     ],
                                     name: "item",
@@ -2409,12 +2412,11 @@ test("list, checklist, and properties Add item/Remove rerender in place without 
         assert.ok(siblingCardBefore, "sibling text block card must be mounted");
         assert.equal(workspaceScroll.scrollTop, 780, "opening list editor must keep scrollTop anchored");
 
-        // Click Add item with full mouse sequence and wait past deferred blur tick.
+        // Click + Bullet with full mouse sequence and wait past deferred blur tick.
         const addItemButton = displayBlocks
             .querySelector('[data-block-id="lSt1"].block-card-editing')
-            .querySelectorAll("button")
-            .find((button) => button.textContent === "Add item");
-        assert.ok(addItemButton, "list editor must render Add item button");
+            .querySelector('button[data-list-add-kind="bullet"]');
+        assert.ok(addItemButton, "list editor must render + Bullet quick-add button");
         addItemButton.dispatchEvent({ type: "mousedown" });
         addItemButton.dispatchEvent({ type: "mouseup" });
         addItemButton.dispatchEvent({ type: "click" });
@@ -2422,22 +2424,22 @@ test("list, checklist, and properties Add item/Remove rerender in place without 
         await waitMs(25);
 
         const editingListCard = displayBlocks.querySelector('[data-block-id="lSt1"].block-card-editing');
-        assert.ok(editingListCard, "Add item must keep list inline editor open after deferred blur tick");
-        assert.equal(transport.calls.saveEntity.length, 0, "Add item must not trigger spurious blur commit");
+        assert.ok(editingListCard, "+ Bullet must keep list inline editor open after deferred blur tick");
+        assert.equal(transport.calls.saveEntity.length, 0, "+ Bullet must not trigger spurious blur commit");
         assert.equal(
             displayBlocks.querySelector('[data-block-id="tXt1"]'),
             siblingCardBefore,
             "in-place list rerender must not tear down or remount sibling blocks"
         );
         const listInputs = editingListCard.querySelectorAll('input[type="text"]');
-        assert.equal(listInputs.length, 3, "Add item must append a third list item input");
+        assert.equal(listInputs.length, 3, "+ Bullet must append a third list item input");
         assert.equal(
             documentObject.activeElement,
             listInputs[2],
-            "Add item must focus the newly appended list item input"
+            "+ Bullet must focus the newly appended list item input"
         );
-        assert.equal(workspaceScroll.scrollTop, 780, "Add item must preserve workspace scrollTop");
-        assert.equal(scrollClampCount, 0, "Add item must never collapse displayBlocks height");
+        assert.equal(workspaceScroll.scrollTop, 780, "+ Bullet must preserve workspace scrollTop");
+        assert.equal(scrollClampCount, 0, "+ Bullet must never collapse displayBlocks height");
 
         // Indent and remove items in place without losing edit session or scroll position.
         listInputs[2].value = "Third item";
@@ -2465,67 +2467,65 @@ test("list, checklist, and properties Add item/Remove rerender in place without 
         assert.equal(workspaceScroll.scrollTop, 780, "saving with Done must preserve scrollTop");
         assert.equal(displayBlocks.style.minHeight, "", "minHeight lock must release after save render settles");
 
-        // Checklist: Add item and Remove stay in place, focus adjacent item / Add item when empty, preserve scroll.
-        const checklistText = displayBlocks.querySelector('[data-block-id="cHk1"] .checklist-text');
-        checklistText.dispatchEvent({ type: "click" });
+        // Task list block: + Task and Remove stay in place, focus adjacent item / + Bullet when empty, preserve scroll.
+        const taskListText = displayBlocks.querySelector('[data-block-id="lSt2"] .list-block-item-text');
+        taskListText.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const checklistHost = displayBlocks.querySelector(
-            '[data-block-id="cHk1"] stratomicon-checklist-block'
+        const taskListHost = displayBlocks.querySelector(
+            '[data-block-id="lSt2"] stratomicon-list-block'
         );
-        wrapDetachHooks(checklistHost);
-        const addChecklistBtn = displayBlocks
-            .querySelector('[data-block-id="cHk1"].block-card-editing')
-            .querySelectorAll("button")
-            .find((button) => button.textContent === "Add item");
-        addChecklistBtn.dispatchEvent({ type: "mousedown" });
-        addChecklistBtn.dispatchEvent({ type: "mouseup" });
-        addChecklistBtn.dispatchEvent({ type: "click" });
+        wrapDetachHooks(taskListHost);
+        const addTaskBtn = displayBlocks
+            .querySelector('[data-block-id="lSt2"].block-card-editing')
+            .querySelector('button[data-list-add-kind="unchecked"]');
+        addTaskBtn.dispatchEvent({ type: "mousedown" });
+        addTaskBtn.dispatchEvent({ type: "mouseup" });
+        addTaskBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         await waitMs(25);
-        const checklistCard = displayBlocks.querySelector('[data-block-id="cHk1"].block-card-editing');
-        assert.ok(checklistCard, "checklist Add item must keep editor open");
-        const checklistInputs = checklistCard.querySelectorAll('input[type="text"]');
-        assert.equal(checklistInputs.length, 3);
-        assert.equal(documentObject.activeElement, checklistInputs[2]);
-        assert.equal(workspaceScroll.scrollTop, 780, "checklist Add item must preserve scrollTop");
+        const taskListCard = displayBlocks.querySelector('[data-block-id="lSt2"].block-card-editing');
+        assert.ok(taskListCard, "+ Task must keep editor open");
+        const taskListInputs = taskListCard.querySelectorAll('input[type="text"]');
+        assert.equal(taskListInputs.length, 3);
+        assert.equal(documentObject.activeElement, taskListInputs[2]);
+        assert.equal(workspaceScroll.scrollTop, 780, "+ Task must preserve scrollTop");
 
-        // Removing the 3rd checklist item focuses the adjacent 2nd item instead of jumping to item 0.
-        const removeButtons = checklistCard
+        // Removing the 3rd task item focuses the adjacent 2nd item instead of jumping to item 0.
+        const removeButtons = taskListCard
             .querySelectorAll("button")
-            .filter((button) => button.getAttribute("aria-label") === "Remove checklist item");
+            .filter((button) => button.getAttribute("aria-label") === "Remove list item");
         removeButtons[2].dispatchEvent({ type: "mousedown" });
         removeButtons[2].dispatchEvent({ type: "mouseup" });
         removeButtons[2].dispatchEvent({ type: "click" });
         await flushMicrotasks();
         await waitMs(25);
-        const remainingChecklistInputs = displayBlocks
-            .querySelector('[data-block-id="cHk1"].block-card-editing')
+        const remainingTaskInputs = displayBlocks
+            .querySelector('[data-block-id="lSt2"].block-card-editing')
             .querySelectorAll('input[type="text"]');
-        assert.equal(remainingChecklistInputs.length, 2);
+        assert.equal(remainingTaskInputs.length, 2);
         assert.equal(
             documentObject.activeElement,
-            remainingChecklistInputs[1],
-            "removing a checklist item must focus its adjacent sibling rather than jumping to item 0"
+            remainingTaskInputs[1],
+            "removing a list item must focus its adjacent sibling rather than jumping to item 0"
         );
-        assert.equal(workspaceScroll.scrollTop, 780, "removing a checklist item must preserve scrollTop");
+        assert.equal(workspaceScroll.scrollTop, 780, "removing a list item must preserve scrollTop");
 
-        // Removing all remaining checklist items focuses Add item button cleanly.
+        // Removing all remaining list items focuses + Bullet button cleanly.
         for (let step = 0; step < 2; step += 1) {
             const nextRemove = displayBlocks
-                .querySelector('[data-block-id="cHk1"].block-card-editing')
+                .querySelector('[data-block-id="lSt2"].block-card-editing')
                 .querySelectorAll("button")
-                .find((button) => button.getAttribute("aria-label") === "Remove checklist item");
+                .find((button) => button.getAttribute("aria-label") === "Remove list item");
             nextRemove.dispatchEvent({ type: "click" });
             await flushMicrotasks();
         }
-        const emptyChecklistAddButton = displayBlocks
-            .querySelector('[data-block-id="cHk1"].block-card-editing')
-            .querySelectorAll("button")
-            .find((button) => button.textContent === "Add item");
+        const emptyListAddButton = displayBlocks
+            .querySelector('[data-block-id="lSt2"].block-card-editing')
+            .querySelector('button[data-list-add-kind="bullet"]');
         assert.equal(
             documentObject.activeElement,
-            emptyChecklistAddButton,
-            "empty checklist editor must focus Add item button"
+            emptyListAddButton,
+            "empty list editor must focus + Bullet button"
         );
     } finally {
         app.dispose();
@@ -2578,14 +2578,14 @@ test("same-entity saves, cancels, mode switches, and resting toggles preserve sc
         assert.equal(displayBlocks.style.minHeight, "", "minHeight must clear after Display -> Edit");
         assert.equal(collapsedDuringSameEntityRender, 0, "Display -> Edit must lock height during remount");
 
-        // 2. Resting checklist toggle saves and preserves scrollTop.
-        const restingCheckbox = displayBlocks.querySelector('.checklist-row input[type="checkbox"]');
-        assert.ok(restingCheckbox, "resting checklist checkbox must render");
+        // 2. Resting list checkbox toggle saves and preserves scrollTop.
+        const restingCheckbox = displayBlocks.querySelector('.list-block-row input[type="checkbox"]');
+        assert.ok(restingCheckbox, "resting list checkbox must render");
         restingCheckbox.checked = true;
         restingCheckbox.dispatchEvent({ type: "change" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveEntity.length, 1, "resting checklist toggle must save");
-        assert.equal(workspaceScroll.scrollTop, 640, "resting checklist save must preserve scrollTop");
+        assert.equal(transport.calls.saveEntity.length, 1, "resting list checkbox toggle must save");
+        assert.equal(workspaceScroll.scrollTop, 640, "resting list checkbox save must preserve scrollTop");
         assert.equal(displayBlocks.style.minHeight, "");
 
         // 3. Starting inline edit and canceling with Escape preserves scrollTop.

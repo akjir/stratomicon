@@ -425,7 +425,7 @@ function buildDefaultStringPlaceholder(lengthRange) {
 
 /**
  * Returns the single optional repeatable field rule eligible for a starter row when scaffolding a
- * newly added block (such as `checklist.item` or `list.item` whose fixed slots all declare defaults).
+ * newly added block (such as `list.item` whose fixed slots all declare defaults).
  * @param {BlockRule | SubBlockRule | null | undefined} blockRule Compiled block or sub-block rule.
  * @param {boolean} hasNoRequiredFields True when zero required fields were scaffolded.
  * @returns {FieldRule | null}

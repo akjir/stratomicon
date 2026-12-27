@@ -784,7 +784,7 @@ test("concurrent split-view block editing preserves both blocks and raw backspac
         const secondEl = (id) => documentObject.getElementById(`${secondWindowId}-${id}`);
         assert.equal(secondEl("mode-toggle-button").dataset.mode, "edit");
 
-        // Window 1 edits block 1 (text) while Window 2 concurrently opens and edits block 2 (checklist / second block).
+        // Window 1 edits block 1 (text) while Window 2 concurrently opens and edits block 0 (properties).
         const win1Cards = documentObject.getElementById("display-blocks").querySelectorAll(".block-card");
         const win2Cards = secondEl("display-blocks").querySelectorAll(".block-card");
         assert.ok(win1Cards.length >= 2 && win2Cards.length >= 2);

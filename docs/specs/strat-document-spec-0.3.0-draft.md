@@ -5,15 +5,15 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directives:** `document`, `template`
 
-This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to expand the mandatory `namespace core` `STRAT-DOC` building block set to eight `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`), add an optional direct `aliases` lookup field on `document` entities, and keep optional domain blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and static/query tables (`app-table::table` and `app-table::query`, delivered by optional Core plugin `app-table`) owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
+This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to define seven mandatory `namespace core` `STRAT-DOC` building blocks (`text`, `heading`, `properties`, `callout`, `code`, `list`, `divider`) by replacing the legacy flat `checklist` block with a unified heterogeneous `list` block supporting bullet, ordered, and checkable (`unchecked` / `checked`) items mixed freely at nesting depths `0..=6`, add an optional direct `aliases` lookup field on `document` entities, and keep optional domain blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and static/query tables (`app-table::table` and `app-table::query`, delivered by optional Core plugin `app-table`) owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
 
 `STRAT-DOC` continues to be delivered declaratively via `plugins/core/app-docs/rulesets/document.nom` and vanilla Web Component UI handlers (`entity_handler` and `block_handler`). `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type.
 
 ## 1. Delta from `STRAT-DOC 0.2.0` (`STRAT-DOC-012`)
 
-All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT-DOC-001` through `STRAT-DOC-011`, `document` and `template` entity schemas, the six prior `app-docs` core blocks `text`/`heading`/`properties`/`checklist`/`callout`/`code`, `STRAT-DOC-007` minimal inline formatting, `STRAT-DOC-008` template instantiation, `STRAT-DOC-009` sync authoring, `STRAT-DOC-010` SQLite index parity, and `STRAT-DOC-011` layered validation) remain unchanged with the following architectural changes:
+All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT-DOC-001` through `STRAT-DOC-011`, `document` and `template` entity schemas, the retained `app-docs` core blocks `text`/`heading`/`properties`/`callout`/`code`, `STRAT-DOC-007` minimal inline formatting, `STRAT-DOC-008` template instantiation, `STRAT-DOC-009` sync authoring, `STRAT-DOC-010` SQLite index parity, and `STRAT-DOC-011` layered validation) remain unchanged with the following architectural changes:
 
-1. **Mandatory Core Block Set (`STRAT-DOC-005`):** Eight `app-docs` blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`) are registered under `namespace core` by mandatory Core (`required true`). Section 3.7 (`image` block under `namespace core`) of `STRAT-DOC 0.2.0` is superseded by Optional Core plugin ownership below. Mandatory Core `app-docs` registers ten vanilla Web Component handlers under `STRAT-PLUGIN 0.4.0`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-checklist-block`, `stratomicon-callout-block`, `stratomicon-code-block`, `stratomicon-list-block`, and `stratomicon-divider-block` (`block_handler`).
+1. **Mandatory Core Block Set (`STRAT-DOC-005`):** Seven `app-docs` blocks (`text`, `heading`, `properties`, `callout`, `code`, `list`, `divider`) are registered under `namespace core` by mandatory Core (`required true`). Section 3.4 (`checklist` block) of `STRAT-DOC 0.2.0` is removed and superseded by the unified heterogeneous `list` block below; Section 3.7 (`image` block under `namespace core`) of `STRAT-DOC 0.2.0` is superseded by Optional Core plugin ownership below. Mandatory Core `app-docs` registers nine vanilla Web Component handlers under `STRAT-PLUGIN 0.4.0`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-callout-block`, `stratomicon-code-block`, `stratomicon-list-block`, and `stratomicon-divider-block` (`block_handler`).
 2. **Optional Core Block Plugin Parity (`app-images`, `app-table`, and Future Blocks):**
    - Optional Core plugins (`origin core`, `required false`) that contribute `.nom` blocks MUST follow the exact same rules as External plugins (`STRAT-PLUGIN 0.5.0-draft`, ADR-0001): their rulesets compile with `(RulesetOrigin::External, plugin_id)`, declare `namespace <plugin_id>`, and prefix all block directives as `<plugin_id>::<noun>`.
    - `app-images` (`origin core`, `required false`) ships `plugins/core/app-images/rulesets/image.nom` (`namespace app-images`, `directive app-images::image`, `applies_to *`, fields `src`, `alt`, `caption`, `align`, `width`, `backdrop`) and registers `block_handler bh-image` -> `<stratomicon-image-block>` (`nom.onRegisterCardChrome("framed")`, existing vault image picker only, resting `Open` via `shell.openVaultFile`).
@@ -49,18 +49,18 @@ Both new core default blocks are Top-Level Blocks (`depth == 2` body, `<directiv
 
 ### 2.1 `list` Block
 
-Ordered or unordered list block supporting up to seven visual nesting levels (`depth 0..=6`) without consuming additional `document`/`template` `max_blocks` slots (`sub_blocks closed`, `unknown_fields preserve`, `max_stmts 272`):
+Unified heterogeneous list block mixing bullet, ordered, and checkable (`unchecked` / `checked`) items freely across up to seven visual nesting levels (`depth 0..=6`) without consuming additional `document`/`template` `max_blocks` slots (`sub_blocks closed`, `unknown_fields preserve`, `max_stmts 272`):
 
 | Field Name | Cardinality | Argument Form | Normative Rule |
 | :--- | :--- | :--- | :--- |
-| `style` | `1..=1` (Required) | 1 `BareWord` (`enum`: `unordered` \| `ordered`, default `unordered`) | Marker style applied to the list tree (`<ul>` bullets or `<ol>` hierarchical numbering). |
-| `item` | `0..=256` (Repeatable) | 2 args: `arg 1` `BareWord` (`int`, `range 0 6`, default `0`), `arg 2` `QuotedString` (`string`, default `""`) | `item <depth> "<text>"` records one list item at nesting depth `0` (top level) through `6` (maximum nested depth). Item text supports `STRAT-DOC-007` inline formatting and canonical interlinks (bounded by `NOM-VAL-002` `MAX_TOKEN_BYTES`). |
+| `item` | `0..=256` (Repeatable) | 3 args: `arg 1` `BareWord` (`int`, `range 0 6`, default `0`), `arg 2` `BareWord` (`enum`: `bullet` \| `ordered` \| `unchecked` \| `checked`, default `bullet`), `arg 3` `QuotedString` (`string`, default `""`) | `item <depth> <kind> "<text>"` records one list item at nesting depth `0` (top level) through `6` (maximum nested depth) with per-item kind (`bullet`, `ordered`, `unchecked`, or `checked`). Item text supports `STRAT-DOC-007` inline formatting and canonical interlinks (bounded by `NOM-VAL-002` `MAX_TOKEN_BYTES`). |
 
 **Normative Authoring and Rendering Rules:**
 
-1. **Deterministic Skipped-Depth Display Clamping:** When rendering a `list` block authored in Raw `.nom` or via MCP whose item depth jumps by more than `1` relative to the preceding item (or starts above `0`), UI renderers MUST clamp the displayed nesting depth to `min(6, prev_effective_depth + 1)` (with `prev_effective_depth = -1` before item `0`) to emit valid nested `<ul>`/`<ol>` DOM trees, without mutating the stored `.nom` AST unless the user edits the block.
-2. **Tree Preservation and Editing:** Indenting (`Tab`) and outdenting (`Shift+Tab`) in the inline editor MUST keep contiguous deeper descendants attached to the shifted item within `0..=6`, MUST ignore IME composition keystrokes, MUST enforce the `256`-item ceiling, and MUST preserve all unrecognized extra fields and sub-blocks losslessly (`NOM-EXT-001`).
-3. **Resting Presentation:** Resting `list` blocks SHOULD use the Borderless Prose archetype (matching `text` and `checklist`) with identical Display and Edit coordinates (zero layout shift), cycling unordered markers (`disc`, `circle`, `square`) and ordered markers (`decimal`, `lower-alpha`, `lower-roman`) with `tabular-nums`.
+1. **Deterministic Skipped-Depth Display Clamping:** When rendering a `list` block authored in Raw `.nom` or via MCP whose item depth jumps by more than `1` relative to the preceding item (or starts above `0`), UI renderers MUST clamp the displayed nesting depth to `min(6, prev_effective_depth + 1)` (with `prev_effective_depth = -1` before item `0`) without mutating the stored `.nom` AST unless the user edits the block.
+2. **Per-Depth Ordered Counter and Marker Cycling:** Each effective nesting depth maintains an independent sequential counter for contiguous `ordered` siblings: nested child items of any kind MUST NOT reset a parent depth's counter, while any non-ordered sibling (`bullet`, `unchecked`, `checked`) at the same depth MUST reset that depth's ordered counter so a subsequent `ordered` run restarts at `1`. Ordered markers cycle by `depth % 3` (`decimal` `1.`, `lower-alpha` `a.`, `lower-roman` `i.`) with `tabular-nums`; bullet markers cycle `•`, `◦`, `▪` by `depth % 3`.
+3. **Interactive Resting Checkboxes and Visual Hierarchy:** Resting `list` blocks SHOULD use the Borderless Prose archetype (matching `text`) with identical Display and Edit coordinates (zero layout shift), aligned marker slots, subtle vertical indent guides for `depth > 0`, strikethrough + muted ink + `--success-soft` highlight for `checked` rows, and live clickable checkboxes in both Display and Edit resting modes (toggling `unchecked` <-> `checked` optimistically without opening inline edit mode and reverting on save failure).
+4. **Tree Preservation and Editing:** Indenting (`Tab`) and outdenting (`Shift+Tab`) in the inline editor MUST keep contiguous deeper descendants attached to the shifted item within `0..=6`, MUST ignore IME composition keystrokes, MUST support per-row kind switching (`Bullet` / `Numbered` / `Task`), `Shift+Enter` kind inheritance (`checked` spawning `unchecked`), quick-add controls (`+ Bullet`, `+ Numbered`, `+ Task`), uniform subtree promotion on parent removal, the `256`-item ceiling, and lossless preservation of unrecognized extra fields and sub-blocks (`NOM-EXT-001`).
 
 ### 2.2 `divider` Block
 
@@ -140,8 +140,9 @@ Authoring clients (`app-docs`) support applying any compatible `template` (`targ
 ## 5. Backward Compatibility and Migration Notes (`0.2.0` to `0.3.0`)
 
 - `doc_spec 0.1.0` and `template_spec 0.1.0` entity headers remain unchanged.
-- `list`, `divider`, optional `document.aliases`, and optional `template.default_folder` / `template.title_pattern` are strictly additive under `namespace core`; all existing `STRAT-DOC 0.1.0` and `0.2.0` documents and templates remain 100% conformant with zero migration required.
+- `divider`, optional `document.aliases`, and optional `template.default_folder` / `template.title_pattern` are strictly additive under `namespace core`.
 - Existing templates without `{{...}}` placeholders behave identically to `STRAT-DOC 0.2.0`, and literal `{{...}}` tokens inside `code.body` or unrecognized names remain unchanged.
+- **Pre-1.0 breaking replacement (`checklist` -> `list`):** `STRAT-DOC 0.3.0-draft` removes `blk-checklist` and `<stratomicon-checklist-block>` without a compatibility shim. Existing `.nom` files authored under `STRAT-DOC 0.1.0` or `0.2.0` containing `checklist <block_id> <utc> { item <bool> "<text>" }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`), rendering as unrecognized read-only blocks in visual Display mode until updated in Raw `.nom` mode to `list <block_id> <utc> { item 0 unchecked|checked "<text>" }`.
 - Existing `.nom` files authored under `STRAT-DOC 0.2.0` containing unprefixed `image <block_id> <utc> { ... }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`). They render as unrecognized read-only blocks in visual Display mode until updated to `app-images::image` in Raw `.nom` mode.
 - New image blocks inserted by `app-docs` (when `app-images` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-images::image` blocks.
 - Forward-link stub creation uses standard `doc_spec 0.1.0` `document` entities and canonical `NOM-ADDR-001` interlinks, requiring zero `.nom` format or `SQLite` index migration.
@@ -157,21 +158,27 @@ document 4wElC0mE1a 2026-12-27T12:00:00Z {
     aliases "Rat von Alkara" "Space Marines"
 
     list b7lSt1 2026-12-27T12:00:00Z {
-        style unordered
-        item 0 "Review [[5cOrEdEs1g|Core architecture]]"
-        item 1 "Check **Layer 1** `NOM Base` bounds"
-        item 2 "Verify `SQLite` rebuild parity"
-        item 0 "Test ordered and nested rendering"
+        item 0 unchecked "**Unpack hardware** and verify serial number `SN-2026-X`"
+        item 1 unchecked "Check accessory kit (*manual*, `power cable`, ~~adapter v1~~)"
+        item 1 checked "Inspect chassis for transport damage"
+        item 0 unchecked "**Connect network and power** (`VLAN 10`)"
+        item 1 ordered "Plug primary uplink cable into **Port 1** (`eth0`, `10 Gbps`)"
+        item 1 ordered "Plug redundant uplink cable into **Port 2** (`eth1`, `10 Gbps`)"
+        item 0 checked "Initial power-on test passed (==GREEN==)"
     }
 
     divider b8dIv1 2026-12-27T12:00:00Z {
     }
 
     list b9lSt2 2026-12-27T12:00:00Z {
-        style ordered
-        item 0 "Draft specification"
-        item 1 "Run ruleset and UI tests"
-        item 0 "Review diff"
+        item 0 ordered "Sequential step 1: **Initialize** (`init --force`)"
+        item 1 bullet "Validate `config.nom` against [[5cOrEdEs1g|Core architecture]]"
+        item 1 bullet "Verify TLS certificate chain"
+        item 0 ordered "Sequential step 2: **Start sync stream**"
+        item 1 ordered "Validate protocol handshake"
+        item 2 ordered "Verify SHA-256 block digest"
+        item 0 bullet "Intervening bullet resets the depth-0 ordered counter"
+        item 0 ordered "New ordered run starts at 1."
     }
 }
 ```

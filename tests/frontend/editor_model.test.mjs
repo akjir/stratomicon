@@ -207,7 +207,7 @@ test("filterLinkCandidates ranks entity matches and resolves active entity block
     ];
     const activeBlocks = [
         makeBlock("properties", "pRp1", []),
-        makeBlock("checklist", "cHk1", []),
+        makeBlock("list", "lSt1", []),
     ];
 
     const entityMatches = filterLinkCandidates(
@@ -232,18 +232,18 @@ test("filterLinkCandidates ranks entity matches and resolves active entity block
         activeBlocks,
         WELCOME_ENTITY_ID,
         {
-            blockQuery: "ch",
+            blockQuery: "ls",
             entityQuery: WELCOME_ENTITY_ID,
             isBlockLookup: true,
-            query: `${WELCOME_ENTITY_ID}:ch`,
+            query: `${WELCOME_ENTITY_ID}:ls`,
             triggerStart: 0,
         },
         5
     );
     assert.equal(blockMatches.length, 1);
     assert.equal(blockMatches[0].entityId, WELCOME_ENTITY_ID);
-    assert.equal(blockMatches[0].blockId, "cHk1");
-    assert.equal(blockMatches[0].label, ":cHk1");
+    assert.equal(blockMatches[0].blockId, "lSt1");
+    assert.equal(blockMatches[0].label, ":lSt1");
 });
 
 test("block helpers scaffold from ActiveSchema, avoid tombstones, duplicate, move, and compare NomFiles", () => {
@@ -303,7 +303,7 @@ test("block helpers scaffold from ActiveSchema, avoid tombstones, duplicate, mov
     const fourBlocks = [
         makeBlock("properties", "pRp1", []),
         makeBlock("text", "tXt1", []),
-        makeBlock("checklist", "cHk1", []),
+        makeBlock("list", "lSt1", []),
         makeBlock("callout", "cAl1", []),
     ];
     const movedDownTwo = moveBlock(fourBlocks, 0, 2);
@@ -311,14 +311,14 @@ test("block helpers scaffold from ActiveSchema, avoid tombstones, duplicate, mov
     assert.equal(movedDownTwo.movedIndex, 2);
     assert.deepEqual(
         movedDownTwo.blocks.map((block) => block.id),
-        ["tXt1", "cHk1", "pRp1", "cAl1"]
+        ["tXt1", "lSt1", "pRp1", "cAl1"]
     );
     const movedUpTwo = moveBlock(fourBlocks, 3, -2);
     assert.ok(movedUpTwo !== null);
     assert.equal(movedUpTwo.movedIndex, 1);
     assert.deepEqual(
         movedUpTwo.blocks.map((block) => block.id),
-        ["pRp1", "cAl1", "tXt1", "cHk1"]
+        ["pRp1", "cAl1", "tXt1", "lSt1"]
     );
 
     assert.equal(moveBlock(baseFile.entity.blocks, 0, -1), null);
@@ -353,7 +353,6 @@ test("validateDraftNomFile enforces Layer 1 identifiers, duplicate sibling IDs, 
                 createBlockForEntity(schema, "document", "properties", null),
                 createBlockForEntity(schema, "document", "text", null),
                 createBlockForEntity(schema, "document", "heading", null),
-                createBlockForEntity(schema, "document", "checklist", null),
                 createBlockForEntity(schema, "document", "callout", null),
                 createBlockForEntity(schema, "document", "code", null),
                 createBlockForEntity(schema, "document", "list", null),
@@ -765,21 +764,19 @@ test("filterLinkCandidates returns exact top-8 entity and block rankings using h
     );
 });
 
-test("createBlockForEntity scaffolds list (style + starter item) and empty divider with accurate outline labels", () => {
+test("createBlockForEntity scaffolds unified heterogeneous list (starter bullet item) and empty divider with accurate outline labels", () => {
     const schema = createDefaultActiveSchema();
     const listBlock = createBlockForEntity(schema, "document", "list", null);
     assert.equal(listBlock.directive, "list");
-    assert.equal(getBlockFieldString(listBlock, "style", ""), "unordered");
+    assert.equal(getBlockFieldString(listBlock, "style", ""), "");
     const listItems = getBlockFieldsByName(listBlock, "item");
     assert.equal(listItems.length, 1, "new list block must scaffold one starter item row");
     assert.deepEqual(listItems[0].arguments, [
         { kind: "bare", value: "0" },
+        { kind: "bare", value: "bullet" },
         { kind: "quoted", value: "" },
     ]);
-    assert.equal(formatBlockTypeLabel(listBlock), "List (unordered)");
-
-    listBlock.children[0].arguments[0].value = "ordered";
-    assert.equal(formatBlockTypeLabel(listBlock), "List (ordered)");
+    assert.equal(formatBlockTypeLabel(listBlock), "List");
 
     const dividerBlock = createBlockForEntity(schema, "document", "divider", null);
     assert.equal(dividerBlock.directive, "divider");

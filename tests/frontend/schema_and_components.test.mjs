@@ -519,7 +519,6 @@ test("block_components registers all 10 STRAT-PLUGIN 0.4.0 core Web Components w
         "stratomicon-text-block",
         "stratomicon-heading-block",
         "stratomicon-properties-block",
-        "stratomicon-checklist-block",
         "stratomicon-callout-block",
         "stratomicon-code-block",
         "stratomicon-list-block",
@@ -531,6 +530,11 @@ test("block_components registers all 10 STRAT-PLUGIN 0.4.0 core Web Components w
             `Core component ${tagName} must be registered`
         );
     }
+    assert.equal(
+        documentObject.customElements.get("stratomicon-checklist-block"),
+        undefined,
+        "Removed legacy stratomicon-checklist-block must not be registered"
+    );
 
     // 1. <stratomicon-document-view> renders provenance link, tags, and NOM-EXT-001 additional fields.
     const docEl = documentObject.createElement("stratomicon-document-view");
@@ -646,7 +650,7 @@ test("block_components registers all 10 STRAT-PLUGIN 0.4.0 core Web Components w
     assert.equal(getBlockFieldString(calloutBlock, "tone", ""), "warn");
     assert.equal(getBlockFieldString(calloutBlock, "ext_extra", ""), "preserve-me");
 
-    // 5. <stratomicon-text-block>, <stratomicon-properties-block>, <stratomicon-checklist-block> mount cleanly.
+    // 5. <stratomicon-text-block>, <stratomicon-properties-block>, <stratomicon-list-block> mount cleanly.
     const textEl = documentObject.createElement("stratomicon-text-block");
     textEl.setPluginContext({
         nom: {
@@ -671,14 +675,15 @@ test("block_components registers all 10 STRAT-PLUGIN 0.4.0 core Web Components w
     });
     assert.ok(propsEl.textContent.includes("status") && propsEl.textContent.includes("active"));
 
-    const checkEl = documentObject.createElement("stratomicon-checklist-block");
-    let mutatedChecklist = null;
-    checkEl.setPluginContext({
+    const listEl = documentObject.createElement("stratomicon-list-block");
+    let mutatedList = null;
+    listEl.setPluginContext({
         nom: {
-            block: makeBlock("checklist", "cHk1", [
+            block: makeBlock("list", "lSt1", [
                 {
                     arguments: [
-                        { kind: "bare", value: "false" },
+                        { kind: "bare", value: "0" },
+                        { kind: "bare", value: "unchecked" },
                         { kind: "quoted", value: "Verify tests" },
                     ],
                     name: "item",
@@ -686,13 +691,14 @@ test("block_components registers all 10 STRAT-PLUGIN 0.4.0 core Web Components w
             ]),
             isEditing: false,
             onMutateBlock(nextBlock) {
-                mutatedChecklist = nextBlock;
+                mutatedList = nextBlock;
             },
             readOnly: true,
         },
     });
-    checkEl.querySelector('input[type="checkbox"]').dispatchEvent({ type: "change" });
-    assert.ok(mutatedChecklist);
+    listEl.querySelector('input[type="checkbox"]').dispatchEvent({ type: "change" });
+    assert.ok(mutatedList);
+    assert.equal(mutatedList.children[0].arguments[1].value, "checked");
     assert.equal(getBlockFieldInt(h2Block, "level", 0), 2);
 });
 
@@ -1228,35 +1234,45 @@ test("context menu suppresses inline prose formatting actions for data-nom-plain
     assert.equal(labels.includes("Select all"), true);
 });
 
-test("resting checklist supports rapid multi-item toggles and reverts checkbox state when onMutateBlock fails or rejects", async () => {
+test("resting list checkboxes support rapid multi-item toggles and revert state when onMutateBlock fails or rejects", async () => {
     const documentObject = createMockDocument();
     registerCoreNomComponents({
         HTMLElement: MockElement,
         customElements: documentObject.customElements,
     });
 
-    const checklistBlock = makeBlock("checklist", "cHkR", [
+    const listBlock = makeBlock("list", "lStR", [
         {
             arguments: [
-                { kind: "bare", value: "false" },
-                { kind: "quoted", value: "First item" },
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "unchecked" },
+                { kind: "quoted", value: "First task" },
             ],
             name: "item",
         },
         {
             arguments: [
-                { kind: "bare", value: "false" },
-                { kind: "quoted", value: "Second item" },
+                { kind: "bare", value: "1" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Nested ordered step" },
+            ],
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "unchecked" },
+                { kind: "quoted", value: "Second task" },
             ],
             name: "item",
         },
     ]);
 
     const mutations = [];
-    const checkEl = documentObject.createElement("stratomicon-checklist-block");
-    checkEl.setPluginContext({
+    const listEl = documentObject.createElement("stratomicon-list-block");
+    listEl.setPluginContext({
         nom: {
-            block: checklistBlock,
+            block: listBlock,
             isEditing: false,
             onMutateBlock(nextBlock) {
                 mutations.push(nextBlock);
@@ -1266,53 +1282,58 @@ test("resting checklist supports rapid multi-item toggles and reverts checkbox s
         },
     });
 
-    const checkboxes = checkEl.querySelectorAll('input[type="checkbox"]');
-    assert.equal(checkboxes.length, 2);
+    const checkboxes = listEl.querySelectorAll('input[type="checkbox"]');
+    assert.equal(checkboxes.length, 2, "only unchecked/checked list rows must render checkboxes");
 
-    // Rapid toggles on both items before re-render must preserve BOTH toggles.
+    // Rapid toggles on both task items before re-render must preserve BOTH toggles and untouched sibling kinds.
     checkboxes[0].dispatchEvent({ type: "change" });
     checkboxes[1].dispatchEvent({ type: "change" });
     assert.equal(mutations.length, 2);
     assert.equal(
-        mutations[1].children[0].arguments[0].value,
-        "true",
-        "Second rapid toggle must preserve first item toggled state"
+        mutations[1].children[0].arguments[1].value,
+        "checked",
+        "Second rapid toggle must preserve first task toggled state"
     );
-    assert.equal(mutations[1].children[1].arguments[0].value, "true");
+    assert.equal(mutations[1].children[1].arguments[1].value, "ordered");
+    assert.equal(mutations[1].children[2].arguments[1].value, "checked");
 
-    // Rapid second toggle on item 0 must flip back to false instead of sticking on true.
+    // Rapid second toggle on item 0 must flip back to unchecked instead of sticking on checked.
     checkboxes[0].dispatchEvent({ type: "change" });
     assert.equal(mutations.length, 3);
-    assert.equal(mutations[2].children[0].arguments[0].value, "false");
+    assert.equal(mutations[2].children[0].arguments[1].value, "unchecked");
     assert.equal(checkboxes[0].checked, false);
 
-    // Synchronous false return reverts checkbox.checked and row done class.
-    checkEl.updateNomContext({
-        block: checklistBlock,
+    // Synchronous false return reverts checkbox.checked, dataset.listKind, and row done class.
+    listEl.updateNomContext({
+        block: listBlock,
         isEditing: false,
         onMutateBlock() {
             return false;
         },
         readOnly: false,
     });
-    const syncRevertCheckbox = checkEl.querySelectorAll('input[type="checkbox"]')[0];
+    const syncRevertCheckbox = listEl.querySelectorAll('input[type="checkbox"]')[0];
+    const syncRevertRow = listEl.querySelectorAll(".list-block-row")[0];
     syncRevertCheckbox.dispatchEvent({ type: "change" });
     assert.equal(
         syncRevertCheckbox.checked,
         false,
         "Checkbox must revert when onMutateBlock returns false"
     );
+    assert.equal(syncRevertRow.classList.contains("list-block-row-done"), false);
+    assert.equal(syncRevertRow.dataset.listKind, "unchecked");
 
-    // Rejected promise reverts checkbox.checked asynchronously.
-    checkEl.updateNomContext({
-        block: checklistBlock,
+    // Rejected promise reverts checkbox.checked and row done class asynchronously.
+    listEl.updateNomContext({
+        block: listBlock,
         isEditing: false,
         onMutateBlock() {
             return Promise.reject(new Error("disk write failed"));
         },
         readOnly: false,
     });
-    const asyncRevertCheckbox = checkEl.querySelectorAll('input[type="checkbox"]')[0];
+    const asyncRevertCheckbox = listEl.querySelectorAll('input[type="checkbox"]')[0];
+    const asyncRevertRow = listEl.querySelectorAll(".list-block-row")[0];
     asyncRevertCheckbox.dispatchEvent({ type: "change" });
     await Promise.resolve();
     await Promise.resolve();
@@ -1321,6 +1342,8 @@ test("resting checklist supports rapid multi-item toggles and reverts checkbox s
         false,
         "Checkbox must revert when onMutateBlock rejects"
     );
+    assert.equal(asyncRevertRow.classList.contains("list-block-row-done"), false);
+    assert.equal(asyncRevertRow.dataset.listKind, "unchecked");
 });
 
 test("STRAT-DOC-005 heading editor omits canonical default numbered=false and continuous=true fields", () => {
@@ -2119,7 +2142,7 @@ test("disabled optional Core app-images::image blocks stay non-editable in visua
     );
 });
 
-test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps skipped depths, edits with Tab/Shift+Tab/Shift+Enter/Backspace, and preserves NOM-EXT-001", () => {
+test("<stratomicon-list-block> renders heterogeneous bullet/ordered/checkbox trees, applies Doc2Flow numbering, clamps skipped depths, edits rows, and preserves NOM-EXT-001", () => {
     const documentObject = createMockDocument();
     const globalObject = {
         HTMLElement: MockElement,
@@ -2128,10 +2151,10 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
     registerCoreNomComponents(globalObject);
 
     const listBlock = makeBlock("list", "lSt1", [
-        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
         {
             arguments: [
                 { kind: "bare", value: "0" },
+                { kind: "bare", value: "unchecked" },
                 { kind: "quoted", value: "Top **bold** [[4wElC0mE1a]]" },
             ],
             kind: "field",
@@ -2140,6 +2163,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "1" },
+                { kind: "bare", value: "ordered" },
                 { kind: "quoted", value: "Child <script>alert(1)</script>" },
             ],
             kind: "field",
@@ -2147,7 +2171,17 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         },
         {
             arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Second ordered child" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
                 { kind: "bare", value: "4" },
+                { kind: "bare", value: "bullet" },
                 { kind: "quoted", value: "Skipped depth item" },
             ],
             kind: "field",
@@ -2156,7 +2190,8 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "0" },
-                { kind: "quoted", value: "Second root" },
+                { kind: "bare", value: "checked" },
+                { kind: "quoted", value: "Completed root task" },
             ],
             kind: "field",
             name: "item",
@@ -2187,20 +2222,33 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         },
     });
 
-    const rootUl = listEl.querySelector("ul.list-block-tree");
-    assert.ok(rootUl, "unordered list must render root <ul>");
-    assert.equal(listEl.querySelector("ol"), null, "unordered list must not render <ol>");
+    const rootList = listEl.querySelector("ul.list-block-list");
+    assert.ok(rootList, "heterogeneous list must render semantic <ul class='list-block-list'>");
     assert.equal(listEl.querySelector("script"), null, "list items must never inject raw HTML");
     assert.ok(listEl.textContent.includes("Welcome"), "list item must resolve inline interlink title");
     assert.ok(listEl.querySelector("strong"), "list item must render inline bold formatting");
 
-    const nestedUls = listEl.querySelectorAll("ul.list-block-nested");
-    assert.equal(nestedUls.length, 2, "nested depth 1 and clamped depth 2 must produce 2 nested <ul> elements");
+    const rows = listEl.querySelectorAll("li.list-block-row");
+    assert.equal(rows.length, 5);
+    assert.deepEqual(
+        rows.map((row) => row.dataset.listDepth),
+        ["0", "1", "1", "2", "0"],
+        "skipped depth 4 after depth 1 must clamp to effective depth 2 in display"
+    );
+    assert.deepEqual(
+        rows.map((row) => row.dataset.listKind),
+        ["unchecked", "ordered", "ordered", "bullet", "checked"]
+    );
     assert.equal(
         listBlock.children[3].arguments[0].value,
         "4",
         "clamping skipped depth for display must not mutate stored AST depth"
     );
+    assert.equal(rows[1].querySelector(".list-block-marker")?.textContent, "a.");
+    assert.equal(rows[2].querySelector(".list-block-marker")?.textContent, "b.");
+    assert.equal(rows[3].querySelector(".list-block-marker")?.textContent, "\u25aa");
+    assert.equal(rows[4].classList.contains("list-block-row-done"), true);
+    assert.equal(rows[0].classList.contains("list-block-row-done"), false);
 
     const linkEl = listEl.querySelector(".nom-link");
     assert.ok(linkEl, "interlink inside list item must render clickable .nom-link");
@@ -2208,29 +2256,107 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
     assert.equal(navigatedTarget, WELCOME_ENTITY_ID);
 
     const itemTexts = listEl.querySelectorAll(".list-block-item-text");
-    assert.equal(itemTexts.length, 4);
-    itemTexts[2].dispatchEvent({ stopPropagation() {}, type: "click" });
-    assert.deepEqual(startedFocusHint, { entryIndex: 2, field: "text" });
+    assert.equal(itemTexts.length, 5);
+    itemTexts[3].dispatchEvent({ stopPropagation() {}, type: "click" });
+    assert.deepEqual(startedFocusHint, { entryIndex: 3, field: "text" });
 
-    // Ordered style renders nested <ol> elements.
-    listBlock.children[0].arguments[0].value = "ordered";
+    // Doc2Flow ordered sibling numbering: nested bullets/tasks preserve parent counter, while a
+    // non-ordered sibling at the same depth resets the contiguous ordered counter.
+    const numberingBlock = makeBlock("list", "lStNum", [
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Step 1" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "bare", value: "bullet" },
+                { kind: "quoted", value: "Child note" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Step 2" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Sub A" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "2" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Sub i" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "3" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Sub 1" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "bullet" },
+                { kind: "quoted", value: "Reset sibling" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Restart 1" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+    ]);
     listEl.updateNomContext({
-        block: listBlock,
+        block: numberingBlock,
         entityLookup: new Map(),
         globalObject,
         isEditing: false,
         readOnly: true,
     });
-    assert.ok(listEl.querySelector("ol.list-block-tree"), "ordered list must render root <ol>");
-    assert.equal(listEl.querySelectorAll("ol.list-block-nested").length, 2);
+    assert.deepEqual(
+        listEl.querySelectorAll(".list-block-marker").map((node) => node.textContent),
+        ["1.", "\u25e6", "2.", "a.", "i.", "1.", "\u2022", "1."],
+        "ordered counters must survive child bullets, cycle depth % 3, and reset on same-depth non-ordered siblings"
+    );
 
-    // Inline editor: style switch, Tab/Shift+Tab subtree indentation, Shift+Enter sibling add,
-    // Backspace outdent/remove, IME guard, formatting toolbar, and NOM-EXT-001 preservation.
+    // Inline editor: per-row kind switch, quick-add + Bullet/+ Numbered/+ Task buttons,
+    // Tab/Shift+Tab subtree indentation, Shift+Enter kind inheritance, Backspace outdent/remove,
+    // IME guard, formatting toolbar, and NOM-EXT-001 preservation.
     const editableBlock = makeBlock("list", "lSt2", [
-        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
         {
             arguments: [
                 { kind: "bare", value: "0" },
+                { kind: "bare", value: "bullet" },
                 { kind: "quoted", value: "Parent" },
             ],
             kind: "field",
@@ -2239,6 +2365,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "0" },
+                { kind: "bare", value: "checked" },
                 { kind: "quoted", value: "Child" },
             ],
             kind: "field",
@@ -2247,6 +2374,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "1" },
+                { kind: "bare", value: "ordered" },
                 { kind: "quoted", value: "Grandchild" },
             ],
             kind: "field",
@@ -2291,12 +2419,35 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
     };
 
     mountEditor({ entryIndex: 1, field: "text" });
-    const styleSelect = listEl.querySelector("select.list-style-select");
-    assert.ok(styleSelect, "list editor must render style selector");
-    styleSelect.value = "ordered";
-    styleSelect.dispatchEvent({ type: "change" });
-    assert.equal(getBlockFieldString(editableBlock, "style", ""), "ordered");
+    const kindSelects = listEl.querySelectorAll("select.list-item-kind-select");
+    assert.equal(kindSelects.length, 3, "each editable list row must render a kind selector");
+    assert.equal(kindSelects[0].value, "bullet");
+    assert.equal(kindSelects[1].value, "task");
+    assert.equal(kindSelects[2].value, "ordered");
 
+    // Switching row 0 from bullet -> ordered updates AST arg 1 and requests kind focus.
+    kindSelects[0].value = "ordered";
+    kindSelects[0].dispatchEvent({ type: "change" });
+    assert.equal(editableBlock.children[0].arguments[1].value, "ordered");
+    assert.deepEqual(rerenderHints[0], { entryIndex: 0, field: "kind" });
+
+    // Switching row 0 to task sets unchecked; inline checkbox toggles unchecked <-> checked.
+    mountEditor({ entryIndex: 0, field: "kind" });
+    assert.equal(
+        focusTarget,
+        listEl.querySelectorAll("select.list-item-kind-select")[0],
+        "focusHint.field === 'kind' must retain focus on that row's kind selector"
+    );
+    const editorCheckboxes = listEl.querySelectorAll('.list-editor-row input[type="checkbox"]');
+    assert.equal(editorCheckboxes.length, 1, "checked row 1 must expose inline checkbox");
+    assert.equal(editorCheckboxes[0].checked, true);
+    editorCheckboxes[0].checked = false;
+    editorCheckboxes[0].dispatchEvent({ type: "change" });
+    assert.equal(editableBlock.children[1].arguments[1].value, "unchecked");
+
+    // Restore row 1 to checked to verify Shift+Enter spawns unchecked.
+    editableBlock.children[1].arguments[1].value = "checked";
+    mountEditor({ entryIndex: 1, field: "text" });
     const inputs = listEl.querySelectorAll("input.text-input");
     assert.equal(inputs.length, 3);
     assert.equal(focusTarget, inputs[1], "focusHint.entryIndex must focus target list item input");
@@ -2308,7 +2459,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         preventDefault() {},
         type: "keydown",
     });
-    assert.equal(editableBlock.children[2].arguments[0].value, "0");
+    assert.equal(editableBlock.children[1].arguments[0].value, "0");
 
     // Tab indents item 1 and its subtree (item 2 moves 1 -> 2).
     let tabPrevented = false;
@@ -2322,8 +2473,8 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         type: "keydown",
     });
     assert.equal(tabPrevented, true);
-    assert.equal(editableBlock.children[2].arguments[0].value, "1");
-    assert.equal(editableBlock.children[3].arguments[0].value, "2");
+    assert.equal(editableBlock.children[1].arguments[0].value, "1");
+    assert.equal(editableBlock.children[2].arguments[0].value, "2");
 
     // Re-mount and Shift+Tab outdents item 1 and its subtree back (1 -> 0, 2 -> 1).
     mountEditor({ entryIndex: 1, field: "text" });
@@ -2335,13 +2486,12 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         shiftKey: true,
         type: "keydown",
     });
-    assert.equal(editableBlock.children[2].arguments[0].value, "0");
-    assert.equal(editableBlock.children[3].arguments[0].value, "1");
+    assert.equal(editableBlock.children[1].arguments[0].value, "0");
+    assert.equal(editableBlock.children[2].arguments[0].value, "1");
 
-    // Shift+Enter inserts a sibling item at the same depth right after item 2 (depth 1).
+    // Shift+Enter on nested ordered item 2 (depth 1) inserts a sibling ordered item at depth 1.
     mountEditor({ entryIndex: 2, field: "text" });
-    const inputsBeforeInsert = listEl.querySelectorAll("input.text-input");
-    inputsBeforeInsert[2].dispatchEvent({
+    listEl.querySelectorAll("input.text-input")[2].dispatchEvent({
         isComposing: false,
         key: "Enter",
         preventDefault() {},
@@ -2349,8 +2499,9 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         type: "keydown",
     });
     assert.equal(editableBlock.children.filter((m) => m.name === "item").length, 4);
-    assert.equal(editableBlock.children[4].arguments[0].value, "1");
-    assert.equal(editableBlock.children[4].arguments[1].value, "");
+    assert.equal(editableBlock.children[3].arguments[0].value, "1");
+    assert.equal(editableBlock.children[3].arguments[1].value, "ordered");
+    assert.equal(editableBlock.children[3].arguments[2].value, "");
 
     // Backspace on empty nested item outdents it from depth 1 -> 0 instead of deleting immediately.
     mountEditor({ entryIndex: 3, field: "text" });
@@ -2363,7 +2514,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         preventDefault() {},
         type: "keydown",
     });
-    assert.equal(editableBlock.children[4].arguments[0].value, "0");
+    assert.equal(editableBlock.children[3].arguments[0].value, "0");
 
     // Backspace again at depth 0 removes the empty item.
     mountEditor({ entryIndex: 3, field: "text" });
@@ -2378,6 +2529,34 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
     });
     assert.equal(editableBlock.children.filter((m) => m.name === "item").length, 3);
 
+    // Quick-add buttons (+ Bullet, + Numbered, + Task) append typed items inheriting last item's depth.
+    mountEditor({ entryIndex: 0, field: "text" });
+    const addTaskButton = listEl.querySelector('button[data-list-add-kind="unchecked"]');
+    assert.ok(addTaskButton, "list editor footer must render + Task quick-add button");
+    assert.equal(addTaskButton.textContent, "+ Task");
+    addTaskButton.dispatchEvent({ type: "click" });
+    const addedItems = editableBlock.children.filter((m) => m.name === "item");
+    assert.equal(addedItems.length, 4);
+    assert.deepEqual(addedItems[3].arguments, [
+        { kind: "bare", value: "1" },
+        { kind: "bare", value: "unchecked" },
+        { kind: "quoted", value: "" },
+    ]);
+
+    // Shift+Enter on checked row 1 spawns an unchecked task at the same depth 0.
+    mountEditor({ entryIndex: 1, field: "text" });
+    listEl.querySelectorAll("input.text-input")[1].dispatchEvent({
+        isComposing: false,
+        key: "Enter",
+        preventDefault() {},
+        shiftKey: true,
+        type: "keydown",
+    });
+    assert.equal(editableBlock.children.filter((m) => m.name === "item").length, 5);
+    assert.equal(editableBlock.children[2].arguments[0].value, "0");
+    assert.equal(editableBlock.children[2].arguments[1].value, "unchecked");
+    assert.equal(editableBlock.children[2].arguments[2].value, "");
+
     // Formatting toolbar applies to focused input and unknown fields survive losslessly.
     mountEditor({ entryIndex: 0, field: "text" });
     assert.equal(typeof formatHandler, "function");
@@ -2391,20 +2570,11 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
     assert.ok(dirtyCount > 0);
     assert.ok(rerenderHints.length > 0);
 
-    // Style switch requests style focus, and removing the last item focuses the Add item button.
-    assert.deepEqual(rerenderHints[0], { field: "style" });
-    mountEditor({ field: "style" });
-    assert.equal(
-        focusTarget,
-        listEl.querySelector("select.list-style-select"),
-        "focusHint.field === 'style' must retain focus on list style selector"
-    );
-
     const singleItemBlock = makeBlock("list", "lStEmpty", [
-        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
         {
             arguments: [
                 { kind: "bare", value: "0" },
+                { kind: "bare", value: "bullet" },
                 { kind: "quoted", value: "Only item" },
             ],
             kind: "field",
@@ -2440,16 +2610,16 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
     });
     assert.equal(
         emptyFocusTarget?.textContent,
-        "Add item",
-        "empty list editor must register Add item button as focus target"
+        "+ Bullet",
+        "empty list editor must register + Bullet quick-add button as focus target"
     );
 
     // Indenting a parent whose descendant is already at max depth 6 must be blocked to avoid flattening.
     const maxDepthSubtreeBlock = makeBlock("list", "lStMax", [
-        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
         {
             arguments: [
                 { kind: "bare", value: "5" },
+                { kind: "bare", value: "bullet" },
                 { kind: "quoted", value: "Sibling 5" },
             ],
             kind: "field",
@@ -2458,6 +2628,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "5" },
+                { kind: "bare", value: "unchecked" },
                 { kind: "quoted", value: "Parent 5" },
             ],
             kind: "field",
@@ -2466,6 +2637,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "6" },
+                { kind: "bare", value: "ordered" },
                 { kind: "quoted", value: "Child 6" },
             ],
             kind: "field",
@@ -2499,16 +2671,15 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         type: "keydown",
     });
     assert.equal(blockedTabPrevented, false);
-    assert.equal(maxDepthSubtreeBlock.children[2].arguments[0].value, "5");
-    assert.equal(maxDepthSubtreeBlock.children[3].arguments[0].value, "6");
+    assert.equal(maxDepthSubtreeBlock.children[1].arguments[0].value, "5");
+    assert.equal(maxDepthSubtreeBlock.children[2].arguments[0].value, "6");
 
-    // Removing a parent item with multiple nested grandchildren promotes the whole subtree uniformly
-    // so siblings stay siblings instead of turning the second grandchild into a child of the first.
+    // Removing a parent item with multiple nested grandchildren promotes the whole subtree uniformly.
     const removeParentBlock = makeBlock("list", "lStPromote", [
-        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
         {
             arguments: [
                 { kind: "bare", value: "0" },
+                { kind: "bare", value: "bullet" },
                 { kind: "quoted", value: "Root A" },
             ],
             kind: "field",
@@ -2517,6 +2688,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "1" },
+                { kind: "bare", value: "unchecked" },
                 { kind: "quoted", value: "Child 1" },
             ],
             kind: "field",
@@ -2525,6 +2697,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "2" },
+                { kind: "bare", value: "ordered" },
                 { kind: "quoted", value: "Grandchild 1a" },
             ],
             kind: "field",
@@ -2533,6 +2706,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "2" },
+                { kind: "bare", value: "checked" },
                 { kind: "quoted", value: "Grandchild 1b" },
             ],
             kind: "field",
@@ -2541,6 +2715,7 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "0" },
+                { kind: "bare", value: "bullet" },
                 { kind: "quoted", value: "Root B" },
             ],
             kind: "field",
@@ -2560,20 +2735,28 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
     listEl.querySelectorAll('button[aria-label="Remove list item"]')[1].dispatchEvent({ type: "click" });
     const remainingDepths = removeParentBlock.children
         .filter((member) => member.name === "item")
-        .map((member) => `${member.arguments[0].value}:${member.arguments[1].value}`);
+        .map(
+            (member) =>
+                `${member.arguments[0].value}:${member.arguments[1].value}:${member.arguments[2].value}`
+        );
     assert.deepEqual(
         remainingDepths,
-        ["0:Root A", "1:Grandchild 1a", "1:Grandchild 1b", "0:Root B"],
-        "removing a parent must promote both sibling grandchildren uniformly to depth 1"
+        [
+            "0:bullet:Root A",
+            "1:ordered:Grandchild 1a",
+            "1:checked:Grandchild 1b",
+            "0:bullet:Root B",
+        ],
+        "removing a parent must promote both sibling grandchildren uniformly to depth 1 while preserving kinds"
     );
 
-    // formatListBlockDisplayText formats ordered nested trees with proper counter resets and skipped depths.
-    const orderedCopyBlock = makeBlock("list", "lStCopy", [
-        { arguments: [{ kind: "bare", value: "ordered" }], kind: "field", name: "style" },
+    // formatListBlockDisplayText formats mixed nested trees with Doc2Flow markers and checkbox states.
+    const mixedCopyBlock = makeBlock("list", "lStCopy", [
         {
             arguments: [
                 { kind: "bare", value: "0" },
-                { kind: "quoted", value: "First **step**" },
+                { kind: "bare", value: "unchecked" },
+                { kind: "quoted", value: "**Unpack** hardware" },
             ],
             kind: "field",
             name: "item",
@@ -2581,7 +2764,17 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "1" },
-                { kind: "quoted", value: "Sub A" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Plug port 1" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Plug port 2" },
             ],
             kind: "field",
             name: "item",
@@ -2589,7 +2782,8 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "4" },
-                { kind: "quoted", value: "Deep clamped" },
+                { kind: "bare", value: "ordered" },
+                { kind: "quoted", value: "Deep clamped roman" },
             ],
             kind: "field",
             name: "item",
@@ -2597,23 +2791,65 @@ test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps sk
         {
             arguments: [
                 { kind: "bare", value: "0" },
-                { kind: "quoted", value: "Second step" },
+                { kind: "bare", value: "checked" },
+                { kind: "quoted", value: "Power-on test" },
             ],
             kind: "field",
             name: "item",
         },
         {
             arguments: [
-                { kind: "bare", value: "1" },
-                { kind: "quoted", value: "Fresh sub 1" },
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "bullet" },
+                { kind: "quoted", value: "General note" },
             ],
             kind: "field",
             name: "item",
         },
     ]);
     assert.equal(
-        formatListBlockDisplayText(orderedCopyBlock, new Map()),
-        "1. First step\n  1. Sub A\n    1. Deep clamped\n2. Second step\n  1. Fresh sub 1"
+        formatListBlockDisplayText(mixedCopyBlock, new Map()),
+        "- [ ] Unpack hardware\n  a. Plug port 1\n  b. Plug port 2\n    i. Deep clamped roman\n- [x] Power-on test\n- General note"
+    );
+
+    // Quick-add and Shift+Enter enforce the live 256-item cap even on repeated events before rerender.
+    const cappedChildren = [];
+    for (let index = 0; index < 255; index += 1) {
+        cappedChildren.push({
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "bare", value: "bullet" },
+                { kind: "quoted", value: `Item ${index}` },
+            ],
+            kind: "field",
+            name: "item",
+        });
+    }
+    const cappedBlock = makeBlock("list", "lStCap", cappedChildren);
+    listEl.setPluginContext({
+        nom: {
+            block: cappedBlock,
+            globalObject,
+            isEditing: true,
+            onDirtyChange() {},
+            onRerender() {},
+            readOnly: false,
+        },
+    });
+    const cappedAddButton = listEl.querySelector('button[data-list-add-kind="bullet"]');
+    cappedAddButton.dispatchEvent({ type: "click" });
+    cappedAddButton.dispatchEvent({ type: "click" });
+    listEl.querySelectorAll("input.text-input")[0].dispatchEvent({
+        isComposing: false,
+        key: "Enter",
+        preventDefault() {},
+        shiftKey: true,
+        type: "keydown",
+    });
+    assert.equal(
+        cappedBlock.children.filter((member) => member.name === "item").length,
+        256,
+        "repeated quick-add and Shift+Enter calls before rerender must never exceed MAX_LIST_ITEMS (256)"
     );
 });
 

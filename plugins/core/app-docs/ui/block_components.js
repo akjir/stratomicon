@@ -3,27 +3,23 @@
 
 /**
  * First-party `STRAT-PLUGIN 0.4.0` Web Component registry for `app-docs`: `document`, `template`,
- * and the eight core default building blocks (`text`, `heading`, `properties`, `checklist`,
- * `callout`, `code`, `list`, `divider`).
+ * and the seven core default building blocks (`text`, `heading`, `properties`, `callout`, `code`,
+ * `list`, `divider`).
  */
 
 import { disposeCodeBlockHost, renderCodeBlockView } from "./code_block_component.js";
 import { renderDocumentEntityView, renderTemplateEntityView } from "./entity_components.js";
-import { renderListBlockView } from "./list_block_component.js";
+import { disposeListBlockHost, renderListBlockView } from "./list_block_component.js";
 import {
     renderCalloutBlockView,
     renderDividerBlockView,
     renderHeadingBlockView,
     renderTextBlockView,
 } from "./prose_block_components.js";
-import {
-    disposeChecklistBlockHost,
-    renderChecklistBlockView,
-    renderPropertiesBlockView,
-} from "./structured_block_components.js";
+import { renderPropertiesBlockView } from "./structured_block_components.js";
 
 /**
- * Registers all ten `app-docs` `STRAT-PLUGIN 0.4.0` `.nom` Web Components in `globalObject.customElements`.
+ * Registers all nine `app-docs` `STRAT-PLUGIN 0.4.0` `.nom` Web Components in `globalObject.customElements`.
  * @param {StratomiconGlobalObject} [globalObject] Host window or test global scope.
  */
 export function registerCoreNomComponents(globalObject = globalThis) {
@@ -39,10 +35,9 @@ export function registerCoreNomComponents(globalObject = globalThis) {
         ["stratomicon-text-block", renderTextBlockView],
         ["stratomicon-heading-block", renderHeadingBlockView],
         ["stratomicon-properties-block", renderPropertiesBlockView],
-        ["stratomicon-checklist-block", renderChecklistBlockView, disposeChecklistBlockHost],
         ["stratomicon-callout-block", renderCalloutBlockView],
         ["stratomicon-code-block", renderCodeBlockView, disposeCodeBlockHost],
-        ["stratomicon-list-block", renderListBlockView],
+        ["stratomicon-list-block", renderListBlockView, disposeListBlockHost],
         ["stratomicon-divider-block", renderDividerBlockView],
     ];
     for (const [tagName, renderer, onDispose] of definitions) {

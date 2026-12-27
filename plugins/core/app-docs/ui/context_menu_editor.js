@@ -549,13 +549,6 @@ function formatBlockDisplayText(block, entityLookup, headingNumber) {
             .filter((part) => part.length > 0)
             .join("\n");
     }
-    if (block.directive === "checklist") {
-        return getBlockDirectFields(block)
-            .filter((field) => field.name === "item")
-            .map((field) => inlineToDisplayText(field.arguments[1]?.value ?? "", entityLookup))
-            .filter((line) => line.length > 0)
-            .join("\n");
-    }
     if (block.directive === "properties") {
         return getBlockDirectFields(block)
             .map(

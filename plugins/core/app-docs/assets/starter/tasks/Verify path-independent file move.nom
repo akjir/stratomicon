@@ -11,9 +11,9 @@ document 6tSkMv01aB 2026-12-06T12:00:00Z {
         project "[[5cOrEdEs1g]]"
     }
 
-    checklist b2sTp1 2026-12-06T12:00:00Z {
-        item false "Rename or move this file to `archive/Moved demo.nom`"
-        item false "Confirm backlinks from [[4wElC0mE1a]] and [[5cOrEdEs1g]] stay resolved"
+    list b2sTp1 2026-12-06T12:00:00Z {
+        item 0 unchecked "Rename or move this file to `archive/Moved demo.nom`"
+        item 0 unchecked "Confirm backlinks from [[4wElC0mE1a]] and [[5cOrEdEs1g]] stay resolved"
     }
 
     text b3nOt1 2026-12-06T12:00:00Z {

@@ -206,28 +206,6 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
         }
     }
 
-    block_rule blk-checklist 2026-12-06T00:00:00Z {
-        directive checklist
-        applies_to document template
-        description "Ordered checkable item list block."
-        sub_blocks closed
-        unknown_fields preserve
-        max_stmts 256
-        field item {
-            name item
-            cardinality 0 256
-            description "Single checkable item pairing completion state with inline-formatted text."
-            arg 1 {
-                type bool
-                default false
-            }
-            arg 2 {
-                type string
-                default ""
-            }
-        }
-    }
-
     block_rule blk-callout 2026-12-06T00:00:00Z {
         directive callout
         applies_to document template
@@ -297,30 +275,25 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
     block_rule blk-list 2026-12-27T00:00:00Z {
         directive list
         applies_to document template
-        description "Unordered or ordered list block with nested items."
+        description "Hierarchical list block mixing bullet, ordered, and checkable items."
         sub_blocks closed
         unknown_fields preserve
         max_stmts 272
-        field style {
-            name style
-            cardinality 1 1
-            description "List marker style (unordered or ordered)."
-            arg 1 {
-                type enum
-                values unordered ordered
-                default unordered
-            }
-        }
         field item {
             name item
             cardinality 0 256
-            description "Single list item pairing nesting depth (0 to 6) with inline-formatted text."
+            description "Single list item pairing nesting depth (0 to 6), item kind (bullet, ordered, unchecked, checked), and inline-formatted text."
             arg 1 {
                 type int
                 range 0 6
                 default 0
             }
             arg 2 {
+                type enum
+                values bullet ordered unchecked checked
+                default bullet
+            }
+            arg 3 {
                 type string
                 default ""
             }
