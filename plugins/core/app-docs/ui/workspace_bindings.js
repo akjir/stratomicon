@@ -518,6 +518,7 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
         !pane.editMode ||
         !pane.rawMode ||
         viewport.rawNomEditor.readOnly ||
+        event.defaultPrevented ||
         event.isComposing
     ) {
         return;

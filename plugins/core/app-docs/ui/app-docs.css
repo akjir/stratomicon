@@ -2498,6 +2498,22 @@ body.is-dragging-block {
     border-color: var(--accent);
 }
 
+.link-autocomplete-item-create {
+    border-style: dashed;
+    border-color: var(--border);
+}
+
+.link-autocomplete-item-create .link-autocomplete-label {
+    color: var(--accent);
+}
+
+.link-autocomplete-item-create:hover,
+.link-autocomplete-item-create.link-autocomplete-item-active {
+    background: var(--accent-soft);
+    border-style: solid;
+    border-color: var(--accent);
+}
+
 .link-autocomplete-label {
     font-weight: 600;
     font-size: 13px;

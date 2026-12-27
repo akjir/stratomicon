@@ -10,6 +10,7 @@ import {
     createEmptyFileInFolder,
     createFolderPath,
     createFromTemplate,
+    createStubEntityForLink,
     handleCreateEntitySubmit,
     handleMoveEntitySubmit,
     openCreateDrawer,
@@ -82,6 +83,7 @@ export function createExplorerController(runtime, controllers) {
             createFromTemplate(runtime, controllers, templateDetail, paneId),
         createPlainTextFileInFolder: (folderPath = "", paneId) =>
             createPlainTextFileInFolder(runtime, controllers, folderPath, paneId),
+        createStubEntityForLink: (target) => createStubEntityForLink(runtime, controllers, target),
         deleteFolderByPath: (folderPath) => deleteFolderByPath(runtime, controllers, folderPath),
         deleteVaultFileByPath: (relativePath) =>
             deleteVaultFileByPath(runtime, controllers, relativePath),

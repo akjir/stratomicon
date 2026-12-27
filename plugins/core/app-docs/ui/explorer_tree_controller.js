@@ -192,6 +192,49 @@ export async function createFromTemplate(runtime, controllers, templateDetail, p
 }
 
 /**
+ * Creates a minimal canonical `document` stub `.nom` entity for an unresolved forward link
+ * without navigating away from the active view or disrupting an open inline edit session.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {{ relativePath: string, title: string }} target Validated target title and vault-relative path.
+ * @returns {Promise<{ entityId: string, relativePath: string, title: string } | null>}
+ */
+export async function createStubEntityForLink(runtime, controllers, target) {
+    const { state, transport } = runtime;
+    const relativePath = typeof target?.relativePath === "string" ? target.relativePath.trim() : "";
+    const title = typeof target?.title === "string" ? target.title.trim() : "";
+    if (relativePath.length === 0 || title.length === 0 || runtime.disposed) {
+        return null;
+    }
+    const capturedGeneration = state.vaultGeneration;
+    const request = scaffoldEntityRequest(state.activeSchema, "document", title, relativePath);
+    try {
+        const created = await transport.createEntity(request);
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return null;
+        }
+        recordEntityRevision(state, created);
+        uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
+        commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, created));
+        const createdTitle = created.title || extractTitleFromRelativePath(created.relativePath);
+        controllers.save.setNotice(
+            `Created ${created.relativePath} (${created.file.entity.id}).`,
+            "success"
+        );
+        return {
+            entityId: created.file.entity.id,
+            relativePath: created.relativePath,
+            title: createdTitle,
+        };
+    } catch (error) {
+        if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
+        return null;
+    }
+}
+
+/**
  * Handles submission of `paneId`'s Left-drawer Create Entity / Template form.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.

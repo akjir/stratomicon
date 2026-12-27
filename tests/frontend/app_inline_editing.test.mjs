@@ -1866,3 +1866,334 @@ test("createLinkAutocomplete skips redundant keyup refreshes for typing keys and
         autocomplete.dispose();
     }
 });
+
+test("createLinkAutocomplete supports one-click stub creation with ordering, keyboard selection, async lock, stale-input guard, and readOnly guard", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const textarea = documentObject.createElement("textarea");
+    documentObject.body.appendChild(textarea);
+
+    const createRequests = [];
+    let resolvePendingCreate = null;
+    let createMode = "immediate";
+
+    const autocomplete = createLinkAutocomplete({
+        documentObject,
+        getContext: () => ({
+            activeBlocks: [],
+            activeEntityId: WELCOME_ENTITY_ID,
+            entities: [
+                {
+                    blockCount: 1,
+                    directive: "document",
+                    fields: [],
+                    id: CORE_DESIGN_ENTITY_ID,
+                    relativePath: "projects/Core architecture.nom",
+                    titlePlain: "Core architecture",
+                },
+            ],
+            vaultFiles: [],
+        }),
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        onCreateStubEntity: (target) => {
+            createRequests.push(target);
+            if (createMode === "pending") {
+                return new Promise((resolve) => {
+                    resolvePendingCreate = resolve;
+                });
+            }
+            if (createMode === "fail") {
+                return Promise.resolve(null);
+            }
+            return Promise.resolve({ entityId: "9sTuB00001" });
+        },
+    });
+
+    const emittedValues = [];
+    try {
+        autocomplete.registerField(textarea, (nextValue) => {
+            emittedValues.push(nextValue);
+        });
+
+        // Read-only field must never open autocomplete.
+        textarea.readOnly = true;
+        textarea.value = "[[Planned Note";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+        assert.equal(autocomplete.isOpen(), false, "readOnly field must not open autocomplete");
+        textarea.readOnly = false;
+
+        // Partial match places existing entity first (index 0) and create action second.
+        textarea.value = "See [[Core";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+        assert.equal(autocomplete.isOpen(), true);
+        const popover = documentObject.body.querySelector(".link-autocomplete");
+        assert.ok(popover, "autocomplete popover must mount");
+        let items = popover.querySelectorAll(".link-autocomplete-item");
+        assert.equal(items.length, 2, "must list matching entity plus trailing create option");
+        assert.equal(items[0].dataset.candidateKind, "entity");
+        assert.equal(items[1].dataset.candidateKind, "create");
+        assert.equal(items[1].className.includes("link-autocomplete-item-create"), true);
+
+        // Zero existing matches makes the create option the sole pre-selected candidate.
+        textarea.value = "See [[Planned Architecture";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+        items = popover.querySelectorAll(".link-autocomplete-item");
+        assert.equal(items.length, 1);
+        assert.equal(items[0].dataset.candidateKind, "create");
+
+        // Pressing Enter invokes onCreateStubEntity once, inserts canonical [[<id>]], and notifies onValueChange.
+        let prevented = false;
+        textarea.dispatchEvent({
+            key: "Enter",
+            preventDefault() {
+                prevented = true;
+            },
+            stopPropagation() {},
+            type: "keydown",
+        });
+        assert.equal(prevented, true);
+        await flushMicrotasks();
+        assert.deepEqual(createRequests, [
+            { relativePath: "Planned Architecture.nom", title: "Planned Architecture" },
+        ]);
+        assert.equal(textarea.value, "See [[9sTuB00001]]");
+        assert.equal(emittedValues.at(-1), "See [[9sTuB00001]]");
+        assert.equal(autocomplete.isOpen(), false);
+
+        // Pending async creation guards against double-submit and stale input mutation.
+        createMode = "pending";
+        textarea.value = "Draft [[Deferred Target";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+        const createButton = popover.querySelector('[data-candidate-kind="create"]');
+        assert.ok(createButton, "create button must render");
+        createButton.dispatchEvent({ type: "click" });
+        // Rapid duplicate trigger while first create is still pending must not start a second creation.
+        textarea.dispatchEvent({
+            key: "Enter",
+            preventDefault() {},
+            stopPropagation() {},
+            type: "keydown",
+        });
+        assert.equal(createRequests.length, 2, "must not launch duplicate stub creation while in flight");
+
+        // Mutating the field while creation is in flight must suppress stale link overwrite.
+        textarea.value = "Draft user kept typing something else";
+        resolvePendingCreate({ entityId: "9sTuB00002" });
+        await flushMicrotasks();
+        assert.equal(
+            textarea.value,
+            "Draft user kept typing something else",
+            "stale create resolution must not overwrite newer user edits"
+        );
+
+        // External close() (for example window switch or vault close) cancels in-flight insertion
+        // and immediately unlocks autocomplete for subsequent input.
+        createMode = "pending";
+        textarea.value = "Cancel [[In Flight";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+        popover.querySelector('[data-candidate-kind="create"]').dispatchEvent({ type: "click" });
+        const canceledResolver = resolvePendingCreate;
+        autocomplete.close();
+        canceledResolver({ entityId: "9sTuB00003" });
+        await flushMicrotasks();
+        assert.equal(
+            textarea.value,
+            "Cancel [[In Flight",
+            "external close() must cancel stale in-flight link insertion"
+        );
+
+        // Failed creation leaves text untouched and unlocks subsequent attempts.
+        createMode = "fail";
+        textarea.value = "Retry [[Will Fail";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+        popover.querySelector('[data-candidate-kind="create"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(textarea.value, "Retry [[Will Fail");
+
+        createMode = "immediate";
+        textarea.value = "Retry [[Works Now";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+        popover.querySelector('[data-candidate-kind="create"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(textarea.value, "Retry [[9sTuB00001]]");
+    } finally {
+        autocomplete.dispose();
+    }
+});
+
+test("app-docs forward-link workflow creates minimal vault-root document stubs in Display inline edit, Ctrl+L, and Raw edit modes without navigating away", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+
+        // Switch active Welcome document into Edit mode and open inline text block editor.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const textSurface = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-text-body");
+        assert.ok(textSurface, "expected starter text block surface");
+        textSurface.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        assert.ok(textarea, "text block inline textarea must open");
+
+        // 1. Type [[Future Roadmap and press Enter to create a vault-root stub without navigating away.
+        textarea.value = "Next step: [[Future Roadmap";
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+        textarea.dispatchEvent({ type: "input" });
+
+        const popover = documentObject.body.querySelector(".link-autocomplete");
+        assert.ok(popover && !popover.hidden, "autocomplete popover must open for unresolved target");
+        const createOption = popover.querySelector('[data-candidate-kind="create"]');
+        assert.ok(createOption, "create stub candidate must render");
+        assert.equal(createOption.textContent.includes('Create "Future Roadmap"'), true);
+        assert.equal(createOption.textContent.includes("Future Roadmap.nom"), true);
+
+        textarea.dispatchEvent({
+            key: "Enter",
+            preventDefault() {},
+            stopPropagation() {},
+            type: "keydown",
+        });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.createEntity.length, 1, "must invoke createEntity once");
+        const createdRequest = transport.calls.createEntity[0];
+        assert.equal(createdRequest.directive, "document");
+        assert.equal(createdRequest.title, "Future Roadmap");
+        assert.equal(createdRequest.relativePath, "Future Roadmap.nom");
+        assert.deepEqual(createdRequest.blocks, []);
+        assert.deepEqual(createdRequest.fields, [
+            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+        ]);
+
+        const createdSummary = (await transport.listEntities({})).find(
+            (entry) => entry.relativePath === "Future Roadmap.nom"
+        );
+        assert.ok(createdSummary, "stub entity must exist in vault catalog");
+        assert.equal(
+            textarea.value,
+            `Next step: [[${createdSummary.id}]]`,
+            "must insert canonical Base62 link at caret"
+        );
+        assert.equal(
+            documentObject.getElementById("doc-id-badge").textContent,
+            WELCOME_ENTITY_ID,
+            "creating a stub must not navigate away from the active document"
+        );
+
+        // 2. Selecting text and pressing Ctrl+L opens autocomplete with explicit folder stub creation.
+        textarea.value = "See notes/Sub Plan";
+        textarea.setSelectionRange(4, textarea.value.length);
+        textarea.dispatchEvent({
+            ctrlKey: true,
+            key: "l",
+            preventDefault() {},
+            shiftKey: false,
+            type: "keydown",
+        });
+        assert.equal(textarea.value, "See [[notes/Sub Plan");
+        const folderCreateOption = popover.querySelector('[data-candidate-kind="create"]');
+        assert.ok(folderCreateOption, "Ctrl+L on unresolved path must show create stub action");
+        assert.equal(folderCreateOption.textContent.includes("notes/Sub Plan.nom"), true);
+
+        folderCreateOption.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.createEntity.length, 2);
+        assert.equal(transport.calls.createEntity[1].relativePath, "notes/Sub Plan.nom");
+        assert.equal(transport.calls.createEntity[1].title, "Sub Plan");
+        const folderStub = (await transport.listEntities({})).find(
+            (entry) => entry.relativePath === "notes/Sub Plan.nom"
+        );
+        assert.ok(folderStub);
+        assert.equal(textarea.value, `See [[${folderStub.id}]]`);
+
+        // Commit inline edit and verify the inserted link renders as a resolved clickable chip.
+        textarea.dispatchEvent({ ctrlKey: true, key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        const resolvedChip = documentObject
+            .getElementById("display-blocks")
+            .querySelector(`.nom-link[data-link-target-id="${folderStub.id}"]`);
+        assert.ok(resolvedChip, "created stub link must render as a resolved .nom-link chip");
+        assert.equal(resolvedChip.className.includes("nom-link-broken"), false);
+        assert.equal(resolvedChip.textContent, "Sub Plan");
+
+        // 3. Switch to Raw .nom edit mode and verify forward-link stub creation works in Raw editor too.
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        assert.equal(rawEditor.readOnly, false);
+        const beforeRaw = rawEditor.value;
+        const rawDraft =
+            `${beforeRaw.trimEnd().slice(0, -1)}` +
+            `    text tXtRaw 2026-12-06T00:00:00Z {\n` +
+            `        body "See [[Raw Stub Target"\n` +
+            `    }\n}\n`;
+        rawEditor.value = rawDraft;
+        const caretPos = rawDraft.indexOf("[[Raw Stub Target") + "[[Raw Stub Target".length;
+        rawEditor.setSelectionRange(caretPos, caretPos);
+        rawEditor.dispatchEvent({ type: "input" });
+
+        const rawCreateOption = popover.querySelector('[data-candidate-kind="create"]');
+        assert.ok(rawCreateOption, "Raw edit mode must offer create stub action");
+        const rawEnterEvent = rawEditor.dispatchEvent({ key: "Enter", type: "keydown" });
+        assert.equal(rawEnterEvent.defaultPrevented, true, "autocomplete Enter must prevent Raw smart-Enter");
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.createEntity.length, 3);
+        const rawStub = (await transport.listEntities({})).find(
+            (entry) => entry.relativePath === "Raw Stub Target.nom"
+        );
+        assert.ok(rawStub);
+        assert.equal(
+            rawEditor.value.includes(`body "See [[${rawStub.id}]]"`),
+            true,
+            "Raw editor must insert canonical Base62 link for created stub"
+        );
+
+        // Read-only Raw mode must never open autocomplete even on caret navigation.
+        rawEditor.value = beforeRaw;
+        rawEditor.dispatchEvent({ type: "input" });
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawEditor.readOnly, true);
+        rawEditor.value = `${beforeRaw}[[Should Not Open`;
+        rawEditor.setSelectionRange(rawEditor.value.length, rawEditor.value.length);
+        rawEditor.dispatchEvent({ key: "End", type: "keyup" });
+        assert.equal(popover.hidden, true, "read-only Raw editor must not open autocomplete");
+
+        // Clicking the resolved chip back in Display mode navigates cleanly to the stub document.
+        rawEditor.value = beforeRaw;
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const chipToOpen = documentObject
+            .getElementById("display-blocks")
+            .querySelector(`.nom-link[data-link-target-id="${folderStub.id}"]`);
+        assert.ok(chipToOpen);
+        chipToOpen.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.getElementById("doc-id-badge").textContent,
+            folderStub.id,
+            "clicking created stub link must open the new stub entity"
+        );
+    } finally {
+        app.dispose();
+    }
+});

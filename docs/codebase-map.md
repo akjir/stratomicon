@@ -10,7 +10,7 @@ All descriptive documentation lives under `docs/` (only `AGENTS.md`, `.agents/sk
 
 - **Category 1 (Public Standards):** `docs/specs/nom-base-spec-1.0.0.md`, `docs/specs/nom-sync-spec-1.0.0.md`.
 - **Category 2 (Extension Contracts):** `docs/specs/{strat-ruleset-spec-0.5.0,strat-config-spec-0.9.0,strat-plugin-spec-0.4.0,strat-document-spec-0.2.0,strat-ui-kit-spec-0.1.0,strat-server-mcp-spec-0.3.0}.md`, working drafts `docs/specs/{strat-ruleset-spec-0.6.0-draft,strat-config-spec-0.10.0-draft,strat-document-spec-0.3.0-draft,strat-plugin-spec-0.5.0-draft,strat-ui-kit-spec-0.2.0-draft}.md`, `docs/contracts/api-contract.json`.
-- **Category 3 (Internal Architecture, Flexible):** `docs/{spec-governance,architecture,codebase-map}.md`, `docs/contracts/api-overview.md`, `docs/specs/{strat-core-state-events-spec-0.2.0,strat-logging-spec-0.2.0,strat-ui-framework-spec-0.2.0,strat-ui-design-spec-0.1.0}.md`, `docs/guides/{tile-shell-architecture,plugins,plugin-capabilities-overview,ui-kit,shell-and-plugin-api-reference}.md`, `docs/decisions/{0001-plugin-tiers-and-vendored-assets,0002-tile-shell-and-plugin-window-isolation}.md`, and `docs/assets/*.svg` (11 diagrams; Section 1.1 below).
+- **Category 3 (Internal Architecture, Flexible):** `docs/{spec-governance,architecture,codebase-map}.md`, `docs/contracts/api-overview.md`, `docs/specs/{strat-core-state-events-spec-0.2.0,strat-logging-spec-0.2.0,strat-ui-framework-spec-0.2.0,strat-ui-design-spec-0.1.0}.md`, `docs/guides/{tile-shell-architecture,plugins,plugin-capabilities-overview,ui-kit,shell-and-plugin-api-reference}.md`, `docs/decisions/{0001-plugin-tiers-and-vendored-assets,0002-tile-shell-and-plugin-window-isolation,0003-forward-link-workflow}.md`, and `docs/assets/*.svg` (11 diagrams; Section 1.1 below).
 
 ### 1.1 Visual Architecture Diagrams (`docs/assets/*.svg`) Ownership and Change-Trigger Matrix
 
@@ -47,7 +47,7 @@ Authoritative version inventory for all Rust crates and bundled or example plugi
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.13.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-docs` | Documents | `0.14.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
 | `app-gallery` | Gallery | `0.2.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-images` | Images | `0.12.0` | `core` | `false` | [`plugins/core/app-images/plugin.nom`](../plugins/core/app-images/plugin.nom) |
 | `app-log` | Diagnostic logs | `0.10.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |

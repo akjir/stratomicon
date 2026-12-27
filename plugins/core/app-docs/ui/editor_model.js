@@ -15,6 +15,12 @@ import {
     nomAstEqual,
     scaffoldBlockFromRule,
 } from "./nom_ast_helpers.js";
+import { validateEntityFilenameTitle } from "./nom_draft_validation.js";
+import {
+    computeUtf8ByteLength,
+    normalizeVaultRelativePath,
+    validateVaultFolderName,
+} from "./workspace_helpers.js";
 
 export {
     buildRenamedRelativePath,
@@ -35,6 +41,8 @@ const INLINE_FORMAT_SPECS = new Map([
     ["italic", { delimiter: "*", placeholder: "italic" }],
 ]);
 const LEADING_HASH_PATTERN = /^#+/;
+const MAX_RELATIVE_PATH_BYTES = 1024;
+const NOM_EXTENSION = ".nom";
 
 /**
  * Applies minimal `.nom` inline formatting (`bold`, `italic`, `code`, or `link`) to a text range.
@@ -104,6 +112,47 @@ export function applyInlineFormat(text, rawSelectionStart, rawSelectionEnd, form
         selectionEnd: nextStart + innerText.length,
         selectionStart: nextStart,
         text: wrapped,
+    };
+}
+
+/**
+ * Builds a one-click stub-entity creation candidate for an unresolved `[[<query>` trigger.
+ * Bare queries target vault root (`<Title>.nom`); explicit slash-separated prefixes target
+ * `<folder>/<Title>.nom`. Returns `null` for empty/invalid paths, exact existing entity IDs,
+ * or case-insensitive collisions with existing vault files or entities.
+ * @param {string} rawQuery Raw text typed after `[[`.
+ * @param {Array<EntitySummary> | null | undefined} entities Indexed vault entity summaries.
+ * @param {Array<VaultFileEntry> | null | undefined} [vaultFiles] Optional discovered vault file entries.
+ * @returns {{ blockId: null, entityId: null, kind: "create", label: string, relativePath: string, subtitle: string, title: string } | null}
+ */
+export function buildCreateStubLinkCandidate(rawQuery, entities, vaultFiles = null) {
+    const target = parseCreateStubTargetPath(rawQuery);
+    if (target === null) {
+        return null;
+    }
+    const trimmedQuery = rawQuery.trim();
+    const targetLower = target.relativePath.toLowerCase();
+    for (const summary of entities ?? []) {
+        if (
+            summary?.id === trimmedQuery ||
+            pathsMatchCaseInsensitive(summary?.relativePath, target.relativePath, targetLower)
+        ) {
+            return null;
+        }
+    }
+    for (const file of vaultFiles ?? []) {
+        if (pathsMatchCaseInsensitive(file?.relativePath, target.relativePath, targetLower)) {
+            return null;
+        }
+    }
+    return {
+        blockId: null,
+        entityId: null,
+        kind: "create",
+        label: `Create "${target.title}"`,
+        relativePath: target.relativePath,
+        subtitle: `Create document · ${target.relativePath}`,
+        title: target.title,
     };
 }
 
@@ -499,6 +548,83 @@ function insertTopRankedCandidate(topEntries, entry, limit) {
     if (topEntries.length > limit) {
         topEntries.pop();
     }
+}
+
+/**
+ * Parses and validates a `[[<query>` forward-link target into a vault-relative `.nom` path and stem title.
+ * Bare titles always resolve to vault root; explicit `/` folder segments are validated individually.
+ * @param {unknown} rawQuery Raw text typed after `[[`.
+ * @returns {{ relativePath: string, title: string } | null}
+ */
+function parseCreateStubTargetPath(rawQuery) {
+    if (typeof rawQuery !== "string") {
+        return null;
+    }
+    const trimmed = rawQuery.trim();
+    if (trimmed.length === 0 || trimmed.includes("\\")) {
+        return null;
+    }
+    const withoutLeadingSlash = trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
+    if (withoutLeadingSlash.length === 0 || withoutLeadingSlash.endsWith("/")) {
+        return null;
+    }
+    const segments = withoutLeadingSlash.split("/");
+    /** @type {Array<string>} */
+    const folderSegments = [];
+    for (let index = 0; index < segments.length - 1; index += 1) {
+        const folderCheck = validateVaultFolderName(segments[index]);
+        if (!folderCheck.valid) {
+            return null;
+        }
+        folderSegments.push(folderCheck.trimmed);
+    }
+    let rawStem = segments[segments.length - 1].trim();
+    if (rawStem.toLowerCase().endsWith(NOM_EXTENSION)) {
+        rawStem = rawStem.slice(0, -NOM_EXTENSION.length).trim();
+    }
+    const stemCheck = validateEntityFilenameTitle(rawStem);
+    if (!stemCheck.valid) {
+        return null;
+    }
+    const title = stemCheck.trimmed;
+    const relativePath =
+        folderSegments.length > 0
+            ? `${folderSegments.join("/")}/${title}${NOM_EXTENSION}`
+            : `${title}${NOM_EXTENSION}`;
+    if (computeUtf8ByteLength(relativePath) > MAX_RELATIVE_PATH_BYTES) {
+        return null;
+    }
+    return { relativePath, title };
+}
+
+/**
+ * Compares `rawPath` against a normalized target path case-insensitively while avoiding regex
+ * normalization allocations on already-normalized vault paths.
+ * @param {unknown} rawPath Candidate existing entity or vault file path.
+ * @param {string} targetPath Normalized proposed target path.
+ * @param {string} targetLower Lowercased `targetPath`.
+ * @returns {boolean}
+ */
+function pathsMatchCaseInsensitive(rawPath, targetPath, targetLower) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) {
+        return false;
+    }
+    if (rawPath === targetPath) {
+        return true;
+    }
+    const firstCode = rawPath.charCodeAt(0);
+    const lastCode = rawPath.charCodeAt(rawPath.length - 1);
+    const isTrimmedClean =
+        firstCode > 0x20 &&
+        lastCode > 0x20 &&
+        firstCode !== 0x2f &&
+        lastCode !== 0x2f &&
+        !rawPath.includes("\\");
+    if (isTrimmedClean) {
+        return rawPath.toLowerCase() === targetLower;
+    }
+    const normalized = normalizeVaultRelativePath(rawPath);
+    return normalized.length > 0 && normalized.toLowerCase() === targetLower;
 }
 
 /**

@@ -21,6 +21,11 @@ All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT
 3. **Disabled Optional Block Degradation (`STRAT-DOC-006`):**
    - When an optional Core or External block plugin (such as `app-images`) is disabled, its ruleset and `block_handler` are excluded from active compilation and the Add block bar.
    - Existing `.nom` blocks using that directive (such as `app-images::image`) remain Layer-1-valid, indexed, and synced (`NOM-EXT-001`), and MUST be **strictly non-processable in visual Display mode**: the workspace displays a read-only notice card (`"Plugin disabled"` / `"Dependency missing"` with `"Open plugin settings"` and read-only field summary), refuses click-to-edit and programmatic `startInlineEdit`, and omits `"Edit block"` from the block context menu. Users may still inspect or edit the block losslessly in Raw `.nom` mode.
+4. **Canonical Forward-Link Workflow and Importer Contract (`STRAT-DOC-007`, [ADR-0003](../decisions/0003-forward-link-workflow.md)):**
+   - Stored `.nom` text MUST NOT introduce a separate unresolved or planned title-link syntax; every inline interlink stays a canonical `NOM-ADDR-001` Base62 address (`[[<node_address>[|<label>]]]`).
+   - Authoring UIs (`app-docs`) support forward linking via one-click stub-entity creation in `[[` autocomplete: selecting `Create "<title>"` persists a minimal valid `document` entity (`doc_spec 0.1.0`, zero blocks, bare titles targeting vault root `<title>.nom`, explicit `folder/<title>` targeting `folder/<title>.nom`) via `create_entity` without navigating away, then inserts `[[<entity_id>]]`.
+   - Vault importers encountering unresolved wikilink targets MUST materialize deduplicated minimal `document` stub entities via `create_entity` in a first pass and emit canonical `[[<entity_id>[|<label>]]]` interlinks in a second pass.
+   - Links targeting deleted or absent Base62 IDs remain non-destructive broken-link indicators (`.nom-link-broken`, reporting `<entity_id> (missing)` when unlabeled) without recreating or reusing deleted IDs.
 
 ## 2. Additional Mandatory Core Building Blocks (`STRAT-DOC-005`)
 
@@ -54,6 +59,7 @@ Horizontal visual section divider (`sub_blocks closed`, `unknown_fields preserve
 - `list` and `divider` are strictly additive mandatory Core blocks under `namespace core`; all existing `STRAT-DOC 0.1.0` and `0.2.0` documents remain 100% conformant with zero migration required.
 - Existing `.nom` files authored under `STRAT-DOC 0.2.0` containing unprefixed `image <block_id> <utc> { ... }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`). They render as unrecognized read-only blocks in visual Display mode until updated to `app-images::image` in Raw `.nom` mode.
 - New image blocks inserted by `app-docs` (when `app-images` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-images::image` blocks.
+- Forward-link stub creation uses standard `doc_spec 0.1.0` `document` entities and canonical `NOM-ADDR-001` interlinks, requiring zero `.nom` format or `SQLite` index migration.
 
 ## Appendix A: Canonical `list` and `divider` Examples *(Informative)*
 

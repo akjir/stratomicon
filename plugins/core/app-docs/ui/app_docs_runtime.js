@@ -174,6 +174,8 @@ export function createWorkspaceRuntime(context) {
         return getFocusedPane();
     };
 
+    /** @type {((target: { relativePath: string, title: string }) => Promise<{ entityId: string } | null> | { entityId: string } | null) | null} */
+    let createStubLinkHandler = null;
     const autocomplete = createLinkAutocomplete({
         documentObject,
         getContext: () => {
@@ -203,9 +205,12 @@ export function createWorkspaceRuntime(context) {
                         return [];
                     }
                 },
+                vaultFiles: state.vaultFiles,
             };
         },
         globalObject,
+        onCreateStubEntity: (target) =>
+            typeof createStubLinkHandler === "function" ? createStubLinkHandler(target) : null,
     });
 
     return {
@@ -239,6 +244,9 @@ export function createWorkspaceRuntime(context) {
         quickSwitcherDialogHandle: null,
         remoteEntityBlocksCache,
         resolvePaneForNode,
+        setCreateStubLinkHandler: (handler) => {
+            createStubLinkHandler = typeof handler === "function" ? handler : null;
+        },
         shell: context.shell,
         state,
         stateApi: context.state ?? null,
@@ -294,6 +302,7 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     runtime.preloadedVaultFilesByPath?.clear();
     runtime.remoteEntityBlocksCache?.clear();
     runtime.documentStore?.closeAll();
+    runtime.setCreateStubLinkHandler?.(null);
     runtime.autocomplete.dispose();
     if (runtime.state.searchTimerId !== null && runtime.state.searchTimerId !== undefined) {
         clearTimeout(runtime.state.searchTimerId);

@@ -10,6 +10,7 @@ import {
     MAX_NUMBERED_HEADING_LEVEL,
     MIN_HEADING_LEVEL,
     applyInlineFormat,
+    buildCreateStubLinkCandidate,
     buildRenamedRelativePath,
     cloneNomFile,
     computeHeadingNumbers,
@@ -739,4 +740,132 @@ test("createBlockForEntity scaffolds list (style + starter item) and empty divid
     assert.equal(dividerBlock.directive, "divider");
     assert.deepEqual(dividerBlock.children, [], "new divider block must scaffold zero child fields");
     assert.equal(formatBlockTypeLabel(dividerBlock), "Divider");
+});
+
+test("buildCreateStubLinkCandidate resolves vault-root and explicit folder stubs while enforcing path safety and collision suppression", () => {
+    const entities = [
+        {
+            blockCount: 2,
+            directive: "document",
+            fields: [],
+            id: WELCOME_ENTITY_ID,
+            relativePath: "Welcome to Stratomicon.nom",
+            titlePlain: "Welcome to Stratomicon",
+        },
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: CORE_DESIGN_ENTITY_ID,
+            relativePath: "projects/Core architecture.nom",
+            titlePlain: "Core architecture",
+        },
+    ];
+    const vaultFiles = [
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "Broken Note.nom",
+            isNom: true,
+            relativePath: "Broken Note.nom",
+            sizeBytes: 12,
+        },
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "notes.txt",
+            isNom: false,
+            relativePath: "archive/notes.txt",
+            sizeBytes: 8,
+        },
+    ];
+
+    // Bare title always targets vault root.
+    assert.deepEqual(buildCreateStubLinkCandidate("Design Notes", entities, vaultFiles), {
+        blockId: null,
+        entityId: null,
+        kind: "create",
+        label: 'Create "Design Notes"',
+        relativePath: "Design Notes.nom",
+        subtitle: "Create document · Design Notes.nom",
+        title: "Design Notes",
+    });
+
+    // Leading slash also targets vault root; optional .nom suffix is stripped cleanly.
+    assert.deepEqual(buildCreateStubLinkCandidate("  /Roadmap.nom  ", entities, vaultFiles), {
+        blockId: null,
+        entityId: null,
+        kind: "create",
+        label: 'Create "Roadmap"',
+        relativePath: "Roadmap.nom",
+        subtitle: "Create document · Roadmap.nom",
+        title: "Roadmap",
+    });
+
+    // Explicit nested folder prefix creates inside that folder.
+    assert.deepEqual(
+        buildCreateStubLinkCandidate("projects/v2/Auth Flow.NOM", entities, vaultFiles),
+        {
+            blockId: null,
+            entityId: null,
+            kind: "create",
+            label: 'Create "Auth Flow"',
+            relativePath: "projects/v2/Auth Flow.nom",
+            subtitle: "Create document · projects/v2/Auth Flow.nom",
+            title: "Auth Flow",
+        }
+    );
+
+    // Same title as a nested entity is allowed at vault root when vault-root path does not collide.
+    assert.deepEqual(buildCreateStubLinkCandidate("Core architecture", entities, vaultFiles), {
+        blockId: null,
+        entityId: null,
+        kind: "create",
+        label: 'Create "Core architecture"',
+        relativePath: "Core architecture.nom",
+        subtitle: "Create document · Core architecture.nom",
+        title: "Core architecture",
+    });
+
+    // Case-insensitive collisions with existing entities or unindexed .nom vault files are suppressed.
+    assert.equal(buildCreateStubLinkCandidate("welcome to stratomicon", entities, vaultFiles), null);
+    assert.equal(buildCreateStubLinkCandidate("PROJECTS/core architecture", entities, vaultFiles), null);
+    assert.equal(buildCreateStubLinkCandidate("broken note", entities, vaultFiles), null);
+
+    // Exact existing Base62 entity IDs are suppressed.
+    assert.equal(buildCreateStubLinkCandidate(WELCOME_ENTITY_ID, entities, vaultFiles), null);
+
+    // Invalid paths, traversal, reserved names, BiDi/control chars, and >1024-byte paths are rejected.
+    const longFolder = "a".repeat(180);
+    const overMaxPath = `${longFolder}/${longFolder}/${longFolder}/${longFolder}/${longFolder}/${longFolder}/Leaf`;
+    for (const invalidQuery of [
+        "",
+        "   ",
+        "/",
+        "//Note",
+        "projects/",
+        "projects//Note",
+        ".nom",
+        "projects/.nom",
+        ".hidden",
+        ".hidden/Note",
+        "../Escape",
+        "projects/../Escape",
+        "bad\\slash",
+        "bad:colon",
+        "what?",
+        "CON",
+        "projects/NUL",
+        "CON/Note",
+        "trailing.",
+        "bidi\u202eoverride",
+        "ctrl\u0007bell",
+        overMaxPath,
+    ]) {
+        assert.equal(
+            buildCreateStubLinkCandidate(invalidQuery, entities, vaultFiles),
+            null,
+            `must reject invalid create-stub query ${JSON.stringify(invalidQuery)}`
+        );
+    }
 });

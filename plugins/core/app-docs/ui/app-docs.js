@@ -65,6 +65,9 @@ export function activate(context) {
     controllers.renderer = createWorkspaceRenderer(runtime, controllers);
     controllers.navigation = createNavigationController(runtime, controllers);
     controllers.explorer = createExplorerController(runtime, controllers);
+    runtime.setCreateStubLinkHandler?.((target) =>
+        controllers.explorer.createStubEntityForLink(target)
+    );
     controllers.reactive = createReactiveSyncController(runtime, controllers);
     controllers.conflict = createConflictController(runtime, controllers);
 
