@@ -18,6 +18,7 @@ import {
     scaffoldBlockFromRule,
 } from "./nom_ast_helpers.js";
 import { validateEntityFilenameTitle } from "./nom_draft_validation.js";
+import { normalizeTagString } from "./tags_model.js";
 import {
     computeUtf8ByteLength,
     normalizeVaultRelativePath,
@@ -44,7 +45,6 @@ const INLINE_FORMAT_SPECS = new Map([
     ["italic", { delimiter: "*", placeholder: "italic" }],
     ["strikethrough", { delimiter: "~~", placeholder: "strikethrough" }],
 ]);
-const LEADING_HASH_PATTERN = /^#+/;
 const MAX_RELATIVE_PATH_BYTES = 1024;
 const NOM_EXTENSION = ".nom";
 
@@ -439,7 +439,7 @@ export function parseTagsInput(rawTags) {
     const seen = new Set();
     const tags = [];
     for (const part of rawTags.split(",")) {
-        const cleaned = part.trim().replace(LEADING_HASH_PATTERN, "").trim();
+        const cleaned = normalizeTagString(part);
         if (cleaned.length === 0 || seen.has(cleaned)) {
             continue;
         }

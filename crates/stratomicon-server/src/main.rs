@@ -179,6 +179,7 @@ mod tests {
                 ConfigScopeDto {
                     kind: "module".to_owned(),
                     name: "server".to_owned(),
+                    tier: None,
                 },
                 "bind_address",
                 &json!("localhost:4567"),

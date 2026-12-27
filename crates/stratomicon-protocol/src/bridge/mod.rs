@@ -502,6 +502,7 @@ mod tests {
         let scope = crate::ConfigScopeDto {
             kind: "module".to_owned(),
             name: "server".to_owned(),
+            tier: None,
         };
         let _ = bridge
             .set_config_option(scope.clone(), "mcp_enabled", &serde_json::json!(false))

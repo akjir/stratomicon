@@ -241,6 +241,108 @@ body.is-dragging-file {
     gap: 8px;
 }
 
+.sidebar-bookmarks-pane,
+.sidebar-tags-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+}
+
+.sidebar-drawer-filter {
+    margin: 2px 8px 6px;
+    width: calc(100% - 16px);
+    font-size: 12px;
+    padding: 5px 8px;
+    flex-shrink: 0;
+}
+
+.tags-drawer-toolbar {
+    justify-content: space-between;
+    padding: 6px 8px 4px;
+}
+
+.tags-sort-btn {
+    min-width: 54px;
+}
+
+.tags-total-count {
+    margin-left: auto;
+}
+
+.tree-count-badge {
+    margin-left: auto;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--surface-alt);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.5;
+    flex-shrink: 0;
+}
+
+.tag-tree-row-wrap {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+}
+
+.tag-tree-row {
+    flex: 1;
+    min-width: 0;
+}
+
+.tag-search-trigger {
+    flex-shrink: 0;
+    opacity: 0.45;
+    transition: opacity 110ms ease, color 110ms ease, background-color 110ms ease;
+}
+
+.tag-tree-row-wrap:hover .tag-search-trigger,
+.tag-search-trigger:focus-visible {
+    opacity: 1;
+}
+
+.bookmark-tree-item-missing .tree-file-label {
+    color: var(--text-muted);
+    text-decoration: line-through;
+}
+
+.bookmark-toggle-btn[aria-pressed="true"] {
+    color: var(--accent);
+    background: var(--accent-soft);
+}
+
+.bookmark-dialog-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.bookmark-dialog-target {
+    margin: 0;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.bookmark-dialog-actions {
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.form-error-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--danger);
+}
+
 .search-results-list {
     flex: 1;
     min-height: 0;
@@ -987,6 +1089,18 @@ body.is-dragging-file {
     opacity: 1;
     border-color: var(--border);
     background: var(--surface-alt);
+    color: var(--accent);
+}
+
+.tag-chip-clickable {
+    cursor: pointer;
+    transition: border-color 110ms ease, color 110ms ease, background-color 110ms ease;
+}
+
+.tag-chip-clickable:hover,
+.tag-chip-clickable:focus-visible {
+    border-color: var(--accent);
+    background: var(--accent-soft);
     color: var(--accent);
 }
 
@@ -3312,6 +3426,8 @@ body.is-dragging-block {
     .tag-chip-add,
     .alias-chip-remove,
     .alias-chip-add,
+    .tag-chip-clickable,
+    .tag-search-trigger,
     .block-card,
     .block-reorder-handle,
     .inline-editable-surface,

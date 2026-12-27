@@ -3643,6 +3643,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
                 ConfigScopeDto {
                     kind: "module".to_owned(),
                     name: "server".to_owned(),
+                    tier: None,
                 },
                 "mcp_enabled",
                 &json!(false),

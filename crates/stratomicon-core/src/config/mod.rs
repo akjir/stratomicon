@@ -17,9 +17,10 @@ mod validation;
 pub use self::store::McpEnabledGate;
 pub use self::types::{
     config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
-    ConfigValue, CONFIG_FILE_NAME, DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS,
-    MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
-    MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
+    ConfigTier, ConfigValue, CONFIG_FILE_NAME, DEFAULT_EDITOR_TAB_WIDTH,
+    DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
+    MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES, MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH,
+    MIN_EDITOR_TAB_WIDTH,
 };
 
 pub(crate) use self::mutate::VaultLocalPluginPolicyRevocation;

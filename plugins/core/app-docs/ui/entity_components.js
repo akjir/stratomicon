@@ -329,6 +329,20 @@ function buildInlineTagsSection(documentObject, entity, nom) {
     const isEditingTags = !readOnly && nom.editingTarget?.kind === "tags";
 
     for (const tag of tags) {
+        if (readOnly && typeof nom.onSelectTag === "function") {
+            const tagButton = documentObject.createElement("button");
+            tagButton.type = "button";
+            tagButton.className = "tag-chip tag-chip-readonly tag-chip-clickable";
+            tagButton.textContent = `#${tag}`;
+            tagButton.title = `Filter Search by #${tag}`;
+            tagButton.setAttribute("aria-label", `Filter Search by #${tag}`);
+            tagButton.addEventListener("click", (event) => {
+                event.stopPropagation();
+                nom.onSelectTag?.(tag);
+            });
+            container.appendChild(tagButton);
+            continue;
+        }
         const chip = documentObject.createElement("span");
         chip.className = readOnly ? "tag-chip tag-chip-readonly" : "tag-chip";
         const label = documentObject.createElement("span");

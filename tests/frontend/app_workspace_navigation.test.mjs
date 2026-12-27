@@ -188,14 +188,42 @@ test("tab-free tiled workspace windows, file tree, history navigation, and quick
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
-        // 7. Collapse/expand all folders toggles nested file visibility cleanly.
-        const collapseButton = documentObject.getElementById("toggle-collapse-folders-button");
-        collapseButton.dispatchEvent({ type: "click" });
+        // 7. Collapse/expand all folders lives in folder right-click context menu (not the toolbar).
+        assert.equal(documentObject.getElementById("toggle-collapse-folders-button"), null);
+        assert.equal(documentObject.getElementById("explorer-rebuild-index-button"), null);
+        const firstFolderRow = documentObject
+            .getElementById("document-list")
+            .querySelector(".tree-folder-row");
+        assert.ok(firstFolderRow, "Files tree must render folder rows");
+        firstFolderRow.dispatchEvent({
+            clientX: 40,
+            clientY: 80,
+            type: "contextmenu",
+        });
+        const collapseMenuItem = documentObject.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .find((button) => button.textContent.includes("Collapse all folders"));
+        assert.ok(collapseMenuItem, "Folder context menu must include Collapse all folders");
+        collapseMenuItem.dispatchEvent({ type: "click" });
         assert.equal(
             documentObject.getElementById("document-list").querySelectorAll(".tree-file-item").length,
             1
         );
-        collapseButton.dispatchEvent({ type: "click" });
+        const collapsedFolderRow = documentObject
+            .getElementById("document-list")
+            .querySelector(".tree-folder-row");
+        collapsedFolderRow.dispatchEvent({
+            clientX: 40,
+            clientY: 80,
+            type: "contextmenu",
+        });
+        const expandMenuItem = documentObject.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .find((button) => button.textContent.includes("Expand all folders"));
+        assert.ok(expandMenuItem, "Folder context menu must include Expand all folders");
+        expandMenuItem.dispatchEvent({ type: "click" });
         assert.equal(
             documentObject.getElementById("document-list").querySelectorAll(".tree-file-item").length,
             3
@@ -1116,12 +1144,10 @@ test("multi-window isolation guards getPane, broadcast helpers, rename state, dr
     pane1.drawers.files = {
         createTemplateSelect: doc.createElement("select"),
         documentList: doc.createElement("div"),
-        toggleCollapseFoldersButton: doc.createElement("button"),
     };
     pane2.drawers.files = {
         createTemplateSelect: doc.createElement("select"),
         documentList: doc.createElement("div"),
-        toggleCollapseFoldersButton: doc.createElement("button"),
     };
     pane1.drawers.search = {
         filterRow: doc.createElement("div"),

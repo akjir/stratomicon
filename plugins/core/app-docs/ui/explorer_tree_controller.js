@@ -511,6 +511,8 @@ export function rebuildLookupAndSelectors(runtime, controllers) {
     }
     controllers.explorer.syncSearchFilters();
     renderFileTree(runtime, controllers);
+    controllers.bookmarksTags?.renderBookmarksDrawers?.();
+    controllers.bookmarksTags?.renderTagsDrawers?.();
 }
 
 /**
@@ -782,7 +784,6 @@ function renderFileTreeForPane(runtime, controllers, pane) {
             shouldSuppressClick: () => Boolean(pane.fileDragController?.shouldSuppressClick()),
         }
     );
-    updateCollapseFoldersButton(runtime, filesElements);
 }
 
 /**
@@ -816,20 +817,4 @@ function resolveCreateEntityInputs(filesElements, controllers) {
         selection,
         title: resolvedTitle,
     };
-}
-
-/**
- * Synchronizes the label, tooltip, and `data-collapsed` attribute of the collapse-all-folders button.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {Record<string, any>} filesElements Window files drawer DOM bundle.
- */
-function updateCollapseFoldersButton(runtime, filesElements) {
-    const allFolderPaths = collectFolderPaths(runtime.state.fileTree);
-    const allCollapsed =
-        allFolderPaths.length > 0 &&
-        allFolderPaths.every((folderPath) => runtime.state.collapsedFolders.has(folderPath));
-    filesElements.toggleCollapseFoldersButton.dataset.collapsed = String(allCollapsed);
-    const label = allCollapsed ? "Expand all folders" : "Collapse all folders";
-    filesElements.toggleCollapseFoldersButton.title = label;
-    filesElements.toggleCollapseFoldersButton.setAttribute("aria-label", label);
 }

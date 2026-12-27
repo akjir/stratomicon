@@ -10,6 +10,7 @@
 interface ConfigScope {
     kind: string;
     name: string;
+    tier?: "device" | "vault_local";
 }
 
 /** Supported `config.nom` scalar or string-list option value. */
@@ -1026,6 +1027,7 @@ interface NomHandlerViewContext {
         applyFormat: (formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => void
     ) => void;
     onRerender?: (nextFocusHint?: { entryIndex?: number; field?: string } | null) => void;
+    onSelectTag?: (tag: string) => void;
     onStartEdit?: (focusHint?: { entryIndex?: number; field?: string } | null) => void;
     onStartInlineAliases?: () => void;
     onStartInlineTags?: () => void;

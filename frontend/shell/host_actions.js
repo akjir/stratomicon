@@ -25,7 +25,7 @@ import { createShellLinkRouter } from "./link_routing.js";
 
 /**
  * Creates the Tile App Shell action, routing, appearance, command, shortcut, and config handlers.
- * @param {{ closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, reconcileShellView: (liveSplitOverride?: any) => void, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
+ * @param {{ closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
  */
 export function createShellHostActions(context) {
     const {
@@ -48,6 +48,7 @@ export function createShellHostActions(context) {
         notify,
         openShortcutsModal,
         overlayController,
+        rebuildIndex = null,
         reconcileShellView,
         renderTopBar,
         state,
@@ -553,9 +554,13 @@ export function createShellHostActions(context) {
                   /** @type {Array<{ id: string, name: string }>} */ (
                       workspaceStore.getLayoutPresets?.() ?? []
                   ),
+              hasActiveVault: () => state.vaultSnapshot !== null,
               openSettings: () => getSettingsController()?.openSettings(),
               openShortcuts: openShortcutsModal,
               openVaults: () => getVaultController?.()?.openVaultManager(),
+              rebuildIndex: () => {
+                  void rebuildIndex?.();
+              },
               redoLayout,
               reloadPlugins: () =>
                   reloadPlugins().catch((error) => {

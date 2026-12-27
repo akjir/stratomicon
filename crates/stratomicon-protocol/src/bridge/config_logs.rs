@@ -167,15 +167,16 @@ impl CoreBridge {
         scope_dto: ConfigScopeDto,
         key: Option<&str>,
     ) -> Result<JsonValue, CoreBridgeError> {
+        let tier = scope_dto.parse_tier()?;
         let scope = ConfigScope::try_from(scope_dto)?;
         if let Some(option_key) = key {
             let value = self.read_core("plugin_get_config_option", |core| {
-                core.plugin_get_config_option(plugin_id, &scope, option_key)
+                core.plugin_get_config_option_in_tier(plugin_id, &scope, tier, option_key)
             })?;
             Ok(value.as_ref().map_or(JsonValue::Null, config_value_to_json))
         } else {
             let section = self.read_core("plugin_get_config_section", |core| {
-                core.plugin_get_config_section(plugin_id, &scope)
+                core.plugin_get_config_section_in_tier(plugin_id, &scope, tier)
             })?;
             Ok(config_section_to_json(&section))
         }
@@ -343,12 +344,15 @@ impl CoreBridge {
         scope_dto: Option<ConfigScopeDto>,
         key: &str,
     ) -> Result<JsonValue, CoreBridgeError> {
-        let scope = match scope_dto {
-            Some(explicit) => ConfigScope::try_from(explicit)?,
-            None => ConfigScope::plugin(plugin_id)?,
+        let (scope, tier) = match scope_dto {
+            Some(explicit) => {
+                let tier = explicit.parse_tier()?;
+                (ConfigScope::try_from(explicit)?, tier)
+            }
+            None => (ConfigScope::plugin(plugin_id)?, None),
         };
         let section = self.mutate_core("plugin_remove_config_option", |api| {
-            api.plugin_remove_config_option(plugin_id, &scope, key)
+            api.plugin_remove_config_option_in_tier(plugin_id, &scope, tier, key)
         })?;
         Ok(config_section_to_json(&section))
     }
@@ -365,13 +369,16 @@ impl CoreBridge {
         key: &str,
         value: &JsonValue,
     ) -> Result<JsonValue, CoreBridgeError> {
-        let scope = match scope_dto {
-            Some(explicit) => ConfigScope::try_from(explicit)?,
-            None => ConfigScope::plugin(plugin_id)?,
+        let (scope, tier) = match scope_dto {
+            Some(explicit) => {
+                let tier = explicit.parse_tier()?;
+                (ConfigScope::try_from(explicit)?, tier)
+            }
+            None => (ConfigScope::plugin(plugin_id)?, None),
         };
         let typed_value = json_to_config_value(value)?;
         let section = self.mutate_core("plugin_set_config_option", |api| {
-            api.plugin_set_config_option(plugin_id, &scope, key, typed_value)
+            api.plugin_set_config_option_in_tier(plugin_id, &scope, tier, key, typed_value)
         })?;
         Ok(config_section_to_json(&section))
     }
@@ -444,6 +451,7 @@ mod tests {
         ConfigScopeDto {
             kind: "module".to_owned(),
             name: "logging".to_owned(),
+            tier: None,
         }
     }
 

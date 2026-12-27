@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+    CORE_DESIGN_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
+import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+
+function makeGlobalStub() {
+    return {
+        addEventListener() {},
+        innerHeight: 860,
+        innerWidth: 1344,
+        removeEventListener() {},
+    };
+}
+
+test("left drawer registers Files, Bookmarks, Tags, Search in order and moves Rebuild index to Settings and Collapse all to folder context menu", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: makeGlobalStub(),
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+
+    // 1. Left drawer tab order: Files -> Bookmarks -> Tags -> Search.
+    const leftTabs = documentObject
+        .querySelectorAll(".tile-drawer-left .tile-drawer-tab")
+        .map((tab) => tab.getAttribute("data-drawer-view-id"));
+    assert.deepEqual(leftTabs, ["files", "bookmarks", "tags", "search"]);
+
+    // 2. Files toolbar has strictly 4 icons (Collapse all and Rebuild index removed).
+    assert.equal(documentObject.getElementById("toggle-collapse-folders-button"), null);
+    assert.equal(documentObject.getElementById("explorer-rebuild-index-button"), null);
+    const filesToolbarButtons = documentObject
+        .querySelector('.tile-drawer-view-pane[data-drawer-view-id="files"] .explorer-toolbar')
+        .querySelectorAll("button");
+    assert.equal(filesToolbarButtons.length, 4);
+
+    // 3. Settings Appearance tab exposes Rebuild SQLite index button and invokes transport.rebuildIndex.
+    const rebuildBtn = documentObject.getElementById("settings-rebuild-index-button");
+    assert.ok(rebuildBtn, "Settings modal must expose #settings-rebuild-index-button");
+    assert.equal(rebuildBtn.disabled, false);
+    rebuildBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(transport.calls.rebuildIndex.length, 1);
+
+    // 4. Command Palette (Alt+Shift+P) exposes Rebuild SQLite index and app-docs bookmark/tag commands.
+    documentObject.dispatchEvent({
+        altKey: true,
+        code: "KeyP",
+        key: "P",
+        preventDefault() {},
+        shiftKey: true,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    const paletteText = documentObject.body
+        .querySelectorAll(".tile-switcher-row")
+        .map((row) => row.textContent)
+        .join("\n");
+    assert.ok(paletteText.includes("Rebuild SQLite index"));
+    assert.ok(paletteText.includes("Bookmark active file"));
+    assert.ok(paletteText.includes("Show Bookmarks panel"));
+    assert.ok(paletteText.includes("Show Tags panel"));
+});
+
+test("bookmark dialog saves hierarchical groups to vault_local config, isolates vaults, and updates bookmarks drawer and header button", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: makeGlobalStub(),
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+
+    // Header bookmark button starts unpressed for active welcome entity.
+    const headerBookmarkBtn = documentObject.getElementById("bookmark-toggle-button");
+    assert.ok(headerBookmarkBtn);
+    assert.equal(headerBookmarkBtn.hidden, false);
+    assert.equal(headerBookmarkBtn.getAttribute("aria-pressed"), "false");
+
+    // Open Add to bookmarks dialog and save into nested group "Work/Q4".
+    headerBookmarkBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const groupInput = documentObject.querySelector("[data-bookmark-group-input]");
+    const labelInput = documentObject.querySelector("[data-bookmark-label-input]");
+    const form = documentObject.querySelector(".bookmark-dialog-form");
+    assert.ok(groupInput && labelInput && form, "Bookmark dialog form must mount");
+    groupInput.value = "Work/Q4";
+    labelInput.value = "Start here";
+    form.dispatchEvent({ preventDefault() {}, type: "submit" });
+    await flushMicrotasks();
+
+    assert.equal(headerBookmarkBtn.getAttribute("aria-pressed"), "true");
+    const lastSetCall = transport.calls.pluginSetConfigOption.at(-1);
+    assert.ok(lastSetCall);
+    assert.equal(lastSetCall.key, "bookmarks");
+    assert.deepEqual(lastSetCall.scope, {
+        kind: "plugin",
+        name: "app-docs",
+        tier: "vault_local",
+    });
+
+    // Switch to Bookmarks drawer and confirm Work -> Q4 -> Start here renders.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="bookmarks"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const bookmarksList = documentObject.getElementById("bookmarks-list");
+    assert.ok(bookmarksList);
+    const groupButtons = bookmarksList.querySelectorAll("[data-bookmark-group-path]");
+    assert.deepEqual(
+        groupButtons.map((btn) => btn.getAttribute("data-bookmark-group-path")),
+        ["Work", "Work/Q4"]
+    );
+    const itemButton = bookmarksList.querySelector("[data-bookmark-target]");
+    assert.ok(itemButton);
+    assert.equal(itemButton.getAttribute("data-bookmark-kind"), "entity");
+    assert.equal(itemButton.getAttribute("data-bookmark-target"), WELCOME_ENTITY_ID);
+    assert.ok(itemButton.textContent.includes("Start here"));
+
+    // Open another document, then click the bookmark item to navigate back.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="files"]')
+        .dispatchEvent({ type: "click" });
+    const coreDocItem = documentObject
+        .getElementById("document-list")
+        .querySelectorAll(".tree-file-item")
+        .find((button) => button.textContent.includes("Core architecture"));
+    coreDocItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="bookmarks"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    documentObject
+        .getElementById("bookmarks-list")
+        .querySelector(`[data-bookmark-target="${WELCOME_ENTITY_ID}"]`)
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
+
+    // Edit dialog can remove the bookmark; explicit empty group remains until deleted, then vault_local option is removed.
+    headerBookmarkBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const removeBtn = documentObject.querySelector("[data-bookmark-remove-button]");
+    assert.ok(removeBtn);
+    removeBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(headerBookmarkBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(
+        documentObject.getElementById("bookmarks-list").querySelectorAll("[data-bookmark-target]").length,
+        0
+    );
+
+    // Deleting the remaining empty top-level "Work" group removes the vault_local bookmarks option cleanly.
+    const workGroupRow = documentObject
+        .getElementById("bookmarks-list")
+        .querySelector('[data-bookmark-group-path="Work"]');
+    assert.ok(workGroupRow);
+    workGroupRow.dispatchEvent({ clientX: 40, clientY: 60, type: "contextmenu" });
+    const deleteGroupItem = documentObject.body
+        .querySelector(".context-menu")
+        .querySelectorAll(".context-menu-item")
+        .find((item) => item.textContent === "Delete group...");
+    assert.ok(deleteGroupItem);
+    deleteGroupItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    // Confirm deletion of the empty group in the shell confirm dialog.
+    const confirmDeleteBtn = documentObject.body
+        .querySelectorAll(".shell-dialog-actions button, .modal-actions button, button")
+        .find((btn) => btn.textContent === "Delete group");
+    assert.ok(confirmDeleteBtn);
+    confirmDeleteBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(transport.calls.pluginRemoveConfigOption.length, 1);
+    assert.deepEqual(transport.calls.pluginRemoveConfigOption[0].scope, {
+        kind: "plugin",
+        name: "app-docs",
+        tier: "vault_local",
+    });
+
+    // Folder right-click menu exposes Add folder to bookmarks and Collapse all folders.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="files"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const projectsFolderRow = documentObject
+        .getElementById("document-list")
+        .querySelectorAll(".tree-folder-row")
+        .find((button) => button.dataset.folderPath === "projects");
+    assert.ok(projectsFolderRow);
+    projectsFolderRow.dispatchEvent({ clientX: 50, clientY: 100, type: "contextmenu" });
+    const folderMenuItems = documentObject.body
+        .querySelector(".context-menu")
+        .querySelectorAll(".context-menu-item");
+    const folderLabels = folderMenuItems.map((item) => item.textContent);
+    assert.ok(folderLabels.includes("Add folder to bookmarks..."));
+    assert.ok(folderLabels.includes("Collapse all folders"));
+
+    // Bookmark the folder via context menu dialog, then click it in Bookmarks to reveal in Files.
+    folderMenuItems
+        .find((item) => item.textContent === "Add folder to bookmarks...")
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    documentObject
+        .querySelector(".bookmark-dialog-form")
+        .dispatchEvent({ preventDefault() {}, type: "submit" });
+    await flushMicrotasks();
+
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="bookmarks"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const folderBookmarkBtn = documentObject
+        .getElementById("bookmarks-list")
+        .querySelector('[data-bookmark-kind="folder"][data-bookmark-target="projects"]');
+    assert.ok(folderBookmarkBtn, "Folder bookmark must render in Bookmarks drawer");
+    folderBookmarkBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        documentObject.querySelector('.tile-drawer-view-pane[data-drawer-view-id="files"]')?.hidden,
+        false,
+        "Clicking a folder bookmark must switch back to Files drawer"
+    );
+});
+
+test("tags drawer renders hierarchical tag1/subtag tree and filters Search via entityFieldPrefix on click and Display-mode tag chip click", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+
+    // Seed hierarchical tags onto starter entities before mounting.
+    const welcome = await transport.getEntity(WELCOME_ENTITY_ID);
+    welcome.file.entity.fields = [
+        { arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" },
+        {
+            arguments: [
+                { kind: "bare", value: "work" },
+                { kind: "bare", value: "work/rust" },
+            ],
+            name: "tags",
+        },
+    ];
+    await transport.saveEntity(welcome.file, welcome.revision);
+
+    const coreDoc = await transport.getEntity(CORE_DESIGN_ENTITY_ID);
+    coreDoc.file.entity.fields = [
+        { arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" },
+        {
+            arguments: [
+                { kind: "bare", value: "work/rust/parser" },
+                { kind: "bare", value: "worker" },
+            ],
+            name: "tags",
+        },
+    ];
+    await transport.saveEntity(coreDoc.file, coreDoc.revision);
+
+    const app = mountApp({
+        documentObject,
+        globalObject: makeGlobalStub(),
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+
+    // 1. Open Tags drawer and verify hierarchical tag nodes and deduplicated rolled-up count.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="tags"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const tagsList = documentObject.getElementById("tags-list");
+    assert.ok(tagsList);
+    const workRow = tagsList.querySelector('[data-tag-key="work"]');
+    const rustRow = tagsList.querySelector('[data-tag-key="work/rust"]');
+    const parserRow = tagsList.querySelector('[data-tag-key="work/rust/parser"]');
+    assert.ok(workRow && rustRow && parserRow, "Hierarchical tag nodes must render");
+    assert.equal(workRow.querySelector(".tree-count-badge")?.textContent, "2");
+    assert.equal(rustRow.querySelector(".tree-count-badge")?.textContent, "2");
+    assert.equal(parserRow.querySelector(".tree-count-badge")?.textContent, "1");
+
+    // 2. Clicking the search trigger on #work filters Search by hierarchical prefix (matching both work and work/rust/*, not worker).
+    const workSearchBtn = tagsList.querySelector('[data-tag-search-path="work"]');
+    assert.ok(workSearchBtn);
+    workSearchBtn.dispatchEvent({ stopPropagation() {}, type: "click" });
+    await flushMicrotasks();
+
+    const searchTagInput = documentObject.getElementById("search-tag-input");
+    assert.ok(searchTagInput);
+    assert.equal(searchTagInput.value, "work");
+    const searchItems = documentObject
+        .getElementById("search-results-list")
+        .querySelectorAll(".doc-item")
+        .map((button) => button.getAttribute("data-entity-id"));
+    assert.equal(searchItems.includes(WELCOME_ENTITY_ID), true);
+    assert.equal(searchItems.includes(CORE_DESIGN_ENTITY_ID), true);
+
+    // 3. Clicking a Display-mode #work/rust tag chip navigates directly to Search filtered by work/rust.
+    const clickableChip = documentObject
+        .querySelectorAll(".tag-chip-clickable")
+        .find((button) => button.textContent === "#work/rust");
+    assert.ok(clickableChip, "Display mode must render clickable #tag chips");
+    clickableChip.dispatchEvent({ stopPropagation() {}, type: "click" });
+    await flushMicrotasks();
+    assert.equal(documentObject.getElementById("search-tag-input").value, "work/rust");
+});

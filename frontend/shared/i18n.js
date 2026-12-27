@@ -42,6 +42,12 @@ const DE_MESSAGES = new Map([
     ["settings.appearance.motionNoPreference", "Vollständig"],
     ["settings.appearance.motionReduce", "Reduzieren"],
     ["settings.appearance.motionSystem", "System"],
+    ["settings.appearance.rebuildIndex", "SQLite-Index neu aufbauen"],
+    ["settings.appearance.rebuildIndexAction", "Index neu aufbauen"],
+    [
+        "settings.appearance.rebuildIndexDesc",
+        "Den lokalen SQLite-Cache vollständig aus allen .nom-Dateien des aktiven Vaults neu erstellen.",
+    ],
     ["settings.appearance.reducedMotion", "Bewegung reduzieren"],
     [
         "settings.appearance.reducedMotionDesc",
@@ -220,6 +226,12 @@ const EN_MESSAGES = new Map([
     ["settings.appearance.motionNoPreference", "Full motion"],
     ["settings.appearance.motionReduce", "Reduce"],
     ["settings.appearance.motionSystem", "System"],
+    ["settings.appearance.rebuildIndex", "Rebuild SQLite index"],
+    ["settings.appearance.rebuildIndexAction", "Rebuild index"],
+    [
+        "settings.appearance.rebuildIndexDesc",
+        "Rebuild the disposable local SQLite cache from all .nom files in the active vault.",
+    ],
     ["settings.appearance.reducedMotion", "Reduced motion"],
     ["settings.appearance.reducedMotionDesc", "Minimize interface transitions and animations."],
     ["settings.appearance.resetWorkspaceState", "Reset saved workspace state"],

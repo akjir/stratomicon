@@ -339,6 +339,7 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
                     "cursor": { "type": "string" },
                     "directive": { "type": "string" },
                     "entityFieldName": { "type": "string" },
+                    "entityFieldPrefix": { "type": "string" },
                     "entityFieldValue": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
                     "offset": { "type": "integer", "minimum": 0 },

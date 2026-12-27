@@ -94,13 +94,19 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             if (scopeName === null || scopeName === "history") {
                 void controllers.save.refreshHistoryConfig?.();
             }
+            if (scopeName === null || scopeName === runtime.pluginId) {
+                void controllers.bookmarksTags?.loadBookmarksFromConfig?.({
+                    ignoreWhileSaving: true,
+                });
+            }
         }),
         shell.on("core:event", (envelope) => {
             observeCoreEventSequence(runtime, controllers, envelope);
         }),
         shell.on("core:vault:closing", () => {
+            controllers.bookmarksTags?.dispose?.();
             controllers.conflict?.closeActiveDialog();
-    controllers.save.clearAutoSaveTimer("all");
+            controllers.save.clearAutoSaveTimer("all");
             controllers.save.clearRawValidationTimer("all");
             clearReactiveRefreshTimer(runtime);
         }),
@@ -159,6 +165,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
  */
 export function resetWorkspaceForVaultClose(runtime, controllers) {
     const { autocomplete, state } = runtime;
+    controllers.bookmarksTags?.resetForVaultClose?.();
     controllers.conflict?.closeActiveDialog();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
@@ -173,8 +180,12 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
         pane.backlinksFilter = "";
         pane.outgoingFilter = "";
         pane.outlineFilter = "";
+        pane.searchTagFilter = "";
         if (pane.drawers.search?.searchInput) {
             pane.drawers.search.searchInput.value = "";
+        }
+        if (pane.drawers.search?.tagFilterInput) {
+            pane.drawers.search.tagFilterInput.value = "";
         }
         if (pane.drawers.search?.searchResultsList) {
             pane.drawers.search.searchResultsList.replaceChildren();
@@ -683,6 +694,7 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
     let matchedFile = false;
     let matchedInvalidNom = false;
     if (typeof oldRelativePath === "string" && typeof newRelativePath === "string") {
+        controllers.bookmarksTags?.handleFileMoved?.(oldRelativePath, newRelativePath);
         const viewsChanged = updateVaultFilePathInWorkspace(
             state.workspace,
             oldRelativePath,
@@ -855,6 +867,9 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
 
     const isOwnUiRename = envelope?.source === "ui";
     remapCollapsedFoldersForRename(state.collapsedFolders, oldRelativePath, newRelativePath);
+    if (typeof oldRelativePath === "string" && typeof newRelativePath === "string") {
+        controllers.bookmarksTags?.handleFolderRenamed?.(oldRelativePath, newRelativePath);
+    }
     const viewsChanged = updateFolderPrefixInWorkspace(
         state.workspace,
         oldRelativePath,
@@ -976,6 +991,7 @@ function handleCoreResyncEvent(runtime, controllers, envelope) {
     }
     void controllers.save.refreshEditorConfig();
     void controllers.save.refreshActiveSchema();
+    void controllers.bookmarksTags?.loadBookmarksFromConfig?.({ ignoreWhileSaving: true });
     controllers.conflict?.syncIndicators?.();
     if (envelope?.catalogAlreadyHydrated) {
         return;

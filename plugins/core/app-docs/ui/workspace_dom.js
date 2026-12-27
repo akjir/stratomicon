@@ -16,6 +16,7 @@ import {
     buildViewportVaultFilePane,
 } from "./viewport_dom.js";
 
+export { buildBookmarksPaneDom, buildTagsPaneDom } from "./bookmarks_tags_views.js";
 export {
     buildFilesPaneDom,
     buildQuickSwitcherDom,
@@ -113,6 +114,7 @@ function buildViewportHeader(documentObject, createIcon, elementId) {
     viewHeader.appendChild(endBundle.headerEnd);
 
     return {
+        bookmarkToggleButton: endBundle.bookmarkToggleButton,
         cancelDeleteButton: endBundle.cancelDeleteButton,
         confirmDeleteButton: endBundle.confirmDeleteButton,
         deleteConfirmGroup: endBundle.deleteConfirmGroup,
@@ -215,6 +217,14 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
 
     const viewHeaderPaneActions = documentObject.createElement("div");
     viewHeaderPaneActions.className = "view-header-pane-actions";
+    const bookmarkToggleButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm bookmark-toggle-btn",
+        icon: "bookmark",
+        id: elementId("bookmark-toggle-button"),
+        label: "Add to bookmarks",
+    });
+    bookmarkToggleButton.hidden = true;
+    bookmarkToggleButton.setAttribute("aria-pressed", "false");
     const splitViewportButton = buildIconButton(documentObject, createIcon, {
         className: "icon-btn icon-btn-sm",
         icon: "split-vertical",
@@ -222,11 +232,13 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
         label: "Split right",
         title: "Open in new tiled window to the right (Alt+\\)",
     });
+    viewHeaderPaneActions.appendChild(bookmarkToggleButton);
     viewHeaderPaneActions.appendChild(splitViewportButton);
 
     headerEnd.appendChild(viewHeaderActions);
     headerEnd.appendChild(viewHeaderPaneActions);
     return {
+        bookmarkToggleButton,
         cancelDeleteButton,
         confirmDeleteButton,
         deleteConfirmGroup,

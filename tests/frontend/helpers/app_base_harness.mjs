@@ -920,8 +920,10 @@ export function createFakeTransport(transportOptions = {}) {
         pluginDeleteVaultFile: [],
         pluginMoveFolder: [],
         pluginMoveVaultFile: [],
+        pluginRemoveConfigOption: [],
         pluginRenameFolder: [],
         pluginSetConfigOption: [],
+        rebuildIndex: [],
         removeEntityField: [],
         renameFolder: [],
         restoreDocumentVersion: [],
@@ -954,6 +956,19 @@ export function createFakeTransport(transportOptions = {}) {
             },
         },
         plugins: {},
+    };
+    let activeVaultPath = "/tmp/demo-vault";
+    const vaultLocalConfigs = new Map();
+    const getConfigBucketRoot = (scope) => {
+        if (scope?.tier === "vault_local") {
+            let vaultStore = vaultLocalConfigs.get(activeVaultPath);
+            if (!vaultStore) {
+                vaultStore = { modules: {}, plugins: {} };
+                vaultLocalConfigs.set(activeVaultPath, vaultStore);
+            }
+            return vaultStore;
+        }
+        return configStore;
     };
     const historyEntriesByPath = new Map();
     let historySeq = 1;
@@ -1155,11 +1170,27 @@ export function createFakeTransport(transportOptions = {}) {
             if (filter?.directive) {
                 summaries = summaries.filter((item) => item.directive === filter.directive);
             }
-            if (filter?.tag || (filter?.entityFieldName === "tags" && filter?.entityFieldValue)) {
-                const tagNeedle = String(filter.tag ?? filter.entityFieldValue).trim().toLowerCase();
+            if (
+                filter?.tag ||
+                (filter?.entityFieldName === "tags" &&
+                    (filter?.entityFieldPrefix || filter?.entityFieldValue))
+            ) {
+                const isPrefix = Boolean(filter?.entityFieldPrefix);
+                const tagNeedle = String(
+                    filter.entityFieldPrefix ?? filter.tag ?? filter.entityFieldValue
+                )
+                    .trim()
+                    .toLowerCase();
                 summaries = summaries.filter((item) => {
                     const tagsField = (item.fields ?? []).find((f) => f.name === "tags");
-                    const tags = (tagsField?.arguments ?? []).map((a) => String(a.value ?? "").toLowerCase());
+                    const tags = (tagsField?.arguments ?? []).map((a) =>
+                        String(a.value ?? "").toLowerCase()
+                    );
+                    if (isPrefix) {
+                        return tags.some(
+                            (tag) => tag === tagNeedle || tag.startsWith(`${tagNeedle}/`)
+                        );
+                    }
                     return tags.includes(tagNeedle);
                 });
             }
@@ -1233,12 +1264,13 @@ export function createFakeTransport(transportOptions = {}) {
             );
         },
         async openVault(rawPath) {
+            activeVaultPath = rawPath ?? "/tmp/demo-vault";
             return {
                 entities: buildSummaries(),
                 files: await this.listVaultFiles(),
                 folders: [...folders].sort(),
                 stats: buildStats(),
-                vaultPath: rawPath ?? "/tmp/demo-vault",
+                vaultPath: activeVaultPath,
             };
         },
         async listSyncConflicts() {
@@ -1293,10 +1325,11 @@ export function createFakeTransport(transportOptions = {}) {
             return this.deleteVaultFile(relativePath, expectedRevision);
         },
         async pluginGetConfig(_pluginId, scope, key = null) {
+            const root = getConfigBucketRoot(scope);
             const bucket =
                 scope?.kind === "plugin"
-                    ? configStore.plugins[scope.name] ?? {}
-                    : configStore.modules[scope?.name] ?? {};
+                    ? root.plugins[scope.name] ?? {}
+                    : root.modules[scope?.name] ?? {};
             if (typeof key === "string" && key.length > 0) {
                 return bucket[key] ?? null;
             }
@@ -1323,6 +1356,18 @@ export function createFakeTransport(transportOptions = {}) {
                 buildResolvedDetail
             );
         },
+        async pluginRemoveConfigOption(pluginId, key, scope = null) {
+            calls.pluginRemoveConfigOption.push({ key, pluginId, scope });
+            const resolvedScope = scope ?? { kind: "plugin", name: pluginId };
+            const root = getConfigBucketRoot(resolvedScope);
+            const container =
+                resolvedScope.kind === "plugin" ? root.plugins : root.modules;
+            const sectionName = resolvedScope.name;
+            if (container[sectionName]) {
+                delete container[sectionName][key];
+            }
+            return JSON.parse(JSON.stringify(container[sectionName] ?? {}));
+        },
         async pluginRenameFolder(pluginId, oldRelativePath, newName) {
             calls.pluginRenameFolder.push({ newName, oldRelativePath, pluginId });
             if (pluginId !== "app-docs") {
@@ -1336,14 +1381,19 @@ export function createFakeTransport(transportOptions = {}) {
         async pluginSetConfigOption(pluginId, key, value, scope = null) {
             calls.pluginSetConfigOption.push({ key, pluginId, scope, value });
             const resolvedScope = scope ?? { kind: "plugin", name: pluginId };
+            const root = getConfigBucketRoot(resolvedScope);
             const container =
-                resolvedScope.kind === "plugin" ? configStore.plugins : configStore.modules;
+                resolvedScope.kind === "plugin" ? root.plugins : root.modules;
             const sectionName = resolvedScope.name;
             if (!container[sectionName]) {
                 container[sectionName] = {};
             }
             container[sectionName][key] = value;
             return JSON.parse(JSON.stringify(container[sectionName]));
+        },
+        async rebuildIndex() {
+            calls.rebuildIndex.push(true);
+            return buildStats();
         },
         async renameFolder(oldRelativePath, newName) {
             calls.renameFolder.push({ newName, oldRelativePath });

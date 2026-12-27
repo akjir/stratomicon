@@ -145,6 +145,9 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             }
             renderActiveWorkspace(runtime, controllers, paneId, { focusInlineTarget: true });
         },
+        onSelectTag: (tag) => {
+            controllers.bookmarksTags?.openTagInSearch(tag, paneId);
+        },
         onStartBlockDrag: (event, cardElement, sourceIndex) => {
             pane.blockDragController?.beginDrag(event, {
                 blockIndex: sourceIndex,
@@ -384,6 +387,8 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
     mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile);
     controllers.explorer.syncRightPanelViews(pane.paneId);
     controllers.explorer.renderFileTree(pane.paneId);
+    controllers.bookmarksTags?.syncHeaderBookmarkButton(pane.paneId);
+    controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
     controllers.navigation.syncWindowShellMeta(pane.paneId);
     controllers.navigation.refreshHistoryButtons(pane.paneId);
 }
@@ -420,6 +425,8 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     if (detail === null && invalidNom === null) {
         controllers.explorer.syncRightPanelViews(pane.paneId);
         controllers.explorer.renderFileTree(pane.paneId);
+        controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
+        controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
         controllers.navigation.syncWindowShellMeta(pane.paneId);
         return;
     }
@@ -515,6 +522,9 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
 
     controllers.explorer.syncRightPanelViews(pane.paneId);
     controllers.explorer.renderFileTree(pane.paneId);
+    controllers.bookmarksTags?.syncHeaderBookmarkButton(pane.paneId);
+    controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
+    controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
     controllers.navigation.syncWindowShellMeta(pane.paneId);
 }
 
@@ -563,6 +573,7 @@ function syncEntityChrome(runtime, controllers, paneId, syncRawText = false, opt
     viewport.viewHeaderEmptyTitle.hidden = hasEntity;
     viewport.viewHeaderDocMeta.hidden = !hasEntity;
     viewport.viewHeaderActions.hidden = !hasEntity;
+    controllers.bookmarksTags?.syncHeaderBookmarkButton(pane.paneId);
     controllers.navigation.refreshHistoryButtons(pane.paneId);
 
     if (!hasEntity) {

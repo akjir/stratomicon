@@ -577,6 +577,7 @@ mod tests {
         let logging_scope = ConfigScopeDto {
             kind: "module".to_owned(),
             name: "logging".to_owned(),
+            tier: None,
         };
         let _ = core
             .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
@@ -647,6 +648,7 @@ mod tests {
         let logging_scope = ConfigScopeDto {
             kind: "module".to_owned(),
             name: "logging".to_owned(),
+            tier: None,
         };
         let _ = core
             .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
@@ -709,6 +711,7 @@ mod tests {
         let app_scope = ConfigScopeDto {
             kind: "module".to_owned(),
             name: "app".to_owned(),
+            tier: None,
         };
         let _ = state
             .core()

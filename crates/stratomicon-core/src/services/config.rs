@@ -14,7 +14,7 @@ use stratomicon_plugin::{
 
 use crate::config::{
     is_valid_option_key_for_scope, ConfigDocument, ConfigScope, ConfigSnapshot, ConfigStore,
-    ConfigValue, McpEnabledGate, NomFormatOptions, StoredPluginPolicy,
+    ConfigTier, ConfigValue, McpEnabledGate, NomFormatOptions, StoredPluginPolicy,
     VaultLocalPluginPolicyRevocation,
 };
 use crate::error::CoreError;
@@ -384,57 +384,80 @@ impl ConfigService {
 
     /// Reads one configuration option on behalf of `plugin_id` enforcing `config:read` and scope rules.
     ///
+    /// When `tier` is `Some`, reads directly from that isolated tier without merging other tiers.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when permission or scope checks fail.
-    pub(crate) fn plugin_get_option(
+    pub(crate) fn plugin_get_option_in_tier(
         &self,
         plugins: &PluginRegistry,
         plugin_id: &str,
         scope: &ConfigScope,
+        tier: Option<ConfigTier>,
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigRead)?;
         ensure_readable_plugin_config_scope(plugins, plugin_id, scope)?;
-        self.get_option(scope, key)
+        scope.validate()?;
+        if !is_valid_option_key_for_scope(scope, key) {
+            return Err(CoreError::ConfigInvalidKey);
+        }
+        match tier {
+            None => Ok(self.store.document().get(scope, key).cloned()),
+            Some(explicit_tier) => Ok(self
+                .store
+                .get_section_in_tier(scope, explicit_tier)
+                .remove(key)),
+        }
     }
 
     /// Reads all options in `scope` on behalf of `plugin_id` enforcing `config:read` and scope rules.
     ///
+    /// When `tier` is `Some`, reads directly from that isolated tier without merging other tiers.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when permission or scope checks fail.
-    pub(crate) fn plugin_get_section(
+    pub(crate) fn plugin_get_section_in_tier(
         &self,
         plugins: &PluginRegistry,
         plugin_id: &str,
         scope: &ConfigScope,
+        tier: Option<ConfigTier>,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigRead)?;
         ensure_readable_plugin_config_scope(plugins, plugin_id, scope)?;
-        Ok(self.store.document().get_section(scope))
+        match tier {
+            None => Ok(self.store.document().get_section(scope)),
+            Some(explicit_tier) => Ok(self.store.get_section_in_tier(scope, explicit_tier)),
+        }
     }
 
     /// Removes one option inside `plugin_id`'s writable scope enforcing `config:write`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when permission, scope, or persistence checks fail.
-    pub(crate) fn plugin_remove_option_quiet(
+    /// Returns [`CoreError`] when permission, scope, tier, or persistence checks fail.
+    pub(crate) fn plugin_remove_option_quiet_in_tier(
         &mut self,
         plugins: &PluginRegistry,
         plugin_id: &str,
         scope: &ConfigScope,
+        tier: Option<ConfigTier>,
         key: &str,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
-        if self.targets_vault_local(scope, key) {
+        if self.resolve_write_target_vault_local(scope, tier, key)? {
             let _ = self.store.remove_vault_local_option(scope, key)?;
         } else {
             let _ = self.store.remove_option(scope, key)?;
         }
-        Ok(self.store.document().get_section(scope))
+        Ok(match tier {
+            Some(explicit_tier) => self.store.get_section_in_tier(scope, explicit_tier),
+            None => self.store.document().get_section(scope),
+        })
     }
 
     /// Sets one option inside `plugin_id`'s writable scope enforcing `config:write` and quotas
@@ -442,25 +465,34 @@ impl ConfigService {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when permission, scope, quota, or persistence checks fail.
-    pub(crate) fn plugin_set_option_quiet(
+    /// Returns [`CoreError`] when permission, scope, tier, quota, or persistence checks fail.
+    pub(crate) fn plugin_set_option_quiet_in_tier(
         &mut self,
         plugins: &PluginRegistry,
         plugin_id: &str,
         scope: &ConfigScope,
+        tier: Option<ConfigTier>,
         key: &str,
         value: ConfigValue,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
-        if self.targets_vault_local(scope, key) {
-            let _ = self.store.set_vault_local_option(scope, key, value)?;
+        let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
+        if self.resolve_write_target_vault_local(scope, tier, key)? {
+            let _ = self.store.set_vault_local_option_with_quota(
+                scope,
+                key,
+                value,
+                enforce_external_quota,
+            )?;
         } else {
-            let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
             self.store
                 .set_option_with_quota_quiet(scope, key, value, enforce_external_quota)?;
         }
-        Ok(self.store.document().get_section(scope))
+        Ok(match tier {
+            Some(explicit_tier) => self.store.get_section_in_tier(scope, explicit_tier),
+            None => self.store.document().get_section(scope),
+        })
     }
 
     /// Reads effective merged `device` + `vault_local` plugin policies.
@@ -675,6 +707,21 @@ impl ConfigService {
     #[must_use]
     pub(crate) fn webdav_sync_config(&self) -> WebDavConfig {
         self.store.document().webdav_sync_config()
+    }
+
+    /// Resolves whether a write/remove with optional explicit `tier` targets `vault_local`.
+    fn resolve_write_target_vault_local(
+        &self,
+        scope: &ConfigScope,
+        tier: Option<ConfigTier>,
+        key: &str,
+    ) -> Result<bool, CoreError> {
+        match tier {
+            None => Ok(self.targets_vault_local(scope, key)),
+            Some(ConfigTier::Device) => Ok(false),
+            Some(ConfigTier::VaultLocal) => Ok(true),
+            Some(ConfigTier::VaultShared) => Err(CoreError::ConfigScopeForbidden),
+        }
     }
 
     /// Returns true when `(scope, key)` targets per-vault `vault_local` `config.nom` storage.

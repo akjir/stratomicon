@@ -6,6 +6,7 @@
  */
 
 import { createLinkAutocomplete } from "./autocomplete.js";
+import { createEmptyBookmarksStore } from "./bookmarks_model.js";
 import { createDocumentStore } from "./document_store.js";
 import { DEFAULT_EDITOR_CONFIG } from "./raw_editor_editing.js";
 import { createWorkspaceState } from "./workspace_model.js";
@@ -42,9 +43,12 @@ export function createWorkspaceRuntime(context) {
         /** @type {unknown} */ ({
             activeSchema: null,
             allEntities: [],
+            bookmarks: createEmptyBookmarksStore(),
             catalogResyncInFlight: null,
             catalogResyncQueued: false,
+            collapsedBookmarkGroups: new Set(),
             collapsedFolders: new Set(),
+            collapsedTagKeys: new Set(),
             editorConfig: { ...DEFAULT_EDITOR_CONFIG },
             entityLookup: new Map(),
             entityPathLookup: new Map(),
@@ -76,6 +80,7 @@ export function createWorkspaceRuntime(context) {
             searchResults: [],
             searchTotalCount: 0,
             syncConflictCount: 0,
+            tagSortBy: "name",
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 0,
@@ -217,6 +222,7 @@ export function createWorkspaceRuntime(context) {
     return {
         autoSaveDebounceMs,
         autocomplete,
+        bookmarkDialogHandle: null,
         configApi: context.config ?? null,
         contextMenuActions: null,
         disposed: false,
@@ -266,6 +272,7 @@ export function createWorkspaceRuntime(context) {
  */
 export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     runtime.disposed = true;
+    controllers.bookmarksTags?.dispose?.();
     controllers.conflict?.dispose();
     if (runtime.quickSwitcherDialogHandle !== null) {
         runtime.quickSwitcherDialogHandle.close();

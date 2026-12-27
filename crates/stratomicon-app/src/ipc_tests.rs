@@ -451,6 +451,7 @@ fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config
     let server_scope = ConfigScopeDto {
         kind: "module".into(),
         name: "server".into(),
+        tier: None,
     };
     let _ = state
         .core()
@@ -515,6 +516,7 @@ fn verify_app_state_plugin_config_isolation(state: &AppState) {
             ConfigScopeDto {
                 kind: "module".into(),
                 name: "server".into(),
+                tier: None,
             },
             Some("auto_start"),
         )
@@ -535,6 +537,7 @@ fn verify_app_state_plugin_config_isolation(state: &AppState) {
                 Some(ConfigScopeDto {
                     kind: "module".into(),
                     name: "server".into(),
+                    tier: None,
                 }),
                 "auto_start",
                 &serde_json::json!(false),
@@ -560,6 +563,7 @@ fn app_state_verifies_core_plugin_whitelist_and_enforces_logging_isolation() {
             ConfigScopeDto {
                 kind: "module".into(),
                 name: "logging".into(),
+                tier: None,
             },
             "enabled",
             &serde_json::json!(true),

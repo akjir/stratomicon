@@ -21,9 +21,11 @@ import {
     bindViewportListeners,
 } from "./workspace_bindings.js";
 import {
+    buildBookmarksPaneDom,
     buildFilesPaneDom,
     buildRightListPaneDom,
     buildSearchPaneDom,
+    buildTagsPaneDom,
     buildViewportDom,
 } from "./workspace_dom.js";
 import {
@@ -143,12 +145,20 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.inline.handleDisplayAddBlock(blockType, insertAfterIndex, paneId),
         applyInlineFormat: (inputElement, formatKind) =>
             runtime.autocomplete.applyFormatToField(inputElement, formatKind),
+        bookmarkActiveView: (paneId) =>
+            controllers.bookmarksTags?.openBookmarkDialogForActiveView(paneId),
+        bookmarkTarget: (target, paneId) =>
+            controllers.bookmarksTags?.openBookmarkDialog(target, paneId),
         copyInterlink: (token) => void controllers.explorer.copyInterlinkToken(token),
         copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
+        createBookmarkGroup: (parentGroupPath, paneId) =>
+            void controllers.bookmarksTags?.promptCreateSubgroup(parentGroupPath, paneId),
         createEmptyFile: (folderPath, paneId) =>
             void controllers.explorer.createEmptyFileInFolder(folderPath, paneId),
         createPlainTextFile: (folderPath, paneId) =>
             void controllers.explorer.createPlainTextFileInFolder?.(folderPath, paneId),
+        deleteBookmarkGroup: (groupPath, paneId) =>
+            void controllers.bookmarksTags?.promptDeleteGroup(groupPath, paneId),
         deleteEntity: (entityId) =>
             void controllers.navigation.deleteEntityById(entityId, { confirm: true }),
         deleteFolder: (folderPath, paneId) =>
@@ -159,6 +169,8 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId),
         duplicateVaultFile: (relativePath, paneId) =>
             void controllers.explorer.duplicateVaultFileByPath?.(relativePath, paneId),
+        filterTagInSearch: (tagPath, paneId) =>
+            controllers.bookmarksTags?.openTagInSearch(tagPath, paneId),
         formatRawSource: (paneId) => {
             controllers.save.formatRawBuffer(paneId);
         },
@@ -172,6 +184,8 @@ export function buildContextMenuActions(runtime, controllers) {
         navigateLink: (targetId, blockId, paneId, inNewWindow = false) =>
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId, inNewWindow),
         newWindow: (sourcePaneId) => controllers.navigation.handleNewEmptyWindow(sourcePaneId),
+        openBookmarkTarget: (item, openInNewWindow, paneId) =>
+            void controllers.bookmarksTags?.openBookmarkTarget(item, openInNewWindow, paneId),
         openCreateDrawer: (preset, folderPath, paneId) =>
             controllers.explorer.openCreateDrawer(preset, folderPath, paneId),
         openEditorSettings: () => {
@@ -211,6 +225,11 @@ export function buildContextMenuActions(runtime, controllers) {
         },
         removeBlock: (blockIndex, paneId) =>
             void controllers.inline.handleQuickRemoveBlock(blockIndex, paneId),
+        removeBookmark: (kind, target) => controllers.bookmarksTags?.removeBookmark(kind, target),
+        renameBookmarkGroup: (groupPath, paneId) =>
+            void controllers.bookmarksTags?.promptRenameGroup(groupPath, paneId),
+        revealFolderInFiles: (folderPath, paneId) =>
+            controllers.bookmarksTags?.revealFolderInFiles(folderPath, paneId),
         revealInExplorer: (relativePath) =>
             void controllers.explorer.revealFileInExplorer(relativePath),
         revertRawEntity: (paneId) => {
@@ -231,9 +250,15 @@ export function buildContextMenuActions(runtime, controllers) {
             controllers.explorer.startInlineFileRename(relativePath, paneId),
         startInlineFolderRename: (folderPath, paneId) =>
             controllers.explorer.startInlineFolderRename(folderPath, paneId),
+        toggleBookmarkGroup: (groupPath) =>
+            controllers.bookmarksTags?.toggleGroupCollapsed(groupPath),
+        toggleCollapseAllBookmarkGroups: () =>
+            controllers.bookmarksTags?.toggleCollapseAllGroups(),
         toggleCollapseAllFolders: () => controllers.explorer.toggleCollapseAllFolders(),
+        toggleCollapseAllTags: () => controllers.bookmarksTags?.toggleCollapseAllTags(),
         toggleColorTheme: () => runtime.shell.toggleTheme(),
         toggleFolder: (folderPath) => controllers.explorer.toggleFolderCollapsed(folderPath),
+        toggleTagNode: (tagKey) => controllers.bookmarksTags?.toggleTagCollapsed(tagKey),
     };
 }
 
@@ -501,6 +526,47 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
             windowMode: "multi",
         })
     );
+
+    if (typeof shell.registerCommand === "function") {
+        disposers.push(
+            shell.registerCommand({
+                category: "Documents",
+                description: "Add or edit a bookmark for the active document or vault file.",
+                icon: "bookmark",
+                id: "app-docs:bookmark-active",
+                keywords: ["bookmark", "star", "favorite", "pin", "group"],
+                run: () => {
+                    controllers.bookmarksTags?.openBookmarkDialogForActiveView();
+                },
+                title: "Bookmark active file",
+                when: () => runtime.getFocusedPane() !== null,
+            }),
+            shell.registerCommand({
+                category: "Documents",
+                description: "Open the Bookmarks drawer in the focused Documents window.",
+                icon: "bookmark",
+                id: "app-docs:open-bookmarks",
+                keywords: ["bookmarks", "starred", "favorites", "groups"],
+                run: () => {
+                    controllers.bookmarksTags?.openBookmarksDrawer();
+                },
+                title: "Show Bookmarks panel",
+                when: () => runtime.getFocusedPane() !== null,
+            }),
+            shell.registerCommand({
+                category: "Documents",
+                description: "Open the hierarchical Tags drawer in the focused Documents window.",
+                icon: "tag",
+                id: "app-docs:open-tags",
+                keywords: ["tags", "hierarchy", "subtag", "labels"],
+                run: () => {
+                    controllers.bookmarksTags?.openTagsDrawer();
+                },
+                title: "Show Tags panel",
+                when: () => runtime.getFocusedPane() !== null,
+            })
+        );
+    }
 }
 
 /**
@@ -677,6 +743,76 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
             },
             order: 10,
             title: "Files",
+        }),
+        windowShell.registerDrawerView("left", {
+            icon: "bookmark",
+            id: "bookmarks",
+            mount(drawerContainer) {
+                /** @type {Array<() => void>} */
+                const drawerDisposers = [];
+                runtime.ownedContainers.add(drawerContainer);
+                pane.drawerContainers.bookmarks = drawerContainer;
+                pane.drawers.bookmarks = buildBookmarksPaneDom(
+                    documentObject,
+                    drawerContainer,
+                    shell.createIcon,
+                    idPrefix
+                );
+                pane.drawers.bookmarks.filterInput.value = pane.bookmarksFilter ?? "";
+                controllers.bookmarksTags?.bindBookmarksPaneListeners(pane, drawerDisposers);
+                controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
+                return () => {
+                    for (const disposeFn of drawerDisposers) {
+                        disposeFn();
+                    }
+                    drawerDisposers.length = 0;
+                    drawerContainer.classList.remove("sidebar-bookmarks-pane");
+                    delete drawerContainer.dataset.appBaseDrawer;
+                    pane.drawers.bookmarks = null;
+                    pane.drawerContainers.bookmarks = null;
+                    runtime.ownedContainers.delete(drawerContainer);
+                };
+            },
+            onActivate() {
+                controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
+            },
+            order: 15,
+            title: "Bookmarks",
+        }),
+        windowShell.registerDrawerView("left", {
+            icon: "tag",
+            id: "tags",
+            mount(drawerContainer) {
+                /** @type {Array<() => void>} */
+                const drawerDisposers = [];
+                runtime.ownedContainers.add(drawerContainer);
+                pane.drawerContainers.tags = drawerContainer;
+                pane.drawers.tags = buildTagsPaneDom(
+                    documentObject,
+                    drawerContainer,
+                    shell.createIcon,
+                    idPrefix
+                );
+                pane.drawers.tags.filterInput.value = pane.tagsFilter ?? "";
+                controllers.bookmarksTags?.bindTagsPaneListeners(pane, drawerDisposers);
+                controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
+                return () => {
+                    for (const disposeFn of drawerDisposers) {
+                        disposeFn();
+                    }
+                    drawerDisposers.length = 0;
+                    drawerContainer.classList.remove("sidebar-tags-pane");
+                    delete drawerContainer.dataset.appBaseDrawer;
+                    pane.drawers.tags = null;
+                    pane.drawerContainers.tags = null;
+                    runtime.ownedContainers.delete(drawerContainer);
+                };
+            },
+            onActivate() {
+                controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
+            },
+            order: 18,
+            title: "Tags",
         }),
         windowShell.registerDrawerView("left", {
             icon: "search",

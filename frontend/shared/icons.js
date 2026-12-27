@@ -46,6 +46,18 @@ export const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "bookmark",
+        [["path", { d: "M6 4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v17l-6-4-6 4z" }]],
+    ],
+    [
+        "bookmark-plus",
+        [
+            ["path", { d: "M6 4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v17l-6-4-6 4z" }],
+            ["line", { x1: "12", x2: "12", y1: "7", y2: "13" }],
+            ["line", { x1: "9", x2: "15", y1: "10", y2: "10" }],
+        ],
+    ],
+    [
         "check",
         [["polyline", { points: "20 6 9 17 4 12" }]],
     ],
@@ -535,6 +547,13 @@ export const ICON_DEFINITIONS = new Map([
         [
             ["rect", { height: "18", rx: "2", width: "16", x: "4", y: "3" }],
             ["line", { x1: "12", x2: "12.01", y1: "17", y2: "17" }],
+        ],
+    ],
+    [
+        "tag",
+        [
+            ["path", { d: "M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V4h9l8.6 8.6a2 2 0 0 1 0 .8z" }],
+            ["circle", { cx: "7.5", cy: "8.5", r: "1.2" }],
         ],
     ],
     [

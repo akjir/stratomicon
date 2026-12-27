@@ -404,7 +404,7 @@ export function createShellCommandRegistry(options = {}) {
  * Registers the built-in App Shell commands and returns a synchronized layout-preset command
  * updater plus a single combined disposer.
  * @param {ShellCommandRegistry} commandRegistry Active shell command registry.
- * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: () => void, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
+ * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: () => void, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, hasActiveVault?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
  * @returns {{ dispose: () => void, syncPresetCommands: () => void }}
  */
 export function registerBuiltInShellCommands(commandRegistry, handlers) {
@@ -539,6 +539,26 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: handlers.reloadPlugins,
             title: "Reload plugins",
         },
+        ...(typeof handlers.rebuildIndex === "function"
+            ? [
+                  {
+                      category: "Vault",
+                      description:
+                          "Rebuild the local SQLite index cache from all .nom files in the active vault.",
+                      icon: "refresh",
+                      id: "shell:rebuild-index",
+                      keywords: ["cache", "index", "rebuild", "sqlite", "vault"],
+                      run: () => {
+                          void handlers.rebuildIndex?.();
+                      },
+                      title: "Rebuild SQLite index",
+                      when: () =>
+                          typeof handlers.hasActiveVault === "function"
+                              ? Boolean(handlers.hasActiveVault())
+                              : true,
+                  },
+              ]
+            : []),
     ];
 
     for (const spec of builtInSpecs) {

@@ -667,6 +667,7 @@ export function queryShellElements(documentObject) {
         settingsPluginNavList: documentObject.getElementById("settings-plugin-nav-list"),
         settingsPluginNavSection: documentObject.getElementById("settings-plugin-nav-section"),
         settingsPluginPanes: documentObject.getElementById("settings-plugin-panes"),
+        settingsRebuildIndexButton: documentObject.getElementById("settings-rebuild-index-button"),
         settingsReducedMotionSelect: documentObject.getElementById("settings-reduced-motion-select"),
         settingsResetWorkspaceStateButton: documentObject.getElementById(
             "settings-reset-workspace-state-button"

@@ -120,6 +120,7 @@ fn core_bridge_handles_config_logging_and_invalid_host_permissions() {
             ConfigScopeDto {
                 kind: "module".to_owned(),
                 name: "editor".to_owned(),
+                tier: None,
             },
             "tab_width",
             &json!(2),
@@ -132,6 +133,7 @@ fn core_bridge_handles_config_logging_and_invalid_host_permissions() {
             ConfigScopeDto {
                 kind: "module".to_owned(),
                 name: "logging".to_owned(),
+                tier: None,
             },
             "enabled",
             &json!(true),
@@ -162,6 +164,7 @@ fn build_server_status_from_core_reads_config_document_across_modes() {
     let server_scope = ConfigScopeDto {
         kind: "module".to_owned(),
         name: "server".to_owned(),
+        tier: None,
     };
     let _ = bridge
         .set_config_option(
@@ -641,6 +644,7 @@ fn core_bridge_stamps_mutation_source_for_config_plugins_logging_and_trim() {
     let logging_scope = ConfigScopeDto {
         kind: "module".to_owned(),
         name: "logging".to_owned(),
+        tier: None,
     };
     let _ = ui_bridge
         .set_config_option(logging_scope.clone(), "enabled", &json!(true))
@@ -705,6 +709,7 @@ fn core_bridge_stamps_mutation_source_for_workspace_state_mutations() {
     let logging_scope = ConfigScopeDto {
         kind: "module".to_owned(),
         name: "logging".to_owned(),
+        tier: None,
     };
     let _ = ui_bridge
         .set_config_option(logging_scope.clone(), "enabled", &json!(true))

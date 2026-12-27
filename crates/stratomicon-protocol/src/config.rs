@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 pub use stratomicon_core::{config_value_to_json, json_to_config_value};
-use stratomicon_core::{ConfigScope, ConfigSnapshot, ConfigValue, CoreError};
+use stratomicon_core::{ConfigScope, ConfigSnapshot, ConfigTier, ConfigValue, CoreError};
 
-/// Serializable configuration scope selector targeting a module (`section`) or plugin (`plugin`).
+/// Serializable configuration scope selector targeting a module (`section`) or plugin (`plugin`),
+/// with an optional storage tier (`"device"` or `"vault_local"`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigScopeDto {
@@ -18,6 +19,33 @@ pub struct ConfigScopeDto {
     pub kind: String,
     /// Validated lowercase module or plugin identifier.
     pub name: String,
+    /// Optional explicit storage tier (`"device"` or `"vault_local"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+}
+
+impl ConfigScopeDto {
+    /// Parses the optional `tier` selector into [`ConfigTier`], rejecting unknown or forbidden values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigScopeForbidden`] for `"vault_shared"` or
+    /// [`CoreError::ConfigInvalidScope`] for unrecognized tier strings.
+    pub fn parse_tier(&self) -> Result<Option<ConfigTier>, CoreError> {
+        let Some(raw) = self
+            .tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(None);
+        };
+        match ConfigTier::from_token(raw) {
+            Some(ConfigTier::VaultShared) => Err(CoreError::ConfigScopeForbidden),
+            Some(tier) => Ok(Some(tier)),
+            None => Err(CoreError::ConfigInvalidScope),
+        }
+    }
 }
 
 impl TryFrom<ConfigScopeDto> for ConfigScope {
@@ -98,6 +126,7 @@ mod tests {
             ConfigScope::try_from(ConfigScopeDto {
                 kind: "module".to_owned(),
                 name: "editor".to_owned(),
+                tier: None,
             })
             .expect("module scope"),
             ConfigScope::Module("editor".to_owned())
@@ -106,22 +135,47 @@ mod tests {
             ConfigScope::try_from(ConfigScopeDto {
                 kind: "section".to_owned(),
                 name: "global".to_owned(),
+                tier: None,
             })
             .expect("section alias"),
             ConfigScope::Module("global".to_owned())
         );
+        let plugin_vault_local = ConfigScopeDto {
+            kind: "plugin".to_owned(),
+            name: "pdf".to_owned(),
+            tier: Some("vault_local".to_owned()),
+        };
         assert_eq!(
-            ConfigScope::try_from(ConfigScopeDto {
-                kind: "plugin".to_owned(),
-                name: "pdf".to_owned(),
-            })
-            .expect("plugin scope"),
+            plugin_vault_local.parse_tier().expect("vault_local tier"),
+            Some(ConfigTier::VaultLocal)
+        );
+        assert_eq!(
+            ConfigScope::try_from(plugin_vault_local).expect("plugin scope"),
             ConfigScope::Plugin("pdf".to_owned())
         );
+        assert!(matches!(
+            ConfigScopeDto {
+                kind: "plugin".to_owned(),
+                name: "pdf".to_owned(),
+                tier: Some("vault_shared".to_owned()),
+            }
+            .parse_tier(),
+            Err(CoreError::ConfigScopeForbidden)
+        ));
+        assert!(matches!(
+            ConfigScopeDto {
+                kind: "plugin".to_owned(),
+                name: "pdf".to_owned(),
+                tier: Some("bogus".to_owned()),
+            }
+            .parse_tier(),
+            Err(CoreError::ConfigInvalidScope)
+        ));
         assert!(matches!(
             ConfigScope::try_from(ConfigScopeDto {
                 kind: "unknown".to_owned(),
                 name: "editor".to_owned(),
+                tier: None,
             }),
             Err(CoreError::ConfigInvalidScope)
         ));

@@ -13,9 +13,13 @@ import {
     isTextInputElement,
 } from "./context_menu_editor.js";
 import {
+    buildBookmarkGroupMenuItems,
+    buildBookmarkItemMenuItems,
+    buildBookmarksEmptyMenuItems,
     buildFileMenuItems,
     buildFolderMenuItems,
     buildSidebarEmptyMenuItems,
+    buildTagNodeMenuItems,
     buildVaultFileMenuItems,
 } from "./context_menu_tree.js";
 
@@ -33,6 +37,34 @@ import {
  */
 export function resolveContextMenuItems(targetNode, context) {
     const startNode = /** @type {Node | null} */ (targetNode);
+    const bookmarkItemElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.dataset?.bookmarkTarget && node.dataset?.bookmarkKind)
+    );
+    if (bookmarkItemElement !== null) {
+        return buildBookmarkItemMenuItems(
+            /** @type {"entity" | "file" | "folder"} */ (bookmarkItemElement.dataset.bookmarkKind),
+            bookmarkItemElement.dataset.bookmarkTarget,
+            context
+        );
+    }
+
+    const bookmarkGroupElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.dataset?.bookmarkGroupPath)
+    );
+    if (bookmarkGroupElement !== null) {
+        return buildBookmarkGroupMenuItems(bookmarkGroupElement.dataset.bookmarkGroupPath, context);
+    }
+
+    const tagElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.dataset?.tagPath && node.dataset?.tagKey)
+    );
+    if (tagElement !== null) {
+        return buildTagNodeMenuItems(tagElement.dataset.tagKey, tagElement.dataset.tagPath, context);
+    }
+
     const fileElement = findClosestAncestor(
         startNode,
         (node) => Boolean(node.dataset?.entityId)
@@ -85,6 +117,14 @@ export function resolveContextMenuItems(targetNode, context) {
             );
         }
         return buildBlockMenuItems(blockElement.dataset.blockId, context);
+    }
+
+    const sidebarBookmarksElement = findClosestAncestor(
+        startNode,
+        (node) => node.dataset?.appBaseDrawer === "bookmarks"
+    );
+    if (sidebarBookmarksElement !== null) {
+        return buildBookmarksEmptyMenuItems(context);
     }
 
     const sidebarFilesElement = findClosestAncestor(

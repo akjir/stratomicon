@@ -25,8 +25,8 @@ use super::types::{
 use super::validation::{
     directive_to_scope, is_tier_allowed_for_directive, is_tier_allowed_for_option,
     is_valid_option_key_for_directive, is_valid_plugin_namespace, parse_config_entity_headers,
-    parse_field_to_config_value, validate_config_bounds, validate_config_scopes,
-    validate_core_option_value, CONFIG_SPEC_VERSION,
+    parse_field_to_config_value, scope_to_directive, validate_config_bounds,
+    validate_config_scopes, validate_core_option_value, CONFIG_SPEC_VERSION,
 };
 
 /// Validated in-memory `STRAT-CONFIG 0.8.0` file backed directly by a lossless `NOM Base 1.0.0` [`FileNode`].
@@ -226,7 +226,24 @@ impl StoredConfigFile {
         Ok(rendered)
     }
 
-    /// Resolves this file overlaid onto built-in Core defaults into a flat [`ConfigDocument`].
+    /// Projects the options stored directly inside this tier file for `scope` without merging defaults.
+    #[must_use]
+    pub(crate) fn read_scope_options(&self, scope: &ConfigScope) -> BTreeMap<String, ConfigValue> {
+        let Ok(directive) = scope_to_directive(scope) else {
+            return BTreeMap::new();
+        };
+        if !is_tier_allowed_for_directive(self.tier, &directive) {
+            return BTreeMap::new();
+        }
+        let blocks = self.blocks_for_directive(&directive);
+        if blocks.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut isolated = ConfigDocument::empty();
+        apply_folded_blocks_to_document(&mut isolated, self.tier, scope, &directive, &blocks);
+        isolated.get_section(scope)
+    }
+
     #[must_use]
     pub(crate) fn to_effective_document(&self) -> ConfigDocument {
         let mut document = ConfigDocument::with_defaults();

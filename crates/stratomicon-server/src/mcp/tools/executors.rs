@@ -448,6 +448,7 @@ pub(super) fn execute_list_entities(
         "cursor",
         "directive",
         "entityFieldName",
+        "entityFieldPrefix",
         "entityFieldValue",
         "limit",
         "offset",

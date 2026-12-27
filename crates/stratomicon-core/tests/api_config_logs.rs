@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist, EventReplay,
-    LogLevel, LogSubsystem, PluginError, PluginLogBatchEntry, PluginStatus, RuntimeMode,
+    ConfigScope, ConfigTier, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist,
+    EventReplay, LogLevel, LogSubsystem, PluginError, PluginLogBatchEntry, PluginStatus,
+    RuntimeMode,
 };
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -1590,5 +1591,184 @@ fn get_config_option_accepts_registered_base62_vault_id_in_vaults_scope() {
         .get_config_option(&legacy_scope, "pdf")
         .expect("legacy file_handling scope must normalize cleanly");
     assert_eq!(pdf_option, Some(ConfigValue::String("external".to_owned())));
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn plugin_config_vault_local_tier_isolates_per_vault_survives_workspace_reset_and_enforces_tier_policy(
+) {
+    let workspace = common::unique_temp_vault("plugin-config-vault-local");
+    let config_path = workspace.join("config.nom");
+    let vault_a = workspace.join("vault-a");
+    let vault_b = workspace.join("vault-b");
+    fs::create_dir_all(&vault_a).expect("create vault-a");
+    fs::create_dir_all(&vault_b).expect("create vault-b");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("configure device config");
+    let _ = core
+        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .expect("load core plugins");
+
+    let app_docs_scope = ConfigScope::plugin("app-docs").expect("app-docs scope");
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+
+    // 1. Writing to vault_local while no vault is open must fail with VaultNotOpen.
+    assert!(
+        matches!(
+            core.plugin_set_config_option_in_tier(
+                "app-docs",
+                &app_docs_scope,
+                Some(ConfigTier::VaultLocal),
+                "bookmarks",
+                ConfigValue::String("{\"v\":1}".to_owned()),
+            ),
+            Err(CoreError::VaultNotOpen)
+        ),
+        "vault_local plugin write without an open vault must fail with VaultNotOpen"
+    );
+
+    // 2. Writing to vault_shared must be rejected with ConfigScopeForbidden.
+    let _ = core
+        .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
+        .expect("open vault-a");
+    let vault_a_id = core.list_vaults().active_vault_id.expect("vault-a id");
+    assert!(
+        matches!(
+            core.plugin_set_config_option_in_tier(
+                "app-docs",
+                &app_docs_scope,
+                Some(ConfigTier::VaultShared),
+                "bookmarks",
+                ConfigValue::String("{\"v\":1}".to_owned()),
+            ),
+            Err(CoreError::ConfigScopeForbidden)
+        ),
+        "vault_shared write must be rejected until vault_shared write contract is enabled"
+    );
+
+    // 3. Writing a device_only Core module (logging) to vault_local must fail with ConfigScopeForbidden.
+    assert!(
+        matches!(
+            core.plugin_set_config_option_in_tier(
+                "app-log",
+                &logging_scope,
+                Some(ConfigTier::VaultLocal),
+                "enabled",
+                ConfigValue::Bool(true),
+            ),
+            Err(CoreError::ConfigScopeForbidden)
+        ),
+        "device_only logging module must not be writable in vault_local"
+    );
+
+    // 4. Write a plugin option strictly into Vault A's vault_local config.nom and verify disk isolation.
+    let payload_a =
+        ConfigValue::String("{\"v\":1,\"groups\":[\"Work/Q4\"],\"items\":[]}".to_owned());
+    let updated_a = core
+        .plugin_set_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::VaultLocal),
+            "bookmarks",
+            payload_a.clone(),
+        )
+        .expect("write app-docs bookmarks into vault-a vault_local");
+    assert_eq!(updated_a.get("bookmarks"), Some(&payload_a));
+    assert_eq!(
+        core.plugin_get_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::VaultLocal),
+            "bookmarks",
+        )
+        .expect("read vault-a vault_local bookmarks"),
+        Some(payload_a.clone())
+    );
+    assert_eq!(
+        core.plugin_get_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::Device),
+            "bookmarks",
+        )
+        .expect("device tier must stay untouched"),
+        None
+    );
+    let vault_a_local_config = workspace
+        .join("vaults")
+        .join(&vault_a_id)
+        .join("config.nom");
+    assert!(
+        vault_a_local_config.is_file(),
+        "vault-a vault_local config.nom must exist on disk"
+    );
+
+    // 5. Resetting workspace state must preserve vault_local plugin config.
+    let _ = core
+        .clear_workspace_state()
+        .expect("clear workspace_state.json");
+    assert_eq!(
+        core.plugin_get_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::VaultLocal),
+            "bookmarks",
+        )
+        .expect("read bookmarks after workspace reset"),
+        Some(payload_a.clone())
+    );
+
+    // 6. Switching to Vault B must isolate Vault A's vault_local config completely.
+    let _ = core
+        .open_vault(vault_b.to_str().expect("utf8 vault-b"), false)
+        .expect("open vault-b");
+    assert_eq!(
+        core.plugin_get_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::VaultLocal),
+            "bookmarks",
+        )
+        .expect("vault-b must have no bookmarks"),
+        None
+    );
+
+    // 7. Reopening Vault A reloads bookmarks from disk and supports vault_local removal.
+    let _ = core
+        .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
+        .expect("reopen vault-a");
+    assert_eq!(
+        core.plugin_get_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::VaultLocal),
+            "bookmarks",
+        )
+        .expect("reload vault-a bookmarks from disk"),
+        Some(payload_a)
+    );
+    let after_remove = core
+        .plugin_remove_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::VaultLocal),
+            "bookmarks",
+        )
+        .expect("remove vault-a bookmarks");
+    assert!(!after_remove.contains_key("bookmarks"));
+    assert_eq!(
+        core.plugin_get_config_option_in_tier(
+            "app-docs",
+            &app_docs_scope,
+            Some(ConfigTier::VaultLocal),
+            "bookmarks",
+        )
+        .expect("confirm bookmarks removed"),
+        None
+    );
+
     let _ = fs::remove_dir_all(&workspace);
 }

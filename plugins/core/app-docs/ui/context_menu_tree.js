@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context menu builders for file explorer rows, non-`.nom` vault files, folders, and empty drawer space.
+ * Context menu builders for file explorer rows, non-`.nom` vault files, folders, bookmarks, tags,
+ * and empty drawer space.
  */
 
+import { collectBookmarkGroupPaths, findBookmarkItem } from "./bookmarks_model.js";
 import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
 
 /**
@@ -23,6 +25,7 @@ export function buildFileMenuItems(entityId, context) {
     const summary = state.entityLookup.get(entityId) ?? null;
     const relativePath = summary?.relativePath ?? null;
     const folderPath = relativePath ? parentFolderPath(relativePath) : "";
+    const isBookmarked = findBookmarkItem(state.bookmarks, "entity", entityId) !== null;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         { label: "Open", onSelect: () => actions.openEntity(entityId, paneId) },
@@ -34,6 +37,27 @@ export function buildFileMenuItems(entityId, context) {
             label: "Open to the right",
             onSelect: () => actions.openEntityInNewWindow(entityId, "right", paneId),
         },
+        { type: "separator" },
+        {
+            label: isBookmarked ? "Edit bookmark..." : "Add to bookmarks...",
+            onSelect: () =>
+                actions.bookmarkTarget?.(
+                    {
+                        defaultTitle: summary?.titlePlain || relativePath || entityId,
+                        kind: "entity",
+                        target: entityId,
+                    },
+                    paneId
+                ),
+        },
+    ];
+    if (isBookmarked) {
+        items.push({
+            label: "Remove from bookmarks",
+            onSelect: () => actions.removeBookmark?.("entity", entityId),
+        });
+    }
+    items.push(
         { type: "separator" },
         {
             disabled: relativePath === null,
@@ -53,8 +77,8 @@ export function buildFileMenuItems(entityId, context) {
                 }
             },
         },
-        { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${entityId}]]`) },
-    ];
+        { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${entityId}]]`) }
+    );
     if (canRevealInExplorer && relativePath !== null) {
         items.push({
             label: "Reveal in system explorer",
@@ -84,7 +108,13 @@ export function buildFileMenuItems(entityId, context) {
 export function buildFolderMenuItems(folderPath, context) {
     const { actions, paneId, state } = context;
     const isCollapsed = state.collapsedFolders.has(folderPath);
-    return [
+    const allFolderPaths = collectFolderPaths(state.fileTree);
+    const allCollapsed =
+        allFolderPaths.length > 0 &&
+        allFolderPaths.every((path) => state.collapsedFolders.has(path));
+    const isBookmarked = findBookmarkItem(state.bookmarks, "folder", folderPath) !== null;
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
         { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath, paneId) },
         {
             label: "New plain text file",
@@ -96,6 +126,23 @@ export function buildFolderMenuItems(folderPath, context) {
         },
         { label: "New subfolder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) },
         { type: "separator" },
+        {
+            label: isBookmarked ? "Edit folder bookmark..." : "Add folder to bookmarks...",
+            onSelect: () =>
+                actions.bookmarkTarget?.(
+                    { defaultTitle: folderPath, kind: "folder", target: folderPath },
+                    paneId
+                ),
+        },
+    ];
+    if (isBookmarked) {
+        items.push({
+            label: "Remove from bookmarks",
+            onSelect: () => actions.removeBookmark?.("folder", folderPath),
+        });
+    }
+    items.push(
+        { type: "separator" },
         { label: "Rename", onSelect: () => actions.startInlineFolderRename(folderPath, paneId) },
         { label: "Move folder...", onSelect: () => actions.moveFolder?.(folderPath, paneId) },
         { type: "separator" },
@@ -103,13 +150,19 @@ export function buildFolderMenuItems(folderPath, context) {
             label: isCollapsed ? "Expand folder" : "Collapse folder",
             onSelect: () => actions.toggleFolder(folderPath),
         },
+        {
+            disabled: allFolderPaths.length === 0,
+            label: allCollapsed ? "Expand all folders" : "Collapse all folders",
+            onSelect: () => actions.toggleCollapseAllFolders(),
+        },
         { type: "separator" },
         {
             danger: true,
             label: "Delete folder",
             onSelect: () => actions.deleteFolder?.(folderPath, paneId),
-        },
-    ];
+        }
+    );
+    return items;
 }
 
 /**
@@ -140,7 +193,6 @@ export function buildSidebarEmptyMenuItems(context) {
             label: allCollapsed ? "Expand all folders" : "Collapse all folders",
             onSelect: () => actions.toggleCollapseAllFolders(),
         },
-        { label: "Rebuild SQLite index", onSelect: () => actions.rebuildIndex() },
     ];
 }
 
@@ -151,8 +203,9 @@ export function buildSidebarEmptyMenuItems(context) {
  * @returns {Array<ContextMenuItem>}
  */
 export function buildVaultFileMenuItems(relativePath, context) {
-    const { actions, canRevealInExplorer, paneId } = context;
+    const { actions, canRevealInExplorer, paneId, state } = context;
     const folderPath = parentFolderPath(relativePath);
+    const isBookmarked = findBookmarkItem(state.bookmarks, "file", relativePath) !== null;
     /** @type {Array<ContextMenuItem>} */
     const items = [
         { label: "Open", onSelect: () => actions.openVaultFile(relativePath, paneId) },
@@ -166,14 +219,31 @@ export function buildVaultFileMenuItems(relativePath, context) {
         },
         { type: "separator" },
         {
+            label: isBookmarked ? "Edit bookmark..." : "Add to bookmarks...",
+            onSelect: () =>
+                actions.bookmarkTarget?.(
+                    { defaultTitle: relativePath, kind: "file", target: relativePath },
+                    paneId
+                ),
+        },
+    ];
+    if (isBookmarked) {
+        items.push({
+            label: "Remove from bookmarks",
+            onSelect: () => actions.removeBookmark?.("file", relativePath),
+        });
+    }
+    items.push(
+        { type: "separator" },
+        {
             label: "Rename",
             onSelect: () => actions.startInlineFileRename(relativePath, paneId),
         },
         {
             label: "Duplicate",
             onSelect: () => actions.duplicateVaultFile?.(relativePath, paneId),
-        },
-    ];
+        }
+    );
     if (canRevealInExplorer) {
         items.push({
             label: "Reveal in system explorer",
@@ -196,4 +266,148 @@ export function buildVaultFileMenuItems(relativePath, context) {
         }
     );
     return items;
+}
+
+/**
+ * Builds context menu items for a bookmark group row in the Left drawer Bookmarks tree.
+ * @param {string} groupPath Normalized bookmark group path.
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildBookmarkGroupMenuItems(groupPath, context) {
+    const { actions, paneId, state } = context;
+    const isCollapsed = state.collapsedBookmarkGroups.has(groupPath);
+    const allGroups = collectBookmarkGroupPaths(state.bookmarks);
+    const allCollapsed =
+        allGroups.length > 0 &&
+        allGroups.every((path) => state.collapsedBookmarkGroups.has(path));
+    return [
+        {
+            label: "New subgroup...",
+            onSelect: () => actions.createBookmarkGroup?.(groupPath, paneId),
+        },
+        {
+            label: "Rename group...",
+            onSelect: () => actions.renameBookmarkGroup?.(groupPath, paneId),
+        },
+        { type: "separator" },
+        {
+            label: isCollapsed ? "Expand group" : "Collapse group",
+            onSelect: () => actions.toggleBookmarkGroup?.(groupPath),
+        },
+        {
+            disabled: allGroups.length === 0,
+            label: allCollapsed ? "Expand all groups" : "Collapse all groups",
+            onSelect: () => actions.toggleCollapseAllBookmarkGroups?.(),
+        },
+        { type: "separator" },
+        {
+            danger: true,
+            label: "Delete group...",
+            onSelect: () => actions.deleteBookmarkGroup?.(groupPath, paneId),
+        },
+    ];
+}
+
+/**
+ * Builds context menu items for one bookmark leaf row in the Left drawer Bookmarks tree.
+ * @param {"entity" | "file" | "folder"} kind Target kind.
+ * @param {string} target Normalized target entity ID or relative path.
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildBookmarkItemMenuItems(kind, target, context) {
+    const { actions, paneId } = context;
+    /** @type {Array<ContextMenuItem>} */
+    const items = [];
+    if (kind === "folder") {
+        items.push({
+            label: "Reveal in Files",
+            onSelect: () => actions.revealFolderInFiles?.(target, paneId),
+        });
+    } else {
+        items.push(
+            {
+                label: "Open",
+                onSelect: () => actions.openBookmarkTarget?.({ kind, target }, false, paneId),
+            },
+            {
+                label: "Open in new window",
+                onSelect: () => actions.openBookmarkTarget?.({ kind, target }, true, paneId),
+            }
+        );
+    }
+    items.push(
+        { type: "separator" },
+        {
+            label: "Edit bookmark...",
+            onSelect: () => actions.bookmarkTarget?.({ kind, target }, paneId),
+        },
+        {
+            danger: true,
+            label: "Remove from bookmarks",
+            onSelect: () => actions.removeBookmark?.(kind, target),
+        }
+    );
+    return items;
+}
+
+/**
+ * Builds context menu items for empty space in the Left drawer Bookmarks pane.
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildBookmarksEmptyMenuItems(context) {
+    const { actions, paneId, state } = context;
+    const allGroups = collectBookmarkGroupPaths(state.bookmarks);
+    const allCollapsed =
+        allGroups.length > 0 &&
+        allGroups.every((path) => state.collapsedBookmarkGroups.has(path));
+    return [
+        {
+            label: "Bookmark active file...",
+            onSelect: () => actions.bookmarkActiveView?.(paneId),
+        },
+        {
+            label: "New bookmark group...",
+            onSelect: () => actions.createBookmarkGroup?.("", paneId),
+        },
+        { type: "separator" },
+        {
+            disabled: allGroups.length === 0,
+            label: allCollapsed ? "Expand all groups" : "Collapse all groups",
+            onSelect: () => actions.toggleCollapseAllBookmarkGroups?.(),
+        },
+    ];
+}
+
+/**
+ * Builds context menu items for a hierarchical tag row in the Left drawer Tags tree.
+ * @param {string} tagKey Lowercase canonical tag key.
+ * @param {string} tagPath Display tag path (without leading `#`).
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildTagNodeMenuItems(tagKey, tagPath, context) {
+    const { actions, paneId, state } = context;
+    const isCollapsed = state.collapsedTagKeys.has(tagKey);
+    return [
+        {
+            label: "Filter in Search",
+            onSelect: () => actions.filterTagInSearch?.(tagPath, paneId),
+        },
+        {
+            label: "Copy tag",
+            onSelect: () => actions.copyText(`#${tagPath}`, "tag"),
+        },
+        { type: "separator" },
+        {
+            label: isCollapsed ? "Expand tag" : "Collapse tag",
+            onSelect: () => actions.toggleTagNode?.(tagKey),
+        },
+        {
+            label: "Expand or collapse all tags",
+            onSelect: () => actions.toggleCollapseAllTags?.(),
+        },
+    ];
 }

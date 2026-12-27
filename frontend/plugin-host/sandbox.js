@@ -868,6 +868,14 @@ function isPluginAuthorizedForConfigScope(plugin, scope) {
     if (typeof scope !== "object") {
         return false;
     }
+    if (
+        scope.tier !== undefined &&
+        scope.tier !== null &&
+        scope.tier !== "device" &&
+        scope.tier !== "vault_local"
+    ) {
+        return false;
+    }
     const pluginId = String(plugin?.id ?? "");
     if (scope.kind === "plugin" && scope.name === pluginId) {
         return true;

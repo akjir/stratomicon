@@ -578,6 +578,10 @@ export async function moveFolderToFolder(
             moved.oldRelativePath,
             moved.newRelativePath
         );
+        controllers.bookmarksTags?.handleFolderRenamed?.(
+            moved.oldRelativePath,
+            moved.newRelativePath
+        );
         commitCatalogDeltaUi(
             runtime,
             controllers,
@@ -723,6 +727,12 @@ export async function moveVaultFileToPath(
                           sizeBytes: moved.sizeBytes,
                       }
                   );
+        if (!moved.isNom || !moved.entity) {
+            controllers.bookmarksTags?.handleFileMoved?.(
+                moved.oldRelativePath,
+                moved.newRelativePath
+            );
+        }
         commitCatalogDeltaUi(runtime, controllers, moveDelta);
         rerenderVisiblePanesAfterMove(runtime, controllers, affectedPaneIds);
         const verb = options.actionVerb || "Moved";
@@ -794,6 +804,10 @@ export async function renameVaultFolder(
         uncollapseAncestorFolders(state.collapsedFolders, renamed.newRelativePath);
         const affectedPaneIds = syncWorkspaceAfterFolderRename(
             runtime,
+            renamed.oldRelativePath,
+            renamed.newRelativePath
+        );
+        controllers.bookmarksTags?.handleFolderRenamed?.(
             renamed.oldRelativePath,
             renamed.newRelativePath
         );

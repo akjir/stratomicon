@@ -409,6 +409,7 @@ mod tests {
             let scope = ConfigScopeDto {
                 kind: padded_kind.to_owned(),
                 name: "app".to_owned(),
+                tier: None,
             };
             assert!(
                 is_window_frame_config_target(&scope, "window_frame"),
@@ -419,6 +420,7 @@ mod tests {
             &ConfigScopeDto {
                 kind: " plugin ".to_owned(),
                 name: "app".to_owned(),
+                tier: None,
             },
             "window_frame"
         ));
@@ -426,6 +428,7 @@ mod tests {
         let padded_scope = ConfigScopeDto {
             kind: " module ".to_owned(),
             name: "app".to_owned(),
+            tier: None,
         };
         let snapshot = state
             .core()
@@ -456,6 +459,7 @@ mod tests {
                 ConfigScopeDto {
                     kind: "section".to_owned(),
                     name: "app".to_owned(),
+                    tier: None,
                 },
                 "window_frame",
                 &JsonValue::String("custom".into()),

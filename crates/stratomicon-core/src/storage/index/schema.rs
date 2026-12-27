@@ -282,8 +282,11 @@ pub struct EntityFilter {
     pub cursor: Option<String>,
     /// Optional exact root `<entity_directive>` filter.
     pub directive: Option<String>,
-    /// Optional direct Entity field name filter (optionally paired with `entity_field_value`).
+    /// Optional direct Entity field name filter (optionally paired with `entity_field_prefix` or `entity_field_value`).
     pub entity_field_name: Option<String>,
+    /// Optional hierarchical slash-delimited prefix filter paired with `entity_field_name`,
+    /// matching exact `<prefix>` or descendant `<prefix>/...` case-insensitively.
+    pub entity_field_prefix: Option<String>,
     /// Optional direct Entity field plain-text value filter paired with `entity_field_name`.
     pub entity_field_value: Option<String>,
     /// Maximum number of entities to return (capped at [`MAX_SEARCH_RESULTS`]).

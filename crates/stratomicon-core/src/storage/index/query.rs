@@ -205,18 +205,10 @@ pub(super) fn query_directive_counts(
 /// [`MAX_SEARCH_QUERY_BYTES`].
 pub(super) fn validate_entity_filter(filter: &EntityFilter) -> Result<(), CoreError> {
     if let Some(raw_search) = filter.search_query.as_deref() {
-        if raw_search.len() > MAX_SEARCH_QUERY_BYTES {
-            return Err(CoreError::InvalidQuery {
-                detail: format!(
-                    "Search query exceeds maximum allowed byte length ({MAX_SEARCH_QUERY_BYTES})."
-                ),
-            });
-        }
-        if raw_search.as_bytes().contains(&0) {
-            return Err(CoreError::InvalidQuery {
-                detail: "Search query must not contain NUL bytes.".to_owned(),
-            });
-        }
+        validate_filter_text_bound("Search query", raw_search)?;
+    }
+    if let Some(raw_prefix) = filter.entity_field_prefix.as_deref() {
+        validate_filter_text_bound("Entity field prefix", raw_prefix)?;
     }
     Ok(())
 }
@@ -288,7 +280,7 @@ fn append_entity_field_row(
     });
 }
 
-/// Appends optional `entity_field_name` / `entity_field_value` predicates to `query`.
+/// Appends optional `entity_field_name` / `entity_field_prefix` / `entity_field_value` predicates to `query`.
 fn append_entity_field_filter(
     filter: &EntityFilter,
     query: &mut String,
@@ -315,7 +307,49 @@ fn append_entity_field_filter(
         query.push_str(" AND ef.value_plain = ? COLLATE NOCASE");
         parameters.push(SqlValue::Text(field_value.to_owned()));
     }
+    if let Some(prefix) = filter
+        .entity_field_prefix
+        .as_deref()
+        .map(|raw| raw.trim().trim_matches('/'))
+        .filter(|value| !value.is_empty())
+    {
+        if prefix.is_ascii() {
+            let (lower, upper) = folder_prefix_bounds(prefix);
+            query.push_str(
+                " AND (ef.value_plain = ? COLLATE NOCASE OR (ef.value_plain >= ? COLLATE NOCASE AND ef.value_plain < ? COLLATE NOCASE))",
+            );
+            parameters.push(SqlValue::Text(prefix.to_owned()));
+            parameters.push(SqlValue::Text(lower));
+            parameters.push(SqlValue::Text(upper));
+        } else {
+            let lowered = prefix.to_lowercase();
+            let (lower, upper) = folder_prefix_bounds(&lowered);
+            query.push_str(
+                " AND (unicode_lower(ef.value_plain) = ? OR (unicode_lower(ef.value_plain) >= ? AND unicode_lower(ef.value_plain) < ?))",
+            );
+            parameters.push(SqlValue::Text(lowered));
+            parameters.push(SqlValue::Text(lower));
+            parameters.push(SqlValue::Text(upper));
+        }
+    }
     query.push(')');
+}
+
+/// Validates byte-length and NUL-byte bounds on a caller-supplied text filter operand.
+fn validate_filter_text_bound(label: &str, value: &str) -> Result<(), CoreError> {
+    if value.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(CoreError::InvalidQuery {
+            detail: format!(
+                "{label} exceeds maximum allowed byte length ({MAX_SEARCH_QUERY_BYTES})."
+            ),
+        });
+    }
+    if value.as_bytes().contains(&0) {
+        return Err(CoreError::InvalidQuery {
+            detail: format!("{label} must not contain NUL bytes."),
+        });
+    }
+    Ok(())
 }
 
 /// Appends optional case-insensitive full-text search predicate using `FTS5` trigram indexing for

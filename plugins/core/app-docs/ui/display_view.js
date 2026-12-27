@@ -174,6 +174,7 @@ export function renderDisplayWorkspace(
         onQuickRemoveTag: callbacks.onQuickRemoveTag,
         onRegisterFocusTarget: registerFocusTarget,
         onRerender: callbacks.onRerender,
+        onSelectTag: callbacks.onSelectTag,
         onStartInlineAliases: callbacks.onStartInlineAliases,
         onStartInlineTags: callbacks.onStartInlineTags,
         readOnly,

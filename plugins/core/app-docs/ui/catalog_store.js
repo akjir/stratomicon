@@ -913,10 +913,12 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
             }
         }
         controllers.explorer?.renderFileTree?.();
+        controllers.bookmarksTags?.renderBookmarksDrawers?.();
         if (!options?.skipShellMetaSync) {
             controllers.navigation?.syncWindowShellMeta?.();
         }
     }
+    controllers.bookmarksTags?.renderTagsDrawers?.();
     if (state.quickSwitcherOpen) {
         controllers.explorer?.updateQuickSwitcherList?.();
     }

@@ -462,6 +462,7 @@ mod tests {
         let scope = ConfigScopeDto {
             kind: "module".to_owned(),
             name: "logging".to_owned(),
+            tier: None,
         };
         bridge
             .set_config_option(scope.clone(), "enabled", &json!(true))

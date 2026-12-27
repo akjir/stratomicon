@@ -83,6 +83,7 @@ interface EntityFilter {
     cursor?: string | null;
     directive?: string | null;
     entityFieldName?: string | null;
+    entityFieldPrefix?: string | null;
     entityFieldValue?: string | null;
     limit?: number | null;
     offset?: number | null;

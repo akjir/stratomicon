@@ -26,8 +26,8 @@ use super::types::{
     StoredVaultRecord, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES,
 };
 use super::validation::{
-    is_valid_option_key_for_directive, scope_to_directive, validate_config_bounds,
-    validate_config_scopes,
+    ensure_tier_allows_option, is_valid_option_key_for_directive, scope_to_directive,
+    validate_config_bounds, validate_config_scopes,
 };
 
 /// Lock-free atomic snapshot of `server.mcp_enabled` shared with transport bridges so MCP
@@ -254,6 +254,21 @@ impl ConfigStore {
         &self.document
     }
 
+    /// Reads options stored directly inside `tier` for `scope` without merging other tiers or defaults.
+    #[must_use]
+    pub(crate) fn get_section_in_tier(
+        &self,
+        scope: &ConfigScope,
+        tier: ConfigTier,
+    ) -> BTreeMap<String, ConfigValue> {
+        let source = match tier {
+            ConfigTier::Device => Some(&self.stored),
+            ConfigTier::VaultLocal => self.vault_local_stored.as_ref(),
+            ConfigTier::VaultShared => self.vault_shared_stored.as_ref(),
+        };
+        source.map_or_else(BTreeMap::new, |stored| stored.read_scope_options(scope))
+    }
+
     /// Returns a cloned lock-free [`McpEnabledGate`] tracking the active `server.mcp_enabled` toggle.
     #[must_use]
     pub(crate) fn mcp_enabled_gate(&self) -> McpEnabledGate {
@@ -303,6 +318,7 @@ impl ConfigStore {
             return Err(CoreError::VaultNotOpen);
         }
         let directive = scope_to_directive(scope)?;
+        ensure_tier_allows_option(ConfigTier::VaultLocal, &directive, key)?;
         if !is_valid_option_key_for_directive(&directive, key) {
             return Err(CoreError::ConfigInvalidKey);
         }
@@ -317,7 +333,7 @@ impl ConfigStore {
         Ok(self.snapshot())
     }
 
-    /// Sets one `local_only` option inside the active vault's `vault_local` `config.nom` atomically.
+    /// Sets one `local_only` or portable option inside the active vault's `vault_local` `config.nom` atomically.
     ///
     /// # Errors
     ///
@@ -329,6 +345,23 @@ impl ConfigStore {
         key: &str,
         value: ConfigValue,
     ) -> Result<ConfigSnapshot, CoreError> {
+        self.set_vault_local_option_with_quota(scope, key, value, false)
+    }
+
+    /// Sets one option inside the active vault's `vault_local` `config.nom` atomically with optional
+    /// External plugin byte quota enforcement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] when tier policy,
+    /// quota, validation, or disk persistence fails.
+    pub(crate) fn set_vault_local_option_with_quota(
+        &mut self,
+        scope: &ConfigScope,
+        key: &str,
+        value: ConfigValue,
+        enforce_external_quota: bool,
+    ) -> Result<ConfigSnapshot, CoreError> {
         let Some(vault_id) = self.vault_local_id.as_deref() else {
             return Err(CoreError::VaultNotOpen);
         };
@@ -337,7 +370,7 @@ impl ConfigStore {
             Some(existing) => existing,
             None => StoredConfigFile::new_minimal_for_vault_local(vault_id, now)?,
         };
-        candidate.set_option(scope, key, value, false, now)?;
+        candidate.set_option(scope, key, value, enforce_external_quota, now)?;
         self.commit_vault_local(candidate)?;
         Ok(self.snapshot())
     }

@@ -911,6 +911,7 @@ mod tests {
                 scope: ConfigScopeDto {
                     kind: "module".to_owned(),
                     name: "app".to_owned(),
+                    tier: None,
                 },
             }
         ));
@@ -920,6 +921,7 @@ mod tests {
                 scope: ConfigScopeDto {
                     kind: "section".to_owned(),
                     name: "app".to_owned(),
+                    tier: None,
                 },
             }
         ));
@@ -929,6 +931,7 @@ mod tests {
                 scope: ConfigScopeDto {
                     kind: "module".to_owned(),
                     name: "global".to_owned(),
+                    tier: None,
                 },
             }
         ));
@@ -943,6 +946,7 @@ mod tests {
                 scope: ConfigScopeDto {
                     kind: "module".to_owned(),
                     name: "server".to_owned(),
+                    tier: None,
                 },
             }
         ));
@@ -952,6 +956,7 @@ mod tests {
                 scope: ConfigScopeDto {
                     kind: "plugin".to_owned(),
                     name: "app".to_owned(),
+                    tier: None,
                 },
             }
         ));

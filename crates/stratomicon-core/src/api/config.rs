@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::api::CoreApi;
-use crate::config::{ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue, McpEnabledGate};
+use crate::config::{
+    ConfigDocument, ConfigScope, ConfigSnapshot, ConfigTier, ConfigValue, McpEnabledGate,
+};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::services::EventLogSink;
@@ -99,8 +101,24 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreError> {
+        self.plugin_get_config_option_in_tier(plugin_id, scope, None, key)
+    }
+
+    /// Reads one configuration option on behalf of `plugin_id`, optionally isolated to one `tier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, lacks `config:read`, targets a forbidden
+    /// scope, or inputs are invalid.
+    pub fn plugin_get_config_option_in_tier(
+        &self,
+        plugin_id: &str,
+        scope: &ConfigScope,
+        tier: Option<ConfigTier>,
+        key: &str,
+    ) -> Result<Option<ConfigValue>, CoreError> {
         self.config
-            .plugin_get_option(self.plugins.registry(), plugin_id, scope, key)
+            .plugin_get_option_in_tier(self.plugins.registry(), plugin_id, scope, tier, key)
     }
 
     /// Reads all options in `scope` on behalf of `plugin_id` after enforcing `config:read`
@@ -115,8 +133,23 @@ impl CoreApi {
         plugin_id: &str,
         scope: &ConfigScope,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
+        self.plugin_get_config_section_in_tier(plugin_id, scope, None)
+    }
+
+    /// Reads all options in `scope` on behalf of `plugin_id`, optionally isolated to one `tier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, lacks `config:read`, targets a forbidden
+    /// scope, or `scope` is invalid.
+    pub fn plugin_get_config_section_in_tier(
+        &self,
+        plugin_id: &str,
+        scope: &ConfigScope,
+        tier: Option<ConfigTier>,
+    ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         self.config
-            .plugin_get_section(self.plugins.registry(), plugin_id, scope)
+            .plugin_get_section_in_tier(self.plugins.registry(), plugin_id, scope, tier)
     }
 
     /// Removes one option inside `plugin_id`'s writable config scope after enforcing `config:write`.
@@ -134,11 +167,28 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
+        self.plugin_remove_config_option_in_tier(plugin_id, scope, None, key)
+    }
+
+    /// Removes one option inside `plugin_id`'s writable config scope targeting an explicit `tier`
+    /// (for example `Some(ConfigTier::VaultLocal)` for per-vault plugin data).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when permission, scope, tier policy, or disk persistence fails.
+    pub fn plugin_remove_config_option_in_tier(
+        &mut self,
+        plugin_id: &str,
+        scope: &ConfigScope,
+        tier: Option<ConfigTier>,
+        key: &str,
+    ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
-        let section = self.config.plugin_remove_option_quiet(
+        let section = self.config.plugin_remove_option_quiet_in_tier(
             self.plugins.registry(),
             plugin_id,
             scope,
+            tier,
             key,
         )?;
         self.apply_post_config_mutation_effects(
@@ -165,11 +215,29 @@ impl CoreApi {
         key: &str,
         value: ConfigValue,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
+        self.plugin_set_config_option_in_tier(plugin_id, scope, None, key, value)
+    }
+
+    /// Sets one option inside `plugin_id`'s writable config scope targeting an explicit `tier`
+    /// (for example `Some(ConfigTier::VaultLocal)` for per-vault plugin data).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when permission, scope, tier policy, quota, bounds, or persistence fails.
+    pub fn plugin_set_config_option_in_tier(
+        &mut self,
+        plugin_id: &str,
+        scope: &ConfigScope,
+        tier: Option<ConfigTier>,
+        key: &str,
+        value: ConfigValue,
+    ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
-        let section = self.config.plugin_set_option_quiet(
+        let section = self.config.plugin_set_option_quiet_in_tier(
             self.plugins.registry(),
             plugin_id,
             scope,
+            tier,
             key,
             value,
         )?;

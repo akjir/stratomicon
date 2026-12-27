@@ -169,6 +169,9 @@ pub struct EntityFilterDto {
     /// Optional direct Entity field name filter.
     #[serde(default)]
     pub entity_field_name: Option<String>,
+    /// Optional hierarchical slash-delimited prefix filter paired with `entity_field_name`.
+    #[serde(default)]
+    pub entity_field_prefix: Option<String>,
     /// Optional direct Entity field plain-text value filter paired with `entity_field_name`.
     #[serde(default)]
     pub entity_field_value: Option<String>,
@@ -192,6 +195,7 @@ impl From<EntityFilterDto> for EntityFilter {
             cursor: dto.cursor,
             directive: dto.directive,
             entity_field_name: dto.entity_field_name,
+            entity_field_prefix: dto.entity_field_prefix,
             entity_field_value: dto.entity_field_value,
             limit: dto.limit,
             offset: dto.offset,

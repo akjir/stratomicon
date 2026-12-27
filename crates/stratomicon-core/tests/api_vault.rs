@@ -2461,3 +2461,95 @@ fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() 
         let _ = fs::remove_dir_all(&workspace);
     }
 }
+
+#[test]
+fn list_entities_supports_case_insensitive_hierarchical_entity_field_prefix_matching() {
+    let vault_dir = common::unique_temp_vault("entity-field-prefix");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let doc_root = concat!(
+        "NOM 1.0.0\n\n",
+        "document 4tAgRoOt01 2026-12-27T12:00:00Z {\n",
+        "    doc_spec 0.1.0\n",
+        "    tags \"work\"\n",
+        "}\n",
+    );
+    let doc_nested = concat!(
+        "NOM 1.0.0\n\n",
+        "document 5tAgNeSt02 2026-12-27T12:00:00Z {\n",
+        "    doc_spec 0.1.0\n",
+        "    tags \"Work/Backend/Rust\"\n",
+        "}\n",
+    );
+    let doc_sibling = concat!(
+        "NOM 1.0.0\n\n",
+        "document 6tAgSiBl03 2026-12-27T12:00:00Z {\n",
+        "    doc_spec 0.1.0\n",
+        "    tags \"workshop\" \"work-item\"\n",
+        "}\n",
+    );
+    let doc_unicode = concat!(
+        "NOM 1.0.0\n\n",
+        "document 7tAgUnIc04 2026-12-27T12:00:00Z {\n",
+        "    doc_spec 0.1.0\n",
+        "    tags \"Übung/Kapitel1\"\n",
+        "}\n",
+    );
+    fs::write(vault_dir.join("Root.nom"), doc_root).expect("write root doc");
+    fs::write(vault_dir.join("Nested.nom"), doc_nested).expect("write nested doc");
+    fs::write(vault_dir.join("Sibling.nom"), doc_sibling).expect("write sibling doc");
+    fs::write(vault_dir.join("Unicode.nom"), doc_unicode).expect("write unicode doc");
+
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let work_matches = core
+        .list_entities(&EntityFilter {
+            entity_field_name: Some("tags".to_owned()),
+            entity_field_prefix: Some("work/".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("prefix query for work");
+    let work_ids: Vec<&str> = work_matches.iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(
+        work_ids,
+        vec!["5tAgNeSt02", "4tAgRoOt01"],
+        "entity_field_prefix must match exact tag and slash-descendants without matching workshop or work-item"
+    );
+
+    let backend_matches = core
+        .list_entities(&EntityFilter {
+            entity_field_name: Some("tags".to_owned()),
+            entity_field_prefix: Some("work/backend".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("prefix query for work/backend");
+    assert_eq!(backend_matches.len(), 1);
+    assert_eq!(backend_matches[0].id, "5tAgNeSt02");
+
+    let unicode_matches = core
+        .list_entities(&EntityFilter {
+            entity_field_name: Some("tags".to_owned()),
+            entity_field_prefix: Some("übung".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("unicode case-insensitive prefix query");
+    assert_eq!(unicode_matches.len(), 1);
+    assert_eq!(unicode_matches[0].id, "7tAgUnIc04");
+
+    assert!(
+        matches!(
+            core.list_entities(&EntityFilter {
+                entity_field_name: Some("tags".to_owned()),
+                entity_field_prefix: Some("bad\0tag".to_owned()),
+                ..EntityFilter::default()
+            }),
+            Err(CoreError::InvalidQuery { .. })
+        ),
+        "NUL bytes in entity_field_prefix must be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

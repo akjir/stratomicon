@@ -61,9 +61,7 @@ export function buildFilesPaneDom(documentObject, container, createIcon, idPrefi
         explorerNewEmptyFileButton: toolbarBundle.explorerNewEmptyFileButton,
         explorerNewFolderButton: toolbarBundle.explorerNewFolderButton,
         explorerNewTemplateButton: toolbarBundle.explorerNewTemplateButton,
-        explorerRebuildIndexButton: toolbarBundle.explorerRebuildIndexButton,
         syncConflictsBanner,
-        toggleCollapseFoldersButton: toolbarBundle.toggleCollapseFoldersButton,
         toggleCreateDrawerButton: toolbarBundle.toggleCreateDrawerButton,
         treeScroll,
     };
@@ -209,7 +207,7 @@ export function buildSearchPaneDom(documentObject, container, idPrefix = "") {
     tagFilterInput.className = "text-input search-tag-filter-input";
     tagFilterInput.dataset.nomPlainInput = "true";
     tagFilterInput.type = "search";
-    tagFilterInput.setAttribute("placeholder", "Filter by tag (e.g. architecture)");
+    tagFilterInput.setAttribute("placeholder", "Filter by tag (e.g. work/rust)");
     tagFilterInput.setAttribute("aria-label", "Filter search results by tag");
 
     const filterRow = documentObject.createElement("div");
@@ -414,7 +412,7 @@ function buildCreateFolderDrawer(documentObject, elementId) {
  * @param {Document} documentObject DOM document factory.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
  * @param {(baseId: string) => string} elementId Scoped element ID builder.
- * @returns {{ explorerNewEmptyFileButton: HTMLButtonElement, explorerNewFolderButton: HTMLButtonElement, explorerNewTemplateButton: HTMLButtonElement, explorerRebuildIndexButton: HTMLButtonElement, toggleCollapseFoldersButton: HTMLButtonElement, toggleCreateDrawerButton: HTMLButtonElement, toolbar: HTMLDivElement }}
+ * @returns {{ explorerNewEmptyFileButton: HTMLButtonElement, explorerNewFolderButton: HTMLButtonElement, explorerNewTemplateButton: HTMLButtonElement, toggleCreateDrawerButton: HTMLButtonElement, toolbar: HTMLDivElement }}
  */
 function buildExplorerToolbar(documentObject, createIcon, elementId) {
     const toolbar = documentObject.createElement("div");
@@ -449,33 +447,16 @@ function buildExplorerToolbar(documentObject, createIcon, elementId) {
         id: elementId("explorer-new-template-button"),
         label: "New template",
     });
-    const toggleCollapseFoldersButton = buildIconButton(documentObject, createIcon, {
-        className: "icon-btn icon-btn-sm",
-        icon: "collapse-all",
-        id: elementId("toggle-collapse-folders-button"),
-        label: "Collapse all folders",
-    });
-    toggleCollapseFoldersButton.dataset.collapsed = "false";
-    const explorerRebuildIndexButton = buildIconButton(documentObject, createIcon, {
-        className: "icon-btn icon-btn-sm",
-        icon: "refresh",
-        id: elementId("explorer-rebuild-index-button"),
-        label: "Rebuild SQLite index",
-    });
 
     toolbar.appendChild(explorerNewEmptyFileButton);
     toolbar.appendChild(explorerNewFolderButton);
     toolbar.appendChild(toggleCreateDrawerButton);
     toolbar.appendChild(explorerNewTemplateButton);
-    toolbar.appendChild(toggleCollapseFoldersButton);
-    toolbar.appendChild(explorerRebuildIndexButton);
 
     return {
         explorerNewEmptyFileButton,
         explorerNewFolderButton,
         explorerNewTemplateButton,
-        explorerRebuildIndexButton,
-        toggleCollapseFoldersButton,
         toggleCreateDrawerButton,
         toolbar,
     };

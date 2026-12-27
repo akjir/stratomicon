@@ -6,6 +6,7 @@
  * and assembly of the `app-base` reactive synchronization controller.
  */
 
+import { createEmptyBookmarksStore } from "./bookmarks_model.js";
 import { registerCoreEventHandlers } from "./core_event_handlers.js";
 import {
     clearReactiveRefreshTimer,
@@ -91,6 +92,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     }
     const { state } = runtime;
     clearReactiveRefreshTimer(runtime);
+    controllers.bookmarksTags?.dispose?.();
     controllers.conflict?.closeActiveDialog();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
@@ -98,8 +100,11 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     for (const pane of runtime.getVisiblePanes()) {
         resetPaneRuntimeState(pane);
         pane.backlinksFilter = "";
+        pane.bookmarksFilter = "";
         pane.outgoingFilter = "";
         pane.outlineFilter = "";
+        pane.searchTagFilter = "";
+        pane.tagsFilter = "";
     }
     state.vaultGeneration += 1;
     controllers.undo?.clearAll();
@@ -115,7 +120,10 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.vaultFolders = Array.isArray(snapshot.folders) ? snapshot.folders : [];
     state.syncConflictCount = 0;
     controllers.conflict?.syncIndicators();
+    state.collapsedBookmarkGroups.clear();
     state.collapsedFolders.clear();
+    state.collapsedTagKeys.clear();
+    state.bookmarks = createEmptyBookmarksStore();
     state.entityRevisions.clear();
     state.filterDirective = "all";
     state.searchHasMore = false;
@@ -139,6 +147,10 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     controllers.explorer.rebuildLookupAndSelectors();
     void controllers.save.refreshEditorConfig();
     void controllers.save.refreshHistoryConfig?.();
+    await controllers.bookmarksTags?.loadBookmarksFromConfig?.();
+    if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        return;
+    }
 
     if (typeof runtime.stateApi?.runRestore === "function") {
         await runtime.stateApi.runRestore();
@@ -370,8 +382,17 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
 function syncFilterInputsFromState(runtime) {
     const { state } = runtime;
     for (const pane of runtime.getVisiblePanes()) {
+        if (pane.drawers.bookmarks?.filterInput) {
+            pane.drawers.bookmarks.filterInput.value = pane.bookmarksFilter ?? "";
+        }
+        if (pane.drawers.tags?.filterInput) {
+            pane.drawers.tags.filterInput.value = pane.tagsFilter ?? "";
+        }
         if (pane.drawers.search?.searchInput) {
             pane.drawers.search.searchInput.value = state.searchQuery;
+        }
+        if (pane.drawers.search?.tagFilterInput) {
+            pane.drawers.search.tagFilterInput.value = pane.searchTagFilter ?? "";
         }
         if (pane.drawers.backlinks?.filterInput) {
             pane.drawers.backlinks.filterInput.value = pane.backlinksFilter;

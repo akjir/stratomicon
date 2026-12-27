@@ -113,25 +113,6 @@ export function bindFilesPaneListeners(controllers, pane, disposers) {
         disposers
     );
     addListener(
-        filesElements.toggleCollapseFoldersButton,
-        "click",
-        () => controllers.explorer.toggleCollapseAllFolders(),
-        disposers
-    );
-    addListener(
-        filesElements.explorerRebuildIndexButton,
-        "click",
-        () => {
-            void (async () => {
-                if (!(await controllers.save.ensureActiveChangesSaved(paneId))) {
-                    return;
-                }
-                await controllers.explorer.rebuildIndex?.();
-            })();
-        },
-        disposers
-    );
-    addListener(
         filesElements.toggleCreateDrawerButton,
         "click",
         () => {
@@ -702,6 +683,12 @@ function bindViewportHeaderListeners(controllers, pane) {
         viewport.modeRawButton,
         "click",
         () => void controllers.navigation.toggleRawMode(paneId),
+        pane.disposers
+    );
+    addListener(
+        viewport.bookmarkToggleButton,
+        "click",
+        () => controllers.bookmarksTags?.openBookmarkDialogForActiveView(paneId),
         pane.disposers
     );
     addListener(

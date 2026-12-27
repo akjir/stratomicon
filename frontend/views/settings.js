@@ -26,7 +26,7 @@ import { createSettingsServerPaneController } from "./settings_server_pane.js";
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
  * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void, setUiDensity: (density: string) => void }}
  */
 export function createShellSettingsController(options) {
@@ -42,6 +42,7 @@ export function createShellSettingsController(options) {
         onModalStateChange = null,
         onNotify,
         onPluginsChanged,
+        onRebuildIndex = null,
         onReducedMotionChange,
         onReloadPlugins = null,
         onResetWorkspaceState,
@@ -279,6 +280,7 @@ export function createShellSettingsController(options) {
         documentObject,
         elements,
         isOverlayModalOpen,
+        onRebuildIndex,
         onReducedMotionChange,
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
@@ -475,6 +477,7 @@ function bindSettingsModalListeners(context) {
         documentObject,
         elements,
         isOverlayModalOpen,
+        onRebuildIndex,
         onReducedMotionChange,
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
@@ -530,6 +533,20 @@ function bindSettingsModalListeners(context) {
     });
     bindListener(elements.settingsResetWorkspaceStateButton, "click", () => {
         void onResetWorkspaceState?.();
+    });
+    bindListener(elements.settingsRebuildIndexButton, "click", () => {
+        if (!state.hasActiveVault || typeof onRebuildIndex !== "function") {
+            return;
+        }
+        const button = elements.settingsRebuildIndexButton;
+        if (button) {
+            button.disabled = true;
+        }
+        void Promise.resolve(onRebuildIndex()).finally(() => {
+            if (!state.disposed && button) {
+                button.disabled = !state.hasActiveVault;
+            }
+        });
     });
     bindListener(elements.serverToggleButton, "click", () => {
         void serverPane.handleToggleEmbeddedServer();
@@ -611,5 +628,8 @@ function syncRestoreWorkspaceStateControls(elements, state) {
     }
     if (elements.settingsResetWorkspaceStateButton) {
         elements.settingsResetWorkspaceStateButton.disabled = !state.hasActiveVault;
+    }
+    if (elements.settingsRebuildIndexButton) {
+        elements.settingsRebuildIndexButton.disabled = !state.hasActiveVault;
     }
 }

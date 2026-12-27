@@ -873,6 +873,7 @@ mod tests {
                 ConfigScopeDto {
                     kind: "module".to_owned(),
                     name: "server".to_owned(),
+                    tier: None,
                 },
                 "mcp_enabled",
                 &json!(false),

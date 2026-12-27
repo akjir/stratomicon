@@ -414,6 +414,7 @@ fn config_changed(keys: Vec<String>, scope: ConfigScope) -> CoreEventDto {
         scope: ConfigScopeDto {
             kind: kind.to_owned(),
             name,
+            tier: None,
         },
     }
 }

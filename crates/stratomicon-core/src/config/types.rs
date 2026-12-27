@@ -72,6 +72,14 @@ pub struct ConfigDocument {
 }
 
 impl ConfigDocument {
+    /// Creates an empty [`ConfigDocument`] with zero sections for isolated single-tier projection.
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            sections: BTreeMap::new(),
+        }
+    }
+
     /// Creates a [`ConfigDocument`] populated with canonical built-in defaults for
     /// `app`, `global`, `core`, `editor`, `logging`, `plugins`, `server`, and `sync`.
     #[must_use]
@@ -695,6 +703,40 @@ pub struct ConfigSnapshot {
     pub raw_nom: String,
 }
 
+/// Configuration storage tier (`STRAT-CONFIG-003`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigTier {
+    /// Device-local global configuration (`<app_local_data_dir>/config.nom`, never synced).
+    Device,
+    /// Per-vault device-local override (`<app_local_data_dir>/vaults/<vault_id>/config.nom`, never synced).
+    VaultLocal,
+    /// Sync-eligible vault configuration (`<vault>/.stratomicon/config.nom`).
+    VaultShared,
+}
+
+impl ConfigTier {
+    /// Returns the exact canonical `BareWord` token for this tier (`STRAT-CONFIG-004`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::VaultLocal => "vault_local",
+            Self::VaultShared => "vault_shared",
+        }
+    }
+
+    /// Parses a `tier` field `BareWord` token.
+    #[must_use]
+    pub fn from_token(raw: &str) -> Option<Self> {
+        match raw {
+            "device" => Some(Self::Device),
+            "vault_local" => Some(Self::VaultLocal),
+            "vault_shared" => Some(Self::VaultShared),
+            _ => None,
+        }
+    }
+}
+
 /// Typed scalar or string-list value stored inside `config.nom`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConfigValue {
@@ -730,40 +772,6 @@ impl ConfigValue {
                 }
                 Ok(())
             }
-        }
-    }
-}
-
-/// Configuration storage tier (`STRAT-CONFIG-003`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ConfigTier {
-    /// Device-local global configuration (`<app_local_data_dir>/config.nom`, never synced).
-    Device,
-    /// Per-vault device-local override (`<app_local_data_dir>/vaults/<vault_id>/config.nom`, never synced).
-    VaultLocal,
-    /// Sync-eligible vault configuration (`<vault>/.stratomicon/config.nom`).
-    VaultShared,
-}
-
-impl ConfigTier {
-    /// Returns the exact canonical `BareWord` token for this tier (`STRAT-CONFIG-004`).
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Device => "device",
-            Self::VaultLocal => "vault_local",
-            Self::VaultShared => "vault_shared",
-        }
-    }
-
-    /// Parses a `tier` field `BareWord` token.
-    #[must_use]
-    pub(crate) fn from_token(raw: &str) -> Option<Self> {
-        match raw {
-            "device" => Some(Self::Device),
-            "vault_local" => Some(Self::VaultLocal),
-            "vault_shared" => Some(Self::VaultShared),
-            _ => None,
         }
     }
 }

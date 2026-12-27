@@ -181,13 +181,17 @@
       <text x="535" y="181" class="mono">[L] [R]  [□] [⋮] [×]</text>
       <text x="688" y="181" text-anchor="end" class="mono-muted">31px</text>
 
-      <!-- Docked Left Drawer (Files / Search) -->
+      <!-- Docked Left Drawer (Files / Bookmarks / Tags / Search) -->
       <rect x="118" y="200" width="164" height="400" rx="6" class="drawer-box" />
       <text x="130" y="220" class="label-sm">Left Drawer (opt-in)</text>
-      <rect x="128" y="230" width="66" height="22" rx="4" class="slot-win" />
-      <text x="161" y="245" text-anchor="middle" class="mono">Files</text>
-      <rect x="200" y="230" width="72" height="22" rx="4" class="slot-shell" />
-      <text x="236" y="245" text-anchor="middle" class="mono-muted">Search</text>
+      <rect x="124" y="230" width="38" height="22" rx="4" class="slot-win" />
+      <text x="143" y="245" text-anchor="middle" class="mono">Files</text>
+      <rect x="165" y="230" width="34" height="22" rx="4" class="slot-shell" />
+      <text x="182" y="245" text-anchor="middle" class="mono-muted">Bkm</text>
+      <rect x="202" y="230" width="34" height="22" rx="4" class="slot-shell" />
+      <text x="219" y="245" text-anchor="middle" class="mono-muted">Tags</text>
+      <rect x="239" y="230" width="38" height="22" rx="4" class="slot-shell" />
+      <text x="258" y="245" text-anchor="middle" class="mono-muted">Srch</text>
       <text x="130" y="274" class="label-muted">▸ projects/</text>
       <text x="130" y="294" class="label-muted">▸ tasks/</text>
       <text x="130" y="314" class="mono">• Welcome.nom</text>

@@ -11,6 +11,7 @@ import { inlineToPlainText } from "./inline.js";
 import { getBlockFieldString } from "./nom_ast_helpers.js";
 import { buildQuickSwitcherDom } from "./panel_dom.js";
 import { RAW_EDITOR_LINE_HEIGHT_PX, syncRawEditorScroll } from "./raw_editor.js";
+import { normalizeTagString } from "./tags_model.js";
 import {
     appendEntityListPage,
     formatBlockTypeLabel,
@@ -75,14 +76,12 @@ async function applySearchForPane(runtime, controllers, pane) {
     pane.searchLoading = true;
     try {
         const searchQuery = String(pane.searchQuery ?? "").trim();
-        const tagFilter = String(pane.searchTagFilter ?? "")
-            .trim()
-            .replace(/^#/, "");
+        const tagFilter = normalizeTagString(pane.searchTagFilter ?? "");
         const filterDirective = pane.filterDirective || "all";
         const baseFilter = {
             directive: filterDirective === "all" ? null : filterDirective,
             entityFieldName: tagFilter.length > 0 ? "tags" : null,
-            entityFieldValue: tagFilter.length > 0 ? tagFilter : null,
+            entityFieldPrefix: tagFilter.length > 0 ? tagFilter : null,
             searchQuery: searchQuery.length > 0 ? searchQuery : null,
         };
         const page = await fetchSearchEntitiesPage(runtime, baseFilter, {
@@ -164,14 +163,12 @@ export async function loadMoreSearchResults(runtime, controllers, paneId = null)
     pane.searchLoading = true;
     try {
         const searchQuery = String(pane.searchQuery ?? "").trim();
-        const tagFilter = String(pane.searchTagFilter ?? "")
-            .trim()
-            .replace(/^#/, "");
+        const tagFilter = normalizeTagString(pane.searchTagFilter ?? "");
         const filterDirective = pane.filterDirective || "all";
         const baseFilter = {
             directive: filterDirective === "all" ? null : filterDirective,
             entityFieldName: tagFilter.length > 0 ? "tags" : null,
-            entityFieldValue: tagFilter.length > 0 ? tagFilter : null,
+            entityFieldPrefix: tagFilter.length > 0 ? tagFilter : null,
             searchQuery: searchQuery.length > 0 ? searchQuery : null,
         };
         const page = await fetchSearchEntitiesPage(runtime, baseFilter, {
@@ -257,7 +254,7 @@ function buildSearchPaginationConfig(runtime, controllers, pane) {
  * Fetches one paginated page of entities via `listEntitiesPage`, falling back to `listEntities`
  * for minimal test transports that only implement the legacy list method.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {{ directive: string | null, entityFieldName?: string | null, entityFieldValue?: string | null, searchQuery: string | null }} baseFilter Active filter fields.
+ * @param {{ directive: string | null, entityFieldName?: string | null, entityFieldPrefix?: string | null, entityFieldValue?: string | null, searchQuery: string | null }} baseFilter Active filter fields.
  * @param {{ cursor: string | null, offset: number | null }} pageWindow Requested page cursor or offset.
  * @returns {Promise<EntityPage>}
  */
@@ -269,7 +266,10 @@ async function fetchSearchEntitiesPage(runtime, baseFilter, pageWindow) {
             limit: SEARCH_PAGE_SIZE,
             searchQuery: baseFilter.searchQuery,
         };
-        if (baseFilter.entityFieldName && baseFilter.entityFieldValue) {
+        if (baseFilter.entityFieldName && baseFilter.entityFieldPrefix) {
+            filter.entityFieldName = baseFilter.entityFieldName;
+            filter.entityFieldPrefix = baseFilter.entityFieldPrefix;
+        } else if (baseFilter.entityFieldName && baseFilter.entityFieldValue) {
             filter.entityFieldName = baseFilter.entityFieldName;
             filter.entityFieldValue = baseFilter.entityFieldValue;
         }
@@ -492,9 +492,7 @@ export function isSearchCacheCurrent(state, pane = null) {
     }
     const currentQuery = String((pane ? pane.searchQuery : state.searchQuery) ?? "").trim();
     const currentDirective = (pane ? pane.filterDirective : state.filterDirective) || "all";
-    const currentTag = String(pane?.searchTagFilter ?? "")
-        .trim()
-        .replace(/^#/, "");
+    const currentTag = normalizeTagString(pane?.searchTagFilter ?? "");
     return (
         cached.vaultGeneration === state.vaultGeneration &&
         cached.filterDirective === currentDirective &&
