@@ -54,7 +54,7 @@ export function buildBlockInsertHandle(documentObject, options) {
     handleButton.className = isActive
         ? "block-insert-handle block-insert-handle-active"
         : "block-insert-handle";
-    handleButton.title = "Insert block below (Shift+Click for above)";
+    handleButton.title = "Insert block above (Shift+Click for below)";
     handleButton.setAttribute("aria-label", "Insert block");
     handleButton.setAttribute("aria-expanded", String(isActive));
     handleButton.setAttribute("data-insert-block-id", options.blockId);
@@ -142,7 +142,7 @@ export function buildBlockInsertPickerEntries(blockRules) {
  * @returns {{ card: HTMLElement, focusTarget: HTMLInputElement }}
  */
 export function buildInlineBlockPickerCard(documentObject, options) {
-    const insertPosition = options.insertPosition === "above" ? "above" : "below";
+    const insertPosition = options.insertPosition === "below" ? "below" : "above";
     const allEntries = buildBlockInsertPickerEntries(options.blockRules);
     let visibleEntries = allEntries;
     let activeIndex = visibleEntries.length > 0 ? 0 : -1;

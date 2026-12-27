@@ -202,7 +202,7 @@ export function buildContextMenuActions(runtime, controllers) {
                 paneId,
             }),
         newWindow: (sourcePaneId) => controllers.navigation.handleNewEmptyWindow(sourcePaneId),
-        openBlockInsertPicker: (blockId, blockIndex, insertPosition = "below", paneId) =>
+        openBlockInsertPicker: (blockId, blockIndex, insertPosition = "above", paneId) =>
             void controllers.inline.handleOpenInlineBlockPicker(
                 blockId,
                 blockIndex,

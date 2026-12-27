@@ -274,7 +274,7 @@ export async function handleOpenInlineBlockPicker(
     controllers,
     anchorBlockId,
     blockIndex,
-    insertPosition = "below",
+    insertPosition = "above",
     paneId,
     options = {}
 ) {
@@ -283,13 +283,13 @@ export async function handleOpenInlineBlockPicker(
         return;
     }
     clearPendingInlineBlur(runtime, pane.paneId);
-    const position = insertPosition === "above" ? "above" : "below";
+    const position = insertPosition === "below" ? "below" : "above";
     const allowToggleClose = options.allowToggleClose !== false;
     if (
         allowToggleClose &&
         pane.inlineTarget?.kind === "insert_block" &&
         pane.inlineTarget.anchorBlockId === anchorBlockId &&
-        (pane.inlineTarget.insertPosition ?? "below") === position
+        (pane.inlineTarget.insertPosition ?? "above") === position
     ) {
         pane.inlineTarget = null;
         pane.inlineOriginFile = null;
@@ -587,9 +587,9 @@ export async function handleSelectInlineBlockPicker(runtime, controllers, blockD
     const insertAfterIndex =
         resolvedAnchorIndex === -1
             ? null
-            : pickerTarget.insertPosition === "above"
-              ? resolvedAnchorIndex - 1
-              : resolvedAnchorIndex;
+            : pickerTarget.insertPosition === "below"
+              ? resolvedAnchorIndex
+              : resolvedAnchorIndex - 1;
     pane.inlineTarget = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;

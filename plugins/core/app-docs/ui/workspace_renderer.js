@@ -145,7 +145,7 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onOpenInlineBlockPicker: (
             blockId,
             blockIndex,
-            insertPosition = "below",
+            insertPosition = "above",
             pickerOptions = {}
         ) => {
             void controllers.inline.handleOpenInlineBlockPicker(

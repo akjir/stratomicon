@@ -228,7 +228,7 @@ export async function mountDisplayBlockCard(parameters) {
     };
 
     if (isInsertPickerHost) {
-        const insertPosition = editingTarget?.insertPosition === "above" ? "above" : "below";
+        const insertPosition = editingTarget?.insertPosition === "below" ? "below" : "above";
         const pickerBundle = buildInlineBlockPickerCard(documentObject, {
             blockRules: resolvedAllowedBlockRules,
             insertPosition,
@@ -609,7 +609,7 @@ function createBlockCardShell(
                     callbacks.onOpenInlineBlockPicker?.(
                         block.id,
                         blockIndex,
-                        event?.shiftKey ? "above" : "below",
+                        event?.shiftKey ? "below" : "above",
                         { allowToggleClose: true }
                     ),
             })

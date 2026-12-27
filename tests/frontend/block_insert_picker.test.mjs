@@ -85,7 +85,7 @@ function createSampleBlockRules() {
     ];
 }
 
-test("buildBlockInsertHandle renders zero-text SVG plus button, isolates clicks, and forwards Shift+Click for above", () => {
+test("buildBlockInsertHandle renders zero-text SVG plus button, isolates clicks, advertises above default, and forwards Shift+Click for below", () => {
     const documentObject = createMockDocument();
     const cardElement = documentObject.createElement("section");
     cardElement.className = "block-card";
@@ -111,6 +111,7 @@ test("buildBlockInsertHandle renders zero-text SVG plus button, isolates clicks,
     const button = gutter.querySelector(".block-insert-handle");
     assert.ok(button, "Expected .block-insert-handle button inside gutter");
     assert.equal(button.type, "button");
+    assert.equal(button.title, "Insert block above (Shift+Click for below)");
     assert.equal(button.getAttribute("aria-label"), "Insert block");
     assert.equal(button.getAttribute("aria-expanded"), "true");
     assert.equal(button.getAttribute("data-insert-block-id"), "blk-2");
@@ -176,7 +177,6 @@ test("buildInlineBlockPickerCard renders all rules with filter, keyboard navigat
 
     const { card, focusTarget } = buildInlineBlockPickerCard(documentObject, {
         blockRules: createSampleBlockRules(),
-        insertPosition: "below",
         onCancel: () => {
             cancelCount += 1;
         },
@@ -195,7 +195,11 @@ test("buildInlineBlockPickerCard renders all rules with filter, keyboard navigat
         "Inline picker must never carry .block-card so drag indices remain exact"
     );
     assert.equal(card.dataset.blockId, undefined, "Inline picker must not declare data-block-id");
-    assert.equal(card.dataset.insertPosition, "below");
+    assert.equal(
+        card.dataset.insertPosition,
+        "above",
+        "Inline picker must default to above when insertPosition is omitted"
+    );
     assert.ok(focusTarget, "Picker must expose filter input focusTarget");
     assert.equal(
         focusTarget.dataset.nomPlainInput,
@@ -220,12 +224,33 @@ test("buildInlineBlockPickerCard renders all rules with filter, keyboard navigat
     const aboveButton = card.querySelector('[data-insert-position-choice="above"]');
     const belowButton = card.querySelector('[data-insert-position-choice="below"]');
     assert.ok(aboveButton && belowButton);
-    assert.equal(belowButton.getAttribute("aria-pressed"), "true");
-    assert.equal(aboveButton.getAttribute("aria-pressed"), "false");
-    belowButton.dispatchEvent({ type: "click" });
-    assert.deepEqual(positions, [], "Clicking active position button must be a no-op");
+    assert.equal(aboveButton.getAttribute("aria-pressed"), "true");
+    assert.equal(belowButton.getAttribute("aria-pressed"), "false");
     aboveButton.dispatchEvent({ type: "click" });
-    assert.deepEqual(positions, ["above"]);
+    assert.deepEqual(positions, [], "Clicking active position button must be a no-op");
+    belowButton.dispatchEvent({ type: "click" });
+    assert.deepEqual(positions, ["below"]);
+
+    // Explicit insertPosition="below" preserves below state and toggles back to above
+    const explicitBelowPositions = [];
+    const { card: explicitBelowCard } = buildInlineBlockPickerCard(documentObject, {
+        blockRules: createSampleBlockRules(),
+        insertPosition: "below",
+        onCancel: () => {},
+        onChangePosition: (nextPosition) => {
+            explicitBelowPositions.push(nextPosition);
+        },
+        onSelectBlock: () => {},
+    });
+    assert.equal(explicitBelowCard.dataset.insertPosition, "below");
+    const explicitAboveButton = explicitBelowCard.querySelector('[data-insert-position-choice="above"]');
+    const explicitBelowButton = explicitBelowCard.querySelector('[data-insert-position-choice="below"]');
+    assert.equal(explicitBelowButton.getAttribute("aria-pressed"), "true");
+    assert.equal(explicitAboveButton.getAttribute("aria-pressed"), "false");
+    explicitBelowButton.dispatchEvent({ type: "click" });
+    assert.deepEqual(explicitBelowPositions, []);
+    explicitAboveButton.dispatchEvent({ type: "click" });
+    assert.deepEqual(explicitBelowPositions, ["above"]);
 
     // Filter + ArrowDown + Enter selects the highlighted filtered option
     focusTarget.value = "chart";
@@ -258,7 +283,7 @@ test("buildInlineBlockPickerCard renders all rules with filter, keyboard navigat
     assert.equal(cancelCount, 2);
 });
 
-test("app-docs right-side plus handle inserts blocks in place via ephemeral meta block, supports Shift+Click above, commits prior dirty edits, and includes plugin blocks", async (t) => {
+test("app-docs right-side plus handle inserts blocks above by default via ephemeral meta block, supports Shift+Click below, commits prior dirty edits, and includes plugin blocks", async (t) => {
     const documentObject = createMockDocumentFromIndexHtml();
     const baseSchema = createDefaultActiveSchema();
     baseSchema.blockRules.push({
@@ -325,6 +350,7 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
 
     const initialEntity = await transport.getEntity(WELCOME_ENTITY_ID);
     const initialBlockCount = initialEntity.file.entity.blocks.length;
+    const initialFirstBlockId = initialEntity.file.entity.blocks[0].id;
     const handles = displayBlocks.querySelectorAll(".block-insert-handle");
     assert.equal(
         handles.length,
@@ -332,7 +358,7 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
         "Edit mode must render one right-side plus handle per block"
     );
 
-    // 1. Click + on block 0 -> ephemeral meta block appears right after block 0 with zero disk writes
+    // 1. Click + on block 0 -> ephemeral meta block appears right above block 0 with zero disk writes
     const saveCallsBeforePicker = transport.calls.saveEntity.length;
     handles[0].dispatchEvent({ shiftKey: false, type: "click" });
     await flushMicrotasks();
@@ -341,8 +367,8 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
     assert.ok(picker, "Clicking right-side plus handle must mount inline block picker");
     assert.equal(
         picker.dataset.insertPosition,
-        "below",
-        "Normal click must open picker below the block"
+        "above",
+        "Normal click must open picker above the block"
     );
     assert.equal(
         transport.calls.saveEntity.length,
@@ -358,10 +384,10 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
         "Picker must expose enabled plugin blocks from ActiveSchema"
     );
 
-    // Verify DOM order inside block 0's slot: block-card precedes picker
+    // Verify DOM order inside block 0's slot: picker precedes block-card
     const slot0Children = picker.parentNode.children;
-    assert.equal(slot0Children[0].classList.contains("block-card"), true);
-    assert.equal(slot0Children[1], picker);
+    assert.equal(slot0Children[0], picker);
+    assert.equal(slot0Children[1].classList.contains("block-card"), true);
 
     // 2. Toggle + on same block closes picker cleanly without notice
     const activeHandle0 = displayBlocks.querySelectorAll(".block-insert-handle")[0];
@@ -374,7 +400,7 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
         "Clicking the active plus handle again must close the picker"
     );
 
-    // 3. Re-open below block 0 and pick Text -> regular inline block editor opens at index 1
+    // 3. Re-open above block 0 and pick Text -> regular inline block editor opens at index 0
     displayBlocks.querySelectorAll(".block-insert-handle")[0].dispatchEvent({
         shiftKey: false,
         type: "click",
@@ -397,39 +423,89 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
 
     const textarea = editingCard.querySelector("textarea");
     assert.ok(textarea, "Regular Text inline editor must render its textarea");
-    textarea.value = "Inserted below first block";
+    textarea.value = "Inserted above first block";
     textarea.dispatchEvent({ type: "input" });
     textarea.dispatchEvent({ ctrlKey: true, key: "Enter", type: "keydown" });
     await flushMicrotasks();
 
     const afterTextInsert = await transport.getEntity(WELCOME_ENTITY_ID);
     assert.equal(afterTextInsert.file.entity.blocks.length, initialBlockCount + 1);
-    assert.equal(afterTextInsert.file.entity.blocks[1].directive, "text");
+    assert.equal(afterTextInsert.file.entity.blocks[0].directive, "text");
     assert.equal(
-        getBlockFieldString(afterTextInsert.file.entity.blocks[1], "body", ""),
-        "Inserted below first block"
+        getBlockFieldString(afterTextInsert.file.entity.blocks[0], "body", ""),
+        "Inserted above first block"
+    );
+    assert.equal(
+        afterTextInsert.file.entity.blocks[1].id,
+        initialFirstBlockId,
+        "Former first block must shift to index 1 after inserting above it"
     );
 
-    // 4. Shift+Click + on block 0 opens picker ABOVE block 0 and inserts at index 0
+    // 3b. Click + on a non-zero middle block (index 2) inserts directly above it at index 2
+    const middleAnchorId = afterTextInsert.file.entity.blocks[2].id;
+    displayBlocks.querySelectorAll(".block-insert-handle")[2].dispatchEvent({
+        shiftKey: false,
+        type: "click",
+    });
+    await flushMicrotasks();
+
+    const middleAbovePicker = displayBlocks.querySelector(".block-insert-picker");
+    assert.ok(middleAbovePicker);
+    assert.equal(middleAbovePicker.dataset.insertPosition, "above");
+    assert.equal(
+        middleAbovePicker.parentNode.children[0],
+        middleAbovePicker,
+        "Above picker on middle block must mount before its block card"
+    );
+    middleAbovePicker.querySelector('[data-insert-block-directive="divider"]').dispatchEvent({
+        type: "click",
+    });
+    await flushMicrotasks();
+
+    const afterMiddleDivider = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(afterMiddleDivider.file.entity.blocks[2].directive, "divider");
+    assert.equal(
+        afterMiddleDivider.file.entity.blocks[3].id,
+        middleAnchorId,
+        "Middle anchor block must shift down by one after inserting above it"
+    );
+    assert.equal(
+        displayBlocks.querySelector(".block-card-editing"),
+        null,
+        "Zero-field divider must persist directly without opening an empty inline editor"
+    );
+
+    // 4. Shift+Click + on block 0 opens picker BELOW block 0 and inserts at index 1
     displayBlocks.querySelectorAll(".block-insert-handle")[0].dispatchEvent({
         shiftKey: true,
         type: "click",
     });
     await flushMicrotasks();
 
-    const abovePicker = displayBlocks.querySelector(".block-insert-picker");
-    assert.ok(abovePicker);
-    assert.equal(abovePicker.dataset.insertPosition, "above");
-    assert.equal(abovePicker.parentNode.children[0], abovePicker, "Above picker must mount before block card");
+    const belowPicker = displayBlocks.querySelector(".block-insert-picker");
+    assert.ok(belowPicker);
+    assert.equal(belowPicker.dataset.insertPosition, "below");
+    assert.equal(
+        belowPicker.parentNode.children[0].classList.contains("block-card"),
+        true,
+        "Below picker must mount after block card"
+    );
+    assert.equal(belowPicker.parentNode.children[1], belowPicker);
 
-    // Insert zero-field Divider at index 0 -> saves immediately without empty inline editor
-    abovePicker.querySelector('[data-insert-block-directive="divider"]').dispatchEvent({
+    // Insert zero-field Divider at index 1 -> saves immediately without empty inline editor
+    belowPicker.querySelector('[data-insert-block-directive="divider"]').dispatchEvent({
         type: "click",
     });
     await flushMicrotasks();
 
-    const afterTopDivider = await transport.getEntity(WELCOME_ENTITY_ID);
-    assert.equal(afterTopDivider.file.entity.blocks[0].directive, "divider");
+    const afterBelowDivider = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(afterBelowDivider.file.entity.blocks[0].directive, "text");
+    assert.equal(afterBelowDivider.file.entity.blocks[1].directive, "divider");
+    assert.equal(
+        afterBelowDivider.file.entity.blocks[2].id,
+        initialFirstBlockId,
+        "Inserting below block 0 must place new block between block 0 and block 1"
+    );
     assert.equal(
         displayBlocks.querySelector(".block-card-editing"),
         null,
@@ -439,7 +515,7 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
     // 5. Clicking + while editing another block commits the active edit before opening the picker
     const textCard = displayBlocks
         .querySelectorAll(".block-card")
-        .find((card) => card.dataset.blockId === afterTopDivider.file.entity.blocks[2].id);
+        .find((card) => card.dataset.blockId === afterBelowDivider.file.entity.blocks[0].id);
     assert.ok(textCard);
     textCard.dispatchEvent({ type: "click" });
     await flushMicrotasks();
@@ -449,7 +525,7 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
     dirtyTextarea.value = "Committed before opening picker";
     dirtyTextarea.dispatchEvent({ type: "input" });
 
-    displayBlocks.querySelectorAll(".block-insert-handle")[2].dispatchEvent({
+    displayBlocks.querySelectorAll(".block-insert-handle")[0].dispatchEvent({
         shiftKey: false,
         type: "click",
     });
@@ -457,14 +533,16 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
 
     const committedEntity = await transport.getEntity(WELCOME_ENTITY_ID);
     assert.equal(
-        getBlockFieldString(committedEntity.file.entity.blocks[2], "body", ""),
+        getBlockFieldString(committedEntity.file.entity.blocks[0], "body", ""),
         "Committed before opening picker",
         "Opening inline block picker must first commit unsaved edits in the active block"
     );
+    const pickerAfterCommit = displayBlocks.querySelector(".block-insert-picker");
     assert.ok(
-        displayBlocks.querySelector(".block-insert-picker"),
+        pickerAfterCommit,
         "Inline block picker must open after committing active edit"
     );
+    assert.equal(pickerAfterCommit.dataset.insertPosition, "above");
 
     // 6. Pressing Escape dismisses picker cleanly; switching to Display mode also dismisses cleanly
     const filterInput = displayBlocks.querySelector(".block-insert-picker-input");
@@ -483,21 +561,21 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
     assert.equal(menuLabels.includes("Insert block above..."), true);
     assert.equal(menuLabels.includes("Insert block below..."), true);
 
-    const insertAboveItem = contextMenu
+    const insertBelowItem = contextMenu
         .querySelectorAll(".context-menu-item")
-        .find((item) => item.textContent === "Insert block above...");
-    insertAboveItem.dispatchEvent({ type: "click" });
+        .find((item) => item.textContent === "Insert block below...");
+    insertBelowItem.dispatchEvent({ type: "click" });
     await flushMicrotasks();
     const menuPicker = displayBlocks.querySelector(".block-insert-picker");
-    assert.ok(menuPicker, "Insert block above... context item must open inline picker");
-    assert.equal(menuPicker.dataset.insertPosition, "above");
+    assert.ok(menuPicker, "Insert block below... context item must open inline picker");
+    assert.equal(menuPicker.dataset.insertPosition, "below");
 
-    // 8. Clicking Below/Above toggle flips picker side in place; canceling a newly inserted block discards it
-    menuPicker.querySelector('[data-insert-position-choice="below"]').dispatchEvent({ type: "click" });
+    // 8. Clicking Above/Below toggle flips picker side in place; canceling a newly inserted block discards it
+    menuPicker.querySelector('[data-insert-position-choice="above"]').dispatchEvent({ type: "click" });
     await flushMicrotasks();
     const flippedPicker = displayBlocks.querySelector(".block-insert-picker");
     assert.ok(flippedPicker);
-    assert.equal(flippedPicker.dataset.insertPosition, "below");
+    assert.equal(flippedPicker.dataset.insertPosition, "above");
 
     const countBeforeCanceledInsert = (await transport.getEntity(WELCOME_ENTITY_ID)).file.entity.blocks.length;
     flippedPicker.querySelector('[data-insert-block-directive="code"]').dispatchEvent({ type: "click" });
@@ -516,7 +594,7 @@ test("app-docs right-side plus handle inserts blocks in place via ephemeral meta
     );
 });
 
-test("unsupported blocks still expose right-side plus handle and allow inserting supported blocks below them", async (t) => {
+test("unsupported blocks still expose right-side plus handle and allow inserting supported blocks above them", async (t) => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const existing = await transport.getEntity(WELCOME_ENTITY_ID);
@@ -551,12 +629,13 @@ test("unsupported blocks still expose right-side plus handle and allow inserting
 
     const picker = displayBlocks.querySelector(".block-insert-picker");
     assert.ok(picker, "Clicking plus on unsupported block must open inline block picker");
+    assert.equal(picker.dataset.insertPosition, "above");
     picker.querySelector('[data-insert-block-directive="divider"]').dispatchEvent({ type: "click" });
     await flushMicrotasks();
 
     const updated = await transport.getEntity(WELCOME_ENTITY_ID);
-    assert.equal(updated.file.entity.blocks[0].directive, "disabled-plugin::custom_widget");
-    assert.equal(updated.file.entity.blocks[1].directive, "divider");
+    assert.equal(updated.file.entity.blocks[0].directive, "divider");
+    assert.equal(updated.file.entity.blocks[1].directive, "disabled-plugin::custom_widget");
 });
 
 test("sibling split pane deleting the anchored block dismisses an open inline block picker cleanly", async (t) => {

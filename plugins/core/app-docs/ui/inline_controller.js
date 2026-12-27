@@ -69,7 +69,7 @@ export function createInlineController(runtime, controllers) {
         handleOpenInlineBlockPicker: (
             anchorBlockId,
             blockIndex,
-            insertPosition = "below",
+            insertPosition = "above",
             paneId,
             options = {}
         ) =>
