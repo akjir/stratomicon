@@ -385,8 +385,10 @@ export function createShellHost(options) {
         getTilingStage: () => tilingStage,
         isModalOpen,
         overlayController,
+        pruneClosedWindowActiveEntities: actions.pruneClosedWindowActiveEntities,
         pruneClosingWindowIds: actions.pruneClosingWindowIds,
         reconcileShellView: viewport.reconcileShellView,
+        syncActiveEntityForFocusedWindow: actions.syncActiveEntityForFocusedWindow,
         syncPresetCommands: actions.syncPresetCommands,
         workspaceStore,
     });
@@ -435,6 +437,7 @@ export function createShellHost(options) {
         fetchPluginAssetText: options.fetchPluginAssetText,
         focusWindowById: actions.focusWindowById,
         focusWindowFromSandbox: (windowId) => tilingStage.focusFromSandbox(windowId),
+        getActiveEntity: actions.getActiveEntity,
         getFocusedPluginId: () => {
             const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
             return focusedId ? (workspaceStore.getWindow(focusedId)?.pluginId ?? null) : null;
@@ -461,6 +464,7 @@ export function createShellHost(options) {
         renderTopBar: viewport.renderTopBar,
         sessionStateController,
         setTheme: actions.setTheme,
+        setWindowActiveEntity: actions.setWindowActiveEntity,
         settingsController,
         spawnWindowByType: actions.spawnWindowByType,
         state,

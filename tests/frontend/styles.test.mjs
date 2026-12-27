@@ -18,6 +18,7 @@ const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", imp
 const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
 const APP_IMAGES_CSS_URL = new URL("../../plugins/core/app-images/ui/app-images.css", import.meta.url);
 const APP_GALLERY_CSS_URL = new URL("../../plugins/core/app-gallery/ui/app-gallery.css", import.meta.url);
+const APP_GRAPH_CSS_URL = new URL("../../plugins/core/app-graph/ui/app-graph.css", import.meta.url);
 const APP_TABLE_CSS_URL = new URL("../../plugins/core/app-table/ui/app-table.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
 const MODALS_CSS_URL = new URL("../../frontend/styles/modals.css", import.meta.url);
@@ -1600,6 +1601,7 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
     const appSyncStyles = readFileSync(APP_SYNC_CSS_URL, "utf8");
     const appImagesStyles = readFileSync(APP_IMAGES_CSS_URL, "utf8");
     const appGalleryStyles = readFileSync(APP_GALLERY_CSS_URL, "utf8");
+    const appGraphStyles = readFileSync(APP_GRAPH_CSS_URL, "utf8");
     const appTableStyles = readFileSync(APP_TABLE_CSS_URL, "utf8");
 
     assert.ok(
@@ -1707,6 +1709,30 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
             `app-table.css must define ${tableSelector}`
         );
     }
+
+    for (const graphSelector of [
+        ".app-graph-root",
+        ".app-graph-toolbar",
+        ".app-graph-stage",
+        ".app-graph-canvas",
+        ".app-graph-shape-key",
+        ".app-graph-drawer-body",
+        ".app-graph-settings-root",
+        '[data-graph-color="teal"]',
+        "@container tile-window-body (max-width: 560px)",
+        "@media (prefers-reduced-motion: reduce)",
+        'html[data-motion="reduce"]',
+    ]) {
+        assert.ok(
+            appGraphStyles.includes(graphSelector),
+            `app-graph.css must define ${graphSelector}`
+        );
+    }
+    assert.equal(
+        /#[0-9a-fA-F]{3,8}|rgba?\(|hsla?\(/.test(appGraphStyles),
+        false,
+        "app-graph.css must use Tier 2 tokens only with zero hardcoded color literals"
+    );
 });
 
 test("reduced-motion media queries respect data-motion=no-preference and override hover-reveal headers", () => {

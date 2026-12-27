@@ -250,7 +250,13 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     base_only_core
         .configure_core_plugins_dir_excluding(
             &core_plugins_dir(),
-            &["app-gallery", "app-images", "app-pdf", "app-table"],
+            &[
+                "app-gallery",
+                "app-graph",
+                "app-images",
+                "app-pdf",
+                "app-table",
+            ],
         )
         .expect("core plugins excluding optional plugins must load");
     let base_doc_blocks: Vec<&str> = base_only_core

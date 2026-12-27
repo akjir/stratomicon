@@ -12,10 +12,10 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `160` |
-| Tauri IPC commands (`tauri.enabled`) | `160` |
-| HTTP RPC commands (`http.enabled`) | `122` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `42` |
+| Total public RPC commands | `161` |
+| Tauri IPC commands (`tauri.enabled`) | `161` |
+| HTTP RPC commands (`http.enabled`) | `123` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `43` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
 | Registered wire error codes | `192` |
@@ -58,6 +58,7 @@
 | `get_entity` | `entities` | `read` | `none` | `get_entity` | `GET /api/entities/{entity_id}` | `get_entity` | `getEntity` | `EntityDetailDto` | `core_read` |
 | `get_history_snapshot` | `history` | `read` | `none` | `get_history_snapshot` | `POST /api/history/snapshot` | `get_history_snapshot` | `getHistorySnapshot` | `HistorySnapshotDto` | `core_read` |
 | `get_index_health` | `index` | `read` | `none` | `get_index_health` | `GET /api/index/health` | `get_index_health` | `getIndexHealth` | `IndexHealthSnapshotDto` | `core_read` |
+| `get_link_graph` | `entities` | `read` | `none` | `get_link_graph` | `POST /api/entities/graph` | `get_link_graph` | `getLinkGraph` | `LinkGraphDto` | `core_read` |
 | `get_lock_telemetry` | `diagnostics` | `read` | `none` | `get_lock_telemetry` | `GET /api/diagnostics/lock-telemetry` | off | `getLockTelemetry` | `LockTelemetrySnapshotDto` | `diagnostics_only` |
 | `get_logs` | `logging` | `read` | `none` | `get_logs` | `GET /api/logs` | off | `getLogs` | `LogSnapshotDto` | `diagnostics_only` |
 | `get_platform_capabilities` | `platform` | `read` | `none` | `get_platform_capabilities` | off | off | `getPlatformCapabilities` | `PlatformCapabilitiesDto` | `native_platform_ui` |

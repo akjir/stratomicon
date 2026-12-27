@@ -54,6 +54,7 @@ export function createShellApiForPlugin(
         documentObject,
         emit,
         focusWindowById,
+        getActiveEntity,
         getFocusedPluginId,
         globalObject,
         isModalOpen,
@@ -67,6 +68,7 @@ export function createShellApiForPlugin(
         openVaultPath,
         overlayController,
         setTheme,
+        setWindowActiveEntity,
         settingsController,
         spawnWindowByType,
         state,
@@ -153,6 +155,21 @@ export function createShellApiForPlugin(
                 return false;
             }
             return focusWindowById(windowId);
+        },
+        getActiveEntity() {
+            if (!isAlive()) {
+                return null;
+            }
+            if (
+                !isCore &&
+                (!Array.isArray(plugin.permissions) || !plugin.permissions.includes("file:read"))
+            ) {
+                return null;
+            }
+            if (typeof getActiveEntity === "function") {
+                return getActiveEntity();
+            }
+            return state.activeEntity ? Object.freeze({ ...state.activeEntity }) : null;
         },
         getFocusedWindowId() {
             if (!isAlive()) {
@@ -368,6 +385,23 @@ export function createShellApiForPlugin(
         setTheme(nextTheme) {
             requireCoreShellAction("setTheme");
             setTheme(nextTheme);
+        },
+        setWindowActiveEntity(windowId, entityInfo) {
+            if (
+                !isAlive() ||
+                typeof windowId !== "string" ||
+                windowId.length === 0 ||
+                typeof setWindowActiveEntity !== "function"
+            ) {
+                return false;
+            }
+            if (!isCore) {
+                const record = workspaceStore.getWindow(windowId);
+                if (!record || record.pluginId !== pluginId) {
+                    return false;
+                }
+            }
+            return setWindowActiveEntity(windowId, entityInfo);
         },
         showConfirm(spec) {
             if (!isAuthorizedInteractive() || !overlayController) {

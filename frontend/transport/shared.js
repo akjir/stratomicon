@@ -26,6 +26,7 @@ import {
     normalizeIndexHealthSnapshot,
     normalizeIndexRepairReport,
     normalizeIndexStats,
+    normalizeLinkGraph,
     normalizePurgeHistoryResult,
     normalizeRawNomSaveResult,
     normalizeRawNomValidation,
@@ -178,6 +179,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeHistorySnapshot,
     },
     getIndexHealth: { normalize: normalizeIndexHealthSnapshot },
+    getLinkGraph: {
+        buildArgs: (request = {}) => ({ request }),
+        normalize: normalizeLinkGraph,
+    },
     getLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
     getLogs: { normalize: normalizeLogSnapshot },
     getRuntimeStatus: { normalize: normalizeRuntimeStatus },

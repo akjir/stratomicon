@@ -47,6 +47,14 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             ),
     ],
     ["get_active_schema", (adapter) => adapter.getActiveSchema()],
+    [
+        "get_link_graph",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.getLinkGraph?.(parameters.request ?? {}),
+                adapter.kind
+            ),
+    ],
     ["get_sync_rules_for", (adapter, parameters) => adapter.getSyncRulesFor(parameters.relativePath)],
     [
         "invoke_plugin_command",

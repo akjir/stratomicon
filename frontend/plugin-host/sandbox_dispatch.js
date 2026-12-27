@@ -31,6 +31,11 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
             invokeOptionalScoped(scoped, "getActiveSchema", [], transportKind),
     ],
     [
+        "get_link_graph",
+        (scoped, parameters, transportKind) =>
+            invokeOptionalScoped(scoped, "getLinkGraph", [parameters.request ?? {}], transportKind),
+    ],
+    [
         "get_sync_rules_for",
         (scoped, parameters) => scoped.pluginGetSyncRulesFor(null, parameters.relativePath),
     ],

@@ -19,6 +19,7 @@ use crate::storage::files::{
 };
 use crate::storage::index::{
     encode_offset_cursor, resolve_pagination_offset, EntityFilter, EntityPage, IndexService,
+    LinkGraph, LinkGraphRequest,
 };
 use crate::storage::vault::{OpenVault, VaultSnapshot};
 
@@ -39,6 +40,19 @@ impl<'a> QueryService<'a> {
             files: open_vault.files(),
             index: open_vault.index(),
         }
+    }
+
+    /// Queries the entity-blind global or local `N`-hop link graph against the active index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::InvalidIdentifier`],
+    /// [`CoreError::InvalidQuery`], [`CoreError::EntityNotFound`], or [`CoreError::IndexFailure`].
+    pub(crate) fn get_link_graph(
+        &self,
+        request: &LinkGraphRequest,
+    ) -> Result<LinkGraph, CoreError> {
+        self.index.get_link_graph(request)
     }
 
     /// Lists all indexed `.nom` entities up to `MAX_VAULT_FILES` without the search result cap.

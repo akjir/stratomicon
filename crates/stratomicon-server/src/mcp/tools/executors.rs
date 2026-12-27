@@ -10,9 +10,9 @@ use stratomicon_core::{CoreError, MAX_SEARCH_RESULTS};
 use stratomicon_protocol::{
     AppendBlockRequestDto, BeginChangeGroupRequestDto, CreateEntityRequestDto,
     DeleteBlockRequestDto, EntityFilterDto, ErrorEnvelopeDto, InsertBlockAfterRequestDto,
-    ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto, RemoveEntityFieldRequestDto,
-    RestoreDocumentVersionRequestDto, SetEntityFieldRequestDto, UpdateBlockRequestDto,
-    VaultFileFilterDto, VaultQueryDto,
+    LinkGraphRequestDto, ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto,
+    RemoveEntityFieldRequestDto, RestoreDocumentVersionRequestDto, SetEntityFieldRequestDto,
+    UpdateBlockRequestDto, VaultFileFilterDto, VaultQueryDto,
 };
 
 use crate::error::ServerError;
@@ -343,6 +343,24 @@ pub(super) fn execute_get_index_health(
 ) -> Result<JsonValue, ServerError> {
     validation::ensure_empty_arguments(arguments)?;
     to_json_value(state.core().get_index_health()?)
+}
+
+/// Executes `get_link_graph`.
+pub(super) fn execute_get_link_graph(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: LinkGraphRequestDto = decode_tool_arguments_strict(
+        arguments,
+        &[
+            "centerEntityId",
+            "includeOrphans",
+            "maxHops",
+            "maxNodes",
+            "selectFields",
+        ],
+    )?;
+    to_json_value(state.core().get_link_graph(request)?)
 }
 
 /// Executes `get_runtime_status`.

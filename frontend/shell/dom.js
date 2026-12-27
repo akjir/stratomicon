@@ -68,6 +68,7 @@ export function createDefaultWindowState() {
 export function createInitialShellState(documentObject) {
     const initialTheme = documentObject.documentElement?.dataset?.theme === "light" ? "light" : "dark";
     return {
+        activeEntity: null,
         activeVaultEpoch: 0,
         coreEventUnsubscribe: null,
         disposed: false,
@@ -96,6 +97,7 @@ export function createInitialShellState(documentObject) {
         uiDensity: "comfortable",
         vaultSnapshot: null,
         vaultTransitionGeneration: 0,
+        windowActiveEntities: new Map(),
         windowCloseRequestedUnsubscribe: null,
         windowHeaderMode: "pinned",
         windowState: createDefaultWindowState(),

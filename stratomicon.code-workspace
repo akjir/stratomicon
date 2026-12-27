@@ -546,6 +546,7 @@
                 "options": [
                     "plugins/core/app-docs",
                     "plugins/core/app-gallery",
+                    "plugins/core/app-graph",
                     "plugins/core/app-images",
                     "plugins/core/app-log",
                     "plugins/core/app-pdf",

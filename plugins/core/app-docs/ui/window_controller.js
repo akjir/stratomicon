@@ -454,4 +454,21 @@ function updateOneWindowShellMeta(runtime, controllers, pane) {
         pane.lastShellDirty = isDirty;
         pane.windowShell.setDirty(isDirty);
     }
+    const activeEntityId =
+        typeof view?.entityId === "string" && view.entityId.length > 0 ? view.entityId : null;
+    const nextActiveEntityKey =
+        activeEntityId !== null ? `${activeEntityId}\0${nextSubtitle}\0${nextTitle}` : "";
+    if (pane.lastReportedActiveEntityKey !== nextActiveEntityKey) {
+        pane.lastReportedActiveEntityKey = nextActiveEntityKey;
+        runtime.shell.setWindowActiveEntity?.(
+            paneId,
+            activeEntityId !== null
+                ? {
+                      entityId: activeEntityId,
+                      relativePath: nextSubtitle.length > 0 ? nextSubtitle : null,
+                      title: nextTitle.length > 0 ? nextTitle : null,
+                  }
+                : null
+        );
+    }
 }

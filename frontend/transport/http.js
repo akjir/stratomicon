@@ -244,6 +244,7 @@ function createHttpCoreExecutors(sendJson) {
             sendJson("GET", `/api/entities/${encodeURIComponent(String(args.entityId ?? ""))}`),
         getHistorySnapshot: (args) => sendJson("POST", "/api/history/snapshot", args),
         getIndexHealth: () => sendJson("GET", "/api/index/health"),
+        getLinkGraph: (args) => sendJson("POST", "/api/entities/graph", args),
         getLockTelemetry: () => sendJson("GET", "/api/diagnostics/lock-telemetry"),
         getLogs: () => sendJson("GET", "/api/logs"),
         getRuntimeStatus: () => sendJson("GET", "/api/runtime/status"),

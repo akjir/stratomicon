@@ -568,7 +568,7 @@ export function subscribeTransportStreams(hostDeps, transport) {
 /**
  * Subscribes shell drag cleanup, popover dismissal, session persistence, and `window:focused`
  * emissions to `workspaceStore` mutations.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, getDragController: () => any, getExternalFileDrop: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, getDragController: () => any, getExternalFileDrop: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
  * @returns {() => void}
  */
 export function subscribeWorkspaceStore(context) {
@@ -580,8 +580,10 @@ export function subscribeWorkspaceStore(context) {
         getTilingStage,
         isModalOpen,
         overlayController,
+        pruneClosedWindowActiveEntities,
         pruneClosingWindowIds,
         reconcileShellView,
+        syncActiveEntityForFocusedWindow,
         syncPresetCommands,
         workspaceStore,
     } = context;
@@ -599,6 +601,7 @@ export function subscribeWorkspaceStore(context) {
         }
         if (CLOSING_PRUNE_REASONS.has(reason)) {
             pruneClosingWindowIds();
+            pruneClosedWindowActiveEntities?.();
         }
         if (PRESET_SYNC_REASONS.has(reason)) {
             syncPresetCommands?.();
@@ -622,6 +625,7 @@ export function subscribeWorkspaceStore(context) {
                 windowId: nextFocusedWindowId,
                 workspaceId: nextWorkspaceId,
             });
+            syncActiveEntityForFocusedWindow?.(nextFocusedWindowId);
         }
     });
 }

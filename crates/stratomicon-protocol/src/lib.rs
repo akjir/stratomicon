@@ -46,8 +46,9 @@ pub use crate::contract::{
 };
 pub use crate::entities::{
     BacklinkEntryDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntityPageDto,
-    EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
-    NomDiagnosticDto, OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
+    EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, LinkGraphDto,
+    LinkGraphEdgeDto, LinkGraphNodeDto, LinkGraphRequestDto, NomDiagnosticDto,
+    OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
 };
 pub use crate::entity_patches::{
     AppendBlockRequestDto, BlockUpdatePatchDto, DeleteBlockRequestDto, EntityMutationResultDto,

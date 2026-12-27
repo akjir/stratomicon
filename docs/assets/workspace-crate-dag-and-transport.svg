@@ -168,7 +168,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 160 commands / 192 errs</text>
+  <text x="732" y="254" class="label-muted">• 161 commands / 192 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>
@@ -207,7 +207,7 @@
   <text x="938" y="419" class="title-sm">stratomicon-server (MCP)</text>
   <text x="938" y="436" class="mono-purple">Stateless MCP 2026-07-28</text>
   <text x="938" y="456" class="label-muted">• POST /mcp or --stdio JSON-RPC</text>
-  <text x="938" y="473" class="label-muted">• 42 tools + stratomicon:// URIs</text>
+  <text x="938" y="473" class="label-muted">• 43 tools + stratomicon:// URIs</text>
   <text x="938" y="490" class="label-muted">• Blocks config/plugin/WS writes</text>
 
   <!-- ================= BOTTOM PANEL: TRANSPORT & CONCURRENCY ================= -->

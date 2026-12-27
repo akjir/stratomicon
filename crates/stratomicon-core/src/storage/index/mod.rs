@@ -7,6 +7,7 @@
 
 mod extract;
 mod fingerprint;
+mod graph;
 mod ledger;
 mod query;
 mod query_engine_exec;
@@ -17,6 +18,11 @@ mod service;
 mod store;
 mod sync;
 
+pub use self::graph::{
+    LinkGraph, LinkGraphEdge, LinkGraphNode, LinkGraphRequest, DEFAULT_GRAPH_LOCAL_HOPS,
+    DEFAULT_GRAPH_MAX_NODES, MAX_GRAPH_EDGES, MAX_GRAPH_HOPS, MAX_GRAPH_NODES,
+    MAX_GRAPH_SELECT_FIELDS,
+};
 pub use self::rebuild::{BuiltIndexRebuild, PreparedIndexRebuild};
 pub use self::schema::{
     EntityFilter, EntityPage, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,

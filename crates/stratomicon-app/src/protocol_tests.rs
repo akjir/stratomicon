@@ -684,6 +684,8 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     let optional_gallery =
         resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js");
     assert_eq!(optional_gallery.status_code, 200);
+    let optional_graph = resolve_protocol_response(&state, "/plugins/app-graph/ui/app-graph.js");
+    assert_eq!(optional_graph.status_code, 200);
 
     let pdf_asset = resolve_protocol_response(&state, "/plugins/app-pdf/ui/app-pdf.js");
     assert_eq!(pdf_asset.status_code, 200);
@@ -707,6 +709,11 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     );
     assert_eq!(
         resolve_protocol_response(&skeleton_state, "/plugins/app-gallery/ui/app-gallery.js")
+            .status_code,
+        404
+    );
+    assert_eq!(
+        resolve_protocol_response(&skeleton_state, "/plugins/app-graph/ui/app-graph.js")
             .status_code,
         404
     );

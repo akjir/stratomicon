@@ -57,6 +57,108 @@ export function createShellHostActions(context) {
 
     /** @type {Set<string>} */
     const closingWindowIds = new Set();
+
+    const commitActiveEntity = (nextEntity) => {
+        const previous = state.activeEntity ?? null;
+        const unchanged =
+            (previous === null && nextEntity === null) ||
+            (previous !== null &&
+                nextEntity !== null &&
+                previous.entityId === nextEntity.entityId &&
+                previous.relativePath === nextEntity.relativePath &&
+                previous.title === nextEntity.title &&
+                previous.windowId === nextEntity.windowId);
+        if (unchanged) {
+            return;
+        }
+        state.activeEntity = nextEntity;
+        emit("shell:active-entity-changed", nextEntity ? Object.freeze({ ...nextEntity }) : null);
+    };
+
+    const resolveFallbackActiveEntity = () => {
+        const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (focusedId !== null && state.windowActiveEntities.has(focusedId)) {
+            return state.windowActiveEntities.get(focusedId) ?? null;
+        }
+        const activeWorkspaceId = workspaceStore.getActiveWorkspaceId();
+        for (const win of workspaceStore.getWorkspaceWindows(activeWorkspaceId)) {
+            if (state.windowActiveEntities.has(win.windowId)) {
+                return state.windowActiveEntities.get(win.windowId) ?? null;
+            }
+        }
+        for (const entry of state.windowActiveEntities.values()) {
+            return entry;
+        }
+        return null;
+    };
+
+    const getActiveEntity = () =>
+        state.activeEntity ? Object.freeze({ ...state.activeEntity }) : null;
+
+    const setWindowActiveEntity = (windowId, entityInfo) => {
+        if (typeof windowId !== "string" || windowId.length === 0) {
+            return false;
+        }
+        if (entityInfo === null || entityInfo === undefined) {
+            const removed = state.windowActiveEntities.delete(windowId);
+            if (state.activeEntity?.windowId === windowId) {
+                commitActiveEntity(resolveFallbackActiveEntity());
+            }
+            return removed;
+        }
+        const rawEntityId = typeof entityInfo.entityId === "string" ? entityInfo.entityId.trim() : "";
+        if (rawEntityId.length === 0) {
+            return false;
+        }
+        const normalized = Object.freeze({
+            entityId: rawEntityId,
+            relativePath:
+                typeof entityInfo.relativePath === "string" && entityInfo.relativePath.length > 0
+                    ? entityInfo.relativePath
+                    : null,
+            title:
+                typeof entityInfo.title === "string" && entityInfo.title.length > 0
+                    ? entityInfo.title
+                    : null,
+            windowId,
+        });
+        state.windowActiveEntities.set(windowId, normalized);
+        const focusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        const currentActive = state.activeEntity;
+        const activeOwnerStillPresent =
+            currentActive !== null &&
+            state.windowActiveEntities.has(currentActive.windowId);
+        const shouldPromote =
+            focusedWindowId === windowId ||
+            !activeOwnerStillPresent ||
+            currentActive?.windowId === windowId;
+        if (shouldPromote) {
+            commitActiveEntity(normalized);
+        }
+        return true;
+    };
+
+    const syncActiveEntityForFocusedWindow = (focusedWindowId) => {
+        if (typeof focusedWindowId === "string" && state.windowActiveEntities.has(focusedWindowId)) {
+            commitActiveEntity(state.windowActiveEntities.get(focusedWindowId) ?? null);
+        }
+    };
+
+    const pruneClosedWindowActiveEntities = () => {
+        let removedActiveOwner = false;
+        for (const trackedWindowId of [...state.windowActiveEntities.keys()]) {
+            if (workspaceStore.getWindow(trackedWindowId) === null) {
+                state.windowActiveEntities.delete(trackedWindowId);
+                if (state.activeEntity?.windowId === trackedWindowId) {
+                    removedActiveOwner = true;
+                }
+            }
+        }
+        if (removedActiveOwner) {
+            commitActiveEntity(resolveFallbackActiveEntity());
+        }
+    };
+
     const appearance = createShellAppearanceController({
         documentObject,
         emit,
@@ -618,6 +720,7 @@ export function createShellHostActions(context) {
         duplicateFocused,
         ensureDefaultWindowOpen,
         focusWindowById,
+        getActiveEntity,
         handleKeyboardResizeSplit,
         handleLiveSplitRatio,
         handlePluginsChanged,
@@ -631,12 +734,15 @@ export function createShellHostActions(context) {
         openExternalLink,
         openFileHandlerWindow,
         openVaultFile,
+        pruneClosedWindowActiveEntities,
         pruneClosingWindowIds,
         redoLayout,
         reloadPlugins,
         resizeFocused,
+        setWindowActiveEntity,
         spawnWindowByType,
         splitFocusedWindow,
+        syncActiveEntityForFocusedWindow,
         syncPresetCommands: builtInCommands.syncPresetCommands,
     };
 }

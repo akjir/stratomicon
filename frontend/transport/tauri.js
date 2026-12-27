@@ -218,6 +218,7 @@ function createTauriCoreExecutors(invoke) {
         getEntity: (args) => invoke("get_entity", args),
         getHistorySnapshot: (args) => invoke("get_history_snapshot", args),
         getIndexHealth: () => invoke("get_index_health"),
+        getLinkGraph: (args) => invoke("get_link_graph", args),
         getLockTelemetry: () => invoke("get_lock_telemetry"),
         getLogs: () => invoke("get_logs"),
         getRuntimeStatus: () => invoke("get_runtime_status"),

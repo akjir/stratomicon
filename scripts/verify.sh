@@ -59,8 +59,8 @@ Full & Inner-Loop Modes:
                         server, app, pdf-wasm, or full stratomicon-* name). Repeatable.
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
                         tiling, plugin-host, views, shell, root, all). Repeatable.
-  --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-images, app-log,
-                        app-pdf, app-sync, app-table). Repeatable.
+  --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-graph, app-images,
+                        app-log, app-pdf, app-sync, app-table). Repeatable.
 
 Modifiers:
   --e2e                 Also run headless Chromium CDP E2E smoke suite (scripts/run-frontend-e2e.mjs).
@@ -684,6 +684,11 @@ tests_for_core_plugin() {
             ;;
         app-gallery)
             printf '%s\n' tests/frontend/app_gallery.test.mjs
+            ;;
+        app-graph)
+            printf '%s\n' \
+                tests/frontend/app_graph_model.test.mjs \
+                tests/frontend/app_graph_ui.test.mjs
             ;;
         app-images)
             printf '%s\n' tests/frontend/app_images.test.mjs

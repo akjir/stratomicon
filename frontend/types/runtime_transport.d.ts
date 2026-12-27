@@ -289,6 +289,7 @@ interface StratomiconTransport {
     getEntity: (entityId: string) => Promise<EntityDetail>;
     getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
     getIndexHealth?: () => Promise<IndexHealthSnapshot>;
+    getLinkGraph: (request?: LinkGraphRequest) => Promise<LinkGraph>;
     getLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
     getLogs: () => Promise<LogSnapshot>;
     getPlatformCapabilities: () => Promise<PlatformCapabilities>;
@@ -649,6 +650,7 @@ interface ScopedPluginTransport {
     getEntity?: (entityId: string) => Promise<EntityDetail>;
     getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
     getIndexHealth?: () => Promise<IndexHealthSnapshot>;
+    getLinkGraph?: (request?: LinkGraphRequest) => Promise<LinkGraph>;
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
     getSyncStatus?: () => Promise<SyncStatus>;

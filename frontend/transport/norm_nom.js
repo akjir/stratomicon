@@ -517,6 +517,120 @@ export function normalizeIndexStats(payload, transportKind) {
 }
 
 /**
+ * Validates an entity-blind vault or local `N`-hop link graph payload returned by `getLinkGraph`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LinkGraph}
+ */
+export function normalizeLinkGraph(payload, transportKind) {
+    const message = "Backend returned an invalid link graph payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const rawNodes = Array.isArray(record.nodes) ? record.nodes : null;
+    const rawEdges = Array.isArray(record.edges) ? record.edges : null;
+    const hasValidMeta =
+        (record.centerEntityId === null ||
+            record.centerEntityId === undefined ||
+            typeof record.centerEntityId === "string") &&
+        (record.maxHops === null ||
+            record.maxHops === undefined ||
+            Number.isFinite(record.maxHops)) &&
+        Number.isFinite(record.totalEntityCount) &&
+        Number.isFinite(record.totalEdgeCount) &&
+        Number.isFinite(record.unresolvedLinkCount) &&
+        typeof record.truncated === "boolean" &&
+        rawNodes !== null &&
+        rawEdges !== null;
+    if (!hasValidMeta || rawNodes === null || rawEdges === null) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+
+    /** @type {Array<LinkGraphNode>} */
+    const nodes = [];
+    for (const rawNode of rawNodes) {
+        const node = requireRecord(rawNode, message, transportKind);
+        const validNode =
+            typeof node.id === "string" &&
+            node.id.length > 0 &&
+            typeof node.relativePath === "string" &&
+            typeof node.directive === "string" &&
+            typeof node.titlePlain === "string" &&
+            Number.isFinite(node.blockCount) &&
+            Number.isFinite(node.incomingLinkCount) &&
+            Number.isFinite(node.outgoingLinkCount) &&
+            (node.hopDistance === null ||
+                node.hopDistance === undefined ||
+                Number.isFinite(node.hopDistance)) &&
+            Array.isArray(node.fields);
+        if (!validNode) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        nodes.push({
+            blockCount: Math.max(0, Math.trunc(/** @type {number} */ (node.blockCount))),
+            directive: /** @type {string} */ (node.directive),
+            fields: /** @type {Array<NomField>} */ (node.fields),
+            hopDistance:
+                node.hopDistance === null || node.hopDistance === undefined
+                    ? null
+                    : Math.max(0, Math.trunc(/** @type {number} */ (node.hopDistance))),
+            id: /** @type {string} */ (node.id),
+            incomingLinkCount: Math.max(
+                0,
+                Math.trunc(/** @type {number} */ (node.incomingLinkCount))
+            ),
+            outgoingLinkCount: Math.max(
+                0,
+                Math.trunc(/** @type {number} */ (node.outgoingLinkCount))
+            ),
+            relativePath: /** @type {string} */ (node.relativePath),
+            titlePlain: /** @type {string} */ (node.titlePlain),
+        });
+    }
+
+    /** @type {Array<LinkGraphEdge>} */
+    const edges = [];
+    for (const rawEdge of rawEdges) {
+        const edge = requireRecord(rawEdge, message, transportKind);
+        const validEdge =
+            typeof edge.sourceId === "string" &&
+            edge.sourceId.length > 0 &&
+            typeof edge.targetId === "string" &&
+            edge.targetId.length > 0 &&
+            Number.isFinite(edge.weight) &&
+            typeof edge.hasInline === "boolean" &&
+            typeof edge.hasFieldRef === "boolean";
+        if (!validEdge) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        edges.push({
+            hasFieldRef: /** @type {boolean} */ (edge.hasFieldRef),
+            hasInline: /** @type {boolean} */ (edge.hasInline),
+            sourceId: /** @type {string} */ (edge.sourceId),
+            targetId: /** @type {string} */ (edge.targetId),
+            weight: Math.max(1, Math.trunc(/** @type {number} */ (edge.weight))),
+        });
+    }
+
+    return {
+        centerEntityId:
+            typeof record.centerEntityId === "string" ? record.centerEntityId : null,
+        edges,
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
+        maxHops:
+            record.maxHops === null || record.maxHops === undefined
+                ? null
+                : Math.max(1, Math.trunc(/** @type {number} */ (record.maxHops))),
+        nodes,
+        totalEdgeCount: Math.max(0, Math.trunc(/** @type {number} */ (record.totalEdgeCount))),
+        totalEntityCount: Math.max(0, Math.trunc(/** @type {number} */ (record.totalEntityCount))),
+        truncated: /** @type {boolean} */ (record.truncated),
+        unresolvedLinkCount: Math.max(
+            0,
+            Math.trunc(/** @type {number} */ (record.unresolvedLinkCount))
+        ),
+    };
+}
+
+/**
  * Validates a structured `.nom` syntax or validation diagnostic payload.
  * @param {unknown} payload Raw deserialized diagnostic.
  * @param {string} transportKind Origin transport identifier.

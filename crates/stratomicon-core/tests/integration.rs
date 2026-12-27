@@ -8,6 +8,7 @@
 mod api_config_logs;
 mod api_entities;
 mod api_files;
+mod api_graph;
 mod api_pagination;
 mod api_plugins;
 mod api_vault;

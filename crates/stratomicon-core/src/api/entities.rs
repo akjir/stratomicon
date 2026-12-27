@@ -28,7 +28,8 @@ use crate::services::change_group::{
 use crate::services::{DocumentService, EventLogSink, QueryService, RecordedChangeGroupStep};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
 use crate::storage::index::{
-    BuiltIndexRebuild, EntityFilter, EntityPage, IndexRepairReport, PreparedIndexRebuild,
+    BuiltIndexRebuild, EntityFilter, EntityPage, IndexRepairReport, LinkGraph, LinkGraphRequest,
+    PreparedIndexRebuild,
 };
 
 impl CoreApi {
@@ -227,6 +228,20 @@ impl CoreApi {
     /// Returns [`CoreError::VaultNotOpen`] when no vault is currently open.
     pub fn get_index_health(&self) -> Result<IndexHealthSnapshot, CoreError> {
         self.vault_session.get_index_health()
+    }
+
+    /// Queries the entity-blind global vault link graph or a local `N`-hop neighborhood around
+    /// `request.center_entity_id` over the disposable `SQLite` index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, [`CoreError::IndexDegraded`]
+    /// when the index is degraded or rebuilding, [`CoreError::InvalidIdentifier`] or
+    /// [`CoreError::InvalidQuery`] on invalid request parameters, [`CoreError::EntityNotFound`]
+    /// when `center_entity_id` is absent, or [`CoreError::IndexFailure`] on `SQLite` errors.
+    pub fn get_link_graph(&self, request: &LinkGraphRequest) -> Result<LinkGraph, CoreError> {
+        let open_vault = self.vault_session.open_vault_ref()?;
+        QueryService::new(open_vault).get_link_graph(request)
     }
 
     /// Inserts a new Top-Level Block immediately after `after_block_id` through

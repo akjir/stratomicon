@@ -4,14 +4,15 @@
 //! Entity-blind `.nom` CRUD, schema introspection, folder lifecycle, and indexing on [`CoreBridge`].
 
 use stratomicon_core::{
-    CoreApi, CoreReadSession, DeleteBlockRequest, EntityFilter, RemoveEntityFieldRequest,
+    CoreApi, CoreReadSession, DeleteBlockRequest, EntityFilter, LinkGraphRequest,
+    RemoveEntityFieldRequest,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::{
     CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntityPageDto, EntitySummaryDto,
-    IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, RawNomSaveResultDto,
-    RawNomValidationDto,
+    IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, LinkGraphDto, LinkGraphRequestDto,
+    RawNomSaveResultDto, RawNomValidationDto,
 };
 use crate::entity_patches::{
     AppendBlockRequestDto, DeleteBlockRequestDto, EntityMutationResultDto,
@@ -149,6 +150,26 @@ impl CoreBridge {
             CoreApi::get_index_health,
         )
         .map(IndexHealthSnapshotDto::from)
+    }
+
+    /// Queries the entity-blind global vault link graph or a local `N`-hop neighborhood over the
+    /// parallel read pool without contending on the single-writer mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the index is degraded or rebuilding,
+    /// request parameters are invalid, the center entity is missing, or querying fails.
+    pub fn get_link_graph(
+        &self,
+        request_dto: LinkGraphRequestDto,
+    ) -> Result<LinkGraphDto, CoreBridgeError> {
+        let request = LinkGraphRequest::from(request_dto);
+        self.read_parallel(
+            "get_link_graph",
+            |read| read.get_link_graph(&request),
+            |core| core.get_link_graph(&request),
+        )
+        .map(LinkGraphDto::from)
     }
 
     /// Inserts a new Top-Level Block immediately after `after_block_id` enforcing `expected_revision` OCC.

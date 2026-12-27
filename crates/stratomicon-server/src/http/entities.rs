@@ -12,7 +12,9 @@ use axum::{Json, Router};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto, VaultQueryDto};
+use stratomicon_protocol::{
+    CreateEntityRequestDto, EntityFilterDto, LinkGraphRequestDto, NomFileDto, VaultQueryDto,
+};
 
 use crate::error::ServerError;
 use crate::security;
@@ -45,6 +47,35 @@ struct EntityIdBody {
     entity_id: String,
     #[serde(default)]
     expected_revision: Option<String>,
+}
+
+/// Request wrapper for `POST /api/entities/graph` accepting either `{ "request": LinkGraphRequestDto }`
+/// (frontend transport convention) or a direct flattened [`LinkGraphRequestDto`].
+#[derive(Default)]
+struct GetLinkGraphBody(LinkGraphRequestDto);
+
+impl<'de> Deserialize<'de> for GetLinkGraphBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut map = JsonMap::deserialize(deserializer)?;
+        if let Some(inner) = map.remove("request") {
+            if !map.is_empty() {
+                return Err(DeError::custom(
+                    "wrapped request envelope must not contain sibling keys",
+                ));
+            }
+            if inner.is_null() {
+                return Ok(Self(LinkGraphRequestDto::default()));
+            }
+            let parsed = LinkGraphRequestDto::deserialize(inner).map_err(DeError::custom)?;
+            return Ok(Self(parsed));
+        }
+        let parsed =
+            LinkGraphRequestDto::deserialize(JsonValue::Object(map)).map_err(DeError::custom)?;
+        Ok(Self(parsed))
+    }
 }
 
 /// Request wrapper for `POST /api/entities/list`.
@@ -190,6 +221,7 @@ pub(super) fn router() -> Router<ServerState> {
     Router::new()
         .route("/api/schema", get(handle_get_active_schema))
         .route("/api/query", post(handle_query_vault))
+        .route("/api/entities/graph", post(handle_get_link_graph))
         .route("/api/entities/list", post(handle_list_entities))
         .route("/api/entities/page", post(handle_list_entities_page))
         .route("/api/entities/create", post(handle_create_entity))
@@ -304,6 +336,16 @@ async fn handle_get_index_health(
     let health = run_blocking(move || Ok(state.core().get_index_health()?)).await?;
     middleware::log_debug("index", "Handled GET /api/index/health.");
     Ok(Json(health).into_response())
+}
+
+/// Handles `POST /api/entities/graph`, returning the global or local `N`-hop vault link graph.
+async fn handle_get_link_graph(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(GetLinkGraphBody(request)): BoundedOptionalJson<GetLinkGraphBody>,
+) -> Result<Response, ServerError> {
+    let graph = run_blocking(move || Ok(state.core().get_link_graph(request)?)).await?;
+    middleware::log_debug("index", "Handled POST /api/entities/graph.");
+    Ok(Json(graph).into_response())
 }
 
 /// Handles `POST /api/entities/list`.

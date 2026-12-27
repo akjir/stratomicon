@@ -26,6 +26,7 @@ use crate::revision::Revision;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath, INTERNAL_METADATA_DIRECTORY};
 use crate::storage::files::FileStore;
 
+use super::graph::{LinkGraph, LinkGraphRequest};
 use super::ledger::{
     recovery_ledger_path, sanitize_index_error, IndexHealthTracker, RecoveryLedgerLoadOutcome,
     RecoveryLedgerState,
@@ -237,6 +238,28 @@ impl IndexService {
         target_entity_id: &str,
     ) -> Result<Vec<BacklinkEntry>, CoreError> {
         self.require_index()?.get_backlinks(target_entity_id)
+    }
+
+    /// Queries the entity-blind global or local `N`-hop link graph against the active index,
+    /// rejecting [`IndexHealthStatus::Degraded`] and [`IndexHealthStatus::Rebuilding`] with
+    /// [`CoreError::IndexDegraded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::InvalidIdentifier`],
+    /// [`CoreError::InvalidQuery`], [`CoreError::EntityNotFound`], or [`CoreError::IndexFailure`].
+    pub(crate) fn get_link_graph(
+        &self,
+        request: &LinkGraphRequest,
+    ) -> Result<LinkGraph, CoreError> {
+        let health_status = self.health.status();
+        if matches!(
+            health_status,
+            IndexHealthStatus::Degraded | IndexHealthStatus::Rebuilding
+        ) {
+            return Err(CoreError::IndexDegraded);
+        }
+        self.require_index()?.get_link_graph(request, health_status)
     }
 
     /// Lists all outgoing links emitted by `source_entity_id` with live target resolution.

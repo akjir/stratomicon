@@ -26,6 +26,7 @@ use stratomicon_library::{
 const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &[
     "app-docs",
     "app-gallery",
+    "app-graph",
     "app-images",
     "app-log",
     "app-pdf",

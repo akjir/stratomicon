@@ -1733,6 +1733,10 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     const appGalleryFiles = fs
         .readdirSync(appGalleryDirectory)
         .filter((fileName) => fileName.endsWith(".js"));
+    const appGraphDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-graph", "ui");
+    const appGraphFiles = fs
+        .readdirSync(appGraphDirectory)
+        .filter((fileName) => fileName.endsWith(".js"));
     const appPdfDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-pdf", "ui");
     const appPdfFiles = fs
         .readdirSync(appPdfDirectory)
@@ -1763,6 +1767,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             allowTauri: false,
             label: `plugins/core/app-gallery/ui/${fileName}`,
             path: path.join(appGalleryDirectory, fileName),
+        })),
+        ...appGraphFiles.map((fileName) => ({
+            allowTauri: false,
+            label: `plugins/core/app-graph/ui/${fileName}`,
+            path: path.join(appGraphDirectory, fileName),
         })),
         {
             allowTauri: false,
@@ -4978,5 +4987,111 @@ test("transport parity: link handlers list/set, plugin linkHandlers, and safe ex
     await assert.rejects(
         () => httpAdapter.openLocalPathInFileManager("/home/user/docs"),
         (error) => error instanceof TransportError && error.code === "external_open_unsupported"
+    );
+});
+
+test("getLinkGraph normalizes global and local snapshots identically across HTTP and Tauri transports and rejects malformed payloads", async () => {
+    const samplePayload = {
+        centerEntityId: "4aLpHa0001",
+        edges: [
+            {
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: "4aLpHa0001",
+                targetId: "4sTuB00002",
+                weight: 2,
+            },
+        ],
+        indexStatus: "current",
+        maxHops: 2,
+        nodes: [
+            {
+                blockCount: 3,
+                directive: "document",
+                fields: [],
+                hopDistance: 0,
+                id: "4aLpHa0001",
+                incomingLinkCount: 0,
+                outgoingLinkCount: 1,
+                relativePath: "alpha.nom",
+                titlePlain: "Alpha",
+            },
+            {
+                blockCount: 0,
+                directive: "document",
+                fields: [],
+                hopDistance: 1,
+                id: "4sTuB00002",
+                incomingLinkCount: 1,
+                outgoingLinkCount: 0,
+                relativePath: "stub.nom",
+                titlePlain: "Stub",
+            },
+        ],
+        totalEdgeCount: 1,
+        totalEntityCount: 2,
+        truncated: false,
+        unresolvedLinkCount: 1,
+    };
+
+    const tauriCalls = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            invoke: async (command, args) => {
+                tauriCalls.push({ args, command });
+                if (args?.request?.centerEntityId === "bad-payload") {
+                    return { invalid: true };
+                }
+                return samplePayload;
+            },
+        },
+    });
+
+    const httpCalls = [];
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:41234",
+        fetchImpl: async (url, init) => {
+            httpCalls.push({ body: init?.body ? JSON.parse(String(init.body)) : null, method: init?.method, url });
+            const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
+            const body =
+                parsedBody?.request?.centerEntityId === "bad-payload"
+                    ? { invalid: true }
+                    : samplePayload;
+            return {
+                headers: new Headers({ "content-type": "application/json" }),
+                async json() {
+                    return structuredClone(body);
+                },
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify(body),
+            };
+        },
+    });
+
+    const request = {
+        centerEntityId: "4aLpHa0001",
+        includeOrphans: true,
+        maxHops: 2,
+        selectFields: ["tags"],
+    };
+    const [tauriGraph, httpGraph] = await Promise.all([
+        tauriAdapter.getLinkGraph(request),
+        httpAdapter.getLinkGraph(request),
+    ]);
+    assert.deepEqual(tauriGraph, httpGraph);
+    assert.equal(tauriGraph.nodes[1].blockCount, 0);
+    assert.equal(tauriGraph.unresolvedLinkCount, 1);
+    assert.equal(tauriCalls[0].command, "get_link_graph");
+    assert.equal(httpCalls[0].method, "POST");
+    assert.ok(httpCalls[0].url.endsWith("/api/entities/graph"));
+
+    await assert.rejects(
+        () => tauriAdapter.getLinkGraph({ centerEntityId: "bad-payload" }),
+        (error) => error instanceof TransportError && error.code === "invalid_response"
+    );
+    await assert.rejects(
+        () => httpAdapter.getLinkGraph({ centerEntityId: "bad-payload" }),
+        (error) => error instanceof TransportError && error.code === "invalid_response"
     );
 });

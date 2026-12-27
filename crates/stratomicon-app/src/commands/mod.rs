@@ -65,6 +65,7 @@ macro_rules! build_tauri_invoke_handler {
             entities::get_active_schema,
             entities::get_entity,
             entities::get_index_health,
+            entities::get_link_graph,
             entities::list_entities,
             entities::list_entities_page,
             entities::list_folders,

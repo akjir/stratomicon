@@ -1517,6 +1517,14 @@ interface ShellCommandRegistry {
     unregisterPluginCommands: (pluginId: string) => number;
 }
 
+/** Entity-blind metadata describing the currently focused `.nom` entity across tiled windows. */
+interface ShellActiveEntityInfo {
+    entityId: string;
+    relativePath: string | null;
+    title: string | null;
+    windowId: string;
+}
+
 /** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
 interface ShellPluginApi {
     closeSettings: () => void;
@@ -1526,6 +1534,7 @@ interface ShellPluginApi {
     emit: (eventName: string, payload?: unknown) => void;
     fileViews: Readonly<ShellFileViewsApi>;
     focusWindow: (windowId: string) => boolean;
+    getActiveEntity?: () => Readonly<ShellActiveEntityInfo> | null;
     getFocusedWindowId: () => string | null;
     getOpenWindows: () => ReadonlyArray<Readonly<ShellOpenWindowInfo>>;
     getPlatformCapabilities: () => PlatformCapabilities | null;
@@ -1624,6 +1633,10 @@ interface ShellPluginApi {
         windowMode?: TileWindowMode;
     }) => () => void;
     setTheme: (nextTheme: string) => void;
+    setWindowActiveEntity?: (
+        windowId: string,
+        entityInfo: { entityId: string; relativePath?: string | null; title?: string | null } | null
+    ) => boolean;
     showConfirm: (spec: ShellDialogSpec) => Promise<boolean>;
     showContextMenu: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
     showDialog: (spec: ShellDialogSpec) => { close: () => void };
@@ -1703,6 +1716,7 @@ interface ShellLoadedPluginHandle {
 
 /** Monomorphic mutable state object owned by `createShellHost`. */
 interface ShellHostState {
+    activeEntity: Readonly<ShellActiveEntityInfo> | null;
     activeVaultEpoch: number;
     coreEventUnsubscribe: CoreEventSubscriptionDispose | null;
     disposed: boolean;
@@ -1731,6 +1745,7 @@ interface ShellHostState {
     uiDensity: "comfortable" | "compact";
     vaultSnapshot: VaultSnapshot | null;
     vaultTransitionGeneration: number;
+    windowActiveEntities: Map<string, Readonly<ShellActiveEntityInfo>>;
     windowCloseRequestedUnsubscribe: (() => void) | null;
     windowHeaderMode: "auto" | "pinned";
     windowState: WindowState;
@@ -1832,6 +1847,7 @@ interface ShellPluginManagerContext {
     fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"];
     focusWindowById: (windowId: string) => boolean;
     focusWindowFromSandbox?: (windowId: string) => void;
+    getActiveEntity?: () => Readonly<ShellActiveEntityInfo> | null;
     getFocusedPluginId: () => string | null;
     getWindowShell?: (windowId: string) => MountedWindowShell | null;
     globalObject: StratomiconGlobalObject;
@@ -1876,6 +1892,10 @@ interface ShellPluginManagerContext {
         ) => Readonly<PluginStateApi>;
     };
     setTheme: (nextTheme: string) => void;
+    setWindowActiveEntity?: (
+        windowId: string,
+        entityInfo: { entityId: string; relativePath?: string | null; title?: string | null } | null
+    ) => boolean;
     settingsController: ShellSettingsController;
     spawnWindowByType: (
         typeId: string,

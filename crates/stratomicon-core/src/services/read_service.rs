@@ -34,7 +34,7 @@ use crate::storage::files::{
 };
 use crate::storage::index::{
     encode_offset_cursor, resolve_pagination_offset, EntityFilter, EntityPage, IndexReadPool,
-    ReadOnlyVaultIndex,
+    LinkGraph, LinkGraphRequest, ReadOnlyVaultIndex,
 };
 
 use super::document::ResolvedVaultFileHandle;
@@ -90,6 +90,18 @@ impl CoreReadHandle {
     /// Returns [`CoreError::VaultNotOpen`] when no vault is currently open.
     pub fn get_index_health(&self) -> Result<IndexHealthSnapshot, CoreError> {
         self.begin_read().get_index_health()
+    }
+
+    /// Queries the entity-blind global or local `N`-hop link graph over a WAL read-only connection,
+    /// rejecting [`IndexHealthStatus::Degraded`] and [`IndexHealthStatus::Rebuilding`] with
+    /// [`CoreError::IndexDegraded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the index is degraded or rebuilding, parameters
+    /// are invalid, the center entity does not exist, or the `SQLite` query fails.
+    pub fn get_link_graph(&self, request: &LinkGraphRequest) -> Result<LinkGraph, CoreError> {
+        self.begin_read().get_link_graph(request)
     }
 
     /// Lists or searches indexed `.nom` entities matching `filter` over a WAL read-only connection.
@@ -325,6 +337,28 @@ impl CoreReadSession {
         let (health, wait) = snapshot.read_pool.health_snapshot()?;
         self.record_wait(wait);
         Ok(health)
+    }
+
+    /// Queries the entity-blind global or local `N`-hop link graph over a WAL read-only connection,
+    /// rejecting [`IndexHealthStatus::Degraded`] and [`IndexHealthStatus::Rebuilding`] with
+    /// [`CoreError::IndexDegraded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the index is degraded or rebuilding, parameters
+    /// are invalid, the center entity does not exist, or the `SQLite` query fails.
+    pub fn get_link_graph(&self, request: &LinkGraphRequest) -> Result<LinkGraph, CoreError> {
+        let snapshot = self.active_vault_snapshot()?;
+        let (connection, wait) = snapshot.read_pool.acquire()?;
+        self.record_wait(wait);
+        let health_status = connection.health_status();
+        if matches!(
+            health_status,
+            IndexHealthStatus::Degraded | IndexHealthStatus::Rebuilding
+        ) {
+            return Err(CoreError::IndexDegraded);
+        }
+        connection.index()?.get_link_graph(request, health_status)
     }
 
     /// Lists or searches indexed `.nom` entities matching `filter`.

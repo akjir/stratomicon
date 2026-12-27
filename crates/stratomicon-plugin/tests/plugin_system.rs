@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.30.0");
+    assert_eq!(app_docs.version, "0.31.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -1098,8 +1098,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must still load optional core plugins");
     assert!(
-        loaded >= 4,
-        "expected optional core plugins (app-gallery, app-images, app-pdf, app-table) to load"
+        loaded >= 5,
+        "expected optional core plugins (app-gallery, app-graph, app-images, app-pdf, app-table) to load"
     );
 
     let plugins = registry.list_plugins();
@@ -1109,6 +1109,7 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     );
     assert!(registry.is_known_core_plugin("app-docs"));
     assert!(registry.is_known_core_plugin("app-gallery"));
+    assert!(registry.is_known_core_plugin("app-graph"));
     assert!(registry.is_known_core_plugin("app-images"));
     assert!(registry.is_known_core_plugin("app-log"));
     assert!(registry.is_known_core_plugin("app-pdf"));
@@ -1118,7 +1119,13 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         !registry.is_known_core_plugin("unknown-external"),
         "unknown plugin IDs must not receive Core quotas"
     );
-    for optional_id in ["app-gallery", "app-images", "app-pdf", "app-table"] {
+    for optional_id in [
+        "app-gallery",
+        "app-graph",
+        "app-images",
+        "app-pdf",
+        "app-table",
+    ] {
         assert!(
             plugins.iter().any(|entry| entry.id == optional_id),
             "non-required core plugin {optional_id} must remain registered"
@@ -1173,6 +1180,7 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     for excluded_id in [
         "app-docs",
         "app-gallery",
+        "app-graph",
         "app-images",
         "app-log",
         "app-pdf",
@@ -1198,13 +1206,19 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     ));
 
     // In contrast, @required excludes only required Core plugins while keeping optional Core
-    // app-* plugins (app-gallery, app-images, app-pdf, app-table) active.
+    // app-* plugins (app-gallery, app-graph, app-images, app-pdf, app-table) active.
     let mut optional_only_registry = PluginRegistry::new(PluginTrustPolicy::new());
     let optional_loaded = optional_only_registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must keep optional core app-* plugins active");
-    assert_eq!(optional_loaded, 4);
-    for optional_id in ["app-gallery", "app-images", "app-pdf", "app-table"] {
+    assert_eq!(optional_loaded, 5);
+    for optional_id in [
+        "app-gallery",
+        "app-graph",
+        "app-images",
+        "app-pdf",
+        "app-table",
+    ] {
         assert!(
             optional_only_registry.is_plugin_active(optional_id),
             "optional core plugin {optional_id} must stay active under @required"
@@ -3495,4 +3509,59 @@ plugin 7eXtDpWm01 2026-12-27T00:00:00Z {
         recorded.iter().any(|id| id == "ext-dep-wasm"),
         "surviving dependent deactivated by clear_origin must have its WASM module evicted: {recorded:?}"
     );
+}
+
+#[test]
+fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
+    use stratomicon_plugin::{SlotPlacement, UiRegion, WindowMode};
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins dir must load");
+
+    let app_graph = registry
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "app-graph")
+        .expect("bundled core app-graph plugin must be discovered");
+
+    assert_eq!(app_graph.name, "Link graph");
+    assert_eq!(app_graph.version, "0.1.0");
+    assert_eq!(app_graph.origin, PluginOrigin::Core);
+    assert!(
+        !app_graph.required,
+        "app-graph must be an optional Core plugin"
+    );
+    assert!(
+        !app_graph.wasm_declared,
+        "app-graph must be purely visual without WASM"
+    );
+    assert_eq!(
+        app_graph.ui.as_ref().map(|ui| ui.entry.as_str()),
+        Some("ui/app-graph.js")
+    );
+    assert_eq!(
+        app_graph.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
+        Some("ui/app-graph.css")
+    );
+
+    let window_slot = app_graph
+        .ui_slots
+        .iter()
+        .find(|slot| slot.id == "graph")
+        .expect("app-graph must declare graph window slot");
+    assert_eq!(window_slot.region, UiRegion::Window);
+    assert_eq!(window_slot.window_mode, Some(WindowMode::Multi));
+    assert_eq!(window_slot.placement, Some(SlotPlacement::Top));
+    assert_eq!(window_slot.icon.as_deref(), Some("graph"));
+    assert_eq!(window_slot.order, 25);
+
+    let settings_slot = app_graph
+        .ui_slots
+        .iter()
+        .find(|slot| slot.id == "graph-settings")
+        .expect("app-graph must declare graph-settings slot");
+    assert_eq!(settings_slot.region, UiRegion::Settings);
+    assert_eq!(settings_slot.order, 28);
 }

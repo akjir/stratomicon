@@ -9,8 +9,8 @@ use crate::commands;
 use crate::dto::{
     ActiveSchemaDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
     EntityPageDto, EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
-    NomFileDto, QueryResultDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
-    VaultQueryDto,
+    LinkGraphDto, LinkGraphRequestDto, NomFileDto, QueryResultDto, RawNomSaveResultDto,
+    RawNomValidationDto, RenamedFolderDto, VaultQueryDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -119,6 +119,21 @@ pub(crate) async fn get_index_health(
         "index",
         "Handled get_index_health IPC request.",
         |app_state| app_state.core().get_index_health(),
+    )
+    .await
+}
+
+/// Handles the `get_link_graph` IPC command returning the global or local `N`-hop vault link graph.
+#[tauri::command]
+pub(crate) async fn get_link_graph(
+    request: Option<LinkGraphRequestDto>,
+    state: State<'_, AppState>,
+) -> Result<LinkGraphDto, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "index",
+        "Handled get_link_graph IPC request.",
+        move |app_state| app_state.core().get_link_graph(request.unwrap_or_default()),
     )
     .await
 }

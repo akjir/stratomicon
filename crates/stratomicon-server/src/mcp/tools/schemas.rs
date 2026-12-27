@@ -16,9 +16,9 @@ pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
     TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
 }
 
-/// Builds the complete static list of 42 MCP tool schema definitions sorted ascending by `name`.
+/// Builds the complete static list of 43 MCP tool schema definitions sorted ascending by `name`.
 fn build_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(42);
+    let mut definitions = Vec::with_capacity(43);
     definitions.extend(change_group_tool_definitions());
     definitions.extend(entity_mutation_tool_definitions());
     definitions.extend(entity_patch_tool_definitions());
@@ -324,6 +324,22 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
             "name": "get_active_schema",
             "description": "Return the compiled read-only STRAT-RULESET 0.5.0 schema across active plugins.",
             "inputSchema": { "type": "object", "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "get_link_graph",
+            "description": "Return the global vault link graph or a local N-hop neighborhood (1..=5 hops) around centerEntityId with node metadata, block_count, link counts, optional selectFields projection, and deduplicated directed edges.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "centerEntityId": { "type": ["string", "null"] },
+                    "includeOrphans": { "type": "boolean", "default": true },
+                    "maxHops": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
+                    "maxNodes": { "type": ["integer", "null"], "minimum": 1, "maximum": 5000 },
+                    "selectFields": { "type": ["array", "null"], "maxItems": 64, "items": { "type": "string" } }
+                }
+            },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
@@ -751,9 +767,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_42_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_43_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 42);
+        assert_eq!(definitions.len(), 43);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))

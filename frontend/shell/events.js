@@ -164,6 +164,11 @@ export function createShellEventController(options) {
         pluginManager.unloadExternalUiPlugins();
         pluginManager.trimLazyPluginRuntimes?.();
         state.vaultSnapshot = null;
+        state.windowActiveEntities?.clear();
+        if (state.activeEntity !== null) {
+            state.activeEntity = null;
+            emit("shell:active-entity-changed", null);
+        }
         vaultController.setVaultPath(null);
         settingsController.setExternalPluginsPath(null);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);

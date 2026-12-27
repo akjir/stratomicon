@@ -40,6 +40,7 @@ const SINGLE_KEY_TRANSPORT_METHODS = Object.freeze([
     ["createFolder", "relativePath", false],
     ["getEntity", "entityId", false],
     ["getHistorySnapshot", "entryId", false],
+    ["getLinkGraph", "request", true],
     ["queryVault", "query", true],
 ]);
 const SYSTEM_FS_NO_ARG_METHODS = Object.freeze(["emptyTrash", "getCapabilities", "listPlaces", "listTrash"]);

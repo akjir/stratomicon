@@ -43,6 +43,7 @@ pub(crate) fn call_tool(
         "get_entity" => executors::execute_get_entity(&mcp_state, arguments),
         "get_history_snapshot" => executors::execute_get_history_snapshot(&mcp_state, arguments),
         "get_index_health" => executors::execute_get_index_health(&mcp_state, &arguments),
+        "get_link_graph" => executors::execute_get_link_graph(&mcp_state, arguments),
         "get_runtime_status" => executors::execute_get_runtime_status(&mcp_state, &arguments),
         "get_sync_conflict" => executors::execute_get_sync_conflict(&mcp_state, arguments),
         "get_sync_rules_for" => executors::execute_get_sync_rules_for(&mcp_state, arguments),

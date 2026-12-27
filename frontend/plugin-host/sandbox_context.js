@@ -434,6 +434,7 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("transport.getChangeGroup", { changeGroupId }),
         getEntity: (entityId) => sendRpcRequest("transport.getEntity", { entityId }),
         getHistorySnapshot: (entryId) => sendRpcRequest("transport.getHistorySnapshot", { entryId }),
+        getLinkGraph: (request = {}) => sendRpcRequest("transport.getLinkGraph", { request }),
         getSyncRulesFor: (relativePath) =>
             sendRpcRequest("transport.getSyncRulesFor", { relativePath }),
         insertBlockAfter: (request) => sendRpcRequest("transport.insertBlockAfter", { request }),

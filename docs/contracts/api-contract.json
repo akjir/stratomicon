@@ -1085,6 +1085,49 @@
       }
     },
     {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_link_graph"
+      },
+      "errorCodes": [
+        "entity_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_identifier",
+        "invalid_query",
+        "invalid_tool_arguments",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getLinkGraph",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "get_link_graph",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ request?: LinkGraphRequestDto }",
+      "responseType": "LinkGraphDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/graph"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_link_graph"
+        },
+        "tauri": {
+          "command": "get_link_graph",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "diagnostics",
       "coreBridge": {
         "exposed": true,

@@ -9,6 +9,7 @@ import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBasePaneRuntime & {
+ *   lastReportedActiveEntityKey?: string,
  *   lastShellDirty?: boolean | null,
  *   lastShellTitle?: string | null,
  *   pluginHostRenderSeq?: number,
@@ -82,6 +83,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         isCommittingInline: false,
         isPreservingDisplayScroll: false,
         isPrimaryDom: false,
+        lastReportedActiveEntityKey: "",
         lastSavedRawSource: "",
         lastShellDirty: null,
         lastShellIcon: null,

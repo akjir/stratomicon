@@ -16,7 +16,7 @@ Stratomicon's App Shell (`frontend/`) provides a domain-neutral three-region win
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
 
-Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, and optional Core `app-images`, `app-gallery`, and `app-pdf`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
+Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, and optional Core `app-images`, `app-gallery`, `app-graph`, `app-pdf`, and `app-table`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
 
 ![Plugin isolation architecture and uniform abstraction layers](../assets/plugin-isolation-architecture.svg)
 
@@ -27,7 +27,7 @@ Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, an
 | **Declarative-Only** | `task-tracker` | Host built-in renderer (0 JS, 0 WASM) | `DataModelOnly` (`Low` risk) | Multi-window (`table`, `list`, `board`) |
 | **External JS UI** | `mock-external` | Dedicated `<iframe sandbox="allow-scripts">` per window | `IframeSandbox` (`Medium (Sandboxed UI)`): opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC | `window_mode single` or `multi` + in-frame `windowShell` drawers + all 7 `context.ui` namespaces |
 | **Sandboxed WASM** | `app-pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
-| **Verified Core** | `app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `app-pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `app-images` (`multi` viewer `placement none` + `window_slot` file/block handlers), `app-gallery` (`single`, `requires app-images`), `app-pdf` (`multi` viewer `placement none` + `window_slot` file handler + optional WASM toolkit) |
+| **Verified Core** | `app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `app-graph`, `app-pdf`, `app-table` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `app-images` (`multi` viewer `placement none` + `window_slot` file/block handlers), `app-gallery` (`single`, `requires app-images`), `app-graph` (`multi` interactive link graph), `app-pdf` (`multi` viewer `placement none` + `window_slot` file handler + optional WASM toolkit), `app-table` (`.nom` table & query block handlers) |
 
 ### Window Cardinality, Drag Zones, and Entity-Blind Routing
 

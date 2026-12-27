@@ -24,6 +24,7 @@ const OPTIONAL_FILE_READ_METHODS = Object.freeze([
         "getHistorySnapshot",
         (rawTransport, entryId) => rawTransport.getHistorySnapshot(entryId),
     ],
+    ["getLinkGraph", (rawTransport, request = {}) => rawTransport.getLinkGraph(request)],
     [
         "listDocumentHistory",
         (rawTransport, request = {}) => rawTransport.listDocumentHistory(request),
@@ -155,6 +156,7 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "session-state:changed",
     "session-state:flush",
     "session-state:reset",
+    "shell:active-entity-changed",
     "shell:external-file-drop",
     "shell:open-entity",
     "shell:open-link",

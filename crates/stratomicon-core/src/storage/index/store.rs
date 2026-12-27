@@ -22,6 +22,7 @@ use crate::runtime::RelativeNomPath;
 
 use super::extract::prepare_entity_rows_with_validation;
 use super::fingerprint::compute_ruleset_fingerprint;
+use super::graph::{query_link_graph, LinkGraph, LinkGraphRequest};
 use super::query::{
     attach_fields_to_summaries, build_count_entities_query, build_list_entities_query,
     collect_rows, folder_prefix_bounds, map_backlink_row, map_entity_summary_row,
@@ -120,6 +121,20 @@ impl ReadOnlyVaultIndex {
         target_entity_id: &str,
     ) -> Result<Vec<BacklinkEntry>, CoreError> {
         self.inner.get_backlinks(target_entity_id)
+    }
+
+    /// Queries the entity-blind global or local `N`-hop link graph over this read-only WAL handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidIdentifier`], [`CoreError::InvalidQuery`],
+    /// [`CoreError::EntityNotFound`], or [`CoreError::IndexFailure`].
+    pub(crate) fn get_link_graph(
+        &self,
+        request: &LinkGraphRequest,
+        index_status: IndexHealthStatus,
+    ) -> Result<LinkGraph, CoreError> {
+        self.inner.get_link_graph(request, index_status)
     }
 
     /// Lists all outgoing links emitted by `source_entity_id` with live target resolution.
@@ -490,6 +505,20 @@ impl VaultIndex {
             .query_map(params![target_entity_id], map_backlink_row)
             .map_err(wrap_sqlite_error)?;
         collect_rows(rows)
+    }
+
+    /// Queries the entity-blind global or local `N`-hop link graph from the indexed tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidIdentifier`], [`CoreError::InvalidQuery`],
+    /// [`CoreError::EntityNotFound`], or [`CoreError::IndexFailure`].
+    pub(crate) fn get_link_graph(
+        &self,
+        request: &LinkGraphRequest,
+        index_status: IndexHealthStatus,
+    ) -> Result<LinkGraph, CoreError> {
+        query_link_graph(&self.connection, request, index_status)
     }
 
     /// Lists all outgoing links emitted by `source_entity_id` with live target resolution.

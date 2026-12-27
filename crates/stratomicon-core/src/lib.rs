@@ -168,7 +168,9 @@ pub use crate::storage::files::{
     MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
 };
 pub use crate::storage::index::{
-    EntityFilter, EntityPage, IndexRepairReport, MAX_INDEXED_BLOCK_FIELDS_PER_FILE,
+    EntityFilter, EntityPage, IndexRepairReport, LinkGraph, LinkGraphEdge, LinkGraphNode,
+    LinkGraphRequest, DEFAULT_GRAPH_LOCAL_HOPS, DEFAULT_GRAPH_MAX_NODES, MAX_GRAPH_EDGES,
+    MAX_GRAPH_HOPS, MAX_GRAPH_NODES, MAX_GRAPH_SELECT_FIELDS, MAX_INDEXED_BLOCK_FIELDS_PER_FILE,
     MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES,
     MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
 };

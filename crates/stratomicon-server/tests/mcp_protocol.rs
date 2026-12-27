@@ -227,7 +227,8 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 42);
+        assert_eq!(tool_names.len(), 43);
+        assert!(tool_names.contains(&"get_link_graph"));
         assert!(tool_names.contains(&"query_vault"));
         assert!(tool_names.contains(&"list_sync_conflicts"));
         assert!(tool_names.contains(&"get_sync_conflict"));

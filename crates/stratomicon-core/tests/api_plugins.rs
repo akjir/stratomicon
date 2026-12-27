@@ -309,6 +309,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
+        core.read_plugin_asset("app-graph", "ui/app-graph.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
+    assert!(matches!(
         core.read_plugin_asset("app-images", "ui/app-images.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
@@ -336,9 +340,13 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         )
         .expect("excluding only mandatory core plugins must keep optional core plugins");
     assert_eq!(
-        optional_only_count, 4,
-        "optional core plugins (app-gallery, app-images, app-pdf, app-table) must remain available"
+        optional_only_count, 5,
+        "optional core plugins (app-gallery, app-graph, app-images, app-pdf, app-table) must remain available"
     );
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-graph"));
     assert!(core
         .list_plugins()
         .iter()
@@ -355,7 +363,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     let restored_count = core
         .configure_core_plugins_dir(&core_plugins_dir)
         .expect("reloading core plugins without exclusions must restore app-* plugins");
-    assert_eq!(restored_count, core_count + 7);
+    assert_eq!(restored_count, core_count + 8);
     assert!(core
         .list_plugins()
         .iter()
@@ -364,6 +372,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-gallery"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-graph"));
     assert!(core
         .list_plugins()
         .iter()

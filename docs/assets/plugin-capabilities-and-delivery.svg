@@ -171,7 +171,7 @@
     <text x="14" y="107" class="label-muted">• Direct frozen capability proxies</text>
     <text x="14" y="122" class="label-muted">• Shared STRATOMICON_UI + WindowShell</text>
     <text x="14" y="137" class="label-muted">• Zero hardcoded Shell DOM hooks</text>
-    <text x="14" y="158" class="mono">docs/sync/log + images/gallery/pdf/table</text>
+    <text x="14" y="158" class="mono">docs/sync/log + img/gal/graph/pdf/tbl</text>
     <text x="14" y="173" class="label-muted">Adds Core-only host admin methods</text>
   </g>
 
@@ -289,9 +289,9 @@
     <text x="12" y="36" class="mono">context.transport &amp; context.files</text>
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="60" class="label-md">Always (Active Plugin):</text>
-    <text x="12" y="75" class="mono">getActiveSchema() / call(41 allowlist)</text>
+    <text x="12" y="75" class="mono">getActiveSchema() / call(42 allowlist)</text>
     <text x="12" y="94" class="label-md">Permission file:read:</text>
-    <text x="12" y="109" class="mono">getEntity / listEntities / queryVault</text>
+    <text x="12" y="109" class="mono">getEntity / getLinkGraph / queryVault</text>
     <text x="12" y="124" class="mono">listVaultFiles(Page) / listFolders</text>
     <text x="12" y="139" class="mono">openVaultFile / readVaultFileBase64</text>
     <text x="12" y="154" class="mono">validateRawNom / DocumentHistory</text>

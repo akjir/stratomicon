@@ -498,4 +498,108 @@ acme::task 4hTpTsK003 2026-12-13T10:00:00Z {
 
         let _ = fs::remove_dir_all(vault_dir);
     }
+
+    #[tokio::test]
+    async fn http_and_mcp_get_link_graph_return_identical_global_and_local_snapshots() {
+        let (vault_dir, _state, router) = build_open_state("link-graph-parity");
+
+        let requests = vec![
+            json!({ "selectFields": ["tags"] }),
+            json!({ "includeOrphans": false, "maxNodes": 50 }),
+            json!({ "centerEntityId": "4hTpDoC001", "maxHops": 2, "selectFields": ["tags"] }),
+        ];
+
+        for graph_request in requests {
+            let direct_req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/entities/graph")
+                .header(header::HOST, "127.0.0.1:4789")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(graph_request.to_string()))
+                .expect("build direct graph request");
+            let direct_resp = router
+                .clone()
+                .oneshot(direct_req)
+                .await
+                .expect("direct graph oneshot");
+            assert_eq!(direct_resp.status(), StatusCode::OK);
+            let direct_bytes = direct_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect direct graph body")
+                .to_bytes();
+            let direct_json: Value =
+                serde_json::from_slice(&direct_bytes).expect("parse direct graph json");
+
+            let wrapped_req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/entities/graph")
+                .header(header::HOST, "127.0.0.1:4789")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "request": graph_request }).to_string()))
+                .expect("build wrapped graph request");
+            let wrapped_resp = router
+                .clone()
+                .oneshot(wrapped_req)
+                .await
+                .expect("wrapped graph oneshot");
+            assert_eq!(wrapped_resp.status(), StatusCode::OK);
+            let wrapped_bytes = wrapped_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect wrapped graph body")
+                .to_bytes();
+            let wrapped_json: Value =
+                serde_json::from_slice(&wrapped_bytes).expect("parse wrapped graph json");
+            assert_eq!(direct_json, wrapped_json);
+
+            let mcp_payload = json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_link_graph",
+                    "arguments": graph_request,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": {
+                            "name": "graph-parity-test",
+                            "version": "1.0.0"
+                        }
+                    }
+                }
+            });
+            let mcp_req = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "127.0.0.1:4789")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "get_link_graph")
+                .body(Body::from(mcp_payload.to_string()))
+                .expect("build mcp graph request");
+            let mcp_resp = router
+                .clone()
+                .oneshot(mcp_req)
+                .await
+                .expect("mcp graph oneshot");
+            assert_eq!(mcp_resp.status(), StatusCode::OK);
+            let mcp_bytes = mcp_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect mcp graph body")
+                .to_bytes();
+            let mcp_json: Value = serde_json::from_slice(&mcp_bytes).expect("parse mcp graph json");
+            assert_eq!(mcp_json["result"]["isError"], json!(false));
+            assert_eq!(mcp_json["result"]["structuredContent"], direct_json);
+        }
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
 }

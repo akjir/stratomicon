@@ -524,6 +524,8 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     pane.disposers.length = 0;
                     pane.viewport = null;
                     pane.container = null;
+                    pane.lastReportedActiveEntityKey = "";
+                    shell.setWindowActiveEntity?.(windowId, null);
                     runtime.windows.delete(windowId);
                     removeWindowPane(state.workspace, windowId);
                     controllers.conflict?.syncIndicators();

@@ -601,6 +601,50 @@ interface PurgeHistoryResult {
     reclaimedBytes: number;
 }
 
+/** Parameters accepted by `getLinkGraph`. */
+interface LinkGraphRequest {
+    centerEntityId?: string | null;
+    includeOrphans?: boolean;
+    maxHops?: number | null;
+    maxNodes?: number | null;
+    selectFields?: string[] | null;
+}
+
+/** Indexed entity node entry inside `LinkGraph`. */
+interface LinkGraphNode {
+    blockCount: number;
+    directive: string;
+    fields: NomField[];
+    hopDistance: number | null;
+    id: string;
+    incomingLinkCount: number;
+    outgoingLinkCount: number;
+    relativePath: string;
+    titlePlain: string;
+}
+
+/** Deduplicated directed edge between two distinct indexed entities in `LinkGraph`. */
+interface LinkGraphEdge {
+    hasFieldRef: boolean;
+    hasInline: boolean;
+    sourceId: string;
+    targetId: string;
+    weight: number;
+}
+
+/** Entity-blind vault or local `N`-hop link graph snapshot returned by `getLinkGraph`. */
+interface LinkGraph {
+    centerEntityId: string | null;
+    edges: LinkGraphEdge[];
+    indexStatus: IndexHealthStatus;
+    maxHops: number | null;
+    nodes: LinkGraphNode[];
+    totalEdgeCount: number;
+    totalEntityCount: number;
+    truncated: boolean;
+    unresolvedLinkCount: number;
+}
+
 /** Query granularity selector for declarative generic vault queries (`queryVault`). */
 type QueryTarget = "blocks" | "entities";
 
