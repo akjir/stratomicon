@@ -334,8 +334,9 @@ function normalizeSiblingPaths(rawSiblings) {
 }
 
 /**
- * Resolves an existing file-handler window (preferring a window already displaying `relativePath`)
- * or spawns a new tiled window pre-seeded with `launchParams`.
+ * Resolves an existing file-handler window matched by `targetType.findWindowForVaultFile` when
+ * `!options.newWindow`, or spawns a new tiled window pre-seeded with `launchParams` (single-window
+ * types continue reusing their sole singleton inside `spawnWindowByType`).
  * @param {TileWorkspaceStore} workspaceStore Active workspace store.
  * @param {TileWindowTypeRegistration} targetType Target file-handler window type.
  * @param {string} relativePath Target vault-relative file path.
@@ -350,21 +351,14 @@ function resolveOrSpawnFileHandlerWindow(
     options,
     spawnWindowByType
 ) {
-    if (!options.newWindow) {
-        if (typeof targetType.findWindowForVaultFile === "function") {
-            const matchedId = targetType.findWindowForVaultFile(relativePath);
-            if (typeof matchedId === "string" && matchedId.length > 0) {
-                const matchedRecord = workspaceStore.getWindow(matchedId);
-                if (matchedRecord && matchedRecord.typeId === targetType.typeId) {
-                    workspaceStore.focusWindow(matchedRecord.windowId, { switchWorkspace: true });
-                    return matchedRecord;
-                }
+    if (!options.newWindow && typeof targetType.findWindowForVaultFile === "function") {
+        const matchedId = targetType.findWindowForVaultFile(relativePath);
+        if (typeof matchedId === "string" && matchedId.length > 0) {
+            const matchedRecord = workspaceStore.getWindow(matchedId);
+            if (matchedRecord && matchedRecord.typeId === targetType.typeId) {
+                workspaceStore.focusWindow(matchedRecord.windowId, { switchWorkspace: true });
+                return matchedRecord;
             }
-        }
-        const existingRecord = resolveExistingWindowForType(workspaceStore, targetType.typeId);
-        if (existingRecord) {
-            workspaceStore.focusWindow(existingRecord.windowId, { switchWorkspace: true });
-            return existingRecord;
         }
     }
     return spawnWindowByType(targetType.typeId, {

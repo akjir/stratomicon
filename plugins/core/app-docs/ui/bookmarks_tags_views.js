@@ -55,13 +55,7 @@ export function buildBookmarksPaneDom(documentObject, container, createIcon, idP
         label: "New bookmark group",
     });
     newGroupButton.setAttribute("aria-expanded", "false");
-    const toggleCollapseButton = buildIconButton(documentObject, createIcon, {
-        className: "icon-btn icon-btn-sm",
-        icon: "collapse-all",
-        id: elementId("bookmarks-toggle-collapse-button"),
-        label: "Collapse all groups",
-    });
-    toolbar.append(bookmarkActiveButton, newGroupButton, toggleCollapseButton);
+    toolbar.append(bookmarkActiveButton, newGroupButton);
 
     const createGroupDrawer = documentObject.createElement("section");
     createGroupDrawer.className = "create-drawer";
@@ -125,7 +119,6 @@ export function buildBookmarksPaneDom(documentObject, container, createIcon, idP
         createGroupInput,
         filterInput,
         newGroupButton,
-        toggleCollapseButton,
         treeList,
         treeScroll,
     };
@@ -135,11 +128,10 @@ export function buildBookmarksPaneDom(documentObject, container, createIcon, idP
  * Builds the Left drawer `Tags` pane DOM inside `container`.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} container Mount container.
- * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
  * @param {string} [idPrefix] Optional window-scoped element ID prefix.
  * @returns {Record<string, any>}
  */
-export function buildTagsPaneDom(documentObject, container, createIcon, idPrefix = "") {
+export function buildTagsPaneDom(documentObject, container, idPrefix = "") {
     const elementId = (baseId) => `${idPrefix}${baseId}`;
     container.classList.add("sidebar-tags-pane");
     container.dataset.appBaseDrawer = "tags";
@@ -157,19 +149,12 @@ export function buildTagsPaneDom(documentObject, container, createIcon, idPrefix
     sortButton.setAttribute("aria-label", "Sort tags by name or count");
     sortButton.title = "Sort tags by name or count";
 
-    const toggleCollapseButton = buildIconButton(documentObject, createIcon, {
-        className: "icon-btn icon-btn-sm",
-        icon: "collapse-all",
-        id: elementId("tags-toggle-collapse-button"),
-        label: "Collapse all tags",
-    });
-
     const countPill = documentObject.createElement("span");
     countPill.className = "count-pill tags-total-count";
     countPill.id = elementId("tags-total-count");
     countPill.textContent = "0";
 
-    toolbar.append(sortButton, toggleCollapseButton, countPill);
+    toolbar.append(sortButton, countPill);
 
     const filterInput = documentObject.createElement("input");
     filterInput.id = elementId("tags-filter-input");
@@ -193,7 +178,6 @@ export function buildTagsPaneDom(documentObject, container, createIcon, idPrefix
         countPill,
         filterInput,
         sortButton,
-        toggleCollapseButton,
         treeList,
         treeScroll,
     };

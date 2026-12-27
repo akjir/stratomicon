@@ -8,8 +8,8 @@
  *   4 backdrops/pixelated/shortcuts/sibling nav, `Open in window`, `transport.openFileExternally`,
  *   `bytesBase64` Blob fallback, and `trimPluginMemory` + `visibilitychange` restoration)
  * - Multi-window `app-images:viewer` Tile Window (`windowMode: "multi"`, `placement: "none"`,
- *   `ribbonVisible: false`, `findWindowForVaultFile`, `onOpenVaultFile`, sibling nav, reactive move/
- *   change/delete, per-window `context.state`, and viewer-only `Settings -> Images`)
+ *   `ribbonVisible: false`, no `findWindowForVaultFile` dedup, `onOpenVaultFile`, sibling nav,
+ *   reactive move/change/delete, per-window `context.state`, and viewer-only `Settings -> Images`)
  * - `.nom` `app-images::image` `<stratomicon-image-block>` `block_handler` (Canonical Framed Block
  *   Card, resting `Open` via `shell.openVaultFile`, existing-vault image picker without inline import,
  *   missing-file error, `NOM-LEX-001` guards, and lossless `NOM-EXT-001` unknown-field preservation)
@@ -472,6 +472,11 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         assert.equal(windowSpec.windowMode, "multi");
         assert.equal(windowSpec.placement, "none");
         assert.equal(windowSpec.ribbonVisible, false);
+        assert.equal(
+            windowSpec.findWindowForVaultFile,
+            undefined,
+            "app-images:viewer must not register findWindowForVaultFile so every image open spawns a new window"
+        );
 
         // Settings -> Images exposes only viewer preferences (no gallery density or import folder).
         const settingsSpec = harness.getRegisteredSettings();
@@ -509,8 +514,6 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         assert.equal(winShell.meta.title, "alpha.png");
         assert.equal(winShell.meta.subtitle, "assets/alpha.png");
         assert.equal(winShell.meta.badge, "PNG");
-        assert.equal(windowSpec.findWindowForVaultFile("assets/alpha.png"), "win-viewer-1");
-        assert.equal(windowSpec.findWindowForVaultFile("assets/beta.webp"), null);
 
         // Viewer shows no Back to gallery button, honors explicit sibling list, and navigates Next.
         assert.equal(windowContainer.querySelector('[data-action="back-to-gallery"]'), null);
@@ -529,11 +532,28 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
             windowId: "win-viewer-1",
         });
         assert.equal(winShell.meta.title, "beta.webp");
-        assert.equal(windowSpec.findWindowForVaultFile("assets/beta.webp"), "win-viewer-1");
+
+        // Second concurrent viewer window can display the same image independently.
+        const secondContainer = harness.doc.createElement("div");
+        const secondShell = harness.createWindowShell();
+        const unmountSecond = windowSpec.mount({
+            container: secondContainer,
+            launchParams: {
+                opened: { fileName: "beta.webp", sizeBytes: 2048 },
+                relativePath: "assets/beta.webp",
+                siblings: null,
+            },
+            restoredState: null,
+            windowId: "win-viewer-2",
+            windowShell: secondShell.api,
+        });
+        await flushMicrotasks();
+        assert.equal(secondShell.meta.title, "beta.webp");
         const captured = harness.getRegisteredStateProvider().capture();
         assert.equal(captured.windows["win-viewer-1"].relativePath, "assets/beta.webp");
+        assert.equal(captured.windows["win-viewer-2"].relativePath, "assets/beta.webp");
 
-        // Moving the displayed image on disk updates the viewer seamlessly.
+        // Moving the displayed image on disk updates all open viewer windows seamlessly.
         harness.vaultFiles[1] = makeImageEntry("assets/beta-renamed.webp", 2048, 5000);
         harness.emitShellEvent("core:file:moved", {
             event: {
@@ -546,7 +566,8 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         });
         await new Promise((resolve) => setTimeout(resolve, 180));
         assert.equal(winShell.meta.title, "beta-renamed.webp");
-        assert.equal(windowSpec.findWindowForVaultFile("assets/beta-renamed.webp"), "win-viewer-1");
+        assert.equal(secondShell.meta.title, "beta-renamed.webp");
+        unmountSecond();
 
         // Embedded <stratomicon-image-viewer> routes "Open in window" through authoritative shell.openVaultFile.
         const { hostEl: embeddedHost, viewer: embeddedViewer } = mountMockViewer(harness.doc);

@@ -1932,7 +1932,6 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
     const externalLaunchCalls = [];
     const viewerWindowOpens = [];
     const docsVaultFileOpens = [];
-    const viewerWindowsByPath = new Map();
     let activeHandlerMode = "plugin";
     let galleryShellApi = null;
 
@@ -2125,27 +2124,14 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
                 return {
                     activate(ctx) {
                         ctx.shell.registerWindowType({
-                            findWindowForVaultFile(relativePath) {
-                                return viewerWindowsByPath.get(relativePath) ?? null;
-                            },
                             icon: "image",
                             id: "app-images:viewer",
-                            mount({ container, launchParams, windowId }) {
+                            mount({ container, windowId }) {
                                 container.textContent = `Viewer ${windowId}`;
-                                if (launchParams?.relativePath) {
-                                    viewerWindowsByPath.set(launchParams.relativePath, windowId);
-                                }
-                                return () => {
-                                    for (const [pathKey, id] of viewerWindowsByPath.entries()) {
-                                        if (id === windowId) {
-                                            viewerWindowsByPath.delete(pathKey);
-                                        }
-                                    }
-                                };
+                                return () => {};
                             },
                             onOpenVaultFile(payload) {
                                 viewerWindowOpens.push(payload);
-                                viewerWindowsByPath.set(payload.relativePath, payload.windowId);
                             },
                             order: 20,
                             placement: "none",
@@ -2209,20 +2195,25 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
         assert.deepEqual(viewerWindowOpens[0].siblings, ["assets/a.jpg", "assets/hero.jpg"]);
         const firstViewerId = viewerWindowOpens[0].windowId;
 
-        // 2. Re-opening the same path focuses the existing viewer window instead of spawning a duplicate.
-        await galleryShellApi.openVaultFile("assets/hero.jpg");
+        // 2. Opening a different image spawns a separate Image viewer window without overwriting the first.
+        await galleryShellApi.openVaultFile("assets/second.jpg");
         assert.equal(viewerWindowOpens.length, 2);
-        assert.equal(viewerWindowOpens[1].windowId, firstViewerId);
-        assert.equal(
-            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-images:viewer").length,
-            1
-        );
-
-        // 3. Opening with { newWindow: true } spawns a second multi-window Image viewer instance.
-        await galleryShellApi.openVaultFile("assets/hero.jpg", { newWindow: true });
+        const secondViewerId = viewerWindowOpens[1].windowId;
+        assert.notEqual(secondViewerId, firstViewerId);
         assert.equal(
             galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-images:viewer").length,
             2
+        );
+
+        // 3. Re-opening an already-open image also spawns a new Image viewer window when no findWindowForVaultFile is declared.
+        await galleryShellApi.openVaultFile("assets/hero.jpg");
+        assert.equal(viewerWindowOpens.length, 3);
+        const thirdViewerId = viewerWindowOpens[2].windowId;
+        assert.notEqual(thirdViewerId, firstViewerId);
+        assert.notEqual(thirdViewerId, secondViewerId);
+        assert.equal(
+            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-images:viewer").length,
+            3
         );
 
         // 4. Settings -> File handling override ("external") launches externally without focusing app-docs.
@@ -2244,6 +2235,289 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
     } finally {
         app.dispose();
     }
+});
+
+test("multi-window file_handler with findWindowForVaultFile spawns per-file windows while focusing exact matches, and single-window file_handler reuses its singleton", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const pdfOpens = [];
+    const pdfWindowsByPath = new Map();
+    const singleOpens = [];
+    let callerShellApi = null;
+
+    const plugins = [
+        {
+            ...createAppBasePluginDescriptor(),
+            id: "app-docs",
+            ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host", "vault_file_host"],
+                    default: true,
+                    id: "documents",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Documents",
+                    windowMode: "multi",
+                },
+            ],
+        },
+        {
+            active: true,
+            enabled: true,
+            fileHandlers: [
+                {
+                    extensions: [".pdf"],
+                    mimeTypes: ["application/pdf"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "viewer",
+                },
+            ],
+            id: "app-pdf",
+            missingDependencies: [],
+            name: "PDF viewer",
+            origin: "core",
+            permissions: ["file:read"],
+            required: false,
+            requires: [],
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/app-pdf.js", styles: null, tagName: "stratomicon-pdf-viewer" },
+            uiSlots: [
+                {
+                    id: "viewer",
+                    order: 22,
+                    placement: "none",
+                    region: "window",
+                    title: "PDF viewer",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.11.0",
+        },
+        {
+            active: true,
+            enabled: true,
+            fileHandlers: [
+                {
+                    extensions: [".binx"],
+                    mimeTypes: ["application/octet-stream"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "inspector",
+                },
+            ],
+            id: "single-inspector",
+            missingDependencies: [],
+            name: "Single inspector",
+            origin: "core",
+            permissions: ["file:read"],
+            required: false,
+            requires: [],
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/single.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    id: "inspector",
+                    order: 24,
+                    placement: "none",
+                    region: "window",
+                    title: "Inspector",
+                    windowMode: "single",
+                },
+            ],
+            version: "0.1.0",
+        },
+    ];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(plugins);
+        },
+        async openVaultFile(relativePath) {
+            if (relativePath.endsWith(".pdf")) {
+                return {
+                    fileName: relativePath.split("/").pop(),
+                    handler: {
+                        extensions: [".pdf"],
+                        mimeTypes: ["application/pdf"],
+                        mode: "view",
+                        priority: 100,
+                        windowSlot: "viewer",
+                    },
+                    hasWasm: false,
+                    kind: "plugin_handled",
+                    pluginId: "app-pdf",
+                    relativePath,
+                    sizeBytes: 2048,
+                    syncRules: null,
+                    uiEntry: "ui/app-pdf.js",
+                    uiStyles: null,
+                    uiTagName: "stratomicon-pdf-viewer",
+                    wasmEnabled: false,
+                };
+            }
+            return {
+                fileName: relativePath.split("/").pop(),
+                handler: {
+                    extensions: [".binx"],
+                    mimeTypes: ["application/octet-stream"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "inspector",
+                },
+                hasWasm: false,
+                kind: "plugin_handled",
+                pluginId: "single-inspector",
+                relativePath,
+                sizeBytes: 512,
+                syncRules: null,
+                uiEntry: "ui/single.js",
+                uiStyles: null,
+                uiTagName: null,
+                wasmEnabled: false,
+            };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        importPluginModule: async (url) => {
+            if (url === "mock-plugin://app-docs/ui/app-docs.js") {
+                return {
+                    activate(ctx) {
+                        callerShellApi = ctx.shell;
+                        ctx.shell.registerWindowType({
+                            capabilities: ["nom_entity_host", "vault_file_host"],
+                            default: true,
+                            id: "app-docs:documents",
+                            mount({ container }) {
+                                container.textContent = "Documents";
+                            },
+                            order: 10,
+                            placement: "top",
+                            title: "Documents",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://app-pdf/ui/app-pdf.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            findWindowForVaultFile(relativePath) {
+                                return pdfWindowsByPath.get(relativePath) ?? null;
+                            },
+                            icon: "file-text",
+                            id: "app-pdf:viewer",
+                            mount({ container, launchParams, windowId }) {
+                                container.textContent = `PDF ${windowId}`;
+                                if (launchParams?.relativePath) {
+                                    pdfWindowsByPath.set(launchParams.relativePath, windowId);
+                                }
+                                return () => {
+                                    for (const [pathKey, id] of pdfWindowsByPath.entries()) {
+                                        if (id === windowId) {
+                                            pdfWindowsByPath.delete(pathKey);
+                                        }
+                                    }
+                                };
+                            },
+                            onOpenVaultFile(payload) {
+                                pdfOpens.push(payload);
+                                pdfWindowsByPath.set(payload.relativePath, payload.windowId);
+                            },
+                            order: 22,
+                            placement: "none",
+                            ribbonVisible: false,
+                            title: "PDF viewer",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://single-inspector/ui/single.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            icon: "info",
+                            id: "single-inspector:inspector",
+                            mount({ container, windowId }) {
+                                container.textContent = `Inspector ${windowId}`;
+                                return () => {};
+                            },
+                            onOpenVaultFile(payload) {
+                                singleOpens.push(payload);
+                            },
+                            order: 24,
+                            placement: "none",
+                            ribbonVisible: false,
+                            title: "Inspector",
+                            windowMode: "single",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            throw new Error(`Unexpected module import: ${url}`);
+        },
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+    await flushMicrotasks();
+
+    // Multi-window handler with findWindowForVaultFile opens distinct files in separate windows.
+    await callerShellApi.openVaultFile("docs/first.pdf");
+    await callerShellApi.openVaultFile("docs/second.pdf");
+    assert.equal(pdfOpens.length, 2);
+    assert.notEqual(
+        pdfOpens[0].windowId,
+        pdfOpens[1].windowId,
+        "Opening a different file must spawn a new viewer window rather than reusing an unrelated window"
+    );
+    assert.equal(
+        callerShellApi.getOpenWindows().filter((win) => win.typeId === "app-pdf:viewer").length,
+        2
+    );
+
+    // Re-opening an already-open path focuses the matched window unless newWindow: true is requested.
+    await callerShellApi.openVaultFile("docs/first.pdf");
+    assert.equal(pdfOpens[2].windowId, pdfOpens[0].windowId);
+    assert.equal(
+        callerShellApi.getOpenWindows().filter((win) => win.typeId === "app-pdf:viewer").length,
+        2
+    );
+    await callerShellApi.openVaultFile("docs/first.pdf", { newWindow: true });
+    assert.notEqual(pdfOpens[3].windowId, pdfOpens[0].windowId);
+    assert.equal(
+        callerShellApi.getOpenWindows().filter((win) => win.typeId === "app-pdf:viewer").length,
+        3
+    );
+
+    // Single-window file_handler still reuses its sole singleton window across different files.
+    await callerShellApi.openVaultFile("data/one.binx");
+    await callerShellApi.openVaultFile("data/two.binx");
+    assert.equal(singleOpens.length, 2);
+    assert.equal(singleOpens[0].windowId, singleOpens[1].windowId);
+    assert.equal(
+        callerShellApi
+            .getOpenWindows()
+            .filter((win) => win.typeId === "single-inspector:inspector").length,
+        1
+    );
 });
 
 test("shell.openExternalLink routes URLs and local paths across OS external, none, and registered link_handler plugin windows", async () => {

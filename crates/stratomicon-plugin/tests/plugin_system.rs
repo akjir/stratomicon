@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.20.0");
+    assert_eq!(app_docs.version, "0.21.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -848,7 +848,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.13.0");
+    assert_eq!(app_images.version, "0.14.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");

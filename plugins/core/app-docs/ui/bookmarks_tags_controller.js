@@ -243,16 +243,6 @@ export function createBookmarksTagsController(runtime, controllers) {
             } else {
                 tree = buildBookmarkTree(state.bookmarks, catalog, trimmedFilter);
             }
-            const allGroups = collectBookmarkTreeGroupPaths(tree);
-            const allCollapsed =
-                allGroups.length > 0 &&
-                allGroups.every((groupPath) => state.collapsedBookmarkGroups.has(groupPath));
-            if (elements.toggleCollapseButton) {
-                const collapseLabel = allCollapsed ? "Expand all groups" : "Collapse all groups";
-                elements.toggleCollapseButton.title = collapseLabel;
-                elements.toggleCollapseButton.setAttribute("aria-label", collapseLabel);
-                elements.toggleCollapseButton.dataset.collapsed = String(allCollapsed);
-            }
             renderBookmarksTree(
                 elements.treeList,
                 tree,
@@ -313,15 +303,6 @@ export function createBookmarksTagsController(runtime, controllers) {
             if (elements.sortButton) {
                 elements.sortButton.textContent = sortBy === "count" ? "Count" : "Name";
                 elements.sortButton.dataset.sortBy = sortBy;
-            }
-            const allKeys = collectTagTreeKeys(tree);
-            const allCollapsed =
-                allKeys.length > 0 && allKeys.every((key) => state.collapsedTagKeys.has(key));
-            if (elements.toggleCollapseButton) {
-                const collapseLabel = allCollapsed ? "Expand all tags" : "Collapse all tags";
-                elements.toggleCollapseButton.title = collapseLabel;
-                elements.toggleCollapseButton.setAttribute("aria-label", collapseLabel);
-                elements.toggleCollapseButton.dataset.collapsed = String(allCollapsed);
             }
             renderTagsTree(
                 elements.treeList,
@@ -857,12 +838,6 @@ export function createBookmarksTagsController(runtime, controllers) {
             disposers
         );
         addListener(
-            elements.toggleCollapseButton,
-            "click",
-            () => toggleCollapseAllGroups(),
-            disposers
-        );
-        addListener(
             elements.filterInput,
             "input",
             () => {
@@ -880,12 +855,6 @@ export function createBookmarksTagsController(runtime, controllers) {
         }
         const paneId = pane.paneId;
         addListener(elements.sortButton, "click", () => toggleTagSort(), disposers);
-        addListener(
-            elements.toggleCollapseButton,
-            "click",
-            () => toggleCollapseAllTags(),
-            disposers
-        );
         addListener(
             elements.filterInput,
             "input",

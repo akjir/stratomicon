@@ -39,13 +39,39 @@ test("left drawer registers Files, Bookmarks, Tags, Search in order and moves Re
         .map((tab) => tab.getAttribute("data-drawer-view-id"));
     assert.deepEqual(leftTabs, ["files", "bookmarks", "tags", "search"]);
 
-    // 2. Files toolbar has strictly 4 icons (Collapse all and Rebuild index removed).
+    // 2. Files, Bookmarks, and Tags toolbars omit expand/collapse-all buttons (handled via context menu).
     assert.equal(documentObject.getElementById("toggle-collapse-folders-button"), null);
     assert.equal(documentObject.getElementById("explorer-rebuild-index-button"), null);
     const filesToolbarButtons = documentObject
         .querySelector('.tile-drawer-view-pane[data-drawer-view-id="files"] .explorer-toolbar')
         .querySelectorAll("button");
     assert.equal(filesToolbarButtons.length, 4);
+
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="bookmarks"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(documentObject.getElementById("bookmarks-toggle-collapse-button"), null);
+    const bookmarksToolbarButtons = documentObject
+        .querySelector('.tile-drawer-view-pane[data-drawer-view-id="bookmarks"] .explorer-toolbar')
+        .querySelectorAll("button");
+    assert.deepEqual(
+        bookmarksToolbarButtons.map((button) => button.id),
+        ["bookmarks-add-active-button", "bookmarks-new-group-button"]
+    );
+
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="tags"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(documentObject.getElementById("tags-toggle-collapse-button"), null);
+    const tagsToolbarButtons = documentObject
+        .querySelector('.tile-drawer-view-pane[data-drawer-view-id="tags"] .tags-drawer-toolbar')
+        .querySelectorAll("button");
+    assert.deepEqual(
+        tagsToolbarButtons.map((button) => button.id),
+        ["tags-sort-button"]
+    );
 
     // 3. Settings Appearance tab exposes Rebuild SQLite index button and invokes transport.rebuildIndex.
     const rebuildBtn = documentObject.getElementById("settings-rebuild-index-button");
@@ -128,6 +154,32 @@ test("bookmark dialog saves hierarchical groups to vault_local config, isolates 
     assert.deepEqual(
         groupButtons.map((btn) => btn.getAttribute("data-bookmark-group-path")),
         ["Work", "Work/Q4"]
+    );
+
+    // Bookmarks empty-space context menu collapses and re-expands all bookmark groups without a toolbar button.
+    bookmarksList.dispatchEvent({ clientX: 24, clientY: 24, type: "contextmenu" });
+    const collapseBookmarksItem = documentObject.body
+        .querySelector(".context-menu")
+        .querySelectorAll(".context-menu-item")
+        .find((item) => item.textContent === "Collapse all groups");
+    assert.ok(collapseBookmarksItem, "Bookmarks context menu must expose Collapse all groups");
+    collapseBookmarksItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        bookmarksList.querySelector('[data-bookmark-group-wrapper="Work"]')?.getAttribute("aria-expanded"),
+        "false"
+    );
+    bookmarksList.dispatchEvent({ clientX: 24, clientY: 24, type: "contextmenu" });
+    const expandBookmarksItem = documentObject.body
+        .querySelector(".context-menu")
+        .querySelectorAll(".context-menu-item")
+        .find((item) => item.textContent === "Expand all groups");
+    assert.ok(expandBookmarksItem, "Bookmarks context menu must expose Expand all groups when collapsed");
+    expandBookmarksItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        bookmarksList.querySelector('[data-bookmark-group-wrapper="Work"]')?.getAttribute("aria-expanded"),
+        "true"
     );
     const itemButton = bookmarksList.querySelector("[data-bookmark-target]");
     assert.ok(itemButton);
@@ -298,6 +350,33 @@ test("tags drawer renders hierarchical tag1/subtag tree and filters Search via e
     assert.equal(workRow.querySelector(".tree-count-badge")?.textContent, "2");
     assert.equal(rustRow.querySelector(".tree-count-badge")?.textContent, "2");
     assert.equal(parserRow.querySelector(".tree-count-badge")?.textContent, "1");
+
+    // 1b. Tags row and empty-space context menus handle Collapse all tags / Expand all tags.
+    workRow.dispatchEvent({ clientX: 30, clientY: 40, type: "contextmenu" });
+    const collapseTagsItem = documentObject.body
+        .querySelector(".context-menu")
+        .querySelectorAll(".context-menu-item")
+        .find((item) => item.textContent === "Collapse all tags");
+    assert.ok(collapseTagsItem, "Tag context menu must expose Collapse all tags");
+    collapseTagsItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        tagsList.querySelector('[data-tag-group-key="work"]')?.getAttribute("aria-expanded"),
+        "false"
+    );
+
+    tagsList.dispatchEvent({ clientX: 20, clientY: 20, type: "contextmenu" });
+    const expandTagsEmptyItem = documentObject.body
+        .querySelector(".context-menu")
+        .querySelectorAll(".context-menu-item")
+        .find((item) => item.textContent === "Expand all tags");
+    assert.ok(expandTagsEmptyItem, "Tags empty-space context menu must expose Expand all tags");
+    expandTagsEmptyItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        tagsList.querySelector('[data-tag-group-key="work"]')?.getAttribute("aria-expanded"),
+        "true"
+    );
 
     // 2. Clicking the search trigger on #work filters Search by hierarchical prefix (matching both work and work/rust/*, not worker).
     const workSearchBtn = tagsList.querySelector('[data-tag-search-path="work"]');

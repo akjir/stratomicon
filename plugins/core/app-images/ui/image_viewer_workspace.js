@@ -393,18 +393,6 @@ export function createImageViewerWorkspaceController(options) {
             savedWindowStates.clear();
             allImages = [];
         },
-        findWindowForVaultFile(relativePath) {
-            const normalized = typeof relativePath === "string" ? relativePath.trim() : "";
-            if (normalized.length === 0) {
-                return null;
-            }
-            for (const [windowId, pane] of openWindows.entries()) {
-                if (pane.relativePath === normalized) {
-                    return windowId;
-                }
-            }
-            return null;
-        },
         handleVaultClosed() {
             loadGeneration += 1;
             clearEventRefreshTimer();

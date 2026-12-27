@@ -20,6 +20,7 @@ import {
     buildFolderMenuItems,
     buildSidebarEmptyMenuItems,
     buildTagNodeMenuItems,
+    buildTagsEmptyMenuItems,
     buildVaultFileMenuItems,
 } from "./context_menu_tree.js";
 
@@ -125,6 +126,14 @@ export function resolveContextMenuItems(targetNode, context) {
     );
     if (sidebarBookmarksElement !== null) {
         return buildBookmarksEmptyMenuItems(context);
+    }
+
+    const sidebarTagsElement = findClosestAncestor(
+        startNode,
+        (node) => node.dataset?.appBaseDrawer === "tags"
+    );
+    if (sidebarTagsElement !== null) {
+        return buildTagsEmptyMenuItems(context);
     }
 
     const sidebarFilesElement = findClosestAncestor(

@@ -787,12 +787,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                 const drawerDisposers = [];
                 runtime.ownedContainers.add(drawerContainer);
                 pane.drawerContainers.tags = drawerContainer;
-                pane.drawers.tags = buildTagsPaneDom(
-                    documentObject,
-                    drawerContainer,
-                    shell.createIcon,
-                    idPrefix
-                );
+                pane.drawers.tags = buildTagsPaneDom(documentObject, drawerContainer, idPrefix);
                 pane.drawers.tags.filterInput.value = pane.tagsFilter ?? "";
                 controllers.bookmarksTags?.bindTagsPaneListeners(pane, drawerDisposers);
                 controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);

@@ -175,8 +175,6 @@ export async function activate(context) {
         shell.registerWindowType({
             default: false,
             description: "Inspect vault images with zoom, pan, rotation, flip, and backdrop controls.",
-            findWindowForVaultFile: (relativePath) =>
-                workspaceController.findWindowForVaultFile(relativePath),
             icon: "image",
             id: APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
             minHeight: 260,

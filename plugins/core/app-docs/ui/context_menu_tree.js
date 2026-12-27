@@ -7,6 +7,7 @@
  */
 
 import { collectBookmarkGroupPaths, findBookmarkItem } from "./bookmarks_model.js";
+import { buildHierarchicalTagTree, collectTagTreeKeys } from "./tags_model.js";
 import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
 
 /**
@@ -391,6 +392,9 @@ export function buildBookmarksEmptyMenuItems(context) {
 export function buildTagNodeMenuItems(tagKey, tagPath, context) {
     const { actions, paneId, state } = context;
     const isCollapsed = state.collapsedTagKeys.has(tagKey);
+    const allTagKeys = collectTagTreeKeys(buildHierarchicalTagTree(state.allEntities));
+    const allCollapsed =
+        allTagKeys.length > 0 && allTagKeys.every((key) => state.collapsedTagKeys.has(key));
     return [
         {
             label: "Filter in Search",
@@ -406,7 +410,27 @@ export function buildTagNodeMenuItems(tagKey, tagPath, context) {
             onSelect: () => actions.toggleTagNode?.(tagKey),
         },
         {
-            label: "Expand or collapse all tags",
+            disabled: allTagKeys.length === 0,
+            label: allCollapsed ? "Expand all tags" : "Collapse all tags",
+            onSelect: () => actions.toggleCollapseAllTags?.(),
+        },
+    ];
+}
+
+/**
+ * Builds context menu items for empty space in the Left drawer Tags pane.
+ * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function buildTagsEmptyMenuItems(context) {
+    const { actions, state } = context;
+    const allTagKeys = collectTagTreeKeys(buildHierarchicalTagTree(state.allEntities));
+    const allCollapsed =
+        allTagKeys.length > 0 && allTagKeys.every((key) => state.collapsedTagKeys.has(key));
+    return [
+        {
+            disabled: allTagKeys.length === 0,
+            label: allCollapsed ? "Expand all tags" : "Collapse all tags",
             onSelect: () => actions.toggleCollapseAllTags?.(),
         },
     ];
