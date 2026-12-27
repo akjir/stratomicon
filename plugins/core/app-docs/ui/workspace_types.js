@@ -105,7 +105,7 @@
 /**
  * @typedef {{
  *   activeDetail: EntityDetail | null,
- *   activeDisplayView: { dispose: () => void, updateTheme?: (nextTheme: string) => void } | null,
+ *   activeDisplayView: { dispose: () => void, rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateTheme?: (nextTheme: string) => void } | null,
  *   activeInvalidNom: OpenedInvalidNomFile | null,
  *   activeLayer2Validation: ValidationReport | null,
  *   activeNomDiagnostic: NomDiagnostic | null,
@@ -169,6 +169,7 @@
  *   inlineOriginFile: NomFile | null,
  *   inlineTarget: AppBaseInlineTarget | null,
  *   isCommittingInline: boolean,
+ *   isPreservingDisplayScroll?: boolean,
  *   isPrimaryDom: boolean,
  *   lastSavedRawSource: string,
  *   lastShellDirty: boolean | null,
@@ -196,6 +197,7 @@
  *   rawValidationTimerId: ReturnType<typeof setTimeout> | null,
  *   renamingFilePath: string | null,
  *   renamingFolderPath: string | null,
+ *   renderedDisplayEntityId?: string | null,
  *   searchHasMore?: boolean,
  *   searchLoading?: boolean,
  *   searchNextCursor?: string | null,
@@ -524,7 +526,7 @@
  *   disposeActiveDisplayView: (paneId?: string | "all") => void,
  *   disposeActivePluginHost: (paneId?: string | "all") => void,
  *   renderActiveVaultFilePane: (paneId?: string) => void,
- *   renderActiveWorkspace: (paneId?: string, optionsObject?: { focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
+ *   renderActiveWorkspace: (paneId?: string, optionsObject?: { focusInlineTarget?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
  *   syncEntityChrome: (paneId?: string, syncRawText?: boolean) => void,
  *   updateActiveWorkspaceTheme: (paneId: string | undefined, nextTheme: string) => void,
  * }} AppBaseRendererController

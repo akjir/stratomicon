@@ -445,6 +445,7 @@ export function handleInlineFocusOut(runtime, editorRoot, event, commitAction, p
         !pane.editMode ||
         pane.rawMode ||
         pane.isCommittingInline ||
+        editorRoot?.isConnected === false ||
         shell.isContextMenuOpen()
     ) {
         return;
@@ -777,6 +778,7 @@ function flushPendingInlineBlur(runtime, pane) {
         pane.rawMode ||
         pane.isCommittingInline ||
         pane.inlineTarget !== task.targetReference ||
+        task.editorRoot?.isConnected === false ||
         shell.isContextMenuOpen()
     ) {
         return;

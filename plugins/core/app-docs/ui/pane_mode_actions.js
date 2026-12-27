@@ -178,6 +178,18 @@ export async function setRawMode(runtime, controllers, nextRawMode, paneId) {
     controllers.save.clearRawValidationTimer(pane.paneId);
     controllers.inline.clearPendingInlineBlur(pane.paneId);
     autocomplete.close();
+    if (
+        nextRawMode &&
+        !pane.rawMode &&
+        !pane.isPreservingDisplayScroll &&
+        pane.viewport?.workspaceScroll &&
+        Number.isFinite(pane.viewport.workspaceScroll.scrollTop)
+    ) {
+        const activeView = getActiveWindowView(state.workspace, pane.paneId);
+        if (activeView !== null) {
+            activeView.scrollTop = Math.max(0, Math.round(pane.viewport.workspaceScroll.scrollTop));
+        }
+    }
 
     const capturedGeneration = state.vaultGeneration;
     if (pane.editMode && !(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
@@ -210,6 +222,9 @@ export async function setRawMode(runtime, controllers, nextRawMode, paneId) {
     pane.inlineAutoSaved = false;
     pane.rawMode = nextRawMode;
     setActiveViewRawMode(state.workspace, nextRawMode, pane.paneId);
-    controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: nextRawMode });
+    controllers.renderer.renderActiveWorkspace(pane.paneId, {
+        restoreActiveViewScroll: !nextRawMode,
+        syncRawText: nextRawMode,
+    });
     runtime.markSessionStateDirty();
 }

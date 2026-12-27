@@ -295,6 +295,9 @@ function bindWorkspaceScrollTracking(runtime, pane) {
     }
     let scrollTimerId = null;
     const handleScroll = () => {
+        if (pane.rawMode || pane.isPreservingDisplayScroll) {
+            return;
+        }
         const activeView = getActiveWindowView(runtime.state.workspace, pane.paneId);
         if (activeView !== null && Number.isFinite(scrollContainer.scrollTop)) {
             activeView.scrollTop = Math.max(0, Math.round(scrollContainer.scrollTop));

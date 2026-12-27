@@ -146,9 +146,7 @@ function buildChecklistBlockEditor(documentObject, block, nom) {
             nom.onApplyFormat?.(tracker.lastFocusedInput, formatKind);
         }
     });
-    if (tracker.focusTarget !== null) {
-        nom.onRegisterFocusTarget?.(tracker.focusTarget);
-    }
+    nom.onRegisterFocusTarget?.(tracker.focusTarget ?? addButton);
     return wrapper;
 }
 
@@ -244,7 +242,7 @@ function buildChecklistEditorRow(documentObject, block, itemField, itemIndex, no
         if (memberIndex !== -1) {
             block.children.splice(memberIndex, 1);
             nom.onDirtyChange?.();
-            nom.onRerender?.(null);
+            nom.onRerender?.(itemIndex > 0 ? { entryIndex: itemIndex - 1, field: "text" } : null);
         }
     });
     row.appendChild(removeButton);
@@ -332,9 +330,7 @@ function buildPropertiesBlockEditor(documentObject, block, nom) {
             nom.onApplyFormat?.(tracker.lastFocusedValueInput, formatKind);
         }
     });
-    if (tracker.focusTarget !== null) {
-        nom.onRegisterFocusTarget?.(tracker.focusTarget);
-    }
+    nom.onRegisterFocusTarget?.(tracker.focusTarget ?? addButton);
     return wrapper;
 }
 
@@ -461,7 +457,7 @@ function buildPropertyEditorRow(documentObject, block, entryField, entryIndex, n
         if (memberIndex !== -1) {
             block.children.splice(memberIndex, 1);
             nom.onDirtyChange?.();
-            nom.onRerender?.(null);
+            nom.onRerender?.(entryIndex > 0 ? { entryIndex: entryIndex - 1, field: "key" } : null);
         }
     });
     row.appendChild(removeButton);

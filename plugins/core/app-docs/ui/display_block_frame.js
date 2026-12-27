@@ -17,7 +17,7 @@ import {
     getBlockFieldString,
 } from "./nom_ast_helpers.js";
 import { renderGenericBlockView } from "./schema_form_view.js";
-import { createFormattingToolbar, formatBlockTypeLabel } from "./views.js";
+import { createFormattingToolbar, formatBlockTypeLabel, syncAutoSizeTextareas } from "./views.js";
 
 const EMPTY_DIAGNOSTICS = Object.freeze([]);
 
@@ -47,6 +47,7 @@ const EMPTY_DIAGNOSTICS = Object.freeze([]);
  *   isRenderStale: () => boolean,
  *   mountedHandles: Array<{ handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext }>,
  *   readOnly: boolean,
+ *   registerEditingBlockRerender?: (handler: (nextFocusHint: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }) => void,
  *   registerFocusTarget: (element: HTMLElement | null) => void,
  *   slotContainer: HTMLElement,
  *   viewState: Record<string, any>,
@@ -72,6 +73,7 @@ export async function mountDisplayBlockCard(parameters) {
         isRenderStale,
         mountedHandles,
         readOnly,
+        registerEditingBlockRerender = null,
         registerFocusTarget,
         slotContainer,
         viewState,
@@ -123,6 +125,7 @@ export async function mountDisplayBlockCard(parameters) {
     let doneButton = null;
     /** @type {HTMLDivElement | null} */
     let formatSlot = null;
+    let isRerenderingBlock = false;
     if (isBlockEditing) {
         attachBlockEditFrame(
             documentObject,
@@ -132,7 +135,8 @@ export async function mountDisplayBlockCard(parameters) {
             blockIndex,
             activeEntity.blocks.length,
             activeEntity.id,
-            callbacks
+            callbacks,
+            () => isRerenderingBlock
         );
         card.appendChild(bodySlot);
         const footerBundle = buildInlineEditorFooter(documentObject, block.directive, callbacks);
@@ -201,6 +205,7 @@ export async function mountDisplayBlockCard(parameters) {
         onStartEdit: (focusHint) => callbacks.onStartInlineBlock(block.id, focusHint ?? null),
         readOnly,
         registerInlineField: callbacks.registerInlineField,
+        rerenderSeq: 0,
         theme: getCurrentTheme(),
         vaultEpoch: viewState.vaultEpoch ?? null,
     };
@@ -252,6 +257,41 @@ export async function mountDisplayBlockCard(parameters) {
                 entry.nomContext = { ...entry.nomContext, theme: latestTheme };
                 handle.update?.(entry.nomContext);
             }
+            if (
+                isBlockEditing &&
+                typeof registerEditingBlockRerender === "function" &&
+                typeof handle.update === "function" &&
+                handle.element?.tagName !== "IFRAME"
+            ) {
+                registerEditingBlockRerender(
+                    createInPlaceBlockRerender({
+                        card,
+                        isRenderStale,
+                        rerenderBody: (nextFocusHint, scopedRegisterFocusTarget) => {
+                            const nextSeq = (Number(entry.nomContext.rerenderSeq) || 0) + 1;
+                            const updatedContext = {
+                                ...entry.nomContext,
+                                focusHint: nextFocusHint,
+                                onRegisterFocusTarget: scopedRegisterFocusTarget,
+                                rerenderSeq: nextSeq,
+                                theme: getCurrentTheme(),
+                            };
+                            entry.nomContext = updatedContext;
+                            try {
+                                handle.update?.(updatedContext);
+                            } finally {
+                                entry.nomContext = {
+                                    ...entry.nomContext,
+                                    onRegisterFocusTarget: blockNomContext.onRegisterFocusTarget,
+                                };
+                            }
+                        },
+                        setRerendering: (active) => {
+                            isRerenderingBlock = active;
+                        },
+                    })
+                );
+            }
             return;
         }
     }
@@ -271,6 +311,27 @@ export async function mountDisplayBlockCard(parameters) {
             inactiveHandler,
             onOpenPluginSettings: viewState.onOpenPluginSettings ?? null,
         });
+        if (isBlockEditing && typeof registerEditingBlockRerender === "function") {
+            registerEditingBlockRerender(
+                createInPlaceBlockRerender({
+                    card,
+                    isRenderStale,
+                    rerenderBody: (nextFocusHint, scopedRegisterFocusTarget) => {
+                        renderGenericBlockView(bodySlot, {
+                            ...blockNomContext,
+                            focusHint: nextFocusHint,
+                            inactiveHandler,
+                            onOpenPluginSettings: viewState.onOpenPluginSettings ?? null,
+                            onRegisterFocusTarget: scopedRegisterFocusTarget,
+                            theme: getCurrentTheme(),
+                        });
+                    },
+                    setRerendering: (active) => {
+                        isRerenderingBlock = active;
+                    },
+                })
+            );
+        }
     }
 }
 
@@ -279,10 +340,12 @@ export async function mountDisplayBlockCard(parameters) {
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} card Block card element.
  * @param {NomBlock} block Block AST node.
+ * @param {BlockRule | null} blockRule Active compiled rule for `block`.
  * @param {number} blockIndex Zero-based block index.
  * @param {number} totalBlocks Total Top-Level Blocks in entity.
  * @param {string} entityId Active entity ID.
  * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
+ * @param {() => boolean} isRerenderingBlock Returns true while in-place body replacement is running.
  */
 function attachBlockEditFrame(
     documentObject,
@@ -292,10 +355,14 @@ function attachBlockEditFrame(
     blockIndex,
     totalBlocks,
     entityId,
-    callbacks
+    callbacks,
+    isRerenderingBlock
 ) {
     card.dataset.inlineEditorRoot = "block";
     card.addEventListener("focusout", (event) => {
+        if (isRerenderingBlock()) {
+            return;
+        }
         callbacks.onInlineFocusOut(card, event, () => callbacks.onCommitInline());
     });
     card.addEventListener("keydown", (event) => {
@@ -532,6 +599,58 @@ function createBlockCardShell(
         );
     }
     return card;
+}
+
+/**
+ * Creates a synchronous in-place re-render handler for an active inline block editor that
+ * suppresses detach-triggered `focusout` events and preserves ancestor `.workspace-scroll` offset.
+ * @param {{
+ *   card: HTMLElement,
+ *   isRenderStale: () => boolean,
+ *   rerenderBody: (nextFocusHint: { entryIndex?: number, field?: string } | null, scopedRegisterFocusTarget: (element: HTMLElement | null) => void) => void,
+ *   setRerendering: (active: boolean) => void,
+ * }} options In-place re-render bindings.
+ * @returns {(nextFocusHint: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }}
+ */
+function createInPlaceBlockRerender(options) {
+    const { card, isRenderStale, rerenderBody, setRerendering } = options;
+    return (nextFocusHint) => {
+        if (isRenderStale() || card.isConnected === false) {
+            return { focusTarget: null, handled: false };
+        }
+        const scrollContainer =
+            typeof card.closest === "function"
+                ? /** @type {HTMLElement | null} */ (card.closest(".workspace-scroll"))
+                : null;
+        const savedScrollTop =
+            scrollContainer !== null && Number.isFinite(scrollContainer.scrollTop)
+                ? Math.max(0, scrollContainer.scrollTop)
+                : null;
+        /** @type {HTMLElement | null} */
+        let nextFocusTarget = null;
+        const scopedRegisterFocusTarget = (element) => {
+            if (nextFocusTarget === null && element) {
+                nextFocusTarget = element;
+            }
+        };
+        setRerendering(true);
+        try {
+            rerenderBody(nextFocusHint, scopedRegisterFocusTarget);
+            syncAutoSizeTextareas(card);
+            if (
+                scrollContainer !== null &&
+                savedScrollTop !== null &&
+                scrollContainer.scrollTop !== savedScrollTop
+            ) {
+                scrollContainer.scrollTop = savedScrollTop;
+            }
+        } finally {
+            setRerendering(false);
+        }
+        const resolvedFocusTarget = nextFocusTarget;
+        nextFocusTarget = null;
+        return { focusTarget: resolvedFocusTarget, handled: true };
+    };
 }
 
 /**

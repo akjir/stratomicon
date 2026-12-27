@@ -12,10 +12,12 @@ import { isRawModeLocked } from "./raw_editor.js";
 import { syncAddBlockBar } from "./workspace_dom.js";
 import {
     focusAndPlaceCaret,
+    focusInlineTargetPreservingScroll,
     formatErrorMessage,
     syncWorkspaceScrollFill,
     updateModeButtons,
 } from "./workspace_helpers.js";
+import { getActiveWindowView } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
@@ -151,11 +153,23 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             void controllers.inline.handleQuickRemoveTag(tagToRemove, paneId);
         },
         onRerender: (nextFocusHint = null) => {
+            runtime.autocomplete.close();
+            controllers.inline?.clearPendingInlineBlur?.(paneId);
             if (pane.inlineTarget?.kind === "block") {
                 pane.inlineTarget = {
                     ...pane.inlineTarget,
                     focusHint: nextFocusHint,
                 };
+                const inPlaceResult = pane.activeDisplayView?.rerenderEditingBlock?.(nextFocusHint);
+                if (inPlaceResult?.handled) {
+                    if (inPlaceResult.focusTarget !== null) {
+                        focusInlineTargetPreservingScroll(
+                            inPlaceResult.focusTarget,
+                            pane.viewport?.workspaceScroll ?? null
+                        );
+                    }
+                    return;
+                }
             }
             renderActiveWorkspace(runtime, controllers, paneId, { focusInlineTarget: true });
         },
@@ -201,28 +215,34 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
  * Disposes any mounted `STRAT-PLUGIN` Display Web Component tree for `paneId` (or `"all"`).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string | "all"} [paneId] Target window ID or `"all"`.
+ * @param {{ preserveBlocksMinHeight?: boolean }} [options] Optional scroll-lock preservation flags.
  */
-function disposeActiveDisplayView(runtime, paneId) {
+function disposeActiveDisplayView(runtime, paneId, options = {}) {
+    const preserveBlocksMinHeight = Boolean(options.preserveBlocksMinHeight);
+    const resetPaneDisplay = (targetPane) => {
+        targetPane.displayRenderSeq += 1;
+        targetPane.displayRenderPromise = null;
+        targetPane.renderedDisplayEntityId = null;
+        if (!preserveBlocksMinHeight) {
+            targetPane.isPreservingDisplayScroll = false;
+            if (targetPane.viewport?.displayBlocks?.style) {
+                targetPane.viewport.displayBlocks.style.minHeight = "";
+            }
+        }
+        if (targetPane.activeDisplayView !== null) {
+            targetPane.activeDisplayView.dispose();
+            targetPane.activeDisplayView = null;
+        }
+    };
     if (paneId === "all") {
         for (const pane of runtime.getVisiblePanes()) {
-            pane.displayRenderSeq += 1;
-            pane.displayRenderPromise = null;
-            if (pane.activeDisplayView !== null) {
-                pane.activeDisplayView.dispose();
-                pane.activeDisplayView = null;
-            }
+            resetPaneDisplay(pane);
         }
         return;
     }
     const pane = runtime.getPane(paneId);
-    if (pane === null) {
-        return;
-    }
-    pane.displayRenderSeq += 1;
-    pane.displayRenderPromise = null;
-    if (pane.activeDisplayView !== null) {
-        pane.activeDisplayView.dispose();
-        pane.activeDisplayView = null;
+    if (pane !== null) {
+        resetPaneDisplay(pane);
     }
 }
 
@@ -415,7 +435,7 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
- * @param {{ focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }} [optionsObject] Render options.
+ * @param {{ focusInlineTarget?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }} [optionsObject] Render options.
  */
 function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {}) {
     const pane = runtime.getPane(paneId);
@@ -424,22 +444,64 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     }
     const { documentObject, state } = runtime;
     pane.blockDragController?.cancel();
-    disposeActiveDisplayView(runtime, pane.paneId);
+    controllers.inline?.clearPendingInlineBlur?.(pane.paneId);
     const viewport = pane.viewport;
     if (!viewport) {
+        disposeActiveDisplayView(runtime, pane.paneId);
         controllers.explorer.syncRightPanelViews(pane.paneId);
         controllers.explorer.renderFileTree(pane.paneId);
         return;
     }
+
+    const detail = pane.activeDetail;
+    const invalidNom = pane.activeInvalidNom;
+    const rawLocked =
+        (detail !== null || invalidNom !== null) &&
+        isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
+    const willRenderDisplay =
+        !rawLocked && !pane.rawMode && detail !== null && pane.draftFile !== null;
+    const isSameEntityDisplay =
+        optionsObject.preserveScroll !== false &&
+        willRenderDisplay &&
+        pane.renderedDisplayEntityId === detail.file.entity.id;
+    const restoreViewScroll = Boolean(optionsObject.restoreActiveViewScroll) && willRenderDisplay;
+    const scrollElement = viewport.workspaceScroll ?? null;
+    /** @type {number | null} */
+    let savedScrollTop = null;
+    let lockedMinHeight = false;
+
+    if (isSameEntityDisplay) {
+        if (scrollElement !== null && Number.isFinite(scrollElement.scrollTop)) {
+            savedScrollTop = Math.max(0, scrollElement.scrollTop);
+        }
+        const previousBlocksHeight = measureElementHeightPx(viewport.displayBlocks);
+        if (previousBlocksHeight > 0 && viewport.displayBlocks?.style) {
+            viewport.displayBlocks.style.minHeight = `${previousBlocksHeight}px`;
+            lockedMinHeight = true;
+        }
+        pane.isPreservingDisplayScroll = true;
+    } else if (restoreViewScroll) {
+        const activeView = getActiveWindowView(state.workspace, pane.paneId);
+        if (activeView !== null && Number.isFinite(activeView.scrollTop) && activeView.scrollTop > 0) {
+            savedScrollTop = Math.round(activeView.scrollTop);
+            pane.isPreservingDisplayScroll = true;
+        }
+    }
+
+    disposeActiveDisplayView(runtime, pane.paneId, {
+        preserveBlocksMinHeight: lockedMinHeight || isSameEntityDisplay || restoreViewScroll,
+    });
     const syncRawText = optionsObject.syncRawText ?? false;
     syncEntityChrome(runtime, controllers, pane.paneId, syncRawText, {
         skipRawChrome: true,
         skipShellMetaSync: true,
     });
 
-    const detail = pane.activeDetail;
-    const invalidNom = pane.activeInvalidNom;
     if (detail === null && invalidNom === null) {
+        pane.isPreservingDisplayScroll = false;
+        if (viewport.displayBlocks?.style) {
+            viewport.displayBlocks.style.minHeight = "";
+        }
         controllers.explorer.syncRightPanelViews(pane.paneId);
         controllers.explorer.renderFileTree(pane.paneId);
         controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
@@ -448,7 +510,6 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         return;
     }
 
-    const rawLocked = isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
     if (rawLocked && !pane.rawMode) {
         pane.rawMode = true;
     }
@@ -524,16 +585,54 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         );
         pane.activeDisplayView = displayHandle;
         pane.displayRenderPromise = displayHandle.ready;
-        if (optionsObject.focusInlineTarget) {
-            if (displayHandle.focusTarget !== null) {
-                focusAndPlaceCaret(displayHandle.focusTarget);
-            } else {
-                void displayHandle.ready.then((resolvedTarget) => {
-                    if (!isStale() && resolvedTarget !== null) {
-                        focusAndPlaceCaret(resolvedTarget);
-                    }
-                });
+        pane.renderedDisplayEntityId = detail.file.entity.id;
+        if (optionsObject.focusInlineTarget && displayHandle.focusTarget !== null) {
+            focusAndPlaceCaret(displayHandle.focusTarget, { preventScroll: true });
+        }
+        const finalizeDisplayRender = (resolvedTarget) => {
+            if (isStale()) {
+                return;
             }
+            if (viewport.displayBlocks?.style && viewport.displayBlocks.style.minHeight) {
+                viewport.displayBlocks.style.minHeight = "";
+            }
+            const canScroll =
+                scrollElement !== null && pane.viewport?.workspaceScroll === scrollElement;
+            const shouldRestoreScroll =
+                (isSameEntityDisplay || restoreViewScroll) && savedScrollTop !== null && canScroll;
+            if (shouldRestoreScroll) {
+                scrollElement.scrollTop = savedScrollTop;
+            }
+            const targetToFocus = optionsObject.focusInlineTarget
+                ? (displayHandle.focusTarget ?? resolvedTarget)
+                : null;
+            if (targetToFocus !== null && targetToFocus.isConnected !== false) {
+                focusInlineTargetPreservingScroll(targetToFocus, scrollElement);
+            }
+            if (
+                canScroll &&
+                (shouldRestoreScroll || targetToFocus !== null) &&
+                Number.isFinite(scrollElement.scrollTop)
+            ) {
+                const activeView = getActiveWindowView(state.workspace, pane.paneId);
+                if (activeView !== null) {
+                    activeView.scrollTop = Math.max(0, Math.round(scrollElement.scrollTop));
+                }
+            }
+            pane.isPreservingDisplayScroll = false;
+        };
+        void displayHandle.ready.then(finalizeDisplayRender, () => {
+            if (!isStale()) {
+                if (viewport.displayBlocks?.style && viewport.displayBlocks.style.minHeight) {
+                    viewport.displayBlocks.style.minHeight = "";
+                }
+                pane.isPreservingDisplayScroll = false;
+            }
+        });
+    } else {
+        pane.isPreservingDisplayScroll = false;
+        if (viewport.displayBlocks?.style) {
+            viewport.displayBlocks.style.minHeight = "";
         }
     }
 
@@ -672,6 +771,27 @@ function countLayer2Diagnostics(pane) {
     const validationCount = pane.activeLayer2Validation?.diagnostics?.length ?? 0;
     const rulesetCount = pane.activeRulesetErrors?.length ?? 0;
     return validationCount + rulesetCount;
+}
+
+/**
+ * Measures an element's rendered vertical pixel height using `offsetHeight` or `getBoundingClientRect`.
+ * @param {HTMLElement | null | undefined} element Target DOM element.
+ * @returns {number}
+ */
+function measureElementHeightPx(element) {
+    if (!element) {
+        return 0;
+    }
+    if (Number.isFinite(element.offsetHeight) && element.offsetHeight > 0) {
+        return Math.ceil(element.offsetHeight);
+    }
+    if (typeof element.getBoundingClientRect === "function") {
+        const rect = element.getBoundingClientRect();
+        if (Number.isFinite(rect?.height) && rect.height > 0) {
+            return Math.ceil(rect.height);
+        }
+    }
+    return 0;
 }
 
 /**

@@ -104,7 +104,10 @@ export async function handleDisplayAddBlock(
             pane.paneId
         );
         if (saved && isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
-            controllers.explorer.scrollToBlock(newBlock.id, pane.paneId);
+            await awaitPaneDisplayRender(pane);
+            if (isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+                controllers.explorer.scrollToBlock(newBlock.id, pane.paneId);
+            }
         }
         return;
     }
@@ -121,7 +124,10 @@ export async function handleDisplayAddBlock(
     pane.highlightedBlockId = null;
     pane.inlineTarget = { blockId: newBlock.id, focusHint: null, kind: "block" };
     controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
-    controllers.explorer.scrollToBlock(newBlock.id, pane.paneId);
+    await awaitPaneDisplayRender(pane);
+    if (isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        controllers.explorer.scrollToBlock(newBlock.id, pane.paneId);
+    }
 }
 
 /**
@@ -588,6 +594,23 @@ export async function handleSelectInlineBlockPicker(runtime, controllers, blockD
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     await handleDisplayAddBlock(runtime, controllers, blockDirective, insertAfterIndex, pane.paneId);
+}
+
+/**
+ * Awaits the active display render promise on `pane` (ignoring mount rejections) so newly added
+ * block cards exist in the DOM before scrolling to them.
+ * @param {import("./workspace_types.js").AppBasePaneRuntime} pane Target window runtime.
+ * @returns {Promise<void>}
+ */
+async function awaitPaneDisplayRender(pane) {
+    const pendingRender = pane.displayRenderPromise ?? null;
+    if (pendingRender !== null && typeof pendingRender.then === "function") {
+        try {
+            await pendingRender;
+        } catch {
+            // Render errors are handled by display_view; caller re-checks pane state.
+        }
+    }
 }
 
 /**

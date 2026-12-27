@@ -79,6 +79,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         inlineOriginFile: null,
         inlineTarget: null,
         isCommittingInline: false,
+        isPreservingDisplayScroll: false,
         isPrimaryDom: false,
         lastSavedRawSource: "",
         lastShellDirty: null,
@@ -106,6 +107,7 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
         rawValidationTimerId: null,
         renamingFilePath: null,
         renamingFolderPath: null,
+        renderedDisplayEntityId: null,
         searchHasMore: false,
         searchLoading: false,
         searchNextCursor: null,
@@ -195,6 +197,7 @@ export function resetPaneRuntimeState(pane) {
     pane.inlineOriginFile = null;
     pane.inlineTarget = null;
     pane.isCommittingInline = false;
+    pane.isPreservingDisplayScroll = false;
     pane.lastSavedRawSource = "";
     pane.lastShellDirty = null;
     pane.lastShellTitle = null;
@@ -212,6 +215,10 @@ export function resetPaneRuntimeState(pane) {
     pane.rawTextEditor = null;
     pane.renamingFilePath = null;
     pane.renamingFolderPath = null;
+    pane.renderedDisplayEntityId = null;
+    if (pane.viewport?.displayBlocks?.style) {
+        pane.viewport.displayBlocks.style.minHeight = "";
+    }
     if (pane.viewport?.externalChangeBanner) {
         pane.viewport.externalChangeBanner.hidden = true;
     }

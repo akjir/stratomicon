@@ -17,6 +17,7 @@ import {
     getEntityTags,
 } from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
 import { autoSizeTextarea, syncAutoSizeTextareas } from "../../plugins/core/app-docs/ui/views.js";
+import { focusInlineTargetPreservingScroll } from "../../plugins/core/app-docs/ui/workspace_helpers.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -2273,4 +2274,482 @@ test("app-docs forward-link workflow creates minimal vault-root document stubs i
     } finally {
         app.dispose();
     }
+});
+
+test("list, checklist, and properties Add item/Remove rerender in place without spurious focusout commits or scroll jumps", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({
+        extraEntities: [
+            {
+                file: {
+                    deleted: [],
+                    entity: {
+                        blocks: [
+                            makeBlock("properties", "pRp1", [
+                                { arguments: [{ kind: "quoted", value: "active" }], name: "status" },
+                                { arguments: [{ kind: "quoted", value: "high" }], name: "priority" },
+                            ]),
+                            makeBlock("text", "tXt1", [
+                                { arguments: [{ kind: "quoted", value: "Top prose block." }], name: "body" },
+                            ]),
+                            makeBlock("checklist", "cHk1", [
+                                {
+                                    arguments: [
+                                        { kind: "bare", value: "false" },
+                                        { kind: "quoted", value: "Check one" },
+                                    ],
+                                    name: "item",
+                                },
+                                {
+                                    arguments: [
+                                        { kind: "bare", value: "false" },
+                                        { kind: "quoted", value: "Check two" },
+                                    ],
+                                    name: "item",
+                                },
+                            ]),
+                            makeBlock("list", "lSt1", [
+                                { arguments: [{ kind: "bare", value: "unordered" }], name: "style" },
+                                {
+                                    arguments: [
+                                        { kind: "bare", value: "0" },
+                                        { kind: "quoted", value: "First item" },
+                                    ],
+                                    name: "item",
+                                },
+                                {
+                                    arguments: [
+                                        { kind: "bare", value: "0" },
+                                        { kind: "quoted", value: "Second item" },
+                                    ],
+                                    name: "item",
+                                },
+                            ]),
+                        ],
+                        directive: "document",
+                        fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                        id: WELCOME_ENTITY_ID,
+                        modified: "2026-12-06T00:00:00Z",
+                    },
+                    nomVersion: "1.0.0",
+                },
+                relativePath: "Welcome.nom",
+                title: "Welcome",
+            },
+        ],
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject: createMockGlobalObject(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const workspaceScroll = documentObject.getElementById("workspace-scroll");
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        displayBlocks.offsetHeight = 1400;
+
+        // Simulate real browser detach-blur and empty-container scrollTop clamping.
+        let scrollClampCount = 0;
+        const wrapDetachHooks = (node) => {
+            const origRemoveChild = node.removeChild.bind(node);
+            node.removeChild = (child) => {
+                const active = documentObject.activeElement;
+                if (active && child.contains?.(active)) {
+                    active.dispatchEvent({ bubbles: true, relatedTarget: null, type: "focusout" });
+                    documentObject.activeElement = documentObject.body;
+                }
+                const result = origRemoveChild(child);
+                if (displayBlocks.childNodes.length === 0 && !displayBlocks.style.minHeight) {
+                    if (workspaceScroll.scrollTop !== 0) {
+                        scrollClampCount += 1;
+                        workspaceScroll.scrollTop = 0;
+                        workspaceScroll.dispatchEvent({ type: "scroll" });
+                    }
+                }
+                return result;
+            };
+            const origReplaceChildren = node.replaceChildren.bind(node);
+            node.replaceChildren = (...nextNodes) => {
+                const active = documentObject.activeElement;
+                if (active && node.contains?.(active)) {
+                    active.dispatchEvent({ bubbles: true, relatedTarget: null, type: "focusout" });
+                    documentObject.activeElement = documentObject.body;
+                }
+                const result = origReplaceChildren(...nextNodes);
+                if (displayBlocks.childNodes.length === 0 && !displayBlocks.style.minHeight) {
+                    if (workspaceScroll.scrollTop !== 0) {
+                        scrollClampCount += 1;
+                        workspaceScroll.scrollTop = 0;
+                        workspaceScroll.dispatchEvent({ type: "scroll" });
+                    }
+                }
+                return result;
+            };
+        };
+        wrapDetachHooks(displayBlocks);
+
+        // Enter Edit mode and scroll down to the list block.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        workspaceScroll.scrollTop = 780;
+        workspaceScroll.dispatchEvent({ type: "scroll" });
+
+        // Open inline editor on the list block.
+        const listText = displayBlocks.querySelector('[data-block-id="lSt1"] .list-block-item-text');
+        assert.ok(listText, "list block must render resting item text");
+        listText.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const listHost = displayBlocks.querySelector('[data-block-id="lSt1"] stratomicon-list-block');
+        assert.ok(listHost, "mounted list block custom element must exist");
+        wrapDetachHooks(listHost);
+        const siblingCardBefore = displayBlocks.querySelector('[data-block-id="tXt1"]');
+        assert.ok(siblingCardBefore, "sibling text block card must be mounted");
+        assert.equal(workspaceScroll.scrollTop, 780, "opening list editor must keep scrollTop anchored");
+
+        // Click Add item with full mouse sequence and wait past deferred blur tick.
+        const addItemButton = displayBlocks
+            .querySelector('[data-block-id="lSt1"].block-card-editing')
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Add item");
+        assert.ok(addItemButton, "list editor must render Add item button");
+        addItemButton.dispatchEvent({ type: "mousedown" });
+        addItemButton.dispatchEvent({ type: "mouseup" });
+        addItemButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await waitMs(25);
+
+        const editingListCard = displayBlocks.querySelector('[data-block-id="lSt1"].block-card-editing');
+        assert.ok(editingListCard, "Add item must keep list inline editor open after deferred blur tick");
+        assert.equal(transport.calls.saveEntity.length, 0, "Add item must not trigger spurious blur commit");
+        assert.equal(
+            displayBlocks.querySelector('[data-block-id="tXt1"]'),
+            siblingCardBefore,
+            "in-place list rerender must not tear down or remount sibling blocks"
+        );
+        const listInputs = editingListCard.querySelectorAll('input[type="text"]');
+        assert.equal(listInputs.length, 3, "Add item must append a third list item input");
+        assert.equal(
+            documentObject.activeElement,
+            listInputs[2],
+            "Add item must focus the newly appended list item input"
+        );
+        assert.equal(workspaceScroll.scrollTop, 780, "Add item must preserve workspace scrollTop");
+        assert.equal(scrollClampCount, 0, "Add item must never collapse displayBlocks height");
+
+        // Indent and remove items in place without losing edit session or scroll position.
+        listInputs[2].value = "Third item";
+        listInputs[2].dispatchEvent({ type: "input" });
+        listInputs[2].dispatchEvent({ key: "Tab", preventDefault() {}, shiftKey: false, type: "keydown" });
+        await flushMicrotasks();
+        await waitMs(25);
+        assert.ok(
+            displayBlocks.querySelector('[data-block-id="lSt1"].block-card-editing'),
+            "Tab indent must keep list inline editor open"
+        );
+        assert.equal(workspaceScroll.scrollTop, 780, "Tab indent must preserve scrollTop");
+
+        // Commit list edit with Done: saves and stays at the same scroll position.
+        const doneButton = displayBlocks
+            .querySelector('[data-block-id="lSt1"].block-card-editing')
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Done");
+        doneButton.dispatchEvent({ type: "mousedown" });
+        doneButton.dispatchEvent({ type: "mouseup" });
+        doneButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await waitMs(25);
+        assert.equal(transport.calls.saveEntity.length, 1, "Done must save list edits");
+        assert.equal(workspaceScroll.scrollTop, 780, "saving with Done must preserve scrollTop");
+        assert.equal(displayBlocks.style.minHeight, "", "minHeight lock must release after save render settles");
+
+        // Checklist: Add item and Remove stay in place, focus adjacent item / Add item when empty, preserve scroll.
+        const checklistText = displayBlocks.querySelector('[data-block-id="cHk1"] .checklist-text');
+        checklistText.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const checklistHost = displayBlocks.querySelector(
+            '[data-block-id="cHk1"] stratomicon-checklist-block'
+        );
+        wrapDetachHooks(checklistHost);
+        const addChecklistBtn = displayBlocks
+            .querySelector('[data-block-id="cHk1"].block-card-editing')
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Add item");
+        addChecklistBtn.dispatchEvent({ type: "mousedown" });
+        addChecklistBtn.dispatchEvent({ type: "mouseup" });
+        addChecklistBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await waitMs(25);
+        const checklistCard = displayBlocks.querySelector('[data-block-id="cHk1"].block-card-editing');
+        assert.ok(checklistCard, "checklist Add item must keep editor open");
+        const checklistInputs = checklistCard.querySelectorAll('input[type="text"]');
+        assert.equal(checklistInputs.length, 3);
+        assert.equal(documentObject.activeElement, checklistInputs[2]);
+        assert.equal(workspaceScroll.scrollTop, 780, "checklist Add item must preserve scrollTop");
+
+        // Removing the 3rd checklist item focuses the adjacent 2nd item instead of jumping to item 0.
+        const removeButtons = checklistCard
+            .querySelectorAll("button")
+            .filter((button) => button.getAttribute("aria-label") === "Remove checklist item");
+        removeButtons[2].dispatchEvent({ type: "mousedown" });
+        removeButtons[2].dispatchEvent({ type: "mouseup" });
+        removeButtons[2].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await waitMs(25);
+        const remainingChecklistInputs = displayBlocks
+            .querySelector('[data-block-id="cHk1"].block-card-editing')
+            .querySelectorAll('input[type="text"]');
+        assert.equal(remainingChecklistInputs.length, 2);
+        assert.equal(
+            documentObject.activeElement,
+            remainingChecklistInputs[1],
+            "removing a checklist item must focus its adjacent sibling rather than jumping to item 0"
+        );
+        assert.equal(workspaceScroll.scrollTop, 780, "removing a checklist item must preserve scrollTop");
+
+        // Removing all remaining checklist items focuses Add item button cleanly.
+        for (let step = 0; step < 2; step += 1) {
+            const nextRemove = displayBlocks
+                .querySelector('[data-block-id="cHk1"].block-card-editing')
+                .querySelectorAll("button")
+                .find((button) => button.getAttribute("aria-label") === "Remove checklist item");
+            nextRemove.dispatchEvent({ type: "click" });
+            await flushMicrotasks();
+        }
+        const emptyChecklistAddButton = displayBlocks
+            .querySelector('[data-block-id="cHk1"].block-card-editing')
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Add item");
+        assert.equal(
+            documentObject.activeElement,
+            emptyChecklistAddButton,
+            "empty checklist editor must focus Add item button"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("same-entity saves, cancels, mode switches, and resting toggles preserve scrollTop while cross-entity navigation resets to 0", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: createMockGlobalObject(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const workspaceScroll = documentObject.getElementById("workspace-scroll");
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        displayBlocks.offsetHeight = 1600;
+
+        // Simulate real browser detach-blur and height-collapse clamping on displayBlocks.
+        let collapsedDuringSameEntityRender = 0;
+        const origRemoveChild = displayBlocks.removeChild.bind(displayBlocks);
+        displayBlocks.removeChild = (child) => {
+            const active = documentObject.activeElement;
+            if (active && child.contains?.(active)) {
+                active.dispatchEvent({ bubbles: true, relatedTarget: null, type: "focusout" });
+                documentObject.activeElement = documentObject.body;
+            }
+            const res = origRemoveChild(child);
+            if (displayBlocks.childNodes.length === 0 && !displayBlocks.style.minHeight) {
+                if (workspaceScroll.scrollTop !== 0) {
+                    collapsedDuringSameEntityRender += 1;
+                    workspaceScroll.scrollTop = 0;
+                    workspaceScroll.dispatchEvent({ type: "scroll" });
+                }
+            }
+            return res;
+        };
+
+        // Scroll down in Display mode.
+        workspaceScroll.scrollTop = 640;
+        workspaceScroll.dispatchEvent({ type: "scroll" });
+
+        // 1. Toggle Display -> Edit preserves scrollTop without height collapse.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(workspaceScroll.scrollTop, 640, "Display -> Edit must preserve scrollTop");
+        assert.equal(displayBlocks.style.minHeight, "", "minHeight must clear after Display -> Edit");
+        assert.equal(collapsedDuringSameEntityRender, 0, "Display -> Edit must lock height during remount");
+
+        // 2. Resting checklist toggle saves and preserves scrollTop.
+        const restingCheckbox = displayBlocks.querySelector('.checklist-row input[type="checkbox"]');
+        assert.ok(restingCheckbox, "resting checklist checkbox must render");
+        restingCheckbox.checked = true;
+        restingCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveEntity.length, 1, "resting checklist toggle must save");
+        assert.equal(workspaceScroll.scrollTop, 640, "resting checklist save must preserve scrollTop");
+        assert.equal(displayBlocks.style.minHeight, "");
+
+        // 3. Starting inline edit and canceling with Escape preserves scrollTop.
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(workspaceScroll.scrollTop, 640, "starting inline text edit must preserve scrollTop");
+        const textarea = displayBlocks.querySelector("textarea");
+        textarea.value = "Temporary unsaved edit";
+        textarea.dispatchEvent({ type: "input" });
+        textarea.dispatchEvent({ key: "Escape", preventDefault() {}, type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(workspaceScroll.scrollTop, 640, "canceling inline edit must preserve scrollTop");
+        assert.equal(displayBlocks.style.minHeight, "");
+
+        // 4. Switching directly from one inline editor to another does not commit/close the new target on stale focusout.
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        displayBlocks.querySelector(".inline-editable-cell").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await waitMs(25);
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing")?.dataset.blockId,
+            "pRp1",
+            "switching inline targets must ignore teardown focusout and keep new target open"
+        );
+        assert.equal(workspaceScroll.scrollTop, 640, "switching inline targets must preserve scrollTop");
+        displayBlocks
+            .querySelector(".block-card-editing input")
+            .dispatchEvent({ key: "Escape", preventDefault() {}, type: "keydown" });
+        await flushMicrotasks();
+
+        // 5. Display -> Raw -> Display preserves the Display scroll position even without a scroll event.
+        workspaceScroll.scrollTop = 640;
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        workspaceScroll.scrollTop = 0;
+        workspaceScroll.dispatchEvent({ type: "scroll" });
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(workspaceScroll.scrollTop, 640, "Raw -> Display round-trip must restore Display scrollTop");
+
+        // 5b. Starting inline title edit while scrolled down keeps title input visible after displayHandle.ready settles.
+        workspaceScroll.getBoundingClientRect = () => ({
+            bottom: 600,
+            height: 500,
+            left: 0,
+            right: 900,
+            top: 100,
+            width: 900,
+        });
+        const titleSlot = documentObject.getElementById("display-title-slot");
+        const titleHeading = titleSlot.querySelector("h1");
+        assert.ok(titleHeading, "document title heading must render");
+        const origTitleReplace = titleSlot.replaceChildren.bind(titleSlot);
+        titleSlot.replaceChildren = (...nodes) => {
+            const res = origTitleReplace(...nodes);
+            const titleInputNode = titleSlot.querySelector("input");
+            if (titleInputNode) {
+                titleInputNode.getBoundingClientRect = () => ({
+                    bottom: 64,
+                    height: 34,
+                    left: 40,
+                    right: 600,
+                    top: 30,
+                    width: 560,
+                });
+            }
+            return res;
+        };
+        titleHeading.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.ok(titleSlot.querySelector("input"), "title inline input must mount");
+        assert.equal(
+            workspaceScroll.scrollTop,
+            554,
+            "inline title focus must nudge scrollTop upward after displayHandle.ready rather than snapping back down"
+        );
+        titleSlot.querySelector("input").dispatchEvent({
+            key: "Escape",
+            preventDefault() {},
+            type: "keydown",
+        });
+        await flushMicrotasks();
+        workspaceScroll.scrollTop = 640;
+        workspaceScroll.dispatchEvent({ type: "scroll" });
+
+        // 6. Toggle Edit -> Display preserves scrollTop.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(workspaceScroll.scrollTop, 640, "Edit -> Display must preserve scrollTop");
+        assert.equal(collapsedDuringSameEntityRender, 0, "same-entity Display renders must never collapse scrollTop");
+
+        // 7. Navigating to a different entity resets scrollTop to 0 and clears minHeight.
+        const coreTreeButton = documentObject
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        assert.ok(coreTreeButton, "Core architecture tree item must render");
+        coreTreeButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.getElementById("doc-id-badge").textContent,
+            CORE_DESIGN_ENTITY_ID,
+            "clicking Core architecture must open that entity"
+        );
+        assert.equal(workspaceScroll.scrollTop, 0, "navigating to a different entity must reset scrollTop to 0");
+        assert.equal(displayBlocks.style.minHeight, "", "minHeight must remain empty after entity navigation");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("focusInlineTargetPreservingScroll focuses with preventScroll and nudges scrollTop only when target is outside bounds", () => {
+    const documentObject = createMockDocument();
+    const scrollContainer = documentObject.createElement("div");
+    const targetInput = documentObject.createElement("input");
+    targetInput.value = "Item text";
+    scrollContainer.appendChild(targetInput);
+    documentObject.body.appendChild(scrollContainer);
+
+    /** @type {Array<unknown>} */
+    const focusCalls = [];
+    targetInput.focus = (options) => {
+        focusCalls.push(options ?? null);
+        documentObject.activeElement = targetInput;
+    };
+    let selectionRange = null;
+    targetInput.setSelectionRange = (start, end) => {
+        selectionRange = [start, end];
+    };
+
+    scrollContainer.getBoundingClientRect = () => ({ bottom: 600, height: 500, left: 0, right: 800, top: 100, width: 800 });
+
+    // 1. Target already comfortably inside viewport: 0px scroll movement.
+    scrollContainer.scrollTop = 500;
+    targetInput.getBoundingClientRect = () => ({ bottom: 340, height: 32, left: 40, right: 600, top: 308, width: 560 });
+    focusInlineTargetPreservingScroll(targetInput, scrollContainer);
+    assert.deepEqual(focusCalls[0], { preventScroll: true });
+    assert.deepEqual(selectionRange, [9, 9]);
+    assert.equal(scrollContainer.scrollTop, 500, "visible target must not shift scrollTop");
+
+    // 2. Target extends below bottom edge: nudges downward by exact overflow + 16px margin.
+    targetInput.getBoundingClientRect = () => ({ bottom: 624, height: 32, left: 40, right: 600, top: 592, width: 560 });
+    focusInlineTargetPreservingScroll(targetInput, scrollContainer);
+    assert.equal(scrollContainer.scrollTop, 540, "target overflowing bottom must scroll down minimally");
+
+    // 3. Target above top edge: nudges upward by exact overflow + 16px margin.
+    scrollContainer.scrollTop = 500;
+    targetInput.getBoundingClientRect = () => ({ bottom: 112, height: 32, left: 40, right: 600, top: 80, width: 560 });
+    focusInlineTargetPreservingScroll(targetInput, scrollContainer);
+    assert.equal(scrollContainer.scrollTop, 464, "target above top must scroll up minimally");
+
+    // 4. Zero-height fallback geometry leaves scrollTop untouched without throwing.
+    scrollContainer.scrollTop = 220;
+    targetInput.getBoundingClientRect = () => ({ bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0 });
+    focusInlineTargetPreservingScroll(targetInput, scrollContainer);
+    assert.equal(scrollContainer.scrollTop, 220, "zero-height mock rect must not corrupt scrollTop");
+
+    // 5. Compact viewport (<= 32px height) clamps vertical margin so visibleTop <= visibleBottom.
+    scrollContainer.scrollTop = 100;
+    scrollContainer.getBoundingClientRect = () => ({ bottom: 124, height: 24, left: 0, right: 800, top: 100, width: 800 });
+    targetInput.getBoundingClientRect = () => ({ bottom: 118, height: 10, left: 40, right: 600, top: 108, width: 560 });
+    focusInlineTargetPreservingScroll(targetInput, scrollContainer);
+    assert.equal(scrollContainer.scrollTop, 100, "compact viewport with centered target must not shift scrollTop");
+    targetInput.getBoundingClientRect = () => ({ bottom: 102, height: 10, left: 40, right: 600, top: 92, width: 560 });
+    focusInlineTargetPreservingScroll(targetInput, scrollContainer);
+    assert.equal(scrollContainer.scrollTop, 86, "compact viewport clamps margin to floor(height / 4) = 6px");
 });

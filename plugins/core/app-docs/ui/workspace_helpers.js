@@ -23,6 +23,7 @@ const BIDI_CONTROL_CHARACTERS = new Set([
     "\u2069",
 ]);
 const FORBIDDEN_VAULT_FILE_CHARACTERS = new Set(["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]);
+const INLINE_FOCUS_SCROLL_MARGIN_PX = 16;
 const MAX_VAULT_FILE_STEM_BYTES = 200;
 const PATH_SEPARATOR_PATTERN = /\\+/g;
 const TRIM_SLASH_PATTERN = /^\/+|\/+$/g;
@@ -498,13 +499,22 @@ function matchSubsequenceGap(needle, haystack) {
 /**
  * Focuses `targetElement` and moves the caret to the end when supported.
  * @param {HTMLElement | HTMLInputElement | HTMLTextAreaElement | null | undefined} targetElement Focus target.
+ * @param {{ preventScroll?: boolean }} [options] Optional focus behavior flags.
  */
-export function focusAndPlaceCaret(targetElement) {
+export function focusAndPlaceCaret(targetElement, options = {}) {
     if (targetElement === null || targetElement === undefined) {
         return;
     }
     if (typeof targetElement.focus === "function") {
-        targetElement.focus();
+        if (options.preventScroll) {
+            try {
+                targetElement.focus({ preventScroll: true });
+            } catch {
+                targetElement.focus();
+            }
+        } else {
+            targetElement.focus();
+        }
     }
     const textControl = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (targetElement);
     if (
@@ -537,6 +547,59 @@ export function focusAndSelectText(targetElement) {
         typeof textControl.value === "string"
     ) {
         textControl.setSelectionRange(0, textControl.value.length);
+    }
+}
+
+/**
+ * Focuses an inline editor control without browser scroll-jumping, nudging `scrollContainer`
+ * minimally only when `targetElement` falls outside the visible vertical viewport bounds.
+ * @param {HTMLElement | HTMLInputElement | HTMLTextAreaElement | null | undefined} targetElement Focus target.
+ * @param {HTMLElement | null | undefined} scrollContainer Enclosing `.workspace-scroll` container.
+ */
+export function focusInlineTargetPreservingScroll(targetElement, scrollContainer) {
+    if (targetElement === null || targetElement === undefined) {
+        return;
+    }
+    focusAndPlaceCaret(targetElement, { preventScroll: true });
+    if (
+        scrollContainer === null ||
+        scrollContainer === undefined ||
+        !Number.isFinite(scrollContainer.scrollTop) ||
+        typeof targetElement.getBoundingClientRect !== "function" ||
+        typeof scrollContainer.getBoundingClientRect !== "function"
+    ) {
+        return;
+    }
+    const targetRect = targetElement.getBoundingClientRect();
+    const containerRect = scrollContainer.getBoundingClientRect();
+    if (
+        !Number.isFinite(targetRect?.top) ||
+        !Number.isFinite(targetRect?.bottom) ||
+        !Number.isFinite(targetRect?.height) ||
+        targetRect.height <= 0 ||
+        !Number.isFinite(containerRect?.top) ||
+        !Number.isFinite(containerRect?.bottom) ||
+        !Number.isFinite(containerRect?.height) ||
+        containerRect.height <= 0
+    ) {
+        return;
+    }
+    const verticalMargin = Math.min(
+        INLINE_FOCUS_SCROLL_MARGIN_PX,
+        Math.floor(containerRect.height / 4)
+    );
+    const visibleTop = containerRect.top + verticalMargin;
+    const visibleBottom = containerRect.bottom - verticalMargin;
+    if (targetRect.bottom > visibleBottom) {
+        const overflowBottom = Math.ceil(targetRect.bottom - visibleBottom);
+        const maxDownShift = Math.max(0, Math.floor(targetRect.top - visibleTop));
+        const shift = targetRect.top > visibleTop ? Math.min(overflowBottom, maxDownShift) : 0;
+        if (shift > 0) {
+            scrollContainer.scrollTop += shift;
+        }
+    } else if (targetRect.top < visibleTop) {
+        const overflowTop = Math.ceil(visibleTop - targetRect.top);
+        scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - overflowTop);
     }
 }
 

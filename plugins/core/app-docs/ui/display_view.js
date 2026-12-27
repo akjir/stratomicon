@@ -28,7 +28,7 @@ import { syncAutoSizeTextareas } from "./views.js";
  * @param {{ activeSchema?: ActiveSchema | null, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, onOpenPluginSettings?: (() => void) | null, readOnly?: boolean, theme?: string, vaultEpoch?: number | null }} viewState Active display UI state.
  * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Interactive inline-edit and persistence callbacks.
- * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null>, updateTheme: (nextTheme: string) => void }}
+ * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null>, rerenderEditingBlock: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateTheme: (nextTheme: string) => void }}
  */
 export function renderDisplayWorkspace(
     containers,
@@ -45,6 +45,23 @@ export function renderDisplayWorkspace(
     const activeFile = draftFile ?? detail.file;
     const activeEntity = activeFile.entity;
     let currentTheme = viewState.theme ?? "dark";
+    let disposed = false;
+    /** @type {((nextFocusHint: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }) | null} */
+    let activeBlockRerender = null;
+
+    const isRenderStale = () =>
+        disposed || (typeof viewState.isStale === "function" && viewState.isStale());
+
+    /** @type {AppBaseDisplayCallbacks} */
+    const guardedCallbacks = {
+        ...callbacks,
+        onInlineFocusOut: (editorRoot, event, commitAction) => {
+            if (isRenderStale()) {
+                return;
+            }
+            callbacks.onInlineFocusOut(editorRoot, event, commitAction);
+        },
+    };
 
     if (headerMetaContainer !== null) {
         headerMetaContainer.hidden = true;
@@ -58,13 +75,12 @@ export function renderDisplayWorkspace(
         viewState.draftTitle ?? null,
         editingTarget,
         readOnly,
-        callbacks,
+        guardedCallbacks,
         viewState.globalObject ?? null
     );
 
     renderValidationBanner(documentObject, containers.validationContainer ?? null, detail);
 
-    let disposed = false;
     /** @type {Array<{ handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext }>} */
     const mountedHandles = [];
     /** @type {Array<Promise<void>>} */
@@ -79,9 +95,6 @@ export function renderDisplayWorkspace(
         activeEntity.id
     );
 
-    const isRenderStale = () =>
-        disposed || (typeof viewState.isStale === "function" && viewState.isStale());
-
     const registerFocusTarget = (element) => {
         if (focusTarget === null && element) {
             focusTarget = element;
@@ -93,6 +106,7 @@ export function renderDisplayWorkspace(
             return;
         }
         disposed = true;
+        activeBlockRerender = null;
         for (const entry of mountedHandles) {
             entry.handle.dispose();
         }
@@ -101,6 +115,13 @@ export function renderDisplayWorkspace(
             headerMetaContainer.hidden = true;
             headerMetaContainer.replaceChildren();
         }
+    };
+
+    const rerenderEditingBlock = (nextFocusHint = null) => {
+        if (isRenderStale() || typeof activeBlockRerender !== "function") {
+            return { focusTarget: null, handled: false };
+        }
+        return activeBlockRerender(nextFocusHint);
     };
 
     const updateTheme = (nextTheme) => {
@@ -129,7 +150,7 @@ export function renderDisplayWorkspace(
             allowedBlockRules,
             block,
             blockIndex,
-            callbacks,
+            callbacks: guardedCallbacks,
             detail,
             diagnosticsByBlockId,
             documentObject,
@@ -141,6 +162,9 @@ export function renderDisplayWorkspace(
             isRenderStale,
             mountedHandles,
             readOnly,
+            registerEditingBlockRerender: (handler) => {
+                activeBlockRerender = handler;
+            },
             registerFocusTarget,
             slotContainer,
             viewState,
@@ -176,8 +200,8 @@ export function renderDisplayWorkspace(
         onCommitInlineAliases: callbacks.onCommitInlineAliases,
         onCommitInlineTags: callbacks.onCommitInlineTags,
         onCreateFromTemplate: callbacks.onCreateFromTemplate,
-        onDirtyChange: callbacks.onDirtyChange,
-        onInlineFocusOut: callbacks.onInlineFocusOut,
+        onDirtyChange: guardedCallbacks.onDirtyChange,
+        onInlineFocusOut: guardedCallbacks.onInlineFocusOut,
         onInputFile: callbacks.onInputFile,
         onMutateFile: callbacks.onMutateFile,
         onNavigateEntity: callbacks.onNavigateLink,
@@ -247,6 +271,7 @@ export function renderDisplayWorkspace(
         dispose,
         focusTarget,
         ready,
+        rerenderEditingBlock,
         updateTheme,
     };
 }
