@@ -747,7 +747,7 @@ fn project_scalar_fields(
         }
         if matches!(
             (directive, field.name.as_str()),
-            ("core" | "history", "excluded_paths")
+            ("app", "ribbon_order") | ("core" | "history", "excluded_paths")
         ) {
             if let ConfigValue::String(single) = value {
                 value = ConfigValue::StringList(vec![single]);
@@ -1358,5 +1358,27 @@ mod tests {
             Some(127)
         );
         assert!(vaults_doc.validate().is_ok());
+    }
+
+    #[test]
+    fn single_element_app_ribbon_order_projects_as_string_list() {
+        let raw = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-27T10:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    app a00001 2026-12-27T10:00:00Z {\n",
+            "        ribbon_order \"window:app-graph:app-graph:graph\"\n",
+            "    }\n",
+            "}\n",
+        );
+        let stored = StoredConfigFile::parse_strict_raw(raw, Some(ConfigTier::Device))
+            .expect("single-entry app.ribbon_order must parse strictly");
+        let effective = stored.to_effective_document();
+        assert_eq!(
+            effective.get_module_string_list("app", "ribbon_order"),
+            Some(&["window:app-graph:app-graph:graph".to_owned()][..]),
+            "single-element app.ribbon_order must project as a 1-element StringList"
+        );
     }
 }

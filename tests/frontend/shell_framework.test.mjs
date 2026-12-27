@@ -2603,3 +2603,235 @@ test("Shell windows inherit latest Shell drawer toggle state per window type acr
         appTwo.dispose();
     }
 });
+
+test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with restore_workspace_state=false, guards stale config snapshots, and drops position when a plugin is disabled", async () => {
+    const makeDescriptor = (id, name, icon, order, active = true) => ({
+        active,
+        enabled: active,
+        id,
+        name,
+        origin: "core",
+        required: id === "mock-docs",
+        riskLevel: "low",
+        status: active ? "active" : "disabled",
+        ui: { entry: `ui/${id}.js`, styles: null, tagName: null },
+        uiSlots: [
+            {
+                capabilities: [],
+                default: id === "mock-docs",
+                icon,
+                id: "main",
+                minHeight: 180,
+                minWidth: 280,
+                order,
+                placement: "top",
+                region: "window",
+                title: name,
+                windowMode: "multi",
+            },
+        ],
+    });
+
+    let activePlugins = [
+        makeDescriptor("mock-docs", "Documents", "file-text", 10, true),
+        makeDescriptor("mock-gallery", "Gallery", "image", 20, true),
+        makeDescriptor("mock-graph", "Graph", "share-2", 30, true),
+    ];
+    const importPluginModule = async (url) => ({
+        activate(context) {
+            const match = activePlugins.find((descriptor) => url.includes(`${descriptor.id}.js`));
+            const slot = match.uiSlots[0];
+            context.shell.registerWindowType({
+                default: slot.default,
+                icon: slot.icon,
+                id: `${match.id}:${slot.id}`,
+                mount(mountContext) {
+                    const node = mountContext.documentObject.createElement("div");
+                    mountContext.body.appendChild(node);
+                },
+                order: slot.order,
+                placement: slot.placement,
+                title: slot.title,
+                windowMode: slot.windowMode,
+            });
+        },
+    });
+
+    const coreEventListeners = new Set();
+    let eventSeq = 1;
+    const baseTransport = createSkeletonTransport();
+    baseTransport.appConfig.restore_workspace_state = false;
+    baseTransport.appConfig.ribbon_order = [];
+    let pendingRibbonWriteGate = null;
+    const transport = {
+        ...baseTransport,
+        async getConfig() {
+            const snapshot = await baseTransport.getConfig();
+            return {
+                ...snapshot,
+                modules: {
+                    ...snapshot.modules,
+                    app: {
+                        ...baseTransport.appConfig,
+                        ribbon_order: [...baseTransport.appConfig.ribbon_order],
+                    },
+                },
+            };
+        },
+        async listPlugins() {
+            return activePlugins.map((descriptor) => ({ ...descriptor }));
+        },
+        async setConfigOption(scope, key, value) {
+            if (
+                pendingRibbonWriteGate !== null &&
+                scope?.kind === "module" &&
+                scope?.name === "app" &&
+                key === "ribbon_order"
+            ) {
+                await pendingRibbonWriteGate.promise;
+            }
+            const result = await baseTransport.setConfigOption(scope, key, value);
+            if (scope?.kind === "module" && scope?.name === "app" && key === "ribbon_order") {
+                baseTransport.appConfig.ribbon_order = Array.isArray(value) ? [...value] : [];
+            }
+            return result;
+        },
+        subscribeEvents(listener) {
+            coreEventListeners.add(listener);
+            return () => coreEventListeners.delete(listener);
+        },
+    };
+    const emitCoreEvent = (event) => {
+        eventSeq += 1;
+        for (const listener of [...coreEventListeners]) {
+            listener({ event, seq: eventSeq, source: "core", vaultEpoch: 1 });
+        }
+    };
+
+    // Session 1: Drag mock-graph before mock-docs and verify persistence in app.ribbon_order.
+    const docOne = createMockDocumentFromIndexHtml();
+    const globalOne = createInteractiveGlobal(1344, 860);
+    const appOne = mountApp({
+        documentObject: docOne,
+        globalObject: globalOne,
+        importPluginModule,
+        transport,
+    });
+    try {
+        await appOne.ready;
+        await flushMicrotasks();
+
+        const actionsHost = docOne.getElementById("tile-ribbon-actions");
+        const initialButtons = [...actionsHost.children];
+        assert.deepEqual(
+            initialButtons.map((button) => button.dataset.pluginId),
+            ["mock-docs", "mock-gallery", "mock-graph"]
+        );
+        initialButtons.forEach((button, index) => {
+            button.setBoundingRect({
+                bottom: index * 40 + 32,
+                height: 32,
+                left: 6,
+                right: 38,
+                top: index * 40,
+                width: 32,
+            });
+        });
+
+        pendingRibbonWriteGate = Promise.withResolvers();
+        initialButtons[2].dispatchEvent({ button: 0, clientX: 20, clientY: 96, pointerId: 10, type: "pointerdown" });
+        globalOne.dispatchEvent({ clientX: 20, clientY: 5, pointerId: 10, type: "pointermove" });
+        globalOne.dispatchEvent({ clientX: 20, clientY: 5, pointerId: 10, type: "pointerup" });
+        await flushMicrotasks();
+
+        // A stale config_changed arriving while setConfigOption(app.ribbon_order) is in flight must not revert the drag.
+        emitCoreEvent({
+            keys: ["ribbon_order"],
+            scope: { kind: "module", name: "app" },
+            type: "config_changed",
+        });
+        await flushMicrotasks();
+        assert.deepEqual(
+            [...actionsHost.children].map((button) => button.dataset.pluginId),
+            ["mock-graph", "mock-docs", "mock-gallery"],
+            "stale config_changed snapshot must not revert an in-flight ribbon drag write"
+        );
+        pendingRibbonWriteGate.resolve();
+        pendingRibbonWriteGate = null;
+        await flushMicrotasks();
+
+        assert.deepEqual(
+            [...actionsHost.children].map((button) => button.dataset.pluginId),
+            ["mock-graph", "mock-docs", "mock-gallery"]
+        );
+        const ribbonWrite = baseTransport.configWrites.find(
+            (entry) => entry.scope?.name === "app" && entry.key === "ribbon_order"
+        );
+        assert.deepEqual(ribbonWrite?.value, [
+            "window:mock-graph:mock-graph:main",
+            "window:mock-docs:mock-docs:main",
+            "window:mock-gallery:mock-gallery:main",
+        ]);
+    } finally {
+        appOne.dispose();
+        await flushMicrotasks();
+    }
+
+    // Session 2: Restart with restore_workspace_state=false -> saved ribbon_order restores cleanly.
+    const docTwo = createMockDocumentFromIndexHtml();
+    const globalTwo = createInteractiveGlobal(1344, 860);
+    const appTwo = mountApp({
+        documentObject: docTwo,
+        globalObject: globalTwo,
+        importPluginModule,
+        transport,
+    });
+    try {
+        await appTwo.ready;
+        await flushMicrotasks();
+
+        const actionsHost = docTwo.getElementById("tile-ribbon-actions");
+        assert.deepEqual(
+            [...actionsHost.children].map((button) => button.dataset.pluginId),
+            ["mock-graph", "mock-docs", "mock-gallery"],
+            "app.ribbon_order must restore across restarts even when restore_workspace_state is false"
+        );
+
+        // Disabling mock-graph prunes its saved order; re-enabling places it at default trailing order.
+        activePlugins = [
+            makeDescriptor("mock-docs", "Documents", "file-text", 10, true),
+            makeDescriptor("mock-gallery", "Gallery", "image", 20, true),
+            makeDescriptor("mock-graph", "Graph", "share-2", 30, false),
+        ];
+        baseTransport.appConfig.ribbon_order = [
+            "window:mock-docs:mock-docs:main",
+            "window:mock-gallery:mock-gallery:main",
+        ];
+        emitCoreEvent({
+            keys: ["ribbon_order"],
+            scope: { kind: "module", name: "app" },
+            type: "config_changed",
+        });
+        emitCoreEvent({ type: "plugins_changed" });
+        await flushMicrotasks();
+        assert.deepEqual(
+            [...actionsHost.children].map((button) => button.dataset.pluginId),
+            ["mock-docs", "mock-gallery"]
+        );
+
+        activePlugins = [
+            makeDescriptor("mock-docs", "Documents", "file-text", 10, true),
+            makeDescriptor("mock-gallery", "Gallery", "image", 20, true),
+            makeDescriptor("mock-graph", "Graph", "share-2", 30, true),
+        ];
+        emitCoreEvent({ type: "plugins_changed" });
+        await flushMicrotasks();
+        assert.deepEqual(
+            [...actionsHost.children].map((button) => button.dataset.pluginId),
+            ["mock-docs", "mock-gallery", "mock-graph"],
+            "re-enabling a previously disabled plugin must not restore its deleted custom ribbon position"
+        );
+    } finally {
+        appTwo.dispose();
+    }
+});

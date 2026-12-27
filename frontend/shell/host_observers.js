@@ -402,6 +402,7 @@ export function createShellViewportController(context) {
         ribbonBar.render({
             ribbonActions: state.ribbonActions,
             ribbonBottomActions: state.ribbonBottomActions,
+            ribbonOrder: state.ribbonOrder,
         });
         syncAppShellInert();
     };
@@ -463,6 +464,7 @@ export function createShellViewportController(context) {
         ribbonBar.render({
             ribbonActions: state.ribbonActions,
             ribbonBottomActions: state.ribbonBottomActions,
+            ribbonOrder: state.ribbonOrder,
         });
         syncAppShellInert();
     };

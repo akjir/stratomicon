@@ -4,7 +4,7 @@
 //! Thin [`CoreApi`] facade delegating configuration operations to [`crate::services::ConfigService`]
 //! and coordinating post-config synchronization across logging, plugins, and workspace state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -280,12 +280,16 @@ impl CoreApi {
     ) -> Result<ConfigSnapshot, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.remove_option(scope, key)?;
-        self.apply_post_config_mutation_effects(
+        let ribbon_pruned = self.apply_post_config_mutation_effects(
             scope.clone(),
             vec![key.to_owned()],
             previous_webdav,
         );
-        Ok(snapshot)
+        Ok(if ribbon_pruned {
+            self.config.snapshot()
+        } else {
+            snapshot
+        })
     }
 
     /// Parses and atomically persists raw `config.nom` text while preserving missing defaults.
@@ -296,12 +300,16 @@ impl CoreApi {
     pub fn save_raw_config_nom(&mut self, raw_source: &str) -> Result<ConfigSnapshot, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.save_raw_nom(raw_source)?;
-        self.apply_post_config_mutation_effects(
+        let ribbon_pruned = self.apply_post_config_mutation_effects(
             ConfigScope::Module("global".to_owned()),
             Vec::new(),
             previous_webdav,
         );
-        Ok(snapshot)
+        Ok(if ribbon_pruned {
+            self.config.snapshot()
+        } else {
+            snapshot
+        })
     }
 
     /// Sets one typed configuration option inside `scope` and atomically persists `config.nom`.
@@ -317,8 +325,13 @@ impl CoreApi {
     ) -> Result<ConfigSnapshot, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.set_option(&scope, key, value)?;
-        self.apply_post_config_mutation_effects(scope, vec![key.to_owned()], previous_webdav);
-        Ok(snapshot)
+        let ribbon_pruned =
+            self.apply_post_config_mutation_effects(scope, vec![key.to_owned()], previous_webdav);
+        Ok(if ribbon_pruned {
+            self.config.snapshot()
+        } else {
+            snapshot
+        })
     }
 
     /// Returns `true` when file `relative_path` matches active vault path exclusion rules.
@@ -352,7 +365,7 @@ impl CoreApi {
         scope: ConfigScope,
         keys: Vec<String>,
         previous_webdav: Option<(String, WebDavConfig)>,
-    ) {
+    ) -> bool {
         self.clear_webdav_credentials_if_origin_changed(previous_webdav);
         let restore_enabled = self.config.is_workspace_state_enabled();
         let vault_epoch = self.vault_session.vault_epoch();
@@ -367,7 +380,15 @@ impl CoreApi {
                 .clear_when_disabled(restore_enabled, &mut sink);
         }
         self.logging.sync_from_config(self.config.document());
-        let plugins_changed = self.plugins.sync_policy_from_config(&self.config);
+        let affects_plugins_scope =
+            matches!(&scope, ConfigScope::Module(name) if name == "plugins") || keys.is_empty();
+        let (plugins_changed, newly_inactive) = if affects_plugins_scope {
+            self.plugins
+                .sync_policy_from_config_collecting_disabled(&self.config)
+        } else {
+            (false, BTreeSet::new())
+        };
+        let mut ribbon_pruned = false;
         {
             let mut sink = EventLogSink::new(
                 &mut self.events,
@@ -376,6 +397,11 @@ impl CoreApi {
                 self.active_source,
             );
             sink.emit(CoreEvent::ConfigChanged { keys, scope });
+            if !newly_inactive.is_empty() {
+                ribbon_pruned = self
+                    .config
+                    .prune_ribbon_order_plugins(&newly_inactive, &mut sink);
+            }
         }
         let exclusions_changed = self.vault_session.sync_exclusions_from_config(
             &self.config,
@@ -398,5 +424,6 @@ impl CoreApi {
             self.plugins.sync_active_rulesets(open_vault, &mut sink);
             sink.emit(CoreEvent::PluginsChanged);
         }
+        ribbon_pruned
     }
 }

@@ -13,6 +13,11 @@ import {
     normalizeLanguageCode,
     translateUi,
 } from "../shared/i18n.js";
+import {
+    areRibbonOrderListsEqual,
+    normalizeRibbonOrderList,
+    pruneRibbonOrderForPlugins,
+} from "../tiling/ribbon_drag.js";
 
 const INTERACTIVE_TOPBAR_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
 const TRAILING_PATH_SEPARATORS_PATTERN = /[/\\]+$/;
@@ -90,6 +95,7 @@ export function createInitialShellState(documentObject) {
         restoreWorkspaceState: true,
         ribbonActions: [],
         ribbonBottomActions: [],
+        ribbonOrder: [],
         theme: initialTheme,
         themePreference: initialTheme,
         topBarItems: [],
@@ -107,8 +113,8 @@ export function createInitialShellState(documentObject) {
 
 /**
  * Creates the Shell appearance, reduced-motion, UI density, i18n language, window-header-mode,
- * and tracked `config.nom` persistence controller.
- * @param {{ documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: (() => MediaQueryList | null) | null, getSettingsController: () => ShellSettingsController | null, getVaultController?: (() => ShellVaultController | null) | null, globalObject?: StratomiconGlobalObject, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Appearance controller dependencies.
+ * ribbon icon order, and tracked `config.nom` persistence controller.
+ * @param {{ documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: (() => MediaQueryList | null) | null, getSettingsController: () => ShellSettingsController | null, getVaultController?: (() => ShellVaultController | null) | null, globalObject?: StratomiconGlobalObject, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Appearance controller dependencies.
  */
 export function createShellAppearanceController(context) {
     const {
@@ -119,6 +125,7 @@ export function createShellAppearanceController(context) {
         getVaultController = null,
         globalObject = /** @type {StratomiconGlobalObject} */ (globalThis),
         notify,
+        renderRibbon = null,
         renderTopBar,
         state,
         workspaceStore,
@@ -132,6 +139,8 @@ export function createShellAppearanceController(context) {
     const pendingLanguageWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
     const pendingReducedMotionWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingRibbonOrderWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
     const pendingThemeWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
@@ -180,6 +189,7 @@ export function createShellAppearanceController(context) {
         headerMode: readSettingWriteState("module:app:window_header_mode", pendingHeaderModeWrites),
         language: readSettingWriteState("module:global:language", pendingLanguageWrites),
         reducedMotion: readSettingWriteState("module:app:reduced_motion", pendingReducedMotionWrites),
+        ribbonOrder: readSettingWriteState("module:app:ribbon_order", pendingRibbonOrderWrites),
         theme: readSettingWriteState("module:global:theme", pendingThemeWrites),
         uiDensity: readSettingWriteState("module:app:ui_density", pendingUiDensityWrites),
     });
@@ -334,6 +344,49 @@ export function createShellAppearanceController(context) {
         }
     };
 
+    const setRibbonOrder = (nextOrder, orderOptions = {}) => {
+        const normalized = normalizeRibbonOrderList(nextOrder);
+        const changed = !areRibbonOrderListsEqual(state.ribbonOrder, normalized);
+        if (changed) {
+            state.ribbonOrder = normalized;
+            renderRibbon?.();
+        }
+        if (orderOptions.persist === true) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "ribbon_order",
+                normalized,
+                "shell.ribbon_order_config_write_failed",
+                { count: normalized.length },
+                pendingRibbonOrderWrites
+            );
+        }
+        return normalized;
+    };
+
+    const pruneRibbonOrderForDisabledPlugins = (plugins) => {
+        if (!Array.isArray(plugins) || state.ribbonOrder.length === 0) {
+            return false;
+        }
+        /** @type {Set<string>} */
+        const disabledIds = new Set();
+        for (const plugin of plugins) {
+            if (typeof plugin?.id === "string" && plugin.id.length > 0 && !isPluginActive(plugin)) {
+                disabledIds.add(plugin.id);
+            }
+        }
+        if (disabledIds.size === 0) {
+            return false;
+        }
+        const pruned = pruneRibbonOrderForPlugins(state.ribbonOrder, disabledIds);
+        if (areRibbonOrderListsEqual(state.ribbonOrder, pruned)) {
+            return false;
+        }
+        state.ribbonOrder = pruned;
+        renderRibbon?.();
+        return true;
+    };
+
     const toggleHeaderVisibility = () => {
         const nextMode = workspaceStore.getHeaderVisibility() === "pinned" ? "auto" : "pinned";
         setWindowHeaderMode(nextMode, { persist: true });
@@ -352,11 +405,14 @@ export function createShellAppearanceController(context) {
         hasPendingHeaderModeWrite: () => pendingHeaderModeWrites.size > 0,
         hasPendingLanguageWrite: () => pendingLanguageWrites.size > 0,
         hasPendingReducedMotionWrite: () => pendingReducedMotionWrites.size > 0,
+        hasPendingRibbonOrderWrite: () => pendingRibbonOrderWrites.size > 0,
         hasPendingThemeWrite: () => pendingThemeWrites.size > 0,
         hasPendingUiDensityWrite: () => pendingUiDensityWrites.size > 0,
         persistThemeOption,
+        pruneRibbonOrderForDisabledPlugins,
         setLanguage,
         setReducedMotion,
+        setRibbonOrder,
         setTheme,
         setUiDensity,
         setWindowHeaderMode,

@@ -60,6 +60,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
  *   headerMode: { pending: boolean, writeGeneration: number },
  *   language: { pending: boolean, writeGeneration: number },
  *   reducedMotion: { pending: boolean, writeGeneration: number },
+ *   ribbonOrder?: { pending: boolean, writeGeneration: number },
  *   theme: { pending: boolean, writeGeneration: number },
  *   uiDensity: { pending: boolean, writeGeneration: number },
  * }} ConfigWriteStateSnapshot
@@ -67,7 +68,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
 
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
- * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingHeaderModeWrite?: () => boolean, hasPendingLanguageWrite?: () => boolean, hasPendingReducedMotionWrite?: () => boolean, hasPendingThemeWrite?: () => boolean, hasPendingUiDensityWrite?: () => boolean, notify: (message: string, tone?: string) => void, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>, reconcileOptions?: { skipDefaultWindow?: boolean }) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setLanguage?: (languageCode: string, languageOptions?: { persist?: boolean }) => void, setReducedMotion?: (mode: "no-preference" | "reduce" | "system", motionOptions?: { persist?: boolean }) => void, setTheme: (theme: string) => void, setUiDensity?: (density: "comfortable" | "compact", densityOptions?: { persist?: boolean }) => void, setWindowHeaderMode: (mode: "auto" | "pinned", headerOptions?: { persist?: boolean }) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
+ * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingHeaderModeWrite?: () => boolean, hasPendingLanguageWrite?: () => boolean, hasPendingReducedMotionWrite?: () => boolean, hasPendingRibbonOrderWrite?: () => boolean, hasPendingThemeWrite?: () => boolean, hasPendingUiDensityWrite?: () => boolean, notify: (message: string, tone?: string) => void, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>, reconcileOptions?: { skipDefaultWindow?: boolean }) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, pruneRibbonOrderForDisabledPlugins?: (plugins: Array<PluginDescriptor>) => boolean, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setLanguage?: (languageCode: string, languageOptions?: { persist?: boolean }) => void, setReducedMotion?: (mode: "no-preference" | "reduce" | "system", motionOptions?: { persist?: boolean }) => void, setRibbonOrder?: (nextOrder: unknown, orderOptions?: { persist?: boolean }) => string[], setTheme: (theme: string) => void, setUiDensity?: (density: "comfortable" | "compact", densityOptions?: { persist?: boolean }) => void, setWindowHeaderMode: (mode: "auto" | "pinned", headerOptions?: { persist?: boolean }) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
  * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile: () => Promise<void>, getConfigFetchGeneration: () => number, getPluginsFetchGeneration: () => number, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hasReconciledPluginsForEpoch: (epoch: number) => boolean, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null) => Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>, nextConfigFetchGeneration: () => number, nextPluginsFetchGeneration: () => number, reconcileActivatingVaultRuntime: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier: () => void }}
  */
 export function createShellEventController(options) {
@@ -528,6 +529,7 @@ function applyConfigSnapshot(context, config, applyOptions) {
         sessionStateController,
         setLanguage,
         setReducedMotion,
+        setRibbonOrder,
         setTheme,
         setUiDensity,
         setWindowHeaderMode,
@@ -602,6 +604,19 @@ function applyConfigSnapshot(context, config, applyOptions) {
         appConfiguration.reduced_motion !== state.reducedMotion
     ) {
         setReducedMotion?.(appConfiguration.reduced_motion, { persist: false });
+    }
+    const skipRibbonOrder = shouldSkipSettingFromSnapshot(
+        "ribbonOrder",
+        capturedWriteState,
+        currentWriteState
+    );
+    if (
+        !skipRibbonOrder &&
+        appConfiguration &&
+        typeof appConfiguration === "object" &&
+        Object.prototype.hasOwnProperty.call(appConfiguration, "ribbon_order")
+    ) {
+        setRibbonOrder?.(appConfiguration.ribbon_order, { persist: false });
     }
     if (typeof appConfiguration?.restore_workspace_state === "boolean") {
         const previousEnabled = sessionStateController?.isEnabled() ?? state.restoreWorkspaceState;
@@ -871,6 +886,12 @@ function readConfigWriteState(context) {
                 context.hasPendingReducedMotionWrite(),
             writeGeneration: 0,
         },
+        ribbonOrder: {
+            pending:
+                typeof context.hasPendingRibbonOrderWrite === "function" &&
+                context.hasPendingRibbonOrderWrite(),
+            writeGeneration: 0,
+        },
         theme: {
             pending:
                 typeof context.hasPendingThemeWrite === "function" &&
@@ -1134,6 +1155,7 @@ async function reconcileExternalConfigChanged(context, envelope) {
                 if (isStaleVault()) {
                     return false;
                 }
+                context.pruneRibbonOrderForDisabledPlugins?.(plugins);
                 context.markPluginsReconciledForEpoch?.(capturedVaultEpoch);
             }
             if (isCurrentPluginsFetch()) {
@@ -1216,6 +1238,7 @@ async function reconcileExternalPluginsChanged(context, envelope) {
         if (isStale()) {
             return;
         }
+        context.pruneRibbonOrderForDisabledPlugins?.(plugins);
         context.markPluginsReconciledForEpoch?.(capturedVaultEpoch);
         emit("plugins:changed", { plugins });
         emit("core:plugins:changed", envelope);
@@ -1351,6 +1374,7 @@ function shouldSkipSettingFromSnapshot(settingName, capturedWriteState, currentW
     const now = currentWriteState[settingName];
     const pendingBefore = Boolean(before?.pending);
     const hasPendingNow = Boolean(now?.pending);
-    const generationChanged = before !== null && now.writeGeneration !== before.writeGeneration;
+    const generationChanged =
+        before !== null && now !== undefined && now.writeGeneration !== before.writeGeneration;
     return pendingBefore || hasPendingNow || generationChanged;
 }

@@ -20,15 +20,15 @@ use super::codec::{
     compare_duplicate_scope_blocks, parse_plugin_policy_sub_block, StoredConfigFile,
 };
 use super::types::{
-    ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord, MAX_CONFIG_SCOPES,
-    MAX_KNOWN_VAULTS,
+    ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord,
+    MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_SCOPES, MAX_KNOWN_VAULTS,
 };
 use super::validation::{
     ensure_tier_allows_directive, ensure_tier_allows_option, is_tier_allowed_for_option,
     is_valid_file_handling_key, is_valid_link_handling_key, is_valid_option_key_for_directive,
-    is_valid_plugin_namespace, parse_field_to_config_value, scope_to_directive,
-    split_file_handler_value, validate_config_bounds, validate_core_option_value,
-    validate_option_entry, MAX_BLOCKS_PER_PLUGIN,
+    is_valid_plugin_namespace, parse_field_to_config_value, ribbon_order_entry_plugin_id,
+    scope_to_directive, split_file_handler_value, validate_config_bounds,
+    validate_core_option_value, validate_option_entry, MAX_BLOCKS_PER_PLUGIN,
 };
 
 /// Targeted revocation applied to an active `tier vault_local` `plugins` override so explicit
@@ -75,6 +75,62 @@ impl StoredConfigFile {
             enforce_plugin_byte_quota(&self.file_node, plugin_id)?;
         }
         Ok(())
+    }
+
+    /// Removes `app.ribbon_order` entries belonging to any plugin ID in `plugin_ids`,
+    /// preserving unrelated entries and returning `Ok(true)` only when the list changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when updating or validating the `app` scope fails.
+    pub(crate) fn prune_ribbon_order_plugins(
+        &mut self,
+        plugin_ids: &BTreeSet<String>,
+        now: NomUtcTimestamp,
+    ) -> Result<bool, CoreError> {
+        if plugin_ids.is_empty() || self.tier != ConfigTier::Device {
+            return Ok(false);
+        }
+        let app_scope = ConfigScope::Module("app".to_owned());
+        let current_items = match self.read_scope_options(&app_scope).remove("ribbon_order") {
+            Some(ConfigValue::StringList(items)) => items,
+            Some(ConfigValue::String(single)) => vec![single],
+            _ => return Ok(false),
+        };
+        if current_items.is_empty() {
+            return Ok(false);
+        }
+        let mut retained = Vec::with_capacity(current_items.len());
+        let mut seen = BTreeSet::new();
+        let mut removed_any = false;
+        for entry in current_items {
+            match ribbon_order_entry_plugin_id(&entry) {
+                Some(owner) if plugin_ids.contains(owner) => {
+                    removed_any = true;
+                }
+                Some(_) => {
+                    if retained.len() < MAX_CONFIG_LIST_ITEMS && seen.insert(entry.clone()) {
+                        retained.push(entry);
+                    }
+                }
+                None => {}
+            }
+        }
+        if !removed_any {
+            return Ok(false);
+        }
+        if retained.is_empty() {
+            let _ = self.remove_option(&app_scope, "ribbon_order", now)?;
+        } else {
+            self.set_option(
+                &app_scope,
+                "ribbon_order",
+                ConfigValue::StringList(retained),
+                false,
+                now,
+            )?;
+        }
+        Ok(true)
     }
 
     /// Removes a single option (or `handler <ext>` sub-block in `file-handling`) from `scope`,

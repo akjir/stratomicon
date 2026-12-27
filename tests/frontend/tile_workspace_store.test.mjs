@@ -20,6 +20,16 @@ import { createTileDragController } from "../../frontend/tiling/drag_controller.
 import { createFastSwitcher } from "../../frontend/tiling/fast_switcher.js";
 import { createRibbonBar } from "../../frontend/tiling/ribbon_bar.js";
 import {
+    buildRibbonActionOrderKey,
+    buildRibbonWindowOrderKey,
+    extractRibbonOrderPluginId,
+    mergeRibbonZoneOrder,
+    normalizeRibbonOrderList,
+    pruneRibbonOrderForPlugins,
+    resolveRibbonDropTarget,
+    sortRibbonItemsWithOrder,
+} from "../../frontend/tiling/ribbon_drag.js";
+import {
     SHORTCUT_CHEAT_SHEET,
     bindTileShortcuts,
     createShortcutsModal,
@@ -4951,4 +4961,333 @@ test("WindowShell distinguishes Shell drawer toggles from plugin setDrawerOpen a
     } finally {
         shell.dispose();
     }
+});
+
+test("ribbon drag helpers validate keys, preserve hidden/other-zone items on merge, prune disabled plugins, and resolve vertical/horizontal drop targets", () => {
+    assert.equal(
+        buildRibbonWindowOrderKey("app-docs", "app-docs:documents"),
+        "window:app-docs:app-docs:documents"
+    );
+    assert.equal(buildRibbonActionOrderKey("mock-ext", "quick-run"), "action:mock-ext:quick-run");
+    assert.equal(buildRibbonWindowOrderKey("core", "documents"), null);
+    assert.equal(buildRibbonWindowOrderKey("Bad_Id", "panel"), null);
+    assert.equal(buildRibbonActionOrderKey("app-docs", "line\nbreak"), null);
+    assert.equal(extractRibbonOrderPluginId("window:app-graph:app-graph:graph"), "app-graph");
+    assert.equal(extractRibbonOrderPluginId("action:mock-ext:run"), "mock-ext");
+    assert.equal(extractRibbonOrderPluginId("other:app-docs:documents"), null);
+
+    // Single NOM scalar string normalizes to a 1-element array; duplicates, invalid entries, and >64 items are filtered/capped.
+    assert.deepEqual(normalizeRibbonOrderList("window:app-docs:app-docs:documents"), [
+        "window:app-docs:app-docs:documents",
+    ]);
+    const oversizedInput = [
+        "window:app-docs:app-docs:documents",
+        "window:app-docs:app-docs:documents",
+        "window:core:forbidden",
+        ...Array.from({ length: 70 }, (_, index) => `action:mock-ext:item-${index}`),
+    ];
+    const normalizedOversized = normalizeRibbonOrderList(oversizedInput);
+    assert.equal(normalizedOversized.length, 64);
+    assert.equal(normalizedOversized[0], "window:app-docs:app-docs:documents");
+
+    // Sort puts saved order first, then unordered items by default (order, id).
+    const sorted = sortRibbonItemsWithOrder(
+        [
+            { id: "a", order: 10, orderKey: "window:plugin-a:a" },
+            { id: "b", order: 20, orderKey: "window:plugin-b:b" },
+            { id: "c", order: 30, orderKey: "window:plugin-c:c" },
+        ],
+        ["window:plugin-c:c"]
+    );
+    assert.deepEqual(
+        sorted.map((item) => item.id),
+        ["c", "a", "b"]
+    );
+
+    // Zone merge keeps unloaded external plugin entries and other-zone entries untouched.
+    const merged = mergeRibbonZoneOrder(
+        [
+            "window:vault-ext:vault-ext:panel",
+            "window:app-docs:app-docs:documents",
+            "window:app-log:app-log:logs",
+        ],
+        ["window:app-docs:app-docs:documents", "window:app-graph:app-graph:graph"],
+        ["window:app-graph:app-graph:graph", "window:app-docs:app-docs:documents"]
+    );
+    assert.deepEqual(merged, [
+        "window:vault-ext:vault-ext:panel",
+        "window:app-graph:app-graph:graph",
+        "window:app-docs:app-docs:documents",
+        "window:app-log:app-log:logs",
+    ]);
+
+    // Pruning removes all entries owned by disabled plugins without disturbing others.
+    assert.deepEqual(
+        pruneRibbonOrderForPlugins(
+            [
+                "window:app-graph:app-graph:graph",
+                "action:app-graph:refresh",
+                "window:app-docs:app-docs:documents",
+            ],
+            ["app-graph"]
+        ),
+        ["window:app-docs:app-docs:documents"]
+    );
+
+    // Drop target resolution detects no-op, before, and after edges accurately.
+    const metrics = [
+        { end: 40, key: "k0", mid: 20, start: 0 },
+        { end: 80, key: "k1", mid: 60, start: 40 },
+        { end: 120, key: "k2", mid: 100, start: 80 },
+    ];
+    assert.equal(resolveRibbonDropTarget(metrics, 0, 15).moved, false);
+    assert.equal(resolveRibbonDropTarget(metrics, 0, 50).moved, false);
+    assert.deepEqual(resolveRibbonDropTarget(metrics, 0, 75), {
+        destinationIndex: 1,
+        indicatorEdge: "before",
+        indicatorIndex: 2,
+        insertIndex: 2,
+        moved: true,
+    });
+    assert.deepEqual(resolveRibbonDropTarget(metrics, 0, 115), {
+        destinationIndex: 2,
+        indicatorEdge: "after",
+        indicatorIndex: 2,
+        insertIndex: 3,
+        moved: true,
+    });
+    assert.deepEqual(resolveRibbonDropTarget(metrics, 2, 10), {
+        destinationIndex: 0,
+        indicatorEdge: "before",
+        indicatorIndex: 0,
+        insertIndex: 0,
+        moved: true,
+    });
+});
+
+test("ribbon bar supports vertical and horizontal pointer drag-and-drop reorder, click threshold, click suppression, zone isolation, and clean cancel/dispose", () => {
+    const documentObject = createMockDocument();
+    const pendingFrames = [];
+    const globalObject = createMockGlobalObject({
+        cancelAnimationFrame(id) {
+            const index = pendingFrames.findIndex((frame) => frame.id === id);
+            if (index >= 0) {
+                pendingFrames.splice(index, 1);
+            }
+        },
+        document: documentObject,
+        requestAnimationFrame(callback) {
+            const id = pendingFrames.length + 1;
+            pendingFrames.push({ callback, id });
+            return id;
+        },
+    });
+
+    const appShell = documentObject.createElement("div");
+    appShell.id = "app-shell";
+    appShell.dataset.ribbonPlacement = "left";
+    const ribbonContainer = documentObject.createElement("aside");
+    const actionsHost = documentObject.createElement("div");
+    actionsHost.id = "tile-ribbon-actions";
+    const bottomHost = documentObject.createElement("div");
+    bottomHost.id = "tile-ribbon-bottom-plugins";
+    const balanceBtn = documentObject.createElement("button");
+    balanceBtn.id = "tile-ribbon-balance-btn";
+    balanceBtn.className = "tile-ribbon-btn";
+    ribbonContainer.append(actionsHost, bottomHost, balanceBtn);
+    appShell.appendChild(ribbonContainer);
+    documentObject.body.appendChild(appShell);
+
+    const store = createWorkspaceStore({
+        windowTypes: [
+            {
+                icon: "file-text",
+                order: 10,
+                placement: "top",
+                pluginId: "app-docs",
+                title: "Documents",
+                typeId: "app-docs:documents",
+                windowMode: "multi",
+            },
+            {
+                icon: "image",
+                order: 20,
+                placement: "top",
+                pluginId: "app-gallery",
+                title: "Gallery",
+                typeId: "app-gallery:gallery",
+                windowMode: "single",
+            },
+            {
+                icon: "share-2",
+                order: 30,
+                placement: "top",
+                pluginId: "app-graph",
+                title: "Graph",
+                typeId: "app-graph:graph",
+                windowMode: "multi",
+            },
+            {
+                icon: "terminal",
+                order: 10,
+                placement: "bottom",
+                pluginId: "app-log",
+                title: "Logs",
+                typeId: "app-log:logs",
+                windowMode: "single",
+            },
+            {
+                icon: "activity",
+                order: 20,
+                placement: "bottom",
+                pluginId: "app-sync",
+                title: "Sync",
+                typeId: "app-sync:sync",
+                windowMode: "single",
+            },
+        ],
+    });
+
+    const launched = [];
+    const reorderedOrders = [];
+    const ribbon = createRibbonBar({
+        container: ribbonContainer,
+        documentObject,
+        globalObject,
+        onBalanceSplits: () => {},
+        onLaunchPlugin: (typeId) => launched.push(typeId),
+        onOpenFastSwitcher: () => {},
+        onReorderItems: (nextOrder) => reorderedOrders.push(nextOrder),
+        store,
+    });
+
+    try {
+        ribbon.render({ ribbonActions: [], ribbonBottomActions: [], ribbonOrder: [] });
+
+        // Static shell button has no ribbonOrderKey and cannot start a drag.
+        assert.equal(balanceBtn.dataset.ribbonOrderKey, undefined);
+
+        const getTopButtons = () => [...actionsHost.children];
+        const setVerticalBounds = () => {
+            getTopButtons().forEach((button, index) => {
+                button.setBoundingRect({
+                    bottom: index * 40 + 32,
+                    height: 32,
+                    left: 6,
+                    right: 38,
+                    top: index * 40,
+                    width: 32,
+                });
+            });
+        };
+        setVerticalBounds();
+
+        // 1. Sub-threshold pointer movement (< 6px) does not activate drag or suppress clicks.
+        const docsBtn = getTopButtons()[0];
+        docsBtn.dispatchEvent({ button: 0, clientX: 20, clientY: 16, pointerId: 1, type: "pointerdown" });
+        globalObject.dispatchEvent({ clientX: 22, clientY: 18, pointerId: 1, type: "pointermove" });
+        globalObject.dispatchEvent({ clientX: 22, clientY: 18, pointerId: 1, type: "pointerup" });
+        assert.equal(reorderedOrders.length, 0);
+        docsBtn.click();
+        assert.deepEqual(launched, ["app-docs:documents"]);
+
+        // 2. Vertical drag moves Graph (index 2) before Documents (index 0) and suppresses immediate click.
+        const graphBtn = getTopButtons()[2];
+        graphBtn.dispatchEvent({ button: 0, clientX: 20, clientY: 96, pointerId: 2, type: "pointerdown" });
+        globalObject.dispatchEvent({ clientX: 20, clientY: 8, pointerId: 2, type: "pointermove" });
+        assert.equal(documentObject.body.classList.contains("tile-is-dragging"), true);
+        assert.equal(graphBtn.classList.contains("is-ribbon-dragging-source"), true);
+        assert.equal(pendingFrames.length, 1);
+        pendingFrames.shift().callback();
+        assert.equal(docsBtn.classList.contains("is-ribbon-drop-before"), true);
+        const ghost = documentObject.querySelector(".tile-drag-ghost");
+        assert.ok(ghost && !ghost.hidden && ghost.style.transform.startsWith("translate3d("));
+
+        globalObject.dispatchEvent({ clientX: 20, clientY: 8, pointerId: 2, type: "pointerup" });
+        assert.equal(documentObject.body.classList.contains("tile-is-dragging"), false);
+        assert.equal(graphBtn.classList.contains("is-ribbon-dragging-source"), false);
+        assert.equal(docsBtn.classList.contains("is-ribbon-drop-before"), false);
+        assert.equal(ghost.hidden, true);
+        assert.deepEqual(reorderedOrders, [
+            [
+                "window:app-graph:app-graph:graph",
+                "window:app-docs:app-docs:documents",
+                "window:app-gallery:app-gallery:gallery",
+            ],
+        ]);
+        assert.deepEqual(
+            getTopButtons().map((button) => button.dataset.typeId),
+            ["app-graph:graph", "app-docs:documents", "app-gallery:gallery"]
+        );
+
+        // Post-drag click within CLICK_SUPPRESSION_MS must be suppressed.
+        const suppressedClick = graphBtn.click();
+        assert.equal(suppressedClick.defaultPrevented, true);
+        assert.deepEqual(launched, ["app-docs:documents"]);
+
+        // 3. Bottom zone drags independently and preserves top zone order.
+        const bottomButtons = [...bottomHost.children];
+        bottomButtons.forEach((button, index) => {
+            button.setBoundingRect({
+                bottom: index * 40 + 32,
+                height: 32,
+                left: 6,
+                right: 38,
+                top: index * 40,
+                width: 32,
+            });
+        });
+        bottomButtons[1].dispatchEvent({ button: 0, clientX: 20, clientY: 56, pointerId: 3, type: "pointerdown" });
+        globalObject.dispatchEvent({ clientX: 20, clientY: 5, pointerId: 3, type: "pointermove" });
+        globalObject.dispatchEvent({ clientX: 20, clientY: 5, pointerId: 3, type: "pointerup" });
+        assert.deepEqual(
+            [...bottomHost.children].map((button) => button.dataset.typeId),
+            ["app-sync:sync", "app-log:logs"]
+        );
+        assert.deepEqual(reorderedOrders[1], [
+            "window:app-graph:app-graph:graph",
+            "window:app-docs:app-docs:documents",
+            "window:app-gallery:app-gallery:gallery",
+            "window:app-sync:app-sync:sync",
+            "window:app-log:app-log:logs",
+        ]);
+
+        // 4. Horizontal mobile bottom bar placement reorders along the X axis with scrollLeft compensation.
+        appShell.dataset.ribbonPlacement = "bottom";
+        actionsHost.scrollLeft = 0;
+        const horizontalButtons = getTopButtons();
+        horizontalButtons.forEach((button, index) => {
+            button.setBoundingRect({
+                bottom: 50,
+                height: 44,
+                left: index * 50,
+                right: index * 50 + 44,
+                top: 6,
+                width: 44,
+            });
+        });
+        // Drag index 0 (Graph) past index 2 (Gallery) while container scrolls +20px.
+        horizontalButtons[0].dispatchEvent({ button: 0, clientX: 22, clientY: 24, pointerId: 4, type: "pointerdown" });
+        globalObject.dispatchEvent({ clientX: 115, clientY: 24, pointerId: 4, type: "pointermove" });
+        actionsHost.scrollLeft = 20;
+        globalObject.dispatchEvent({ clientX: 115, clientY: 24, pointerId: 4, type: "pointerup" });
+        assert.deepEqual(
+            getTopButtons().map((button) => button.dataset.typeId),
+            ["app-docs:documents", "app-gallery:gallery", "app-graph:graph"]
+        );
+
+        // 5. Escape cancels an active drag without reordering.
+        const countBeforeEscape = reorderedOrders.length;
+        const firstBtn = getTopButtons()[0];
+        firstBtn.dispatchEvent({ button: 0, clientX: 22, clientY: 24, pointerId: 5, type: "pointerdown" });
+        globalObject.dispatchEvent({ clientX: 90, clientY: 24, pointerId: 5, type: "pointermove" });
+        assert.equal(documentObject.body.classList.contains("tile-is-dragging"), true);
+        globalObject.dispatchEvent({ key: "Escape", preventDefault() {}, type: "keydown" });
+        assert.equal(documentObject.body.classList.contains("tile-is-dragging"), false);
+        assert.equal(reorderedOrders.length, countBeforeEscape);
+    } finally {
+        ribbon.dispose();
+    }
+    assert.equal(documentObject.querySelector(".tile-drag-ghost"), null, "dispose must remove ribbon drag ghost");
+    assert.equal(documentObject.listenerCount(), 0, "dispose must remove click suppression listeners");
 });

@@ -2927,3 +2927,295 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
 
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_atomically() {
+    let workspace = common::unique_temp_vault("ribbon-order-prune");
+    let config_path = workspace.join("config.nom");
+    let vault_one = workspace.join("vault-one");
+    let vault_two = workspace.join("vault-two");
+    let core_plugins_dir = common::repo_core_plugins_dir();
+    let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples")
+        .join("mock-external");
+    let vault_one_ext_dir = vault_one
+        .join(".stratomicon")
+        .join("plugins")
+        .join("mock-external");
+    fs::create_dir_all(&vault_one).expect("create vault_one");
+    fs::create_dir_all(&vault_two).expect("create vault_two");
+    copy_directory_tree(&mock_source, &vault_one_ext_dir).expect("copy mock-external");
+
+    let vault_one_str = vault_one.to_str().expect("utf8 vault_one");
+    let vault_two_str = vault_two.to_str().expect("utf8 vault_two");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("attach device config.nom");
+    core.configure_core_plugins_dir(&core_plugins_dir)
+        .expect("load bundled core plugins");
+    let _ = core
+        .open_vault(vault_one_str, false)
+        .expect("open vault_one with mock-external");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    let app_scope = ConfigScope::module("app").expect("app scope");
+    let initial_order = vec![
+        "window:app-graph:app-graph:graph".to_owned(),
+        "window:app-gallery:app-gallery:gallery".to_owned(),
+        "window:mock-external:mock-external:mock-panel".to_owned(),
+        "action:mock-external:quick-action".to_owned(),
+        "window:app-docs:app-docs:documents".to_owned(),
+    ];
+    let _ = core
+        .set_config_option(
+            app_scope.clone(),
+            "ribbon_order",
+            ConfigValue::StringList(initial_order.clone()),
+        )
+        .expect("persist app.ribbon_order");
+    assert_eq!(
+        core.get_config_option(&app_scope, "ribbon_order")
+            .expect("read saved ribbon_order"),
+        Some(ConfigValue::StringList(initial_order.clone()))
+    );
+
+    // 1. Switching to vault_two (without mock-external) must preserve mock-external's saved order.
+    let _ = core
+        .open_vault(vault_two_str, false)
+        .expect("switch to vault_two");
+    assert_eq!(
+        core.get_config_option(&app_scope, "ribbon_order")
+            .expect("read ribbon_order after vault switch"),
+        Some(ConfigValue::StringList(initial_order)),
+        "switching vaults must not delete saved ribbon positions of unloaded external plugins"
+    );
+    let _ = core
+        .open_vault(vault_one_str, false)
+        .expect("switch back to vault_one");
+
+    // 2. Disabling app-graph directly deletes its ribbon entry and emits app ConfigChanged.
+    let cursor_graph = core.current_event_seq();
+    let disabled_graph = core
+        .set_plugin_enabled("app-graph", false)
+        .expect("disable app-graph");
+    assert!(!disabled_graph.active);
+    let expected_after_graph = vec![
+        "window:app-gallery:app-gallery:gallery".to_owned(),
+        "window:mock-external:mock-external:mock-panel".to_owned(),
+        "action:mock-external:quick-action".to_owned(),
+        "window:app-docs:app-docs:documents".to_owned(),
+    ];
+    assert_eq!(
+        core.get_config_option(&app_scope, "ribbon_order")
+            .expect("read ribbon_order after disabling app-graph"),
+        Some(ConfigValue::StringList(expected_after_graph))
+    );
+    let graph_events = match core.events_since(cursor_graph) {
+        EventReplay::Events(list) => Some(list),
+        EventReplay::ResyncRequired { .. } => None,
+    }
+    .expect("events after disabling app-graph");
+    assert!(
+        graph_events.iter().any(|envelope| matches!(
+            envelope.event,
+            CoreEvent::ConfigChanged {
+                ref keys,
+                scope: ConfigScope::Module(ref module),
+            } if module == "app" && keys.iter().any(|key| key == "ribbon_order")
+        )),
+        "pruning ribbon_order on plugin disable must emit app ConfigChanged"
+    );
+
+    // 3. Disabling app-images cascades to app-gallery (DisabledByDependency) and prunes app-gallery.
+    let _ = core
+        .set_plugin_enabled("app-images", false)
+        .expect("disable app-images");
+    let expected_after_images = vec![
+        "window:mock-external:mock-external:mock-panel".to_owned(),
+        "action:mock-external:quick-action".to_owned(),
+        "window:app-docs:app-docs:documents".to_owned(),
+    ];
+    assert_eq!(
+        core.get_config_option(&app_scope, "ribbon_order")
+            .expect("read ribbon_order after disabling app-images"),
+        Some(ConfigValue::StringList(expected_after_images)),
+        "disabling app-images must also prune DisabledByDependency dependent app-gallery"
+    );
+
+    // 4. Disabling allow_external disables active mock-external and prunes both its window and action entries,
+    // leaving 1 entry that round-trips from disk as a 1-element StringList.
+    let _ = core
+        .set_allow_external_plugins(false)
+        .expect("disable allow_external");
+    let expected_after_external = vec!["window:app-docs:app-docs:documents".to_owned()];
+    assert_eq!(
+        core.get_config_option(&app_scope, "ribbon_order")
+            .expect("read ribbon_order after disabling allow_external"),
+        Some(ConfigValue::StringList(expected_after_external.clone()))
+    );
+
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded
+        .configure_config_path(&config_path)
+        .expect("reload device config.nom from disk");
+    reloaded
+        .configure_core_plugins_dir(&core_plugins_dir)
+        .expect("load core plugins in reloaded instance");
+    assert_eq!(
+        reloaded
+            .get_config_option(&app_scope, "ribbon_order")
+            .expect("read reloaded 1-element ribbon_order"),
+        Some(ConfigValue::StringList(expected_after_external.clone())),
+        "reloading 1-element app.ribbon_order from disk must preserve it as StringList"
+    );
+
+    // 5. Failed device config.nom persistence rolls back both plugin policy and ribbon_order atomically.
+    let _ = reloaded
+        .set_plugin_enabled("app-graph", true)
+        .expect("re-enable app-graph");
+    let rollback_order = vec![
+        "window:app-graph:app-graph:graph".to_owned(),
+        "window:app-docs:app-docs:documents".to_owned(),
+    ];
+    let _ = reloaded
+        .set_config_option(
+            app_scope.clone(),
+            "ribbon_order",
+            ConfigValue::StringList(rollback_order.clone()),
+        )
+        .expect("save rollback_order");
+    fs::remove_file(&config_path).expect("remove config.nom to inject write failure");
+    fs::create_dir(&config_path).expect("replace config.nom with directory");
+    assert!(
+        reloaded.set_plugin_enabled("app-graph", false).is_err(),
+        "disabling app-graph must fail when device config.nom cannot be written"
+    );
+    assert_eq!(
+        reloaded
+            .get_config_option(&app_scope, "ribbon_order")
+            .expect("read ribbon_order after rollback"),
+        Some(ConfigValue::StringList(rollback_order)),
+        "failed plugin disable must roll back ribbon_order pruning atomically"
+    );
+    fs::remove_dir(&config_path).expect("remove injected failure directory");
+
+    // 6. Disabling external plugins through generic set_config_option also prunes ribbon_order.
+    let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
+    let _ = reloaded
+        .open_vault(vault_one_str, false)
+        .expect("open vault_one in reloaded instance");
+    let _ = reloaded
+        .set_allow_external_plugins(true)
+        .expect("re-enable allow_external");
+    let _ = reloaded
+        .set_config_option(
+            app_scope.clone(),
+            "ribbon_order",
+            ConfigValue::StringList(vec![
+                "window:mock-external:mock-external:mock-panel".to_owned(),
+                "window:app-docs:app-docs:documents".to_owned(),
+            ]),
+        )
+        .expect("save external ribbon_order");
+    let after_generic_disable = reloaded
+        .set_config_option(plugins_scope, "allow_external", ConfigValue::Bool(false))
+        .expect("disable allow_external via set_config_option");
+    assert_eq!(
+        after_generic_disable.document.get(&app_scope, "ribbon_order"),
+        Some(&ConfigValue::StringList(vec![
+            "window:app-docs:app-docs:documents".to_owned()
+        ])),
+        "generic set_config_option(plugins.allow_external = false) must prune disabled external plugin ribbon entries"
+    );
+
+    // 7. Hand-edited malformed app.ribbon_order falls back to default [] and never blocks disabling a plugin.
+    fs::write(
+        &config_path,
+        concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-27T10:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    app a00001 2026-12-27T10:00:00Z {\n",
+            "        ribbon_order \"window:app-graph:app-graph:graph\" \"bad-entry\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write hand-edited device config.nom with malformed sibling ribbon entry");
+    let mut sanitized_core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = sanitized_core
+        .configure_config_path(&config_path)
+        .expect("load hand-edited config.nom");
+    sanitized_core
+        .configure_core_plugins_dir(&core_plugins_dir)
+        .expect("load bundled core plugins");
+    let _ = sanitized_core
+        .set_plugin_enabled("app-graph", false)
+        .expect("disabling app-graph must succeed even with a malformed hand-edited ribbon_order");
+    assert_eq!(
+        sanitized_core
+            .get_config_option(&app_scope, "ribbon_order")
+            .expect("read ribbon_order fallback"),
+        Some(ConfigValue::StringList(Vec::new()))
+    );
+
+    // 8. Disabling allow_external also prunes an inactive PendingWasmApproval external plugin's saved entry.
+    let vault_wasm = workspace.join("vault-wasm");
+    seed_plugin_persistence_fixture(&vault_wasm).expect("seed req-wasm-ext vault");
+    let vault_wasm_str = vault_wasm.to_str().expect("utf8 vault_wasm");
+    let _ = sanitized_core
+        .open_vault(vault_wasm_str, false)
+        .expect("open vault_wasm");
+    let _ = sanitized_core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins for vault_wasm");
+    let pending_ext = sanitized_core
+        .list_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == "req-wasm-ext")
+        .expect("req-wasm-ext loaded");
+    assert_eq!(pending_ext.status, PluginStatus::PendingWasmApproval);
+    assert!(!pending_ext.active);
+    let _ = sanitized_core
+        .set_config_option(
+            app_scope.clone(),
+            "ribbon_order",
+            ConfigValue::StringList(vec![
+                "window:req-wasm-ext:req-wasm-ext:panel".to_owned(),
+                "window:app-docs:app-docs:documents".to_owned(),
+            ]),
+        )
+        .expect("save ribbon_order containing pending external plugin");
+    let _ = sanitized_core
+        .set_allow_external_plugins(false)
+        .expect("disable external plugins");
+    assert_eq!(
+        sanitized_core
+            .get_config_option(&app_scope, "ribbon_order")
+            .expect("read ribbon_order after disabling allow_external"),
+        Some(ConfigValue::StringList(vec![
+            "window:app-docs:app-docs:documents".to_owned()
+        ])),
+        "disabling allow_external must prune loaded external plugins even if currently inactive"
+    );
+
+    // 9. Setting ribbon_order to empty removes the field from config.nom.
+    let empty_snapshot = sanitized_core
+        .set_config_option(
+            app_scope,
+            "ribbon_order",
+            ConfigValue::StringList(Vec::new()),
+        )
+        .expect("clear ribbon_order");
+    assert!(!empty_snapshot.raw_nom.contains("ribbon_order"));
+
+    let _ = fs::remove_dir_all(&workspace);
+}

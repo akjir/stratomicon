@@ -545,6 +545,34 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     background: var(--accent);
 }
 
+.tile-ribbon-btn[data-ribbon-order-key] {
+    touch-action: none;
+}
+
+.tile-ribbon-btn.is-ribbon-dragging-source {
+    opacity: 0.45;
+}
+
+.tile-ribbon-btn.is-ribbon-drop-before::after,
+.tile-ribbon-btn.is-ribbon-drop-after::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    height: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    pointer-events: none;
+}
+
+.tile-ribbon-btn.is-ribbon-drop-before::after {
+    top: -4px;
+}
+
+.tile-ribbon-btn.is-ribbon-drop-after::after {
+    bottom: -4px;
+}
+
 .tile-ribbon-count {
     position: absolute;
     right: -3px;
@@ -642,6 +670,24 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     width: auto;
     height: 3px;
     border-radius: 0 0 2px 2px;
+}
+
+.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-btn.is-ribbon-drop-before::after,
+.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-btn.is-ribbon-drop-after::after {
+    top: 6px;
+    bottom: 6px;
+    width: 2px;
+    height: auto;
+}
+
+.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-btn.is-ribbon-drop-before::after {
+    left: -2px;
+    right: auto;
+}
+
+.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-btn.is-ribbon-drop-after::after {
+    left: auto;
+    right: -2px;
 }
 
 .tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-mobile-label {

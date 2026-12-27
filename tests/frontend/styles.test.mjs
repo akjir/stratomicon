@@ -2146,3 +2146,48 @@ test("app-docs styles style inline strikethrough <del> and highlight <mark.nom-h
         ".blocks-stack mark.nom-highlight must not hardcode literal colors"
     );
 });
+
+test("tile_shell.css styles ribbon drag-and-drop source and insertion indicators with Tier 2 tokens for vertical and horizontal placements", () => {
+    const tileShellStyles = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+
+    const draggableBtnBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon-btn\[data-ribbon-order-key\]\s*\{([^}]*)\}/,
+        ".tile-ribbon-btn[data-ribbon-order-key]"
+    );
+    assert.ok(draggableBtnBody.includes("touch-action: none;"));
+
+    const draggingSourceBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon-btn\.is-ribbon-dragging-source\s*\{([^}]*)\}/,
+        ".tile-ribbon-btn.is-ribbon-dragging-source"
+    );
+    assert.ok(draggingSourceBody.includes("opacity: 0.45;"));
+
+    const dropIndicatorBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon-btn\.is-ribbon-drop-before::after,\s*\n\.tile-ribbon-btn\.is-ribbon-drop-after::after\s*\{([^}]*)\}/,
+        ".tile-ribbon-btn drop indicators"
+    );
+    assert.ok(dropIndicatorBody.includes("background: var(--accent);"));
+    assert.ok(dropIndicatorBody.includes("pointer-events: none;"));
+    assert.equal(
+        /#[0-9a-fA-F]{3,8}|rgba?\(|hsla?\(/.test(dropIndicatorBody),
+        false,
+        "ribbon drop indicators must use Tier 2 tokens only"
+    );
+
+    const mobileHorizontalBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-btn\.is-ribbon-drop-before::after,\s*\n\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-btn\.is-ribbon-drop-after::after\s*\{([^}]*)\}/,
+        "mobile horizontal ribbon drop indicators"
+    );
+    assert.ok(mobileHorizontalBody.includes("width: 2px;") && mobileHorizontalBody.includes("height: auto;"));
+    assert.equal(
+        tileShellStyles.includes(
+            '.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-btn[data-ribbon-order-key]'
+        ),
+        false,
+        "mobile bottom ribbon must keep touch-action: none on draggable icon buttons so touch drag is not cancelled"
+    );
+});

@@ -343,11 +343,31 @@ impl PluginService {
             None
         };
 
+        let previously_active = if allowed {
+            BTreeSet::new()
+        } else {
+            self.active_plugin_ids()
+        };
         let previous_policy = self.registry.policy().clone();
         self.registry.set_allow_external_plugins(allowed);
-        if let Err(error) =
-            self.persist_policy_to_config(config, PolicyPersistUpdate::AllowExternal(allowed), sink)
-        {
+        let mut pruned_ribbon_plugin_ids = if allowed {
+            BTreeSet::new()
+        } else {
+            self.newly_inactive_plugin_ids(&previously_active)
+        };
+        if !allowed {
+            for descriptor in self.registry.list_plugins() {
+                if descriptor.origin == PluginOrigin::External {
+                    pruned_ribbon_plugin_ids.insert(descriptor.id);
+                }
+            }
+        }
+        if let Err(error) = self.persist_policy_to_config(
+            config,
+            PolicyPersistUpdate::AllowExternal(allowed),
+            &pruned_ribbon_plugin_ids,
+            sink,
+        ) {
             self.rollback_failed_policy_persist(
                 previous_policy,
                 None,
@@ -381,12 +401,23 @@ impl PluginService {
         open_vault: Option<&mut OpenVault>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<Vec<PluginDescriptor>, CoreError> {
+        let previously_active = if enabled {
+            BTreeSet::new()
+        } else {
+            self.active_plugin_ids()
+        };
         let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.registry.policy().clone();
         self.registry.set_global_wasm_enabled(enabled);
+        let pruned_ribbon_plugin_ids = if enabled {
+            BTreeSet::new()
+        } else {
+            self.newly_inactive_plugin_ids(&previously_active)
+        };
         if let Err(error) = self.persist_policy_to_config(
             config,
             PolicyPersistUpdate::GlobalWasmEnabled(enabled),
+            &pruned_ribbon_plugin_ids,
             sink,
         ) {
             self.rollback_failed_policy_persist(
@@ -422,12 +453,26 @@ impl PluginService {
         open_vault: Option<&mut OpenVault>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<PluginDescriptor, CoreError> {
+        let previously_active = if enabled {
+            BTreeSet::new()
+        } else {
+            self.active_plugin_ids()
+        };
         let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.registry.policy().clone();
         let _ = self.registry.set_plugin_enabled(plugin_id, enabled)?;
+        let mut pruned_ribbon_plugin_ids = if enabled {
+            BTreeSet::new()
+        } else {
+            self.newly_inactive_plugin_ids(&previously_active)
+        };
+        if !enabled {
+            pruned_ribbon_plugin_ids.insert(plugin_id.to_owned());
+        }
         if let Err(error) = self.persist_policy_to_config(
             config,
             PolicyPersistUpdate::PluginEnabled { enabled, plugin_id },
+            &pruned_ribbon_plugin_ids,
             sink,
         ) {
             self.rollback_failed_policy_persist(
@@ -469,6 +514,7 @@ impl PluginService {
         if let Err(error) = self.persist_policy_to_config(
             config,
             PolicyPersistUpdate::HostPermissionsApproval { plugin_id },
+            &BTreeSet::new(),
             sink,
         ) {
             self.rollback_failed_policy_persist(previous_policy, None, false, config, None, sink);
@@ -509,17 +555,28 @@ impl PluginService {
         open_vault: Option<&mut OpenVault>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<PluginDescriptor, CoreError> {
+        let previously_active = if approved {
+            BTreeSet::new()
+        } else {
+            self.active_plugin_ids()
+        };
         let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.registry.policy().clone();
         let _ = self
             .registry
             .set_external_wasm_approval(plugin_id, approved)?;
+        let pruned_ribbon_plugin_ids = if approved {
+            BTreeSet::new()
+        } else {
+            self.newly_inactive_plugin_ids(&previously_active)
+        };
         if let Err(error) = self.persist_policy_to_config(
             config,
             PolicyPersistUpdate::WasmApproval {
                 approved,
                 plugin_id,
             },
+            &pruned_ribbon_plugin_ids,
             sink,
         ) {
             self.rollback_failed_policy_persist(
@@ -659,6 +716,21 @@ impl PluginService {
         *self.registry.policy() != previous
     }
 
+    /// Synchronizes plugin policy from `config` and returns `(policy_changed, newly_inactive_ids)`.
+    pub(crate) fn sync_policy_from_config_collecting_disabled(
+        &mut self,
+        config: &ConfigService,
+    ) -> (bool, BTreeSet<String>) {
+        let before_active = self.active_plugin_ids();
+        let changed = self.sync_policy_from_config(config);
+        let newly_inactive = if changed {
+            self.newly_inactive_plugin_ids(&before_active)
+        } else {
+            BTreeSet::new()
+        };
+        (changed, newly_inactive)
+    }
+
     /// Resolves effective declarative sync rules for a validated relative vault file path.
     #[must_use]
     pub(crate) fn sync_rules_for(&self, normalized_path: &str) -> ResolvedSyncRules {
@@ -675,6 +747,16 @@ impl PluginService {
         raw_nom: &str,
     ) -> Result<ValidationReport, NomBaseError> {
         Self::validate_nom_with_registry(raw_nom, &self.rulesets)
+    }
+
+    /// Collects all currently active plugin identifiers before a policy mutation.
+    fn active_plugin_ids(&self) -> BTreeSet<String> {
+        self.registry
+            .list_plugins()
+            .into_iter()
+            .filter(|descriptor| descriptor.active)
+            .map(|descriptor| descriptor.id)
+            .collect()
     }
 
     /// Captures active plugin ruleset descriptors to detect whether a policy toggle affects active rulesets.
@@ -713,13 +795,24 @@ impl PluginService {
             .collect()
     }
 
+    /// Computes plugin IDs that transitioned from active to inactive after a policy update.
+    fn newly_inactive_plugin_ids(&self, previously_active: &BTreeSet<String>) -> BTreeSet<String> {
+        let still_active = self.active_plugin_ids();
+        previously_active
+            .difference(&still_active)
+            .cloned()
+            .collect()
+    }
+
     /// Persists a single targeted plugin policy change into `device` `config.nom` without
     /// copying `vault_local` overrides or erasing unrelated `device` entries, revoking any
-    /// conflicting `vault_local` grant when the user tightens policy.
+    /// conflicting `vault_local` grant when the user tightens policy and pruning disabled
+    /// plugins from `app.ribbon_order`.
     fn persist_policy_to_config(
         &self,
         config: &mut ConfigService,
         update: PolicyPersistUpdate<'_>,
+        prune_ribbon_plugin_ids: &BTreeSet<String>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<(), CoreError> {
         let device_document = config.store().stored().to_effective_document();
@@ -763,6 +856,7 @@ impl PluginService {
             wasm_enabled,
             &next_policies,
             vault_local_revocation,
+            prune_ribbon_plugin_ids,
             sink,
         )
     }

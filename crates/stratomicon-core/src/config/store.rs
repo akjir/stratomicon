@@ -3,7 +3,7 @@
 
 //! Scoped plain-text `config.nom` (`STRAT-CONFIG 0.8.0` on `NOM Base 1.0.0`) persistence coordinator ([`ConfigStore`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -417,6 +417,29 @@ impl ConfigStore {
         self.commit_stored(candidate)
     }
 
+    /// Prunes entries belonging to `plugin_ids` from `device` `app.ribbon_order` and atomically
+    /// persists `config.nom` when the list changed.
+    ///
+    /// Returns `Ok(true)` when at least one saved ribbon entry was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when disk persistence fails.
+    pub(crate) fn prune_ribbon_order_plugins(
+        &mut self,
+        plugin_ids: &BTreeSet<String>,
+    ) -> Result<bool, CoreError> {
+        if plugin_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut candidate = self.stored.clone();
+        if !candidate.prune_ribbon_order_plugins(plugin_ids, NomUtcTimestamp::now())? {
+            return Ok(false);
+        }
+        self.commit_stored_quiet(candidate)?;
+        Ok(true)
+    }
+
     /// Removes one option from `scope` and atomically persists canonical `NOM 1.0.0` `config.nom`.
     ///
     /// # Errors
@@ -536,7 +559,10 @@ impl ConfigStore {
     }
 
     /// Persists the structured `plugins` section atomically without cloning a [`ConfigSnapshot`],
-    /// optionally revoking a conflicting grant from the active `vault_local` overlay first.
+    /// optionally pruning disabled plugins from `app.ribbon_order` and revoking a conflicting
+    /// grant from the active `vault_local` overlay first.
+    ///
+    /// Returns `Ok(true)` when `app.ribbon_order` changed as part of the atomic commit.
     ///
     /// # Errors
     ///
@@ -547,10 +573,13 @@ impl ConfigStore {
         wasm_enabled: bool,
         policies: &BTreeMap<String, StoredPluginPolicy>,
         vault_local_revocation: Option<VaultLocalPluginPolicyRevocation<'_>>,
-    ) -> Result<(), CoreError> {
+        prune_ribbon_plugin_ids: &BTreeSet<String>,
+    ) -> Result<bool, CoreError> {
         let now = NomUtcTimestamp::now();
         let mut candidate = self.stored.clone();
         candidate.set_plugin_policies(allow_external, wasm_enabled, policies, now)?;
+        let ribbon_order_pruned =
+            candidate.prune_ribbon_order_plugins(prune_ribbon_plugin_ids, now)?;
         validate_config_bounds(&candidate.file_node)?;
         let _ = candidate.to_canonical_nom()?;
 
@@ -566,7 +595,8 @@ impl ConfigStore {
                 self.commit_vault_local(local_candidate)?;
             }
         }
-        self.commit_stored_quiet(candidate)
+        self.commit_stored_quiet(candidate)?;
+        Ok(ribbon_order_pruned)
     }
 
     /// Persists the ordered `vaults` section (`vault <10-char Base62>` sub-blocks) atomically.
@@ -1093,8 +1123,8 @@ mod tests {
                 ..StoredPluginPolicy::default()
             },
         );
-        store
-            .set_plugin_policies_quiet(true, false, &policies, None)
+        let _ = store
+            .set_plugin_policies_quiet(true, false, &policies, None, &BTreeSet::new())
             .expect("quiet policy update must succeed");
         assert_eq!(
             store
@@ -1229,8 +1259,8 @@ mod tests {
                 ..StoredPluginPolicy::default()
             },
         );
-        store
-            .set_plugin_policies_quiet(false, true, &device_policies, None)
+        let _ = store
+            .set_plugin_policies_quiet(false, true, &device_policies, None, &BTreeSet::new())
             .expect("persist device policies");
 
         // vault_local sets allow_external = true and disables ext-b without mentioning pdf or ext-a.
@@ -1799,12 +1829,13 @@ mod tests {
             },
         );
 
-        store
+        let _ = store
             .set_plugin_policies_quiet(
                 true,
                 true,
                 &device_policies,
                 Some(VaultLocalPluginPolicyRevocation::HostPermissions { plugin_id: "ext" }),
+                &BTreeSet::new(),
             )
             .expect("host permission narrowing must succeed without leaving zero-arg fields");
 

@@ -98,6 +98,10 @@ impl ConfigDocument {
             ConfigValue::Bool(true),
         );
         app.insert(
+            "ribbon_order".to_owned(),
+            ConfigValue::StringList(Vec::new()),
+        );
+        app.insert(
             "ui_density".to_owned(),
             ConfigValue::String("comfortable".to_owned()),
         );
@@ -1063,6 +1067,10 @@ mod tests {
             Some(true)
         );
         assert_eq!(
+            document.get_module_string_list("app", "ribbon_order"),
+            Some(&[][..])
+        );
+        assert_eq!(
             document.get_module_str("app", "ui_density"),
             Some("comfortable")
         );
@@ -1192,6 +1200,7 @@ mod tests {
             vec![
                 "reduced_motion",
                 "restore_workspace_state",
+                "ribbon_order",
                 "ui_density",
                 "window_frame",
                 "window_header_mode",
@@ -1204,6 +1213,10 @@ mod tests {
         assert_eq!(
             app_section.get("restore_workspace_state"),
             Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            app_section.get("ribbon_order"),
+            Some(&ConfigValue::StringList(Vec::new()))
         );
         assert_eq!(
             app_section.get("ui_density"),

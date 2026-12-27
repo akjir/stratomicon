@@ -7,20 +7,31 @@
  * slots, balance/switcher controls, and anchored Vault/Settings buttons.
  */
 
-import { reconcileElementChildren, sortByOrderThenId } from "../shared/dom.js";
+import { reconcileElementChildren } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
+import {
+    areRibbonOrderListsEqual,
+    buildRibbonActionOrderKey,
+    buildRibbonWindowOrderKey,
+    createRibbonDragController,
+    mergeRibbonZoneOrder,
+    normalizeRibbonOrderList,
+    sortRibbonItemsWithOrder,
+} from "./ribbon_drag.js";
 
 /**
  * Creates the Region A Ribbon launcher bar controller bound to static skeleton containers.
- * @param {{ container: HTMLElement, documentObject: Document, onBalanceSplits: () => void, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: () => void, store: TileWorkspaceStore }} options Ribbon dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onBalanceSplits: () => void, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: () => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
  */
 export function createRibbonBar(options) {
     const {
         container,
         documentObject,
+        globalObject = /** @type {StratomiconGlobalObject} */ (globalThis),
         onBalanceSplits,
         onLaunchPlugin,
         onOpenFastSwitcher,
+        onReorderItems = null,
         store,
     } = options;
 
@@ -37,6 +48,17 @@ export function createRibbonBar(options) {
     const disposers = [];
     /** @type {Map<string, Record<string, any>>} */
     const buttonEntries = new Map();
+    /** @type {Map<string, { icon: string, title: string }>} */
+    const visualByOrderKey = new Map();
+    /** @type {string[]} */
+    let lastSavedOrder = [];
+    /** @type {string[]} */
+    let lastTopOrderKeys = [];
+    /** @type {string[]} */
+    let lastBottomOrderKeys = [];
+    /** @type {Record<string, any>} */
+    let lastRenderContext = {};
+    let renderGeneration = 0;
 
     const bind = (target, eventName, handler) => {
         if (!target || typeof target.addEventListener !== "function") {
@@ -45,6 +67,49 @@ export function createRibbonBar(options) {
         target.addEventListener(eventName, handler);
         disposers.push(() => target.removeEventListener(eventName, handler));
     };
+
+    const isHorizontal = () => {
+        const placement =
+            container.dataset?.ribbonPlacement ??
+            /** @type {HTMLElement | null} */ (container.closest?.("[data-ribbon-placement]"))
+                ?.dataset?.ribbonPlacement ??
+            documentObject.getElementById("app-shell")?.dataset?.ribbonPlacement ??
+            "left";
+        return placement === "bottom";
+    };
+
+    const handleZoneReorder = (visibleZoneKeys, nextZoneKeys) => {
+        const nextOrder = mergeRibbonZoneOrder(lastSavedOrder, visibleZoneKeys, nextZoneKeys);
+        if (areRibbonOrderListsEqual(lastSavedOrder, nextOrder)) {
+            return;
+        }
+        lastSavedOrder = nextOrder;
+        const beforeGeneration = renderGeneration;
+        if (typeof onReorderItems === "function") {
+            onReorderItems(nextOrder);
+        }
+        if (renderGeneration === beforeGeneration) {
+            render({ ...lastRenderContext, ribbonOrder: nextOrder });
+        }
+    };
+
+    const topDragController = createRibbonDragController({
+        container: actionsHost,
+        documentObject,
+        getItemVisual: (orderKey) => visualByOrderKey.get(orderKey) ?? null,
+        globalObject,
+        isHorizontal,
+        onReorderZone: (nextZoneKeys) => handleZoneReorder(lastTopOrderKeys, nextZoneKeys),
+    });
+    const bottomDragController = createRibbonDragController({
+        container: bottomPluginsHost,
+        documentObject,
+        getItemVisual: (orderKey) => visualByOrderKey.get(orderKey) ?? null,
+        globalObject,
+        isHorizontal,
+        onReorderZone: (nextZoneKeys) => handleZoneReorder(lastBottomOrderKeys, nextZoneKeys),
+    });
+    disposers.push(() => topDragController.dispose(), () => bottomDragController.dispose());
 
     if (balanceBtn && balanceBtn.childNodes.length === 0) {
         balanceBtn.appendChild(createShellIcon(documentObject, "balance"));
@@ -140,6 +205,18 @@ export function createRibbonBar(options) {
             ? String(countInWorkspace > 0 ? countInWorkspace : totalCount)
             : "";
 
+        const nextOrderKey = buildRibbonWindowOrderKey(typeSpec.pluginId, typeSpec.typeId);
+        if (nextOrderKey !== null) {
+            if (button.dataset.ribbonOrderKey !== nextOrderKey) {
+                button.dataset.ribbonOrderKey = nextOrderKey;
+            }
+            visualByOrderKey.set(nextOrderKey, {
+                icon: String(typeSpec.icon ?? ""),
+                title: String(typeSpec.title ?? ""),
+            });
+        } else if (button.dataset.ribbonOrderKey !== undefined) {
+            delete button.dataset.ribbonOrderKey;
+        }
         if (button.dataset.typeId !== typeSpec.typeId) {
             button.dataset.typeId = typeSpec.typeId;
         }
@@ -207,6 +284,18 @@ export function createRibbonBar(options) {
         const nextTitle = action.tooltip || action.title;
         const nextLabel = String(action.title ?? "").split(" ")[0];
 
+        const nextOrderKey = buildRibbonActionOrderKey(action.pluginId, action.id);
+        if (nextOrderKey !== null) {
+            if (button.dataset.ribbonOrderKey !== nextOrderKey) {
+                button.dataset.ribbonOrderKey = nextOrderKey;
+            }
+            visualByOrderKey.set(nextOrderKey, {
+                icon: String(action.icon ?? ""),
+                title: String(action.title ?? ""),
+            });
+        } else if (button.dataset.ribbonOrderKey !== undefined) {
+            delete button.dataset.ribbonOrderKey;
+        }
         if (button.dataset.ribbonActionId !== action.id) {
             button.dataset.ribbonActionId = action.id;
         }
@@ -239,6 +328,12 @@ export function createRibbonBar(options) {
     };
 
     const render = (renderContext = {}) => {
+        renderGeneration += 1;
+        lastRenderContext = renderContext;
+        if (renderContext.ribbonOrder !== undefined) {
+            lastSavedOrder = normalizeRibbonOrderList(renderContext.ribbonOrder);
+        }
+
         const activeWorkspaceId = store.getActiveWorkspaceId();
         const activeWorkspace = store.getActiveWorkspace();
         const focusedRecord = activeWorkspace?.focusedWindowId
@@ -268,11 +363,13 @@ export function createRibbonBar(options) {
             if (!isWindowTypeVisibleOnRibbon(typeSpec)) {
                 continue;
             }
+            const orderKey = buildRibbonWindowOrderKey(typeSpec.pluginId, typeSpec.typeId);
             if (typeSpec.placement === "bottom") {
                 bottomItems.push({
                     id: typeSpec.typeId,
                     kind: "window",
                     order: typeSpec.order,
+                    orderKey,
                     spec: typeSpec,
                 });
             } else if (typeSpec.placement !== "none") {
@@ -280,6 +377,7 @@ export function createRibbonBar(options) {
                     id: typeSpec.typeId,
                     kind: "window",
                     order: typeSpec.order,
+                    orderKey,
                     spec: typeSpec,
                 });
             }
@@ -291,6 +389,7 @@ export function createRibbonBar(options) {
                 key: buildRibbonActionKey(action, "top"),
                 kind: "action",
                 order: action.order,
+                orderKey: buildRibbonActionOrderKey(action.pluginId, action.id),
                 placement: "top",
                 spec: action,
             });
@@ -301,15 +400,23 @@ export function createRibbonBar(options) {
                 key: buildRibbonActionKey(action, "bottom"),
                 kind: "action",
                 order: action.order,
+                orderKey: buildRibbonActionOrderKey(action.pluginId, action.id),
                 placement: "bottom",
                 spec: action,
             });
         }
 
+        visualByOrderKey.clear();
         const activeKeys = new Set();
+        const sortedTopItems = sortRibbonItemsWithOrder(topItems, lastSavedOrder);
         const topButtons = [];
-        for (const item of sortByOrderThenId(topItems)) {
+        /** @type {string[]} */
+        const nextTopOrderKeys = [];
+        for (const item of sortedTopItems) {
             activeKeys.add(item.kind === "window" ? `window:${item.id}` : item.key);
+            if (item.orderKey !== null) {
+                nextTopOrderKeys.push(item.orderKey);
+            }
             topButtons.push(
                 item.kind === "window"
                     ? syncWindowLauncherButton(
@@ -321,11 +428,22 @@ export function createRibbonBar(options) {
                     : syncRibbonActionButton(item.spec, item.placement)
             );
         }
+        lastTopOrderKeys = nextTopOrderKeys;
+        const activeTopDragKey = topDragController.getActiveOrderKey();
+        if (activeTopDragKey !== null && !nextTopOrderKeys.includes(activeTopDragKey)) {
+            topDragController.cancel();
+        }
         reconcileElementChildren(actionsHost, topButtons);
 
+        const sortedBottomItems = sortRibbonItemsWithOrder(bottomItems, lastSavedOrder);
         const bottomButtons = [];
-        for (const item of sortByOrderThenId(bottomItems)) {
+        /** @type {string[]} */
+        const nextBottomOrderKeys = [];
+        for (const item of sortedBottomItems) {
             activeKeys.add(item.kind === "window" ? `window:${item.id}` : item.key);
+            if (item.orderKey !== null) {
+                nextBottomOrderKeys.push(item.orderKey);
+            }
             bottomButtons.push(
                 item.kind === "window"
                     ? syncWindowLauncherButton(
@@ -336,6 +454,11 @@ export function createRibbonBar(options) {
                       )
                     : syncRibbonActionButton(item.spec, item.placement)
             );
+        }
+        lastBottomOrderKeys = nextBottomOrderKeys;
+        const activeBottomDragKey = bottomDragController.getActiveOrderKey();
+        if (activeBottomDragKey !== null && !nextBottomOrderKeys.includes(activeBottomDragKey)) {
+            bottomDragController.cancel();
         }
         reconcileElementChildren(bottomPluginsHost, bottomButtons);
         const shouldHideBottom = bottomButtons.length === 0;
@@ -358,6 +481,7 @@ export function createRibbonBar(options) {
                 entry.dispose();
             }
             buttonEntries.clear();
+            visualByOrderKey.clear();
             for (const dispose of disposers) {
                 dispose();
             }

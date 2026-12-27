@@ -51,7 +51,7 @@
 
   <!-- Title & Legend -->
   <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
-  <text x="28" y="57" class="label-muted">111 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
+  <text x="28" y="57" class="label-muted">112 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
 
   <g transform="translate(28, 70)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
@@ -141,13 +141,13 @@
 
   <!-- 2B: tiling/ -->
   <rect x="442" y="226" width="276" height="108" rx="8" class="card-domain" />
-  <text x="454" y="247" class="title-sm">tiling/ (16 JS)</text>
+  <text x="454" y="247" class="title-sm">tiling/ (17 JS)</text>
   <text x="706" y="247" text-anchor="end" class="mono">deps: shared</text>
   <line x1="454" y1="256" x2="706" y2="256" stroke="#2c4461" />
   <text x="454" y="274" class="label-muted">• Pure: bsp_tree, layout_solver, policy</text>
   <text x="454" y="290" class="label-muted">• State: store/codec (presets, undo/redo)</text>
   <text x="454" y="306" class="label-muted">• Window: shell/header/drawers, stage</text>
-  <text x="454" y="322" class="label-muted">• Chrome: top_bar (SSE), palette, toasts</text>
+  <text x="454" y="322" class="label-muted">• Chrome: top_bar, ribbon/drag, toasts</text>
 
   <!-- 2C: views/ -->
   <rect x="442" y="348" width="276" height="84" rx="8" class="card-domain" />

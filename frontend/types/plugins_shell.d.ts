@@ -1738,6 +1738,7 @@ interface ShellHostState {
     restoreWorkspaceState: boolean;
     ribbonActions: ShellRibbonActionEntry[];
     ribbonBottomActions: ShellRibbonActionEntry[];
+    ribbonOrder: string[];
     theme: string;
     themePreference: "dark" | "light" | "system";
     topBarItems: ShellTopBarItemEntry[];

@@ -306,8 +306,9 @@ impl ConfigService {
         self.store.mcp_enabled_gate()
     }
 
-    /// Persists resolved plugin policies to `config.nom` (optionally revoking a conflicting
-    /// `vault_local` grant) and emits [`CoreEvent::ConfigChanged`].
+    /// Persists resolved plugin policies to `config.nom` (optionally pruning disabled plugins
+    /// from `app.ribbon_order` and revoking a conflicting `vault_local` grant) and emits
+    /// [`CoreEvent::ConfigChanged`].
     ///
     /// # Errors
     ///
@@ -318,6 +319,7 @@ impl ConfigService {
         wasm_enabled: bool,
         next_policies: &BTreeMap<String, StoredPluginPolicy>,
         vault_local_revocation: Option<VaultLocalPluginPolicyRevocation<'_>>,
+        prune_ribbon_plugin_ids: &BTreeSet<String>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<(), CoreError> {
         let previous_document = self.store.document().clone();
@@ -327,6 +329,7 @@ impl ConfigService {
             wasm_enabled,
             next_policies,
             vault_local_revocation,
+            prune_ribbon_plugin_ids,
         );
         if persist_result.is_ok()
             || self.store.document() != &previous_document
@@ -343,7 +346,13 @@ impl ConfigService {
                 scope: ConfigScope::Module("plugins".to_owned()),
             });
         }
-        persist_result
+        if matches!(persist_result, Ok(true)) {
+            sink.emit(CoreEvent::ConfigChanged {
+                keys: vec!["ribbon_order".to_owned()],
+                scope: ConfigScope::Module("app".to_owned()),
+            });
+        }
+        persist_result.map(|_| ())
     }
 
     /// Atomically persists non-secret `WebDAV` sync settings into the active vault's `vault_local`
@@ -500,6 +509,23 @@ impl ConfigService {
             Some(explicit_tier) => self.store.get_section_in_tier(scope, explicit_tier),
             None => self.store.document().get_section(scope),
         })
+    }
+
+    /// Prunes entries owned by `plugin_ids` from `device` `app.ribbon_order` and emits
+    /// [`CoreEvent::ConfigChanged`] for `app.ribbon_order` when any entry was removed.
+    pub(crate) fn prune_ribbon_order_plugins(
+        &mut self,
+        plugin_ids: &BTreeSet<String>,
+        sink: &mut EventLogSink<'_>,
+    ) -> bool {
+        if matches!(self.store.prune_ribbon_order_plugins(plugin_ids), Ok(true)) {
+            sink.emit(CoreEvent::ConfigChanged {
+                keys: vec!["ribbon_order".to_owned()],
+                scope: ConfigScope::Module("app".to_owned()),
+            });
+            return true;
+        }
+        false
     }
 
     /// Reads effective merged `device` + `vault_local` plugin policies.

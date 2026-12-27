@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
 use stratomicon_library::nom_base::{ArgumentToken, BlockMember, BlockNode, FieldNode, FileNode};
 use stratomicon_library::{
     is_valid_config_section_suffix, is_valid_entity_id, is_valid_path_exclusion_pattern,
@@ -60,6 +61,12 @@ const MAX_CONFIG_DEPTH: usize = 6;
 
 /// Maximum direct statements (Fields plus Sub-Blocks) inside one config block (`STRAT-CONFIG-012`).
 const MAX_CONFIG_STMTS_PER_BLOCK: usize = 128;
+
+/// Maximum UTF-8 byte length of one canonical `app.ribbon_order` entry (`STRAT-CONFIG-008`).
+const MAX_RIBBON_ORDER_ENTRY_BYTES: usize = 192;
+
+/// Maximum UTF-8 byte length of the `<item_id>` suffix inside an `app.ribbon_order` entry.
+const MAX_RIBBON_ORDER_ITEM_ID_BYTES: usize = 128;
 
 /// Maximum total Nested Sub-Blocks inside one Top-Level Scope Block (`STRAT-CONFIG-012`).
 const MAX_SUB_BLOCKS_PER_SCOPE: usize = 128;
@@ -231,6 +238,12 @@ pub(super) fn is_valid_plugin_namespace(plugin_id: &str) -> bool {
     plugin_id != "core" && is_valid_core_module_name(plugin_id)
 }
 
+/// Returns true when `entry` is a valid canonical `app.ribbon_order` key (`window:<plugin_id>:<type_id>` or `action:<plugin_id>:<action_id>`).
+#[must_use]
+pub(super) fn is_valid_ribbon_order_entry(entry: &str) -> bool {
+    ribbon_order_entry_plugin_id(entry).is_some()
+}
+
 /// Parses required `config_spec 0.8.0`, required `tier`, and optional `vault_id` direct Entity Fields.
 pub(super) fn parse_config_entity_headers(
     fields: &[FieldNode],
@@ -273,6 +286,37 @@ pub(super) fn parse_field_to_config_value(field: &FieldNode) -> Option<ConfigVal
             }
         }
     }
+}
+
+/// Extracts the owning plugin namespace from a validated `app.ribbon_order` entry
+/// (`window:<plugin_id>:<type_id>` or `action:<plugin_id>:<action_id>`).
+#[must_use]
+pub(super) fn ribbon_order_entry_plugin_id(entry: &str) -> Option<&str> {
+    if entry.is_empty() || entry.len() > MAX_RIBBON_ORDER_ENTRY_BYTES {
+        return None;
+    }
+    if entry
+        .chars()
+        .any(|ch| ch.is_ascii_control() || is_forbidden_nom_scalar(ch))
+    {
+        return None;
+    }
+    let (kind, rest) = entry.split_once(':')?;
+    if !matches!(kind, "window" | "action") {
+        return None;
+    }
+    let (plugin_id, item_id) = rest.split_once(':')?;
+    if !is_valid_plugin_namespace(plugin_id) {
+        return None;
+    }
+    let trimmed_item = item_id.trim();
+    if trimmed_item.is_empty()
+        || trimmed_item.len() != item_id.len()
+        || item_id.len() > MAX_RIBBON_ORDER_ITEM_ID_BYTES
+    {
+        return None;
+    }
+    Some(plugin_id)
 }
 
 /// Converts a [`ConfigScope`] into its canonical `STRAT-CONFIG 0.8.0` `<scope_directive>`.
@@ -458,6 +502,11 @@ pub(super) fn validate_core_option_value(
             {
                 Ok(())
             }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("app", "ribbon_order") => match value {
+            ConfigValue::String(single) if is_valid_ribbon_order_entry(single) => Ok(()),
+            ConfigValue::StringList(items) if validate_ribbon_order_list(items) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("app", "ui_density") => match value {
@@ -720,6 +769,20 @@ fn validate_config_field_bounds(field: &FieldNode) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates uniqueness, cardinality, and entry syntax for an `app.ribbon_order` list.
+fn validate_ribbon_order_list(items: &[String]) -> bool {
+    if items.len() > MAX_CONFIG_LIST_ITEMS {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    for item in items {
+        if !is_valid_ribbon_order_entry(item) || !seen.insert(item.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validates one Top-Level Scope Block directive, duplicate constraint, and per-plugin block cap.
 fn validate_single_scope_block<'a>(
     block: &'a BlockNode,
@@ -875,7 +938,7 @@ mod tests {
 
     #[test]
     fn app_ui_density_and_reduced_motion_are_enforced_as_device_only() {
-        for key in ["ui_density", "reduced_motion"] {
+        for key in ["ui_density", "reduced_motion", "ribbon_order"] {
             assert!(
                 ensure_tier_allows_option(ConfigTier::Device, "app", key).is_ok(),
                 "app.{key} must be allowed in Device tier"
@@ -1086,6 +1149,79 @@ mod tests {
         assert!(!is_valid_option_key_for_directive(
             "sync",
             &oversized_secret_key
+        ));
+    }
+
+    #[test]
+    fn app_ribbon_order_validates_entries_uniqueness_and_bounds() {
+        let app_scope = ConfigScope::module("app").expect("app scope");
+        assert!(validate_option_entry(
+            &app_scope,
+            "ribbon_order",
+            &ConfigValue::StringList(Vec::new()),
+        )
+        .is_ok());
+        assert!(validate_option_entry(
+            &app_scope,
+            "ribbon_order",
+            &ConfigValue::String("window:app-docs:app-docs:documents".to_owned()),
+        )
+        .is_ok());
+        assert!(validate_option_entry(
+            &app_scope,
+            "ribbon_order",
+            &ConfigValue::StringList(vec![
+                "window:app-graph:app-graph:graph".to_owned(),
+                "window:task-tracker:declarative-view:task-tracker:tasks-board".to_owned(),
+                "action:mock-external:quick-capture".to_owned(),
+            ]),
+        )
+        .is_ok());
+
+        for invalid_entry in [
+            "",
+            "window:",
+            "other:app-docs:app-docs:documents",
+            "window:core:documents",
+            "window:BadPlugin:BadPlugin:panel",
+            "window:bad_plugin:panel",
+            "window:app-docs:",
+            "window:app-docs: leading",
+            "window:app-docs:trailing ",
+            "action:app-docs:line\nbreak",
+            &format!("window:app-docs:{}", "x".repeat(129)),
+        ] {
+            assert!(
+                matches!(
+                    validate_option_entry(
+                        &app_scope,
+                        "ribbon_order",
+                        &ConfigValue::StringList(vec![invalid_entry.to_owned()]),
+                    ),
+                    Err(CoreError::ConfigInvalidValue { .. }
+                        | CoreError::ConfigControlCharacter { .. },)
+                ),
+                "app.ribbon_order must reject malformed entry {invalid_entry:?}"
+            );
+        }
+
+        // Duplicate entries must be rejected.
+        assert!(matches!(
+            validate_option_entry(
+                &app_scope,
+                "ribbon_order",
+                &ConfigValue::StringList(vec![
+                    "window:app-docs:app-docs:documents".to_owned(),
+                    "window:app-docs:app-docs:documents".to_owned(),
+                ]),
+            ),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+
+        // Non-string scalar types must be rejected.
+        assert!(matches!(
+            validate_option_entry(&app_scope, "ribbon_order", &ConfigValue::Bool(true)),
+            Err(CoreError::ConfigInvalidValue { .. })
         ));
     }
 }

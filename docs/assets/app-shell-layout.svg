@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 880" width="1200" height="880" role="img" aria-labelledby="title desc">
   <title id="title">Stratomicon Tile App Shell and Per-Window Mini-Shell</title>
-  <desc id="desc">Visual map of Stratomicon's three-region Tile App Shell (Region A Ribbon, Region B Top Bar with Workspaces 1..5 to 9 and Fast Switcher, Region C Flat BSP Tiling Stage with multi-window and single-window plugins), per-window container-responsive mini-shell drawers, and mobile bottom-bar adaptation below 640px.</desc>
+  <desc id="desc">Visual map of Stratomicon's three-region Tile App Shell (Region A Ribbon with drag-and-drop reorderable plugin icons, Region B Top Bar with Workspaces 1..5 to 9 and Fast Switcher, Region C Flat BSP Tiling Stage with multi-window and single-window plugins), per-window container-responsive mini-shell drawers, and mobile bottom-bar adaptation below 640px.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -140,7 +140,7 @@
     <text x="62" y="300" text-anchor="middle" class="label-sm">Ext</text>
     <text x="62" y="313" text-anchor="middle" class="mono-purple">multi</text>
 
-    <text x="62" y="344" text-anchor="middle" class="mono-muted">1A click:</text>
+    <text x="62" y="344" text-anchor="middle" class="mono-muted">drag: sort</text>
     <text x="62" y="357" text-anchor="middle" class="mono-muted">multi=new</text>
     <text x="62" y="370" text-anchor="middle" class="mono-muted">1x=focus</text>
 
