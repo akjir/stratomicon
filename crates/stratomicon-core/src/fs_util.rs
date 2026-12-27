@@ -170,6 +170,49 @@ pub(crate) enum OpenRegularFileOutcome {
     Opened(File, Metadata),
 }
 
+/// Platform file identity pinning `(dev, ino)` on Unix and `(creation_time, file_size,
+/// last_write_time)` on Windows across `symlink_metadata`, `canonicalize`, and `open`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    file_size: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl FileIdentity {
+    /// Captures the file identity from verified filesystem [`Metadata`].
+    #[must_use]
+    fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                creation_time: metadata.creation_time(),
+                file_size: metadata.file_size(),
+                last_write_time: metadata.last_write_time(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Self {}
+        }
+    }
+}
+
 /// Root classification used by [`strip_path_prefix_with_case`] when matching path prefixes.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PathPrefixRoot {
@@ -181,6 +224,53 @@ enum PathPrefixRoot {
     WindowsDriveRoot,
     WindowsRootRelative,
     WindowsVerbatimOther,
+}
+
+/// Minimal regular-file probe extracted from filesystem metadata so concurrent-rename recovery
+/// during `fs::canonicalize` is unit-testable across all OSes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegularFileProbe<I> {
+    identity: I,
+    is_regular_non_symlink: bool,
+}
+
+/// Canonicalizes an existing regular non-symlink file at `path` whose canonical path must satisfy
+/// `is_contained`, retrying boundedly only when a concurrent atomic save replaces one regular file
+/// with another during `fs::canonicalize` (for example Windows NTFS
+/// `FILE_RENAME_FLAG_POSIX_SEMANTICS` displacing an open handle to `\$Extend\$Deleted\...` or
+/// returning transient `NotFound`).
+///
+/// Genuine symlinks, reparse points, non-regular files, Windows 8.3 aliases, and containment
+/// escapes fail closed immediately on attempt 0 with [`CoreError::InvalidRelativeVaultPath`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::FileNotFound`] if `path` does not exist,
+/// [`CoreError::InvalidRelativeVaultPath`] on symlink, non-regular file, or containment failure,
+/// or [`CoreError::Io`] on underlying filesystem errors.
+pub(crate) fn canonicalize_contained_regular_file_retrying<F>(
+    path: &Path,
+    is_contained: F,
+) -> Result<(PathBuf, Metadata), CoreError>
+where
+    F: FnMut(&Path) -> bool,
+{
+    canonicalize_contained_regular_file_impl(
+        path,
+        MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+        |target| {
+            let metadata = retry_windows_transient_io(|| fs::symlink_metadata(target))?;
+            let probe = RegularFileProbe {
+                identity: FileIdentity::from_metadata(&metadata),
+                is_regular_non_symlink: !is_symlink_or_reparse_point(&metadata)
+                    && metadata.file_type().is_file(),
+            };
+            Ok((probe, metadata))
+        },
+        |target| retry_windows_transient_io(|| fs::canonicalize(target)),
+        is_contained,
+        pause_between_concurrent_rename_retries,
+    )
 }
 
 /// Verifies that `path`, when present on disk, is a real directory and neither a symbolic link
@@ -329,6 +419,54 @@ pub(crate) fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
     }
 }
 
+/// Returns true when `path` is a Windows NTFS POSIX-delete staging path
+/// (`\\?\<drive>:\$Extend\$Deleted\<id>`, `<drive>:\$Extend\$Deleted\<id>`, or
+/// `\\?\Volume{...}\$Extend\$Deleted\<id>`), which `GetFinalPathNameByHandleW` can return inside
+/// `std::fs::canonicalize` when a concurrent `FILE_RENAME_FLAG_POSIX_SEMANTICS` rename unlinks a
+/// regular file while its handle is open.
+#[must_use]
+pub(crate) fn is_windows_ntfs_deleted_path(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    let (had_verbatim_prefix, rest) =
+        if let Some(verbatim_tail) = strip_windows_verbatim_prefix(raw) {
+            (true, verbatim_tail)
+        } else if raw.starts_with(['\\', '/']) {
+            return false;
+        } else {
+            (false, raw)
+        };
+    let mut parts = rest
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty());
+    let Some(volume_root) = parts.next() else {
+        return false;
+    };
+    let is_drive_root = matches!(
+        volume_root.as_bytes(),
+        [drive, b':'] if drive.is_ascii_alphabetic()
+    );
+    let is_volume_guid = had_verbatim_prefix
+        && volume_root.len() > 8
+        && volume_root
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("volume{"))
+        && volume_root.ends_with('}');
+    if !is_drive_root && !is_volume_guid {
+        return false;
+    }
+    let Some(extend_segment) = parts.next() else {
+        return false;
+    };
+    let Some(deleted_segment) = parts.next() else {
+        return false;
+    };
+    extend_segment.eq_ignore_ascii_case("$Extend")
+        && deleted_segment.eq_ignore_ascii_case("$Deleted")
+        && parts.next().is_some()
+}
+
 /// Opens `path` for appending (atomically creating a brand-new file if absent) with platform
 /// no-follow and non-blocking flags (`O_NOFOLLOW | O_NONBLOCK` on Unix,
 /// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), verifying regular-file status and Unix `(dev, ino)`
@@ -431,21 +569,10 @@ pub(crate) fn open_regular_file_nofollow_checked(
     if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
         return Err(invalid_regular_file_error());
     }
-    #[cfg(unix)]
-    if expected_metadata.dev() != open_metadata.dev()
-        || expected_metadata.ino() != open_metadata.ino()
+    if FileIdentity::from_metadata(expected_metadata) != FileIdentity::from_metadata(&open_metadata)
     {
         return Ok(OpenRegularFileOutcome::IdentityChanged);
     }
-    #[cfg(windows)]
-    if expected_metadata.creation_time() != open_metadata.creation_time()
-        || expected_metadata.last_write_time() != open_metadata.last_write_time()
-        || expected_metadata.file_size() != open_metadata.file_size()
-    {
-        return Ok(OpenRegularFileOutcome::IdentityChanged);
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = expected_metadata;
     Ok(OpenRegularFileOutcome::Opened(file, open_metadata))
 }
 
@@ -894,6 +1021,71 @@ fn apply_nofollow_open_flags(options: &mut OpenOptions) {
     options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
 }
 
+/// Core retry loop backing [`canonicalize_contained_regular_file_retrying`].
+fn canonicalize_contained_regular_file_impl<I, M, S, C, V, P>(
+    path: &Path,
+    max_attempts: usize,
+    mut stat_path: S,
+    mut canonicalize_path: C,
+    mut is_contained: V,
+    mut pause: P,
+) -> Result<(PathBuf, M), CoreError>
+where
+    I: Copy + Eq,
+    S: FnMut(&Path) -> Result<(RegularFileProbe<I>, M), IoError>,
+    C: FnMut(&Path) -> Result<PathBuf, IoError>,
+    V: FnMut(&Path) -> bool,
+    P: FnMut(usize),
+{
+    let total_attempts = max_attempts.max(1);
+    for attempt in 0..total_attempts {
+        let pre_probe = probe_regular_file_for_retry(&mut stat_path, path)?;
+
+        let canonical_target = match canonicalize_path(path) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let _ = probe_regular_file_for_retry(&mut stat_path, path)?;
+                if attempt + 1 < total_attempts {
+                    pause(attempt);
+                    continue;
+                }
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+
+        if !is_contained(&canonical_target) {
+            let recheck_probe = probe_regular_file_for_retry(&mut stat_path, path)?;
+            let concurrent_replace = recheck_probe.identity != pre_probe.identity
+                || is_windows_ntfs_deleted_path(&canonical_target);
+            if concurrent_replace && attempt + 1 < total_attempts {
+                pause(attempt);
+                continue;
+            }
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+
+        match stat_path(&canonical_target) {
+            Ok((post_probe, post_metadata)) => {
+                if !post_probe.is_regular_non_symlink {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                return Ok((canonical_target, post_metadata));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let _ = probe_regular_file_for_retry(&mut stat_path, path)?;
+                if attempt + 1 < total_attempts {
+                    pause(attempt);
+                    continue;
+                }
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    }
+    Err(CoreError::InvalidRelativeVaultPath)
+}
+
 /// Commits an already-staged sibling temporary file to a brand-new `target_path`, falling back
 /// from `link_fn` to absence verification + atomic rename when hard links are unsupported.
 fn commit_staged_new_file_with_linker<L>(
@@ -1039,6 +1231,29 @@ fn open_regular_file_nofollow_retrying_within_limit(
         }
     }
     Err(invalid_regular_file_error())
+}
+
+/// Probes `path` via `stat_path`, mapping `NotFound` to [`CoreError::FileNotFound`] and rejecting
+/// symlinks, reparse points, and non-regular files immediately with
+/// [`CoreError::InvalidRelativeVaultPath`].
+fn probe_regular_file_for_retry<I, M, S>(
+    stat_path: &mut S,
+    path: &Path,
+) -> Result<RegularFileProbe<I>, CoreError>
+where
+    S: FnMut(&Path) -> Result<(RegularFileProbe<I>, M), IoError>,
+{
+    let (probe, _) = match stat_path(path) {
+        Ok(result) => result,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(CoreError::FileNotFound);
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    if !probe.is_regular_non_symlink {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+    Ok(probe)
 }
 
 /// Executes `rename_fn` with bounded exponential backoff on retryable Windows sharing errors.
@@ -2295,6 +2510,184 @@ mod tests {
         assert_eq!(not_found_attempts, 1);
         assert_eq!(not_found_backoffs, 0);
         assert_eq!(missing.expect_err("NotFound").kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn windows_ntfs_deleted_path_classifier_matches_only_volume_extend_deleted_paths() {
+        for expected_deleted in [
+            r"\\?\C:\$Extend\$Deleted\001E000000012345",
+            r"\\?\d:\$extend\$deleted\abc",
+            r"C:\$Extend\$Deleted\001E000000012345",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\$Extend\$Deleted\deadbeef",
+        ] {
+            assert!(
+                is_windows_ntfs_deleted_path(Path::new(expected_deleted)),
+                "must classify Windows NTFS deleted path `{expected_deleted}`"
+            );
+        }
+
+        for expected_normal in [
+            r"\\?\C:\Users\runneradmin\vault\note.nom",
+            r"\\?\C:\vault\$Extend\$Deleted\fake",
+            r"\\?\C:\$Extend\$Deleted",
+            r"\\?\C:\$Extend\Other\entry",
+            r"Volume{12345678-1234-1234-1234-1234567890ab}\$Extend\$Deleted\deadbeef",
+            r"/C:/$Extend/$Deleted/entry",
+            r"/$Extend/$Deleted/entry",
+            "",
+        ] {
+            assert!(
+                !is_windows_ntfs_deleted_path(Path::new(expected_normal)),
+                "must not classify `{expected_normal}` as a Windows NTFS deleted path"
+            );
+        }
+    }
+
+    #[test]
+    fn canonicalize_contained_regular_file_retries_concurrent_ntfs_replace_and_rejects_escapes() {
+        let leaf = Path::new("/vault/sample.txt");
+
+        // 1. Displaced Windows NTFS `$Extend\$Deleted` path retries even if FileIdentity collides
+        // within a coarse timestamp tick, then succeeds on the next attempt.
+        let mut deleted_calls = 0_usize;
+        let mut deleted_pauses = Vec::new();
+        let (resolved_deleted, ()) = canonicalize_contained_regular_file_impl(
+            leaf,
+            MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+            |_| {
+                Ok((
+                    RegularFileProbe {
+                        identity: 1_u64,
+                        is_regular_non_symlink: true,
+                    },
+                    (),
+                ))
+            },
+            |_| {
+                deleted_calls += 1;
+                if deleted_calls == 1 {
+                    Ok(PathBuf::from(r"\\?\C:\$Extend\$Deleted\001E000000012345"))
+                } else {
+                    Ok(PathBuf::from("/vault/sample.txt"))
+                }
+            },
+            |candidate| candidate == Path::new("/vault/sample.txt"),
+            |attempt| deleted_pauses.push(attempt),
+        )
+        .expect("Windows NTFS deleted-path race must retry and recover");
+        assert_eq!(resolved_deleted, Path::new("/vault/sample.txt"));
+        assert_eq!(deleted_calls, 2);
+        assert_eq!(deleted_pauses, vec![0]);
+
+        // 2. Transient `NotFound` from canonicalize while `path` remains a regular file retries.
+        let mut transient_calls = 0_usize;
+        let mut transient_pauses = Vec::new();
+        let (resolved_transient, ()) = canonicalize_contained_regular_file_impl(
+            leaf,
+            MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+            |_| {
+                Ok((
+                    RegularFileProbe {
+                        identity: 2_u64,
+                        is_regular_non_symlink: true,
+                    },
+                    (),
+                ))
+            },
+            |_| {
+                transient_calls += 1;
+                if transient_calls == 1 {
+                    Err(IoError::new(ErrorKind::NotFound, "unlinked handle"))
+                } else {
+                    Ok(PathBuf::from("/vault/sample.txt"))
+                }
+            },
+            |candidate| candidate == Path::new("/vault/sample.txt"),
+            |attempt| transient_pauses.push(attempt),
+        )
+        .expect("transient canonicalize NotFound during concurrent replace must recover");
+        assert_eq!(resolved_transient, Path::new("/vault/sample.txt"));
+        assert_eq!(transient_calls, 2);
+        assert_eq!(transient_pauses, vec![0]);
+
+        // 3. Genuine containment escape with unchanged identity fails closed on attempt 0.
+        let mut escape_calls = 0_usize;
+        let mut escape_pauses = 0_usize;
+        let escape_err = canonicalize_contained_regular_file_impl(
+            leaf,
+            MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+            |_| {
+                Ok((
+                    RegularFileProbe {
+                        identity: 3_u64,
+                        is_regular_non_symlink: true,
+                    },
+                    (),
+                ))
+            },
+            |_| {
+                escape_calls += 1;
+                Ok(PathBuf::from("/outside/secret.txt"))
+            },
+            |candidate| candidate.starts_with("/vault"),
+            |_| escape_pauses += 1,
+        )
+        .expect_err("genuine escape must fail closed immediately");
+        assert!(matches!(escape_err, CoreError::InvalidRelativeVaultPath));
+        assert_eq!(escape_calls, 1);
+        assert_eq!(escape_pauses, 0);
+
+        // 4. Genuine deletion returns FileNotFound immediately without retrying.
+        let mut missing_stat_calls = 0_usize;
+        let mut missing_pauses = 0_usize;
+        let missing_err = canonicalize_contained_regular_file_impl(
+            leaf,
+            MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+            |_| {
+                missing_stat_calls += 1;
+                if missing_stat_calls == 1 {
+                    Ok((
+                        RegularFileProbe {
+                            identity: 4_u64,
+                            is_regular_non_symlink: true,
+                        },
+                        (),
+                    ))
+                } else {
+                    Err(IoError::new(ErrorKind::NotFound, "deleted"))
+                }
+            },
+            |_| Err(IoError::new(ErrorKind::NotFound, "deleted")),
+            |_| true,
+            |_| missing_pauses += 1,
+        )
+        .expect_err("genuine deletion must return FileNotFound");
+        assert!(matches!(missing_err, CoreError::FileNotFound));
+        assert_eq!(missing_pauses, 0);
+
+        // 5. Symlink swap during canonicalize fails closed immediately without retrying.
+        let mut swap_stat_calls = 0_usize;
+        let mut swap_pauses = 0_usize;
+        let swap_err = canonicalize_contained_regular_file_impl(
+            leaf,
+            MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+            |_| {
+                swap_stat_calls += 1;
+                Ok((
+                    RegularFileProbe {
+                        identity: swap_stat_calls as u64,
+                        is_regular_non_symlink: swap_stat_calls == 1,
+                    },
+                    (),
+                ))
+            },
+            |_| Ok(PathBuf::from(r"\\?\C:\$Extend\$Deleted\001E000000012345")),
+            |_| false,
+            |_| swap_pauses += 1,
+        )
+        .expect_err("symlink swap must fail closed immediately");
+        assert!(matches!(swap_err, CoreError::InvalidRelativeVaultPath));
+        assert_eq!(swap_pauses, 0);
     }
 
     #[cfg(windows)]

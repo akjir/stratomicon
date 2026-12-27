@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import os
 import pathlib
 import subprocess
 import sys
@@ -15,30 +14,15 @@ import unittest
 
 sys.dont_write_bytecode = True
 
+SCRIPT_TESTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if SCRIPT_TESTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_TESTS_DIR)
+
+from shell_helpers import resolve_bash_executable, run_cmd
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WT_SCRIPT = REPO_ROOT / "scripts" / "wt.sh"
-
-
-def run_cmd(
-    args: list[str],
-    cwd: pathlib.Path,
-    env: dict[str, str] | None = None,
-    check: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    """Runs a subprocess with deterministic UTF-8 output capture and timeout."""
-    merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
-    return subprocess.run(
-        args,
-        cwd=str(cwd),
-        env=merged_env,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=30,
-        check=check,
-    )
+BASH_EXECUTABLE = resolve_bash_executable()
 
 
 def parse_kv(output: str) -> dict[str, str]:
@@ -88,7 +72,7 @@ class WorktreeScriptTests(unittest.TestCase):
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         return run_cmd(
-            ["bash", str(WT_SCRIPT), *args],
+            [BASH_EXECUTABLE, str(WT_SCRIPT), *args],
             cwd=cwd or self.repo_dir,
             check=check,
         )

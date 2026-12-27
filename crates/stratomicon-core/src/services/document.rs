@@ -23,7 +23,8 @@ use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::events::{EventBus, ExternalFileReconcileOutcome};
 use crate::fs_util::{
-    format_weak_etag_from_metadata, hash_opened_regular_file_bounded, is_symlink_or_reparse_point,
+    canonicalize_contained_regular_file_retrying, format_weak_etag_from_metadata,
+    hash_opened_regular_file_bounded, is_symlink_or_reparse_point,
     open_regular_file_nofollow_checked, pause_between_concurrent_rename_retries,
     read_opened_regular_file_bounded, read_opened_regular_file_range, retry_windows_transient_io,
     OpenRegularFileOutcome, MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
@@ -373,7 +374,10 @@ impl ResolvedVaultFileHandle {
 
         while let Some(segment) = segments.next() {
             current.push(segment);
-            let is_leaf = segments.peek().is_none();
+            if segments.peek().is_none() {
+                leaf_seen = true;
+                break;
+            }
             let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -381,15 +385,7 @@ impl ResolvedVaultFileHandle {
                 }
                 Err(error) => return Err(CoreError::Io(error)),
             };
-            if is_symlink_or_reparse_point(&metadata) {
-                return Err(CoreError::InvalidRelativeVaultPath);
-            }
-            if is_leaf {
-                if !metadata.file_type().is_file() {
-                    return Err(CoreError::InvalidRelativeVaultPath);
-                }
-                leaf_seen = true;
-            } else if !metadata.is_dir() {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
                 return Err(CoreError::InvalidRelativeVaultPath);
             }
         }
@@ -397,30 +393,9 @@ impl ResolvedVaultFileHandle {
         if !leaf_seen {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
-        let canonical_target = match retry_windows_transient_io(|| fs::canonicalize(&current)) {
-            Ok(path) => path,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(CoreError::FileNotFound);
-            }
-            Err(error) => return Err(CoreError::Io(error)),
-        };
-        if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_target) {
-            return Err(CoreError::InvalidRelativeVaultPath);
-        }
-        let canonical_metadata =
-            match retry_windows_transient_io(|| fs::symlink_metadata(&canonical_target)) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Err(CoreError::FileNotFound);
-                }
-                Err(error) => return Err(CoreError::Io(error)),
-            };
-        if is_symlink_or_reparse_point(&canonical_metadata)
-            || !canonical_metadata.file_type().is_file()
-        {
-            return Err(CoreError::InvalidRelativeVaultPath);
-        }
-        Ok((canonical_target, canonical_metadata))
+        canonicalize_contained_regular_file_retrying(&current, |canonical| {
+            is_strictly_contained_non_hidden_path(&self.canonical_root, canonical)
+        })
     }
 
     /// Walks and canonicalizes parent directories beneath `canonical_root` and returns the

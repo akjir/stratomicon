@@ -21,7 +21,8 @@ use crate::error::CoreError;
 #[cfg(unix)]
 use crate::fs_util::segments_eq_case_insensitive;
 use crate::fs_util::{
-    ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
+    canonicalize_contained_regular_file_retrying, ensure_dir_not_symlinked,
+    ensure_non_symlink_directory, is_symlink_or_reparse_point, retry_windows_transient_io,
     strip_path_prefix_with_case, FileStatSignature,
 };
 use crate::nom::{EntityLink, EntitySummary};
@@ -832,41 +833,38 @@ pub(super) fn resolve_contained_vault_nom_file(
 ) -> Result<Option<(PathBuf, RelativeNomPath, Metadata)>, CoreError> {
     let mut current = vault_root.to_path_buf();
     let mut segments = relative_path.as_str().split('/').peekable();
-    let mut leaf_metadata: Option<Metadata> = None;
+    let mut leaf_seen = false;
 
     while let Some(segment) = segments.next() {
         if !is_valid_relative_path_segment(segment) {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
         current.push(segment);
-        let is_leaf = segments.peek().is_none();
-        let metadata = match fs::symlink_metadata(&current) {
+        if segments.peek().is_none() {
+            leaf_seen = true;
+            break;
+        }
+        let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(CoreError::Io(error)),
         };
-        if is_symlink_or_reparse_point(&metadata) {
-            return Err(CoreError::InvalidRelativeVaultPath);
-        }
-        if is_leaf {
-            if !metadata.file_type().is_file() {
-                return Err(CoreError::InvalidRelativeVaultPath);
-            }
-            leaf_metadata = Some(metadata);
-        } else if !metadata.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_dir() {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
     }
 
-    let Some(metadata) = leaf_metadata else {
-        return Err(CoreError::InvalidRelativeVaultPath);
-    };
-    let canonical_target = fs::canonicalize(&current)?;
-    if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_target)
-        || !canonical_target.is_file()
-    {
+    if !leaf_seen {
         return Err(CoreError::InvalidRelativeVaultPath);
     }
+    let (canonical_target, metadata) =
+        match canonicalize_contained_regular_file_retrying(&current, |canonical| {
+            is_strictly_contained_non_hidden_path(canonical_root, canonical)
+        }) {
+            Ok(resolved) => resolved,
+            Err(CoreError::FileNotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
     let initial_segments =
         canonical_relative_segments(canonical_root, &canonical_target, cfg!(windows))
             .ok_or(CoreError::InvalidRelativeVaultPath)?;

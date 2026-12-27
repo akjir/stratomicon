@@ -464,6 +464,30 @@ class ScriptCrossOsHygieneTests(unittest.TestCase):
         self.assertEqual(len(errors), 1, f"expected 1 error, got: {errors}")
         self.assertIn("CROSS-OS-JS-PATH", errors[0])
 
+    def test_rejects_bare_bash_subprocess_in_python_scripts_and_tests(self) -> None:
+        errors = self._run_script_check(
+            "tests/scripts/test_demo.py",
+            (
+                "import subprocess\n"
+                'subprocess.run(["bash", "scripts/verify.sh"], check=True)\n'
+                'run_cmd(["sh", "scripts/wt.sh"], cwd=".")\n'
+            ),
+        )
+        self.assertEqual(len(errors), 2, f"expected 2 errors, got: {errors}")
+        for error in errors:
+            self.assertIn("CROSS-OS-SCRIPT-HYGIENE", error)
+
+        portable_ok = self._run_script_check(
+            "tests/scripts/test_demo.py",
+            (
+                "import subprocess\n"
+                'bash_bin = resolve_bash_executable()\n'
+                'subprocess.run([bash_bin, "scripts/verify.sh"], check=True)\n'
+                'run_cmd([bash_bin, "scripts/wt.sh"], cwd=".")\n'
+            ),
+        )
+        self.assertEqual(portable_ok, [])
+
 
 class VerifyScriptParityTests(unittest.TestCase):
     """Verifies check_verify_script_parity enforces --all-targets, -D warnings, and --no-fail-fast."""

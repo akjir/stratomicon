@@ -8,32 +8,21 @@ from __future__ import annotations
 
 import pathlib
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
 
+SCRIPT_TESTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if SCRIPT_TESTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_TESTS_DIR)
+
+from shell_helpers import CommandExecutionError, resolve_bash_executable, run_cmd
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.sh"
-
-
-def run_cmd(
-    args: list[str],
-    cwd: pathlib.Path,
-    check: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    """Runs a subprocess with deterministic UTF-8 output capture and timeout."""
-    return subprocess.run(
-        args,
-        cwd=str(cwd),
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=30,
-        check=check,
-    )
+BASH_EXECUTABLE = resolve_bash_executable()
 
 
 class VerifySinceScopedTests(unittest.TestCase):
@@ -98,12 +87,12 @@ class VerifySinceScopedTests(unittest.TestCase):
         run_cmd(["git", "commit", "-m", "Update frontend test"], cwd=self.repo_dir)
 
         # Plain --changed on a clean tree reports no uncommitted files.
-        plain = run_cmd(["bash", "scripts/verify.sh", "--changed"], cwd=self.repo_dir)
+        plain = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--changed"], cwd=self.repo_dir)
         self.assertIn("No modified or untracked workspace files detected", plain.stdout)
 
         # --changed --since main detects the committed branch test and executes it.
         since_res = run_cmd(
-            ["bash", "scripts/verify.sh", "--changed", "--since", "main"],
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed", "--since", "main"],
             cwd=self.repo_dir,
         )
         self.assertIn("js-tests: 1 file(s)", since_res.stdout)
@@ -112,14 +101,14 @@ class VerifySinceScopedTests(unittest.TestCase):
 
         # Standalone --since main implies --changed and also picks up uncommitted edits.
         (self.repo_dir / "docs" / "note.md").write_text("# Updated Note\n", encoding="utf-8", newline="\n")
-        combined = run_cmd(["bash", "scripts/verify.sh", "--since", "main"], cwd=self.repo_dir)
+        combined = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--since", "main"], cwd=self.repo_dir)
         self.assertIn("docs:     enabled", combined.stdout)
         self.assertIn("js-tests: 1 file(s)", combined.stdout)
 
     def test_since_rejects_invalid_ref_and_incompatible_modes(self) -> None:
         """--since validates git ref existence and rejects incompatible full/fast flags."""
         bad_ref = run_cmd(
-            ["bash", "scripts/verify.sh", "--changed", "--since", "nonexistent-ref"],
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed", "--since", "nonexistent-ref"],
             cwd=self.repo_dir,
             check=False,
         )
@@ -127,18 +116,107 @@ class VerifySinceScopedTests(unittest.TestCase):
         self.assertIn("nonexistent-ref", bad_ref.stderr)
 
         with_full = run_cmd(
-            ["bash", "scripts/verify.sh", "--full", "--since", "main"],
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--full", "--since", "main"],
             cwd=self.repo_dir,
             check=False,
         )
         self.assertEqual(with_full.returncode, 2)
 
         with_fast = run_cmd(
-            ["bash", "scripts/verify.sh", "--fast", "--since", "main"],
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--fast", "--since", "main"],
             cwd=self.repo_dir,
             check=False,
         )
         self.assertEqual(with_fast.returncode, 2)
+
+
+class ResolveBashExecutableTests(unittest.TestCase):
+    """Verifies Windows Bash lookup skips System32/WindowsApps WSL stubs in favor of Git Bash."""
+
+    def test_windows_lookup_skips_system32_and_windowsapps_wsl_shims(self) -> None:
+        existing = {
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Windows\SysWOW64\bash.exe",
+            r"C:\Users\runneradmin\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Program Files\Git\bin\bash.exe",
+        }
+        resolved = resolve_bash_executable(
+            os_name="nt",
+            env={
+                "PATH": (
+                    r"C:\Windows\System32;"
+                    r"C:\Windows\SysWOW64;"
+                    r"C:\Users\runneradmin\AppData\Local\Microsoft\WindowsApps;"
+                    r"C:\Program Files\Git\bin"
+                ),
+            },
+            is_file=lambda candidate: candidate in existing,
+            which_fn=lambda _: None,
+        )
+        self.assertEqual(resolved, r"C:\Program Files\Git\bin\bash.exe")
+
+    def test_windows_lookup_falls_back_to_git_sibling_and_honors_non_wsl_override(self) -> None:
+        existing = {
+            r"C:\Windows\System32\bash.exe",
+            r"D:\Tools\Git\usr\bin\bash.exe",
+        }
+        # STRATOMICON_BASH pointing at a WSL shim is ignored on Windows; git sibling is selected.
+        resolved = resolve_bash_executable(
+            os_name="nt",
+            env={
+                "STRATOMICON_BASH": r"C:\Windows\System32\bash.exe",
+                "PATH": r"C:\Windows\System32",
+            },
+            is_file=lambda candidate: candidate in existing,
+            which_fn=lambda name: r"D:\Tools\Git\cmd\git.exe" if name == "git" else None,
+        )
+        self.assertEqual(resolved, r"D:\Tools\Git\usr\bin\bash.exe")
+
+        # Valid non-WSL STRATOMICON_BASH override takes precedence over PATH, including
+        # cygpath outputs omitting the .exe suffix on Windows Git Bash.
+        for raw_override in (
+            r"D:\Tools\Git\usr\bin\bash.exe",
+            r"D:\Tools\Git\usr\bin\bash",
+        ):
+            override = resolve_bash_executable(
+                os_name="nt",
+                env={
+                    "STRATOMICON_BASH": raw_override,
+                    "PATH": r"C:\Windows\System32",
+                },
+                is_file=lambda candidate: candidate in existing,
+                which_fn=lambda _: None,
+            )
+            self.assertEqual(override, r"D:\Tools\Git\usr\bin\bash.exe")
+
+        # Extensionless STRATOMICON_BASH pointing at the System32 WSL stub is still rejected.
+        rejected_stub = resolve_bash_executable(
+            os_name="nt",
+            env={
+                "STRATOMICON_BASH": r"C:\Windows\System32\bash",
+                "PATH": r"C:\Windows\System32",
+            },
+            is_file=lambda candidate: candidate in existing,
+            which_fn=lambda name: r"D:\Tools\Git\cmd\git.exe" if name == "git" else None,
+        )
+        self.assertEqual(rejected_stub, r"D:\Tools\Git\usr\bin\bash.exe")
+
+    def test_windows_lookup_fails_loudly_when_only_wsl_shim_exists(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            resolve_bash_executable(
+                os_name="nt",
+                env={"PATH": r"C:\Windows\System32"},
+                is_file=lambda candidate: candidate == r"C:\Windows\System32\bash.exe",
+                which_fn=lambda _: None,
+            )
+
+    def test_run_cmd_failure_includes_captured_stderr(self) -> None:
+        with self.assertRaises(CommandExecutionError) as raised:
+            run_cmd(
+                [sys.executable, "-c", "import sys; sys.stderr.write('boom-detail\\n'); sys.exit(3)"],
+                cwd=REPO_ROOT,
+            )
+        self.assertIn("boom-detail", str(raised.exception))
 
 
 if __name__ == "__main__":

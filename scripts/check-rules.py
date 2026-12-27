@@ -1799,28 +1799,54 @@ def check_script_cross_os_hygiene(
                 errors.append(f"{rel}:{error.lineno or 1}: invalid Python syntax ({error.msg})")
                 continue
             for node in ast.walk(tree):
-                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                if not isinstance(node, ast.Call):
                     continue
-                method = node.func.attr
-                if method not in {"write_text", "read_text"}:
+                if isinstance(node.func, ast.Attribute) and node.func.attr in {"write_text", "read_text"}:
+                    method = node.func.attr
+                    keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    line_no = node.lineno
+                    if "encoding" not in keywords:
+                        errors.append(
+                            f"{rel}:{line_no}: Path.{method}() must specify encoding=\"utf-8\" "
+                            "(CROSS-OS-SCRIPT-HYGIENE)"
+                        )
+                    if method == "write_text":
+                        newline_val = keywords.get("newline")
+                        is_lf = (
+                            isinstance(newline_val, ast.Constant) and newline_val.value == "\n"
+                        )
+                        if not is_lf:
+                            errors.append(
+                                f"{rel}:{line_no}: Path.write_text() must specify newline=\"\\n\" so "
+                                "Windows does not emit CRLF (CROSS-OS-SCRIPT-HYGIENE)"
+                            )
                     continue
-                keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
-                line_no = node.lineno
-                if "encoding" not in keywords:
+                is_subprocess_runner = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"run", "Popen", "call", "check_call", "check_output"}
+                ) or (
+                    isinstance(node.func, ast.Name) and node.func.id == "run_cmd"
+                )
+                if not is_subprocess_runner:
+                    continue
+                cmd_arg = node.args[0] if node.args else None
+                if cmd_arg is None:
+                    for kw in node.keywords:
+                        if kw.arg == "args":
+                            cmd_arg = kw.value
+                            break
+                if (
+                    isinstance(cmd_arg, (ast.List, ast.Tuple))
+                    and cmd_arg.elts
+                    and isinstance(cmd_arg.elts[0], ast.Constant)
+                    and cmd_arg.elts[0].value in {"bash", "sh"}
+                ):
+                    shell_name = cmd_arg.elts[0].value
                     errors.append(
-                        f"{rel}:{line_no}: Path.{method}() must specify encoding=\"utf-8\" "
+                        f"{rel}:{node.lineno}: bare '{shell_name}' subprocess call resolves to "
+                        "Windows System32 WSL stub; use resolve_bash_executable() instead "
                         "(CROSS-OS-SCRIPT-HYGIENE)"
                     )
-                if method == "write_text":
-                    newline_val = keywords.get("newline")
-                    is_lf = (
-                        isinstance(newline_val, ast.Constant) and newline_val.value == "\n"
-                    )
-                    if not is_lf:
-                        errors.append(
-                            f"{rel}:{line_no}: Path.write_text() must specify newline=\"\\n\" so "
-                            "Windows does not emit CRLF (CROSS-OS-SCRIPT-HYGIENE)"
-                        )
         elif path.suffix == ".mjs" and rel.startswith("tests/frontend/"):
             text = path.read_text(encoding="utf-8")
             for match in JS_URL_PATHNAME_RE.finditer(text):

@@ -275,11 +275,46 @@ default_node_concurrency() {
     echo "$target"
 }
 
+resolve_bash_for_child_env() {
+    local candidate="${BASH:-}"
+    if [[ -z "$candidate" ]]; then
+        candidate="$(command -v bash 2>/dev/null || true)"
+    fi
+    if [[ -z "$candidate" ]]; then
+        return 0
+    fi
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if command -v cygpath >/dev/null 2>&1; then
+                local win_path
+                win_path="$(cygpath -w "$candidate" | tr -d '\r')"
+                if [[ "$win_path" != *.exe && "$win_path" != *.EXE && -f "${win_path}.exe" ]]; then
+                    win_path="${win_path}.exe"
+                fi
+                printf '%s\n' "$win_path"
+                return 0
+            fi
+            ;;
+    esac
+    printf '%s\n' "$candidate"
+}
+
+run_python_script_tests() {
+    resolve_python_cmd
+    local bash_for_tests=""
+    bash_for_tests="$(resolve_bash_for_child_env)"
+    if [[ -n "$bash_for_tests" ]]; then
+        STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -m unittest discover -s tests/scripts -p "test_*.py"
+    else
+        run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -m unittest discover -s tests/scripts -p "test_*.py"
+    fi
+}
+
 run_python_rules_check() {
     resolve_python_cmd
     run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" scripts/check-rules.py "$@"
     if (($# == 0)); then
-        run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -m unittest discover -s tests/scripts -p "test_*.py"
+        run_python_script_tests
     fi
 }
 
@@ -293,7 +328,7 @@ run_shell_syntax_check() {
     fi
     local script_path
     for script_path in "${shell_scripts[@]}"; do
-        bash -n "$script_path"
+        "${BASH:-bash}" -n "$script_path"
     done
 }
 
@@ -949,8 +984,7 @@ run_scoped_verification() {
     if [[ "$check_scripts" == "true" ]]; then
         echo "[scope] Running shell syntax and Python script unit tests..."
         run_shell_syntax_check
-        resolve_python_cmd
-        run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -m unittest discover -s tests/scripts -p "test_*.py"
+        run_python_script_tests
     fi
 
     # 2. Scoped Rust crate checks.

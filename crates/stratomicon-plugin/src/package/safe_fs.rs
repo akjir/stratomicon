@@ -11,7 +11,7 @@ use std::io::{Error as IoError, ErrorKind};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -87,6 +87,16 @@ pub(crate) enum AssetIntegrityCheck {
     },
     /// Unverified dev-mode load: serve live package bytes without load-time digest pinning.
     Unpinned,
+}
+
+/// Outcome of canonicalizing a regular plugin directory asset while distinguishing concurrent
+/// regular-file atomic replacements from genuine containment or symlink rejections.
+pub(crate) enum CanonicalizeRegularFileOutcome<M = Metadata> {
+    /// Target remained a regular non-symlink file, but a concurrent atomic replacement changed
+    /// its identity or displaced its Windows NTFS handle during `fs::canonicalize`.
+    IdentityChanged,
+    /// Target canonicalized cleanly to a contained regular non-symlink file with unchanged identity.
+    Resolved(PathBuf, M),
 }
 
 /// Platform file identity pinning `(dev, ino)` on Unix and `(creation_time, file_size, is_dir,
@@ -214,6 +224,43 @@ impl VerifiedPackageFile {
     }
 }
 
+/// Minimal regular-file probe extracted from filesystem metadata so concurrent-rename recovery
+/// during `fs::canonicalize` is unit-testable across all OSes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegularFileProbe<I> {
+    identity: I,
+    is_regular_non_symlink: bool,
+}
+
+/// Canonicalizes a regular plugin directory asset at `path` whose canonical path must satisfy
+/// `is_valid_canonical`, distinguishing concurrent atomic regular-file replacement (including
+/// Windows NTFS `FILE_RENAME_FLAG_POSIX_SEMANTICS` returning `\$Extend\$Deleted\...` or transient
+/// `NotFound`) from genuine symlinks, 8.3 aliases, or escapes.
+pub(crate) fn canonicalize_directory_asset_checked<F>(
+    path: &Path,
+    expected_identity: FileIdentity,
+    is_valid_canonical: F,
+) -> Result<CanonicalizeRegularFileOutcome, PluginError>
+where
+    F: FnMut(&Path) -> bool,
+{
+    canonicalize_directory_asset_checked_impl(
+        path,
+        expected_identity,
+        |target| {
+            let metadata = retry_windows_transient_io(|| fs::symlink_metadata(target))?;
+            let probe = RegularFileProbe {
+                identity: FileIdentity::from_metadata(&metadata),
+                is_regular_non_symlink: !is_symlink_or_reparse_point(&metadata)
+                    && metadata.is_file(),
+            };
+            Ok((probe, metadata))
+        },
+        |target| retry_windows_transient_io(|| fs::canonicalize(target)),
+        is_valid_canonical,
+    )
+}
+
 /// Returns the origin-appropriate fail-closed integrity error when a verified package file
 /// diverges from its load-time SHA-256 digest.
 #[must_use]
@@ -238,6 +285,54 @@ pub(crate) fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
     {
         metadata.file_type().is_symlink()
     }
+}
+
+/// Returns true when `path` is a Windows NTFS POSIX-delete staging path
+/// (`\\?\<drive>:\$Extend\$Deleted\<id>`, `<drive>:\$Extend\$Deleted\<id>`, or
+/// `\\?\Volume{...}\$Extend\$Deleted\<id>`), which `GetFinalPathNameByHandleW` can return inside
+/// `std::fs::canonicalize` when a concurrent `FILE_RENAME_FLAG_POSIX_SEMANTICS` rename unlinks a
+/// regular file while its handle is open.
+#[must_use]
+pub(crate) fn is_windows_ntfs_deleted_path(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    let (had_verbatim_prefix, rest) =
+        if let Some(verbatim_tail) = strip_windows_verbatim_prefix(raw) {
+            (true, verbatim_tail)
+        } else if raw.starts_with(['\\', '/']) {
+            return false;
+        } else {
+            (false, raw)
+        };
+    let mut parts = rest
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty());
+    let Some(volume_root) = parts.next() else {
+        return false;
+    };
+    let is_drive_root = matches!(
+        volume_root.as_bytes(),
+        [drive, b':'] if drive.is_ascii_alphabetic()
+    );
+    let is_volume_guid = had_verbatim_prefix
+        && volume_root.len() > 8
+        && volume_root
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("volume{"))
+        && volume_root.ends_with('}');
+    if !is_drive_root && !is_volume_guid {
+        return false;
+    }
+    let Some(extend_segment) = parts.next() else {
+        return false;
+    };
+    let Some(deleted_segment) = parts.next() else {
+        return false;
+    };
+    extend_segment.eq_ignore_ascii_case("$Extend")
+        && deleted_segment.eq_ignore_ascii_case("$Deleted")
+        && parts.next().is_some()
 }
 
 /// Maps [`PluginError::AssetTooLarge`] to an integrity error when a pinned file's verified
@@ -430,6 +525,60 @@ pub(crate) fn verify_pinned_size_for_read(
     }
 }
 
+/// Core classification logic backing [`canonicalize_directory_asset_checked`].
+fn canonicalize_directory_asset_checked_impl<I, M, S, C, V>(
+    path: &Path,
+    expected_identity: I,
+    mut stat_path: S,
+    mut canonicalize_path: C,
+    mut is_valid_canonical: V,
+) -> Result<CanonicalizeRegularFileOutcome<M>, PluginError>
+where
+    I: Copy + Eq,
+    S: FnMut(&Path) -> Result<(RegularFileProbe<I>, M), IoError>,
+    C: FnMut(&Path) -> Result<PathBuf, IoError>,
+    V: FnMut(&Path) -> bool,
+{
+    let canonical_target = match canonicalize_path(path) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let _ = probe_directory_asset_for_retry(&mut stat_path, path)?;
+            return Ok(CanonicalizeRegularFileOutcome::IdentityChanged);
+        }
+        Err(error) => return Err(PluginError::Io(error)),
+    };
+
+    if !is_valid_canonical(&canonical_target) {
+        let recheck_probe = probe_directory_asset_for_retry(&mut stat_path, path)?;
+        if recheck_probe.identity != expected_identity
+            || is_windows_ntfs_deleted_path(&canonical_target)
+        {
+            return Ok(CanonicalizeRegularFileOutcome::IdentityChanged);
+        }
+        return Err(PluginError::InvalidRelativePath);
+    }
+
+    match stat_path(&canonical_target) {
+        Ok((post_probe, post_metadata)) => {
+            if !post_probe.is_regular_non_symlink {
+                return Err(PluginError::InvalidRelativePath);
+            }
+            if post_probe.identity != expected_identity {
+                return Ok(CanonicalizeRegularFileOutcome::IdentityChanged);
+            }
+            Ok(CanonicalizeRegularFileOutcome::Resolved(
+                canonical_target,
+                post_metadata,
+            ))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let _ = probe_directory_asset_for_retry(&mut stat_path, path)?;
+            Ok(CanonicalizeRegularFileOutcome::IdentityChanged)
+        }
+        Err(error) => Err(PluginError::Io(error)),
+    }
+}
+
 /// Returns true when an I/O error reflects a transient Windows sharing or access lock.
 #[cfg(any(test, windows))]
 fn is_retryable_windows_io_error(error: &IoError) -> bool {
@@ -460,6 +609,29 @@ fn map_open_io_error(error: IoError, policy: RegularFileOpenPolicy) -> PluginErr
     PluginError::Io(error)
 }
 
+/// Probes `path` via `stat_path`, mapping `NotFound` to [`PluginError::AssetNotFound`] and
+/// rejecting symlinks, reparse points, and non-regular files immediately with
+/// [`PluginError::InvalidRelativePath`].
+fn probe_directory_asset_for_retry<I, M, S>(
+    stat_path: &mut S,
+    path: &Path,
+) -> Result<RegularFileProbe<I>, PluginError>
+where
+    S: FnMut(&Path) -> Result<(RegularFileProbe<I>, M), IoError>,
+{
+    let (probe, _) = match stat_path(path) {
+        Ok(result) => result,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(PluginError::AssetNotFound);
+        }
+        Err(error) => return Err(PluginError::Io(error)),
+    };
+    if !probe.is_regular_non_symlink {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(probe)
+}
+
 /// Executes `op` with bounded retries on retryable Windows sharing or access violations.
 #[cfg(any(test, windows))]
 fn retry_windows_transient_io_impl<T, F, B>(
@@ -485,6 +657,14 @@ where
         ErrorKind::PermissionDenied,
         "Transient Windows I/O retries exhausted.",
     ))
+}
+
+/// Strips a Windows verbatim prefix (`\\?\`, `//?/`, or mixed-slash equivalents).
+fn strip_windows_verbatim_prefix(raw: &str) -> Option<&str> {
+    match raw.as_bytes() {
+        [b'\\' | b'/', b'\\' | b'/', b'?', b'\\' | b'/', ..] => raw.get(4..),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -574,5 +754,134 @@ mod tests {
         assert_eq!(not_found_attempts, 1);
         assert_eq!(not_found_backoffs, 0);
         assert_eq!(missing.expect_err("NotFound").kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn windows_ntfs_deleted_path_classifier_matches_only_volume_extend_deleted_paths() {
+        for expected_deleted in [
+            r"\\?\C:\$Extend\$Deleted\001E000000012345",
+            r"\\?\d:\$extend\$deleted\abc",
+            r"C:\$Extend\$Deleted\001E000000012345",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\$Extend\$Deleted\deadbeef",
+        ] {
+            assert!(
+                is_windows_ntfs_deleted_path(Path::new(expected_deleted)),
+                "must classify Windows NTFS deleted path `{expected_deleted}`"
+            );
+        }
+
+        for expected_normal in [
+            r"\\?\C:\plugin\ui\alphabet.js",
+            r"\\?\C:\plugin\$Extend\$Deleted\fake",
+            r"\\?\C:\$Extend\$Deleted",
+            r"Volume{12345678-1234-1234-1234-1234567890ab}\$Extend\$Deleted\deadbeef",
+            r"/C:/$Extend/$Deleted/entry",
+            "",
+        ] {
+            assert!(
+                !is_windows_ntfs_deleted_path(Path::new(expected_normal)),
+                "must not classify `{expected_normal}` as a Windows NTFS deleted path"
+            );
+        }
+    }
+
+    #[test]
+    fn canonicalize_directory_asset_checked_distinguishes_concurrent_rename_from_escapes() {
+        let leaf = Path::new("/plugin/ui/alphabet.js");
+
+        // 1. Displaced Windows NTFS `$Extend\$Deleted` path signals IdentityChanged even on same identity.
+        let displaced = canonicalize_directory_asset_checked_impl(
+            leaf,
+            1_u64,
+            |_| {
+                Ok((
+                    RegularFileProbe {
+                        identity: 1_u64,
+                        is_regular_non_symlink: true,
+                    },
+                    (),
+                ))
+            },
+            |_| Ok(PathBuf::from(r"\\?\C:\$Extend\$Deleted\001E000000012345")),
+            |candidate| candidate == leaf,
+        )
+        .expect("Windows NTFS deleted-path race must report IdentityChanged");
+        assert!(matches!(
+            displaced,
+            CanonicalizeRegularFileOutcome::IdentityChanged
+        ));
+
+        // 2. Transient canonicalize NotFound while leaf stays regular reports IdentityChanged.
+        let transient_missing = canonicalize_directory_asset_checked_impl(
+            leaf,
+            1_u64,
+            |_| {
+                Ok((
+                    RegularFileProbe {
+                        identity: 2_u64,
+                        is_regular_non_symlink: true,
+                    },
+                    (),
+                ))
+            },
+            |_| Err(IoError::new(ErrorKind::NotFound, "unlinked handle")),
+            |_| true,
+        )
+        .expect("transient NotFound during concurrent replace must report IdentityChanged");
+        assert!(matches!(
+            transient_missing,
+            CanonicalizeRegularFileOutcome::IdentityChanged
+        ));
+
+        // 3. Genuine escape or Windows 8.3 alias with unchanged identity fails closed immediately.
+        let escaped = canonicalize_directory_asset_checked_impl(
+            leaf,
+            1_u64,
+            |_| {
+                Ok((
+                    RegularFileProbe {
+                        identity: 1_u64,
+                        is_regular_non_symlink: true,
+                    },
+                    (),
+                ))
+            },
+            |_| Ok(PathBuf::from("/plugin/wasm/secret.rs")),
+            |candidate| candidate == leaf,
+        );
+        assert!(matches!(escaped, Err(PluginError::InvalidRelativePath)));
+
+        // 4. Genuine deletion reports AssetNotFound.
+        let deleted = canonicalize_directory_asset_checked_impl(
+            leaf,
+            1_u64,
+            |_| -> Result<(RegularFileProbe<u64>, ()), IoError> {
+                Err(IoError::new(ErrorKind::NotFound, "missing"))
+            },
+            |_| Err(IoError::new(ErrorKind::NotFound, "missing")),
+            |_| true,
+        );
+        assert!(matches!(deleted, Err(PluginError::AssetNotFound)));
+
+        // 5. Symlink swap during canonicalize fails closed with InvalidRelativePath.
+        let symlink_swap = canonicalize_directory_asset_checked_impl(
+            leaf,
+            1_u64,
+            |_| {
+                Ok((
+                    RegularFileProbe {
+                        identity: 99_u64,
+                        is_regular_non_symlink: false,
+                    },
+                    (),
+                ))
+            },
+            |_| Ok(PathBuf::from(r"\\?\C:\$Extend\$Deleted\001E000000012345")),
+            |_| false,
+        );
+        assert!(matches!(
+            symlink_swap,
+            Err(PluginError::InvalidRelativePath)
+        ));
     }
 }

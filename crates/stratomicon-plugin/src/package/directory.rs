@@ -25,8 +25,8 @@ use crate::package::archive::{
     self, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
 };
 use crate::package::safe_fs::{
-    self, AssetIntegrityCheck, FileIdentity, OpenRegularFileOutcome, PackageHashSummary,
-    RegularFileOpenPolicy, VerifiedPackageFile,
+    self, AssetIntegrityCheck, CanonicalizeRegularFileOutcome, FileIdentity,
+    OpenRegularFileOutcome, PackageHashSummary, RegularFileOpenPolicy, VerifiedPackageFile,
 };
 
 /// Maximum initial buffer reservation when reading an unpacked regular file (64 KiB).
@@ -1154,28 +1154,24 @@ fn resolve_contained_directory_file_once(
         }
     }
 
-    let canonical_target = safe_fs::retry_windows_transient_io(|| fs::canonicalize(&current))
-        .map_err(map_directory_lookup_io_error)?;
-    verify_canonical_runtime_relative_path(
-        canonical_root,
-        &canonical_target,
-        normalized_relative_path,
-        false,
-    )?;
-    let target_metadata =
-        safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&canonical_target))
-            .map_err(map_directory_lookup_io_error)?;
-    if safe_fs::is_symlink_or_reparse_point(&target_metadata) || !target_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
+    match safe_fs::canonicalize_directory_asset_checked(&current, expected_identity, |canonical| {
+        verify_canonical_runtime_relative_path(
+            canonical_root,
+            canonical,
+            normalized_relative_path,
+            false,
+        )
+        .is_ok()
+    })? {
+        CanonicalizeRegularFileOutcome::IdentityChanged => Ok(None),
+        CanonicalizeRegularFileOutcome::Resolved(canonical_target, target_metadata) => {
+            Ok(Some(ResolvedDirectoryFile {
+                identity: expected_identity,
+                metadata: target_metadata,
+                path: canonical_target,
+            }))
+        }
     }
-    if FileIdentity::from_metadata(&target_metadata) != expected_identity {
-        return Ok(None);
-    }
-    Ok(Some(ResolvedDirectoryFile {
-        identity: expected_identity,
-        metadata: target_metadata,
-        path: canonical_target,
-    }))
 }
 
 /// Scans one directory level after re-verifying that popped subdirectories remain real non-symlink
@@ -1338,21 +1334,22 @@ fn verify_post_open_target_identity(
     normalized_relative_path: &str,
     open_identity: FileIdentity,
 ) -> Result<bool, PluginError> {
-    let post_canonical = safe_fs::retry_windows_transient_io(|| fs::canonicalize(target_path))
-        .map_err(map_directory_lookup_io_error)?;
-    verify_canonical_runtime_relative_path(
-        canonical_root,
-        &post_canonical,
-        normalized_relative_path,
-        false,
-    )?;
-    let post_metadata =
-        safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&post_canonical))
-            .map_err(map_directory_lookup_io_error)?;
-    if safe_fs::is_symlink_or_reparse_point(&post_metadata) || !post_metadata.is_file() {
-        return Err(PluginError::InvalidRelativePath);
+    match safe_fs::canonicalize_directory_asset_checked(
+        target_path,
+        open_identity,
+        |post_canonical| {
+            verify_canonical_runtime_relative_path(
+                canonical_root,
+                post_canonical,
+                normalized_relative_path,
+                false,
+            )
+            .is_ok()
+        },
+    )? {
+        CanonicalizeRegularFileOutcome::Resolved(_, _) => Ok(true),
+        CanonicalizeRegularFileOutcome::IdentityChanged => Ok(false),
     }
-    Ok(FileIdentity::from_metadata(&post_metadata) == open_identity)
 }
 
 #[cfg(test)]
