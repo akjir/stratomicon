@@ -276,6 +276,7 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     runtime.disposed = true;
     controllers.bookmarksTags?.dispose?.();
     controllers.conflict?.dispose();
+    controllers.hoverPreview?.dispose?.();
     if (runtime.quickSwitcherDialogHandle !== null) {
         runtime.quickSwitcherDialogHandle.close();
         runtime.quickSwitcherDialogHandle = null;

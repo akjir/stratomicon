@@ -77,6 +77,7 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
         "visibilitychange",
         () => {
             if (documentObject.visibilityState === "hidden") {
+                controllers.hoverPreview?.close?.();
                 void controllers.save.flushPendingAutoSave("all");
             }
         },
@@ -111,6 +112,7 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
             }
             event.preventDefault();
             autocomplete.close();
+            controllers.hoverPreview?.close?.();
             const selectedText = readSelectedText(documentObject, globalObject, targetNode);
             const items = resolveContextMenuItems(targetNode, {
                 actions: contextMenuActions,
@@ -133,6 +135,7 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
         (event) => handleGlobalKeydown(runtime, controllers, event),
         disposers
     );
+    controllers.hoverPreview?.bindGlobalListeners?.(disposers);
 }
 
 /**
@@ -495,6 +498,7 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
 
                 return () => {
                     runtime.autocomplete.close();
+                    controllers.hoverPreview?.close?.();
                     pane.unsavedRawDialogHandle?.close?.();
                     pane.unsavedRawDialogHandle = null;
                     pane.renamingFilePath = null;

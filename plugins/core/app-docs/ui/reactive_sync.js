@@ -94,6 +94,8 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     clearReactiveRefreshTimer(runtime);
     controllers.bookmarksTags?.dispose?.();
     controllers.conflict?.closeActiveDialog();
+    controllers.hoverPreview?.close?.();
+    controllers.hoverPreview?.clearCache?.();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");

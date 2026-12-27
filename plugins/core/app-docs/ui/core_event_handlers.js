@@ -76,6 +76,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             if (typeof focusedWindowId === "string" && runtime.windows.has(focusedWindowId)) {
                 runtime.state.workspace.focusedPaneId = focusedWindowId;
                 runtime.autocomplete.close();
+                controllers.hoverPreview?.close?.();
                 runtime.markSessionStateDirty();
             }
         }),
@@ -106,6 +107,8 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:vault:closing", () => {
             controllers.bookmarksTags?.dispose?.();
             controllers.conflict?.closeActiveDialog();
+            controllers.hoverPreview?.close?.();
+            controllers.hoverPreview?.clearCache?.();
             controllers.save.clearAutoSaveTimer("all");
             controllers.save.clearRawValidationTimer("all");
             clearReactiveRefreshTimer(runtime);
@@ -167,6 +170,8 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     const { autocomplete, state } = runtime;
     controllers.bookmarksTags?.resetForVaultClose?.();
     controllers.conflict?.closeActiveDialog();
+    controllers.hoverPreview?.close?.();
+    controllers.hoverPreview?.clearCache?.();
     controllers.save.clearAutoSaveTimer("all");
     controllers.save.clearRawValidationTimer("all");
     controllers.inline.clearPendingInlineBlur("all");
@@ -384,6 +389,9 @@ function handleCoreEntityDeleted(runtime, controllers, envelope) {
     const { state } = runtime;
     const entityId = envelope?.event?.entityId ?? null;
     const relativePath = envelope?.event?.relativePath ?? null;
+    if (entityId !== null) {
+        controllers.hoverPreview?.invalidateEntity?.(entityId, { closeIfShowing: true });
+    }
     const clearedAny =
         entityId !== null ? clearDeletedEntityFromPanes(runtime, controllers, entityId) : false;
     const delta = applyEntityDeletedCatalogDelta(state, entityId, relativePath);
@@ -410,6 +418,9 @@ function handleCoreEntityMoved(runtime, controllers, envelope) {
     const entityId = envelope?.event?.entityId ?? null;
     const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
+    if (entityId !== null) {
+        controllers.hoverPreview?.invalidateEntity?.(entityId);
+    }
     const delta = applyEntityMovedCatalogDelta(runtime.state, {
         entityId,
         newRelativePath,
@@ -461,6 +472,9 @@ function handleCoreEntityMoved(runtime, controllers, envelope) {
 function handleCoreEntityUpdated(runtime, controllers, envelope) {
     const { state } = runtime;
     const entityId = envelope?.event?.entityId ?? null;
+    if (entityId !== null) {
+        controllers.hoverPreview?.invalidateEntity?.(entityId);
+    }
     const eventRevision =
         typeof envelope?.event?.revision === "string" ? envelope.event.revision : null;
     const previousKnownRevision =
@@ -790,6 +804,8 @@ function handleCoreFolderCreated(runtime, controllers, envelope) {
 function handleCoreFolderDeleted(runtime, controllers, envelope) {
     const { state } = runtime;
     const relativePath = envelope?.event?.relativePath ?? null;
+    controllers.hoverPreview?.close?.();
+    controllers.hoverPreview?.clearCache?.();
     const delta = applyFolderDeletedCatalogDelta(state, relativePath);
     if (delta.needsResync) {
         scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
@@ -867,6 +883,7 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
     const { state } = runtime;
     const oldRelativePath = envelope?.event?.oldRelativePath ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
+    controllers.hoverPreview?.clearCache?.();
     const delta = applyFolderRenamedCatalogDelta(state, oldRelativePath, newRelativePath);
     if (delta.needsResync) {
         scheduleReactiveSync(runtime, controllers, { fullCatalogResync: true });
@@ -977,6 +994,7 @@ function handleCoreIndexHealthChanged(runtime, controllers, envelope) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
 function handleCoreIndexRebuilt(runtime, controllers) {
+    controllers.hoverPreview?.clearCache?.();
     const hasOpenNom = runtime
         .getVisiblePanes()
         .some((pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null);
@@ -994,6 +1012,7 @@ function handleCoreIndexRebuilt(runtime, controllers) {
  * @param {CoreEventEnvelope | null | undefined} envelope Core resync envelope.
  */
 function handleCoreResyncEvent(runtime, controllers, envelope) {
+    controllers.hoverPreview?.clearCache?.();
     if (Number.isFinite(envelope?.seq) && envelope.seq > runtime.state.lastObservedEventSeq) {
         runtime.state.lastObservedEventSeq = envelope.seq;
     }
@@ -1021,6 +1040,7 @@ function handleCoreResyncEvent(runtime, controllers, envelope) {
  * @returns {Promise<void>}
  */
 async function handleIndexRebuiltEvent(runtime, controllers) {
+    controllers.hoverPreview?.clearCache?.();
     const capturedGeneration = runtime.state.vaultGeneration;
     await controllers.save.refreshCatalogAndStats();
     if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
@@ -1047,6 +1067,7 @@ async function handleIndexRebuiltEvent(runtime, controllers) {
  * @returns {Promise<void>}
  */
 async function handlePluginsChangedEvent(runtime, controllers) {
+    controllers.hoverPreview?.close?.();
     const capturedGeneration = runtime.state.vaultGeneration;
     await controllers.save.refreshActiveSchema();
     if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {

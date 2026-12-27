@@ -18,6 +18,7 @@ import { registerCoreNomComponents } from "./block_components.js";
 import { createBookmarksTagsController } from "./bookmarks_tags_controller.js";
 import { createConflictController } from "./conflict_controller.js";
 import { createExplorerController } from "./explorer_controller.js";
+import { createHoverPreviewController } from "./hover_preview.js";
 import { createInlineController } from "./inline_controller.js";
 import { createNavigationController } from "./navigation_controller.js";
 import { createReactiveSyncController } from "./reactive_sync.js";
@@ -54,6 +55,7 @@ export function activate(context) {
         bookmarksTags: null,
         conflict: null,
         explorer: null,
+        hoverPreview: null,
         inline: null,
         navigation: null,
         reactive: null,
@@ -73,6 +75,7 @@ export function activate(context) {
     );
     controllers.reactive = createReactiveSyncController(runtime, controllers);
     controllers.conflict = createConflictController(runtime, controllers);
+    controllers.hoverPreview = createHoverPreviewController(runtime, controllers);
 
     const contextMenuActions = buildContextMenuActions(runtime, controllers);
     runtime.contextMenuActions = contextMenuActions;

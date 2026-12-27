@@ -135,6 +135,7 @@ function buildDocumentProvenanceBar(documentObject, entity, nom) {
     link.className = templateSummary !== null ? "nom-link" : "nom-link nom-link-broken";
     link.setAttribute("role", "link");
     link.tabIndex = 0;
+    link.dataset.linkTargetId = templateId;
     link.textContent = templateSummary ? templateSummary.titlePlain || templateId : templateId;
     link.title = templateId;
     bindRoleLinkActivation(

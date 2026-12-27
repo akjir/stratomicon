@@ -419,6 +419,10 @@ function buildAddressLinkChip(documentObject, parsed, nomContext) {
     chip.className = resolved !== null ? "nom-link" : "nom-link nom-link-broken";
     chip.setAttribute("role", "link");
     chip.tabIndex = 0;
+    chip.dataset.linkTargetId = parsed.entityId;
+    if (parsed.blockPath) {
+        chip.dataset.linkBlockId = parsed.blockPath;
+    }
     const labelBase = resolved ? resolved.titlePlain || resolved.id : `${parsed.entityId} (missing)`;
     chip.textContent = parsed.blockPath ? `${labelBase} :${parsed.blockPath}` : labelBase;
     chip.title = parsed.blockPath ? `${parsed.entityId}:${parsed.blockPath}` : parsed.entityId;

@@ -76,6 +76,7 @@ export async function deleteEntityById(runtime, controllers, targetId, options =
     }
     try {
         await transport.deleteEntity(targetId);
+        controllers.hoverPreview?.invalidateEntity?.(targetId, { closeIfShowing: true });
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return;
         }
@@ -194,6 +195,7 @@ export function handleNavigateLink(
     paneId,
     inNewWindow = false
 ) {
+    controllers.hoverPreview?.close?.();
     if (!runtime.state.entityLookup.has(targetId)) {
         controllers.save.setNotice(`Unresolved interlink target: ${targetId}.`, "error");
         return;

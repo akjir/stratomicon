@@ -670,6 +670,7 @@ tests_for_core_plugin() {
                 tests/frontend/document_state_machine.test.mjs \
                 tests/frontend/editor_model.test.mjs \
                 tests/frontend/file_tree_drag.test.mjs \
+                tests/frontend/hover_preview.test.mjs \
                 tests/frontend/incremental_catalog.test.mjs \
                 tests/frontend/pagination_lazy_ui.test.mjs \
                 tests/frontend/raw_editor.test.mjs \

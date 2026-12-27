@@ -1627,6 +1627,7 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
         ".search-match-highlight",
         ".outline-item-heading[data-heading-level=\"2\"]",
         ".unsaved-raw-dialog",
+        ".hover-preview-card",
     ]) {
         assert.ok(
             appDocsStyles.includes(requiredSelector),

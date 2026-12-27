@@ -213,6 +213,7 @@ export async function refreshHistoryConfig(runtime) {
  * @param {EntityDetail} savedDetail Saved canonical entity detail.
  */
 export function syncSiblingPaneAfterEntitySave(runtime, controllers, sourcePane, savedDetail) {
+    controllers.hoverPreview?.invalidateEntity?.(savedDetail.file.entity.id);
     for (const siblingPane of runtime.getVisiblePanes()) {
         if (siblingPane === sourcePane) {
             continue;

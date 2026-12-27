@@ -656,9 +656,21 @@
 
 /**
  * @typedef {{
+ *   bindGlobalListeners: (disposers: Array<() => void>) => void,
+ *   clearCache: () => void,
+ *   close: () => void,
+ *   dispose: () => void,
+ *   invalidateEntity: (entityId: string, options?: { closeIfShowing?: boolean }) => void,
+ *   isOpen: () => boolean,
+ * }} AppBaseHoverPreviewController
+ */
+
+/**
+ * @typedef {{
  *   bookmarksTags?: AppBaseBookmarksTagsController | null,
  *   conflict: AppBaseConflictController | null,
  *   explorer: AppBaseExplorerController | null,
+ *   hoverPreview?: AppBaseHoverPreviewController | null,
  *   inline: AppBaseInlineController | null,
  *   navigation: AppBaseNavigationController | null,
  *   reactive: AppBaseReactiveController | null,
