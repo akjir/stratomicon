@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.12.0");
+    assert_eq!(app_docs.version, "0.13.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -2170,6 +2170,38 @@ fn assert_app_docs_default_handlers(registry: &PluginRegistry) {
             .resolve_block_handler("template", "code")
             .map(|handler| handler.tag_name),
         Some("stratomicon-code-block".to_owned())
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("document", "list")
+            .map(|handler| (handler.plugin_id, handler.tag_name, handler.explicit_match)),
+        Some((
+            "app-docs".to_owned(),
+            "stratomicon-list-block".to_owned(),
+            true,
+        ))
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("template", "list")
+            .map(|handler| handler.tag_name),
+        Some("stratomicon-list-block".to_owned())
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("document", "divider")
+            .map(|handler| (handler.plugin_id, handler.tag_name, handler.explicit_match)),
+        Some((
+            "app-docs".to_owned(),
+            "stratomicon-divider-block".to_owned(),
+            true,
+        ))
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("template", "divider")
+            .map(|handler| handler.tag_name),
+        Some("stratomicon-divider-block".to_owned())
     );
 }
 

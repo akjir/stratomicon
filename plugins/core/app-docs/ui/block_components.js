@@ -3,13 +3,16 @@
 
 /**
  * First-party `STRAT-PLUGIN 0.4.0` Web Component registry for `app-docs`: `document`, `template`,
- * and the six core default building blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`).
+ * and the eight core default building blocks (`text`, `heading`, `properties`, `checklist`,
+ * `callout`, `code`, `list`, `divider`).
  */
 
 import { disposeCodeBlockHost, renderCodeBlockView } from "./code_block_component.js";
 import { renderDocumentEntityView, renderTemplateEntityView } from "./entity_components.js";
+import { renderListBlockView } from "./list_block_component.js";
 import {
     renderCalloutBlockView,
+    renderDividerBlockView,
     renderHeadingBlockView,
     renderTextBlockView,
 } from "./prose_block_components.js";
@@ -20,7 +23,7 @@ import {
 } from "./structured_block_components.js";
 
 /**
- * Registers all eight `app-docs` `STRAT-PLUGIN 0.4.0` `.nom` Web Components in `globalObject.customElements`.
+ * Registers all ten `app-docs` `STRAT-PLUGIN 0.4.0` `.nom` Web Components in `globalObject.customElements`.
  * @param {StratomiconGlobalObject} [globalObject] Host window or test global scope.
  */
 export function registerCoreNomComponents(globalObject = globalThis) {
@@ -39,6 +42,8 @@ export function registerCoreNomComponents(globalObject = globalThis) {
         ["stratomicon-checklist-block", renderChecklistBlockView, disposeChecklistBlockHost],
         ["stratomicon-callout-block", renderCalloutBlockView],
         ["stratomicon-code-block", renderCodeBlockView, disposeCodeBlockHost],
+        ["stratomicon-list-block", renderListBlockView],
+        ["stratomicon-divider-block", renderDividerBlockView],
     ];
     for (const [tagName, renderer, onDispose] of definitions) {
         if (typeof registry.get === "function" && registry.get(tagName)) {

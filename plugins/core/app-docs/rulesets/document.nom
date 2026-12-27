@@ -1,6 +1,6 @@
 NOM 1.0.0
 
-ruleset 4dOcRmRs01 2026-12-09T00:00:00Z {
+ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
     ruleset_spec 0.5.0
     version 0.1.0
     namespace core
@@ -263,5 +263,47 @@ ruleset 4dOcRmRs01 2026-12-09T00:00:00Z {
                 default ""
             }
         }
+    }
+
+    block_rule blk-list 2026-12-27T00:00:00Z {
+        directive list
+        applies_to document template
+        description "Unordered or ordered list block with nested items."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 272
+        field style {
+            name style
+            cardinality 1 1
+            description "List marker style (unordered or ordered)."
+            arg 1 {
+                type enum
+                values unordered ordered
+                default unordered
+            }
+        }
+        field item {
+            name item
+            cardinality 0 256
+            description "Single list item pairing nesting depth (0 to 6) with inline-formatted text."
+            arg 1 {
+                type int
+                range 0 6
+                default 0
+            }
+            arg 2 {
+                type string
+                default ""
+            }
+        }
+    }
+
+    block_rule blk-divider 2026-12-27T00:00:00Z {
+        directive divider
+        applies_to document template
+        description "Horizontal visual section divider."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
     }
 }

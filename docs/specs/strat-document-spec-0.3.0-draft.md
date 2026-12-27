@@ -5,15 +5,15 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directives:** `document`, `template`
 
-This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to keep mandatory `namespace core` `STRAT-DOC` strictly scoped to `document`, `template`, and the six mandatory `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`). Domain-specific optional blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and future optional blocks (such as `table`) are owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
+This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to expand the mandatory `namespace core` `STRAT-DOC` building block set to eight `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`) while keeping optional domain blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and future optional blocks (such as `table`) owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
 
 `STRAT-DOC` continues to be delivered declaratively via `plugins/core/app-docs/rulesets/document.nom` and vanilla Web Component UI handlers (`entity_handler` and `block_handler`). `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type.
 
 ## 1. Delta from `STRAT-DOC 0.2.0` (`STRAT-DOC-012`)
 
-All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT-DOC-001` through `STRAT-DOC-011`, `document` and `template` entity schemas, the six mandatory `app-docs` core blocks `text`/`heading`/`properties`/`checklist`/`callout`/`code`, `STRAT-DOC-007` minimal inline formatting, `STRAT-DOC-008` template instantiation, `STRAT-DOC-009` sync authoring, `STRAT-DOC-010` SQLite index parity, and `STRAT-DOC-011` layered validation) remain unchanged with the following architectural changes:
+All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT-DOC-001` through `STRAT-DOC-011`, `document` and `template` entity schemas, the six prior `app-docs` core blocks `text`/`heading`/`properties`/`checklist`/`callout`/`code`, `STRAT-DOC-007` minimal inline formatting, `STRAT-DOC-008` template instantiation, `STRAT-DOC-009` sync authoring, `STRAT-DOC-010` SQLite index parity, and `STRAT-DOC-011` layered validation) remain unchanged with the following architectural changes:
 
-1. **Mandatory Core Block Set (`STRAT-DOC-005`):** Only the six `app-docs` blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`) are registered under `namespace core` by mandatory Core (`required true`). Section 3.7 (`image` block under `namespace core`) of `STRAT-DOC 0.2.0` is superseded by Optional Core plugin ownership below.
+1. **Mandatory Core Block Set (`STRAT-DOC-005`):** Eight `app-docs` blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`) are registered under `namespace core` by mandatory Core (`required true`). Section 3.7 (`image` block under `namespace core`) of `STRAT-DOC 0.2.0` is superseded by Optional Core plugin ownership below. Mandatory Core `app-docs` registers ten vanilla Web Component handlers under `STRAT-PLUGIN 0.4.0`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-checklist-block`, `stratomicon-callout-block`, `stratomicon-code-block`, `stratomicon-list-block`, and `stratomicon-divider-block` (`block_handler`).
 2. **Optional Core Block Plugin Parity (Blueprint for `app-images`, `table`, and Future Blocks):**
    - Optional Core plugins (`origin core`, `required false`) that contribute `.nom` blocks MUST follow the exact same rules as External plugins (`STRAT-PLUGIN 0.5.0-draft`, ADR-0001): their rulesets compile with `(RulesetOrigin::External, plugin_id)`, declare `namespace <plugin_id>`, and prefix all block directives as `<plugin_id>::<noun>`.
    - `app-images` (`origin core`, `required false`) ships `plugins/core/app-images/rulesets/image.nom` (`namespace app-images`, `directive app-images::image`, `applies_to *`, fields `src`, `alt`, `caption`, `align`, `width`, `backdrop`) and registers `block_handler bh-image` -> `<stratomicon-image-block>` (`nom.onRegisterCardChrome("framed")`, existing vault image picker only, resting `Open` via `shell.openVaultFile`).
@@ -22,13 +22,68 @@ All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT
    - When an optional Core or External block plugin (such as `app-images`) is disabled, its ruleset and `block_handler` are excluded from active compilation and the Add block bar.
    - Existing `.nom` blocks using that directive (such as `app-images::image`) remain Layer-1-valid, indexed, and synced (`NOM-EXT-001`), and MUST be **strictly non-processable in visual Display mode**: the workspace displays a read-only notice card (`"Plugin disabled"` / `"Dependency missing"` with `"Open plugin settings"` and read-only field summary), refuses click-to-edit and programmatic `startInlineEdit`, and omits `"Edit block"` from the block context menu. Users may still inspect or edit the block losslessly in Raw `.nom` mode.
 
-## 2. Backward Compatibility and Migration Notes (`0.2.0` to `0.3.0`)
+## 2. Additional Mandatory Core Building Blocks (`STRAT-DOC-005`)
+
+Both new core default blocks are Top-Level Blocks (`depth == 2` body, `<directive> <block_id> <modified_utc> { ... }`) registered under `namespace core` in `plugins/core/app-docs/rulesets/document.nom` with `applies_to document template`, `sub_blocks closed`, and `unknown_fields preserve`.
+
+### 2.1 `list` Block
+
+Ordered or unordered list block supporting up to seven visual nesting levels (`depth 0..=6`) without consuming additional `document`/`template` `max_blocks` slots (`sub_blocks closed`, `unknown_fields preserve`, `max_stmts 272`):
+
+| Field Name | Cardinality | Argument Form | Normative Rule |
+| :--- | :--- | :--- | :--- |
+| `style` | `1..=1` (Required) | 1 `BareWord` (`enum`: `unordered` \| `ordered`, default `unordered`) | Marker style applied to the list tree (`<ul>` bullets or `<ol>` hierarchical numbering). |
+| `item` | `0..=256` (Repeatable) | 2 args: `arg 1` `BareWord` (`int`, `range 0 6`, default `0`), `arg 2` `QuotedString` (`string`, default `""`) | `item <depth> "<text>"` records one list item at nesting depth `0` (top level) through `6` (maximum nested depth). Item text supports `STRAT-DOC-007` inline formatting and canonical interlinks (bounded by `NOM-VAL-002` `MAX_TOKEN_BYTES`). |
+
+**Normative Authoring and Rendering Rules:**
+
+1. **Deterministic Skipped-Depth Display Clamping:** When rendering a `list` block authored in Raw `.nom` or via MCP whose item depth jumps by more than `1` relative to the preceding item (or starts above `0`), UI renderers MUST clamp the displayed nesting depth to `min(6, prev_effective_depth + 1)` (with `prev_effective_depth = -1` before item `0`) to emit valid nested `<ul>`/`<ol>` DOM trees, without mutating the stored `.nom` AST unless the user edits the block.
+2. **Tree Preservation and Editing:** Indenting (`Tab`) and outdenting (`Shift+Tab`) in the inline editor MUST keep contiguous deeper descendants attached to the shifted item within `0..=6`, MUST ignore IME composition keystrokes, MUST enforce the `256`-item ceiling, and MUST preserve all unrecognized extra fields and sub-blocks losslessly (`NOM-EXT-001`).
+3. **Resting Presentation:** Resting `list` blocks SHOULD use the Borderless Prose archetype (matching `text` and `checklist`) with identical Display and Edit coordinates (zero layout shift), cycling unordered markers (`disc`, `circle`, `square`) and ordered markers (`decimal`, `lower-alpha`, `lower-roman`) with `tabular-nums`.
+
+### 2.2 `divider` Block
+
+Horizontal visual section divider (`sub_blocks closed`, `unknown_fields preserve`, `max_stmts 16`):
+
+- Declares zero required or named fields. Canonical serialization (`NOM-SER-002`) emits an empty Top-Level Block with zero body statements (`divider <block_id> <modified_utc> {` followed on the next line by a matching indented `}`).
+- Authoring UIs MUST render a semantic horizontal rule (`<hr>`) in resting Display and Edit modes using identical borderless vertical/horizontal metrics (zero layout shift), MUST preserve unrecognized extra fields losslessly (`NOM-EXT-001`), and SHOULD persist newly added zero-field closed blocks immediately without opening an empty inline text editor while still allowing click/keyboard selection in Edit mode to access block actions (`Up`, `Down`, `Duplicate`, `Remove`, `:blockId` copy link).
+
+## 3. Backward Compatibility and Migration Notes (`0.2.0` to `0.3.0`)
 
 - `doc_spec 0.1.0` and `template_spec 0.1.0` entity headers remain unchanged.
+- `list` and `divider` are strictly additive mandatory Core blocks under `namespace core`; all existing `STRAT-DOC 0.1.0` and `0.2.0` documents remain 100% conformant with zero migration required.
 - Existing `.nom` files authored under `STRAT-DOC 0.2.0` containing unprefixed `image <block_id> <utc> { ... }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`). They render as unrecognized read-only blocks in visual Display mode until updated to `app-images::image` in Raw `.nom` mode.
 - New image blocks inserted by `app-docs` (when `app-images` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-images::image` blocks.
 
-## Appendix A: Optional Core `app-images::image` Ruleset Example *(Informative)*
+## Appendix A: Canonical `list` and `divider` Examples *(Informative)*
+
+```text
+NOM 1.0.0
+
+document 4wElC0mE1a 2026-12-27T12:00:00Z {
+    doc_spec 0.1.0
+
+    list b7lSt1 2026-12-27T12:00:00Z {
+        style unordered
+        item 0 "Review [[5cOrEdEs1g|Core architecture]]"
+        item 1 "Check **Layer 1** `NOM Base` bounds"
+        item 2 "Verify `SQLite` rebuild parity"
+        item 0 "Test ordered and nested rendering"
+    }
+
+    divider b8dIv1 2026-12-27T12:00:00Z {
+    }
+
+    list b9lSt2 2026-12-27T12:00:00Z {
+        style ordered
+        item 0 "Draft specification"
+        item 1 "Run ruleset and UI tests"
+        item 0 "Review diff"
+    }
+}
+```
+
+## Appendix B: Optional Core `app-images::image` Ruleset Example *(Informative)*
 
 ```text
 NOM 1.0.0

@@ -4,7 +4,7 @@
 /**
  * Unit and component tests for `nom_ast_helpers.js` (`STRAT-DOC-008` template instantiation,
  * Base62 ID allocation, schema scaffolding), `schema_form_view.js` (ruleset-only external plugin
- * entities and `NOM-EXT-001` preservation), and `block_components.js` (all 8 core Web Components).
+ * entities and `NOM-EXT-001` preservation), and `block_components.js` (all 10 core Web Components).
  */
 
 import assert from "node:assert/strict";
@@ -17,6 +17,7 @@ import { resolveContextMenuItems } from "../../plugins/core/app-docs/ui/context_
 import { mountDisplayBlockCard } from "../../plugins/core/app-docs/ui/display_block_frame.js";
 import { validateDraftNomFile } from "../../plugins/core/app-docs/ui/editor_model.js";
 import { startInlineEdit } from "../../plugins/core/app-docs/ui/inline_edit_session.js";
+import { formatListBlockDisplayText } from "../../plugins/core/app-docs/ui/list_block_component.js";
 import {
     allocateBase62BlockId,
     defaultArgTokenForSlot,
@@ -503,7 +504,7 @@ test("schema_form_view renders and edits external ruleset-only entities, typed f
     );
 });
 
-test("block_components registers all 8 STRAT-PLUGIN 0.3.0 core Web Components with NOM-EXT-001 and template instantiation", () => {
+test("block_components registers all 10 STRAT-PLUGIN 0.4.0 core Web Components with NOM-EXT-001 and template instantiation", () => {
     const documentObject = createMockDocument();
     const globalObject = {
         HTMLElement: MockElement,
@@ -520,6 +521,8 @@ test("block_components registers all 8 STRAT-PLUGIN 0.3.0 core Web Components wi
         "stratomicon-checklist-block",
         "stratomicon-callout-block",
         "stratomicon-code-block",
+        "stratomicon-list-block",
+        "stratomicon-divider-block",
     ];
     for (const tagName of expectedTags) {
         assert.ok(
@@ -2112,5 +2115,581 @@ test("disabled optional Core app-images::image blocks stay non-editable in visua
         menuItems.some((item) => item.label === "Remove block"),
         true,
         "context menu must keep structural Remove block action on unsupported blocks"
+    );
+});
+
+test("<stratomicon-list-block> renders nested unordered/ordered trees, clamps skipped depths, edits with Tab/Shift+Tab/Shift+Enter/Backspace, and preserves NOM-EXT-001", () => {
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    registerCoreNomComponents(globalObject);
+
+    const listBlock = makeBlock("list", "lSt1", [
+        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Top **bold** [[4wElC0mE1a]]" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "quoted", value: "Child <script>alert(1)</script>" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "4" },
+                { kind: "quoted", value: "Skipped depth item" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Second root" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [{ kind: "quoted", value: "keep-ext" }],
+            kind: "field",
+            name: "x_custom",
+        },
+    ]);
+
+    const listEl = documentObject.createElement("stratomicon-list-block");
+    let navigatedTarget = null;
+    let startedFocusHint = null;
+    listEl.setPluginContext({
+        nom: {
+            block: listBlock,
+            entityLookup: new Map([[WELCOME_ENTITY_ID, { id: WELCOME_ENTITY_ID, titlePlain: "Welcome" }]]),
+            globalObject,
+            isEditing: false,
+            onNavigateEntity(targetId) {
+                navigatedTarget = targetId;
+            },
+            onStartEdit(hint) {
+                startedFocusHint = hint;
+            },
+            readOnly: false,
+        },
+    });
+
+    const rootUl = listEl.querySelector("ul.list-block-tree");
+    assert.ok(rootUl, "unordered list must render root <ul>");
+    assert.equal(listEl.querySelector("ol"), null, "unordered list must not render <ol>");
+    assert.equal(listEl.querySelector("script"), null, "list items must never inject raw HTML");
+    assert.ok(listEl.textContent.includes("Welcome"), "list item must resolve inline interlink title");
+    assert.ok(listEl.querySelector("strong"), "list item must render inline bold formatting");
+
+    const nestedUls = listEl.querySelectorAll("ul.list-block-nested");
+    assert.equal(nestedUls.length, 2, "nested depth 1 and clamped depth 2 must produce 2 nested <ul> elements");
+    assert.equal(
+        listBlock.children[3].arguments[0].value,
+        "4",
+        "clamping skipped depth for display must not mutate stored AST depth"
+    );
+
+    const linkEl = listEl.querySelector(".nom-link");
+    assert.ok(linkEl, "interlink inside list item must render clickable .nom-link");
+    linkEl.dispatchEvent({ stopPropagation() {}, type: "click" });
+    assert.equal(navigatedTarget, WELCOME_ENTITY_ID);
+
+    const itemTexts = listEl.querySelectorAll(".list-block-item-text");
+    assert.equal(itemTexts.length, 4);
+    itemTexts[2].dispatchEvent({ stopPropagation() {}, type: "click" });
+    assert.deepEqual(startedFocusHint, { entryIndex: 2, field: "text" });
+
+    // Ordered style renders nested <ol> elements.
+    listBlock.children[0].arguments[0].value = "ordered";
+    listEl.updateNomContext({
+        block: listBlock,
+        entityLookup: new Map(),
+        globalObject,
+        isEditing: false,
+        readOnly: true,
+    });
+    assert.ok(listEl.querySelector("ol.list-block-tree"), "ordered list must render root <ol>");
+    assert.equal(listEl.querySelectorAll("ol.list-block-nested").length, 2);
+
+    // Inline editor: style switch, Tab/Shift+Tab subtree indentation, Shift+Enter sibling add,
+    // Backspace outdent/remove, IME guard, formatting toolbar, and NOM-EXT-001 preservation.
+    const editableBlock = makeBlock("list", "lSt2", [
+        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Parent" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Child" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "quoted", value: "Grandchild" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [{ kind: "quoted", value: "preserve-me" }],
+            kind: "field",
+            name: "x_extra",
+        },
+    ]);
+    let dirtyCount = 0;
+    const rerenderHints = [];
+    let formatHandler = null;
+    let formattedTarget = null;
+    let focusTarget = null;
+    const mountEditor = (focusHint = null) => {
+        listEl.setPluginContext({
+            nom: {
+                block: editableBlock,
+                focusHint,
+                globalObject,
+                isEditing: true,
+                onApplyFormat(input, kind) {
+                    formattedTarget = { input, kind };
+                },
+                onDirtyChange() {
+                    dirtyCount += 1;
+                },
+                onRegisterFocusTarget(target) {
+                    focusTarget = target;
+                },
+                onRegisterFormatHandler(handler) {
+                    formatHandler = handler;
+                },
+                onRerender(hint) {
+                    rerenderHints.push(hint);
+                },
+                readOnly: false,
+            },
+        });
+    };
+
+    mountEditor({ entryIndex: 1, field: "text" });
+    const styleSelect = listEl.querySelector("select.list-style-select");
+    assert.ok(styleSelect, "list editor must render style selector");
+    styleSelect.value = "ordered";
+    styleSelect.dispatchEvent({ type: "change" });
+    assert.equal(getBlockFieldString(editableBlock, "style", ""), "ordered");
+
+    const inputs = listEl.querySelectorAll("input.text-input");
+    assert.equal(inputs.length, 3);
+    assert.equal(focusTarget, inputs[1], "focusHint.entryIndex must focus target list item input");
+
+    // IME composition Tab must be ignored.
+    inputs[1].dispatchEvent({
+        isComposing: true,
+        key: "Tab",
+        preventDefault() {},
+        type: "keydown",
+    });
+    assert.equal(editableBlock.children[2].arguments[0].value, "0");
+
+    // Tab indents item 1 and its subtree (item 2 moves 1 -> 2).
+    let tabPrevented = false;
+    inputs[1].dispatchEvent({
+        isComposing: false,
+        key: "Tab",
+        preventDefault() {
+            tabPrevented = true;
+        },
+        shiftKey: false,
+        type: "keydown",
+    });
+    assert.equal(tabPrevented, true);
+    assert.equal(editableBlock.children[2].arguments[0].value, "1");
+    assert.equal(editableBlock.children[3].arguments[0].value, "2");
+
+    // Re-mount and Shift+Tab outdents item 1 and its subtree back (1 -> 0, 2 -> 1).
+    mountEditor({ entryIndex: 1, field: "text" });
+    const inputsAfterIndent = listEl.querySelectorAll("input.text-input");
+    inputsAfterIndent[1].dispatchEvent({
+        isComposing: false,
+        key: "Tab",
+        preventDefault() {},
+        shiftKey: true,
+        type: "keydown",
+    });
+    assert.equal(editableBlock.children[2].arguments[0].value, "0");
+    assert.equal(editableBlock.children[3].arguments[0].value, "1");
+
+    // Shift+Enter inserts a sibling item at the same depth right after item 2 (depth 1).
+    mountEditor({ entryIndex: 2, field: "text" });
+    const inputsBeforeInsert = listEl.querySelectorAll("input.text-input");
+    inputsBeforeInsert[2].dispatchEvent({
+        isComposing: false,
+        key: "Enter",
+        preventDefault() {},
+        shiftKey: true,
+        type: "keydown",
+    });
+    assert.equal(editableBlock.children.filter((m) => m.name === "item").length, 4);
+    assert.equal(editableBlock.children[4].arguments[0].value, "1");
+    assert.equal(editableBlock.children[4].arguments[1].value, "");
+
+    // Backspace on empty nested item outdents it from depth 1 -> 0 instead of deleting immediately.
+    mountEditor({ entryIndex: 3, field: "text" });
+    const inputsForBackspace = listEl.querySelectorAll("input.text-input");
+    inputsForBackspace[3].selectionStart = 0;
+    inputsForBackspace[3].selectionEnd = 0;
+    inputsForBackspace[3].dispatchEvent({
+        isComposing: false,
+        key: "Backspace",
+        preventDefault() {},
+        type: "keydown",
+    });
+    assert.equal(editableBlock.children[4].arguments[0].value, "0");
+
+    // Backspace again at depth 0 removes the empty item.
+    mountEditor({ entryIndex: 3, field: "text" });
+    const inputsForDelete = listEl.querySelectorAll("input.text-input");
+    inputsForDelete[3].selectionStart = 0;
+    inputsForDelete[3].selectionEnd = 0;
+    inputsForDelete[3].dispatchEvent({
+        isComposing: false,
+        key: "Backspace",
+        preventDefault() {},
+        type: "keydown",
+    });
+    assert.equal(editableBlock.children.filter((m) => m.name === "item").length, 3);
+
+    // Formatting toolbar applies to focused input and unknown fields survive losslessly.
+    mountEditor({ entryIndex: 0, field: "text" });
+    assert.equal(typeof formatHandler, "function");
+    formatHandler("bold");
+    assert.equal(formattedTarget?.kind, "bold");
+    assert.equal(
+        getBlockFieldString(editableBlock, "x_extra", ""),
+        "preserve-me",
+        "list editor must preserve unrecognized fields losslessly (NOM-EXT-001)"
+    );
+    assert.ok(dirtyCount > 0);
+    assert.ok(rerenderHints.length > 0);
+
+    // Style switch requests style focus, and removing the last item focuses the Add item button.
+    assert.deepEqual(rerenderHints[0], { field: "style" });
+    mountEditor({ field: "style" });
+    assert.equal(
+        focusTarget,
+        listEl.querySelector("select.list-style-select"),
+        "focusHint.field === 'style' must retain focus on list style selector"
+    );
+
+    const singleItemBlock = makeBlock("list", "lStEmpty", [
+        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Only item" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+    ]);
+    let emptyFocusTarget = null;
+    listEl.setPluginContext({
+        nom: {
+            block: singleItemBlock,
+            globalObject,
+            isEditing: true,
+            onDirtyChange() {},
+            onRegisterFocusTarget(target) {
+                emptyFocusTarget = target;
+            },
+            onRerender() {},
+            readOnly: false,
+        },
+    });
+    listEl.querySelector('button[aria-label="Remove list item"]').dispatchEvent({ type: "click" });
+    assert.equal(singleItemBlock.children.filter((m) => m.name === "item").length, 0);
+    listEl.setPluginContext({
+        nom: {
+            block: singleItemBlock,
+            globalObject,
+            isEditing: true,
+            onRegisterFocusTarget(target) {
+                emptyFocusTarget = target;
+            },
+            readOnly: false,
+        },
+    });
+    assert.equal(
+        emptyFocusTarget?.textContent,
+        "Add item",
+        "empty list editor must register Add item button as focus target"
+    );
+
+    // Indenting a parent whose descendant is already at max depth 6 must be blocked to avoid flattening.
+    const maxDepthSubtreeBlock = makeBlock("list", "lStMax", [
+        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
+        {
+            arguments: [
+                { kind: "bare", value: "5" },
+                { kind: "quoted", value: "Sibling 5" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "5" },
+                { kind: "quoted", value: "Parent 5" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "6" },
+                { kind: "quoted", value: "Child 6" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+    ]);
+    listEl.setPluginContext({
+        nom: {
+            block: maxDepthSubtreeBlock,
+            globalObject,
+            isEditing: true,
+            onDirtyChange() {},
+            onRerender() {},
+            readOnly: false,
+        },
+    });
+    const indentButtons = listEl.querySelectorAll('button[aria-label="Indent list item"]');
+    assert.equal(
+        indentButtons[1].disabled,
+        true,
+        "Indent button must be disabled when any descendant in the subtree is already at depth 6"
+    );
+    let blockedTabPrevented = false;
+    listEl.querySelectorAll("input.text-input")[1].dispatchEvent({
+        isComposing: false,
+        key: "Tab",
+        preventDefault() {
+            blockedTabPrevented = true;
+        },
+        shiftKey: false,
+        type: "keydown",
+    });
+    assert.equal(blockedTabPrevented, false);
+    assert.equal(maxDepthSubtreeBlock.children[2].arguments[0].value, "5");
+    assert.equal(maxDepthSubtreeBlock.children[3].arguments[0].value, "6");
+
+    // Removing a parent item with multiple nested grandchildren promotes the whole subtree uniformly
+    // so siblings stay siblings instead of turning the second grandchild into a child of the first.
+    const removeParentBlock = makeBlock("list", "lStPromote", [
+        { arguments: [{ kind: "bare", value: "unordered" }], kind: "field", name: "style" },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Root A" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "quoted", value: "Child 1" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "2" },
+                { kind: "quoted", value: "Grandchild 1a" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "2" },
+                { kind: "quoted", value: "Grandchild 1b" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Root B" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+    ]);
+    listEl.setPluginContext({
+        nom: {
+            block: removeParentBlock,
+            globalObject,
+            isEditing: true,
+            onDirtyChange() {},
+            onRerender() {},
+            readOnly: false,
+        },
+    });
+    listEl.querySelectorAll('button[aria-label="Remove list item"]')[1].dispatchEvent({ type: "click" });
+    const remainingDepths = removeParentBlock.children
+        .filter((member) => member.name === "item")
+        .map((member) => `${member.arguments[0].value}:${member.arguments[1].value}`);
+    assert.deepEqual(
+        remainingDepths,
+        ["0:Root A", "1:Grandchild 1a", "1:Grandchild 1b", "0:Root B"],
+        "removing a parent must promote both sibling grandchildren uniformly to depth 1"
+    );
+
+    // formatListBlockDisplayText formats ordered nested trees with proper counter resets and skipped depths.
+    const orderedCopyBlock = makeBlock("list", "lStCopy", [
+        { arguments: [{ kind: "bare", value: "ordered" }], kind: "field", name: "style" },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "First **step**" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "quoted", value: "Sub A" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "4" },
+                { kind: "quoted", value: "Deep clamped" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "0" },
+                { kind: "quoted", value: "Second step" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "quoted", value: "Fresh sub 1" },
+            ],
+            kind: "field",
+            name: "item",
+        },
+    ]);
+    assert.equal(
+        formatListBlockDisplayText(orderedCopyBlock, new Map()),
+        "1. First step\n  1. Sub A\n    1. Deep clamped\n2. Second step\n  1. Fresh sub 1"
+    );
+});
+
+test("<stratomicon-divider-block> renders resting <hr>, opens edit frame in Edit mode with focus target, and preserves NOM-EXT-001", () => {
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    registerCoreNomComponents(globalObject);
+
+    const dividerBlock = makeBlock("divider", "dIv1", [
+        { arguments: [{ kind: "quoted", value: "keep-divider-ext" }], kind: "field", name: "x_meta" },
+    ]);
+    const dividerEl = documentObject.createElement("stratomicon-divider-block");
+    let startEditCalls = 0;
+    dividerEl.setPluginContext({
+        nom: {
+            block: dividerBlock,
+            globalObject,
+            isEditing: false,
+            onStartEdit() {
+                startEditCalls += 1;
+            },
+            readOnly: true,
+        },
+    });
+    assert.ok(dividerEl.querySelector("hr.divider-block-rule"), "divider must render semantic <hr>");
+    dividerEl.querySelector(".divider-block-surface")?.dispatchEvent({
+        stopPropagation() {},
+        type: "click",
+    });
+    assert.equal(startEditCalls, 0, "divider must not trigger edit in Display mode");
+
+    // Resting Edit mode triggers edit on click and Enter.
+    dividerEl.updateNomContext({
+        block: dividerBlock,
+        globalObject,
+        isEditing: false,
+        onStartEdit() {
+            startEditCalls += 1;
+        },
+        readOnly: false,
+    });
+    const surface = dividerEl.querySelector(".divider-block-surface");
+    assert.ok(surface, "resting divider must render .divider-block-surface");
+    surface.dispatchEvent({ stopPropagation() {}, type: "click" });
+    assert.equal(startEditCalls, 1, "clicking resting divider in Edit mode must open edit frame");
+
+    // Expanded edit mode registers a focus target and keeps <hr> preview + unknown fields intact.
+    let registeredFocus = null;
+    let commitCalls = 0;
+    let cancelCalls = 0;
+    dividerEl.updateNomContext({
+        block: dividerBlock,
+        globalObject,
+        isEditing: true,
+        onCancelInline() {
+            cancelCalls += 1;
+        },
+        onCommitInline() {
+            commitCalls += 1;
+        },
+        onRegisterFocusTarget(target) {
+            registeredFocus = target;
+        },
+        readOnly: false,
+    });
+    assert.ok(dividerEl.querySelector("hr.divider-block-rule"), "edit view must show <hr> preview");
+    assert.ok(registeredFocus, "divider edit view must register a focus target for keyboard/blur close");
+    registeredFocus.dispatchEvent({ key: "Enter", preventDefault() {}, type: "keydown" });
+    registeredFocus.dispatchEvent({ key: "Escape", preventDefault() {}, type: "keydown" });
+    assert.equal(commitCalls, 1);
+    assert.equal(cancelCalls, 1);
+    assert.equal(
+        getBlockFieldString(dividerBlock, "x_meta", ""),
+        "keep-divider-ext",
+        "divider must preserve unrecognized fields losslessly (NOM-EXT-001)"
     );
 });

@@ -24,7 +24,9 @@ export const BLOCK_TYPE_LABELS = new Map([
     ["callout", "Callout"],
     ["checklist", "Checklist"],
     ["code", "Code"],
+    ["divider", "Divider"],
     ["heading", "Heading"],
+    ["list", "List"],
     ["properties", "Properties"],
     ["text", "Text"],
 ]);
@@ -156,6 +158,13 @@ export function formatBlockTypeLabel(block, blockRule = null) {
             return `Heading (H${level})`;
         }
         return "Heading";
+    }
+    if (block.directive === "list") {
+        const style = getBlockFieldString(block, "style", "unordered").trim();
+        if (style === "ordered" || style === "unordered") {
+            return `List (${style})`;
+        }
+        return "List";
     }
     return (
         BLOCK_TYPE_LABELS.get(block.directive) ??

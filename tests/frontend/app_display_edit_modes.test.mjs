@@ -9,6 +9,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { handleDisplayAddBlock } from "../../plugins/core/app-docs/ui/block_mutation_actions.js";
+import { buildReadOnlyBlockMenuItems } from "../../plugins/core/app-docs/ui/context_menu_editor.js";
 import {
     getBlockFieldString,
     getBlockFieldsByName,
@@ -16,6 +18,7 @@ import {
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
+    createDefaultActiveSchema,
     createFakeTransport,
     mountApp,
 } from "./helpers/app_base_harness.mjs";
@@ -982,4 +985,192 @@ test("setEditMode and setRawMode abort cleanly if vaultGeneration changes or pan
     );
     assert.equal(renderCalls, 0);
     assert.equal(markDirtyCalls, 0);
+});
+
+test("Edit mode immediately persists added divider block, opens list block on starter item, and formats Display copy text cleanly", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const { copied, globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport });
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const initialSaves = transport.calls.saveEntity.length;
+        const addDividerButton = documentObject
+            .getElementById("display-add-block-bar")
+            .querySelectorAll("button")
+            .find((button) => button.getAttribute("data-display-add-block") === "divider");
+        assert.ok(addDividerButton, "Add block bar must expose Divider button");
+        addDividerButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            transport.calls.saveEntity.length,
+            initialSaves + 1,
+            "adding zero-field divider block must persist immediately without opening an empty inline editor"
+        );
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing"),
+            null,
+            "adding divider must not leave an open empty inline editor"
+        );
+        const dividerCard = displayBlocks.querySelector('.block-card[data-block-directive="divider"]');
+        assert.ok(dividerCard, "persisted divider card must render");
+        assert.ok(dividerCard.querySelector("hr.divider-block-rule"), "divider card must render <hr>");
+
+        // Adding a list block opens inline edit with starter item input ready.
+        const addListButton = documentObject
+            .getElementById("display-add-block-bar")
+            .querySelectorAll("button")
+            .find((button) => button.getAttribute("data-display-add-block") === "list");
+        assert.ok(addListButton, "Add block bar must expose List button");
+        addListButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const editingListCard = displayBlocks.querySelector(
+            '.block-card-editing[data-block-directive="list"]'
+        );
+        assert.ok(editingListCard, "adding list block must open inline editor");
+        const firstListInput = editingListCard.querySelector("input.text-input");
+        assert.ok(firstListInput, "new list block editor must expose starter item input");
+        firstListInput.value = `Parent [[${CORE_DESIGN_ENTITY_ID}]]`;
+        firstListInput.dispatchEvent({ type: "input" });
+        const doneButton = editingListCard
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Done");
+        doneButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Display context menu formats list display text and omits Copy text for divider.
+        const savedEntity = transport.calls.saveEntity.at(-1).entity;
+        const savedDivider = savedEntity.blocks.find((block) => block.directive === "divider");
+        const savedList = savedEntity.blocks.find((block) => block.directive === "list");
+        savedList.children.push({
+            arguments: [
+                { kind: "bare", value: "1" },
+                { kind: "quoted", value: "Nested child" },
+            ],
+            kind: "field",
+            name: "item",
+        });
+
+        const menuContext = {
+            actions: {
+                copyText(text) {
+                    copied.push(text);
+                },
+                navigateLink() {},
+                setEditMode() {},
+                setRawMode() {},
+            },
+            pane: {
+                activeDetail: { file: { deleted: [], entity: savedEntity, nomVersion: "1.0.0" } },
+                activeInvalidNom: null,
+                draftFile: null,
+                editMode: false,
+                rawMode: false,
+            },
+            paneId: "win-1",
+            state: {
+                entityLookup: new Map([
+                    [CORE_DESIGN_ENTITY_ID, { id: CORE_DESIGN_ENTITY_ID, titlePlain: "Core architecture" }],
+                ]),
+            },
+        };
+        const dividerMenu = buildReadOnlyBlockMenuItems(savedDivider.id, null, menuContext);
+        assert.equal(
+            dividerMenu.some((item) => item.label === "Copy text"),
+            false,
+            "divider Display context menu must omit Copy text"
+        );
+
+        const listMenu = buildReadOnlyBlockMenuItems(savedList.id, null, menuContext);
+        const copyListAction = listMenu.find((item) => item.label === "Copy text");
+        assert.ok(copyListAction, "list Display context menu must expose Copy text");
+        copyListAction.onSelect();
+        assert.equal(copied.at(-1), "- Parent Core architecture\n  - Nested child");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("handleDisplayAddBlock guards post-await scrollToBlock when saving a zero-field divider fails or pane becomes stale", async () => {
+    const activeSchema = createDefaultActiveSchema();
+    const makeHarness = (onSave) => {
+        const scrolled = [];
+        const pane = {
+            activeDetail: {
+                file: {
+                    deleted: [],
+                    entity: {
+                        blocks: [],
+                        directive: "document",
+                        fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                        id: WELCOME_ENTITY_ID,
+                    },
+                    nomVersion: "1.0.0",
+                },
+            },
+            draftFile: null,
+            editMode: true,
+            highlightedBlockId: null,
+            inlineBlurState: {
+                generation: 0,
+                pendingTask: null,
+                pendingTimerId: null,
+            },
+            inlineTarget: null,
+            paneId: "win-1",
+            rawMode: false,
+            viewId: "app-docs:document",
+        };
+        const windows = new Map([["win-1", pane]]);
+        const runtime = {
+            disposed: false,
+            getPane: (id) => windows.get(id ?? "win-1") ?? null,
+            state: {
+                activeSchema,
+                inFlightSavePromise: null,
+                vaultGeneration: 1,
+            },
+            windows,
+        };
+        const controllers = {
+            explorer: {
+                scrollToBlock(blockId, paneId) {
+                    scrolled.push({ blockId, paneId });
+                },
+            },
+            save: {
+                clearAutoSaveTimer() {},
+                saveStructuredEntity: async () => onSave(runtime, pane),
+            },
+        };
+        return { controllers, runtime, scrolled };
+    };
+
+    // 1. Failed save must not call scrollToBlock.
+    const failedCase = makeHarness(() => false);
+    await handleDisplayAddBlock(failedCase.runtime, failedCase.controllers, "divider", null, "win-1");
+    assert.deepEqual(failedCase.scrolled, []);
+
+    // 2. Vault generation changing during await must skip scrollToBlock even when save resolved true.
+    const staleCase = makeHarness((rt) => {
+        rt.state.vaultGeneration = 2;
+        return true;
+    });
+    await handleDisplayAddBlock(staleCase.runtime, staleCase.controllers, "divider", null, "win-1");
+    assert.deepEqual(staleCase.scrolled, []);
+
+    // 3. Active pane with successful save scrolls to the newly persisted divider block.
+    const okCase = makeHarness(() => true);
+    await handleDisplayAddBlock(okCase.runtime, okCase.controllers, "divider", null, "win-1");
+    assert.equal(okCase.scrolled.length, 1);
+    assert.equal(okCase.scrolled[0].paneId, "win-1");
 });

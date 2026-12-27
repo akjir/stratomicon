@@ -7,6 +7,7 @@
 
 import { computeHeadingNumbers } from "./editor_model.js";
 import { inlineToDisplayText } from "./inline.js";
+import { formatListBlockDisplayText } from "./list_block_component.js";
 import {
     findBlockRule,
     findBlockRulesForEntityNode,
@@ -455,6 +456,12 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
 function formatBlockDisplayText(block, entityLookup, headingNumber) {
     if (block.directive === "code") {
         return getBlockFieldString(block, "body", "");
+    }
+    if (block.directive === "divider") {
+        return "";
+    }
+    if (block.directive === "list") {
+        return formatListBlockDisplayText(block, entityLookup);
     }
     if (block.directive === "text") {
         return inlineToDisplayText(getBlockFieldString(block, "body", ""), entityLookup);

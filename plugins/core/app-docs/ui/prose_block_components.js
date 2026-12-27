@@ -3,7 +3,7 @@
 
 /**
  * First-party `STRAT-PLUGIN 0.4.0` prose building block Web Component renderers
- * (`text`, `heading`, and `callout`).
+ * (`text`, `heading`, `callout`, and `divider`).
  */
 
 import {
@@ -59,6 +59,26 @@ export function renderCalloutBlockView(host, pluginContext) {
         return;
     }
     host.replaceChildren(buildCalloutBlockResting(documentObject, block, nom));
+}
+
+/**
+ * Renders the `<stratomicon-divider-block>` resting horizontal rule or compact edit action surface.
+ * @param {HTMLElement} host Custom element host node.
+ * @param {NomPluginContext} pluginContext Frozen plugin + `.nom` context.
+ */
+export function renderDividerBlockView(host, pluginContext) {
+    const documentObject = host.ownerDocument;
+    const nom = pluginContext.nom;
+    const block = nom.block;
+    if (!block) {
+        host.replaceChildren();
+        return;
+    }
+    if (nom.isEditing && !nom.readOnly) {
+        host.replaceChildren(buildDividerBlockEditor(documentObject, nom));
+        return;
+    }
+    host.replaceChildren(buildDividerBlockResting(documentObject, nom));
 }
 
 /**
@@ -252,6 +272,67 @@ function buildCalloutBlockResting(documentObject, block, nom) {
         );
     }
     return box;
+}
+
+/**
+ * Builds the compact focusable edit preview for a `divider` block so keyboard `Enter`/`Escape`
+ * and focus-out dismissal work cleanly alongside the block header toolbar.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomHandlerViewContext} nom Block view context.
+ * @returns {HTMLDivElement}
+ */
+function buildDividerBlockEditor(documentObject, nom) {
+    const wrapper = documentObject.createElement("div");
+    wrapper.className = "divider-block-editor";
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("aria-label", "Divider block editor");
+
+    const rule = documentObject.createElement("hr");
+    rule.className = "divider-block-rule";
+    wrapper.appendChild(rule);
+
+    const caption = documentObject.createElement("span");
+    caption.className = "muted-note divider-block-caption";
+    caption.textContent = "Horizontal section divider.";
+    wrapper.appendChild(caption);
+
+    wrapper.addEventListener("keydown", (rawEvent) => {
+        const event = /** @type {KeyboardEvent} */ (rawEvent);
+        if (event.isComposing || event.keyCode === 229) {
+            return;
+        }
+        if (event.key === "Escape") {
+            event.preventDefault();
+            nom.onCancelInline?.();
+        } else if (event.key === "Enter") {
+            event.preventDefault();
+            nom.onCommitInline?.();
+        }
+    });
+    nom.onRegisterFocusTarget?.(wrapper);
+    return wrapper;
+}
+
+/**
+ * Builds the borderless resting horizontal divider surface for Display and Edit modes.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomHandlerViewContext} nom Block view context.
+ * @returns {HTMLDivElement}
+ */
+function buildDividerBlockResting(documentObject, nom) {
+    const readOnly = Boolean(nom.readOnly);
+    const surface = documentObject.createElement("div");
+    surface.className = readOnly
+        ? "divider-block-surface"
+        : "divider-block-surface divider-block-surface-editable";
+    const rule = documentObject.createElement("hr");
+    rule.className = "divider-block-rule";
+    surface.appendChild(rule);
+    if (!readOnly) {
+        surface.setAttribute("aria-label", "Divider block");
+        bindInlineEditTrigger(surface, () => nom.onStartEdit?.(null), nom.globalObject ?? null);
+    }
+    return surface;
 }
 
 /**

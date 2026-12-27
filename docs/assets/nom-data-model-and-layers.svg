@@ -84,11 +84,12 @@
 
   <text x="364" y="272" class="label-md">Level 2: Blocks (+ Sub-Blocks)</text>
   <text x="364" y="290" class="label-muted">Sibling Block ID + UTC stamp</text>
-  <text x="364" y="314" class="label-muted">STRAT-DOC 6 core blocks:</text>
+  <text x="364" y="314" class="label-muted">STRAT-DOC 8 core blocks:</text>
   <text x="364" y="330" class="mono">text, heading, properties,</text>
-  <text x="364" y="346" class="mono">checklist, callout, code</text>
-  <text x="364" y="370" class="label-muted">Fixed minimal inline set:</text>
-  <text x="364" y="386" class="mono-green">bold, italic, code, links</text>
+  <text x="364" y="346" class="mono">checklist, callout, code,</text>
+  <text x="364" y="362" class="mono">list, divider</text>
+  <text x="364" y="382" class="label-muted">Fixed minimal inline set:</text>
+  <text x="364" y="398" class="mono-green">bold, italic, code, links</text>
 
   <!-- Plugin Block -->
   <rect x="40" y="422" width="548" height="72" rx="5" class="band-purple" />

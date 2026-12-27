@@ -4,7 +4,7 @@ plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {
     plugin_spec 0.4.0
     id app-docs
     name "Documents"
-    version 0.12.0
+    version 0.13.0
     description "Mandatory core multi-window document workspace providing per-window file explorer, search, .nom block and raw editing, version history, backlinks, outgoing links, and blocks outline."
     origin core
     required true
@@ -89,6 +89,20 @@ plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {
         directive code
         applies_to document template
         tag_name stratomicon-code-block
+        priority 100
+    }
+
+    block_handler bh-list 2026-12-27T00:00:00Z {
+        directive list
+        applies_to document template
+        tag_name stratomicon-list-block
+        priority 100
+    }
+
+    block_handler bh-divider 2026-12-27T00:00:00Z {
+        directive divider
+        applies_to document template
+        tag_name stratomicon-divider-block
         priority 100
     }
 

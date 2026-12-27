@@ -195,7 +195,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     core.configure_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Verify Schema Introspection exposes app-docs's 6 STRAT-DOC blocks plus optional Core
+    // Verify Schema Introspection exposes app-docs's 8 STRAT-DOC blocks plus optional Core
     // app-images's external-namespaced app-images::image block.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
@@ -212,7 +212,9 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "callout",
             "checklist",
             "code",
+            "divider",
             "heading",
+            "list",
             "properties",
             "text"
         ]
@@ -231,7 +233,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .collect();
     assert_eq!(doc_blocks, tpl_blocks);
 
-    // Excluding optional Core plugins proves mandatory Core owns strictly the 6 STRAT-DOC blocks.
+    // Excluding optional Core plugins proves mandatory Core owns strictly the 8 STRAT-DOC blocks.
     let mut base_only_core = CoreApi::new(RuntimeMode::LocalVault);
     base_only_core
         .configure_core_plugins_dir_excluding(
@@ -251,7 +253,9 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "callout",
             "checklist",
             "code",
+            "divider",
             "heading",
+            "list",
             "properties",
             "text"
         ]
@@ -909,6 +913,342 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
         "app-images::image"
     );
     assert!(reloaded_without_images.validation.is_conformant());
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserve_unknown_fields() {
+    let vault_dir = unique_temp_dir("list-divider");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("seeded vault must open");
+
+    let list_block = BlockNode {
+        children: vec![
+            BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("ordered".into())],
+                name: "style".into(),
+                span: None,
+            }),
+            BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![
+                    ArgumentToken::BareWord("0".into()),
+                    ArgumentToken::QuotedString("Review [[4wElC0mE1a|Welcome]]".into()),
+                ],
+                name: "item".into(),
+                span: None,
+            }),
+            BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![
+                    ArgumentToken::BareWord("1".into()),
+                    ArgumentToken::QuotedString("Nested **detail**".into()),
+                ],
+                name: "item".into(),
+                span: None,
+            }),
+            BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![
+                    ArgumentToken::BareWord("6".into()),
+                    ArgumentToken::QuotedString("Max depth item".into()),
+                ],
+                name: "item".into(),
+                span: None,
+            }),
+            BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString("keep-list-ext".into())],
+                name: "x_custom".into(),
+                span: None,
+            }),
+        ],
+        directive: "list".into(),
+        id: "lSt001".into(),
+        modified: None,
+        span: None,
+    };
+    let divider_block = BlockNode {
+        children: Vec::new(),
+        directive: "divider".into(),
+        id: "dIv001".into(),
+        modified: None,
+        span: None,
+    };
+    let divider_with_ext = BlockNode {
+        children: vec![BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString("keep-div-ext".into())],
+            name: "x_hint".into(),
+            span: None,
+        })],
+        directive: "divider".into(),
+        id: "dIv002".into(),
+        modified: None,
+        span: None,
+    };
+
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: vec![list_block, divider_block, divider_with_ext],
+            directive: "document".into(),
+            fields: vec![FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("0.1.0".into())],
+                name: "doc_spec".into(),
+                span: None,
+            }],
+            relative_path: Some("notes/List and divider.nom".into()),
+            title: "List and divider".into(),
+        })
+        .expect("document with list and divider blocks must create cleanly");
+    assert!(
+        created.validation.is_conformant(),
+        "list and divider document must be Layer-2-conformant: {:?}",
+        created.validation.diagnostics
+    );
+    assert!(
+        created.raw_nom.contains("    divider dIv001 "),
+        "canonical raw .nom must serialize empty divider block"
+    );
+    assert!(
+        created.outgoing_links.iter().any(|link| {
+            link.link_kind == LinkKind::Inline
+                && link.source_block_path.as_deref() == Some("lSt001")
+                && link.source_field == "item"
+                && link.target_entity_id == "4wElC0mE1a"
+        }),
+        "inline link inside list item must be indexed in SQLite"
+    );
+
+    // SQLite rebuild parity preserves list items, links, empty divider, and unknown fields.
+    core.rebuild_index().expect("rebuild index must succeed");
+    let reloaded = core
+        .get_entity(&created.file.entity.id)
+        .expect("reloaded entity must match after SQLite rebuild");
+    assert_eq!(reloaded.file.entity.blocks.len(), 3);
+    assert_eq!(reloaded.file.entity.blocks[0].directive, "list");
+    assert_eq!(reloaded.file.entity.blocks[1].directive, "divider");
+    assert_eq!(
+        reloaded.file.entity.blocks[1].children,
+        Vec::new(),
+        "empty divider block must retain zero child members after SQLite rebuild"
+    );
+    assert_eq!(reloaded.file.entity.blocks[2].children.len(), 1);
+    assert!(
+        reloaded
+            .outgoing_links
+            .iter()
+            .any(|link| link.target_entity_id == "4wElC0mE1a"),
+        "list item inline link must survive full SQLite rebuild"
+    );
+
+    // Layer 2 write-gate rejects invalid list style, out-of-range depth (< 0 or > 6),
+    // wrong token form, and disallowed sub-blocks on divider.
+    let mut invalid_style = reloaded.file.clone();
+    invalid_style.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord("roman".into())],
+        name: "style".into(),
+        span: None,
+    });
+    assert!(
+        matches!(
+            core.save_entity(&invalid_style, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "invalid list style enum must fail Layer 2 write-gate"
+    );
+
+    let mut invalid_depth_high = reloaded.file.clone();
+    invalid_depth_high.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![
+            ArgumentToken::BareWord("7".into()),
+            ArgumentToken::QuotedString("Too deep".into()),
+        ],
+        name: "item".into(),
+        span: None,
+    });
+    assert!(
+        matches!(
+            core.save_entity(&invalid_depth_high, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "list item depth > 6 must fail Layer 2 write-gate"
+    );
+
+    let mut invalid_depth_negative = reloaded.file.clone();
+    invalid_depth_negative.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![
+            ArgumentToken::BareWord("-1".into()),
+            ArgumentToken::QuotedString("Negative depth".into()),
+        ],
+        name: "item".into(),
+        span: None,
+    });
+    assert!(
+        matches!(
+            core.save_entity(&invalid_depth_negative, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "negative list item depth must fail Layer 2 write-gate"
+    );
+
+    let mut missing_style = reloaded.file.clone();
+    missing_style.entity.blocks[0].children.remove(0);
+    assert!(
+        matches!(
+            core.save_entity(&missing_style, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "list block missing required style field must fail Layer 2 write-gate"
+    );
+
+    let mut invalid_depth_token_form = reloaded.file.clone();
+    invalid_depth_token_form.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![
+            ArgumentToken::QuotedString("0".into()),
+            ArgumentToken::QuotedString("Quoted depth rejected".into()),
+        ],
+        name: "item".into(),
+        span: None,
+    });
+    assert!(
+        matches!(
+            core.save_entity(&invalid_depth_token_form, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "quoted list depth token must fail Layer 2 write-gate (requires BareWord int)"
+    );
+
+    let mut excessive_items = reloaded.file.clone();
+    excessive_items.entity.blocks[0].children = std::iter::once(BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord("unordered".into())],
+        name: "style".into(),
+        span: None,
+    }))
+    .chain((0..257).map(|index| {
+        BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![
+                ArgumentToken::BareWord("0".into()),
+                ArgumentToken::QuotedString(format!("Item {index}")),
+            ],
+            name: "item".into(),
+            span: None,
+        })
+    }))
+    .collect();
+    assert!(
+        matches!(
+            core.save_entity(&excessive_items, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "list block exceeding 256 items must fail Layer 2 write-gate"
+    );
+
+    let mut invalid_divider_sub = reloaded.file.clone();
+    invalid_divider_sub.entity.blocks[1]
+        .children
+        .push(BlockMember::SubBlock(BlockNode {
+            children: Vec::new(),
+            directive: "nested".into(),
+            id: "sUb001".into(),
+            modified: None,
+            span: None,
+        }));
+    assert!(
+        matches!(
+            core.save_entity(&invalid_divider_sub, &reloaded.revision),
+            Err(CoreError::SchemaValidationFailed { .. })
+        ),
+        "divider must reject nested sub-blocks (sub_blocks closed)"
+    );
+
+    // Template entity containing both list and divider blocks creates and validates cleanly.
+    let created_template = core
+        .create_entity(&CreateEntityRequest {
+            blocks: vec![
+                BlockNode {
+                    children: vec![
+                        BlockMember::Field(FieldNode {
+                            argument_spans: Vec::new(),
+                            arguments: vec![ArgumentToken::BareWord("unordered".into())],
+                            name: "style".into(),
+                            span: None,
+                        }),
+                        BlockMember::Field(FieldNode {
+                            argument_spans: Vec::new(),
+                            arguments: vec![
+                                ArgumentToken::BareWord("0".into()),
+                                ArgumentToken::QuotedString("Template bullet".into()),
+                            ],
+                            name: "item".into(),
+                            span: None,
+                        }),
+                    ],
+                    directive: "list".into(),
+                    id: "tLst01".into(),
+                    modified: None,
+                    span: None,
+                },
+                BlockNode {
+                    children: Vec::new(),
+                    directive: "divider".into(),
+                    id: "tDiv01".into(),
+                    modified: None,
+                    span: None,
+                },
+            ],
+            directive: "template".into(),
+            fields: vec![
+                FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("0.1.0".into())],
+                    name: "template_spec".into(),
+                    span: None,
+                },
+                FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("document".into())],
+                    name: "target_entity".into(),
+                    span: None,
+                },
+            ],
+            relative_path: Some("templates/Outline template.nom".into()),
+            title: "Outline template".into(),
+        })
+        .expect("template with list and divider blocks must create cleanly");
+    assert!(
+        created_template.validation.is_conformant(),
+        "template containing list and divider must be Layer-2-conformant: {:?}",
+        created_template.validation.diagnostics
+    );
+
+    // Deleting divider records a NOM Sync tombstone cleanly.
+    let mut after_delete = reloaded.file.clone();
+    after_delete.entity.blocks.remove(1);
+    let saved_after_delete = core
+        .save_entity(&after_delete, &reloaded.revision)
+        .expect("removing divider block must succeed");
+    assert!(
+        saved_after_delete
+            .file
+            .deleted
+            .iter()
+            .any(|record| record.block_id == "dIv001"),
+        "removing divider block must emit a NOM Sync tombstone"
+    );
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

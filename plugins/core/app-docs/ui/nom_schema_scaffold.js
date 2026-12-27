@@ -371,18 +371,15 @@ export function scaffoldBlockFromRule(blockRule, blockId, fallbackDirective = "t
             kind: "field",
             name: "status",
         });
-    } else if (
-        children.length === 0 &&
-        Array.isArray(blockRule?.fields) &&
-        blockRule.fields.length === 1 &&
-        blockRule.fields[0].maxOccurrences > 1
-    ) {
-        const repeatableRule = blockRule.fields[0];
-        children.push({
-            arguments: scaffoldArgumentsForFieldRule(repeatableRule),
-            kind: "field",
-            name: repeatableRule.name,
-        });
+    } else {
+        const starterRepeatable = findStarterRepeatableFieldRule(blockRule, children.length === 0);
+        if (starterRepeatable !== null) {
+            children.push({
+                arguments: scaffoldArgumentsForFieldRule(starterRepeatable),
+                kind: "field",
+                name: starterRepeatable.name,
+            });
+        }
     }
 
     return {
@@ -486,6 +483,46 @@ function buildDefaultStringPlaceholder(lengthRange) {
         return DEFAULT_NON_EMPTY_PLACEHOLDER.slice(0, minLength);
     }
     return "x".repeat(minLength);
+}
+
+/**
+ * Returns the single optional repeatable field rule eligible for a starter row when scaffolding a
+ * newly added block (such as `checklist.item` or `list.item` whose fixed slots all declare defaults).
+ * @param {BlockRule | SubBlockRule | null | undefined} blockRule Compiled block or sub-block rule.
+ * @param {boolean} hasNoRequiredFields True when zero required fields were scaffolded.
+ * @returns {FieldRule | null}
+ */
+function findStarterRepeatableFieldRule(blockRule, hasNoRequiredFields) {
+    const fields = blockRule?.fields;
+    if (!Array.isArray(fields) || fields.length === 0) {
+        return null;
+    }
+    if (hasNoRequiredFields && fields.length === 1 && fields[0].maxOccurrences > 1) {
+        return fields[0];
+    }
+    /** @type {FieldRule | null} */
+    let candidate = null;
+    for (const fieldRule of fields) {
+        if (!fieldRule || fieldRule.minOccurrences > 0 || fieldRule.maxOccurrences <= 1) {
+            continue;
+        }
+        if (candidate !== null) {
+            return null;
+        }
+        candidate = fieldRule;
+    }
+    if (
+        candidate === null ||
+        candidate.restArg !== null ||
+        !Array.isArray(candidate.fixedArgs) ||
+        candidate.fixedArgs.length === 0
+    ) {
+        return null;
+    }
+    const allHaveDefaults = candidate.fixedArgs.every(
+        (slot) => slot.optional || (slot.defaultValue !== null && slot.defaultValue !== undefined)
+    );
+    return allHaveDefaults ? candidate : null;
 }
 
 /**

@@ -19,7 +19,12 @@ import {
     ensureInlineCommitted,
     isPaneEntityStillActive,
 } from "./inline_edit_session.js";
-import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
+import {
+    findBlockRule,
+    formatDirectiveLabel,
+    getEntityTags,
+    setEntityTags,
+} from "./nom_ast_helpers.js";
 import {
     isValidNomBlockChildren,
     sanitizeIncomingEntityFile,
@@ -61,6 +66,11 @@ export async function handleDisplayAddBlock(
     }
     const originFile = cloneNomFile(pane.activeDetail.file);
     const draft = cloneNomFile(pane.activeDetail.file);
+    const blockRule = findBlockRule(
+        runtime.state.activeSchema,
+        draft.entity.directive,
+        blockDirective
+    );
     const newBlock = createBlockForEntity(
         runtime.state.activeSchema,
         draft.entity.directive,
@@ -75,6 +85,20 @@ export async function handleDisplayAddBlock(
         draft.entity.blocks.splice(insertAfterIndex + 1, 0, newBlock);
     } else {
         draft.entity.blocks.push(newBlock);
+    }
+    if (isZeroFieldClosedBlockRule(blockRule)) {
+        pane.highlightedBlockId = null;
+        const label = formatDirectiveLabel(blockDirective).toLowerCase();
+        const saved = await controllers.save.saveStructuredEntity(
+            draft,
+            `Added ${label} block.`,
+            originFile,
+            pane.paneId
+        );
+        if (saved && isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+            controllers.explorer.scrollToBlock(newBlock.id, pane.paneId);
+        }
+        return;
     }
     pane.draftFile = draft;
     pane.document?.transition({
@@ -400,5 +424,21 @@ export async function handleQuickRemoveTag(runtime, controllers, tagToRemove, pa
         `Removed tag #${tagToRemove}.`,
         null,
         pane.paneId
+    );
+}
+
+/**
+ * Returns true when `blockRule` declares zero named/wildcard fields and closed zero sub-blocks
+ * (such as `divider`), so adding the block persists immediately without an empty inline editor.
+ * @param {BlockRule | null} blockRule Active compiled block rule.
+ * @returns {boolean}
+ */
+function isZeroFieldClosedBlockRule(blockRule) {
+    return (
+        blockRule !== null &&
+        (blockRule.fields?.length ?? 0) === 0 &&
+        (blockRule.anyField === null || blockRule.anyField === undefined) &&
+        blockRule.subBlocksMode === "closed" &&
+        (blockRule.subBlockRefs?.length ?? 0) === 0
     );
 }

@@ -29,8 +29,10 @@ import {
     getBlockFieldBool,
     getBlockFieldInt,
     getBlockFieldString,
+    getBlockFieldsByName,
     isValidBlockId,
 } from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
+import { formatBlockTypeLabel } from "../../plugins/core/app-docs/ui/views.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -307,6 +309,9 @@ test("validateDraftNomFile enforces Layer 1 identifiers, duplicate sibling IDs, 
                 createBlockForEntity(schema, "document", "heading", null),
                 createBlockForEntity(schema, "document", "checklist", null),
                 createBlockForEntity(schema, "document", "callout", null),
+                createBlockForEntity(schema, "document", "code", null),
+                createBlockForEntity(schema, "document", "list", null),
+                createBlockForEntity(schema, "document", "divider", null),
             ],
             created: "2026-12-06T00:00:00Z",
             directive: "document",
@@ -712,4 +717,26 @@ test("filterLinkCandidates returns exact top-8 entity and block rankings using h
         blockResults.map((entry) => entry.blockId),
         ["bLk001", "bLk002", "bLk003", "bLk004", "bLk005", "bLk006", "bLk007", "bLk008"]
     );
+});
+
+test("createBlockForEntity scaffolds list (style + starter item) and empty divider with accurate outline labels", () => {
+    const schema = createDefaultActiveSchema();
+    const listBlock = createBlockForEntity(schema, "document", "list", null);
+    assert.equal(listBlock.directive, "list");
+    assert.equal(getBlockFieldString(listBlock, "style", ""), "unordered");
+    const listItems = getBlockFieldsByName(listBlock, "item");
+    assert.equal(listItems.length, 1, "new list block must scaffold one starter item row");
+    assert.deepEqual(listItems[0].arguments, [
+        { kind: "bare", value: "0" },
+        { kind: "quoted", value: "" },
+    ]);
+    assert.equal(formatBlockTypeLabel(listBlock), "List (unordered)");
+
+    listBlock.children[0].arguments[0].value = "ordered";
+    assert.equal(formatBlockTypeLabel(listBlock), "List (ordered)");
+
+    const dividerBlock = createBlockForEntity(schema, "document", "divider", null);
+    assert.equal(dividerBlock.directive, "divider");
+    assert.deepEqual(dividerBlock.children, [], "new divider block must scaffold zero child fields");
+    assert.equal(formatBlockTypeLabel(dividerBlock), "Divider");
 });
