@@ -35,10 +35,11 @@ pub(crate) fn read_active_core_vault_seeds(
     plugins: &BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
 ) -> Result<Vec<ActiveCoreVaultSeed>, PluginError> {
+    let active_ids = dispatch::evaluate_effective_active_set(plugins, policy);
     let mut collected = Vec::new();
     for entry in plugins.values() {
         if entry.origin != PluginOrigin::Core
-            || !dispatch::is_entry_active(policy, entry)
+            || !active_ids.contains(entry.manifest.id.as_str())
             || entry.manifest.vault_seeds.is_empty()
         {
             continue;
@@ -76,6 +77,7 @@ pub(crate) fn collect_entry_rulesets(
             path: path.to_owned(),
             plugin_id: entry.manifest.id.clone(),
             raw_nom,
+            required: entry.manifest.required,
         });
     }
     Ok(())
@@ -353,10 +355,11 @@ fn read_active_plugin_rulesets_for_origin(
     policy: &PluginTrustPolicy,
     origin_filter: Option<PluginOrigin>,
 ) -> Result<Vec<ActivePluginRuleset>, PluginError> {
+    let active_ids = dispatch::evaluate_effective_active_set(plugins, policy);
     let mut total_rulesets: usize = 0;
     for entry in plugins.values() {
         if origin_filter.is_some_and(|origin| entry.origin != origin)
-            || !dispatch::is_entry_active(policy, entry)
+            || !active_ids.contains(entry.manifest.id.as_str())
             || entry.manifest.rulesets.is_empty()
         {
             continue;
@@ -372,7 +375,7 @@ fn read_active_plugin_rulesets_for_origin(
     let mut collected = Vec::with_capacity(total_rulesets);
     for entry in plugins.values() {
         if origin_filter.is_some_and(|origin| entry.origin != origin)
-            || !dispatch::is_entry_active(policy, entry)
+            || !active_ids.contains(entry.manifest.id.as_str())
             || entry.manifest.rulesets.is_empty()
         {
             continue;
@@ -547,6 +550,7 @@ mod tests {
                 permissions: Vec::new(),
                 plugin_spec: "0.4.0".to_owned(),
                 required: false,
+                requires: Vec::new(),
                 rulesets,
                 sync: None,
                 ui: None,

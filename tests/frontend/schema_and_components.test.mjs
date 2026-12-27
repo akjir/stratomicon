@@ -14,10 +14,13 @@ import test from "node:test";
 import { registerCoreNomComponents } from "../../plugins/core/app-docs/ui/block_components.js";
 import { validateNomStringControl } from "../../plugins/core/app-docs/ui/block_ui_helpers.js";
 import { resolveContextMenuItems } from "../../plugins/core/app-docs/ui/context_menu_items.js";
+import { mountDisplayBlockCard } from "../../plugins/core/app-docs/ui/display_block_frame.js";
 import { validateDraftNomFile } from "../../plugins/core/app-docs/ui/editor_model.js";
+import { startInlineEdit } from "../../plugins/core/app-docs/ui/inline_edit_session.js";
 import {
     allocateBase62BlockId,
     defaultArgTokenForSlot,
+    formatNamespacedDirectiveLabel,
     getBlockField,
     getBlockFieldBool,
     getBlockFieldInt,
@@ -1920,4 +1923,176 @@ test("renderDisplayWorkspace hoists entities array once and pre-groups per-block
     );
     assert.deepEqual(mountedBlocks[2].diagnostics, []);
     handle.dispose();
+});
+
+test("disabled optional Core app-images_image blocks stay non-editable in visual Display mode while active namespaced directives label cleanly", async () => {
+    // Active namespaced directive labels strip the plugin prefix cleanly unless colliding.
+    assert.equal(
+        formatNamespacedDirectiveLabel("app-images_image", "app-images", false),
+        "Image"
+    );
+    assert.equal(
+        formatNamespacedDirectiveLabel("app-images_image", "app-images", true),
+        "Image (app-images)"
+    );
+
+    const documentObject = createMockDocument();
+    const slotContainer = documentObject.createElement("div");
+    const activeSchema = createDefaultActiveSchema();
+    const imageBlock = makeBlock("app-images_image", "iMg1", [
+        { arguments: [{ kind: "quoted", value: "assets/hero.png" }], name: "src" },
+    ]);
+    const activeEntity = {
+        blocks: [imageBlock],
+        directive: "document",
+        fields: [],
+        id: WELCOME_ENTITY_ID,
+        modified: "2026-12-27T00:00:00Z",
+    };
+    const activeFile = { deleted: [], entity: activeEntity, nomVersion: "1.0.0" };
+    const detail = {
+        file: activeFile,
+        rawNom: "",
+        relativePath: "notes/hero.nom",
+        revision: "rev-1",
+        validation: { diagnostics: [], valid: true },
+    };
+
+    let inlineEditRequests = 0;
+    await mountDisplayBlockCard({
+        activeEntity,
+        activeFile,
+        block: imageBlock,
+        blockIndex: 0,
+        callbacks: {
+            onApplyFormat() {},
+            onCancelInline() {},
+            onCommitInline() {},
+            onCommitInlineTags() {},
+            onCopyDeepLink() {},
+            onCopyText: async () => true,
+            onCreateFromTemplate() {},
+            onDirtyChange() {},
+            onDraftTitleChange() {},
+            onInlineFocusOut() {},
+            onInputFile() {},
+            onMutateBlock: async () => true,
+            onMutateFile() {},
+            onNavigateLink() {},
+            onQuickDuplicateBlock() {},
+            onQuickMoveBlock() {},
+            onQuickRemoveBlock() {},
+            onQuickRemoveTag() {},
+            onRerender() {},
+            onStartBlockDrag() {},
+            onStartInlineBlock() {
+                inlineEditRequests += 1;
+            },
+            onStartInlineTags() {},
+            onStartInlineTitle() {},
+            registerInlineField() {},
+        },
+        detail,
+        documentObject,
+        editingTarget: { blockId: "iMg1", kind: "block" },
+        entityLookup: new Map(),
+        getCurrentTheme: () => "dark",
+        headingNumberMap: new Map(),
+        isRenderStale: () => false,
+        mountedHandles: [],
+        readOnly: false,
+        registerFocusTarget() {},
+        slotContainer,
+        viewState: {
+            activeSchema,
+            globalObject: {},
+            highlightedBlockId: null,
+            nomViews: {
+                mountBlockView: async () => null,
+                resolveBlockHandler: () => null,
+                resolveInactiveBlockHandler: (_entityDir, blockDir) =>
+                    blockDir === "app-images_image"
+                        ? { pluginId: "app-images", pluginName: "Images", status: "disabled" }
+                        : null,
+            },
+        },
+    });
+
+    const card = slotContainer.querySelector(".block-card");
+    assert.ok(card);
+    assert.equal(card.getAttribute("data-unsupported-block"), "true");
+    assert.equal(
+        card.classList.contains("block-card-editing"),
+        false,
+        "unsupported block must never mount visual inline edit frame even if targeted"
+    );
+    assert.ok(card.textContent.includes("Plugin disabled"));
+    card.click();
+    assert.equal(inlineEditRequests, 0, "clicking an unsupported block must not trigger inline edit");
+
+    // Programmatic startInlineEdit also refuses unsupported blocks cleanly.
+    const pane = {
+        activeDetail: detail,
+        draftFile: null,
+        editMode: true,
+        inlineBlurState: { pendingTask: null, pendingTimerId: null },
+        inlineTarget: null,
+        paneId: "win-1",
+    };
+    let renderCalls = 0;
+    await startInlineEdit(
+        {
+            disposed: false,
+            getPane: () => pane,
+            shell: { nomViews: { resolveBlockHandler: () => null } },
+            state: { activeSchema, inFlightSavePromise: null, vaultGeneration: 1 },
+        },
+        {
+            renderer: {
+                renderActiveWorkspace() {
+                    renderCalls += 1;
+                },
+            },
+            save: { clearAutoSaveTimer() {} },
+        },
+        { blockId: "iMg1", kind: "block" },
+        "win-1"
+    );
+    assert.equal(pane.inlineTarget, null, "startInlineEdit must ignore unsupported blocks");
+    assert.equal(renderCalls, 0);
+
+    // Context menu omits "Edit block" on unsupported blocks while keeping structural actions.
+    const menuItems = resolveContextMenuItems(card, {
+        actions: {
+            addBlock() {},
+            copyInterlink() {},
+            duplicateBlock() {},
+            moveBlock() {},
+            removeBlock() {},
+            startInlineBlock() {},
+        },
+        pane: {
+            activeDetail: detail,
+            draftFile: null,
+            editMode: true,
+            paneId: "win-1",
+            rawMode: false,
+        },
+        shell: {
+            nomViews: { resolveBlockHandler: () => null },
+        },
+        state: {
+            activeSchema,
+        },
+    });
+    assert.equal(
+        menuItems.some((item) => item.label === "Edit block"),
+        false,
+        "context menu must omit Edit block for disabled/unsupported plugin blocks"
+    );
+    assert.equal(
+        menuItems.some((item) => item.label === "Remove block"),
+        true,
+        "context menu must keep structural Remove block action on unsupported blocks"
+    );
 });

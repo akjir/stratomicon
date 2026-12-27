@@ -32,6 +32,9 @@ pub const MAX_MANIFEST_CONFIG_MODULES: usize = 8;
 /// Maximum permitted `config_section` blocks inside a single plugin manifest (`STRAT-CONFIG-012`).
 pub const MAX_MANIFEST_CONFIG_SECTIONS: usize = 8;
 
+/// Maximum permitted plugin dependencies inside `plugin.requires` (`STRAT-PLUGIN-004`).
+pub const MAX_MANIFEST_DEPENDENCIES: usize = 16;
+
 /// Maximum permitted open-brace nesting depth inside `plugin.nom` (`STRAT-PLUGIN-006`).
 pub const MAX_MANIFEST_DEPTH: usize = 2;
 
@@ -225,6 +228,9 @@ pub struct FileHandlerSpec {
     pub mode: FileHandlerMode,
     /// Numeric precedence; higher values win during handler conflict resolution.
     pub priority: u32,
+    /// Optional `ui_slot` (`region window`) identifier opening handled files directly in a Tile Window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_slot: Option<String>,
 }
 
 /// Validated parsed representation of a `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest file.
@@ -258,6 +264,9 @@ pub struct PluginManifest {
     pub plugin_spec: String,
     /// True when this bundled Core plugin is mandatory and must stay active.
     pub required: bool,
+    /// Optional canonical IDs of plugins that must be active for this plugin to activate.
+    #[serde(default)]
+    pub requires: Vec<String>,
     /// Declared `STRAT-RULESET 0.5.0` schema files packaged inside the plugin.
     pub rulesets: Vec<RulesetDeclSpec>,
     /// Optional declarative sync and external-change rules.

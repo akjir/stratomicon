@@ -3,7 +3,8 @@
 
 /**
  * Managed vault image URL resolver, `bytesBase64` Blob fallback, and `trimPluginMemory`
- * lifecycle registry shared across the standalone viewer, gallery lightbox, and `.nom` image block.
+ * lifecycle registry shared across the `Image viewer` Tile Window, embedded viewer fallback,
+ * and `.nom` `app-images_image` embed block.
  *
  * Security invariant: all images (including `.svg`) load exclusively through `<img>` element URLs
  * or Blob URLs and never inject raw SVG markup into the DOM.

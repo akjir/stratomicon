@@ -2,32 +2,23 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * `<stratomicon-image-block>` `.nom` `block_handler` Web Component for `app-images`.
+ * `<stratomicon-image-block>` `.nom` `block_handler` Web Component for optional Core `app-images`
+ * (`app-images_image`).
  * Renders a Canonical Framed Block Card in Display/Edit resting mode and an inline editor
- * with searchable vault image picker, drag-and-drop/paste binary import, default-omitting
- * canonical AST updates, and lossless `NOM-EXT-001` unknown-field preservation.
+ * with searchable existing-vault image picker, default-omitting canonical AST updates, and
+ * lossless `NOM-EXT-001` unknown-field preservation. Image file import lives in `app-gallery`.
  */
 
 import {
-    APP_IMAGES_WINDOW_TYPE_ID,
     BLOCK_ALIGN_VALUES,
     BLOCK_BACKDROP_VALUES,
     BLOCK_WIDTH_VALUES,
-    DEFAULT_IMAGE_PREFERENCES,
-    MAX_VAULT_BINARY_BYTES,
-    buildPastedImageFileName,
-    buildUniqueImportTargetPath,
     collectVaultImageFiles,
-    encodeUint8ArrayToBase64,
-    extractClipboardImageFiles,
     extractFileName,
     formatByteSize,
     getImageFormatBadge,
-    isEditableEventTarget,
     isSafeVaultImagePath,
     isValidNomStringScalar,
-    readPluginPreferences,
-    resolveSupportedImageExtension,
 } from "./image_model.js";
 import { createManagedImageLoader } from "./image_source_loader.js";
 
@@ -60,7 +51,7 @@ let activeShellHandle = null;
  */
 
 /**
- * Registers the active Shell API so resting `image` blocks can open images in the Images workspace.
+ * Registers the active Shell API so resting `app-images_image` blocks route `Open` via Shell file handling.
  * @param {Readonly<ShellPluginApi> | null} shellApi Active Shell API or `null` on teardown.
  */
 export function setBlockActiveShellHandle(shellApi) {
@@ -148,8 +139,8 @@ function bindAbortCleanup(host, state, signal) {
 }
 
 /**
- * Builds the inline Edit view with vault image picker, paste/drop binary import, field controls,
- * and live safe `<img>` preview while omitting ruleset defaults and preserving `NOM-EXT-001` fields.
+ * Builds the inline Edit view with existing vault image picker, field controls, and live safe
+ * `<img>` preview while omitting ruleset defaults and preserving `NOM-EXT-001` unknown fields.
  * @param {Document} documentObject DOM factory.
  * @param {NomBlock} block Mutable block AST node.
  * @param {ImageBlockHostState} state Per-host state.
@@ -191,7 +182,7 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
     previewImg.hidden = fields.src.trim().length === 0;
     const previewPlaceholder = documentObject.createElement("span");
     previewPlaceholder.className = "inline-placeholder";
-    previewPlaceholder.textContent = "Select, drop, or paste an image to preview it here.";
+    previewPlaceholder.textContent = "Select a vault image or enter its path to preview it here.";
     previewPlaceholder.hidden = fields.src.trim().length > 0;
     previewStage.append(previewImg, previewPlaceholder);
     previewBox.appendChild(previewStage);
@@ -217,7 +208,8 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
         const trimmed = nextSourcePath.trim();
         if (trimmed.length === 0) {
             previewImg.hidden = true;
-            previewPlaceholder.textContent = "Select, drop, or paste an image to preview it here.";
+            previewPlaceholder.textContent =
+                "Select a vault image or enter its path to preview it here.";
             previewPlaceholder.hidden = false;
             previewLoader.load("");
             return;
@@ -346,7 +338,6 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
     const picker = buildVaultImagePickerSection({
         documentObject,
         getPluginContext: getContext,
-        onError: showInlineError,
         onSelectPath: (relativePath) => applySourceChange(relativePath, true),
         renderGeneration,
         state,
@@ -361,83 +352,6 @@ function buildBlockEditorView(documentObject, block, state, renderGeneration) {
             keyboardEvent.preventDefault();
             getNom()?.onCommitInline?.();
         }
-    });
-
-    wrapper.addEventListener("paste", (event) => {
-        const clipboardEvent = /** @type {ClipboardEvent} */ (event);
-        if (
-            isEditableEventTarget(clipboardEvent.target) &&
-            clipboardEvent.target !== sourceRow.input
-        ) {
-            const plainText = clipboardEvent.clipboardData?.getData?.("text/plain") ?? "";
-            if (plainText.length > 0) {
-                return;
-            }
-        }
-        const imageFile = extractClipboardImageFiles(clipboardEvent)[0] ?? null;
-        if (imageFile === null) {
-            return;
-        }
-        clipboardEvent.preventDefault();
-        void importBrowserImageFileForBlock({
-            file: imageFile,
-            getPluginContext: getContext,
-            onError: showInlineError,
-            onImported: (relativePath) => {
-                applySourceChange(relativePath, true);
-                void picker.refreshList();
-            },
-            renderGeneration,
-            state,
-        });
-    });
-
-    wrapper.addEventListener("dragover", (event) => {
-        const dragEvent = /** @type {DragEvent} */ (event);
-        const types = Array.from(dragEvent.dataTransfer?.types ?? []);
-        const hasFiles =
-            types.length === 0
-                ? (dragEvent.dataTransfer?.files?.length ?? 0) > 0
-                : types.includes("Files");
-        if (!hasFiles) {
-            return;
-        }
-        dragEvent.preventDefault();
-        wrapper.classList?.add("app-images-drop-active");
-    });
-    wrapper.addEventListener("dragleave", (event) => {
-        const dragEvent = /** @type {DragEvent} */ (event);
-        const related = /** @type {Node | null} */ (dragEvent.relatedTarget ?? null);
-        if (related && typeof wrapper.contains === "function" && wrapper.contains(related)) {
-            return;
-        }
-        wrapper.classList?.remove("app-images-drop-active");
-    });
-    wrapper.addEventListener("drop", (event) => {
-        const dragEvent = /** @type {DragEvent} */ (event);
-        const droppedFiles = Array.from(dragEvent.dataTransfer?.files ?? []);
-        wrapper.classList?.remove("app-images-drop-active");
-        if (droppedFiles.length === 0) {
-            return;
-        }
-        dragEvent.preventDefault();
-        const imageFile =
-            droppedFiles.find((entry) => resolveSupportedImageExtension(entry) !== null) ?? null;
-        if (imageFile === null) {
-            showInlineError("Drop a supported image file to embed it in this block.");
-            return;
-        }
-        void importBrowserImageFileForBlock({
-            file: imageFile,
-            getPluginContext: getContext,
-            onError: showInlineError,
-            onImported: (relativePath) => {
-                applySourceChange(relativePath, true);
-                void picker.refreshList();
-            },
-            renderGeneration,
-            state,
-        });
     });
 
     wrapper.append(
@@ -494,7 +408,7 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
         placeholder.className = "inline-placeholder";
         placeholder.textContent = nom.readOnly
             ? "No image selected"
-            : "Click to select, drop, or paste an image...";
+            : "Click to select an image...";
         stage.appendChild(placeholder);
     } else if (!isSafeVaultImagePath(sourcePath)) {
         const notice = documentObject.createElement("div");
@@ -594,20 +508,14 @@ function buildRestingHeader(documentObject, sourcePath, nom, state, renderGenera
         openButton.type = "button";
         openButton.className = "btn btn-xs btn-ghost image-block-action-btn";
         openButton.textContent = "Open";
-        openButton.title = "Open image in Images workspace";
+        openButton.title = "Open image";
         openButton.addEventListener("mousedown", (event) => {
             event.preventDefault();
             event.stopPropagation();
         });
         openButton.addEventListener("click", (event) => {
             event.stopPropagation();
-            if (typeof activeShellHandle?.spawnWindow === "function") {
-                activeShellHandle.spawnWindow(APP_IMAGES_WINDOW_TYPE_ID, {
-                    launchParams: { mode: "lightbox", relativePath: sourcePath },
-                });
-            } else {
-                activeShellHandle?.openVaultFile?.(sourcePath);
-            }
+            void activeShellHandle?.openVaultFile?.(sourcePath);
         });
         actions.appendChild(openButton);
     }
@@ -667,11 +575,10 @@ function buildTextFieldControl(documentObject, descriptor) {
 }
 
 /**
- * Builds the searchable vault image picker with delegated clicks and file import button.
+ * Builds the searchable existing-vault image picker with delegated clicks.
  * @param {{
  *   documentObject: Document,
  *   getPluginContext: () => NomPluginContext | null,
- *   onError: (message: string) => void,
  *   onSelectPath: (relativePath: string) => void,
  *   renderGeneration: number,
  *   state: ImageBlockHostState,
@@ -679,8 +586,7 @@ function buildTextFieldControl(documentObject, descriptor) {
  * @returns {{ container: HTMLDivElement, refreshList: () => Promise<void> }}
  */
 function buildVaultImagePickerSection(options) {
-    const { documentObject, getPluginContext, onError, onSelectPath, renderGeneration, state } =
-        options;
+    const { documentObject, getPluginContext, onSelectPath, renderGeneration, state } = options;
     const container = documentObject.createElement("div");
     container.className = "image-block-picker";
 
@@ -692,41 +598,7 @@ function buildVaultImagePickerSection(options) {
     filterInput.className = "text-input image-block-picker-search";
     filterInput.placeholder = "Filter vault images...";
     filterInput.setAttribute("aria-label", "Filter vault images");
-
-    const fileInput = documentObject.createElement("input");
-    fileInput.type = "file";
-    fileInput.accept = "image/*";
-    fileInput.hidden = true;
-
-    const importButton = documentObject.createElement("button");
-    importButton.type = "button";
-    importButton.className = "btn btn-xs";
-    importButton.textContent = "Import image";
-    importButton.addEventListener("click", () => {
-        fileInput.value = "";
-        fileInput.click();
-    });
-
-    fileInput.addEventListener("change", () => {
-        const pickedFile = Array.from(fileInput.files ?? [])[0] ?? null;
-        fileInput.value = "";
-        if (pickedFile === null) {
-            return;
-        }
-        void importBrowserImageFileForBlock({
-            file: pickedFile,
-            getPluginContext,
-            onError,
-            onImported: (relativePath) => {
-                onSelectPath(relativePath);
-                void refreshList();
-            },
-            renderGeneration,
-            state,
-        });
-    });
-
-    controls.append(filterInput, importButton, fileInput);
+    controls.appendChild(filterInput);
 
     const list = documentObject.createElement("div");
     list.className = "image-block-picker-list";
@@ -748,7 +620,7 @@ function buildVaultImagePickerSection(options) {
             empty.className = "image-block-picker-empty";
             empty.textContent =
                 vaultImages.length === 0
-                    ? "No images in this vault yet. Drop, paste, or import an image."
+                    ? "No images in this vault yet. Import images in Gallery."
                     : "No vault images match this filter.";
             list.replaceChildren(empty);
             return;
@@ -921,80 +793,6 @@ function getOrCreateBlockState(host) {
 }
 
 /**
- * Imports a validated browser `File` or clipboard image into the vault via `createBinaryVaultFile`.
- * Enforces `MAX_VAULT_BINARY_BYTES`, supported MIME allowlist, and post-`arrayBuffer()` disposal guards.
- * @param {{
- *   file: File,
- *   getPluginContext: () => NomPluginContext | null,
- *   onError: (message: string) => void,
- *   onImported: (relativePath: string) => void,
- *   renderGeneration: number,
- *   state: ImageBlockHostState,
- * }} options Import request options.
- */
-async function importBrowserImageFileForBlock(options) {
-    const { file, getPluginContext, onError, onImported, renderGeneration, state } = options;
-    const pluginContext = getPluginContext();
-    const transport = pluginContext?.transport;
-    if (typeof transport?.createBinaryVaultFile !== "function") {
-        onError("Binary file import is unavailable in this environment.");
-        return;
-    }
-    const supportedExtension = resolveSupportedImageExtension(file);
-    if (supportedExtension === null) {
-        onError("Unsupported image format. Drop or paste PNG, JPG, WebP, GIF, BMP, AVIF, ICO, or SVG.");
-        return;
-    }
-    if (typeof file.size === "number" && file.size > MAX_VAULT_BINARY_BYTES) {
-        onError(`Image exceeds the ${formatByteSize(MAX_VAULT_BINARY_BYTES)} binary limit.`);
-        return;
-    }
-    try {
-        const loadedPreferences = await readPluginPreferences(pluginContext?.config);
-        const importFolder = loadedPreferences?.importFolder ?? DEFAULT_IMAGE_PREFERENCES.importFolder;
-        const existingFiles =
-            typeof transport.listVaultFiles === "function" ? await transport.listVaultFiles() : [];
-        if (state.disposed || state.generation !== renderGeneration) {
-            return;
-        }
-        const existingPaths = existingFiles.map((entry) => entry.relativePath);
-        const candidateName =
-            typeof file.name === "string" && file.name.trim().length > 0
-                ? file.name
-                : buildPastedImageFileName(file.type);
-        const targetPath = buildUniqueImportTargetPath(
-            existingPaths,
-            importFolder,
-            candidateName,
-            supportedExtension
-        );
-        const arrayBuffer = await file.arrayBuffer();
-        if (state.disposed || state.generation !== renderGeneration) {
-            return;
-        }
-        if (arrayBuffer.byteLength > MAX_VAULT_BINARY_BYTES) {
-            onError(`Image exceeds the ${formatByteSize(MAX_VAULT_BINARY_BYTES)} binary limit.`);
-            return;
-        }
-        const bytesBase64 = encodeUint8ArrayToBase64(new Uint8Array(arrayBuffer));
-        const created = await transport.createBinaryVaultFile(targetPath, bytesBase64);
-        if (state.disposed || state.generation !== renderGeneration) {
-            return;
-        }
-        onError("");
-        onImported(created.relativePath);
-    } catch (error) {
-        if (!state.disposed && state.generation === renderGeneration) {
-            onError(
-                typeof error?.message === "string" && error.message.length > 0
-                    ? error.message
-                    : "Could not import image into the vault."
-            );
-        }
-    }
-}
-
-/**
  * Returns true when an incoming `.nom` context update remains in inline Edit mode on the same block.
  * @param {ImageBlockHostState} state Per-host state.
  * @param {Readonly<NomHandlerViewContext>} previousNom Previous context.
@@ -1024,12 +822,16 @@ function normalizeEnum(rawValue, allowedValues, fallback) {
 }
 
 /**
- * Extracts and normalizes all six typed `image` block fields once for editor or resting views.
+ * Extracts and normalizes all six typed `app-images_image` block fields once for editor or resting views.
  * @param {NomBlock} block Block AST node.
  */
 function readImageBlockFields(block) {
     return {
-        align: normalizeEnum(getBlockFieldValue(block, "align", "center"), BLOCK_ALIGN_VALUES, "center"),
+        align: normalizeEnum(
+            getBlockFieldValue(block, "align", "center"),
+            BLOCK_ALIGN_VALUES,
+            "center"
+        ),
         alt: getBlockFieldValue(block, "alt", ""),
         backdrop: normalizeEnum(
             getBlockFieldValue(block, "backdrop", "auto"),

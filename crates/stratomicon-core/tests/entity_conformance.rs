@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, BlockRule, CoreApi, CoreError, CreateEntityRequest,
     EntityFilter, EntityValidationStatus, FieldNode, LinkKind, OpenedVaultFile, RawNomSaveResult,
-    RuntimeMode,
+    RulesetOrigin, RuntimeMode,
 };
 
 const ACME_BOARD_MANIFEST: &str = r#"NOM 1.0.0
@@ -195,8 +195,8 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     core.configure_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Verify Schema Introspection exposes app-docs's document, template, 6 STRAT-DOC blocks,
-    // and mandatory Core app-images's image block.
+    // Verify Schema Introspection exposes app-docs's 6 STRAT-DOC blocks plus optional Core
+    // app-images's external-namespaced app-images_image block.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
     assert!(registry.entity_rule("template").is_some());
@@ -208,15 +208,22 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     assert_eq!(
         doc_blocks,
         vec![
+            "app-images_image",
             "callout",
             "checklist",
             "code",
             "heading",
-            "image",
             "properties",
             "text"
         ]
     );
+    let image_rule = registry
+        .block_rules_for_entity("document")
+        .into_iter()
+        .find(|rule| rule.directive() == "app-images_image")
+        .expect("app-images_image block rule must exist when app-images is active");
+    assert_eq!(image_rule.namespace(), "app-images");
+    assert_eq!(image_rule.origin(), RulesetOrigin::External);
     let tpl_blocks: Vec<&str> = registry
         .block_rules_for_entity("template")
         .into_iter()
@@ -224,11 +231,14 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .collect();
     assert_eq!(doc_blocks, tpl_blocks);
 
-    // Excluding optional Core plugins proves mandatory Core owns the 6 STRAT-DOC blocks plus image.
+    // Excluding optional Core plugins proves mandatory Core owns strictly the 6 STRAT-DOC blocks.
     let mut base_only_core = CoreApi::new(RuntimeMode::LocalVault);
     base_only_core
-        .configure_core_plugins_dir_excluding(&core_plugins_dir(), &["pdf"])
-        .expect("core plugins excluding optional pdf must load");
+        .configure_core_plugins_dir_excluding(
+            &core_plugins_dir(),
+            &["app-gallery", "app-images", "pdf"],
+        )
+        .expect("core plugins excluding optional plugins must load");
     let base_doc_blocks: Vec<&str> = base_only_core
         .ruleset_registry()
         .block_rules_for_entity("document")
@@ -242,7 +252,6 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "checklist",
             "code",
             "heading",
-            "image",
             "properties",
             "text"
         ]
@@ -816,7 +825,7 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
                         span: None,
                     }),
                 ],
-                directive: "image".into(),
+                directive: "app-images_image".into(),
                 id: "imgBlk0001".into(),
                 modified: None,
                 span: None,
@@ -865,6 +874,41 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
         field_names,
         vec!["src", "alt", "caption", "align", "width", "backdrop", "x_custom"]
     );
+
+    // Disabling optional Core app-images removes app-images_image from CompiledRegistry,
+    // deactivates app-gallery, and preserves existing app-images_image blocks losslessly.
+    let config_file = vault_dir.join(".stratomicon").join("test-config.nom");
+    core.configure_config_path(&config_file)
+        .expect("configure config path");
+    let disabled_images = core
+        .set_plugin_enabled("app-images", false)
+        .expect("disabling optional app-images must succeed");
+    assert!(!disabled_images.active);
+    assert!(
+        !core
+            .ruleset_registry()
+            .block_rules_for_entity("document")
+            .into_iter()
+            .any(|rule| rule.directive() == "app-images_image"),
+        "disabling app-images must unload app-images_image ruleset"
+    );
+    let gallery_after = core
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "app-gallery")
+        .expect("app-gallery descriptor");
+    assert_eq!(
+        gallery_after.status,
+        stratomicon_core::PluginStatus::DisabledByDependency
+    );
+    let reloaded_without_images = core.get_entity(&created.file.entity.id).expect(
+        "existing document with app-images_image must stay readable when app-images is disabled",
+    );
+    assert_eq!(
+        reloaded_without_images.file.entity.blocks[0].directive,
+        "app-images_image"
+    );
+    assert!(reloaded_without_images.validation.is_conformant());
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

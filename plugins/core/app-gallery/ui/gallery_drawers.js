@@ -3,7 +3,7 @@
 
 /**
  * Safe-DOM Left (`Folders & filters`) and Right (`Details`) `WindowShell` drawer renderers
- * for Stratomicon's multi-window `app-images` workspace.
+ * for Stratomicon's single-window `app-gallery` plugin.
  */
 
 import {
@@ -12,7 +12,7 @@ import {
     formatByteSize,
     formatDimensionsSummary,
     getImageFormatBadge,
-} from "./image_model.js";
+} from "./gallery_model.js";
 
 const FORMAT_FILTER_ORDER = Object.freeze([
     "PNG",
@@ -49,28 +49,26 @@ const FOLDERS_DRAWER_HANDLES = new WeakMap();
  *   container: HTMLElement,
  *   dimensionsByPath: Map<string, { naturalHeight: number, naturalWidth: number }>,
  *   documentObject: Document,
- *   isLightbox: boolean,
  *   onCopyNomBlock: (entry: VaultFileEntry) => void,
  *   onCopyPath: (entry: VaultFileEntry) => void,
  *   onDelete: (entry: VaultFileEntry) => void,
  *   onDuplicate: (entry: VaultFileEntry) => void,
  *   onMove: (entry: VaultFileEntry) => void,
  *   onOpenExternally: (entry: VaultFileEntry) => void,
- *   onOpenInDocuments: (entry: VaultFileEntry) => void,
+ *   onOpenImage: (entry: VaultFileEntry, newWindow: boolean) => void,
  *   onRename: (entry: VaultFileEntry) => void,
  *   onRevealInExplorer: (entry: VaultFileEntry) => void,
- *   onToggleLightbox: (entry: VaultFileEntry) => void,
  *   selectedEntry: VaultFileEntry | null,
  * }} options Drawer render arguments.
  */
 export function renderDetailsDrawer(options) {
     const { container, documentObject, selectedEntry } = options;
     const root = documentObject.createElement("div");
-    root.className = "app-images-drawer-body";
+    root.className = "app-gallery-drawer-body";
 
     if (selectedEntry === null) {
         const empty = documentObject.createElement("p");
-        empty.className = "app-images-drawer-empty";
+        empty.className = "app-gallery-drawer-empty";
         empty.textContent = "Select an image to inspect details and actions.";
         root.appendChild(empty);
         container.replaceChildren(root);
@@ -78,11 +76,11 @@ export function renderDetailsDrawer(options) {
     }
 
     const title = documentObject.createElement("div");
-    title.className = "app-images-detail-title";
+    title.className = "app-gallery-detail-title";
     title.textContent = selectedEntry.fileName;
 
     const metaList = documentObject.createElement("dl");
-    metaList.className = "app-images-detail-list";
+    metaList.className = "app-gallery-detail-list";
     appendMetaRow(documentObject, metaList, "Path", selectedEntry.relativePath);
     appendMetaRow(
         documentObject,
@@ -113,16 +111,13 @@ export function renderDetailsDrawer(options) {
     }
 
     const actions = documentObject.createElement("div");
-    actions.className = "app-images-detail-actions";
+    actions.className = "app-gallery-detail-actions";
     actions.append(
-        makeDetailButton(
-            documentObject,
-            options.isLightbox ? "Back to gallery" : "Open in lightbox",
-            "toggle-lightbox",
-            () => options.onToggleLightbox(selectedEntry)
+        makeDetailButton(documentObject, "Open", "open-image", () =>
+            options.onOpenImage(selectedEntry, false)
         ),
-        makeDetailButton(documentObject, "Open in Documents", "open-documents", () =>
-            options.onOpenInDocuments(selectedEntry)
+        makeDetailButton(documentObject, "Open in new window", "open-image-new-window", () =>
+            options.onOpenImage(selectedEntry, true)
         ),
         makeDetailButton(documentObject, "Copy path", "copy-path", () =>
             options.onCopyPath(selectedEntry)
@@ -198,7 +193,10 @@ export function renderFoldersAndFiltersDrawer(options) {
         handle.onSelectFormat = onSelectFormat;
     }
 
-    if (handle.searchInput.value !== searchQuery && documentObject.activeElement !== handle.searchInput) {
+    if (
+        handle.searchInput.value !== searchQuery &&
+        documentObject.activeElement !== handle.searchInput
+    ) {
         handle.searchInput.value = searchQuery;
     }
 
@@ -226,10 +224,10 @@ export function renderFoldersAndFiltersDrawer(options) {
  */
 function appendMetaRow(documentObject, list, label, value) {
     const dt = documentObject.createElement("dt");
-    dt.className = "app-images-detail-key";
+    dt.className = "app-gallery-detail-key";
     dt.textContent = label;
     const dd = documentObject.createElement("dd");
-    dd.className = "app-images-detail-value";
+    dd.className = "app-gallery-detail-value";
     dd.textContent = value;
     list.append(dt, dd);
 }
@@ -296,13 +294,13 @@ function makeDetailButton(documentObject, label, actionName, onClick, isDanger =
 function makeFolderItem(documentObject, label, count, active, onClick) {
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = active ? "app-images-folder-item is-active" : "app-images-folder-item";
+    button.className = active ? "app-gallery-folder-item is-active" : "app-gallery-folder-item";
     button.setAttribute("aria-pressed", active ? "true" : "false");
     const nameSpan = documentObject.createElement("span");
-    nameSpan.className = "app-images-folder-name";
+    nameSpan.className = "app-gallery-folder-name";
     nameSpan.textContent = label;
     const countSpan = documentObject.createElement("span");
-    countSpan.className = "app-images-folder-count";
+    countSpan.className = "app-gallery-folder-count";
     countSpan.textContent = String(count);
     button.append(nameSpan, countSpan);
     button.addEventListener("click", onClick);
@@ -336,30 +334,30 @@ function makeFormatChip(documentObject, label, active, onClick) {
  */
 function mountFoldersDrawerShell(container, documentObject, callbacks) {
     const root = documentObject.createElement("div");
-    root.className = "app-images-drawer-body";
+    root.className = "app-gallery-drawer-body";
 
     const searchInput = documentObject.createElement("input");
     searchInput.type = "search";
-    searchInput.className = "text-input app-images-drawer-search";
+    searchInput.className = "text-input app-gallery-drawer-search";
     searchInput.placeholder = "Filter images...";
     searchInput.setAttribute("aria-label", "Filter images");
 
     const foldersSection = documentObject.createElement("div");
-    foldersSection.className = "app-images-drawer-section";
+    foldersSection.className = "app-gallery-drawer-section";
     const foldersHeading = documentObject.createElement("div");
-    foldersHeading.className = "app-images-drawer-heading";
+    foldersHeading.className = "app-gallery-drawer-heading";
     foldersHeading.textContent = "Folders";
     const folderList = documentObject.createElement("div");
-    folderList.className = "app-images-folder-list";
+    folderList.className = "app-gallery-folder-list";
     foldersSection.append(foldersHeading, folderList);
 
     const formatsSection = documentObject.createElement("div");
-    formatsSection.className = "app-images-drawer-section";
+    formatsSection.className = "app-gallery-drawer-section";
     const formatsHeading = documentObject.createElement("div");
-    formatsHeading.className = "app-images-drawer-heading";
+    formatsHeading.className = "app-gallery-drawer-heading";
     formatsHeading.textContent = "Formats";
     const formatChips = documentObject.createElement("div");
-    formatChips.className = "app-images-format-chips";
+    formatChips.className = "app-gallery-format-chips";
     formatsSection.append(formatsHeading, formatChips);
 
     root.append(searchInput, foldersSection, formatsSection);

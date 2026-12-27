@@ -1,0 +1,17 @@
+# Core Gallery Plugin (`app-gallery`)
+
+First-party optional Core plugin (`origin core`, `required false`, `requires app-images`, version `0.1.0`) providing Stratomicon's single-window vault image gallery, filter and metadata drawers, image file management, and image import without WASM or external dependencies.
+
+## Capabilities
+
+- **Single-window Gallery workspace (`app-gallery:gallery`, `window_mode single`, `placement top`):** Displays all supported vault images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, `.svg`) in a responsive lazy thumbnail grid with density (`compact`/`medium`/`large`) and sort (`Name A-Z`, `Name Z-A`, `Newest`, `Largest`) controls.
+- **Authoritative Shell file routing:** Opening an image (double-click, `Enter`, or Details `Open` / `Open in new window`) delegates strictly to `shell.openVaultFile(relativePath, { newWindow, siblings })`, routing through `CoreApi::open_vault_file` to `app-images:viewer` or any user-configured file handler in `Settings -> File handling`.
+- **Left `Folders & filters` and Right `Details` drawers:** Search by filename/path, filter by vault folder and image format, inspect dimensions/size/MIME/timestamps, copy vault paths or canonical `.nom` `app-images_image` block snippets, reveal in explorer, open externally, and run validated rename/move/duplicate/delete operations.
+- **Image import into vault:** Supports file picker import, clipboard image paste (`Ctrl+V`), HTML5 drag-and-drop, and desktop Tauri OS external file drop into the active folder or configured default import folder (`assets/images`).
+- **Settings (`Settings -> Gallery`):** Persists device-local `gallery_density` and `import_folder` preferences in `config.nom` under the `app-gallery` plugin scope.
+
+## Dependency & Security Boundaries
+
+- Declares `requires app-images`: disabling `app-images` automatically deactivates `app-gallery` (`disabled_by_dependency`) while preserving its persisted enabled setting, and re-enabling `app-images` reactivates `app-gallery`.
+- All thumbnails, including `.svg`, render strictly through `<img>` elements and never inject raw SVG markup into the DOM.
+- Binary image writes validate vault-relative non-`.nom` paths, strict RFC 4648 base64, and `MAX_VAULT_BINARY_BYTES` (`32 MiB`); OS external path import is restricted to Tauri IPC and verified Core plugins holding `file:write`.

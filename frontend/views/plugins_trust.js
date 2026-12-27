@@ -51,6 +51,7 @@ const STATUS_BADGE_CLASSES = new Map([
     ["active", "plugin-badge plugin-badge-status"],
     ["active_without_wasm", "plugin-badge plugin-badge-status"],
     ["disabled", "plugin-badge plugin-badge-muted"],
+    ["disabled_by_dependency", "plugin-badge plugin-badge-muted"],
     ["disabled_by_external_policy", "plugin-badge plugin-badge-muted"],
     ["disabled_by_wasm", "plugin-badge plugin-badge-muted"],
     ["pending_wasm_approval", "plugin-badge plugin-badge-pending"],
@@ -59,11 +60,13 @@ export const STATUS_LABELS = new Map([
     ["active", "Active"],
     ["active_without_wasm", "Active (WASM off)"],
     ["disabled", "Disabled"],
+    ["disabled_by_dependency", "Disabled (Missing dependency)"],
     ["disabled_by_external_policy", "External plugins disabled"],
     ["disabled_by_wasm", "Disabled (WASM required)"],
     ["pending_wasm_approval", "Pending WASM approval"],
 ]);
 const SUMMARY_HINT_LABELS = new Map([
+    ["disabled_by_dependency", "Dependency required"],
     ["disabled_by_external_policy", "External off"],
     ["disabled_by_wasm", "WASM required"],
     ["pending_wasm_approval", "Pending WASM approval"],

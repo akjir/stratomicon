@@ -414,7 +414,8 @@ mod tests {
         assert_no_null_or_empty_array_values(&plugins_parsed, "stratomicon://plugins");
 
         // T1-T5: Byte-budget regression guards against MCP token bloat.
-        // Compact schema resource covers all 7 bundled Core block rules (6 app-docs + image).
+        // Compact schema resource covers all 7 bundled Core block rules (6 app-docs + app-images_image).
+        // Compact plugins resource covers all 6 bundled Core plugins (app-docs, app-gallery, app-images, app-log, app-sync, pdf).
         assert!(
             tools_list_bytes < 21_000,
             "expected compact tools/list (< 21000 bytes), got {tools_list_bytes}"
@@ -424,8 +425,8 @@ mod tests {
             "expected compact stratomicon://schema (< 12500 bytes), got {schema_resource_bytes}"
         );
         assert!(
-            plugins_resource_bytes < 9_500,
-            "expected compact stratomicon://plugins (< 9500 bytes), got {plugins_resource_bytes}"
+            plugins_resource_bytes < 11_000,
+            "expected compact stratomicon://plugins (< 11000 bytes), got {plugins_resource_bytes}"
         );
         assert!(
             get_schema_bytes < 12_500,

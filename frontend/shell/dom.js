@@ -784,12 +784,13 @@ export function shouldActivateUiPlugin(plugin) {
 }
 
 /**
- * Sorts discovered plugins so required Core plugins activate first, followed by other Core then External plugins.
+ * Sorts discovered plugins topologically by declared `requires` dependencies so dependencies always
+ * load before dependents, tie-breaking deterministically by `required`, `origin`, and `id`.
  * @param {Array<PluginDescriptor>} plugins Plugin descriptor list.
  * @returns {Array<PluginDescriptor>}
  */
 export function sortPluginsForLoad(plugins) {
-    return [...(plugins ?? [])].sort((left, right) => {
+    const baseSorted = [...(plugins ?? [])].sort((left, right) => {
         const leftRequired = left.required ? 0 : 1;
         const rightRequired = right.required ? 0 : 1;
         if (leftRequired !== rightRequired) {
@@ -802,6 +803,86 @@ export function sortPluginsForLoad(plugins) {
         }
         return String(left.id ?? "").localeCompare(String(right.id ?? ""));
     });
+    if (baseSorted.length <= 1) {
+        return baseSorted;
+    }
+
+    /** @type {Map<string, number>} */
+    const rankById = new Map();
+    /** @type {Map<string, PluginDescriptor>} */
+    const byId = new Map();
+    for (let index = 0; index < baseSorted.length; index += 1) {
+        const id = String(baseSorted[index]?.id ?? "");
+        if (id.length > 0 && !byId.has(id)) {
+            rankById.set(id, index);
+            byId.set(id, baseSorted[index]);
+        }
+    }
+
+    /** @type {Map<string, number>} */
+    const inDegree = new Map();
+    /** @type {Map<string, Array<string>>} */
+    const dependentsByDep = new Map();
+    for (const [id, plugin] of byId.entries()) {
+        let count = 0;
+        const seenDeps = new Set();
+        for (const rawDep of plugin.requires ?? []) {
+            if (typeof rawDep !== "string" || rawDep === id || !byId.has(rawDep) || seenDeps.has(rawDep)) {
+                continue;
+            }
+            seenDeps.add(rawDep);
+            count += 1;
+            const list = dependentsByDep.get(rawDep);
+            if (list) {
+                list.push(id);
+            } else {
+                dependentsByDep.set(rawDep, [id]);
+            }
+        }
+        inDegree.set(id, count);
+    }
+
+    /** @type {Array<string>} */
+    const ready = [];
+    for (const [id, degree] of inDegree.entries()) {
+        if (degree === 0) {
+            ready.push(id);
+        }
+    }
+
+    /** @type {Array<PluginDescriptor>} */
+    const ordered = [];
+    /** @type {Set<string>} */
+    const emitted = new Set();
+    while (ready.length > 0) {
+        ready.sort((left, right) => (rankById.get(left) ?? 0) - (rankById.get(right) ?? 0));
+        const nextId = ready.shift();
+        if (nextId === undefined) {
+            break;
+        }
+        const entry = byId.get(nextId);
+        if (entry) {
+            ordered.push(entry);
+            emitted.add(nextId);
+        }
+        for (const dependentId of dependentsByDep.get(nextId) ?? []) {
+            const remaining = (inDegree.get(dependentId) ?? 1) - 1;
+            inDegree.set(dependentId, remaining);
+            if (remaining === 0) {
+                ready.push(dependentId);
+            }
+        }
+    }
+
+    if (ordered.length < baseSorted.length) {
+        for (const plugin of baseSorted) {
+            const id = String(plugin?.id ?? "");
+            if (id.length === 0 || !emitted.has(id)) {
+                ordered.push(plugin);
+            }
+        }
+    }
+    return ordered;
 }
 
 /**

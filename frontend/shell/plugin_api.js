@@ -61,6 +61,7 @@ export function createShellApiForPlugin(
         notify,
         on,
         openEntity,
+        openFileHandlerWindow,
         openVaultFile,
         openVaultPath,
         overlayController,
@@ -249,6 +250,12 @@ export function createShellApiForPlugin(
             }
             return openEntity(entityId.trim(), blockId ?? null, openOptions);
         },
+        openFileHandlerWindow(openedFile, openOptions = {}) {
+            if (!isAlive() || !isCore || typeof openFileHandlerWindow !== "function") {
+                return false;
+            }
+            return openFileHandlerWindow(openedFile, openOptions);
+        },
         openVaultFile(relativePath, openOptions = {}) {
             if (
                 !isAlive() ||
@@ -256,7 +263,7 @@ export function createShellApiForPlugin(
                 typeof relativePath !== "string" ||
                 relativePath.trim().length === 0
             ) {
-                return false;
+                return Promise.resolve(false);
             }
             if (
                 !isCore &&
@@ -264,9 +271,9 @@ export function createShellApiForPlugin(
                     !Array.isArray(plugin.permissions) ||
                     !plugin.permissions.includes("file:read"))
             ) {
-                return false;
+                return Promise.resolve(false);
             }
-            return openVaultFile(relativePath.trim(), openOptions);
+            return Promise.resolve(openVaultFile(relativePath.trim(), openOptions));
         },
         openSettings(tabId) {
             if (!isAuthorizedInteractive()) {

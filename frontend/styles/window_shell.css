@@ -366,19 +366,37 @@
 .tile-drawer-tabs {
     display: flex;
     align-items: center;
-    gap: 2px;
-    padding: 5px 6px;
+    gap: 3px;
+    min-height: 38px;
+    padding: 4px 6px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--surface);
     flex-shrink: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
+    overflow: hidden;
+}
+
+.tile-drawer-tabs[data-tab-mode="compact"] {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(26px, 1fr));
+    gap: 3px;
+}
+
+.tile-drawer-bottom .tile-drawer-tabs[data-tab-mode="compact"] {
+    grid-template-columns: repeat(auto-fill, minmax(30px, 36px));
+}
+
+.tile-drawer-tabs[data-tab-measure="true"] {
+    display: flex;
+    flex-wrap: nowrap;
 }
 
 .tile-drawer-tab {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 4px;
+    min-height: 28px;
+    min-width: 0;
     padding: 3px 7px;
     border: 1px solid transparent;
     border-radius: 4px;
@@ -386,8 +404,53 @@
     color: var(--text-muted);
     font: inherit;
     font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.25;
     cursor: pointer;
     white-space: nowrap;
+    flex: 1 0 auto;
+    transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.tile-drawer-bottom .tile-drawer-tab,
+.tile-drawer-tabs[data-tab-measure="true"] .tile-drawer-tab {
+    flex: 0 0 auto;
+}
+
+.tile-drawer-tab-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tile-drawer-tabs[data-tab-mode="compact"] .tile-drawer-tab {
+    padding: 4px 6px;
+    flex: initial;
+}
+
+.tile-drawer-tabs[data-tab-mode="compact"] .tile-drawer-tab-label {
+    display: none;
+}
+
+.tile-drawer-tabs[data-tab-mode="compact"] .ui-icon-xs {
+    width: 15px;
+    height: 15px;
+}
+
+.tile-drawer-tabs[data-tab-measure="true"] .tile-drawer-tab-label {
+    display: inline;
+}
+
+.tile-drawer-tabs[data-tab-measure="true"] .ui-icon-xs {
+    width: 14px;
+    height: 14px;
+}
+
+.tile-window[data-header-mode="touch-bar"] .tile-drawer-tabs[data-tab-mode="compact"] {
+    grid-template-columns: repeat(auto-fit, minmax(34px, 1fr));
+}
+
+.tile-window[data-header-mode="touch-bar"] .tile-drawer-tab {
+    min-height: 34px;
 }
 
 .tile-drawer-tab:hover {
@@ -395,9 +458,16 @@
     color: var(--text);
 }
 
+.tile-drawer-tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .tile-drawer-tab[aria-selected="true"] {
     background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
     color: var(--accent);
+    font-weight: 600;
 }
 
 .tile-drawer-body {

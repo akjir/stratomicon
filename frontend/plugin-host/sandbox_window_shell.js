@@ -124,6 +124,7 @@ export function createSandboxWindowController(runtimeDeps) {
         right: drawerState.activeRightViewId !== null,
     };
     const lastTabSignatures = { bottom: "", left: "", right: "" };
+    const lastTabStructureSignatures = { bottom: "", left: "", right: "" };
     const activeRenderedViewIds = { bottom: null, left: null, right: null };
     const drawerSides = /** @type {const} */ (["left", "right", "bottom"]);
     let disposed = false;
@@ -240,22 +241,38 @@ export function createSandboxWindowController(runtimeDeps) {
             activeId = defaultView?.id ?? null;
             drawerState[activeKey] = activeId;
         }
-        const tabSignature =
+        const structureSignature =
             list.length <= 1
                 ? "single"
-                : `${activeId ?? ""}|${list.map((view) => `${view.id}:${view.icon}:${view.title}`).join("\u001f")}`;
+                : list.map((view) => `${view.id}:${view.icon}:${view.title}`).join("\u001f");
+        const tabSignature = list.length <= 1 ? "single" : `${activeId ?? ""}|${structureSignature}`;
         if (lastTabSignatures[side] !== tabSignature) {
             lastTabSignatures[side] = tabSignature;
             dom.tabs.hidden = list.length <= 1;
-            if (list.length > 1) {
+            if (list.length <= 1) {
+                lastTabStructureSignatures[side] = "single";
+                dom.tabs.replaceChildren();
+            } else if (lastTabStructureSignatures[side] === structureSignature) {
+                for (const button of dom.tabs.querySelectorAll(".tile-sandbox-drawer-tab")) {
+                    const viewId = button.getAttribute("data-drawer-view-id");
+                    const isSelected = viewId === activeId;
+                    button.setAttribute("aria-selected", String(isSelected));
+                    button.setAttribute("tabindex", isSelected ? "0" : "-1");
+                }
+            } else {
+                lastTabStructureSignatures[side] = structureSignature;
                 const frag = documentObject.createDocumentFragment();
                 for (const view of list) {
+                    const isSelected = view.id === activeId;
                     const btn = documentObject.createElement("button");
                     btn.type = "button";
                     btn.className = "tile-sandbox-drawer-tab";
                     btn.setAttribute("role", "tab");
-                    btn.setAttribute("aria-selected", String(view.id === activeId));
+                    btn.setAttribute("aria-selected", String(isSelected));
+                    btn.setAttribute("aria-label", view.title);
                     btn.setAttribute("data-drawer-view-id", view.id);
+                    btn.setAttribute("tabindex", isSelected ? "0" : "-1");
+                    btn.title = view.title;
                     if (typeof view.icon === "string" && view.icon.length > 0) {
                         const iconDot = documentObject.createElement("span");
                         iconDot.className = "tile-sandbox-drawer-tab-icon";
@@ -269,8 +286,6 @@ export function createSandboxWindowController(runtimeDeps) {
                     frag.appendChild(btn);
                 }
                 dom.tabs.replaceChildren(frag);
-            } else {
-                dom.tabs.replaceChildren();
             }
         }
         if (!isOpen || activeId === null) {
@@ -379,6 +394,67 @@ export function createSandboxWindowController(runtimeDeps) {
         tabsElement.addEventListener("click", onTabClick);
         tabClickCleanups.push(() => tabsElement.removeEventListener("click", onTabClick));
     }
+
+    const onBodyKeyDown = (event) => {
+        if (isDisposed() || event?.defaultPrevented || event?.altKey || event?.ctrlKey || event?.metaKey) {
+            return;
+        }
+        const keyName = String(event?.key ?? "");
+        if (
+            keyName !== "ArrowLeft" &&
+            keyName !== "ArrowRight" &&
+            keyName !== "Home" &&
+            keyName !== "End"
+        ) {
+            return;
+        }
+        const focusedTab =
+            event?.target?.closest?.(".tile-sandbox-drawer-tab[data-drawer-view-id]") ?? null;
+        if (!focusedTab) {
+            return;
+        }
+        const owningSide = drawerSides.find((side) => drawersBySide[side].tabs.contains(focusedTab));
+        if (!owningSide) {
+            return;
+        }
+        const buttons = [
+            ...drawersBySide[owningSide].tabs.querySelectorAll(
+                ".tile-sandbox-drawer-tab[data-drawer-view-id]"
+            ),
+        ];
+        if (buttons.length <= 1) {
+            return;
+        }
+        const currentIndex = buttons.indexOf(focusedTab);
+        const nextIndex =
+            keyName === "Home"
+                ? 0
+                : keyName === "End"
+                  ? buttons.length - 1
+                  : ((currentIndex >= 0 ? currentIndex : 0) +
+                        (keyName === "ArrowRight" ? 1 : -1) +
+                        buttons.length) %
+                    buttons.length;
+        const nextTab = buttons[nextIndex];
+        const nextViewId =
+            nextTab?.dataset?.drawerViewId ?? nextTab?.getAttribute?.("data-drawer-view-id") ?? "";
+        if (!nextTab || nextViewId.length === 0) {
+            return;
+        }
+        event.preventDefault?.();
+        const activeKey =
+            owningSide === "left"
+                ? "activeLeftViewId"
+                : owningSide === "right"
+                  ? "activeRightViewId"
+                  : "activeBottomViewId";
+        explicitActiveSide[owningSide] = true;
+        drawerState[activeKey] = nextViewId;
+        syncDrawersLayout();
+        nextTab.focus?.();
+    };
+    body.addEventListener("keydown", onBodyKeyDown);
+    tabClickCleanups.push(() => body.removeEventListener("keydown", onBodyKeyDown));
 
     const bindDrawerResize = (handleElement, side) => {
         const onPointerDown = (startEvent) => {
@@ -757,6 +833,7 @@ export function createSandboxWindowController(runtimeDeps) {
             disposeAllDrawersForSide(side);
             drawersBySide[side].tabs.replaceChildren();
             lastTabSignatures[side] = "";
+            lastTabStructureSignatures[side] = "";
         }
     });
 

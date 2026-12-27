@@ -219,6 +219,10 @@ export function createWindowTypeRegistrar(context, plugin, registrarOptions = {}
             capabilities: verifiedCapabilities,
             default: Boolean(spec.default),
             description: sanitizeLabelText(spec.description, ""),
+            findWindowForVaultFile:
+                typeof spec.findWindowForVaultFile === "function"
+                    ? spec.findWindowForVaultFile
+                    : null,
             icon,
             minHeightPx: spec.minHeight,
             minWidthPx: spec.minWidth,

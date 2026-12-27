@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Reusable interactive image viewport shared by `<stratomicon-image-viewer>` (standalone
- * `file_handler`) and the `app-images` Lightbox view.
+ * Reusable interactive image viewport shared by the multi-window `app-images:viewer` Tile Window
+ * and the embedded `<stratomicon-image-viewer>` `file_handler` fallback custom element.
  *
  * Provides zoom (`10%` to `1600%`, fit, fit width, `100%`, cursor-anchored `Ctrl/Meta+Wheel`),
  * pointer drag-to-pan, 90-degree rotation with swapped axis layout, horizontal/vertical flip,
@@ -59,10 +59,9 @@ const BACKDROP_LABELS = Object.freeze({
  *   globalObject?: StratomiconGlobalObject,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
- *   onBackToGallery?: (() => void) | null,
  *   onDimensionsLoaded?: ((metrics: { naturalHeight: number, naturalWidth: number, relativePath: string }) => void) | null,
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
- *   onOpenInImages?: ((relativePath: string) => void) | null,
+ *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   preferences?: Partial<import("./image_model.js").ImagePreferences> | null,
  *   siblings?: Array<VaultFileEntry>,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
@@ -100,8 +99,7 @@ export function createImageViewportController(options) {
     };
 
     const dom = buildViewportDom(documentObject, {
-        hasBackToGallery: typeof options.onBackToGallery === "function",
-        hasOpenInImages: typeof options.onOpenInImages === "function",
+        hasOpenInWindow: typeof options.onOpenInWindow === "function",
     });
     options.container.replaceChildren(dom.shell);
 
@@ -380,10 +378,9 @@ export function createImageViewportController(options) {
         dom,
         isInteractionBlocked: options.isInteractionBlocked ?? null,
         navigateSiblingByOffset,
-        onBackToGallery: options.onBackToGallery ?? null,
         onOpenExternally: openCurrentExternally,
-        onOpenInImages: options.onOpenInImages
-            ? () => options.onOpenInImages?.(currentFile.relativePath)
+        onOpenInWindow: options.onOpenInWindow
+            ? () => options.onOpenInWindow?.(currentFile.relativePath)
             : null,
         resetView,
         rotateBy: (deltaDegrees) => {
@@ -515,9 +512,6 @@ function bindViewportInteractions(config) {
         disposers.push(() => target.removeEventListener(type, handler, listenerOptions));
     };
 
-    if (dom.backButton && typeof config.onBackToGallery === "function") {
-        on(dom.backButton, "click", () => config.onBackToGallery());
-    }
     on(dom.prevButton, "click", () => config.navigateSiblingByOffset(-1));
     on(dom.nextButton, "click", () => config.navigateSiblingByOffset(1));
     on(dom.zoomOutButton, "click", () => config.stepZoom(-1));
@@ -536,8 +530,8 @@ function bindViewportInteractions(config) {
     on(dom.openExternalButton, "click", () => {
         void config.onOpenExternally();
     });
-    if (dom.openInImagesButton && typeof config.onOpenInImages === "function") {
-        on(dom.openInImagesButton, "click", () => config.onOpenInImages());
+    if (dom.openInWindowButton && typeof config.onOpenInWindow === "function") {
+        on(dom.openInWindowButton, "click", () => config.onOpenInWindow());
     }
 
     on(dom.image, "dblclick", () => {
@@ -597,7 +591,10 @@ function bindViewportInteractions(config) {
         if (dragState !== null || pointerEvent.button !== 0 || state.fitMode === "fit") {
             return;
         }
-        if (pointerEvent.target === dom.stage && isPointerOnStageScrollbar(dom.stage, pointerEvent)) {
+        if (
+            pointerEvent.target === dom.stage &&
+            isPointerOnStageScrollbar(dom.stage, pointerEvent)
+        ) {
             return;
         }
         dragState = {
@@ -701,9 +698,6 @@ function bindViewportInteractions(config) {
         } else if (key === "ArrowRight") {
             keyboardEvent.preventDefault();
             config.navigateSiblingByOffset(1);
-        } else if (key === "Escape" && typeof config.onBackToGallery === "function") {
-            keyboardEvent.preventDefault();
-            config.onBackToGallery();
         }
     });
 
@@ -713,7 +707,7 @@ function bindViewportInteractions(config) {
 /**
  * Builds the complete safe-DOM structure for the image viewport shell, toolbar, stage, and metadata bar.
  * @param {Document} documentObject DOM factory.
- * @param {{ hasBackToGallery: boolean, hasOpenInImages: boolean }} flags Optional action flags.
+ * @param {{ hasOpenInWindow: boolean }} flags Optional action flags.
  */
 function buildViewportDom(documentObject, flags) {
     const shell = documentObject.createElement("div");
@@ -725,16 +719,6 @@ function buildViewportDom(documentObject, flags) {
     toolbar.setAttribute("role", "toolbar");
     toolbar.setAttribute("aria-label", "Image viewer controls");
 
-    const leadingGroup = documentObject.createElement("div");
-    leadingGroup.className = "image-viewer-toolbar-group";
-
-    let backButton = null;
-    if (flags.hasBackToGallery) {
-        backButton = makeToolbarButton(documentObject, "Gallery", "Back to gallery (Escape)");
-        backButton.setAttribute("data-action", "back-to-gallery");
-        leadingGroup.appendChild(backButton);
-    }
-
     const navGroup = documentObject.createElement("div");
     navGroup.className = "image-viewer-toolbar-group";
     navGroup.hidden = true;
@@ -745,7 +729,6 @@ function buildViewportDom(documentObject, flags) {
     const nextButton = makeToolbarButton(documentObject, "Next", "Next image (Right arrow)");
     nextButton.setAttribute("data-action", "next");
     navGroup.append(prevButton, siblingReadout, nextButton);
-    leadingGroup.appendChild(navGroup);
 
     const zoomGroup = documentObject.createElement("div");
     zoomGroup.className = "image-viewer-toolbar-group";
@@ -799,15 +782,15 @@ function buildViewportDom(documentObject, flags) {
     pixelatedButton.setAttribute("data-action", "pixelated");
     const infoButton = makeToolbarButton(documentObject, "Info", "Toggle metadata bar (I)");
     infoButton.setAttribute("data-action", "info");
-    let openInImagesButton = null;
-    if (flags.hasOpenInImages) {
-        openInImagesButton = makeToolbarButton(
+    let openInWindowButton = null;
+    if (flags.hasOpenInWindow) {
+        openInWindowButton = makeToolbarButton(
             documentObject,
-            "Open in Images",
-            "Open this image in the Images workspace"
+            "Open in window",
+            "Open this image in an Image viewer window"
         );
-        openInImagesButton.setAttribute("data-action", "open-in-images");
-        viewGroup.appendChild(openInImagesButton);
+        openInWindowButton.setAttribute("data-action", "open-in-window");
+        viewGroup.appendChild(openInWindowButton);
     }
     const openExternalButton = makeToolbarButton(
         documentObject,
@@ -817,7 +800,7 @@ function buildViewportDom(documentObject, flags) {
     openExternalButton.setAttribute("data-action", "open-external");
     viewGroup.append(backdropButton, pixelatedButton, infoButton, openExternalButton);
 
-    toolbar.append(leadingGroup, zoomGroup, transformGroup, viewGroup);
+    toolbar.append(navGroup, zoomGroup, transformGroup, viewGroup);
 
     const statusBanner = documentObject.createElement("div");
     statusBanner.className = "image-viewer-status";
@@ -845,7 +828,6 @@ function buildViewportDom(documentObject, flags) {
 
     return {
         actualButton,
-        backButton,
         backdropButton,
         canvas,
         fitButton,
@@ -858,7 +840,7 @@ function buildViewportDom(documentObject, flags) {
         navGroup,
         nextButton,
         openExternalButton,
-        openInImagesButton,
+        openInWindowButton,
         pixelatedButton,
         prevButton,
         resetButton,

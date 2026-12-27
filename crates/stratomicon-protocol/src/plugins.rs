@@ -46,6 +46,8 @@ pub struct PluginDescriptorDto {
     pub id: String,
     /// Technical runtime isolation (`data_model_only`, `iframe_sandbox`, `none`, `wasm_sandbox`).
     pub isolation_level: &'static str,
+    /// Declared `requires` plugin identifiers that are currently missing or inactive.
+    pub missing_dependencies: Vec<String>,
     /// Human-readable display name.
     pub name: String,
     /// Provenance string (`core` or `external`).
@@ -58,6 +60,8 @@ pub struct PluginDescriptorDto {
     pub permissions: Vec<&'static str>,
     /// True when this bundled Core plugin is mandatory and always active.
     pub required: bool,
+    /// Canonical plugin identifiers declared in `plugin.requires`.
+    pub requires: Vec<String>,
     /// Risk category identifier (`declarative_only`, `inspectable_script`, `isolated_ui_context`, `isolated_ui_and_opaque_wasm`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
     pub risk_category: String,
     /// Sentence-case UI badge label (`Low`, `Medium`, `Medium (Sandboxed UI)`, `High (WASM)`, `High (Sandboxed UI + WASM)`, `High (Host access)`, or `High (WASM + host)`).
@@ -66,7 +70,7 @@ pub struct PluginDescriptorDto {
     pub risk_level: &'static str,
     /// Declared `STRAT-RULESET 0.5.0` `.nom` files bundled with this plugin.
     pub rulesets: Vec<RulesetDeclSpec>,
-    /// Operational lifecycle status (`active`, `active_without_wasm`, `disabled`, `disabled_by_external_policy`, `disabled_by_wasm`, or `pending_wasm_approval`).
+    /// Operational lifecycle status (`active`, `active_without_wasm`, `disabled`, `disabled_by_dependency`, `disabled_by_external_policy`, `disabled_by_wasm`, or `pending_wasm_approval`).
     pub status: &'static str,
     /// Optional declarative sync rules.
     pub sync: Option<SyncRuleSpec>,
@@ -123,6 +127,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .collect(),
             id: descriptor.id,
             isolation_level: descriptor.isolation_level.as_str(),
+            missing_dependencies: descriptor.missing_dependencies,
             name: descriptor.name,
             origin: descriptor.origin.as_str(),
             package_format: descriptor.package_format.as_str(),
@@ -133,6 +138,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .map(PluginPermission::as_str)
                 .collect(),
             required: descriptor.required,
+            requires: descriptor.requires,
             risk_category: descriptor.risk_category,
             risk_label: descriptor.risk_label,
             risk_level: descriptor.risk_level.as_str(),

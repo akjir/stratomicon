@@ -18,14 +18,14 @@ use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
     ViewDeclSpec, WasmMode, WasmSpec, WindowCapability, MAX_MANIFEST_BLOCK_HANDLERS,
-    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS,
-    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
-    MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS,
-    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES,
-    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
-    MAX_MANIFEST_WASM_COMMANDS, MAX_MANIFEST_WASM_HOOKS, MAX_WINDOW_MIN_HEIGHT,
-    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
-    PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES,
+    MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
+    MAX_MANIFEST_FILE_HANDLER_EXTENSIONS, MAX_MANIFEST_FILE_HANDLER_MIME_TYPES,
+    MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS,
+    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_MANIFEST_WASM_COMMANDS,
+    MAX_MANIFEST_WASM_HOOKS, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT,
+    MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 use crate::sync_contract::SyncHookKind;
 
@@ -68,11 +68,12 @@ impl PluginManifest {
             return Err(PluginError::InvalidVersion);
         }
         validate_permissions_list(&self.permissions)?;
+        validate_requires(&self.requires, &self.id, self.required)?;
         if self.origin == PluginOrigin::External && self.uses_core_only_features() {
             return Err(PluginError::OriginMismatch);
         }
-        validate_file_handlers(&self.file_handlers)?;
         validate_ui_slots(&self.ui_slots)?;
+        validate_file_handlers(&self.file_handlers, &self.ui_slots, self.ui.is_some())?;
         validate_optional_ui(
             self.ui.as_ref(),
             !self.file_handlers.is_empty() && self.ui_slots.is_empty(),
@@ -81,12 +82,14 @@ impl PluginManifest {
             &self.entity_handlers,
             &self.id,
             self.origin,
+            self.required,
             self.ui.is_some(),
         )?;
         validate_block_handlers(
             &self.block_handlers,
             &self.id,
             self.origin,
+            self.required,
             self.ui.is_some(),
         )?;
         validate_optional_wasm(self.wasm.as_ref())?;
@@ -290,6 +293,7 @@ fn validate_block_handlers(
     handlers: &[BlockHandlerSpec],
     plugin_id: &str,
     origin: PluginOrigin,
+    required: bool,
     has_ui: bool,
 ) -> Result<(), PluginError> {
     if handlers.len() > MAX_MANIFEST_BLOCK_HANDLERS {
@@ -304,7 +308,7 @@ fn validate_block_handlers(
     let mut seen_wildcards: HashSet<&str> = HashSet::new();
     let mut seen_explicit: HashSet<&str> = HashSet::new();
     for handler in handlers {
-        validate_handler_directive(&handler.directive, plugin_id, origin)?;
+        validate_handler_directive(&handler.directive, plugin_id, origin, required)?;
         if !is_valid_custom_element_tag(&handler.tag_name) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
@@ -380,6 +384,7 @@ fn validate_entity_handlers(
     handlers: &[EntityHandlerSpec],
     plugin_id: &str,
     origin: PluginOrigin,
+    required: bool,
     has_ui: bool,
 ) -> Result<(), PluginError> {
     if handlers.len() > MAX_MANIFEST_ENTITY_HANDLERS {
@@ -392,7 +397,7 @@ fn validate_entity_handlers(
     }
     let mut seen_directives = HashSet::with_capacity(handlers.len());
     for handler in handlers {
-        validate_handler_directive(&handler.directive, plugin_id, origin)?;
+        validate_handler_directive(&handler.directive, plugin_id, origin, required)?;
         if !is_valid_custom_element_tag(&handler.tag_name)
             || !seen_directives.insert(handler.directive.as_str())
         {
@@ -402,8 +407,12 @@ fn validate_entity_handlers(
     Ok(())
 }
 
-/// Validates declared `file_handler` entries against bounds, non-`.nom` extensions, and MIME types.
-fn validate_file_handlers(handlers: &[FileHandlerSpec]) -> Result<(), PluginError> {
+/// Validates declared `file_handler` entries against bounds, non-`.nom` extensions, MIME types, and optional `window_slot`.
+fn validate_file_handlers(
+    handlers: &[FileHandlerSpec],
+    ui_slots: &[UiSlotSpec],
+    has_ui: bool,
+) -> Result<(), PluginError> {
     if handlers.len() > MAX_MANIFEST_FILE_HANDLERS {
         return Err(PluginError::ManifestLimitExceeded {
             limit: MAX_MANIFEST_FILE_HANDLERS,
@@ -417,20 +426,35 @@ fn validate_file_handlers(handlers: &[FileHandlerSpec]) -> Result<(), PluginErro
         }
         validate_handler_extensions(&handler.extensions)?;
         validate_handler_mime_types(&handler.mime_types)?;
+        if let Some(window_slot) = &handler.window_slot {
+            if !is_valid_lowercase_identifier(window_slot) {
+                return Err(PluginError::ManifestInvalidValue { line: 1 });
+            }
+            if !has_ui {
+                return Err(PluginError::ManifestMissingField { field: "ui" });
+            }
+            let has_matching_window_slot = ui_slots
+                .iter()
+                .any(|slot| slot.region == UiRegion::Window && slot.id == *window_slot);
+            if !has_matching_window_slot {
+                return Err(PluginError::ManifestInvalidValue { line: 1 });
+            }
+        }
     }
     Ok(())
 }
 
-/// Validates a handler directive name and External `<plugin_id>_` namespace ownership (`STRAT-PLUGIN-005`).
+/// Validates a handler directive name and External/Optional-Core `<plugin_id>_` namespace ownership (`STRAT-PLUGIN-005`).
 fn validate_handler_directive(
     directive: &str,
     plugin_id: &str,
     origin: PluginOrigin,
+    required: bool,
 ) -> Result<(), PluginError> {
     if is_reserved_handler_directive(directive) || !is_valid_lowercase_identifier(directive) {
         return Err(PluginError::ManifestInvalidValue { line: 1 });
     }
-    if origin == PluginOrigin::External {
+    if origin == PluginOrigin::External || !required {
         let Some(rest) = directive
             .strip_prefix(plugin_id)
             .and_then(|after_id| after_id.strip_prefix('_'))
@@ -569,6 +593,33 @@ fn validate_permissions_list(permissions: &[PluginPermission]) -> Result<(), Plu
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
         seen_permissions |= bit;
+    }
+    Ok(())
+}
+
+/// Validates declared `requires` plugin dependency identifiers for bounds, syntax, uniqueness,
+/// non-self-reference, and mandatory-Core prohibition (`STRAT-PLUGIN-004`).
+fn validate_requires(
+    dependencies: &[String],
+    plugin_id: &str,
+    required: bool,
+) -> Result<(), PluginError> {
+    if dependencies.len() > MAX_MANIFEST_DEPENDENCIES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_DEPENDENCIES,
+        });
+    }
+    if required && !dependencies.is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    let mut seen = HashSet::with_capacity(dependencies.len());
+    for dependency in dependencies {
+        if !is_valid_plugin_identifier(dependency) {
+            return Err(PluginError::InvalidIdentifier);
+        }
+        if dependency == plugin_id || !seen.insert(dependency.as_str()) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
     }
     Ok(())
 }

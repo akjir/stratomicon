@@ -169,6 +169,8 @@ pub enum PluginStatus {
     ActiveWithoutWasm,
     /// Plugin was explicitly disabled by user preference.
     Disabled,
+    /// Plugin is inactive because one or more declared `requires` dependencies are missing or inactive.
+    DisabledByDependency,
     /// External plugin is inactive because external plugins are disabled globally.
     DisabledByExternalPolicy,
     /// Plugin requires WASM and was automatically disabled because WASM is off or unavailable.
@@ -185,6 +187,7 @@ impl PluginStatus {
             Self::Active => "active",
             Self::ActiveWithoutWasm => "active_without_wasm",
             Self::Disabled => "disabled",
+            Self::DisabledByDependency => "disabled_by_dependency",
             Self::DisabledByExternalPolicy => "disabled_by_external_policy",
             Self::DisabledByWasm => "disabled_by_wasm",
             Self::PendingWasmApproval => "pending_wasm_approval",

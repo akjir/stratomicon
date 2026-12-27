@@ -18,12 +18,13 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
 5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the workspace (`update-documentation`). Run `scripts/verify.sh` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`; abort on failure.
 
 ## 2. Version Alignment
-1. `Cargo.toml`: set `[workspace.package]` `version = "<VERSION>"`.
+1. `Cargo.toml` and `crates/*/Cargo.toml`: set `[workspace.package]` `version = "<VERSION>"` in root `Cargo.toml`, and inspect every `crates/*/Cargo.toml` for explicit `version = "..."` overrides introduced by commit-time bumps. By default restore `version.workspace = true` so all workspace crates align to `<VERSION>` (or confirm with the user if any crate should retain an independent version).
 2. `crates/stratomicon-app/tauri.conf.json`: set `"version": "<VERSION>"`.
 3. `frontend/index.html` (`#vault-manager-version`) and `frontend/views/vault.js` (`coreVersion` fallback): align fallback version strings to `<VERSION>`.
 4. `README.md`: update the development status or version note if it references a specific version.
-5. Run `cargo check --workspace` to refresh local `Cargo.lock` (gitignored unless explicitly tracked).
-6. Confirm with the user before bumping `plugins/core/*/plugin.nom`, `plugins/core/pdf/wasm/Cargo.toml`, or `plugins/core/pdf/wasm/src/lib.rs` (run `scripts/build-plugin-wasm.sh` if the PDF WASM crate changes so `plugins/core/pdf/pdf_inspector.wasm` stays in sync).
+5. `docs/codebase-map.md` (Section 1.2 Crates and Plugins Version Matrix): update crate and any bumped plugin versions so `scripts/check-rules.py` parity passes.
+6. Run `cargo check --workspace` to refresh local `Cargo.lock` (gitignored unless explicitly tracked).
+7. Confirm with the user before bumping `plugins/core/*/plugin.nom`, `plugins/core/pdf/wasm/Cargo.toml`, or `plugins/core/pdf/wasm/src/abi.rs` (`PLUGIN_INFO_JSON`, running `scripts/build-plugin-wasm.sh` if the PDF WASM crate changes so `plugins/core/pdf/pdf_inspector.wasm` stays in sync).
 
 ## 3. Changelog (`CHANGELOG.md`, Optional)
 Never create `CHANGELOG.md` unless explicitly requested by the user.

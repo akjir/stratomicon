@@ -10,7 +10,9 @@ use stratomicon_library::{
 };
 
 use crate::error::PluginError;
-use crate::manifest::blocks::args::{self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3};
+use crate::manifest::blocks::args::{
+    self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3, SEEN_BIT_4,
+};
 use crate::manifest::types::{
     BlockHandlerSpec, EntityHandlerSpec, FileHandlerMode, FileHandlerSpec,
     DEFAULT_HANDLER_PRIORITY, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
@@ -62,6 +64,7 @@ struct FileHandlerAccumulator {
     mime_types: Vec<String>,
     mode: FileHandlerMode,
     priority: u32,
+    window_slot: Option<String>,
 }
 
 impl FileHandlerAccumulator {
@@ -72,6 +75,7 @@ impl FileHandlerAccumulator {
             mime_types: Vec::new(),
             mode: FileHandlerMode::View,
             priority: DEFAULT_HANDLER_PRIORITY,
+            window_slot: None,
         }
     }
 }
@@ -158,6 +162,7 @@ pub(crate) fn parse_file_handler_block(block: &BlockNode) -> Result<FileHandlerS
         mime_types: accumulator.mime_types,
         mode: accumulator.mode,
         priority: accumulator.priority,
+        window_slot: accumulator.window_slot,
     })
 }
 
@@ -250,6 +255,14 @@ fn apply_file_handler_field(
         "priority" => {
             args::mark_unique_field(seen_mask, SEEN_BIT_3, "priority", line)?;
             accumulator.priority = args::parse_u32_argument(field)?;
+        }
+        "window_slot" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_4, "window_slot", line)?;
+            let raw = args::single_bare_argument(field)?;
+            if !is_valid_lowercase_identifier(raw) {
+                return Err(PluginError::ManifestInvalidValue { line });
+            }
+            accumulator.window_slot = Some(raw.to_owned());
         }
         other => {
             return Err(PluginError::ManifestUnexpectedDirective {

@@ -148,6 +148,41 @@ DOC_SVG_PATH_RE = re.compile(r"\bdocs/assets/[a-z0-9-]+\.svg\b")
 SVG_MATRIX_ROW_RE = re.compile(
     r"^\|\s*\[`(docs/assets/[a-z0-9-]+\.svg)`\]\([^)]+\)\s*\|(.*)$"
 )
+VERSION_MATRIX_HEADING = "### 1.2 Crates and Plugins Version Matrix"
+CRATE_MATRIX_HEADER = "| Crate | Version | Scope | Manifest |"
+PLUGIN_MATRIX_HEADER = "| Plugin ID | Name | Version | Origin | Required | Manifest |"
+CRATE_MATRIX_ROW_RE = re.compile(
+    r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*\[`([^`]+)`\]\(([^)]+)\)\s*\|$"
+)
+PLUGIN_MATRIX_ROW_RE = re.compile(
+    r"^\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*\[`([^`]+)`\]\(([^)]+)\)\s*\|$"
+)
+PLUGIN_NOM_BARE_FIELD_RE = re.compile(r"^(id|version|origin|required)\s+(\S+)$")
+PLUGIN_NOM_NAME_FIELD_RE = re.compile(r'^name\s+"((?:\\.|[^"\\])*)"$')
+VAULT_MANAGER_VERSION_RE = re.compile(r'id="vault-manager-version"[^>]*>Version\s+(\d+\.\d+\.\d+)<')
+VAULT_JS_CORE_VERSION_RE = re.compile(r'coreVersion\s*:\s*"(\d+\.\d+\.\d+)"')
+README_VERSION_RE = re.compile(r"early development \(`(\d+\.\d+\.\d+)`\)")
+ALLOWED_CORE_PLUGIN_IDS_RE = re.compile(
+    r"const\s+ALLOWED_CORE_PLUGIN_IDS\s*:\s*&\[&str\]\s*=\s*&\[([^\]]+)\];",
+    re.DOTALL,
+)
+QUOTED_STRING_LITERAL_RE = re.compile(r'"([^"]+)"')
+PDF_WASM_PLUGIN_INFO_RE = re.compile(
+    r'const\s+PLUGIN_INFO_JSON\s*:\s*&str\s*=\s*r#"(\{[^#]+\})"#;',
+    re.DOTALL,
+)
+VERSION_MATRIX_TRIGGER_PATHS = frozenset(
+    {
+        "Cargo.toml",
+        "README.md",
+        "crates/stratomicon-app/build.rs",
+        "crates/stratomicon-app/tauri.conf.json",
+        "docs/codebase-map.md",
+        "frontend/index.html",
+        "frontend/views/vault.js",
+        "plugins/core/pdf/wasm/src/abi.rs",
+    }
+)
 BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
 RUST_TOOLCHAIN_FILENAME = "rust-toolchain.toml"
 CI_WORKFLOW_REL_PATH = ".github/workflows/ci.yml"
@@ -3176,6 +3211,454 @@ def check_doc_svg_assets(
     check_svg_ownership_matrix(svg_rel_paths, embedded_by_svg, root, errors)
 
 
+def count_braces_outside_strings(line: str) -> tuple[int, int]:
+    """Counts unquoted `{` and `}` characters on a `.nom` line, ignoring comments and strings."""
+    open_count = 0
+    close_count = 0
+    in_string = False
+    escaped = False
+    for character in line:
+        if escaped:
+            escaped = False
+            continue
+        if in_string:
+            if character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "#":
+            break
+        elif character == "{":
+            open_count += 1
+        elif character == "}":
+            close_count += 1
+    return open_count, close_count
+
+
+def parse_plugin_nom_metadata(
+    manifest_path: pathlib.Path,
+    manifest_rel: str,
+    errors: list[str],
+) -> dict[str, str] | None:
+    """Extracts top-level id, name, version, origin, and required metadata from a plugin.nom file."""
+    text = manifest_path.read_text(encoding="utf-8")
+    brace_depth = 0
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        open_count, close_count = count_braces_outside_strings(line)
+        stripped = line.strip()
+        if brace_depth == 1 and open_count == 0 and close_count == 0 and stripped:
+            name_match = PLUGIN_NOM_NAME_FIELD_RE.match(stripped)
+            if name_match is not None:
+                raw_name = name_match.group(1)
+                fields["name"] = raw_name.replace('\\"', '"').replace("\\\\", "\\")
+            else:
+                bare_match = PLUGIN_NOM_BARE_FIELD_RE.match(stripped)
+                if bare_match is not None:
+                    fields[bare_match.group(1)] = bare_match.group(2)
+        brace_depth = max(0, brace_depth + open_count - close_count)
+
+    missing_fields = [key for key in ("id", "name", "version", "origin") if key not in fields]
+    if missing_fields:
+        errors.append(
+            f"{manifest_rel}: missing top-level plugin.nom field(s): {', '.join(missing_fields)}"
+        )
+        return None
+    if not SEMVER_EXACT_RE.match(fields["version"]):
+        errors.append(
+            f"{manifest_rel}: plugin version '{fields['version']}' must be exact SemVer X.Y.Z"
+        )
+    required_value = fields.get("required", "false")
+    if required_value not in {"true", "false"}:
+        errors.append(
+            f"{manifest_rel}: invalid required boolean '{required_value}'"
+        )
+        required_value = "false"
+    return {
+        "id": fields["id"],
+        "name": fields["name"],
+        "version": fields["version"],
+        "origin": fields["origin"],
+        "required": required_value,
+        "manifest": manifest_rel,
+    }
+
+
+def collect_crate_versions(
+    files: list[pathlib.Path],
+    root: pathlib.Path,
+    errors: list[str],
+) -> tuple[dict[str, dict[str, str]], str | None]:
+    """Collects crate names, resolved SemVer versions, scopes, and manifest paths from Cargo.toml files."""
+    root_manifest = root / "Cargo.toml"
+    root_table = load_toml_table(root_manifest, errors, root)
+    workspace = root_table.get("workspace") if isinstance(root_table, dict) else None
+    if not isinstance(workspace, dict):
+        errors.append("Cargo.toml: missing [workspace] table for crate version parity")
+        return {}, None
+
+    workspace_package = workspace.get("package")
+    workspace_version = (
+        workspace_package.get("version") if isinstance(workspace_package, dict) else None
+    )
+    if not isinstance(workspace_version, str) or not SEMVER_EXACT_RE.match(workspace_version):
+        errors.append(
+            f"Cargo.toml: [workspace.package].version must be exact SemVer X.Y.Z (found {workspace_version!r})"
+        )
+        workspace_version = None
+
+    member_dirs = {
+        entry.strip("/")
+        for entry in (workspace.get("members") or [])
+        if isinstance(entry, str) and entry.strip("/")
+    }
+    excluded_dirs = {
+        entry.strip("/")
+        for entry in (workspace.get("exclude") or [])
+        if isinstance(entry, str) and entry.strip("/")
+    }
+
+    discovered_manifests: dict[str, pathlib.Path] = {}
+    for path in files:
+        if path.name != "Cargo.toml":
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        if rel_path == "Cargo.toml":
+            continue
+        discovered_manifests[rel_path] = path
+
+    for member_dir in sorted(member_dirs):
+        member_rel = f"{member_dir}/Cargo.toml"
+        if member_rel not in discovered_manifests:
+            errors.append(f"Cargo.toml: listed workspace member manifest missing '{member_rel}'")
+
+    crates_by_name: dict[str, dict[str, str]] = {}
+    for manifest_rel, manifest_path in sorted(discovered_manifests.items()):
+        crate_dir = manifest_rel.removesuffix("/Cargo.toml")
+        if crate_dir in member_dirs:
+            scope = "workspace"
+        elif crate_dir in excluded_dirs:
+            scope = "standalone"
+        else:
+            errors.append(
+                f"{manifest_rel}: Cargo.toml is neither in Cargo.toml [workspace].members nor [workspace].exclude"
+            )
+            continue
+
+        manifest_table = load_toml_table(manifest_path, errors, root)
+        package = manifest_table.get("package") if isinstance(manifest_table, dict) else None
+        if not isinstance(package, dict):
+            errors.append(f"{manifest_rel}: missing [package] table")
+            continue
+        crate_name = package.get("name")
+        raw_version = package.get("version")
+        if isinstance(raw_version, dict) and raw_version.get("workspace") is True:
+            resolved_version = workspace_version
+        elif isinstance(raw_version, str):
+            resolved_version = raw_version
+        else:
+            resolved_version = None
+        if not isinstance(crate_name, str) or not crate_name:
+            errors.append(f"{manifest_rel}: missing [package].name")
+            continue
+        if resolved_version is None or not SEMVER_EXACT_RE.match(resolved_version):
+            errors.append(
+                f"{manifest_rel}: crate '{crate_name}' must resolve to exact SemVer X.Y.Z "
+                f"(found {raw_version!r})"
+            )
+            continue
+        if crate_name in crates_by_name:
+            errors.append(f"{manifest_rel}: duplicate crate name '{crate_name}'")
+            continue
+        crates_by_name[crate_name] = {
+            "version": resolved_version,
+            "scope": scope,
+            "manifest": manifest_rel,
+        }
+    return crates_by_name, workspace_version
+
+
+def collect_plugin_versions(
+    files: list[pathlib.Path],
+    root: pathlib.Path,
+    errors: list[str],
+) -> dict[str, dict[str, str]]:
+    """Collects plugin manifests under plugins/**/plugin.nom keyed by plugin ID."""
+    plugins_by_id: dict[str, dict[str, str]] = {}
+    for path in sorted(files):
+        if path.name != "plugin.nom":
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        if not rel_path.startswith("plugins/"):
+            continue
+        metadata = parse_plugin_nom_metadata(path, rel_path, errors)
+        if metadata is None:
+            continue
+        plugin_id = metadata["id"]
+        if plugin_id in plugins_by_id:
+            errors.append(
+                f"{rel_path}: duplicate plugin id '{plugin_id}' "
+                f"(already declared in '{plugins_by_id[plugin_id]['manifest']}')"
+            )
+            continue
+        plugins_by_id[plugin_id] = metadata
+    return plugins_by_id
+
+
+def parse_codebase_map_version_matrix(
+    root: pathlib.Path,
+    errors: list[str],
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """Parses Section 1.2 Crates and Plugins Version Matrix tables from docs/codebase-map.md."""
+    codebase_map_path = root / "docs" / "codebase-map.md"
+    if not codebase_map_path.is_file():
+        errors.append("docs/codebase-map.md: missing codebase map for crate/plugin version parity")
+        return {}, {}
+
+    lines = codebase_map_path.read_text(encoding="utf-8").splitlines()
+    in_section = False
+    found_section = False
+    active_table: str | None = None
+    doc_crates: dict[str, dict[str, str]] = {}
+    doc_plugins: dict[str, dict[str, str]] = {}
+
+    for line_no, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped == VERSION_MATRIX_HEADING:
+            in_section = True
+            found_section = True
+            active_table = None
+            continue
+        if not in_section:
+            continue
+        if stripped.startswith(("## ", "### ")):
+            break
+        if stripped == CRATE_MATRIX_HEADER:
+            active_table = "crates"
+            continue
+        if stripped == PLUGIN_MATRIX_HEADER:
+            active_table = "plugins"
+            continue
+        if not stripped.startswith("|") or stripped.startswith("| :---"):
+            continue
+
+        if active_table == "crates":
+            row_match = CRATE_MATRIX_ROW_RE.match(stripped)
+            if row_match is None:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: malformed Crates Version Matrix row"
+                )
+                continue
+            crate_name, version, scope, manifest_rel, link_target = row_match.groups()
+            if link_target != f"../{manifest_rel}":
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: crate '{crate_name}' manifest link "
+                    f"'{link_target}' must match '../{manifest_rel}'"
+                )
+            if crate_name in doc_crates:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: duplicate Crates Version Matrix row for '{crate_name}'"
+                )
+                continue
+            doc_crates[crate_name] = {
+                "version": version,
+                "scope": scope,
+                "manifest": manifest_rel,
+            }
+        elif active_table == "plugins":
+            row_match = PLUGIN_MATRIX_ROW_RE.match(stripped)
+            if row_match is None:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: malformed Plugins Version Matrix row"
+                )
+                continue
+            plugin_id, display_name, version, origin, required, manifest_rel, link_target = (
+                row_match.groups()
+            )
+            if link_target != f"../{manifest_rel}":
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: plugin '{plugin_id}' manifest link "
+                    f"'{link_target}' must match '../{manifest_rel}'"
+                )
+            if plugin_id in doc_plugins:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: duplicate Plugins Version Matrix row for '{plugin_id}'"
+                )
+                continue
+            doc_plugins[plugin_id] = {
+                "name": display_name.strip(),
+                "version": version,
+                "origin": origin,
+                "required": required,
+                "manifest": manifest_rel,
+            }
+
+    if not found_section:
+        errors.append(
+            f"docs/codebase-map.md: missing '{VERSION_MATRIX_HEADING}' section"
+        )
+    return doc_crates, doc_plugins
+
+
+def check_version_mirrors(
+    root: pathlib.Path,
+    crates: dict[str, dict[str, str]],
+    plugins: dict[str, dict[str, str]],
+    workspace_version: str | None,
+    errors: list[str],
+) -> None:
+    """Verifies companion app/frontend/README version mirrors, Core whitelist, and PDF WASM ABI version."""
+    app_crate = crates.get("stratomicon-app")
+    if app_crate is not None:
+        tauri_conf_path = root / "crates" / "stratomicon-app" / "tauri.conf.json"
+        if not tauri_conf_path.is_file():
+            errors.append("crates/stratomicon-app/tauri.conf.json: missing Tauri config")
+        else:
+            try:
+                tauri_conf = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as error:
+                errors.append(f"crates/stratomicon-app/tauri.conf.json: invalid JSON ({error})")
+            else:
+                tauri_version = tauri_conf.get("version") if isinstance(tauri_conf, dict) else None
+                if tauri_version != app_crate["version"]:
+                    errors.append(
+                        f"crates/stratomicon-app/tauri.conf.json: version {tauri_version!r} "
+                        f"must match stratomicon-app version '{app_crate['version']}'"
+                    )
+
+    if workspace_version is not None:
+        index_html_path = root / "frontend" / "index.html"
+        if index_html_path.is_file():
+            index_match = VAULT_MANAGER_VERSION_RE.search(index_html_path.read_text(encoding="utf-8"))
+            if index_match is None or index_match.group(1) != workspace_version:
+                found = index_match.group(1) if index_match is not None else None
+                errors.append(
+                    f"frontend/index.html: #vault-manager-version ({found!r}) "
+                    f"must match workspace version '{workspace_version}'"
+                )
+
+        vault_js_path = root / "frontend" / "views" / "vault.js"
+        if vault_js_path.is_file():
+            vault_match = VAULT_JS_CORE_VERSION_RE.search(vault_js_path.read_text(encoding="utf-8"))
+            if vault_match is None or vault_match.group(1) != workspace_version:
+                found = vault_match.group(1) if vault_match is not None else None
+                errors.append(
+                    f"frontend/views/vault.js: coreVersion fallback ({found!r}) "
+                    f"must match workspace version '{workspace_version}'"
+                )
+
+        readme_path = root / "README.md"
+        if readme_path.is_file():
+            readme_match = README_VERSION_RE.search(readme_path.read_text(encoding="utf-8"))
+            if readme_match is None or readme_match.group(1) != workspace_version:
+                found = readme_match.group(1) if readme_match is not None else None
+                errors.append(
+                    f"README.md: development version note ({found!r}) "
+                    f"must match workspace version '{workspace_version}'"
+                )
+
+    build_rs_path = root / "crates" / "stratomicon-app" / "build.rs"
+    if build_rs_path.is_file():
+        expected_core_ids = sorted(
+            plugin_id
+            for plugin_id, metadata in plugins.items()
+            if metadata["manifest"].startswith("plugins/core/")
+        )
+        whitelist_match = ALLOWED_CORE_PLUGIN_IDS_RE.search(build_rs_path.read_text(encoding="utf-8"))
+        if whitelist_match is None:
+            errors.append(
+                "crates/stratomicon-app/build.rs: missing ALLOWED_CORE_PLUGIN_IDS allowlist"
+            )
+        else:
+            actual_core_ids = sorted(QUOTED_STRING_LITERAL_RE.findall(whitelist_match.group(1)))
+            if actual_core_ids != expected_core_ids:
+                errors.append(
+                    "crates/stratomicon-app/build.rs: ALLOWED_CORE_PLUGIN_IDS "
+                    f"{actual_core_ids} must match plugins/core/*/plugin.nom IDs {expected_core_ids}"
+                )
+
+    pdf_crate = crates.get("stratomicon-pdf-inspector")
+    if pdf_crate is not None:
+        abi_path = root / "plugins" / "core" / "pdf" / "wasm" / "src" / "abi.rs"
+        if not abi_path.is_file():
+            errors.append("plugins/core/pdf/wasm/src/abi.rs: missing PDF WASM ABI source")
+        else:
+            abi_match = PDF_WASM_PLUGIN_INFO_RE.search(abi_path.read_text(encoding="utf-8"))
+            if abi_match is None:
+                errors.append(
+                    "plugins/core/pdf/wasm/src/abi.rs: missing PLUGIN_INFO_JSON literal"
+                )
+            else:
+                try:
+                    info_payload = json.loads(abi_match.group(1))
+                except json.JSONDecodeError as error:
+                    errors.append(
+                        f"plugins/core/pdf/wasm/src/abi.rs: invalid PLUGIN_INFO_JSON ({error})"
+                    )
+                else:
+                    abi_version = info_payload.get("version") if isinstance(info_payload, dict) else None
+                    if abi_version != pdf_crate["version"]:
+                        errors.append(
+                            f"plugins/core/pdf/wasm/src/abi.rs: PLUGIN_INFO_JSON version "
+                            f"{abi_version!r} must match stratomicon-pdf-inspector version "
+                            f"'{pdf_crate['version']}'"
+                        )
+
+
+def check_crate_and_plugin_version_matrix(
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Enforces 1:1 parity between docs/codebase-map.md Section 1.2 and crate/plugin manifests."""
+    actual_crates, workspace_version = collect_crate_versions(files, root, errors)
+    actual_plugins = collect_plugin_versions(files, root, errors)
+    doc_crates, doc_plugins = parse_codebase_map_version_matrix(root, errors)
+
+    for missing_crate in sorted(set(actual_crates) - set(doc_crates)):
+        errors.append(
+            f"docs/codebase-map.md: Crates Version Matrix missing '{missing_crate}' "
+            f"(version '{actual_crates[missing_crate]['version']}')"
+        )
+    for stale_crate in sorted(set(doc_crates) - set(actual_crates)):
+        errors.append(
+            f"docs/codebase-map.md: Crates Version Matrix references unknown crate '{stale_crate}'"
+        )
+    for crate_name in sorted(set(actual_crates) & set(doc_crates)):
+        actual = actual_crates[crate_name]
+        documented = doc_crates[crate_name]
+        for field in ("version", "scope", "manifest"):
+            if documented[field] != actual[field]:
+                errors.append(
+                    f"docs/codebase-map.md: crate '{crate_name}' {field} "
+                    f"'{documented[field]}' does not match manifest '{actual[field]}'"
+                )
+
+    for missing_plugin in sorted(set(actual_plugins) - set(doc_plugins)):
+        errors.append(
+            f"docs/codebase-map.md: Plugins Version Matrix missing '{missing_plugin}' "
+            f"(version '{actual_plugins[missing_plugin]['version']}')"
+        )
+    for stale_plugin in sorted(set(doc_plugins) - set(actual_plugins)):
+        errors.append(
+            f"docs/codebase-map.md: Plugins Version Matrix references unknown plugin '{stale_plugin}'"
+        )
+    for plugin_id in sorted(set(actual_plugins) & set(doc_plugins)):
+        actual = actual_plugins[plugin_id]
+        documented = doc_plugins[plugin_id]
+        for field in ("name", "version", "origin", "required", "manifest"):
+            if documented[field] != actual[field]:
+                errors.append(
+                    f"docs/codebase-map.md: plugin '{plugin_id}' {field} "
+                    f"'{documented[field]}' does not match manifest '{actual[field]}'"
+                )
+
+    check_version_mirrors(root, actual_crates, actual_plugins, workspace_version, errors)
+
+
 def parse_pinned_rust_toolchain(
     root: pathlib.Path,
     errors: list[str],
@@ -3593,6 +4076,13 @@ def main() -> int:
         path.suffix in {".py", ".sh", ".mjs"} for path in files
     ):
         check_script_cross_os_hygiene(files, errors)
+
+    if is_full or args.scope in {"docs", "rust", "plugins"} or any(
+        path.relative_to(ROOT).as_posix() in VERSION_MATRIX_TRIGGER_PATHS
+        or path.name in {"Cargo.toml", "plugin.nom"}
+        for path in files
+    ):
+        check_crate_and_plugin_version_matrix(all_files, errors)
 
     if is_full:
         check_api_contract_parity(all_files, errors)

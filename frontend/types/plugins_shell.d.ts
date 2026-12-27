@@ -212,12 +212,14 @@ interface PluginDescriptor {
     hostPermissionsDeclared?: ReadonlyArray<string>;
     id: string;
     isolationLevel?: PluginIsolationLevel | string;
+    missingDependencies?: string[];
     name: string;
     origin: string;
     packageFormat?: string;
     packageSha256?: string | null;
     permissions?: string[];
     required: boolean;
+    requires?: string[];
     riskCategory?: string;
     riskLabel?: string;
     riskLevel: string;
@@ -754,12 +756,22 @@ interface ShellOpenWindowInfo {
     workspaceId: number;
 }
 
+/** Routing options accepted by `shell.openVaultFile` and `shell.openFileHandlerWindow`. */
+interface ShellOpenVaultFileOptions {
+    mimeType?: string | null;
+    newWindow?: boolean;
+    placement?: string;
+    siblings?: string[] | null;
+    targetWindowId?: string;
+}
+
 /** Registered plugin window type specification stored in `TileWorkspaceStore`. */
 interface TileWindowTypeRegistration {
     canRestore: (() => boolean) | null;
     capabilities: string[];
     default: boolean;
     description: string;
+    findWindowForVaultFile?: ((relativePath: string) => string | null) | null;
     icon: string;
     minHeightPx: number;
     minWidthPx: number;
@@ -776,7 +788,9 @@ interface TileWindowTypeRegistration {
     onOpenVaultFile:
         | ((payload: {
               newWindow: boolean;
+              opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null;
               relativePath: string;
+              siblings?: string[] | null;
               windowId: string;
           }) => void)
         | null;
@@ -1456,6 +1470,10 @@ interface ShellPluginApi {
         blockId?: string | null,
         openOptions?: { newWindow?: boolean; placement?: string }
     ) => boolean;
+    openFileHandlerWindow?: (
+        openedFile: OpenedPluginHandledFile,
+        openOptions?: ShellOpenVaultFileOptions
+    ) => boolean;
     openSettings: (tabId?: string) => void;
     openVault: (
         rawPath: string | null,
@@ -1463,8 +1481,8 @@ interface ShellPluginApi {
     ) => Promise<VaultSnapshot | null>;
     openVaultFile: (
         relativePath: string,
-        openOptions?: { newWindow?: boolean; placement?: string }
-    ) => boolean;
+        openOptions?: ShellOpenVaultFileOptions
+    ) => Promise<boolean> | boolean;
     openVaultSwitcher: () => void;
     rebuildIndex: () => Promise<IndexStats | null>;
     refreshRibbon: () => void;
@@ -1498,6 +1516,7 @@ interface ShellPluginApi {
         capabilities?: string[];
         default?: boolean;
         description?: string;
+        findWindowForVaultFile?: (relativePath: string) => string | null;
         icon?: string;
         id: string;
         minHeight?: number;
@@ -1514,7 +1533,9 @@ interface ShellPluginApi {
         }) => void;
         onOpenVaultFile?: (payload: {
             newWindow: boolean;
+            opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null;
             relativePath: string;
+            siblings?: string[] | null;
             windowId: string;
         }) => void;
         order?: number;
@@ -1743,10 +1764,14 @@ interface ShellPluginManagerContext {
         blockId?: string | null,
         openOptions?: { newWindow?: boolean; placement?: string }
     ) => boolean;
+    openFileHandlerWindow?: (
+        openedFile: OpenedPluginHandledFile,
+        openOptions?: ShellOpenVaultFileOptions
+    ) => boolean;
     openVaultFile: (
         relativePath: string,
-        openOptions?: { newWindow?: boolean; placement?: string }
-    ) => boolean;
+        openOptions?: ShellOpenVaultFileOptions
+    ) => Promise<boolean> | boolean;
     openVaultPath: (
         rawPath: string | null,
         openOptions?: { mustExist?: boolean; seedIfEmpty?: boolean; throwOnError?: boolean }

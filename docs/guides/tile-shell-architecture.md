@@ -24,18 +24,18 @@ Every window plugin declares in `plugin.nom` whether users may open multiple ind
 flowchart TD
     Click["User clicks a plugin icon in Region A (Ribbon)"] --> Mode{"Plugin window_mode?"}
 
-    Mode -->|"multi (e.g. Documents, Task board, External)"| SpawnMulti["Spawn a NEW independent window\nin the active workspace"]
+    Mode -->|"multi (e.g. Documents, Image viewer, Task board)"| SpawnMulti["Spawn a NEW independent window\nin the active workspace"]
     SpawnMulti --> Split["Auto-split focused tile\nalong its longest axis"]
     Split --> Independent["New window gets its own windowId,\nits own drawers, and its own active view"]
 
-    Mode -->|"single (e.g. Diagnostic logs)"| Exists{"Does an instance\nalready exist?"}
+    Mode -->|"single (e.g. Gallery, Diagnostic logs)"| Exists{"Does an instance\nalready exist?"}
     Exists -->|"No (0 open)"| SpawnSingle["Spawn the 1 allowed instance\nin the active workspace"]
     Exists -->|"Yes (in current WS)"| FocusHere["Focus the existing window\n(never creates a duplicate)"]
     Exists -->|"Yes (in another WS)"| SwitchWs["Switch to that workspace\nand focus the existing window"]
 ```
 
-- **Why multi-window is useful:** You can tile two **Documents (`app-docs`)** windows side by side to compare or edit two notes at once (or edit the same `.nom` note in two views synced live through `DocumentStore`), or place two **Task board** windows side by side.
-- **Why single-window is useful:** Utility tools like **Diagnostic logs (`app-log`)** represent one global live stream. Enforcing `window_mode single` prevents accidental duplicate consoles while letting you move that single window to any workspace (`1..9`).
+- **Why multi-window is useful:** You can tile two **Documents (`app-docs`)** windows side by side to compare or edit two notes at once (or edit the same `.nom` note in two views synced live through `DocumentStore`), inspect multiple images side by side in dedicated **Image viewer (`app-images`)** windows opened via file routing (`placement none`, no Ribbon icon), or place two **Task board** windows side by side.
+- **Why single-window is useful:** Vault-wide hubs like **Gallery (`app-gallery`, `requires app-images`)** and global streams like **Diagnostic logs (`app-log`)** represent one workspace-wide view. Enforcing `window_mode single` prevents accidental duplicates while letting you move that single window to any workspace (`1..9`).
 
 ## 3. How Window Tiling & 6-Zone Drag-and-Drop Work
 
@@ -83,7 +83,7 @@ flowchart LR
     H320 -->|"Yes"| Compact2["Hide L/R drawer toggles (all in ⋮ menu)"]
 ```
 
-- **Opt-in drawers only:** If a plugin registers zero drawers (like a Task Board), zero drawer toggle buttons appear in its window header. If `app-docs` registers Left (`Files`, `Search`) and Right (`Backlinks`, `Outgoing links`, `Outline`, `History`) drawers, `[L]` and `[R]` toggle icons appear automatically. Mounted drawer views stay alive across tab switches so search queries and scroll positions persist.
+- **Opt-in drawers only:** If a plugin registers zero drawers (like a Task Board), zero drawer toggle buttons appear in its window header. If `app-docs` registers Left (`Files`, `Search`) and Right (`Backlinks`, `Outgoing`, `Outline`, `History`) drawers, `[L]` and `[R]` toggle icons appear automatically. Multi-view drawer tab bars adapt automatically between full icon+label tabs when space allows and an auto-fitting icon grid with tooltips when narrow so views are never clipped off-screen, with `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard navigation. Mounted drawer views stay alive across tab switches so search queries and scroll positions persist.
 - **Window headers (`6B`):** On desktop (`app.window_header_mode = pinned` by default), tiles show an always-visible `31px` header above the body. Press `Alt+H` or click **Headers pinned** in the Top Bar (or select **Auto (hover-reveal)** in Settings) to switch to border-only resting tiles (`--accent` on the focused tile) where moving the mouse to the top `14px` edge reveals the `31px` header. On touch screens and Android, headers always switch automatically to an always-visible `40px` `touch-bar`.
 
 ## 6. Responsive Layout: Desktop, Tablet, and Mobile (`< 640px`)
@@ -108,7 +108,7 @@ From a plugin's viewpoint, **no plugin ever touches Shell DOM, `fetch()`, or Tau
 1. **External JS UI plugins** sit behind a hard `<iframe sandbox="allow-scripts">` wall (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`). Inside their window, they still get full visual freedom (`stratomicon-ui.css`, all 7 safe-DOM `context.ui` namespaces with 19 component builders, live theme/density/motion sync, Command Palette actions via `context.shell.registerCommand`, and `windowShell` drawers coordinated with the host window header over `plugin-bridge/1` RPC). If an external frame fails or crashes, an in-place crash card offers `"Retry plugin"` (`handle.retry()`) without disturbing BSP tile geometry.
 2. **Declarative-only plugins** (`task-tracker`) execute zero JavaScript and zero WebAssembly; the Shell renders their `.nom` view definitions natively as multi-window tiles with Kanban board drag-and-drop, roving-tabindex keyboard row navigation, and persisted filter/sort state.
 3. **Sandboxed WASM plugins** (`pdf` or external compute) run in a fuel-metered, memory-capped `wasmi` ABI v2 sandbox reading files only via streaming host slices, with hash-pinned user approval for external binaries.
-4. **Verified Core plugins (`app-docs`, `app-images`, `app-log`, `app-sync`, `pdf`)** are verified at build time by the SHA-256 Core whitelist (`crates/stratomicon-app/build.rs`) and run in the Shell realm for zero-latency 60fps typing. Crucially, `app-docs`, `app-images`, `app-sync`, and `app-log` have **zero hardcoded hooks in `frontend/`**: they use the exact same `context.shell`, `windowShell`, `context.ui`, and `context.state` abstractions as any other plugin.
+4. **Verified Core plugins (`app-docs`, `app-sync`, `app-log` mandatory; `app-images`, `app-gallery`, `pdf` optional)** are verified at build time by the SHA-256 Core whitelist (`crates/stratomicon-app/build.rs`) and run in the Shell realm for zero-latency 60fps typing. Crucially, `app-docs`, `app-sync`, `app-log`, `app-images`, and `app-gallery` have **zero hardcoded hooks in `frontend/`**: they use the exact same `context.shell`, `windowShell`, `context.ui`, and `context.state` abstractions as any other plugin.
 
 ### Example: How Entity-Blind Routing Works Without Hardcoding `app-docs`
 
@@ -130,11 +130,11 @@ sequenceDiagram
     Notes->>Notes: Open document view & scroll to block
 ```
 
-If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, mandatory Core `app-docs`, `app-images`, `app-log`, and `app-sync` are completely absent and the bare Tile Shell still works cleanly with Workspaces `1..9`, Vault switching, Settings, External plugins, and Declarative views.
+If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, mandatory Core `app-docs`, `app-log`, and `app-sync` are completely absent (while optional Core `app-images`, `app-gallery`, and `pdf` are independently toggleable in Settings -> Plugins) and the bare Tile Shell still works cleanly with Workspaces `1..9`, Vault switching, Settings, External plugins, and Declarative views.
 
 ## 8. Frontend Module Structure and Enforced Layer DAG
 
-The `frontend/` directory contains 107 vanilla ES-module JS files organized into five strict unidirectional dependency ranks (0 circular ES-module SCCs, verified automatically by `scripts/check-rules.py` via `FRONTEND_LAYER_ALLOWED_DEPS`), paired with an eight-file CSS cascade (`frontend/styles/*.css` + `frontend/stratomicon-ui/stratomicon-ui.css`), five ambient static type contracts (`frontend/types/*.d.ts` + `jsconfig.json` + `frontend/jsconfig.strict.json` with `strictNullChecks: true`), 48 Node test suites (500 tests), and a zero-dependency headless Chromium CDP smoke suite (`scripts/run-frontend-e2e.mjs`):
+The `frontend/` directory contains 109 vanilla ES-module JS files organized into five strict unidirectional dependency ranks (0 circular ES-module SCCs, verified automatically by `scripts/check-rules.py` via `FRONTEND_LAYER_ALLOWED_DEPS`), paired with an eight-file CSS cascade (`frontend/styles/*.css` + `frontend/stratomicon-ui/stratomicon-ui.css`), five ambient static type contracts (`frontend/types/*.d.ts` + `jsconfig.json` + `frontend/jsconfig.strict.json` with `strictNullChecks: true`), 50 Node test suites (565 tests), and a zero-dependency headless Chromium CDP smoke suite (`scripts/run-frontend-e2e.mjs`):
 
 ![Stratomicon frontend layered architecture and enforced module DAG](../assets/frontend-module-architecture.svg)
 

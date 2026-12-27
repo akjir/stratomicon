@@ -92,12 +92,12 @@
 
   <!-- Plugin Block -->
   <rect x="40" y="422" width="548" height="72" rx="5" class="band-purple" />
-  <text x="64" y="442" class="mono-purple">stratomicon-mermaid_diagram b7mRm1 2026-12-06T12:00:00Z {</text>
-  <text x="80" y="458" class="mono-muted">source "flowchart LR; A --&gt; B"</text>
+  <text x="64" y="442" class="mono-purple">app-images_image b7iMg1 2026-12-06T12:00:00Z {</text>
+  <text x="80" y="458" class="mono-muted">src "media/diagram.png"  |  alt "Overview"</text>
   <text x="64" y="474" class="mono-purple">}</text>
-  <text x="364" y="442" class="label-md">Plugin Block (&lt;id&gt;_&lt;noun&gt;)</text>
-  <text x="364" y="460" class="label-muted">Preserved losslessly even if</text>
-  <text x="364" y="476" class="label-muted">plugin is disabled (NOM-EXT-001)</text>
+  <text x="364" y="442" class="label-md">Opt Core / Ext (&lt;id&gt;_&lt;noun&gt;)</text>
+  <text x="364" y="460" class="label-muted">Read-only if plugin disabled;</text>
+  <text x="364" y="476" class="label-muted">lossless in Raw (NOM-EXT-001)</text>
 
   <!-- Sync Tombstone -->
   <rect x="40" y="502" width="548" height="58" rx="5" class="band-amber" />
@@ -127,7 +127,7 @@
   <text x="646" y="278" class="title-sm">2. Layer 2: Declarative Semantics (STRAT-RULESET 0.5.0)</text>
   <text x="646" y="296" class="mono-purple">crates/stratomicon-ruleset/  (compiled from active plugins only)</text>
   <line x1="646" y1="306" x2="1156" y2="306" stroke="#4c386e" />
-  <text x="646" y="326" class="label-muted">• Compiles rulesets (app-docs, app-images, external) into immutable Arc&lt;CompiledRegistry&gt;.</text>
+  <text x="646" y="326" class="label-muted">• Compiles active rulesets (Core, namespaced Opt Core &amp; External) into Arc&lt;CompiledRegistry&gt;.</text>
   <text x="646" y="344" class="label-muted">• 13 regex-free O(L) primitives + namespace isolation + Schema Introspection for generic UI/MCP.</text>
   <text x="646" y="362" class="label-muted">• Structured write-gate blocks Matched-entity Error diagnostics (schema_validation_failed).</text>
   <text x="646" y="382" class="mono-purple">Reads, raw .nom saves, SQLite indexing, and NOM Sync stay strictly non-blocking.</text>

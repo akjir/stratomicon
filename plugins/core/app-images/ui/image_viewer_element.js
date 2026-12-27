@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * `<stratomicon-image-viewer>` Web Component implementing the `file_handler` surface for
- * `app-images` inside `app-docs` and standalone preview mounts.
+ * `<stratomicon-image-viewer>` Web Component providing the embedded `file_handler` fallback
+ * surface for `app-images` when hosted inline inside a `vault_file_host` surface.
  */
 
 import {
-    APP_IMAGES_WINDOW_TYPE_ID,
+    APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
     collectVaultImageFiles,
     extractParentFolder,
     readPluginPreferences,
@@ -26,8 +26,8 @@ const VIEWER_STATES = new WeakMap();
 let activeShellHandle = null;
 
 /**
- * Registers the active Tile App Shell handle so the standalone viewer can hand off to the
- * multi-window `Images` workspace when `app-images` is activated.
+ * Registers the active Tile App Shell handle so the embedded viewer can hand off to a dedicated
+ * `Image viewer` Tile Window when `app-images` is active.
  * @param {Readonly<ShellPluginApi> | null} shellApi Active Shell API or `null` on teardown.
  */
 export function setViewerActiveShellHandle(shellApi) {
@@ -60,7 +60,9 @@ export function registerImageViewerElement(globalObject = globalThis) {
     }
     registry.define(
         IMAGE_VIEWER_TAG_NAME,
-        buildImageViewerClass(/** @type {typeof HTMLElement} */ (/** @type {unknown} */ (rawBaseElement)))
+        buildImageViewerClass(
+            /** @type {typeof HTMLElement} */ (/** @type {unknown} */ (rawBaseElement))
+        )
     );
 }
 
@@ -119,7 +121,7 @@ function disposeViewerHost(host) {
 }
 
 /**
- * Loads sibling images in the same vault folder for Prev/Next navigation inside the standalone viewer.
+ * Loads sibling images in the same vault folder for Prev/Next navigation inside the embedded viewer.
  * @param {PluginFileHostContext} pluginContext Active plugin context.
  * @param {string} relativePath Current vault-relative image path.
  * @returns {Promise<Array<VaultFileEntry>>}
@@ -191,11 +193,11 @@ function mountViewerIntoHost(host, pluginContext) {
                 }
             );
         },
-        onOpenInImages:
+        onOpenInWindow:
             activeShellHandle && typeof activeShellHandle.spawnWindow === "function"
                 ? (relativePath) => {
-                      activeShellHandle?.spawnWindow(APP_IMAGES_WINDOW_TYPE_ID, {
-                          launchParams: { mode: "lightbox", relativePath },
+                      activeShellHandle?.spawnWindow(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, {
+                          launchParams: { relativePath },
                       });
                   }
                 : null,

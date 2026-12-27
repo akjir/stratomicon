@@ -208,6 +208,17 @@ export const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "gallery",
+        [
+            ["rect", { height: "8", rx: "1.5", width: "8", x: "3", y: "3" }],
+            ["rect", { height: "8", rx: "1.5", width: "8", x: "13", y: "3" }],
+            ["rect", { height: "8", rx: "1.5", width: "8", x: "3", y: "13" }],
+            ["rect", { height: "8", rx: "1.5", width: "8", x: "13", y: "13" }],
+            ["circle", { cx: "6", cy: "6", r: "0.9" }],
+            ["polyline", { points: "4 10 6.5 7.5 10 10.5" }],
+        ],
+    ],
+    [
         "grid",
         [
             ["rect", { height: "7", rx: "1", width: "7", x: "3", y: "3" }],
@@ -273,17 +284,17 @@ export const ICON_DEFINITIONS = new Map([
     [
         "links-in",
         [
-            ["path", { d: "M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.5 1.5" }],
-            ["path", { d: "M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.5-1.5" }],
-            ["polyline", { points: "4 4 4 8 8 8" }],
+            ["path", { d: "M10 20H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4" }],
+            ["polyline", { points: "14 7 9 12 14 17" }],
+            ["line", { x1: "20", x2: "9", y1: "12", y2: "12" }],
         ],
     ],
     [
         "links-out",
         [
-            ["path", { d: "M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.5 1.5" }],
-            ["path", { d: "M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.5-1.5" }],
-            ["polyline", { points: "16 4 20 4 20 8" }],
+            ["path", { d: "M10 20H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4" }],
+            ["polyline", { points: "15 7 20 12 15 17" }],
+            ["line", { x1: "9", x2: "20", y1: "12", y2: "12" }],
         ],
     ],
     [

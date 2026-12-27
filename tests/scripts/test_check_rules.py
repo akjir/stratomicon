@@ -807,5 +807,188 @@ class FrontendLayerBoundaryTests(unittest.TestCase):
         self.assertEqual(errors, [], f"expected no errors, got: {errors}")
 
 
+class CrateAndPluginVersionMatrixTests(unittest.TestCase):
+    """Verifies check_crate_and_plugin_version_matrix enforces 1:1 manifest and doc parity."""
+
+    def _build_valid_workspace(self, root: pathlib.Path) -> list[pathlib.Path]:
+        files_to_write = {
+            "Cargo.toml": (
+                "[workspace]\n"
+                'members = ["crates/stratomicon-core", "crates/stratomicon-app"]\n'
+                'exclude = ["plugins/core/pdf/wasm"]\n'
+                "\n"
+                "[workspace.package]\n"
+                'version = "0.10.0"\n'
+            ),
+            "crates/stratomicon-core/Cargo.toml": (
+                "[package]\n"
+                'name = "stratomicon-core"\n'
+                "version.workspace = true\n"
+            ),
+            "crates/stratomicon-app/Cargo.toml": (
+                "[package]\n"
+                'name = "stratomicon-app"\n'
+                "version.workspace = true\n"
+            ),
+            "crates/stratomicon-app/tauri.conf.json": '{\n  "version": "0.10.0"\n}\n',
+            "crates/stratomicon-app/build.rs": (
+                'const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-docs", "pdf"];\n'
+            ),
+            "frontend/index.html": (
+                '<div class="vault-manager-version" id="vault-manager-version">Version 0.10.0</div>\n'
+            ),
+            "frontend/views/vault.js": 'const state = { coreVersion: "0.10.0" };\n',
+            "README.md": "> Stratomicon is in early development (`0.10.0`).\n",
+            "plugins/core/app-docs/plugin.nom": (
+                "NOM 1.0.0\n\n"
+                "plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {\n"
+                "    plugin_spec 0.4.0\n"
+                "    id app-docs\n"
+                '    name "Documents"\n'
+                "    version 0.10.0\n"
+                "    origin core\n"
+                "    required true\n"
+                "    ui_slot slot-documents 2026-12-25T00:00:00Z {\n"
+                "        id documents\n"
+                '        title "Documents {nested}"\n'
+                "    }\n"
+                "}\n"
+            ),
+            "plugins/core/pdf/plugin.nom": (
+                "NOM 1.0.0\n\n"
+                "plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {\n"
+                "    plugin_spec 0.4.0\n"
+                "    id pdf\n"
+                '    name "PDF viewer"\n'
+                "    version 0.1.0\n"
+                "    origin core\n"
+                "}\n"
+            ),
+            "plugins/core/pdf/wasm/Cargo.toml": (
+                "[package]\n"
+                'name = "stratomicon-pdf-inspector"\n'
+                'version = "0.1.0"\n'
+            ),
+            "plugins/core/pdf/wasm/src/abi.rs": (
+                'const PLUGIN_INFO_JSON: &str =\n'
+                '    r#"{"abiVersion":2,"pluginId":"pdf","version":"0.1.0","commands":["inspect_pdf"],"hooks":[]}"#;\n'
+            ),
+            "plugins/examples/mock-external/plugin.nom": (
+                "NOM 1.0.0\n\n"
+                "plugin 8mCkExT4rN 2026-12-24T00:00:00Z {\n"
+                "    plugin_spec 0.4.0\n"
+                "    id mock-external\n"
+                '    name "Mock external plugin"\n'
+                "    version 0.1.0\n"
+                "    origin external\n"
+                "}\n"
+            ),
+            "docs/codebase-map.md": (
+                "# Stratomicon Codebase Map\n\n"
+                "### 1.2 Crates and Plugins Version Matrix\n\n"
+                "| Crate | Version | Scope | Manifest |\n"
+                "| :--- | :--- | :--- | :--- |\n"
+                "| `stratomicon-core` | `0.10.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |\n"
+                "| `stratomicon-app` | `0.10.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |\n"
+                "| `stratomicon-pdf-inspector` | `0.1.0` | `standalone` | [`plugins/core/pdf/wasm/Cargo.toml`](../plugins/core/pdf/wasm/Cargo.toml) |\n\n"
+                "| Plugin ID | Name | Version | Origin | Required | Manifest |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "| `app-docs` | Documents | `0.10.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |\n"
+                "| `pdf` | PDF viewer | `0.1.0` | `core` | `false` | [`plugins/core/pdf/plugin.nom`](../plugins/core/pdf/plugin.nom) |\n"
+                "| `mock-external` | Mock external plugin | `0.1.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |\n"
+            ),
+        }
+        paths: list[pathlib.Path] = []
+        for relative_path, content in files_to_write.items():
+            full_path = root / relative_path
+            full_path.parent.mkdir(parents=True, exist_ok=True)
+            full_path.write_text(content, encoding="utf-8", newline="\n")
+            paths.append(full_path)
+        return paths
+
+    def _run_matrix_check(self, overrides: dict[str, str | None] | None = None) -> list[str]:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-version-matrix-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            paths = self._build_valid_workspace(root)
+            path_by_rel = {path.relative_to(root).as_posix(): path for path in paths}
+            if overrides:
+                for relative_path, content in overrides.items():
+                    target = root / relative_path
+                    if content is None:
+                        if target.exists():
+                            target.unlink()
+                        path_by_rel.pop(relative_path, None)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(content, encoding="utf-8", newline="\n")
+                        path_by_rel[relative_path] = target
+            errors: list[str] = []
+            CHECK_RULES.check_crate_and_plugin_version_matrix(
+                sorted(path_by_rel.values()),
+                errors,
+                root=root,
+            )
+            return errors
+
+    def test_accepts_synchronized_workspace_and_real_repo(self) -> None:
+        self.assertEqual(self._run_matrix_check(), [])
+        repo_errors: list[str] = []
+        CHECK_RULES.check_crate_and_plugin_version_matrix(
+            CHECK_RULES.iter_workspace_files(),
+            repo_errors,
+            root=REPO_ROOT,
+        )
+        self.assertEqual(repo_errors, [], f"real repo errors: {repo_errors}")
+
+    def test_detects_crate_and_plugin_matrix_drift(self) -> None:
+        stale_map = (
+            "# Stratomicon Codebase Map\n\n"
+            "### 1.2 Crates and Plugins Version Matrix\n\n"
+            "| Crate | Version | Scope | Manifest |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `stratomicon-core` | `0.9.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |\n"
+            "| `stratomicon-ghost` | `0.10.0` | `workspace` | [`crates/stratomicon-ghost/Cargo.toml`](../crates/stratomicon-ghost/Cargo.toml) |\n"
+            "| `stratomicon-pdf-inspector` | `0.1.0` | `standalone` | [`plugins/core/pdf/wasm/Cargo.toml`](../plugins/core/pdf/wasm/Cargo.toml) |\n\n"
+            "| Plugin ID | Name | Version | Origin | Required | Manifest |\n"
+            "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+            "| `app-docs` | Documents | `0.1.0` | `core` | `false` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |\n"
+            "| `stale-plugin` | Stale | `0.1.0` | `external` | `false` | [`plugins/examples/stale/plugin.nom`](../plugins/examples/stale/plugin.nom) |\n"
+        )
+        errors = self._run_matrix_check({"docs/codebase-map.md": stale_map})
+        joined = "\n".join(errors)
+        self.assertIn("stratomicon-core", joined)
+        self.assertIn("stratomicon-app", joined)
+        self.assertIn("stratomicon-ghost", joined)
+        self.assertIn("app-docs", joined)
+        self.assertIn("pdf", joined)
+        self.assertIn("stale-plugin", joined)
+
+    def test_detects_mirror_and_whitelist_drift(self) -> None:
+        errors = self._run_matrix_check(
+            {
+                "crates/stratomicon-app/tauri.conf.json": '{\n  "version": "0.9.0"\n}\n',
+                "frontend/index.html": (
+                    '<div class="vault-manager-version" id="vault-manager-version">Version 0.9.0</div>\n'
+                ),
+                "frontend/views/vault.js": 'const state = { coreVersion: "0.9.0" };\n',
+                "README.md": "> Stratomicon is in early development (`0.9.0`).\n",
+                "crates/stratomicon-app/build.rs": (
+                    'const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-docs"];\n'
+                ),
+                "plugins/core/pdf/wasm/src/abi.rs": (
+                    'const PLUGIN_INFO_JSON: &str =\n'
+                    '    r#"{"abiVersion":2,"pluginId":"pdf","version":"0.2.0","commands":["inspect_pdf"],"hooks":[]}"#;\n'
+                ),
+            }
+        )
+        joined = "\n".join(errors)
+        self.assertIn("tauri.conf.json", joined)
+        self.assertIn("frontend/index.html", joined)
+        self.assertIn("frontend/views/vault.js", joined)
+        self.assertIn("README.md", joined)
+        self.assertIn("build.rs", joined)
+        self.assertIn("abi.rs", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, nomFilesEqual, parseTagsInput } from "./editor_model.js";
-import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
+import { findBlockRule, getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
 import {
     isValidNomBlockChildren,
     sanitizeIncomingEntityFile,
@@ -492,6 +492,12 @@ export async function startInlineEdit(runtime, controllers, nextTarget, paneId) 
     if (pane === null || pane.activeDetail === null || !pane.editMode) {
         return;
     }
+    if (
+        nextTarget?.kind === "block" &&
+        !isBlockInlineEditable(runtime, pane, nextTarget.blockId ?? null)
+    ) {
+        return;
+    }
     const capturedGeneration = runtime.state.vaultGeneration;
     const expectedEntityId = pane.activeDetail.file.entity.id;
     controllers.save.clearAutoSaveTimer(pane.paneId);
@@ -532,6 +538,38 @@ export async function startInlineEdit(runtime, controllers, nextTarget, paneId) 
     pane.highlightedBlockId = null;
     pane.inlineTarget = nextTarget;
     controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
+}
+
+/**
+ * Returns true when `blockId` in `pane` is backed by an active schema rule or `block_handler`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Active pane runtime.
+ * @param {string | null} blockId Candidate target block ID.
+ * @returns {boolean}
+ */
+function isBlockInlineEditable(runtime, pane, blockId) {
+    if (typeof blockId !== "string" || blockId.length === 0) {
+        return true;
+    }
+    const activeFile =
+        pane.document?.state?.draftFile ?? pane.draftFile ?? pane.activeDetail?.file ?? null;
+    const entity = activeFile?.entity ?? null;
+    if (!entity || !Array.isArray(entity.blocks)) {
+        return true;
+    }
+    const targetBlock = entity.blocks.find((candidate) => candidate.id === blockId) ?? null;
+    if (targetBlock === null) {
+        return true;
+    }
+    const blockRule = findBlockRule(
+        runtime.state.activeSchema,
+        entity.directive,
+        targetBlock.directive
+    );
+    const hasBlockHandler = Boolean(
+        runtime.shell.nomViews?.resolveBlockHandler?.(entity.directive, targetBlock.directive)
+    );
+    return hasBlockHandler || blockRule !== null;
 }
 
 /**

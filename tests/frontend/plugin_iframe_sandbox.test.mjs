@@ -7125,3 +7125,73 @@ test("Pass 4 regressions: sandbox drawer unmount guards prevent post-abort sibli
         process.off("unhandledRejection", onUnhandledRejection);
     }
 });
+
+test("sandbox drawer tabs expose title/aria-label/roving tabindex, preserve DOM nodes on switch, and handle arrow keyboard navigation", () => {
+    const doc = createMockDocument();
+    const rootElement = doc.createElement("div");
+    doc.body.appendChild(rootElement);
+    const abortController = new AbortController();
+    const cleanups = [];
+    const controller = createSandboxWindowController({
+        documentObject: doc,
+        getDimensions: () => ({ height: 500, width: 800 }),
+        initialDrawerState: { rightOpen: true },
+        lifecycleSignal: abortController.signal,
+        mountedCleanups: cleanups,
+        reportPluginError() {},
+        rootElement,
+        sendRpcRequest: async () => ({ ok: true }),
+    });
+
+    try {
+        for (const spec of [
+            { default: true, icon: "links-in", id: "view-1", order: 10, title: "Backlinks" },
+            { default: false, icon: "links-out", id: "view-2", order: 20, title: "Outgoing" },
+            { default: false, icon: "outline", id: "view-3", order: 30, title: "Outline" },
+        ]) {
+            controller.windowShellApi.registerDrawerView("right", {
+                ...spec,
+                mount(container) {
+                    container.textContent = spec.title;
+                },
+            });
+        }
+
+        const rightTabs = rootElement.querySelector(".tile-sandbox-drawer-right .tile-sandbox-drawer-tabs");
+        const initialButtons = [...rightTabs.querySelectorAll(".tile-sandbox-drawer-tab")];
+        assert.equal(initialButtons.length, 3);
+        assert.equal(rightTabs.listenerCount(), 1, "sandbox drawer tabs must keep one delegated click listener");
+        assert.equal(initialButtons[0].title, "Backlinks");
+        assert.equal(initialButtons[0].getAttribute("aria-label"), "Backlinks");
+        assert.equal(initialButtons[0].getAttribute("tabindex"), "0");
+        assert.equal(initialButtons[1].getAttribute("tabindex"), "-1");
+
+        const bodyElement = rootElement.querySelector(".tile-sandbox-window-body");
+        initialButtons[0].focus();
+        bodyElement.dispatchEvent({ key: "ArrowRight", target: initialButtons[0], type: "keydown" });
+        assert.equal(initialButtons[1].getAttribute("aria-selected"), "true");
+        assert.equal(initialButtons[1].getAttribute("tabindex"), "0");
+        assert.equal(initialButtons[0].getAttribute("tabindex"), "-1");
+        assert.equal(doc.activeElement, initialButtons[1]);
+
+        bodyElement.dispatchEvent({ key: "End", target: initialButtons[1], type: "keydown" });
+        assert.equal(initialButtons[2].getAttribute("aria-selected"), "true");
+        assert.equal(doc.activeElement, initialButtons[2]);
+
+        bodyElement.dispatchEvent({ key: "Home", target: initialButtons[2], type: "keydown" });
+        assert.equal(initialButtons[0].getAttribute("aria-selected"), "true");
+        assert.equal(doc.activeElement, initialButtons[0]);
+
+        assert.deepEqual(
+            [...rightTabs.querySelectorAll(".tile-sandbox-drawer-tab")],
+            initialButtons,
+            "sandbox drawer tab switches must preserve existing button DOM nodes"
+        );
+    } finally {
+        for (const cleanup of [...cleanups]) {
+            cleanup();
+        }
+    }
+    const bodyAfter = rootElement.querySelector(".tile-sandbox-window-body");
+    assert.equal(bodyAfter.listenerCount(), 0, "teardown must detach sandbox drawer keyboard listener");
+});

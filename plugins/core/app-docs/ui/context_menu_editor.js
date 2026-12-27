@@ -8,6 +8,7 @@
 import { computeHeadingNumbers } from "./editor_model.js";
 import { inlineToDisplayText } from "./inline.js";
 import {
+    findBlockRule,
     findBlockRulesForEntityNode,
     formatDirectiveLabel,
     getBlockDirectFields,
@@ -48,6 +49,9 @@ export function buildBlockMenuItems(blockId, context) {
         return buildWorkspaceMenuItems(context);
     }
 
+    const targetBlock = activeEntity.blocks[blockIndex];
+    const isBlockSupported =
+        findBlockRule(state.activeSchema, activeEntity.directive, targetBlock.directive) !== null;
     const totalBlocks = activeEntity.blocks.length;
     const quickAddDirective = resolveQuickAddBlockDirective(state.activeSchema, activeEntity);
     /** @type {Array<ContextMenuItem>} */
@@ -62,11 +66,13 @@ export function buildBlockMenuItems(blockId, context) {
             { type: "separator" }
         );
     }
-    items.push(
-        {
+    if (isBlockSupported) {
+        items.push({
             label: "Edit block",
             onSelect: () => actions.startInlineBlock(blockId, paneId),
-        },
+        });
+    }
+    items.push(
         {
             label: "Copy block link",
             onSelect: () => actions.copyInterlink(`[[${activeEntity.id}:${blockId}]]`),

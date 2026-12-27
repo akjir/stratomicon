@@ -559,6 +559,10 @@ export function registerTypeInternal(map, registration) {
             : [],
         default: Boolean(registration.default),
         description: sanitizeLabel(registration.description, 160, ""),
+        findWindowForVaultFile:
+            typeof registration.findWindowForVaultFile === "function"
+                ? registration.findWindowForVaultFile
+                : null,
         icon: typeof registration.icon === "string" && registration.icon ? registration.icon : "plug",
         minHeightPx: clampFiniteNumber(registration.minHeightPx ?? registration.minHeight, 140, 1200, 180),
         minWidthPx: clampFiniteNumber(registration.minWidthPx ?? registration.minWidth, 180, 1600, 280),
@@ -568,6 +572,8 @@ export function registerTypeInternal(map, registration) {
                 : null,
         mount: typeof registration.mount === "function" ? registration.mount : null,
         onOpenEntity: typeof registration.onOpenEntity === "function" ? registration.onOpenEntity : null,
+        onOpenVaultFile:
+            typeof registration.onOpenVaultFile === "function" ? registration.onOpenVaultFile : null,
         order: Number.isFinite(registration.order) ? registration.order : 100,
         origin: registration.origin === "core" ? "core" : "external",
         placement,

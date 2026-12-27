@@ -440,6 +440,7 @@ export function createShellHost(options) {
         on,
         onSandboxIframeMounted: options.onSandboxIframeMounted,
         openEntity: actions.openEntity,
+        openFileHandlerWindow: actions.openFileHandlerWindow,
         openVaultFile: actions.openVaultFile,
         openVaultPath: vaultLifecycle.openVaultPath,
         overlayController,

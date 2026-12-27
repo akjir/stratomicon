@@ -10,6 +10,7 @@ export {
     cloneNomAst,
     collectUsedBlockIds,
     formatDirectiveLabel,
+    formatNamespacedDirectiveLabel,
     getBlockDirectFields,
     getBlockField,
     getBlockFieldBool,

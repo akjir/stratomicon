@@ -16,7 +16,7 @@ Stratomicon's App Shell (`frontend/`) provides a domain-neutral three-region win
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
 
-Every plugin (including mandatory Core `app-docs`, `app-images`, `app-sync`, and `app-log`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
+Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, and optional Core `app-images` and `app-gallery`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
 
 ![Plugin isolation architecture and uniform abstraction layers](../assets/plugin-isolation-architecture.svg)
 
@@ -27,7 +27,7 @@ Every plugin (including mandatory Core `app-docs`, `app-images`, `app-sync`, and
 | **Declarative-Only** | `task-tracker` | Host built-in renderer (0 JS, 0 WASM) | `DataModelOnly` (`Low` risk) | Multi-window (`table`, `list`, `board`) |
 | **External JS UI** | `mock-external` | Dedicated `<iframe sandbox="allow-scripts">` per window | `IframeSandbox` (`Medium (Sandboxed UI)`): opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC | `window_mode single` or `multi` + in-frame `windowShell` drawers + all 7 `context.ui` namespaces |
 | **Sandboxed WASM** | `pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
-| **Verified Core** | `app-docs`, `app-images`, `app-sync`, `app-log`, `pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-images` (`multi` + file/block handlers), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `pdf` (lazy file handler) |
+| **Verified Core** | `app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `app-images` (`multi` viewer `placement none` + `window_slot` file/block handlers), `app-gallery` (`single`, `requires app-images`), `pdf` (lazy file handler) |
 
 ### Window Cardinality, Drag Zones, and Entity-Blind Routing
 
@@ -62,7 +62,7 @@ sequenceDiagram
 2. **Use Per-Window Drawers Instead of Global Sidebars:** Register side or bottom panels dynamically on each window instance with `windowContext.windowShell.registerDrawerView("left" | "right" | "bottom", spec)`. The Shell automatically renders toggle buttons only for sides you use and switches between inline docked panes (`>= 520px`) and window-scoped slide-over overlays (`< 520px`).
 3. **Zero Direct I/O & Strict Capability Proxies:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen injected namespaces: `context.shell`, `windowContext.windowShell`, `context.ui` (all 7 safe-DOM namespaces in both Core and External iframes), `context.transport`, `context.config`, `context.files`, `context.state`, `context.log` (rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval; `cancelJob` enabled for any `system_fs:*`), and `context.signal`. Interactive host actions (`notify`, `openEntity`, `openVaultFile`, `openSettings`, `showConfirm`, `showPrompt`, `copyText`, non-Core `focusWindow`/`spawnWindow`) require active focus without modal occlusion, and external `openFileExternally` requires declared+approved `os:launch` plus user activation.
 4. **Safe DOM & Tier 2 Design Tokens Only:** Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Build UI with `context.ui` or `createElement`/`textContent`/`replaceChildren`, style strictly with `STRAT-UI` Tier 2 CSS custom properties (no hardcoded UI colors), prefix plugin selectors with `<plugin_id>-*`, and request icons via `shell.createIcon(name, extraClass)` or `context.ui.dom.createSvgIcon`.
-5. **Entity-Blind Collaboration:** To open a `.nom` document or vault file from any plugin or declarative view, call `shell.openEntity(entityId, blockId)` or `shell.openVaultFile(relativePath)`. Never assume `"app-docs"` or hardcode another plugin's ID.
+5. **Entity-Blind Collaboration & Authoritative File Routing:** To open a `.nom` document or vault file from any plugin or declarative view, call `shell.openEntity(entityId, blockId)` or `await shell.openVaultFile(relativePath, { newWindow?, siblings? })`. Never assume `"app-docs"` or hardcode another plugin's ID; `openVaultFile` follows `CoreApi::open_vault_file` (`Settings -> File handling`, `file_handler.window_slot`, `external_open`, and `vault_file_host` fallback).
 6. **Deterministic Per-Window & Plugin Teardown:** Pass `windowContext.signal` to per-window listeners and `context.signal` to plugin-wide listeners, guard post-`await` resumes against `signal.aborted`, and return cleanup disposers from both `mount()` and `activate()`.
 
 ## 3. Step-by-Step: Building a Tile Window Plugin
@@ -317,7 +317,7 @@ Call `context.state.markDirty()` on restorable UI changes (debounced `450 ms` an
 
 Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when adding custom `.nom` building blocks without extending `STRAT-DOC`:
 
-1. **Three-Tier Naming:** Only mandatory Core plugins own unprefixed `STRAT-DOC` directives (`app-docs`: `document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`; `app-images`: `image`). Every Optional Core (`pdf`) and External plugin (`stratomicon-mermaid`) MUST use `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`).
+1. **Three-Tier Naming & Optional Core Parity:** Only mandatory Core `app-docs` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`). Every Optional Core plugin (`app-images`: `app-images_image`, future `table`, `pdf`) and External plugin (`stratomicon-mermaid`: `stratomicon-mermaid_diagram`) MUST declare `namespace <plugin_id>` and `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and `stratomicon-core` (`RulesetOrigin::External`). Disabling the plugin removes its ruleset and block handler so existing blocks render read-only in Display mode while remaining losslessly editable in Raw `.nom` mode.
 2. **Offline Vendored Assets (`vendor/`):** Place verbatim upstream ESM chunks under `<plugin-root>/vendor/` with upstream license files and `vendor/THIRD_PARTY_NOTICES.json` pinning lowercase SHA-256 digests and GPL-3.0-compatible SPDX licenses (`0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`), checked automatically by `python3 scripts/check-rules.py`.
 3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>`, exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point, and mounting output inside an open `ShadowRoot`.
 4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, and rely on `app-docs`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
@@ -326,17 +326,22 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 
 ### Mandatory Core Multi-Window Documents Workspace: `app-docs` (`plugins/core/app-docs/`)
 
-- **100% pure plugin:** Declares `version 0.10.0`, `required true`, `region window` (`id documents`, `window_mode multi`, `capabilities nom_entity_host vault_file_host`, `default true`), `config_modules editor history`, and `region settings` (`editor`). Zero hardcoded references in `frontend/`.
+- **100% pure plugin:** Declares `version 0.11.0`, `required true`, `region window` (`id documents`, `window_mode multi`, `capabilities nom_entity_host vault_file_host`, `default true`), `config_modules editor history`, and `region settings` (`editor`). Zero hardcoded references in `frontend/`.
 - **Shared vault services + independent window instances:** Maintains shared `CatalogStore`, `DocumentStore`, and `SaveQueue` once per activation. Each tiled `app-docs` window hosts one active document or vault file view with Back/Forward history (no internal document tabs), Left drawers (`Files` with full `PluginFilesApi` CRUD, `Search`), and Right drawers (`Backlinks`, `Outgoing links`, `Outline`, `History` with diff/source preview and OCC restore). Editing uses granular block/field patching and Core ChangeGroups for multi-action Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), and opening the same `.nom` file in two tiled `app-docs` windows stays synchronized live through `DocumentStore.retain(windowId)`.
 
-### Mandatory Core Multi-Window Images Workspace: `app-images` (`plugins/core/app-images/`)
+### Optional Core Multi-Window Image Viewer & `.nom` Block: `app-images` (`plugins/core/app-images/`)
 
-- Declares `version 0.10.0`, `required true`, `permissions config:read config:write file:read file:write`, zero WASM, `region window` (`id images`, `window_mode multi`), `region settings` (`id images-settings`, title `"Images"`), `file_handler` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, `.svg`), `ruleset_file` (`rulesets/image.nom`), `block_handler` (directive `image`, `applies_to *`), `config_section` (`config`, `device_only`), and `sync` (`binary_atomic`).
-- Provides the multi-window **Images** gallery and lightbox workspace (Left `Folders & filters` drawer, Right `Details` drawer with CRUD actions, clipboard paste and OS drag-and-drop binary import, per-window `context.state`), the standalone `<stratomicon-image-viewer>` file handler (zoom `10%..1600%`, fit/width/100%, cursor wheel zoom, drag pan, rotate, flip, 4 backdrops, pixelated mode, keyboard shortcuts, sibling navigation, `bytesBase64` Blob fallback, `trimPluginMemory`), and the `.nom` `<stratomicon-image-block>` Framed Block Card handler.
+- Declares `version 0.11.0`, `required false`, read-only `permissions config:read config:write file:read`, zero WASM, `region window` (`id viewer`, `window_mode multi`, `placement none`, no Ribbon icon), `region settings` (`id images-settings`, title `"Images"`), `file_handler fh-images` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, `.svg` with `window_slot viewer`), `ruleset_file` (`rulesets/image.nom` under `namespace app-images`), `block_handler bh-image` (directive `app-images_image`, `applies_to *`), `config_section` (`config`, `device_only`), and `sync` (`binary_atomic`).
+- Provides the multi-window **Image viewer** Tile Window opened automatically by Shell file routing (zoom `10%..1600%`, fit/width/100%, cursor wheel zoom, drag pan, rotate, flip, reset, 4 backdrops, pixelated toggle, metadata info bar, Prev/Next sibling navigation, external open, keyboard shortcuts, `trimPluginMemory`), the embedded `<stratomicon-image-viewer>` fallback with `"Open in window"`, viewer-only `Settings -> Images`, and the `.nom` `<stratomicon-image-block>` Framed Block Card handler (existing vault image picker only; resting `Open` invokes `shell.openVaultFile`; disabling `app-images` turns existing `app-images_image` blocks read-only in Display mode).
+
+### Optional Core Single-Window Vault Image Gallery & Import: `app-gallery` (`plugins/core/app-gallery/`)
+
+- Declares `version 0.1.0`, `required false`, `requires app-images`, `permissions config:read config:write file:read file:write`, zero WASM, `region window` (`id gallery`, `window_mode single`, `placement top`, `icon gallery`), `region settings` (`id gallery-settings`, title `"Gallery"`), and `config_section` (`config`, `device_only`).
+- Provides the single-window **Gallery** vault image overview (lazy thumbnail grid, Left `Folders & filters` drawer, Right `Details` drawer with metadata, `Copy .nom block` emitting `app-images_image`, and file CRUD) and owns all vault image imports (file picker, HTML5 drag-and-drop, clipboard paste, and Tauri OS external drops). Opening any image routes through `shell.openVaultFile(relativePath, { newWindow, siblings })`. Disabling `app-images` automatically transitions `app-gallery` to `DisabledByDependency`.
 
 ### Mandatory Core Sync & Conflict Center: `app-sync` (`plugins/core/app-sync/`)
 
-- Declares `version 0.1.0`, `required true`, `permissions config:read config:write file:read file:write sync:manage`, `config_modules sync`, `region top_bar` (`sync-conflicts`), and `region settings` (`sync-settings`).
+- Declares `version 0.1.0`, `required true`, `permissions config:read config:write sync:manage`, `config_modules sync`, `region top_bar` (`id sync-status`), and `region settings` (`id sync`).
 - Owns WebDAV connection configuration and probing (`Settings -> Sync`), the Top Bar live sync/conflict status pill, and the multi-device Conflict Center (inspecting block diffs and resolving conflicts).
 
 ### Mandatory Core Single-Window Diagnostics: `app-log` (`plugins/core/app-log/`)
@@ -346,7 +351,7 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 
 ### Optional Core File-Handler + WASM ABI v2: `pdf` (`plugins/core/pdf/`)
 
-- Declares `.pdf` `file_handler`, `sync` rules (`binary_atomic`), and optional `wasmi` ABI v2 binary (`pdf_inspector.wasm`) streaming files in `64 KiB` slices via `stratomicon_host::{file_size, read_file_slice}`.
+- Declares `version 0.1.0`, `.pdf` `file_handler`, `sync` rules (`binary_atomic`), and optional `wasmi` ABI v2 binary (`pdf_inspector.wasm`, `stratomicon-pdf-inspector` `0.1.0`) streaming files in `64 KiB` slices via `stratomicon_host::{file_size, read_file_slice}`.
 - Build, test, and package:
 
 ```bash
@@ -358,10 +363,10 @@ rustup target add wasm32-unknown-unknown
 
 ### Reference External Sandboxed Tile Window Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
-- Pure vanilla JS external plugin (`plugin_spec 0.4.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) with an opt-in Left drawer (`Sandbox info`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
+- Pure vanilla JS external plugin (`version 0.1.0`, `plugin_spec 0.4.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) with an opt-in Left drawer (`Sandbox info`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
 - Install into `<vault>/.stratomicon/plugins/` (unpacked or via `./scripts/pack-plugin.sh plugins/examples/mock-external`) and enable **Allow external plugins** in Settings to test sandboxed `<iframe sandbox="allow-scripts">` execution, zero-reparent tiling across splits and workspaces, `config.nom` persistence, and `PLUGIN:mock-external` logging.
 
 ### Reference Zero-Code Declarative Views: `task-tracker` (`plugins/examples/task-tracker/`)
 
-- Ships only `plugin.nom`, `rulesets/tasks.nom`, and three `NOM Base 1.0.0` `view_file` definitions (`task-board.nom`, `task-table.nom`, `task-list.nom`) with zero JS and zero WASM (`DeclarativeOnly`, `Low` risk).
+- Ships `version 0.1.0` with only `plugin.nom`, `rulesets/tasks.nom`, and three `NOM Base 1.0.0` `view_file` definitions (`task-board.nom`, `task-table.nom`, `task-list.nom`) with zero JS and zero WASM (`DeclarativeOnly`, `Low` risk).
 - When external plugins are enabled, the Shell automatically registers **Task board**, **Task table**, and **Task list** as `window_mode multi` Tile Windows in Region A (Ribbon) so you can tile a Kanban board directly beside `.nom` documents. Clicking any task triggers `shell.openEntity(...)`, opening it inside any active `nom_entity_host` window cleanly.

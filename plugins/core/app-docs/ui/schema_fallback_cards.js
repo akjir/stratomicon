@@ -103,30 +103,37 @@ export function describeUnsupportedNode(kind, directive, inactiveHandler) {
         const pluginLabel = inactiveHandler.pluginName || inactiveHandler.pluginId;
         const pluginId = inactiveHandler.pluginId;
         const status = inactiveHandler.status || "disabled";
+        if (status === "disabled_by_dependency") {
+            return {
+                badge: "Dependency missing",
+                message: `Provided by plugin "${pluginLabel}" (${pluginId}), which requires inactive dependencies. Enable them in Settings or edit in Raw .nom mode. Raw fields are preserved below.`,
+                reason: status,
+            };
+        }
         if (status === "disabled_by_external_policy") {
             return {
                 badge: "External plugins off",
-                message: `Provided by external plugin "${pluginLabel}" (${pluginId}). Enable external plugins in Settings to render this ${kind}.`,
+                message: `Provided by external plugin "${pluginLabel}" (${pluginId}). Enable external plugins in Settings or edit in Raw .nom mode. Raw fields are preserved below.`,
                 reason: status,
             };
         }
         if (status === "disabled_by_wasm") {
             return {
                 badge: "WASM disabled",
-                message: `Provided by plugin "${pluginLabel}" (${pluginId}). Enable WebAssembly in Settings to render this ${kind}.`,
+                message: `Provided by plugin "${pluginLabel}" (${pluginId}). Enable WebAssembly in Settings or edit in Raw .nom mode. Raw fields are preserved below.`,
                 reason: status,
             };
         }
         if (status === "pending_wasm_approval") {
             return {
                 badge: "Approval required",
-                message: `Provided by plugin "${pluginLabel}" (${pluginId}), which requires approval in Settings to render this ${kind}.`,
+                message: `Provided by plugin "${pluginLabel}" (${pluginId}), which requires approval in Settings or editing in Raw .nom mode. Raw fields are preserved below.`,
                 reason: status,
             };
         }
         return {
             badge: "Plugin disabled",
-            message: `Rendered by disabled plugin "${pluginLabel}" (${pluginId}). Raw fields are preserved below.`,
+            message: `Rendered by disabled plugin "${pluginLabel}" (${pluginId}). Enable the plugin or edit in Raw .nom mode. Raw fields are preserved below.`,
             reason: status,
         };
     }
@@ -137,13 +144,13 @@ export function describeUnsupportedNode(kind, directive, inactiveHandler) {
         const prefix = directive.slice(0, underscoreIndex);
         return {
             badge: fallbackBadge,
-            message: `No active plugin handles "${directive}" (plugin prefix "${prefix}"). Raw fields are preserved below.`,
+            message: `No active plugin handles "${directive}" (plugin prefix "${prefix}"). Edit in Raw .nom mode. Raw fields are preserved below.`,
             reason: "missing_plugin",
         };
     }
     return {
         badge: fallbackBadge,
-        message: `No active plugin or schema supports "${directive}". Raw fields are preserved below.`,
+        message: `No active plugin or schema supports "${directive}". Edit in Raw .nom mode. Raw fields are preserved below.`,
         reason: "unsupported",
     };
 }

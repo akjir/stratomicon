@@ -51,7 +51,7 @@
 
   <!-- Title & Legend -->
   <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
-  <text x="28" y="57" class="label-muted">108 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
+  <text x="28" y="57" class="label-muted">109 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
 
   <g transform="translate(28, 70)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
@@ -170,7 +170,7 @@
 
   <!-- ================= RANK 3: shell/ ================= -->
   <rect x="740" y="132" width="226" height="426" rx="8" class="card-shell" />
-  <text x="752" y="154" class="title-sm">shell/ (16 JS)</text>
+  <text x="752" y="154" class="title-sm">shell/ (17 JS)</text>
   <text x="752" y="170" class="mono-purple">Tile App Shell Orchestrator</text>
   <line x1="752" y1="179" x2="954" y2="179" stroke="#4a3a66" />
   <text x="752" y="197" class="label-md">Allowed deps: all Rank 0-2</text>
@@ -187,6 +187,7 @@
   <text x="752" y="407" class="label-muted">• chrome_bindings.js + dom.js</text>
   <text x="752" y="426" class="label-muted">• startup recovery + live i18n</text>
   <text x="752" y="445" class="label-muted">• system theme/density/motion</text>
+  <text x="752" y="464" class="label-muted">• file_routing.js (openVaultFile)</text>
 
   <rect x="752" y="490" width="202" height="56" rx="5" class="sub-card" />
   <text x="762" y="508" class="mono-purple">Zero Core Plugin Hardcodes</text>
@@ -207,9 +208,9 @@
   <text x="1000" y="300" class="title-sm">Core Plugins (Realm)</text>
   <text x="1000" y="316" class="mono">plugins/core/ (SHA-256)</text>
   <line x1="1000" y1="325" x2="1160" y2="325" stroke="#2c4461" />
-  <text x="1000" y="343" class="label-muted">• app-docs / app-images</text>
-  <text x="1000" y="359" class="label-muted">• app-sync / app-log</text>
-  <text x="1000" y="375" class="label-muted">• pdf (optional core)</text>
+  <text x="1000" y="343" class="label-muted">• app-docs / sync / log (req)</text>
+  <text x="1000" y="359" class="label-muted">• app-images / gallery (opt)</text>
+  <text x="1000" y="375" class="label-muted">• pdf (optional core + WASM)</text>
   <text x="1000" y="395" class="mono">0 frontend/ imports</text>
   <text x="1000" y="409" class="mono-muted">Frozen context.* only</text>
 
@@ -309,7 +310,7 @@
   <rect x="888" y="661" width="254" height="56" rx="5" class="card-rank0" />
   <text x="900" y="679" class="label-md">scripts/check-rules.py + Tests</text>
   <text x="900" y="695" class="mono-green">FRONTEND_LAYER_ALLOWED_DEPS</text>
-  <text x="900" y="709" class="mono-muted">49 suites + Chromium E2E checks</text>
+  <text x="900" y="709" class="mono-muted">50 suites + Chromium E2E checks</text>
 
   <text x="622" y="738" class="label-muted">• Zero cross-peer imports inside Rank 2 (declarative/tiling/views/plugin-host).</text>
   <text x="622" y="755" class="label-muted">• Blocks innerHTML/eval/export * from and isolates __TAURI__/fetch in transport/.</text>

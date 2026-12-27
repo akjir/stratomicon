@@ -2,15 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Settings -> Images` view controller persisting `app-images` viewer, gallery,
- * and import preferences in `config.nom`.
+ * Safe-DOM `Settings -> Images` view controller persisting device-local `app-images` viewer
+ * preferences in `config.nom`.
  */
 
-import {
-    DEFAULT_IMAGE_PREFERENCES,
-    normalizeImagePreferences,
-    normalizeImportFolder,
-} from "./image_model.js";
+import { normalizeImagePreferences } from "./image_model.js";
 
 /** @type {ReadonlyArray<readonly [string, string]>} */
 const BACKDROP_OPTIONS = Object.freeze([
@@ -21,13 +17,6 @@ const BACKDROP_OPTIONS = Object.freeze([
 ]);
 
 /** @type {ReadonlyArray<readonly [string, string]>} */
-const DENSITY_OPTIONS = Object.freeze([
-    ["compact", "Compact"],
-    ["medium", "Medium"],
-    ["large", "Large"],
-]);
-
-/** @type {ReadonlyArray<readonly [string, string]>} */
 const FIT_MODE_OPTIONS = Object.freeze([
     ["fit", "Fit to window"],
     ["width", "Fit width"],
@@ -35,18 +24,16 @@ const FIT_MODE_OPTIONS = Object.freeze([
 ]);
 
 /**
- * Creates the mount and sync controller for the `Settings -> Images` section.
+ * Creates the mount and sync controller for the viewer-only `Settings -> Images` section.
  * @param {{
  *   documentObject: Document,
  *   getPreferences: () => import("./image_model.js").ImagePreferences,
- *   onInvalidInput?: (message: string) => void,
- *   onOpenImages: () => void,
  *   onUpdatePreference: (key: string, value: string | boolean, message: string) => Promise<void>,
  * }} options Controller dependencies.
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
 export function createImagesSettingsController(options) {
-    /** @type {{ backdropSelect: HTMLSelectElement, densitySelect: HTMLSelectElement, fitSelect: HTMLSelectElement, importFolderInput: HTMLInputElement, openButton: HTMLButtonElement, pixelatedCheckbox: HTMLInputElement } | null} */
+    /** @type {{ backdropSelect: HTMLSelectElement, fitSelect: HTMLSelectElement, pixelatedCheckbox: HTMLInputElement } | null} */
     let activeElements = null;
 
     const syncTarget = (targetElements) => {
@@ -56,11 +43,7 @@ export function createImagesSettingsController(options) {
         const preferences = normalizeImagePreferences(options.getPreferences());
         targetElements.fitSelect.value = preferences.defaultFitMode;
         targetElements.backdropSelect.value = preferences.defaultBackdrop;
-        targetElements.densitySelect.value = preferences.galleryDensity;
         targetElements.pixelatedCheckbox.checked = preferences.pixelatedRendering;
-        if (targetElements.importFolderInput.value !== preferences.importFolder) {
-            targetElements.importFolderInput.value = preferences.importFolder;
-        }
     };
 
     const sync = () => {
@@ -75,7 +58,7 @@ export function createImagesSettingsController(options) {
         root.className = "app-images-settings-root";
 
         const fitRow = buildSelectRow(documentObject, {
-            description: "Initial zoom preset used when opening images in the viewer or lightbox.",
+            description: "Initial zoom preset used when opening images in the Image viewer.",
             id: "settings-images-default-fit",
             options: FIT_MODE_OPTIONS,
             title: "Default zoom mode",
@@ -86,43 +69,19 @@ export function createImagesSettingsController(options) {
             options: BACKDROP_OPTIONS,
             title: "Default backdrop",
         });
-        const densityRow = buildSelectRow(documentObject, {
-            description: "Thumbnail card size used in the Images gallery grid.",
-            id: "settings-images-gallery-density",
-            options: DENSITY_OPTIONS,
-            title: "Gallery grid density",
-        });
         const pixelatedRow = buildCheckboxRow(documentObject, {
             checkboxId: "settings-images-pixelated",
             checkboxLabel: "Use crisp nearest-neighbor scaling above 100%",
             description: "Preserves sharp pixel edges when inspecting sprites or UI screenshots.",
             title: "Pixelated zoom rendering",
         });
-        const importRow = buildTextRow(documentObject, {
-            description:
-                "Default vault folder for pasted or imported images when no folder is selected. Leave empty for vault root.",
-            id: "settings-images-import-folder",
-            placeholder: DEFAULT_IMAGE_PREFERENCES.importFolder,
-            title: "Default import folder",
-        });
-        const actionRow = buildFooterRow(documentObject);
 
-        root.append(
-            fitRow.row,
-            backdropRow.row,
-            densityRow.row,
-            pixelatedRow.row,
-            importRow.row,
-            actionRow.row
-        );
+        root.append(fitRow.row, backdropRow.row, pixelatedRow.row);
         container.replaceChildren(root);
 
         const mountedElements = {
             backdropSelect: backdropRow.select,
-            densitySelect: densityRow.select,
             fitSelect: fitRow.select,
-            importFolderInput: importRow.input,
-            openButton: actionRow.openButton,
             pixelatedCheckbox: pixelatedRow.checkbox,
         };
         activeElements = mountedElements;
@@ -141,37 +100,12 @@ export function createImagesSettingsController(options) {
                 "Updated default image backdrop."
             );
         });
-        registerListener(disposers, mountedElements.densitySelect, "change", () => {
-            void options.onUpdatePreference(
-                "gallery_density",
-                mountedElements.densitySelect.value,
-                "Updated gallery grid density."
-            );
-        });
         registerListener(disposers, mountedElements.pixelatedCheckbox, "change", () => {
             void options.onUpdatePreference(
                 "pixelated_rendering",
                 Boolean(mountedElements.pixelatedCheckbox.checked),
                 "Updated pixelated zoom preference."
             );
-        });
-        registerListener(disposers, mountedElements.importFolderInput, "change", () => {
-            const normalized = normalizeImportFolder(mountedElements.importFolderInput.value, null);
-            if (normalized === null) {
-                const current = normalizeImagePreferences(options.getPreferences()).importFolder;
-                mountedElements.importFolderInput.value = current;
-                options.onInvalidInput?.("Enter a valid vault-relative folder path without '..' or invalid characters.");
-                return;
-            }
-            mountedElements.importFolderInput.value = normalized;
-            void options.onUpdatePreference(
-                "import_folder",
-                normalized,
-                "Updated default image import folder."
-            );
-        });
-        registerListener(disposers, mountedElements.openButton, "click", () => {
-            options.onOpenImages();
         });
 
         syncTarget(mountedElements);
@@ -211,25 +145,6 @@ function buildCheckboxRow(documentObject, descriptor) {
     control.append(checkbox, labelText);
     row.appendChild(control);
     return { checkbox, row };
-}
-
-/**
- * Builds the action footer row with an `Open Images` launcher button.
- * @param {Document} documentObject DOM factory.
- * @returns {{ openButton: HTMLButtonElement, row: HTMLDivElement }}
- */
-function buildFooterRow(documentObject) {
-    const row = buildSettingsRowShell(
-        documentObject,
-        "Images workspace",
-        "Open a gallery window to browse, filter, import, and inspect vault images."
-    );
-    const openButton = documentObject.createElement("button");
-    openButton.type = "button";
-    openButton.className = "btn btn-sm";
-    openButton.textContent = "Open Images";
-    row.appendChild(openButton);
-    return { openButton, row };
 }
 
 /**
@@ -279,24 +194,6 @@ function buildSettingsRowShell(documentObject, title, description) {
     copy.append(heading, note);
     row.appendChild(copy);
     return row;
-}
-
-/**
- * Builds one text input preference row inside `Settings -> Images`.
- * @param {Document} documentObject DOM factory.
- * @param {{ description: string, id: string, placeholder: string, title: string }} descriptor Row metadata.
- * @returns {{ input: HTMLInputElement, row: HTMLDivElement }}
- */
-function buildTextRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
-    const input = documentObject.createElement("input");
-    input.type = "text";
-    input.id = descriptor.id;
-    input.className = "text-input app-images-settings-input";
-    input.placeholder = descriptor.placeholder;
-    input.setAttribute("aria-label", descriptor.title);
-    row.appendChild(input);
-    return { input, row };
 }
 
 /**

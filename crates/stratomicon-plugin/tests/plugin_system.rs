@@ -761,7 +761,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.10.0");
+    assert_eq!(app_docs.version, "0.11.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -837,28 +837,41 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     let app_images = plugins
         .iter()
         .find(|entry| entry.id == "app-images")
-        .expect("bundled mandatory core app-images plugin must be discovered");
+        .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.10.0");
+    assert_eq!(app_images.version, "0.11.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
-    assert!(app_images.required, "app-images must be marked required");
+    assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
-    assert!(app_images
-        .ui_slots
-        .iter()
-        .any(|slot| slot.region == UiRegion::Window
-            && slot.id == "images"
-            && slot.window_mode == Some(WindowMode::Multi)));
+    assert!(
+        !app_images
+            .permissions
+            .contains(&PluginPermission::FileWrite),
+        "app-images must not request file:write after splitting gallery import"
+    );
+    assert!(app_images.ui_slots.iter().any(|slot| {
+        slot.region == UiRegion::Window
+            && slot.id == "viewer"
+            && slot.window_mode == Some(WindowMode::Multi)
+            && slot.placement == Some(stratomicon_plugin::SlotPlacement::None)
+    }));
     assert!(app_images
         .ui_slots
         .iter()
         .any(|slot| slot.region == UiRegion::Settings && slot.id == "images-settings"));
-    assert!(app_images.block_handlers.iter().any(
-        |handler| handler.directive == "image" && handler.tag_name == "stratomicon-image-block"
-    ));
+    assert!(app_images.file_handlers.iter().any(|handler| {
+        handler.window_slot.as_deref() == Some("viewer")
+            && handler.extensions.iter().any(|ext| ext == ".jpg")
+    }));
+    assert!(app_images.block_handlers.iter().any(|handler| {
+        handler.directive == "app-images_image" && handler.tag_name == "stratomicon-image-block"
+    }));
     assert!(registry
         .resolve_file_handler("diagram.png", Some("image/png"))
-        .is_some_and(|handler| handler.plugin_id == "app-images"));
+        .is_some_and(|handler| {
+            handler.plugin_id == "app-images"
+                && handler.handler.window_slot.as_deref() == Some("viewer")
+        }));
     assert!(registry
         .resolve_file_handler("hero.avif", Some("image/avif"))
         .is_some_and(|handler| handler.plugin_id == "app-images"));
@@ -869,6 +882,36 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         registry.plugin_config_tier_policy("app-images", "config"),
         stratomicon_plugin::ConfigTierPolicy::DeviceOnly,
         "app-images config section must enforce device_only tier policy"
+    );
+
+    let app_gallery = plugins
+        .iter()
+        .find(|entry| entry.id == "app-gallery")
+        .expect("bundled optional core app-gallery plugin must be discovered");
+    assert_eq!(app_gallery.name, "Gallery");
+    assert_eq!(app_gallery.version, "0.1.0");
+    assert_eq!(app_gallery.origin, PluginOrigin::Core);
+    assert!(!app_gallery.required, "app-gallery must be optional Core");
+    assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
+    assert_eq!(app_gallery.missing_dependencies, Vec::<String>::new());
+    assert!(app_gallery.active);
+    assert!(app_gallery
+        .permissions
+        .contains(&PluginPermission::FileWrite));
+    assert!(app_gallery.ui_slots.iter().any(|slot| {
+        slot.region == UiRegion::Window
+            && slot.id == "gallery"
+            && slot.window_mode == Some(WindowMode::Single)
+            && slot.placement == Some(stratomicon_plugin::SlotPlacement::Top)
+    }));
+    assert!(app_gallery
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::Settings && slot.id == "gallery-settings"));
+    assert_eq!(
+        registry.plugin_config_tier_policy("app-gallery", "config"),
+        stratomicon_plugin::ConfigTierPolicy::DeviceOnly,
+        "app-gallery config section must enforce device_only tier policy"
     );
 }
 
@@ -991,8 +1034,8 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         .expect("unknown excluded ID must not fail loading");
     assert_eq!(
         full_count,
-        loaded + 4,
-        "excluding only an unknown plugin ID must load all 4 required core plugins as well"
+        loaded + 3,
+        "excluding only an unknown plugin ID must load all 3 required core plugins as well"
     );
 }
 
@@ -1362,8 +1405,8 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
         .load_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Required core plugins (app-docs, app-images, app-log, app-sync) cannot be disabled.
-    for required_id in ["app-docs", "app-images", "app-log", "app-sync"] {
+    // Required core plugins (app-docs, app-log, app-sync) cannot be disabled.
+    for required_id in ["app-docs", "app-log", "app-sync"] {
         assert!(
             matches!(
                 registry.set_plugin_enabled(required_id, false),
@@ -2078,6 +2121,7 @@ plugin 9cOrOvR002 2026-12-06T00:00:00Z {
     name "Core override"
     version 0.1.0
     origin core
+    required true
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/override.js"
@@ -2992,6 +3036,7 @@ plugin 9bLkRoUt01 2026-12-06T00:00:00Z {
     name "Core blocks"
     version 0.1.0
     origin core
+    required true
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/blocks.js"
@@ -3041,4 +3086,110 @@ fn extension_to_config_key_rejects_extensions_over_32_bytes() {
 
     let max_ident_limit = format!(".{}", "a".repeat(64));
     assert_eq!(extension_to_config_key(&max_ident_limit), None);
+}
+
+#[test]
+fn disabling_app_images_automatically_deactivates_app_gallery_and_handles_chains_and_cycles() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+
+    assert!(registry.is_plugin_active("app-images"));
+    assert!(registry.is_plugin_active("app-gallery"));
+
+    // Disabling app-images automatically transitions app-gallery to DisabledByDependency.
+    let disabled_images = registry
+        .set_plugin_enabled("app-images", false)
+        .expect("optional app-images must disable cleanly");
+    assert_eq!(disabled_images.status, PluginStatus::Disabled);
+    assert!(!disabled_images.active);
+    assert!(!registry.is_plugin_active("app-gallery"));
+    assert!(!registry.has_permission("app-gallery", PluginPermission::FileWrite));
+    assert!(matches!(
+        registry.read_plugin_asset("app-gallery", "ui/app-gallery.js", 65_536),
+        Err(PluginError::PluginDisabled)
+    ));
+    assert!(registry
+        .resolve_file_handler("photo.jpg", Some("image/jpeg"))
+        .is_none());
+    assert!(registry
+        .resolve_block_handler("document", "app-images_image")
+        .is_none());
+
+    let gallery_after = registry
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "app-gallery")
+        .expect("app-gallery descriptor");
+    assert!(
+        gallery_after.enabled,
+        "persisted enabled preference must remain true"
+    );
+    assert!(!gallery_after.active);
+    assert_eq!(gallery_after.status, PluginStatus::DisabledByDependency);
+    assert_eq!(
+        gallery_after.missing_dependencies,
+        vec!["app-images".to_owned()]
+    );
+
+    // Re-enabling app-images automatically reactivates app-gallery.
+    let reenabled_images = registry
+        .set_plugin_enabled("app-images", true)
+        .expect("re-enable app-images");
+    assert!(reenabled_images.active);
+    assert!(registry.is_plugin_active("app-gallery"));
+    let gallery_restored = registry
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "app-gallery")
+        .expect("app-gallery descriptor restored");
+    assert_eq!(gallery_restored.status, PluginStatus::Active);
+    assert_eq!(gallery_restored.missing_dependencies, Vec::<String>::new());
+
+    // Transitive chains (dep-c -> dep-b -> dep-a) and cycles (cyc-a <-> cyc-b).
+    let mut graph_policy = PluginTrustPolicy::new();
+    graph_policy.set_allow_external_plugins(true);
+    let mut graph = PluginRegistry::new(graph_policy);
+    for (id, entity_id, requires_line) in [
+        ("dep-a", "7dEpChn001", ""),
+        ("dep-b", "7dEpChn002", "requires dep-a"),
+        ("dep-c", "7dEpChn003", "requires dep-b"),
+        ("cyc-a", "7cYcDep001", "requires cyc-b"),
+        ("cyc-b", "7cYcDep002", "requires cyc-a"),
+    ] {
+        let source = format!(
+            "NOM 1.0.0\n\nplugin {entity_id} 2026-12-27T00:00:00Z {{\n    plugin_spec 0.4.0\n    id {id}\n    name \"{id}\"\n    version 0.1.0\n    origin external\n    {requires_line}\n}}\n"
+        );
+        let manifest = parse_plugin_manifest(&source).expect("parse dependency graph manifest");
+        graph
+            .register_plugin(manifest, PluginOrigin::External, None, None)
+            .expect("register graph plugin");
+    }
+
+    assert!(graph.is_plugin_active("dep-a"));
+    assert!(graph.is_plugin_active("dep-b"));
+    assert!(graph.is_plugin_active("dep-c"));
+    assert!(!graph.is_plugin_active("cyc-a"), "cycle must fail closed");
+    assert!(!graph.is_plugin_active("cyc-b"), "cycle must fail closed");
+    let descriptors = graph.list_plugins();
+    let cyc_a = descriptors
+        .iter()
+        .find(|entry| entry.id == "cyc-a")
+        .expect("cyc-a");
+    assert_eq!(cyc_a.status, PluginStatus::DisabledByDependency);
+    assert_eq!(cyc_a.missing_dependencies, vec!["cyc-b".to_owned()]);
+
+    let _ = graph
+        .set_plugin_enabled("dep-a", false)
+        .expect("disable dep-a");
+    assert!(!graph.is_plugin_active("dep-b"));
+    assert!(!graph.is_plugin_active("dep-c"));
+    let descriptors_after = graph.list_plugins();
+    let dep_c = descriptors_after
+        .iter()
+        .find(|entry| entry.id == "dep-c")
+        .expect("dep-c");
+    assert_eq!(dep_c.status, PluginStatus::DisabledByDependency);
+    assert_eq!(dep_c.missing_dependencies, vec!["dep-b".to_owned()]);
 }

@@ -149,7 +149,7 @@ impl PluginRegistry {
     #[must_use]
     pub fn has_permission(&self, plugin_id: &str, permission: PluginPermission) -> bool {
         self.plugins.get(plugin_id).is_some_and(|entry| {
-            dispatch::is_entry_active(&self.policy, entry)
+            dispatch::is_entry_active(&self.plugins, &self.policy, entry)
                 && entry.manifest.has_permission(permission)
         })
     }
@@ -249,16 +249,13 @@ impl PluginRegistry {
     pub fn is_plugin_active(&self, plugin_id: &str) -> bool {
         self.plugins
             .get(plugin_id)
-            .is_some_and(|entry| dispatch::is_entry_active(&self.policy, entry))
+            .is_some_and(|entry| dispatch::is_entry_active(&self.plugins, &self.policy, entry))
     }
 
     /// Returns a deterministic sorted list of all loaded plugins with risk, format, and policy metadata.
     #[must_use]
     pub fn list_plugins(&self) -> Vec<PluginDescriptor> {
-        self.plugins
-            .values()
-            .map(|entry| dispatch::describe_plugin(&self.policy, entry))
-            .collect()
+        dispatch::list_plugins(&self.plugins, &self.policy)
     }
 
     /// Scans `directory` for Core plugin folders and `.nomp` archives and loads winning versions.
@@ -367,7 +364,7 @@ impl PluginRegistry {
     pub fn owns_config_module(&self, plugin_id: &str, module_name: &str) -> bool {
         self.plugins.get(plugin_id).is_some_and(|entry| {
             entry.origin == PluginOrigin::Core
-                && dispatch::is_entry_active(&self.policy, entry)
+                && dispatch::is_entry_active(&self.plugins, &self.policy, entry)
                 && entry
                     .manifest
                     .config_modules
@@ -742,11 +739,7 @@ impl PluginRegistry {
     pub fn set_allow_external_plugins(&mut self, allowed: bool) {
         self.policy.set_allow_external_plugins(allowed);
         if !allowed {
-            for (plugin_id, entry) in &self.plugins {
-                if entry.origin == PluginOrigin::External {
-                    self.engine.evict_plugin(plugin_id);
-                }
-            }
+            self.evict_inactive_wasm_plugins();
         }
     }
 
@@ -771,9 +764,16 @@ impl PluginRegistry {
             self.policy.approve_external_wasm(plugin_id);
         } else {
             self.policy.revoke_external_wasm(plugin_id);
-            self.engine.evict_plugin(plugin_id);
+            self.evict_inactive_wasm_plugins();
         }
-        Ok(dispatch::describe_plugin(&self.policy, existing))
+        let Some(entry) = self.plugins.get(plugin_id) else {
+            return Err(PluginError::PluginNotFound);
+        };
+        Ok(dispatch::describe_plugin(
+            &self.plugins,
+            &self.policy,
+            entry,
+        ))
     }
 
     /// Toggles global WASM execution across all plugins (including Core plugins), clearing cache when disabled.
@@ -804,7 +804,14 @@ impl PluginRegistry {
         let validated =
             dispatch::validate_host_permissions_approval(existing, approved_permissions)?;
         self.policy.set_host_permissions(plugin_id, &validated);
-        Ok(dispatch::describe_plugin(&self.policy, existing))
+        let Some(entry) = self.plugins.get(plugin_id) else {
+            return Err(PluginError::PluginNotFound);
+        };
+        Ok(dispatch::describe_plugin(
+            &self.plugins,
+            &self.policy,
+            entry,
+        ))
     }
 
     /// Enables or disables a registered plugin and returns its updated descriptor.
@@ -826,9 +833,16 @@ impl PluginRegistry {
         }
         self.policy.set_plugin_enabled(plugin_id, enabled);
         if !enabled {
-            self.engine.evict_plugin(plugin_id);
+            self.evict_inactive_wasm_plugins();
         }
-        Ok(dispatch::describe_plugin(&self.policy, entry))
+        let Some(updated_entry) = self.plugins.get(plugin_id) else {
+            return Err(PluginError::PluginNotFound);
+        };
+        Ok(dispatch::describe_plugin(
+            &self.plugins,
+            &self.policy,
+            updated_entry,
+        ))
     }
 
     /// Resolves effective declarative sync rules for `relative_path`.
@@ -907,5 +921,15 @@ impl PluginRegistry {
             command,
             expected_package_sha256,
         )
+    }
+
+    /// Evicts cached compiled WASM modules for every registered plugin that is no longer effectively active.
+    fn evict_inactive_wasm_plugins(&self) {
+        let active_ids = dispatch::evaluate_effective_active_set(&self.plugins, &self.policy);
+        for plugin_id in self.plugins.keys() {
+            if !active_ids.contains(plugin_id.as_str()) {
+                self.engine.evict_plugin(plugin_id);
+            }
+        }
     }
 }

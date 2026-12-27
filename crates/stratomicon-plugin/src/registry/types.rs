@@ -62,6 +62,8 @@ pub struct ActivePluginRuleset {
     pub plugin_id: String,
     /// Decoded UTF-8 `NOM 1.0.0` `ruleset` source text.
     pub raw_nom: String,
+    /// True when the owning plugin is a mandatory Core plugin (`origin core`, `required true`).
+    pub required: bool,
 }
 
 /// Summary produced by resilient external plugin discovery (`load_external_plugins_dir_resilient`).
@@ -119,6 +121,9 @@ pub struct PluginDescriptor {
     pub id: String,
     /// Technical runtime isolation boundary actually enforced for this plugin.
     pub isolation_level: PluginIsolationLevel,
+    /// Declared `requires` plugin identifiers that are currently missing or inactive.
+    #[serde(default)]
+    pub missing_dependencies: Vec<String>,
     /// Display name from `plugin.nom`.
     pub name: String,
     /// Effective provenance (`core` or `external`).
@@ -131,6 +136,9 @@ pub struct PluginDescriptor {
     pub permissions: Vec<PluginPermission>,
     /// True when this bundled Core plugin is mandatory and always active.
     pub required: bool,
+    /// Canonical plugin identifiers declared in `plugin.requires`.
+    #[serde(default)]
+    pub requires: Vec<String>,
     /// Risk category string (`declarative_only`, `inspectable_script`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
     pub risk_category: String,
     /// Sentence-case UI badge label (`Low`, `Medium`, `High (WASM)`, `High (Host access)`, or `High (WASM + host)`).

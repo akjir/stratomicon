@@ -2,13 +2,13 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Mandatory Core `app-images` (`0.10.0`) plugin entry point for Stratomicon.
+ * Optional Core `app-images` plugin entry point for Stratomicon.
  *
  * Provides:
- * - Multi-window `Images` Tile Window workspace (`app-images:images`, `window_mode multi`)
- * - `Settings -> Images` preference section (`images-settings`)
- * - Standalone `<stratomicon-image-viewer>` `file_handler` custom element
- * - `.nom` `image` `<stratomicon-image-block>` `block_handler` custom element
+ * - Multi-window `Image viewer` Tile Window (`app-images:viewer`, `window_mode multi`, `placement none`, no Ribbon icon)
+ * - Viewer-only `Settings -> Images` preference section (`images-settings`)
+ * - Embedded `<stratomicon-image-viewer>` `file_handler` fallback custom element
+ * - `.nom` `app-images_image` `<stratomicon-image-block>` `block_handler` custom element
  * - Unified `trimPluginMemory()` and `disposePluginRuntime()` lifecycle hooks
  */
 
@@ -16,11 +16,11 @@ import {
     registerImageBlockElement,
     setBlockActiveShellHandle,
 } from "./image_block_element.js";
-import { createImagesWorkspaceController } from "./image_gallery_view.js";
 import {
+    APP_IMAGES_BLOCK_DIRECTIVE,
     APP_IMAGES_PLUGIN_ID,
     APP_IMAGES_SETTINGS_SECTION_ID,
-    APP_IMAGES_WINDOW_TYPE_ID,
+    APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
     DEFAULT_IMAGE_PREFERENCES,
     DEFAULT_ZOOM_PERCENT,
     MAX_ZOOM_PERCENT,
@@ -37,6 +37,7 @@ import {
     registerImageViewerElement,
     setViewerActiveShellHandle,
 } from "./image_viewer_element.js";
+import { createImageViewerWorkspaceController } from "./image_viewer_workspace.js";
 
 registerImageViewerElement(globalThis);
 registerImageBlockElement(globalThis);
@@ -44,9 +45,10 @@ registerImageBlockElement(globalThis);
 let activeActivationCount = 0;
 
 export {
+    APP_IMAGES_BLOCK_DIRECTIVE,
     APP_IMAGES_PLUGIN_ID,
     APP_IMAGES_SETTINGS_SECTION_ID,
-    APP_IMAGES_WINDOW_TYPE_ID,
+    APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
     DEFAULT_ZOOM_PERCENT,
     MAX_ZOOM_PERCENT,
     MIN_ZOOM_PERCENT,
@@ -56,7 +58,7 @@ export {
 };
 
 /**
- * Activates the mandatory Core `app-images` plugin inside the Stratomicon Tile App Shell.
+ * Activates the optional Core `app-images` plugin inside the Stratomicon Tile App Shell.
  * @param {ShellPluginContext} context Host-supplied plugin context.
  * @returns {Promise<{ dispose: () => void, trimMemory: () => void }>}
  */
@@ -81,7 +83,7 @@ export async function activate(context) {
     setViewerActiveShellHandle(shell);
     setBlockActiveShellHandle(shell);
 
-    const workspaceController = createImagesWorkspaceController({
+    const workspaceController = createImageViewerWorkspaceController({
         context,
         documentObject,
         getPreferences: () => preferences,
@@ -96,17 +98,6 @@ export async function activate(context) {
     const settingsController = createImagesSettingsController({
         documentObject,
         getPreferences: () => preferences,
-        onInvalidInput: (message) => {
-            if (!disposed) {
-                shell.notify(message, "warn");
-            }
-        },
-        onOpenImages: () => {
-            if (!disposed) {
-                shell.closeSettings();
-                shell.spawnWindow(APP_IMAGES_WINDOW_TYPE_ID);
-            }
-        },
         onUpdatePreference: async (key, value, successMessage) => {
             if (disposed || typeof context.config?.setOption !== "function") {
                 return;
@@ -183,15 +174,19 @@ export async function activate(context) {
     disposers.push(
         shell.registerWindowType({
             default: false,
-            description: "Browse, import, organize, and inspect vault images.",
+            description: "Inspect vault images with zoom, pan, rotation, flip, and backdrop controls.",
+            findWindowForVaultFile: (relativePath) =>
+                workspaceController.findWindowForVaultFile(relativePath),
             icon: "image",
-            id: APP_IMAGES_WINDOW_TYPE_ID,
+            id: APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
             minHeight: 260,
             minWidth: 360,
             mount: (windowContext) => workspaceController.mount(windowContext),
+            onOpenVaultFile: (payload) => workspaceController.openVaultFile(payload),
             order: 20,
-            placement: "top",
-            title: "Images",
+            placement: "none",
+            ribbonVisible: false,
+            title: "Image viewer",
             windowMode: "multi",
         })
     );
@@ -209,7 +204,9 @@ export async function activate(context) {
 
     if (typeof shell.on === "function") {
         disposers.push(
-            shell.on("core:file:changed", (event) => workspaceController.handleVaultFileEvent(event)),
+            shell.on("core:file:changed", (event) =>
+                workspaceController.handleVaultFileEvent(event)
+            ),
             shell.on("core:file:moved", (event) => workspaceController.handleVaultFileEvent(event)),
             shell.on("core:vault:opened", () => void workspaceController.refreshVaultImages()),
             shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()),
@@ -250,7 +247,7 @@ export async function activate(context) {
 }
 
 /**
- * Tears down lazy managed image loaders on lazy-module unload, preserving live `Images`
+ * Tears down lazy managed image loaders on lazy-module unload, preserving live `Image viewer`
  * Tile Windows and shell handles whenever an `activate()` session remains active.
  */
 export function disposePluginRuntime() {

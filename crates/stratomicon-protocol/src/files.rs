@@ -713,6 +713,7 @@ mod tests {
                     mime_types: vec!["application/pdf".to_owned()],
                     mode: FileHandlerMode::View,
                     priority: 100,
+                    window_slot: None,
                 },
                 has_wasm: false,
                 plugin_id: "pdf".to_owned(),

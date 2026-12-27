@@ -287,7 +287,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     let plugins = core.list_plugins();
     assert!(
         !plugins.iter().any(|entry| entry.required),
-        "mandatory Core plugins (app-docs, app-images, app-log, app-sync) must be absent from CoreApi plugin list"
+        "mandatory Core plugins (app-docs, app-log, app-sync) must be absent from CoreApi plugin list"
     );
     assert!(
         plugins.iter().any(|entry| entry.id == "pdf"),
@@ -299,6 +299,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     );
     assert!(matches!(
         core.read_plugin_asset("app-docs", "ui/app-docs.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
+    assert!(matches!(
+        core.read_plugin_asset("app-gallery", "ui/app-gallery.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
@@ -316,12 +320,16 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
 
     let restored_count = core
         .configure_core_plugins_dir(&core_plugins_dir)
-        .expect("reloading core plugins without exclusions must restore mandatory plugins");
-    assert_eq!(restored_count, core_count + 4);
+        .expect("reloading core plugins without exclusions must restore app-* plugins");
+    assert_eq!(restored_count, core_count + 5);
     assert!(core
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-docs"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-gallery"));
     assert!(core
         .list_plugins()
         .iter()
@@ -377,7 +385,7 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
         .open_vault(vault_dir.to_str().expect("utf8 path"), true)
         .expect("vault must open");
 
-    for required_id in ["app-docs", "app-images", "app-log", "app-sync"] {
+    for required_id in ["app-docs", "app-log", "app-sync"] {
         assert!(matches!(
             core.set_plugin_enabled(required_id, false),
             Err(CoreError::Plugin(
@@ -603,9 +611,9 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root
             .join("docs")
             .join("specs")
-            .join("strat-plugin-spec-0.4.0.md"),
+            .join("strat-plugin-spec-0.5.0-draft.md"),
     )
-    .expect("read strat-plugin-spec-0.4.0.md");
+    .expect("read strat-plugin-spec-0.5.0-draft.md");
 
     let section_marker = "### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)";
     let section_start = spec_text
@@ -629,6 +637,7 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
 
     let manifest_paths = [
         repo_root.join("plugins/core/app-docs/plugin.nom"),
+        repo_root.join("plugins/core/app-gallery/plugin.nom"),
         repo_root.join("plugins/core/app-images/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
         repo_root.join("plugins/core/app-sync/plugin.nom"),
@@ -873,7 +882,7 @@ fn write_synthetic_optional_block_plugin(core_dir: &Path) -> std::io::Result<()>
             "        path \"rulesets/diagram.nom\"\n",
             "    }\n\n",
             "    block_handler bh-diagram 2026-12-09T00:00:00Z {\n",
-            "        directive diagram_card\n",
+            "        directive diagram-opt_card\n",
             "        applies_to *\n",
             "        tag_name stratomicon-diagram-block\n",
             "        priority 100\n",
@@ -888,10 +897,10 @@ fn write_synthetic_optional_block_plugin(core_dir: &Path) -> std::io::Result<()>
             "ruleset 7dIaGrAmR1 2026-12-09T00:00:00Z {\n",
             "    ruleset_spec 0.5.0\n",
             "    version 0.1.0\n",
-            "    namespace core\n",
+            "    namespace diagram-opt\n",
             "    description \"Optional diagram block schema.\"\n\n",
             "    block_rule blk-diagram-card 2026-12-09T00:00:00Z {\n",
-            "        directive diagram_card\n",
+            "        directive diagram-opt_card\n",
             "        applies_to *\n",
             "        sub_blocks closed\n",
             "        unknown_fields preserve\n",
@@ -941,7 +950,7 @@ fn assert_optional_block_plugin_descriptor(core: &CoreApi) {
         assert_eq!(plugin.rulesets.len(), 1);
         assert_eq!(plugin.rulesets[0].path, "rulesets/diagram.nom");
         assert_eq!(plugin.block_handlers.len(), 1);
-        assert_eq!(plugin.block_handlers[0].directive, "diagram_card");
+        assert_eq!(plugin.block_handlers[0].directive, "diagram-opt_card");
         assert_eq!(plugin.block_handlers[0].applies_to, vec!["*"]);
         assert_eq!(
             plugin.block_handlers[0].tag_name,
@@ -977,21 +986,22 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
     // 1. Optional plugin loads with zero permissions, ruleset, and block_handler.
     assert_optional_block_plugin_descriptor(&core);
 
-    // 2. Compiled ActiveSchema includes diagram_card alongside app-docs document rules.
+    // 2. Compiled ActiveSchema includes diagram-opt_card under External-parity namespace diagram-opt.
     let active_schema = core.ruleset_registry();
     let diagram_rule = active_schema
         .all_block_rules()
         .iter()
-        .find(|rule| rule.directive() == "diagram_card")
-        .expect("active schema must include diagram_card block rule");
-    assert_eq!(diagram_rule.namespace(), "core");
+        .find(|rule| rule.directive() == "diagram-opt_card")
+        .expect("active schema must include diagram-opt_card block rule");
+    assert_eq!(diagram_rule.namespace(), "diagram-opt");
+    assert_eq!(diagram_rule.origin(), RulesetOrigin::External);
 
-    // 3. Valid diagram_card block saves and validates cleanly inside a STRAT-DOC document.
+    // 3. Valid diagram-opt_card block saves and validates cleanly inside a STRAT-DOC document.
     let valid_raw = concat!(
         "NOM 1.0.0\n\n",
         "document 7dOcM3rM01 2026-12-09T00:00:00Z {\n",
         "    doc_spec 0.1.0\n",
-        "    diagram_card dRg1 2026-12-09T00:00:00Z {\n",
+        "    diagram-opt_card dRg1 2026-12-09T00:00:00Z {\n",
         "        body \"flowchart TD\\n    A[Start] --> B[End]\"\n",
         "        caption \"Architecture overview\"\n",
         "    }\n",
@@ -1035,28 +1045,28 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
         Err(CoreError::SchemaValidationFailed { .. })
     ));
 
-    // 4. Disabling plugin removes diagram_card from ActiveSchema while preserving descriptor metadata and Layer 1 document content.
+    // 4. Disabling plugin removes diagram-opt_card from ActiveSchema while preserving descriptor metadata and Layer 1 document content.
     let disabled = core
         .set_plugin_enabled("diagram-opt", false)
         .expect("disable diagram-opt");
     assert!(!disabled.active);
     assert!(!disabled.enabled);
     assert_eq!(disabled.block_handlers.len(), 1);
-    assert_eq!(disabled.block_handlers[0].directive, "diagram_card");
+    assert_eq!(disabled.block_handlers[0].directive, "diagram-opt_card");
     assert!(
         !core
             .ruleset_registry()
             .all_block_rules()
             .iter()
-            .any(|rule| rule.directive() == "diagram_card"),
-        "disabling diagram-opt must remove diagram_card from active CompiledRegistry"
+            .any(|rule| rule.directive() == "diagram-opt_card"),
+        "disabling diagram-opt must remove diagram-opt_card from active CompiledRegistry"
     );
     let lossless_detail = core
         .get_entity("7dOcM3rM01")
         .expect("existing diagram document must stay readable when plugin is disabled");
     assert_eq!(
         lossless_detail.file.entity.blocks[0].directive,
-        "diagram_card"
+        "diagram-opt_card"
     );
 
     // 5. Re-enabling plugin restores schema cleanly.
@@ -1068,7 +1078,7 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
         .ruleset_registry()
         .all_block_rules()
         .iter()
-        .any(|rule| rule.directive() == "diagram_card"));
+        .any(|rule| rule.directive() == "diagram-opt_card"));
 
     let _ = fs::remove_dir_all(&workspace);
 }

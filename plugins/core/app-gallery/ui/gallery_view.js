@@ -2,18 +2,18 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Multi-window `app-images:images` Tile Window workspace controller providing a responsive
- * gallery grid, Lightbox viewer, Left/Right `WindowShell` drawers, lazy thumbnail loading,
- * drag-and-drop & clipboard paste binary import, reactive vault refresh, and per-window
- * session-state persistence.
+ * Single-window `app-gallery:gallery` Tile Window workspace controller providing a responsive
+ * vault image overview grid, Left/Right `WindowShell` drawers, lazy thumbnail loading,
+ * drag-and-drop / paste / OS-drop binary import, and authoritative Shell file-handler routing
+ * (`shell.openVaultFile`) to open images in `app-images:viewer` or user-configured handlers.
  */
 
 import {
     handleExternalOsDrop,
     importBrowserImageFiles,
     runImageMutationAction,
-} from "./image_gallery_actions.js";
-import { renderDetailsDrawer, renderFoldersAndFiltersDrawer } from "./image_gallery_drawers.js";
+} from "./gallery_actions.js";
+import { renderDetailsDrawer, renderFoldersAndFiltersDrawer } from "./gallery_drawers.js";
 import {
     GALLERY_DENSITIES,
     IMAGE_SORT_MODES,
@@ -26,9 +26,8 @@ import {
     isEditableEventTarget,
     isImageRelativePath,
     splitStemExtension,
-} from "./image_model.js";
-import { createManagedImageLoader } from "./image_source_loader.js";
-import { createImageViewportController } from "./image_viewport.js";
+} from "./gallery_model.js";
+import { createManagedGalleryLoader } from "./gallery_source_loader.js";
 
 const EAGER_THUMBNAIL_FALLBACK_CAP = 60;
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
@@ -51,36 +50,36 @@ const SORT_LABELS = Object.freeze([
  *   disposers: Array<() => void>,
  *   fileInput: HTMLInputElement,
  *   foldersDrawerContainer: HTMLElement | null,
- *   lightboxController: ReturnType<typeof createImageViewportController> | null,
- *   mode: "gallery" | "lightbox",
+ *   gridElement: HTMLElement | null,
  *   searchDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   searchQuery: string,
  *   selectedPath: string | null,
  *   sortMode: "name_asc" | "name_desc" | "modified_desc" | "size_desc",
- *   thumbnailLoaders: Array<ReturnType<typeof createManagedImageLoader>>,
+ *   thumbnailLoaders: Array<ReturnType<typeof createManagedGalleryLoader>>,
  *   thumbnailObserver: IntersectionObserver | null,
+ *   userOverrodeDensity: boolean,
  *   windowId: string,
  *   windowShell: WindowShellApi,
- * }} ImagesWindowRuntime
+ * }} GalleryWindowRuntime
  */
 
 /**
- * Creates the multi-window Images workspace controller shared by all open `app-images:images` panes.
+ * Creates the single-window Gallery workspace controller for `app-gallery:gallery`.
  * @param {{
  *   context: ShellPluginContext,
  *   documentObject: Document,
- *   getPreferences: () => import("./image_model.js").ImagePreferences,
+ *   getPreferences: () => import("./gallery_model.js").GalleryPreferences,
  *   globalObject: StratomiconGlobalObject,
  *   onStateChanged: () => void,
  * }} options Controller dependencies.
  */
-export function createImagesWorkspaceController(options) {
+export function createGalleryWorkspaceController(options) {
     const { context, documentObject, getPreferences, globalObject, onStateChanged } = options;
     const shell = context.shell;
     const transport = context.transport;
     const filesApi = context.files;
 
-    /** @type {Map<string, ImagesWindowRuntime>} */
+    /** @type {Map<string, GalleryWindowRuntime>} */
     const openWindows = new Map();
     /** @type {Map<string, Record<string, unknown>>} */
     const savedWindowStates = new Map();
@@ -90,12 +89,9 @@ export function createImagesWorkspaceController(options) {
     let allImages = [];
     let allVaultPaths = new Set();
     let disposed = false;
-    let hasLoadedVaultImages = false;
     let loadGeneration = 0;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let eventRefreshTimerId = null;
-    /** @type {Set<string>} */
-    const pendingReloadPaths = new Set();
 
     const getFilteredImages = (pane) =>
         filterAndSortImages(allImages, {
@@ -125,17 +121,24 @@ export function createImagesWorkspaceController(options) {
             pane.thumbnailObserver = null;
         }
         pane.activeCardElement = null;
+        pane.gridElement = null;
         for (const loader of pane.thumbnailLoaders) {
             loader.dispose();
         }
         pane.thumbnailLoaders.length = 0;
     };
 
-    const disposeLightbox = (pane) => {
-        if (pane.lightboxController !== null) {
-            pane.lightboxController.dispose();
-            pane.lightboxController = null;
+    const openImageViaShell = (pane, relativePath, newWindow = false) => {
+        if (typeof relativePath !== "string" || relativePath.length === 0) {
+            return;
         }
+        const filteredPaths = getFilteredImages(pane).map((entry) => entry.relativePath);
+        void shell.openVaultFile(relativePath, {
+            newWindow: Boolean(newWindow),
+            siblings: filteredPaths.includes(relativePath)
+                ? filteredPaths
+                : allImages.map((entry) => entry.relativePath),
+        });
     };
 
     const refreshVaultImages = async () => {
@@ -156,16 +159,12 @@ export function createImagesWorkspaceController(options) {
             }
             allVaultPaths = new Set(vaultFiles.map((entry) => entry.relativePath));
             allImages = collectVaultImageFiles(vaultFiles);
-            hasLoadedVaultImages = true;
-            const changedPaths = [...pendingReloadPaths];
-            pendingReloadPaths.clear();
-            const cacheBustToken = changedPaths.length > 0 ? Date.now() : null;
             for (const pane of openWindows.values()) {
-                syncWindowView(pane, { changedPaths, cacheBustToken });
+                syncWindowView(pane);
             }
         } catch (error) {
             if (!disposed) {
-                void context.log?.warn?.("images.list_failed", {
+                void context.log?.warn?.("gallery.list_failed", {
                     code: String(error?.code ?? "unknown"),
                 });
             }
@@ -189,6 +188,7 @@ export function createImagesWorkspaceController(options) {
         getPreferences,
         isDisposed: () => disposed,
         isPaneOpen: (windowId) => openWindows.has(windowId),
+        onOpenVaultImage: openImageViaShell,
         onStateChanged,
         refreshVaultImages,
         shell,
@@ -205,7 +205,6 @@ export function createImagesWorkspaceController(options) {
             container: pane.detailsDrawerContainer,
             dimensionsByPath,
             documentObject,
-            isLightbox: pane.mode === "lightbox",
             onCopyNomBlock: (entry) => {
                 void shell
                     .copyText(
@@ -241,8 +240,8 @@ export function createImagesWorkspaceController(options) {
                     );
                 });
             },
-            onOpenInDocuments: (entry) => {
-                shell.openVaultFile(entry.relativePath);
+            onOpenImage: (entry, newWindow) => {
+                openImageViaShell(pane, entry.relativePath, newWindow);
             },
             onRename: (entry) => void runImageMutationAction(actionDeps, pane, "rename", entry),
             onRevealInExplorer: (entry) => {
@@ -254,12 +253,6 @@ export function createImagesWorkspaceController(options) {
                         "warn"
                     );
                 });
-            },
-            onToggleLightbox: (entry) => {
-                pane.selectedPath = entry.relativePath;
-                pane.mode = pane.mode === "lightbox" ? "gallery" : "lightbox";
-                syncWindowView(pane);
-                onStateChanged();
             },
             selectedEntry,
         });
@@ -301,29 +294,18 @@ export function createImagesWorkspaceController(options) {
     };
 
     const syncWindowHeader = (pane, filteredCount) => {
-        const selectedEntry =
-            allImages.find((entry) => entry.relativePath === pane.selectedPath) ?? null;
-        if (pane.mode === "lightbox" && selectedEntry !== null) {
-            pane.windowShell.setTitle(selectedEntry.fileName);
-            pane.windowShell.setSubtitle(selectedEntry.relativePath);
-            pane.windowShell.setHeaderBadge(
-                getImageFormatBadge(selectedEntry.relativePath),
-                "neutral"
-            );
-        } else {
-            pane.windowShell.setTitle("Images");
-            pane.windowShell.setSubtitle(
-                pane.activeFolder === null
-                    ? null
-                    : pane.activeFolder.length > 0
-                      ? pane.activeFolder
-                      : "Vault root"
-            );
-            pane.windowShell.setHeaderBadge(
-                `${filteredCount} ${filteredCount === 1 ? "image" : "images"}`,
-                "neutral"
-            );
-        }
+        pane.windowShell.setTitle("Gallery");
+        pane.windowShell.setSubtitle(
+            pane.activeFolder === null
+                ? null
+                : pane.activeFolder.length > 0
+                  ? pane.activeFolder
+                  : "Vault root"
+        );
+        pane.windowShell.setHeaderBadge(
+            `${filteredCount} ${filteredCount === 1 ? "image" : "images"}`,
+            "neutral"
+        );
     };
 
     const selectGalleryCard = (pane, cardElement, relativePath) => {
@@ -338,15 +320,14 @@ export function createImagesWorkspaceController(options) {
     };
 
     const renderGallerySurface = (pane, filteredImages) => {
-        disposeLightbox(pane);
         disposeThumbnailResources(pane);
 
         const root = documentObject.createElement("div");
-        root.className = "app-images-gallery-root";
+        root.className = "app-gallery-root";
         root.tabIndex = 0;
 
         const bar = documentObject.createElement("div");
-        bar.className = "app-images-gallery-bar";
+        bar.className = "app-gallery-bar";
 
         const importButton = documentObject.createElement("button");
         importButton.type = "button";
@@ -359,7 +340,7 @@ export function createImagesWorkspaceController(options) {
         });
 
         const densitySelect = documentObject.createElement("select");
-        densitySelect.className = "select-input app-images-bar-select";
+        densitySelect.className = "select-input app-gallery-bar-select";
         densitySelect.setAttribute("aria-label", "Thumbnail density");
         for (const density of GALLERY_DENSITIES) {
             const optionElement = documentObject.createElement("option");
@@ -369,13 +350,14 @@ export function createImagesWorkspaceController(options) {
         }
         densitySelect.value = pane.density;
         densitySelect.addEventListener("change", () => {
-            pane.density = /** @type {ImagesWindowRuntime["density"]} */ (densitySelect.value);
+            pane.userOverrodeDensity = true;
+            pane.density = /** @type {GalleryWindowRuntime["density"]} */ (densitySelect.value);
             grid.setAttribute("data-density", pane.density);
             onStateChanged();
         });
 
         const sortSelect = documentObject.createElement("select");
-        sortSelect.className = "select-input app-images-bar-select";
+        sortSelect.className = "select-input app-gallery-bar-select";
         sortSelect.setAttribute("aria-label", "Sort images");
         for (const [value, label] of SORT_LABELS) {
             const optionElement = documentObject.createElement("option");
@@ -385,7 +367,7 @@ export function createImagesWorkspaceController(options) {
         }
         sortSelect.value = pane.sortMode;
         sortSelect.addEventListener("change", () => {
-            pane.sortMode = /** @type {ImagesWindowRuntime["sortMode"]} */ (sortSelect.value);
+            pane.sortMode = /** @type {GalleryWindowRuntime["sortMode"]} */ (sortSelect.value);
             syncWindowView(pane);
             onStateChanged();
         });
@@ -398,25 +380,26 @@ export function createImagesWorkspaceController(options) {
         refreshButton.addEventListener("click", () => void refreshVaultImages());
 
         const countLabel = documentObject.createElement("span");
-        countLabel.className = "image-viewer-meta app-images-bar-count";
+        countLabel.className = "app-gallery-meta app-gallery-bar-count";
         countLabel.textContent = `${filteredImages.length} of ${allImages.length}`;
 
         bar.append(importButton, pane.fileInput, densitySelect, sortSelect, refreshButton, countLabel);
         root.appendChild(bar);
 
         const grid = documentObject.createElement("div");
-        grid.className = "app-images-grid";
+        grid.className = "app-gallery-grid";
         grid.setAttribute("data-density", pane.density);
+        pane.gridElement = grid;
 
         if (filteredImages.length === 0) {
             const empty = documentObject.createElement("div");
-            empty.className = "app-images-empty-state";
+            empty.className = "app-gallery-empty-state";
             const emptyHeading = documentObject.createElement("div");
-            emptyHeading.className = "app-images-empty-title";
+            emptyHeading.className = "app-gallery-empty-title";
             emptyHeading.textContent =
                 allImages.length === 0 ? "No images in this vault" : "No matching images";
             const emptyCopy = documentObject.createElement("p");
-            emptyCopy.className = "app-images-empty-copy";
+            emptyCopy.className = "app-gallery-empty-copy";
             emptyCopy.textContent =
                 allImages.length === 0
                     ? "Import images, drag image files onto this window, or paste from your clipboard (Ctrl+V)."
@@ -507,13 +490,16 @@ export function createImagesWorkspaceController(options) {
                 }
             });
             grid.addEventListener("dblclick", (event) => {
+                const mouseEvent = /** @type {MouseEvent} */ (event);
                 const card = resolveCardFromEvent(event);
                 const relativePath = card?.getAttribute("data-relative-path");
-                if (relativePath) {
-                    pane.selectedPath = relativePath;
-                    pane.mode = "lightbox";
-                    syncWindowView(pane);
-                    onStateChanged();
+                if (card && relativePath) {
+                    selectGalleryCard(pane, card, relativePath);
+                    openImageViaShell(
+                        pane,
+                        relativePath,
+                        Boolean(mouseEvent.ctrlKey || mouseEvent.metaKey)
+                    );
                 }
             });
             grid.addEventListener("keydown", (event) => {
@@ -525,10 +511,12 @@ export function createImagesWorkspaceController(options) {
                 }
                 if (keyboardEvent.key === "Enter") {
                     keyboardEvent.preventDefault();
-                    pane.selectedPath = relativePath;
-                    pane.mode = "lightbox";
-                    syncWindowView(pane);
-                    onStateChanged();
+                    selectGalleryCard(pane, card, relativePath);
+                    openImageViaShell(
+                        pane,
+                        relativePath,
+                        Boolean(keyboardEvent.ctrlKey || keyboardEvent.metaKey)
+                    );
                 } else if (keyboardEvent.key === " ") {
                     keyboardEvent.preventDefault();
                     selectGalleryCard(pane, card, relativePath);
@@ -541,93 +529,14 @@ export function createImagesWorkspaceController(options) {
         pane.container.replaceChildren(root);
     };
 
-    const renderLightboxSurface = (pane, filteredImages, targetEntry, syncOptions = {}) => {
-        disposeThumbnailResources(pane);
-
-        const siblingPool = filteredImages.some(
-            (entry) => entry.relativePath === targetEntry.relativePath
-        )
-            ? filteredImages
-            : allImages;
-
-        if (pane.lightboxController !== null) {
-            pane.lightboxController.setSiblings(siblingPool);
-            const currentPath = pane.lightboxController.getCurrentRelativePath();
-            if (currentPath !== targetEntry.relativePath) {
-                pane.lightboxController.loadFile(targetEntry);
-            } else if (
-                syncOptions.cacheBustToken &&
-                Array.isArray(syncOptions.changedPaths) &&
-                syncOptions.changedPaths.includes(targetEntry.relativePath)
-            ) {
-                pane.lightboxController.reload(syncOptions.cacheBustToken);
-            }
-            return;
-        }
-
-        const lightboxHost = documentObject.createElement("div");
-        lightboxHost.className = "app-images-lightbox-root";
-        pane.container.replaceChildren(lightboxHost);
-
-        pane.lightboxController = createImageViewportController({
-            container: lightboxHost,
-            documentObject,
-            file: targetEntry,
-            globalObject,
-            isInteractionBlocked: () =>
-                Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
-            loaderScope: "workspace",
-            onBackToGallery: () => {
-                pane.mode = "gallery";
-                syncWindowView(pane);
-                onStateChanged();
-            },
-            onDimensionsLoaded: ({ naturalHeight, naturalWidth, relativePath }) => {
-                if (naturalWidth > 0 && naturalHeight > 0) {
-                    dimensionsByPath.set(relativePath, { naturalHeight, naturalWidth });
-                    if (pane.selectedPath === relativePath) {
-                        syncDetailsDrawer(pane);
-                    }
-                }
-            },
-            onNavigateSibling: (nextRelativePath) => {
-                pane.selectedPath = nextRelativePath;
-                syncWindowView(pane);
-                onStateChanged();
-            },
-            preferences: getPreferences(),
-            siblings: siblingPool,
-            transport,
-        });
-    };
-
-    const syncWindowView = (pane, syncOptions = {}) => {
+    const syncWindowView = (pane) => {
         if (disposed || !openWindows.has(pane.windowId)) {
             return;
         }
         const filteredImages = getFilteredImages(pane);
-        const selectedEntry =
-            allImages.find((entry) => entry.relativePath === pane.selectedPath) ?? null;
-
-        if (pane.mode === "lightbox" && selectedEntry === null) {
-            if (pane.selectedPath !== null && !hasLoadedVaultImages) {
-                syncWindowHeader(pane, 0);
-                syncFoldersDrawer(pane);
-                syncDetailsDrawer(pane);
-                return;
-            }
-            pane.mode = "gallery";
-            pane.selectedPath = null;
-        }
-
         syncWindowHeader(pane, filteredImages.length);
         syncFoldersDrawer(pane);
         syncDetailsDrawer(pane);
-
-        if (pane.mode === "lightbox" && selectedEntry !== null) {
-            renderLightboxSurface(pane, filteredImages, selectedEntry, syncOptions);
-            return;
-        }
         renderGallerySurface(pane, filteredImages);
     };
 
@@ -636,25 +545,22 @@ export function createImagesWorkspaceController(options) {
         pane.activeFolder = typeof saved?.activeFolder === "string" ? saved.activeFolder : null;
         pane.activeFormat = typeof saved?.activeFormat === "string" ? saved.activeFormat : null;
         pane.density = GALLERY_DENSITIES.includes(/** @type {any} */ (saved?.density))
-            ? /** @type {ImagesWindowRuntime["density"]} */ (saved.density)
+            ? /** @type {GalleryWindowRuntime["density"]} */ (saved.density)
             : preferences.galleryDensity;
         pane.searchQuery = typeof saved?.searchQuery === "string" ? saved.searchQuery : "";
         pane.selectedPath =
             typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
                 ? saved.selectedPath
                 : null;
-        pane.mode =
-            saved?.mode === "lightbox" && pane.selectedPath !== null ? "lightbox" : "gallery";
         pane.sortMode = IMAGE_SORT_MODES.includes(/** @type {any} */ (saved?.sortMode))
-            ? /** @type {ImagesWindowRuntime["sortMode"]} */ (saved.sortMode)
+            ? /** @type {GalleryWindowRuntime["sortMode"]} */ (saved.sortMode)
             : "name_asc";
     };
 
     const cleanupPane = (pane) => {
         clearPaneSearchTimer(pane);
-        disposeLightbox(pane);
         disposeThumbnailResources(pane);
-        pane.container.classList?.remove("app-images-drop-active");
+        pane.container.classList?.remove("app-gallery-drop-active");
         for (const dispose of pane.disposers) {
             if (typeof dispose === "function") {
                 dispose();
@@ -664,25 +570,12 @@ export function createImagesWorkspaceController(options) {
     };
 
     const mount = (windowContext) => {
-        const { container, launchParams, restoredState, windowId, windowShell } = windowContext;
+        const { container, restoredState, windowId, windowShell } = windowContext;
         const preferences = getPreferences();
         const saved =
             (restoredState && typeof restoredState === "object" ? restoredState : null) ??
             savedWindowStates.get(windowId) ??
             null;
-        const launch = launchParams && typeof launchParams === "object" ? launchParams : null;
-        const seededPath =
-            typeof launch?.relativePath === "string" && launch.relativePath.length > 0
-                ? launch.relativePath
-                : typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
-                  ? saved.selectedPath
-                  : null;
-        const seededMode =
-            launch?.mode === "lightbox" || (seededPath !== null && launch?.relativePath)
-                ? "lightbox"
-                : saved?.mode === "lightbox" && seededPath !== null
-                  ? "lightbox"
-                  : "gallery";
 
         const fileInput = documentObject.createElement("input");
         fileInput.type = "file";
@@ -690,29 +583,32 @@ export function createImagesWorkspaceController(options) {
         fileInput.multiple = true;
         fileInput.hidden = true;
 
-        /** @type {ImagesWindowRuntime} */
+        /** @type {GalleryWindowRuntime} */
         const pane = {
             activeCardElement: null,
             activeFolder: typeof saved?.activeFolder === "string" ? saved.activeFolder : null,
             activeFormat: typeof saved?.activeFormat === "string" ? saved.activeFormat : null,
             container,
             density: GALLERY_DENSITIES.includes(/** @type {any} */ (saved?.density))
-                ? /** @type {ImagesWindowRuntime["density"]} */ (saved.density)
+                ? /** @type {GalleryWindowRuntime["density"]} */ (saved.density)
                 : preferences.galleryDensity,
             detailsDrawerContainer: null,
             disposers: [],
             fileInput,
             foldersDrawerContainer: null,
-            lightboxController: null,
-            mode: seededMode,
+            gridElement: null,
             searchDebounceTimerId: null,
             searchQuery: typeof saved?.searchQuery === "string" ? saved.searchQuery : "",
-            selectedPath: seededPath,
+            selectedPath:
+                typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
+                    ? saved.selectedPath
+                    : null,
             sortMode: IMAGE_SORT_MODES.includes(/** @type {any} */ (saved?.sortMode))
-                ? /** @type {ImagesWindowRuntime["sortMode"]} */ (saved.sortMode)
+                ? /** @type {GalleryWindowRuntime["sortMode"]} */ (saved.sortMode)
                 : "name_asc",
             thumbnailLoaders: [],
             thumbnailObserver: null,
+            userOverrodeDensity: GALLERY_DENSITIES.includes(/** @type {any} */ (saved?.density)),
             windowId,
             windowShell,
         };
@@ -789,7 +685,7 @@ export function createImagesWorkspaceController(options) {
                 return;
             }
             dragEvent.preventDefault();
-            container.classList?.add("app-images-drop-active");
+            container.classList?.add("app-gallery-drop-active");
         };
         const onDragLeave = (event) => {
             const dragEvent = /** @type {DragEvent} */ (event);
@@ -797,12 +693,12 @@ export function createImagesWorkspaceController(options) {
             if (related && typeof container.contains === "function" && container.contains(related)) {
                 return;
             }
-            container.classList?.remove("app-images-drop-active");
+            container.classList?.remove("app-gallery-drop-active");
         };
         const onDrop = (event) => {
             const dragEvent = /** @type {DragEvent} */ (event);
             const droppedFiles = Array.from(dragEvent.dataTransfer?.files ?? []);
-            container.classList?.remove("app-images-drop-active");
+            container.classList?.remove("app-gallery-drop-active");
             if (droppedFiles.length === 0) {
                 return;
             }
@@ -846,7 +742,10 @@ export function createImagesWorkspaceController(options) {
     return {
         applyPreferences(nextPreferences) {
             for (const pane of openWindows.values()) {
-                pane.lightboxController?.applyPreferences(nextPreferences);
+                if (!pane.userOverrodeDensity) {
+                    pane.density = nextPreferences.galleryDensity;
+                    pane.gridElement?.setAttribute("data-density", pane.density);
+                }
             }
         },
         applySavedState(saved) {
@@ -879,7 +778,6 @@ export function createImagesWorkspaceController(options) {
         dispose() {
             disposed = true;
             clearEventRefreshTimer();
-            pendingReloadPaths.clear();
             for (const pane of openWindows.values()) {
                 cleanupPane(pane);
             }
@@ -890,10 +788,8 @@ export function createImagesWorkspaceController(options) {
         handleVaultClosed() {
             loadGeneration += 1;
             clearEventRefreshTimer();
-            pendingReloadPaths.clear();
             allImages = [];
             allVaultPaths = new Set();
-            hasLoadedVaultImages = false;
             savedWindowStates.clear();
             dimensionsByPath.clear();
             for (const pane of openWindows.values()) {
@@ -902,7 +798,6 @@ export function createImagesWorkspaceController(options) {
                 pane.activeFormat = null;
                 pane.searchQuery = "";
                 pane.selectedPath = null;
-                pane.mode = "gallery";
                 syncWindowView(pane);
             }
         },
@@ -941,11 +836,9 @@ export function createImagesWorkspaceController(options) {
                         pane.selectedPath = newPath;
                     }
                 }
-                pendingReloadPaths.add(newPath);
             } else {
                 for (const path of relevantPaths) {
                     dimensionsByPath.delete(path);
-                    pendingReloadPaths.add(path);
                 }
             }
             scheduleVaultRefresh();
@@ -960,9 +853,9 @@ export function createImagesWorkspaceController(options) {
                 pane.activeFolder = null;
                 pane.activeFormat = null;
                 pane.density = defaultDensity;
+                pane.userOverrodeDensity = false;
                 pane.searchQuery = "";
                 pane.sortMode = "name_asc";
-                pane.mode = "gallery";
                 pane.selectedPath = null;
                 syncWindowView(pane);
             }
@@ -971,8 +864,7 @@ export function createImagesWorkspaceController(options) {
 }
 
 /**
- * Builds one lightweight gallery card DOM node and its lazy `ManagedImageLoader` (without calling
- * `load()` immediately so an `IntersectionObserver` can stream cards near the viewport).
+ * Builds one lightweight gallery card DOM node and its lazy `ManagedGalleryLoader`.
  * @param {{
  *   documentObject: Document,
  *   entry: VaultFileEntry,
@@ -981,47 +873,46 @@ export function createImagesWorkspaceController(options) {
  *   onDimensionsLoaded: (metrics: { naturalHeight: number, naturalWidth: number }) => void,
  *   transport: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Card options.
- * @returns {{ card: HTMLDivElement, loader: ReturnType<typeof createManagedImageLoader> }}
+ * @returns {{ card: HTMLDivElement, loader: ReturnType<typeof createManagedGalleryLoader> }}
  */
 function buildGalleryCardElement(options) {
     const { documentObject, entry, globalObject, isSelected, onDimensionsLoaded, transport } =
         options;
 
     const card = documentObject.createElement("div");
-    card.className = isSelected ? "app-images-card is-selected" : "app-images-card";
+    card.className = isSelected ? "app-gallery-card is-selected" : "app-gallery-card";
     card.setAttribute("role", "button");
     card.tabIndex = 0;
     card.setAttribute("data-relative-path", entry.relativePath);
     card.title = entry.relativePath;
 
     const thumbBox = documentObject.createElement("div");
-    thumbBox.className = "app-images-card-thumb";
+    thumbBox.className = "app-gallery-card-thumb";
     const image = documentObject.createElement("img");
-    image.className = "app-images-card-img";
+    image.className = "app-gallery-card-img";
     image.alt = entry.fileName;
     image.loading = "lazy";
     image.decoding = "async";
     image.draggable = false;
     thumbBox.appendChild(image);
 
-    const loader = createManagedImageLoader({
+    const loader = createManagedGalleryLoader({
         globalObject,
         imageElement: image,
         onLoaded: onDimensionsLoaded,
-        scope: "workspace",
         transport,
     });
 
     const footer = documentObject.createElement("div");
-    footer.className = "app-images-card-footer";
+    footer.className = "app-gallery-card-footer";
     const nameLabel = documentObject.createElement("div");
-    nameLabel.className = "app-images-card-name";
+    nameLabel.className = "app-gallery-card-name";
     nameLabel.textContent = entry.fileName;
 
     const metaRow = documentObject.createElement("div");
-    metaRow.className = "app-images-card-meta";
+    metaRow.className = "app-gallery-card-meta";
     const formatBadge = documentObject.createElement("span");
-    formatBadge.className = "app-images-format-pill";
+    formatBadge.className = "app-gallery-format-pill";
     formatBadge.textContent = getImageFormatBadge(entry.relativePath);
     const sizeSpan = documentObject.createElement("span");
     sizeSpan.textContent = formatByteSize(entry.sizeBytes);
@@ -1034,8 +925,7 @@ function buildGalleryCardElement(options) {
 }
 
 /**
- * Walks up from an event target to find the enclosing `.app-images-card` inside `grid`.
- * Works identically in browser DOM and lightweight `MockElement` tests without `Element.closest`.
+ * Walks up from an event target to find the enclosing `.app-gallery-card` inside `grid`.
  * @param {HTMLElement} target Event target.
  * @param {HTMLElement} grid Enclosing grid root.
  * @returns {HTMLElement | null}
@@ -1053,8 +943,8 @@ function findAncestorCard(target, grid) {
 }
 
 /**
- * Serializes one window's durable gallery/lightbox state for `workspace_state.json`.
- * @param {ImagesWindowRuntime} pane Active window runtime.
+ * Serializes the Gallery window's durable filter/selection state for `workspace_state.json`.
+ * @param {GalleryWindowRuntime} pane Active window runtime.
  * @returns {Record<string, unknown>}
  */
 function serializePaneState(pane) {
@@ -1062,7 +952,6 @@ function serializePaneState(pane) {
         activeFolder: pane.activeFolder,
         activeFormat: pane.activeFormat,
         density: pane.density,
-        mode: pane.mode,
         searchQuery: pane.searchQuery,
         selectedPath: pane.selectedPath,
         sortMode: pane.sortMode,

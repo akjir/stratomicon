@@ -17,6 +17,7 @@ const APP_BASE_DOM_URL = new URL("../../plugins/core/app-docs/ui/workspace_dom.j
 const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", import.meta.url);
 const APP_SYNC_CSS_URL = new URL("../../plugins/core/app-sync/ui/app-sync.css", import.meta.url);
 const APP_IMAGES_CSS_URL = new URL("../../plugins/core/app-images/ui/app-images.css", import.meta.url);
+const APP_GALLERY_CSS_URL = new URL("../../plugins/core/app-gallery/ui/app-gallery.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
 const MODALS_CSS_URL = new URL("../../frontend/styles/modals.css", import.meta.url);
 const PRIMITIVES_CSS_URL = new URL("../../frontend/styles/primitives.css", import.meta.url);
@@ -1537,10 +1538,11 @@ test("shell stylesheets remove dead pre-Tile-Shell selectors and keep modal resp
     }
 });
 
-test("app-docs.css, app-sync.css, and app-images.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
+test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define responsive container queries, reduced motion, and clean plugin ownership", () => {
     const appDocsStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
     const appSyncStyles = readFileSync(APP_SYNC_CSS_URL, "utf8");
     const appImagesStyles = readFileSync(APP_IMAGES_CSS_URL, "utf8");
+    const appGalleryStyles = readFileSync(APP_GALLERY_CSS_URL, "utf8");
 
     assert.ok(
         appDocsStyles.includes(".app-docs-viewport"),
@@ -1592,9 +1594,7 @@ test("app-docs.css, app-sync.css, and app-images.css define responsive container
         ".image-viewer-canvas",
         '.image-viewer-stage[data-checkerboard="true"]',
         ".image-viewer-img-fit",
-        ".app-images-grid",
-        "--app-images-grid-min",
-        ".app-images-drop-active",
+        ".app-images-viewer-root",
         ".image-block-resting",
         ".image-block-field-group",
         "@container tile-window-body (max-width: 560px)",
@@ -1606,9 +1606,29 @@ test("app-docs.css, app-sync.css, and app-images.css define responsive container
         );
     }
     assert.equal(
-        appImagesStyles.includes(".is-drop-active"),
+        appImagesStyles.includes(".app-images-grid"),
         false,
-        "app-images.css must scope drop-active state to .app-images-drop-active"
+        "app-images.css must omit gallery grid styles moved to app-gallery.css"
+    );
+
+    for (const gallerySelector of [
+        ".app-gallery-root",
+        ".app-gallery-grid",
+        "--app-gallery-grid-min",
+        ".app-gallery-drop-active",
+        ".app-gallery-drawer-body",
+        "@container tile-window-body (max-width: 560px)",
+        "@media (prefers-reduced-motion: reduce)",
+    ]) {
+        assert.ok(
+            appGalleryStyles.includes(gallerySelector),
+            `app-gallery.css must define ${gallerySelector}`
+        );
+    }
+    assert.equal(
+        appGalleryStyles.includes(".is-drop-active"),
+        false,
+        "app-gallery.css must scope drop-active state to .app-gallery-drop-active"
     );
 });
 
@@ -1942,5 +1962,60 @@ test("Pass 3 style regressions: bottom ribbon overflow padding, safe-centered va
         boardCardBody.includes("cursor: pointer;"),
         false,
         ".skit-card.dview-board-card must not force cursor: pointer on non-interactive cards"
+    );
+});
+
+test("drawer tab bars never silently clip overflow and define adaptive compact icon mode, focus ring, and reduced-motion rules", () => {
+    const windowShellStyles = readFileSync(
+        new URL("../../frontend/styles/window_shell.css", import.meta.url),
+        "utf8"
+    );
+    const tokensStyles = readFileSync(TOKENS_CSS_URL, "utf8");
+    const sandboxHtml = buildSandboxFrameDocument().html;
+
+    const drawerTabsBody = extractRuleBody(
+        windowShellStyles,
+        /(?:^|\n)\.tile-drawer-tabs\s*\{([^}]*)\}/,
+        ".tile-drawer-tabs"
+    );
+    assert.equal(
+        drawerTabsBody.includes("scrollbar-width: none"),
+        false,
+        ".tile-drawer-tabs must not hide overflow with scrollbar-width: none"
+    );
+    assert.equal(
+        drawerTabsBody.includes("overflow-x: auto"),
+        false,
+        ".tile-drawer-tabs must not silently clip tabs into an overflow-x scroll strip"
+    );
+    const compactTabsBody = extractRuleBody(
+        windowShellStyles,
+        /(?:^|\n)\.tile-drawer-tabs\[data-tab-mode="compact"\]\s*\{([^}]*)\}/,
+        '.tile-drawer-tabs[data-tab-mode="compact"]'
+    );
+    assert.ok(
+        compactTabsBody.includes("display: grid;") && compactTabsBody.includes("grid-template-columns:"),
+        "compact drawer tab mode must use an auto-fitting icon grid so all views remain visible"
+    );
+    assert.ok(
+        windowShellStyles.includes('.tile-drawer-tabs[data-tab-mode="compact"] .tile-drawer-tab-label'),
+        "compact drawer tab mode must hide inline labels while preserving aria-label and tooltip"
+    );
+    assert.ok(
+        windowShellStyles.includes(".tile-drawer-tab:focus-visible"),
+        "window_shell.css must define keyboard focus-visible styling for .tile-drawer-tab"
+    );
+    assert.ok(
+        tokensStyles.includes(".tile-drawer-tab"),
+        "tokens.css must include .tile-drawer-tab in reduced-motion transition suppression"
+    );
+    assert.ok(
+        sandboxHtml.includes(".tile-sandbox-drawer-tabs") && sandboxHtml.includes("flex-wrap: wrap"),
+        "sandbox iframe drawer tabs must wrap cleanly instead of clipping horizontally"
+    );
+    assert.equal(
+        sandboxHtml.includes(".tile-sandbox-drawer-tabs { display: flex; gap: 2px; padding: 5px 6px; border-bottom: 1px solid var(--border-subtle); background: var(--surface); flex-shrink: 0; overflow-x: auto; }"),
+        false,
+        "sandbox iframe drawer tabs must not clip tabs into horizontal overflow-x scrolling"
     );
 });

@@ -194,9 +194,11 @@ pub(super) fn compile_active_ruleset_entries(
 
     let mut compiler_inputs: Vec<RulesetInput<'_>> = Vec::with_capacity(entries.len());
     for (entry, file_node) in entries.iter().zip(parsed_nodes.iter()) {
-        let (origin, verified_namespace) = match entry.origin {
-            PluginOrigin::Core => (RulesetOrigin::Core, "core"),
-            PluginOrigin::External => (RulesetOrigin::External, entry.plugin_id.as_str()),
+        let (origin, verified_namespace) = match (entry.origin, entry.required) {
+            (PluginOrigin::Core, true) => (RulesetOrigin::Core, "core"),
+            (PluginOrigin::Core, false) | (PluginOrigin::External, _) => {
+                (RulesetOrigin::External, entry.plugin_id.as_str())
+            }
         };
         compiler_inputs.push(RulesetInput {
             file_node,
@@ -399,6 +401,7 @@ mod tests {
                 path: format!("rules-{index}.nom"),
                 plugin_id: "ext-flood".to_owned(),
                 raw_nom: "not valid nom {".to_owned(),
+                required: false,
             })
             .collect();
         let error = compile_active_ruleset_entries(&oversized)

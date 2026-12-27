@@ -4446,3 +4446,161 @@ test("Pass 5 regression: drawer tab bar preserves button nodes on active switch 
     unregisterFiles();
     shell.dispose();
 });
+
+test("drawer tab bar adapts between full and compact icon modes, supports roving keyboard navigation, and disposes ResizeObserver", () => {
+    const documentObject = createMockDocument();
+    let observeCalls = 0;
+    let disconnectCalls = 0;
+    /** @type {Array<() => void>} */
+    const resizeCallbacks = [];
+    documentObject.defaultView = {
+        ResizeObserver: class MockResizeObserver {
+            constructor(callback) {
+                resizeCallbacks.push(callback);
+            }
+            observe() {
+                observeCalls += 1;
+            }
+            disconnect() {
+                disconnectCalls += 1;
+            }
+        },
+    };
+    const stateChanges = [];
+    const record = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: true, rightOpen: true }),
+        icon: "documents",
+        pluginId: "app-docs",
+        subtitle: "",
+        title: "Adaptive drawer tabs",
+        typeId: "app-docs:documents",
+        windowId: "win-adaptive-tabs",
+        workspaceId: 1,
+    };
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: (_windowId, patch) => stateChanges.push(patch),
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record,
+    });
+    documentObject.body.appendChild(shell.root);
+    try {
+        shell.applyGeometry({ height: 700, width: 1100, x: 0, y: 0 }, { headerMode: "pinned" });
+        // Left drawer: 2 short tabs fit in full mode at default 228px width.
+        shell.windowShellApi.registerDrawerView("left", {
+            default: true,
+            icon: "folder",
+            id: "files",
+            mount(container) {
+                container.textContent = "Files";
+            },
+            order: 10,
+            title: "Files",
+        });
+        shell.windowShellApi.registerDrawerView("left", {
+            icon: "search",
+            id: "search",
+            mount(container) {
+                container.textContent = "Search";
+            },
+            order: 20,
+            title: "Search",
+        });
+
+        // Right drawer: 4 tabs overflow 236px default width -> compact icon mode; fit at 360px -> full mode.
+        for (const spec of [
+            { default: true, icon: "links-in", id: "backlinks", order: 10, title: "Backlinks" },
+            { default: false, icon: "links-out", id: "outgoing-links", order: 20, title: "Outgoing" },
+            { default: false, icon: "outline", id: "blocks-outline", order: 30, title: "Outline" },
+            { default: false, icon: "clock", id: "history", order: 40, title: "History" },
+        ]) {
+            shell.windowShellApi.registerDrawerView("right", {
+                ...spec,
+                mount(container) {
+                    container.textContent = spec.title;
+                },
+            });
+        }
+
+        const leftTabs = shell.root.querySelector(".tile-drawer-left .tile-drawer-tabs");
+        const rightTabs = shell.root.querySelector(".tile-drawer-right .tile-drawer-tabs");
+        assert.equal(leftTabs.listenerCount(), 1, "left drawer tabs must keep single delegated click listener");
+        assert.equal(rightTabs.listenerCount(), 1, "right drawer tabs must keep single delegated click listener");
+        assert.equal(leftTabs.dataset.tabMode, "full", "two short tabs must render with full labels at 228px");
+        assert.equal(
+            rightTabs.dataset.tabMode,
+            "compact",
+            "four tabs exceeding 236px default width must switch to compact icon mode without clipping"
+        );
+
+        // Each tab must expose icon first, span.tile-drawer-tab-label second, aria-label, title, and roving tabindex.
+        const rightButtons = rightTabs.querySelectorAll(".tile-drawer-tab");
+        assert.equal(rightButtons.length, 4);
+        assert.equal(rightButtons[0].getAttribute("aria-label"), "Backlinks");
+        assert.equal(rightButtons[0].title, "Backlinks");
+        assert.equal(rightButtons[0].getAttribute("tabindex"), "0");
+        assert.equal(rightButtons[1].getAttribute("tabindex"), "-1");
+        assert.equal(rightButtons[0].children[1]?.className, "tile-drawer-tab-label");
+        assert.equal(rightButtons[0].children[1]?.textContent, "Backlinks");
+
+        // Widening the right drawer live to 360px transitions seamlessly back to full labels.
+        shell.setDrawerWidthLive("right", 360);
+        assert.equal(
+            rightTabs.dataset.tabMode,
+            "full",
+            "four concise tabs must render with full labels once drawer widens to 360px"
+        );
+        shell.setDrawerWidthLive("right", 220);
+        assert.equal(
+            rightTabs.dataset.tabMode,
+            "compact",
+            "shrinking right drawer back below full-label width must restore compact icon mode"
+        );
+
+        // Roving keyboard navigation: ArrowRight, End, Home, ArrowLeft wrap across tabs without rebuilding DOM nodes.
+        const initialButtons = [...rightTabs.querySelectorAll(".tile-drawer-tab")];
+        rightButtons[0].focus();
+        shell.root.dispatchEvent({ key: "ArrowRight", target: rightButtons[0], type: "keydown" });
+        assert.equal(shell.getDrawerState().activeRightViewId, "outgoing-links");
+        assert.equal(documentObject.activeElement, initialButtons[1]);
+        assert.equal(initialButtons[0].getAttribute("tabindex"), "-1");
+        assert.equal(initialButtons[1].getAttribute("tabindex"), "0");
+
+        shell.root.dispatchEvent({ key: "End", target: initialButtons[1], type: "keydown" });
+        assert.equal(shell.getDrawerState().activeRightViewId, "history");
+        assert.equal(documentObject.activeElement, initialButtons[3]);
+
+        shell.root.dispatchEvent({ key: "ArrowRight", target: initialButtons[3], type: "keydown" });
+        assert.equal(shell.getDrawerState().activeRightViewId, "backlinks");
+        assert.equal(documentObject.activeElement, initialButtons[0]);
+
+        shell.root.dispatchEvent({ key: "ArrowLeft", target: initialButtons[0], type: "keydown" });
+        assert.equal(shell.getDrawerState().activeRightViewId, "history");
+        assert.equal(documentObject.activeElement, initialButtons[3]);
+
+        shell.root.dispatchEvent({ key: "Home", target: initialButtons[3], type: "keydown" });
+        assert.equal(shell.getDrawerState().activeRightViewId, "backlinks");
+        assert.equal(documentObject.activeElement, initialButtons[0]);
+
+        assert.deepEqual(
+            [...rightTabs.querySelectorAll(".tile-drawer-tab")],
+            initialButtons,
+            "keyboard tab navigation must preserve tab button DOM nodes"
+        );
+        assert.ok(stateChanges.length >= 5, "keyboard tab navigation must notify onDrawerStateChange");
+        assert.ok(observeCalls >= 3, "window drawers must observe drawer resize when ResizeObserver exists");
+    } finally {
+        shell.dispose();
+    }
+    assert.equal(disconnectCalls, 1, "window shell dispose must disconnect ResizeObserver");
+});

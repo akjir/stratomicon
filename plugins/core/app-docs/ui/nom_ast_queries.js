@@ -71,6 +71,30 @@ export function formatDirectiveLabel(directive) {
 }
 
 /**
+ * Formats a possibly `<namespace>_<local>` plugin directive as a clean UI label, stripping the
+ * non-core namespace prefix when unique and appending ` (${namespace})` only on collisions.
+ * @param {string | null | undefined} directive Lowercase `.nom` directive identifier.
+ * @param {string | null | undefined} [namespace] Owning ruleset namespace (`"core"` or `<plugin_id>`).
+ * @param {boolean} [disambiguate] True when multiple active rules share the same local label.
+ * @returns {string}
+ */
+export function formatNamespacedDirectiveLabel(directive, namespace = null, disambiguate = false) {
+    if (typeof directive !== "string" || directive.trim().length === 0) {
+        return "Block";
+    }
+    const trimmed = directive.trim();
+    const ns = typeof namespace === "string" ? namespace.trim() : "";
+    if (ns.length > 0 && ns !== "core" && trimmed.startsWith(`${ns}_`)) {
+        const localPart = trimmed.slice(ns.length + 1);
+        if (localPart.length > 0) {
+            const baseLabel = formatDirectiveLabel(localPart);
+            return disambiguate ? `${baseLabel} (${ns})` : baseLabel;
+        }
+    }
+    return formatDirectiveLabel(trimmed);
+}
+
+/**
  * Returns every direct `field` member of `block` in declaration order.
  * @param {NomBlock | null | undefined} block Target block AST node.
  * @returns {Array<NomField>}

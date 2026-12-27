@@ -482,9 +482,10 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     );
                 }
             },
-            onOpenVaultFile({ relativePath, windowId }) {
+            onOpenVaultFile({ opened, relativePath, windowId }) {
                 if (typeof relativePath === "string" && relativePath.length > 0) {
                     void controllers.navigation.openVaultFileByPath(relativePath, {
+                        opened: opened ?? null,
                         paneId: windowId,
                     });
                 }
@@ -746,7 +747,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
         icon: "links-out",
         id: "outgoing-links",
         order: 20,
-        title: "Outgoing links",
+        title: "Outgoing",
     });
     registerWindowRightDrawer(runtime, controllers, pane, idPrefix, {
         default: false,
@@ -762,7 +763,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
         icon: "outline",
         id: "blocks-outline",
         order: 30,
-        title: "Blocks outline",
+        title: "Outline",
     });
     pane.disposers.push(
         pane.windowShell.registerDrawerView("right", {

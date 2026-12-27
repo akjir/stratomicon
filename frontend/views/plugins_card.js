@@ -44,7 +44,7 @@ export {
  * Builds one compact, background-clickable expandable plugin card row.
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
- * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
+ * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginNamesById?: Map<string, string> | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
  * @returns {HTMLElement}
  */
 export function buildPluginRowCard(documentObject, plugin, cardOptions) {
@@ -87,7 +87,8 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
             wasmModeKey,
             trustProfile,
             declaredHostPermissions,
-            approvedHostPermissions
+            approvedHostPermissions,
+            cardOptions.pluginNamesById ?? null
         )
     );
 
@@ -308,6 +309,7 @@ function buildHostPermissionsSection(
  * @param {{ codeAuditability: string, executionModel: string, isolationLevel: string, trustRequirement: string }} trustProfile Resolved trust and isolation metadata.
  * @param {Array<string>} declaredHostPermissions Declared host permissions.
  * @param {Array<string>} approvedHostPermissions Approved host permissions.
+ * @param {Map<string, string> | null} [pluginNamesById] Optional plugin ID to display-name map.
  * @returns {HTMLDivElement}
  */
 function buildPluginDetailGrid(
@@ -316,11 +318,25 @@ function buildPluginDetailGrid(
     wasmModeKey,
     trustProfile,
     declaredHostPermissions,
-    approvedHostPermissions
+    approvedHostPermissions,
+    pluginNamesById = null
 ) {
     const detailGrid = documentObject.createElement("div");
     detailGrid.className = "plugin-detail-grid";
     appendDetailRow(documentObject, detailGrid, "Plugin ID", `${plugin.id} (v${plugin.version || "0.0.0"})`, true);
+    const requiresList = Array.isArray(plugin.requires)
+        ? plugin.requires.filter((entry) => typeof entry === "string" && entry.length > 0)
+        : [];
+    if (requiresList.length > 0) {
+        const missingSet = new Set(
+            Array.isArray(plugin.missingDependencies) ? plugin.missingDependencies : []
+        );
+        const formattedDependencies = requiresList.map((depId) => {
+            const label = formatDependencyLabel(depId, pluginNamesById);
+            return missingSet.has(depId) ? `${label} (inactive)` : label;
+        });
+        appendDetailRow(documentObject, detailGrid, "Requires", formattedDependencies.join(", "));
+    }
     appendDetailRow(documentObject, detailGrid, "Execution model", EXECUTION_MODEL_LABELS.get(trustProfile.executionModel) ?? trustProfile.executionModel);
     appendDetailRow(documentObject, detailGrid, "Technical isolation", ISOLATION_LEVEL_LABELS.get(trustProfile.isolationLevel) ?? trustProfile.isolationLevel);
     appendDetailRow(documentObject, detailGrid, "Code auditability", CODE_AUDITABILITY_LABELS.get(trustProfile.codeAuditability) ?? trustProfile.codeAuditability);
@@ -390,7 +406,7 @@ function buildPluginDetailGrid(
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {boolean} effectiveActive True when the plugin is currently active.
- * @param {{ allowExternalPlugins: boolean, onOpenPluginSettings: ((tabId: string) => void) | null, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
+ * @param {{ allowExternalPlugins: boolean, onOpenPluginSettings: ((tabId: string) => void) | null, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginNamesById?: Map<string, string> | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
  * @returns {HTMLDivElement}
  */
 function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOptions) {
@@ -442,7 +458,11 @@ function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOpti
         controls.appendChild(optionsButton);
     }
 
-    const switchState = resolvePluginSwitchState(plugin, cardOptions.allowExternalPlugins);
+    const switchState = resolvePluginSwitchState(
+        plugin,
+        cardOptions.allowExternalPlugins,
+        cardOptions.pluginNamesById ?? null
+    );
     controls.appendChild(
         buildToggleSwitch(documentObject, {
             action: "toggle-plugin-enabled",
@@ -525,12 +545,26 @@ function isInteractiveCardTarget(target, card) {
 }
 
 /**
+ * Formats one required plugin identifier with its human-readable name when discovered.
+ * @param {string} dependencyId Canonical plugin identifier.
+ * @param {Map<string, string> | null} pluginNamesById Optional map of discovered plugin display names.
+ * @returns {string}
+ */
+function formatDependencyLabel(dependencyId, pluginNamesById) {
+    const displayName = pluginNamesById?.get(dependencyId);
+    return displayName && displayName !== dependencyId
+        ? `${displayName} (${dependencyId})`
+        : dependencyId;
+}
+
+/**
  * Computes the right-aligned toggle switch state and tooltip for one plugin row.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {boolean} allowExternalPlugins Current global external-plugin policy flag.
+ * @param {Map<string, string> | null} [pluginNamesById] Discovered plugin display names by ID.
  * @returns {{ checked: boolean, disabled: boolean, title: string }}
  */
-function resolvePluginSwitchState(plugin, allowExternalPlugins) {
+function resolvePluginSwitchState(plugin, allowExternalPlugins, pluginNamesById = null) {
     if (plugin.required) {
         return { checked: true, disabled: true, title: "Required core plugin cannot be disabled." };
     }
@@ -549,6 +583,22 @@ function resolvePluginSwitchState(plugin, allowExternalPlugins) {
             checked: false,
             disabled: true,
             title: "Requires WASM execution. Enable Allow WASM execution above to activate this plugin.",
+        };
+    }
+    const missingDependencies = Array.isArray(plugin.missingDependencies)
+        ? plugin.missingDependencies.filter((entry) => typeof entry === "string" && entry.length > 0)
+        : [];
+    if (plugin.status === "disabled_by_dependency" || missingDependencies.length > 0) {
+        const dependencySummary =
+            missingDependencies.length > 0
+                ? missingDependencies
+                      .map((depId) => formatDependencyLabel(depId, pluginNamesById))
+                      .join(", ")
+                : "required plugins";
+        return {
+            checked: false,
+            disabled: true,
+            title: `Requires ${dependencySummary}. Enable required plugin(s) first.`,
         };
     }
     const checked = typeof plugin.enabled === "boolean" ? plugin.enabled : plugin.status !== "disabled";

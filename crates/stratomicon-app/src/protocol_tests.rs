@@ -672,17 +672,42 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
     let excluded_docs = resolve_protocol_response(&state, "/plugins/app-docs/ui/app-docs.js");
     assert_eq!(excluded_docs.status_code, 404);
 
-    let excluded_images = resolve_protocol_response(&state, "/plugins/app-images/ui/app-images.js");
-    assert_eq!(excluded_images.status_code, 404);
-
     let excluded_log = resolve_protocol_response(&state, "/plugins/app-log/ui/app-log.js");
     assert_eq!(excluded_log.status_code, 404);
 
     let excluded_sync = resolve_protocol_response(&state, "/plugins/app-sync/ui/app-sync.js");
     assert_eq!(excluded_sync.status_code, 404);
 
+    // Optional Core plugins remain available when only required Core plugins are excluded.
+    let optional_images = resolve_protocol_response(&state, "/plugins/app-images/ui/app-images.js");
+    assert_eq!(optional_images.status_code, 200);
+    let optional_gallery =
+        resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js");
+    assert_eq!(optional_gallery.status_code, 200);
+
     let pdf_asset = resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js");
     assert_eq!(pdf_asset.status_code, 200);
+
+    // Wildcard app-* exclusion (STRATOMICON_DISABLE_APP_PLUGINS=1) excludes all app-* plugins.
+    let skeleton_state = AppState::new(RuntimeMode::LocalVault);
+    skeleton_state
+        .core()
+        .configure_core_plugins_dir_excluding(&core_plugins, &["app-*"])
+        .expect("core plugins must load with app-* excluded");
+    assert_eq!(
+        resolve_protocol_response(&skeleton_state, "/plugins/app-images/ui/app-images.js")
+            .status_code,
+        404
+    );
+    assert_eq!(
+        resolve_protocol_response(&skeleton_state, "/plugins/app-gallery/ui/app-gallery.js")
+            .status_code,
+        404
+    );
+    assert_eq!(
+        resolve_protocol_response(&skeleton_state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
+        200
+    );
 }
 
 #[test]
@@ -717,6 +742,30 @@ fn protocol_resolver_blocks_disabled_plugin_assets_with_forbidden() {
     assert!(reenabled.active);
     assert_eq!(
         resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
+        200
+    );
+
+    assert_eq!(
+        resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js").status_code,
+        200
+    );
+    let disabled_images = state
+        .set_plugin_enabled("app-images", false)
+        .expect("disabling optional app-images must succeed");
+    assert!(!disabled_images.active);
+    assert_eq!(
+        resolve_protocol_response(&state, "/plugins/app-images/ui/app-images.js").status_code,
+        403
+    );
+    assert_eq!(
+        resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js").status_code,
+        403
+    );
+    let _ = state
+        .set_plugin_enabled("app-images", true)
+        .expect("re-enabling app-images must succeed");
+    assert_eq!(
+        resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js").status_code,
         200
     );
 }

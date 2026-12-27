@@ -448,6 +448,7 @@ interface FileHandlerSpec {
     mimeTypes: string[];
     mode: string;
     priority: number;
+    windowSlot?: string | null;
 }
 
 /** Active plugin file handler choice for a known file extension. */

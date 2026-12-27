@@ -829,12 +829,13 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
- * @param {{ inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
+ * @param {{ inNewWindow?: boolean, opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
  * @returns {Promise<void>}
  */
 export async function openVaultFileByPath(runtime, controllers, relativePath, openOptions = {}) {
     const { shell, state, transport } = runtime;
-    if (typeof transport.openVaultFile !== "function") {
+    const preloaded = openOptions.opened ?? null;
+    if (preloaded === null && typeof transport.openVaultFile !== "function") {
         return;
     }
     const inNewWindow = Boolean(openOptions.inNewWindow);
@@ -850,7 +851,7 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
     const capturedGeneration = state.vaultGeneration;
 
     try {
-        const opened = await transport.openVaultFile(relativePath);
+        const opened = preloaded ?? (await transport.openVaultFile(relativePath));
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return;
         }
@@ -884,6 +885,18 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
                 outcome.error,
                 openOptions
             );
+            return;
+        }
+        if (
+            opened.kind === "plugin_handled" &&
+            typeof opened.handler?.windowSlot === "string" &&
+            opened.handler.windowSlot.length > 0 &&
+            shell.openFileHandlerWindow?.(opened, {
+                newWindow: inNewWindow,
+                placement,
+                targetWindowId: targetPane?.paneId,
+            }) === true
+        ) {
             return;
         }
         if (inNewWindow || targetPane === null) {

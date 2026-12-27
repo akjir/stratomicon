@@ -23,7 +23,14 @@ use stratomicon_library::{
 };
 
 /// Static allowlist of first-party Core plugin identifiers authorized to run with Core privileges.
-const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-docs", "app-images", "app-log", "app-sync", "pdf"];
+const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &[
+    "app-docs",
+    "app-gallery",
+    "app-images",
+    "app-log",
+    "app-sync",
+    "pdf",
+];
 
 /// Relative path from this crate root to the bundled Core plugins workspace directory.
 const CORE_PLUGINS_DIRECTORY: &str = "../../plugins/core";

@@ -74,8 +74,16 @@ export async function mountDisplayBlockCard(parameters) {
         viewState,
     } = parameters;
 
+    const blockRule = findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive);
+    const hasBlockHandler = Boolean(
+        viewState.nomViews?.resolveBlockHandler?.(activeEntity.directive, block.directive)
+    );
+    const isUnsupportedBlock = !hasBlockHandler && blockRule === null;
     const isBlockEditing =
-        !readOnly && editingTarget?.kind === "block" && editingTarget.blockId === block.id;
+        !readOnly &&
+        !isUnsupportedBlock &&
+        editingTarget?.kind === "block" &&
+        editingTarget.blockId === block.id;
     const isHighlighted = viewState.highlightedBlockId === block.id;
     const card = createBlockCardShell(
         documentObject,
@@ -86,6 +94,10 @@ export async function mountDisplayBlockCard(parameters) {
         readOnly,
         callbacks
     );
+    if (isUnsupportedBlock) {
+        card.classList.add("block-card-unsupported");
+        card.setAttribute("data-unsupported-block", "true");
+    }
 
     const bodySlot = documentObject.createElement("div");
     bodySlot.className = "block-card-body-slot";
@@ -99,6 +111,7 @@ export async function mountDisplayBlockCard(parameters) {
             documentObject,
             card,
             block,
+            blockRule,
             blockIndex,
             activeEntity.blocks.length,
             activeEntity.id,
@@ -110,7 +123,7 @@ export async function mountDisplayBlockCard(parameters) {
         formatSlot = footerBundle.formatSlot;
         card.appendChild(footerBundle.footer);
     } else {
-        if (!readOnly) {
+        if (!readOnly && !isUnsupportedBlock) {
             card.addEventListener("click", () => {
                 if (hasSelectedText(documentObject, viewState.globalObject ?? null)) {
                     return;
@@ -121,7 +134,6 @@ export async function mountDisplayBlockCard(parameters) {
         card.appendChild(bodySlot);
     }
 
-    const blockRule = findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive);
     const blockDiagnostics =
         diagnosticsByBlockId instanceof Map
             ? (diagnosticsByBlockId.get(block.id) ?? EMPTY_DIAGNOSTICS)
@@ -177,9 +189,6 @@ export async function mountDisplayBlockCard(parameters) {
 
     slotContainer.replaceChildren(card);
 
-    const hasBlockHandler = Boolean(
-        viewState.nomViews?.resolveBlockHandler?.(activeEntity.directive, block.directive)
-    );
     if (hasBlockHandler && typeof viewState.nomViews?.mountBlockView === "function") {
         const handle = await viewState.nomViews.mountBlockView(
             bodySlot,
@@ -236,6 +245,7 @@ function attachBlockEditFrame(
     documentObject,
     card,
     block,
+    blockRule,
     blockIndex,
     totalBlocks,
     entityId,
@@ -255,7 +265,15 @@ function attachBlockEditFrame(
         }
     });
     card.appendChild(
-        buildBlockEditorHeader(documentObject, block, blockIndex, totalBlocks, entityId, callbacks)
+        buildBlockEditorHeader(
+            documentObject,
+            block,
+            blockRule,
+            blockIndex,
+            totalBlocks,
+            entityId,
+            callbacks
+        )
     );
 }
 
@@ -263,6 +281,7 @@ function attachBlockEditFrame(
  * Builds the compact top metadata and structural action bar shown when a block is in expanded edit mode.
  * @param {Document} documentObject DOM document factory.
  * @param {NomBlock} block Building block AST node.
+ * @param {BlockRule | null} blockRule Active compiled rule for `block`.
  * @param {number} blockIndex Position in entity.
  * @param {number} totalBlocks Total blocks in entity.
  * @param {string} entityId Active entity ID.
@@ -272,6 +291,7 @@ function attachBlockEditFrame(
 function buildBlockEditorHeader(
     documentObject,
     block,
+    blockRule,
     blockIndex,
     totalBlocks,
     entityId,
@@ -285,7 +305,7 @@ function buildBlockEditorHeader(
 
     const typeBadge = documentObject.createElement("span");
     typeBadge.className = "pill";
-    typeBadge.textContent = formatBlockTypeLabel(block);
+    typeBadge.textContent = formatBlockTypeLabel(block, blockRule);
     identityGroup.appendChild(typeBadge);
 
     const idButton = documentObject.createElement("button");

@@ -750,17 +750,56 @@ async function main() {
             if (leftToggle && !leftToggle.hidden && leftToggle.getAttribute("aria-pressed") !== "true") {
                 leftToggle.click();
             }
+            const rightToggle = tile.querySelector(".tile-window-right-toggle");
+            if (rightToggle && !rightToggle.hidden && rightToggle.getAttribute("aria-pressed") !== "true") {
+                rightToggle.click();
+            }
             const rect = tile.getBoundingClientRect();
+            const rightTabs = tile.querySelector(".tile-drawer-right .tile-drawer-tabs");
+            const rightTabsRect = rightTabs?.getBoundingClientRect();
+            const rightTabButtons = Array.from(rightTabs?.querySelectorAll(".tile-drawer-tab") ?? []);
+            const allRightTabsInsideDefault =
+                Boolean(rightTabsRect) &&
+                rightTabButtons.length >= 4 &&
+                rightTabButtons.every((button) => {
+                    const box = button.getBoundingClientRect();
+                    return box.width > 0 && box.left >= rightTabsRect.left - 1 && box.right <= rightTabsRect.right + 1;
+                });
+            const rightTabModeDefault = rightTabs?.dataset?.tabMode ?? "";
+            const leftTabs = tile.querySelector(".tile-drawer-left .tile-drawer-tabs");
+            const leftTabModeDefault = leftTabs?.dataset?.tabMode ?? "";
+            if (rightToggle && !rightToggle.hidden && rightToggle.getAttribute("aria-pressed") === "true") {
+                rightToggle.click();
+            }
             return {
+                allRightTabsInsideDefault,
                 drawerMode: tile.dataset.drawerMode ?? "",
                 gripDisplayWide: getComputedStyle(tile.querySelector(".tile-window-grip")).display,
+                leftTabModeDefault,
                 leftVisible: !tile.querySelector(".tile-drawer-left")?.hidden,
+                rightTabCount: rightTabButtons.length,
+                rightTabModeDefault,
                 sizeClass: tile.dataset.sizeClass ?? "",
                 tileWidth: Math.round(rect.width),
             };
         })()`);
         assert.ok(drawerCheck.tileWidth > 0, "tiled window must have positive measured width");
         assert.equal(drawerCheck.drawerMode, "docked", `expected docked drawerMode at wide tile, got ${drawerCheck.drawerMode}`);
+        assert.equal(
+            drawerCheck.leftTabModeDefault,
+            "full",
+            `left drawer with two short tabs must render in full mode, got ${drawerCheck.leftTabModeDefault}`
+        );
+        assert.equal(
+            drawerCheck.rightTabModeDefault,
+            "compact",
+            `right drawer with four tabs at default 236px width must render in compact icon mode, got ${drawerCheck.rightTabModeDefault}`
+        );
+        assert.equal(
+            drawerCheck.allRightTabsInsideDefault,
+            true,
+            `all ${drawerCheck.rightTabCount} right-drawer tabs must stay fully inside the tab bar without clipping`
+        );
 
         // Shrink viewport to 740px with 2 side-by-side tiles so each tile is < 460px -> overlay drawer & @container compact header.
         await cdp.send("Emulation.setDeviceMetricsOverride", {

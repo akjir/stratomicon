@@ -21,7 +21,9 @@ use crate::routing::file::{self, FileHandlerCandidate, HandlerMatchRef, Resolved
 use crate::routing::nom::{
     self, BlockHandlerMatchRef, EntityHandlerMatchRef, ResolvedBlockHandler, ResolvedEntityHandler,
 };
-use crate::security::{self, PluginLifecycleState, PluginTrustPolicy, WasmAccessState};
+use crate::security::{
+    self, PluginLifecycleState, PluginStatus, PluginTrustPolicy, WasmAccessState,
+};
 use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext, SyncRuleSpec};
 use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey, WasmPluginInfo};
 
@@ -31,9 +33,10 @@ pub(crate) fn active_file_handler_extensions(
     plugins: &BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
 ) -> Vec<String> {
+    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut extensions = BTreeSet::new();
     for entry in plugins.values() {
-        if is_entry_active(policy, entry) {
+        if active_ids.contains(entry.manifest.id.as_str()) {
             file::collect_plugin_handler_extensions(
                 &entry.manifest.file_handlers,
                 file::normalize_handled_extension,
@@ -44,14 +47,39 @@ pub(crate) fn active_file_handler_extensions(
     extensions.into_iter().collect()
 }
 
-/// Builds a [`PluginDescriptor`] for one registered plugin without probing the filesystem.
+/// Builds a dependency-aware [`PluginDescriptor`] for one registered plugin without probing the filesystem.
 #[must_use]
 pub(crate) fn describe_plugin(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
 ) -> PluginDescriptor {
+    let active_ids = evaluate_effective_active_set(plugins, policy);
+    describe_plugin_with_active_set(policy, entry, &active_ids)
+}
+
+/// Builds a [`PluginDescriptor`] for `entry` against a precomputed set of effectively active plugin IDs.
+#[must_use]
+pub(crate) fn describe_plugin_with_active_set(
+    policy: &PluginTrustPolicy,
+    entry: &RegisteredPlugin,
+    active_ids: &BTreeSet<&str>,
+) -> PluginDescriptor {
     let profile = security::classify_trust_profile(&entry.manifest, entry.origin);
     let lifecycle = evaluate_plugin_lifecycle(policy, entry);
+    let effective_is_active = active_ids.contains(entry.manifest.id.as_str());
+    let missing_dependencies: Vec<String> = entry
+        .manifest
+        .requires
+        .iter()
+        .filter(|dependency| !active_ids.contains(dependency.as_str()))
+        .cloned()
+        .collect();
+    let (active, status) = if lifecycle.active && !effective_is_active {
+        (false, PluginStatus::DisabledByDependency)
+    } else {
+        (lifecycle.active && effective_is_active, lifecycle.status)
+    };
     let wasm_commands = entry
         .manifest
         .wasm
@@ -65,7 +93,7 @@ pub(crate) fn describe_plugin(
         .collect();
 
     PluginDescriptor {
-        active: lifecycle.active,
+        active,
         approved_host_permissions,
         block_handlers: entry.manifest.block_handlers.clone(),
         code_auditability: profile.code_auditability,
@@ -81,17 +109,19 @@ pub(crate) fn describe_plugin(
         host_permissions_declared,
         id: entry.manifest.id.clone(),
         isolation_level: profile.isolation_level,
+        missing_dependencies,
         name: entry.manifest.name.clone(),
         origin: entry.origin,
         package_format: entry.package_source.format(),
         package_sha256: entry.package_sha256.clone(),
         permissions: entry.manifest.permissions.clone(),
         required: entry.manifest.required,
+        requires: entry.manifest.requires.clone(),
         risk_category: profile.risk_category.to_owned(),
         risk_label: profile.risk_label.to_owned(),
         risk_level: profile.risk_level,
         rulesets: entry.manifest.rulesets.clone(),
-        status: lifecycle.status,
+        status,
         sync: entry.manifest.sync,
         trust_requirement: profile.trust_requirement,
         ui: entry.manifest.ui.clone(),
@@ -105,9 +135,56 @@ pub(crate) fn describe_plugin(
         wasm_artifact_available: entry.wasm_artifact_available,
         wasm_commands,
         wasm_declared: entry.manifest.wasm.is_some(),
-        wasm_enabled: lifecycle.active && lifecycle.wasm_access.is_executable(),
+        wasm_enabled: active && lifecycle.wasm_access.is_executable(),
         wasm_mode: entry.manifest.wasm_mode(),
     }
+}
+
+/// Computes the cycle-safe least fixed-point set of plugin IDs that are effectively active once
+/// local trust policy and all transitive `requires` dependencies are satisfied.
+#[must_use]
+pub(crate) fn evaluate_effective_active_set<'a>(
+    plugins: &'a BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+) -> BTreeSet<&'a str> {
+    let mut local_active: BTreeSet<&'a str> = BTreeSet::new();
+    let mut effective_active: BTreeSet<&'a str> = BTreeSet::new();
+
+    for (plugin_id, entry) in plugins {
+        if evaluate_plugin_lifecycle(policy, entry).active {
+            let id = plugin_id.as_str();
+            if entry.manifest.requires.is_empty() {
+                effective_active.insert(id);
+            } else {
+                local_active.insert(id);
+            }
+        }
+    }
+
+    if local_active.is_empty() {
+        return effective_active;
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (plugin_id, entry) in plugins {
+            let id = plugin_id.as_str();
+            if !local_active.contains(id) || effective_active.contains(id) {
+                continue;
+            }
+            if entry
+                .manifest
+                .requires
+                .iter()
+                .all(|dependency| effective_active.contains(dependency.as_str()))
+            {
+                effective_active.insert(id);
+                changed = true;
+            }
+        }
+    }
+    effective_active
 }
 
 /// Returns the sorted intersection of declared and policy-approved desktop host permissions.
@@ -150,8 +227,9 @@ pub(crate) fn has_active_file_handler_for_extension(
     let Some(normalized) = file::normalize_handled_extension(extension) else {
         return false;
     };
+    let active_ids = evaluate_effective_active_set(plugins, policy);
     for entry in plugins.values() {
-        if !is_entry_active(policy, entry) {
+        if !active_ids.contains(entry.manifest.id.as_str()) {
             continue;
         }
         if file::find_best_handler(&entry.manifest.file_handlers, Some(&normalized), None).is_some()
@@ -275,10 +353,33 @@ pub(crate) fn invoke_sync_hook(
     engine.invoke_sync_hook(&cache_key, &mut loader, context, limits)
 }
 
-/// Returns true when `entry` is currently active under the trust policy.
+/// Returns true when `entry` is effectively active under trust policy and all declared dependencies.
 #[must_use]
-pub(crate) fn is_entry_active(policy: &PluginTrustPolicy, entry: &RegisteredPlugin) -> bool {
-    evaluate_plugin_lifecycle(policy, entry).active
+pub(crate) fn is_entry_active(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    entry: &RegisteredPlugin,
+) -> bool {
+    if !evaluate_plugin_lifecycle(policy, entry).active {
+        return false;
+    }
+    if entry.manifest.requires.is_empty() {
+        return true;
+    }
+    evaluate_effective_active_set(plugins, policy).contains(entry.manifest.id.as_str())
+}
+
+/// Returns deterministic dependency-aware descriptors for all registered plugins.
+#[must_use]
+pub(crate) fn list_plugins(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+) -> Vec<PluginDescriptor> {
+    let active_ids = evaluate_effective_active_set(plugins, policy);
+    plugins
+        .values()
+        .map(|entry| describe_plugin_with_active_set(policy, entry, &active_ids))
+        .collect()
 }
 
 /// Returns all currently active plugins declaring a file handler for `extension`, sorted in
@@ -292,9 +393,10 @@ pub(crate) fn matching_file_handlers_for_extension(
     let Some(normalized) = file::normalize_handled_extension(extension) else {
         return Vec::new();
     };
+    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut matches = Vec::new();
     for entry in plugins.values() {
-        if !is_entry_active(policy, entry) {
+        if !active_ids.contains(entry.manifest.id.as_str()) {
             continue;
         }
         if let Some(handler) =
@@ -319,7 +421,7 @@ pub(crate) fn require_active_plugin<'a>(
     plugin_id: &str,
 ) -> Result<&'a RegisteredPlugin, PluginError> {
     let entry = plugins.get(plugin_id).ok_or(PluginError::PluginNotFound)?;
-    if !is_entry_active(policy, entry) {
+    if !is_entry_active(plugins, policy, entry) {
         return Err(PluginError::PluginDisabled);
     }
     Ok(entry)
@@ -367,9 +469,10 @@ pub(crate) fn resolve_block_handler(
     entity_directive: &str,
     block_directive: &str,
 ) -> Option<ResolvedBlockHandler> {
+    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut best: Option<(&RegisteredPlugin, &BlockHandlerSpec, bool)> = None;
     for entry in plugins.values() {
-        if !is_entry_active(policy, entry) || entry.manifest.ui.is_none() {
+        if !active_ids.contains(entry.manifest.id.as_str()) || entry.manifest.ui.is_none() {
             continue;
         }
         if let Some((handler, explicit_match)) = nom::find_best_block_handler(
@@ -394,9 +497,10 @@ pub(crate) fn resolve_entity_handler(
     policy: &PluginTrustPolicy,
     entity_directive: &str,
 ) -> Option<ResolvedEntityHandler> {
+    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut best: Option<(&RegisteredPlugin, &EntityHandlerSpec)> = None;
     for entry in plugins.values() {
-        if !is_entry_active(policy, entry) || entry.manifest.ui.is_none() {
+        if !active_ids.contains(entry.manifest.id.as_str()) || entry.manifest.ui.is_none() {
             continue;
         }
         if let Some(handler) =
@@ -434,7 +538,7 @@ pub(crate) fn resolve_file_handler_for_plugin(
         return None;
     }
     let entry = plugins.get(plugin_id)?;
-    if !is_entry_active(policy, entry) {
+    if !is_entry_active(plugins, policy, entry) {
         return None;
     }
     let extension = file::extract_lowercase_extension(relative_path);
@@ -577,9 +681,10 @@ fn find_winning_file_handler<'a>(
     let extension = file::extract_lowercase_extension(relative_path);
     let normalized_mime = file::normalize_mime_type(mime_type);
 
+    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut best_match: Option<(&RegisteredPlugin, &FileHandlerSpec)> = None;
     for entry in plugins.values() {
-        if !is_entry_active(policy, entry) {
+        if !active_ids.contains(entry.manifest.id.as_str()) {
             continue;
         }
         if let Some(handler) = file::find_best_handler(

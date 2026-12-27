@@ -3294,12 +3294,30 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
         assert_eq!(large_status, StatusCode::OK);
         assert_eq!(large_created["sizeBytes"], json!(3_670_016));
 
-        let (large_plugin_status, large_plugin_created) = send_json(
+        let (denied_images_status, denied_images_body) = send_json(
             &router,
             Method::POST,
             "/api/plugins/files/create-binary",
             Some(json!({
                 "pluginId": "app-images",
+                "relativePath": "assets/denied-plugin.png",
+                "bytesBase64": large_base64
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(denied_images_status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            denied_images_body["code"],
+            json!("plugin_permission_denied")
+        );
+
+        let (large_plugin_status, large_plugin_created) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/create-binary",
+            Some(json!({
+                "pluginId": "app-gallery",
                 "relativePath": "assets/large-plugin.png",
                 "bytesBase64": large_base64
             })),

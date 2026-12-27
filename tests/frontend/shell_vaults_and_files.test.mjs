@@ -1925,3 +1925,323 @@ test("deriveExternalPluginsPath preserves Windows backslash separators and trims
         "\\\\fileserver\\share\\Vault\\.stratomicon\\plugins"
     );
 });
+
+test("authoritative Shell file routing opens window_slot handlers without Ribbon icons, respects external_open without hijacking app-docs, and falls back to vault_file_host", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const openVaultFileCalls = [];
+    const externalLaunchCalls = [];
+    const viewerWindowOpens = [];
+    const docsVaultFileOpens = [];
+    const viewerWindowsByPath = new Map();
+    let activeHandlerMode = "plugin";
+    let galleryShellApi = null;
+
+    const plugins = [
+        {
+            ...createAppBasePluginDescriptor(),
+            id: "app-docs",
+            ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host", "vault_file_host"],
+                    default: true,
+                    id: "documents",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Documents",
+                    windowMode: "multi",
+                },
+            ],
+        },
+        {
+            active: true,
+            enabled: true,
+            fileHandlers: [
+                {
+                    extensions: [".jpg", ".png"],
+                    mimeTypes: ["image/jpeg", "image/png"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "viewer",
+                },
+            ],
+            id: "app-images",
+            missingDependencies: [],
+            name: "Images",
+            origin: "core",
+            permissions: ["config:read", "config:write", "file:read"],
+            required: false,
+            requires: [],
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/app-images.js", styles: null, tagName: "stratomicon-image-viewer" },
+            uiSlots: [
+                {
+                    id: "viewer",
+                    order: 20,
+                    placement: "none",
+                    region: "window",
+                    title: "Image viewer",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.10.0",
+        },
+        {
+            active: true,
+            enabled: true,
+            fileHandlers: [],
+            id: "app-gallery",
+            missingDependencies: [],
+            name: "Gallery",
+            origin: "core",
+            permissions: ["config:read", "config:write", "file:read", "file:write"],
+            required: false,
+            requires: ["app-images"],
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/app-gallery.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    icon: "gallery",
+                    id: "gallery",
+                    order: 20,
+                    placement: "top",
+                    region: "window",
+                    title: "Gallery",
+                    windowMode: "single",
+                },
+            ],
+            version: "0.1.0",
+        },
+    ];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(plugins);
+        },
+        async openFileExternally(relativePath) {
+            externalLaunchCalls.push(relativePath);
+            return null;
+        },
+        async openVaultFile(relativePath) {
+            openVaultFileCalls.push(relativePath);
+            if (activeHandlerMode === "external") {
+                return {
+                    detectedType: "JPEG image",
+                    extension: ".jpg",
+                    fileName: relativePath.split("/").pop(),
+                    folderPath: "assets",
+                    kind: "external_open",
+                    relativePath,
+                    sizeBytes: 4096,
+                    syncRules: null,
+                };
+            }
+            if (activeHandlerMode === "none") {
+                return {
+                    detectedType: "JPEG image",
+                    extension: ".jpg",
+                    fileName: relativePath.split("/").pop(),
+                    folderPath: "assets",
+                    kind: "binary_unsupported",
+                    relativePath,
+                    sizeBytes: 4096,
+                    syncRules: {
+                        pluginId: null,
+                        rules: {
+                            memoryAuthority: "disk_first",
+                            onConflict: "keep_both",
+                            strategy: "binary_atomic",
+                            watchExternalChanges: "reload",
+                        },
+                    },
+                };
+            }
+            return {
+                fileName: relativePath.split("/").pop(),
+                handler: {
+                    extensions: [".jpg"],
+                    mimeTypes: ["image/jpeg"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "viewer",
+                },
+                hasWasm: false,
+                kind: "plugin_handled",
+                pluginId: "app-images",
+                relativePath,
+                sizeBytes: 4096,
+                syncRules: {
+                    pluginId: "app-images",
+                    rules: {
+                        memoryAuthority: "disk_first",
+                        onConflict: "keep_both",
+                        strategy: "binary_atomic",
+                        watchExternalChanges: "reload",
+                    },
+                },
+                uiEntry: "ui/app-images.js",
+                uiStyles: null,
+                uiTagName: "stratomicon-image-viewer",
+                wasmEnabled: false,
+            };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        importPluginModule: async (url) => {
+            if (url === "mock-plugin://app-docs/ui/app-docs.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            capabilities: ["nom_entity_host", "vault_file_host"],
+                            default: true,
+                            id: "app-docs:documents",
+                            mount({ container }) {
+                                container.textContent = "Documents";
+                            },
+                            onOpenVaultFile(payload) {
+                                docsVaultFileOpens.push(payload);
+                            },
+                            order: 10,
+                            placement: "top",
+                            title: "Documents",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://app-images/ui/app-images.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            findWindowForVaultFile(relativePath) {
+                                return viewerWindowsByPath.get(relativePath) ?? null;
+                            },
+                            icon: "image",
+                            id: "app-images:viewer",
+                            mount({ container, launchParams, windowId }) {
+                                container.textContent = `Viewer ${windowId}`;
+                                if (launchParams?.relativePath) {
+                                    viewerWindowsByPath.set(launchParams.relativePath, windowId);
+                                }
+                                return () => {
+                                    for (const [pathKey, id] of viewerWindowsByPath.entries()) {
+                                        if (id === windowId) {
+                                            viewerWindowsByPath.delete(pathKey);
+                                        }
+                                    }
+                                };
+                            },
+                            onOpenVaultFile(payload) {
+                                viewerWindowOpens.push(payload);
+                                viewerWindowsByPath.set(payload.relativePath, payload.windowId);
+                            },
+                            order: 20,
+                            placement: "none",
+                            ribbonVisible: false,
+                            title: "Image viewer",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://app-gallery/ui/app-gallery.js") {
+                return {
+                    activate(ctx) {
+                        galleryShellApi = ctx.shell;
+                        ctx.shell.registerWindowType({
+                            icon: "gallery",
+                            id: "app-gallery:gallery",
+                            mount({ container }) {
+                                container.textContent = "Gallery";
+                            },
+                            order: 20,
+                            placement: "top",
+                            title: "Gallery",
+                            windowMode: "single",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            throw new Error(`Unexpected module import: ${url}`);
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Image viewer must NOT register a Ribbon icon, while Gallery MUST register a top Ribbon icon.
+        const ribbonActions = doc.getElementById("tile-ribbon-actions");
+        assert.equal(
+            ribbonActions.querySelector('[data-type-id="app-images:viewer"]'),
+            null,
+            "app-images:viewer must not register a Ribbon icon"
+        );
+        assert.ok(
+            ribbonActions.querySelector('[data-type-id="app-gallery:gallery"]'),
+            "app-gallery:gallery must register a top Ribbon icon"
+        );
+
+        // 1. Opening assets/hero.jpg routes via CoreApi::open_vault_file -> app-images:viewer Tile Window.
+        const firstOpened = await galleryShellApi.openVaultFile("assets/hero.jpg", {
+            siblings: ["assets/a.jpg", "assets/hero.jpg"],
+        });
+        assert.equal(firstOpened, true);
+        assert.deepEqual(openVaultFileCalls, ["assets/hero.jpg"]);
+        assert.equal(docsVaultFileOpens.length, 0, "app-docs must NOT receive plugin window_slot files");
+        assert.equal(viewerWindowOpens.length, 1);
+        assert.equal(viewerWindowOpens[0].relativePath, "assets/hero.jpg");
+        assert.deepEqual(viewerWindowOpens[0].siblings, ["assets/a.jpg", "assets/hero.jpg"]);
+        const firstViewerId = viewerWindowOpens[0].windowId;
+
+        // 2. Re-opening the same path focuses the existing viewer window instead of spawning a duplicate.
+        await galleryShellApi.openVaultFile("assets/hero.jpg");
+        assert.equal(viewerWindowOpens.length, 2);
+        assert.equal(viewerWindowOpens[1].windowId, firstViewerId);
+        assert.equal(
+            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-images:viewer").length,
+            1
+        );
+
+        // 3. Opening with { newWindow: true } spawns a second multi-window Image viewer instance.
+        await galleryShellApi.openVaultFile("assets/hero.jpg", { newWindow: true });
+        assert.equal(
+            galleryShellApi.getOpenWindows().filter((win) => win.typeId === "app-images:viewer").length,
+            2
+        );
+
+        // 4. Settings -> File handling override ("external") launches externally without focusing app-docs.
+        activeHandlerMode = "external";
+        const focusedBeforeExternal = galleryShellApi.getFocusedWindowId();
+        const externalResult = await galleryShellApi.openVaultFile("assets/photo.jpg");
+        assert.equal(externalResult, true);
+        assert.deepEqual(externalLaunchCalls, ["assets/photo.jpg"]);
+        assert.equal(docsVaultFileOpens.length, 0);
+        assert.equal(galleryShellApi.getFocusedWindowId(), focusedBeforeExternal);
+
+        // 5. Settings -> File handling override ("none") falls back to app-docs (vault_file_host).
+        activeHandlerMode = "none";
+        const fallbackResult = await galleryShellApi.openVaultFile("assets/raw.jpg");
+        assert.equal(fallbackResult, true);
+        assert.equal(docsVaultFileOpens.length, 1);
+        assert.equal(docsVaultFileOpens[0].relativePath, "assets/raw.jpg");
+        assert.equal(docsVaultFileOpens[0].opened?.kind, "binary_unsupported");
+    } finally {
+        app.dispose();
+    }
+});

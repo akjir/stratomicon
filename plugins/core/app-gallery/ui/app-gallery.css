@@ -1,0 +1,311 @@
+.app-gallery-root {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    height: 100%;
+    min-height: 0;
+    padding: 10px 12px;
+    outline: none;
+}
+
+.app-gallery-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+
+.app-gallery-bar-select {
+    width: auto;
+    min-width: 108px;
+    padding: 3px 26px 3px 8px;
+    font-size: 12px;
+}
+
+.app-gallery-meta {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+
+.app-gallery-bar-count {
+    margin-left: auto;
+}
+
+.app-gallery-grid {
+    --app-gallery-grid-min: 172px;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(var(--app-gallery-grid-min), 1fr));
+    align-content: start;
+    gap: 10px;
+    padding: 2px;
+}
+
+.app-gallery-grid[data-density="compact"] {
+    --app-gallery-grid-min: 128px;
+    gap: 8px;
+}
+
+.app-gallery-grid[data-density="large"] {
+    --app-gallery-grid-min: 240px;
+    gap: 14px;
+}
+
+.app-gallery-card {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+
+.app-gallery-card:hover {
+    border-color: var(--accent);
+    background: var(--surface-hover);
+}
+
+.app-gallery-card.is-selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+}
+
+.app-gallery-card-thumb {
+    aspect-ratio: 4 / 3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: var(--surface-alt);
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.app-gallery-card-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    user-select: none;
+}
+
+.app-gallery-card-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 7px 9px;
+}
+
+.app-gallery-card-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.app-gallery-card-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.app-gallery-format-pill {
+    padding: 1px 5px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 10px;
+    font-weight: 600;
+}
+
+.app-gallery-empty-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 28px 16px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    text-align: center;
+}
+
+.app-gallery-empty-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.app-gallery-empty-copy {
+    margin: 0;
+    max-width: 380px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+}
+
+.app-gallery-drop-active {
+    outline: 2px dashed var(--accent);
+    outline-offset: -2px;
+}
+
+/* Drawers & Settings */
+
+.app-gallery-drawer-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 10px;
+}
+
+.app-gallery-drawer-empty {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+}
+
+.app-gallery-drawer-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.app-gallery-drawer-heading {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+}
+
+.app-gallery-folder-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.app-gallery-folder-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.app-gallery-folder-item:hover {
+    background: var(--surface-hover);
+}
+
+.app-gallery-folder-item.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.app-gallery-folder-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.app-gallery-folder-count {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.app-gallery-format-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.app-gallery-format-chips .btn[aria-pressed="true"],
+.app-gallery-format-chips .btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.app-gallery-detail-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-word;
+}
+
+.app-gallery-detail-list {
+    margin: 0;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px 10px;
+    font-size: 12px;
+}
+
+.app-gallery-detail-key {
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.app-gallery-detail-value {
+    margin: 0;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    word-break: break-all;
+}
+
+.app-gallery-detail-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.app-gallery-settings-root {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.app-gallery-settings-input {
+    max-width: 240px;
+}
+
+@container tile-window-body (max-width: 560px) {
+    .app-gallery-grid,
+    .app-gallery-grid[data-density="large"] {
+        --app-gallery-grid-min: 136px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .app-gallery-root *,
+    .app-gallery-card {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+    }
+}

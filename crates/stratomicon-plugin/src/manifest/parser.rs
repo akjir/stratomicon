@@ -3,6 +3,8 @@
 
 //! Top-level `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
 
+use std::collections::HashSet;
+
 use stratomicon_library::semver::SemVer;
 use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
 
@@ -12,10 +14,10 @@ use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
     ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
-    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS,
-    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_NAME_SCALARS,
-    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS,
-    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES,
+    MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
+    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
+    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, PLUGIN_SPEC_VERSION,
 };
 use crate::manifest::validate;
 use crate::sync_contract::SyncRuleSpec;
@@ -29,9 +31,10 @@ const SEEN_ORIGIN: u16 = 1 << 3;
 const SEEN_PERMISSIONS: u16 = 1 << 4;
 const SEEN_PLUGIN_SPEC: u16 = 1 << 5;
 const SEEN_REQUIRED: u16 = 1 << 6;
+const SEEN_REQUIRES: u16 = 1 << 9;
 const SEEN_VERSION: u16 = 1 << 7;
 
-const _: () = assert!(SEEN_CONFIG_MODULES != 0);
+const _: () = assert!(SEEN_CONFIG_MODULES != 0 && SEEN_REQUIRES != 0);
 
 /// Internal accumulator populated while decoding a `NOM Base 1.0.0` `plugin` Entity.
 struct ManifestBuilder {
@@ -49,6 +52,7 @@ struct ManifestBuilder {
     permissions: Vec<PluginPermission>,
     plugin_spec: Option<String>,
     required: bool,
+    requires: Vec<String>,
     rulesets: Vec<RulesetDeclSpec>,
     seen_fields: u16,
     sync: Option<SyncRuleSpec>,
@@ -78,6 +82,7 @@ impl ManifestBuilder {
             permissions: Vec::new(),
             plugin_spec: None,
             required: false,
+            requires: Vec::new(),
             rulesets: Vec::new(),
             seen_fields: 0,
             sync: None,
@@ -119,6 +124,11 @@ impl ManifestBuilder {
             "required" => {
                 blocks::mark_unique_field(&mut self.seen_fields, SEEN_REQUIRED, "required", line)?;
                 self.required = blocks::parse_bool_argument(field)?;
+                Ok(())
+            }
+            "requires" => {
+                blocks::mark_unique_field(&mut self.seen_fields, SEEN_REQUIRES, "requires", line)?;
+                self.requires = parse_requires_field(field)?;
                 Ok(())
             }
             "config_modules" => {
@@ -286,6 +296,7 @@ impl ManifestBuilder {
             permissions: self.permissions,
             plugin_spec,
             required: self.required,
+            requires: self.requires,
             rulesets: self.rulesets,
             sync: self.sync,
             ui: self.ui,
@@ -391,6 +402,34 @@ fn parse_permissions_field(field: &FieldNode) -> Result<Vec<PluginPermission>, P
         }
         seen_mask |= bit;
         parsed.push(permission);
+    }
+    Ok(parsed)
+}
+
+/// Parses a `requires` multi-argument `BareWord` field enforcing bounds, valid plugin IDs, and uniqueness.
+fn parse_requires_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
+    let line = field.location().line;
+    if field.arguments.is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    if field.arguments.len() > MAX_MANIFEST_DEPENDENCIES {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_DEPENDENCIES,
+        });
+    }
+    let mut parsed = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::BareWord(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        if !validate::is_valid_plugin_identifier(raw) {
+            return Err(PluginError::InvalidIdentifier);
+        }
+        if !seen.insert(raw.as_str()) {
+            return Err(PluginError::ManifestInvalidValue { line });
+        }
+        parsed.push(raw.clone());
     }
     Ok(parsed)
 }
@@ -960,5 +999,152 @@ plugin 9aCmEbRd05 2026-12-06T00:00:00Z {
             ),
             "reserved block_handler.applies_to must report source line 14"
         );
+    }
+
+    #[test]
+    fn parser_validates_requires_window_slot_and_optional_core_handler_prefix_parity() {
+        let valid = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 6gAlTeSt01 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-viewer
+    name "Viewer"
+    version 0.1.0
+    origin core
+    requires dep-a dep-b
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/viewer.js"
+    }
+
+    ui_slot slot-viewer 2026-12-27T00:00:00Z {
+        id viewer
+        region window
+        title "Viewer"
+        window_mode multi
+        placement none
+    }
+
+    file_handler fh-img 2026-12-27T00:00:00Z {
+        extensions ".png"
+        window_slot viewer
+    }
+
+    block_handler bh-img 2026-12-27T00:00:00Z {
+        directive app-viewer_block
+        applies_to *
+        tag_name app-viewer-block
+    }
+}
+"#,
+        )
+        .expect("optional Core plugin with requires, window_slot, and prefixed block_handler must parse");
+        assert_eq!(valid.requires, vec!["dep-a", "dep-b"]);
+        assert_eq!(
+            valid.file_handlers[0].window_slot.as_deref(),
+            Some("viewer")
+        );
+        assert_eq!(valid.block_handlers[0].directive, "app-viewer_block");
+
+        // Optional Core (required false) must enforce <plugin_id>_<noun> just like External plugins.
+        let unprefixed_optional_core = r#"NOM 1.0.0
+
+plugin 6gAlTeSt02 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-tables
+    name "Tables"
+    version 0.1.0
+    origin core
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/tables.js"
+    }
+
+    block_handler bh-table 2026-12-27T00:00:00Z {
+        directive table
+        applies_to *
+        tag_name app-tables-block
+    }
+}
+"#;
+        assert!(
+            matches!(
+                parse_plugin_manifest(unprefixed_optional_core),
+                Err(PluginError::InvalidDirectiveNamespace)
+            ),
+            "optional Core plugin declaring unprefixed block_handler directive must fail with InvalidDirectiveNamespace"
+        );
+
+        // Self-dependency, duplicate dependency, invalid/core dependency, and required+requires must fail.
+        for (label, requires_line, extra_line) in [
+            ("self-dep", "requires app-self", ""),
+            ("duplicate", "requires dep-a dep-a", ""),
+            ("empty", "requires", ""),
+            ("quoted", "requires \"dep-a\"", ""),
+            ("required-with-requires", "requires dep-a", "required true"),
+        ] {
+            let source = format!(
+                "NOM 1.0.0\n\nplugin 6gAlTeSt03 2026-12-27T00:00:00Z {{\n    plugin_spec 0.4.0\n    id app-self\n    name \"Self\"\n    version 0.1.0\n    origin core\n    {extra_line}\n    {requires_line}\n}}\n"
+            );
+            assert!(
+                matches!(
+                    parse_plugin_manifest(&source),
+                    Err(PluginError::ManifestInvalidValue { .. } | PluginError::ManifestNomBase(_))
+                ),
+                "{label} must be rejected"
+            );
+        }
+
+        let core_dep = "NOM 1.0.0\n\nplugin 6gAlTeSt04 2026-12-27T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-bad\n    name \"Bad\"\n    version 0.1.0\n    origin core\n    requires core\n}\n";
+        assert!(matches!(
+            parse_plugin_manifest(core_dep),
+            Err(PluginError::InvalidIdentifier)
+        ));
+
+        let too_many_deps: String = (0..=MAX_MANIFEST_DEPENDENCIES)
+            .map(|index| format!("dep-{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let over_limit = format!(
+            "NOM 1.0.0\n\nplugin 6gAlTeSt05 2026-12-27T00:00:00Z {{\n    plugin_spec 0.4.0\n    id app-many\n    name \"Many\"\n    version 0.1.0\n    origin core\n    requires {too_many_deps}\n}}\n"
+        );
+        assert!(matches!(
+            parse_plugin_manifest(&over_limit),
+            Err(PluginError::ManifestLimitExceeded {
+                limit: MAX_MANIFEST_DEPENDENCIES
+            })
+        ));
+
+        // window_slot targeting a non-existent or non-window slot must fail.
+        let missing_slot = r#"NOM 1.0.0
+
+plugin 6gAlTeSt06 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-bad-slot
+    name "Bad slot"
+    version 0.1.0
+    origin core
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/main.js"
+    }
+
+    ui_slot slot-settings 2026-12-27T00:00:00Z {
+        id viewer
+        region settings
+        title "Settings"
+    }
+
+    file_handler fh-img 2026-12-27T00:00:00Z {
+        extensions ".png"
+        window_slot viewer
+    }
+}
+"#;
+        assert!(matches!(
+            parse_plugin_manifest(missing_slot),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
     }
 }

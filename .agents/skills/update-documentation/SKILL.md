@@ -6,13 +6,13 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions,
 # Updating Documentation
 
 ## 1. SSOT Map
-Consult `docs/spec-governance.md` for the authoritative classification of every file under `docs/`, and `docs/codebase-map.md` for the module index and Section 1.1 SVG Ownership & Change-Trigger Matrix.
+Consult `docs/spec-governance.md` for the authoritative classification of every file under `docs/`, and `docs/codebase-map.md` for the module index, Section 1.1 SVG Ownership & Change-Trigger Matrix, and Section 1.2 Crates and Plugins Version Matrix.
 
 | Location | Authoritative Scope |
 | :--- | :--- |
 | `AGENTS.md` | Engineering/TDD/layout/security/logging/testing (`P-*`, `M-*`) rules and high-level crate/plugin boundaries (`< 24,000` bytes; no file inventories or duplicated spec prose). |
 | `docs/spec-governance.md` | Central three-tier stability policy and complete document classification matrix; sync when adding, removing, or reclassifying any file under `docs/`. |
-| `docs/architecture.md` & `docs/codebase-map.md` | Vision, crate/storage/transport architecture, open boundaries (`architecture.md`), module index, vertical-slice checklists, and SVG trigger matrix (`codebase-map.md`). |
+| `docs/architecture.md` & `docs/codebase-map.md` | Vision, crate/storage/transport architecture, open boundaries (`architecture.md`), module index, vertical-slice checklists, SVG trigger matrix, and crates/plugins version matrix (`codebase-map.md`; mirror current manifests and sync bumped crate/plugin versions strictly during `/commit` or `/release`). |
 | `docs/specs/*.md` & `docs/contracts/` | Category 1/2 normative specs (`nom-base`, `nom-sync`, `strat-ruleset`, `strat-plugin`, `strat-document`, `strat-config`, `strat-ui-kit`, `strat-server-mcp`), Category 3 living specs (`strat-core-state-events`, `strat-logging`, `strat-ui-framework`, `strat-ui-design`), and machine-readable `api-contract.json` -> `api-overview.md` (`scripts/sync-api-overview.py`). |
 | `docs/guides/*.md`, `docs/decisions/*.md`, `docs/assets/*.svg` | Non-expert visual guides, plugin/UI-kit/API references (`shell-and-plugin-api-reference.md`), ADRs, and living visual architecture SVG diagrams. |
 | Root `README.md`, `CHANGELOG.md`, `stratomicon.code-workspace` | Root entry point (`< 130`L), user-facing release history (`changelog-updater`), and VS Code settings/tasks/exclusions (enforced by `scripts/check-rules.py`). |

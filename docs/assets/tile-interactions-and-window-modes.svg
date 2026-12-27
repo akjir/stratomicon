@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
   <title id="title">Tile Interactions: 6-Zone Drag-and-Drop, Window Cardinality, and Entity-Blind Routing</title>
-  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity routing through the nom_entity_host capability without hardcoding app-docs.</desc>
+  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity plus authoritative shell.openVaultFile routing through nom_entity_host and file_handler.window_slot without hardcoding app-docs.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -115,11 +115,11 @@
   <!-- Multi Card -->
   <rect x="628" y="116" width="258" height="302" rx="7" class="card-multi" />
   <text x="642" y="140" class="title-sm">window_mode multi (Default)</text>
-  <text x="642" y="158" class="mono">app-docs, app-images, task-tracker</text>
+  <text x="642" y="158" class="mono">app-docs, app-images (viewer), tasks</text>
   <line x1="642" y1="168" x2="872" y2="168" stroke="#2c4461" />
 
   <rect x="642" y="180" width="230" height="34" rx="5" class="sub-card" />
-  <text x="757" y="201" text-anchor="middle" class="label-md">User clicks Ribbon icon</text>
+  <text x="757" y="201" text-anchor="middle" class="label-md">Ribbon click or file_handler</text>
   <line x1="757" y1="214" x2="757" y2="234" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
   <rect x="642" y="238" width="230" height="44" rx="5" class="sub-card" />
@@ -137,7 +137,7 @@
   <!-- Single Card -->
   <rect x="898" y="116" width="258" height="302" rx="7" class="card-single" />
   <text x="912" y="140" class="title-sm">window_mode single</text>
-  <text x="912" y="158" class="mono-amber">app-log (Core placement: bottom)</text>
+  <text x="912" y="158" class="mono-amber">app-log (bottom), app-gallery (top)</text>
   <line x1="912" y1="168" x2="1142" y2="168" stroke="#5a4926" />
 
   <rect x="912" y="180" width="230" height="34" rx="5" class="sub-card" />
@@ -154,43 +154,42 @@
   <text x="924" y="344" class="label-muted">• In active WS -&gt; focus it</text>
   <text x="924" y="362" class="label-muted">• In other WS -&gt; switch WS</text>
   <text x="924" y="378" class="label-muted">  and focus existing window</text>
-  <text x="924" y="395" class="mono-amber">• Zero duplicate log streams</text>
-
-  <!-- ================= RIGHT BOTTOM: ENTITY-BLIND ROUTING ================= -->
+  <text x="924" y="395" class="mono-amber">• Zero duplicate logs or galleries</text>
+  <!-- ================= RIGHT BOTTOM: ENTITY-BLIND & FILE ROUTING ================= -->
   <rect x="612" y="450" width="560" height="242" rx="8" class="panel" />
-  <text x="628" y="476" class="title-md">3. Entity-Blind Routing (Zero Hardcoded "app-docs" Hooks)</text>
-  <text x="628" y="494" class="label-muted">Any plugin or declarative view opens a .nom note through capability discovery, never by plugin ID.</text>
+  <text x="628" y="476" class="title-md">3. Entity-Blind &amp; Authoritative File Routing (Zero Hardcodes)</text>
+  <text x="628" y="494" class="label-muted">Plugins open .nom notes via nom_entity_host and vault files via CoreApi::open_vault_file + window_slot.</text>
 
   <!-- Step A -->
   <rect x="628" y="512" width="154" height="106" rx="6" class="sub-card" />
   <text x="640" y="534" class="title-sm">Caller Plugin</text>
-  <text x="640" y="552" class="mono-green">e.g. Task board</text>
+  <text x="640" y="552" class="mono-green">e.g. Board / Gallery</text>
   <text x="640" y="574" class="label-muted">Calls:</text>
-  <text x="640" y="592" class="mono">shell.openEntity(</text>
-  <text x="640" y="606" class="mono">  id, blockId)</text>
+  <text x="640" y="592" class="mono">openEntity(id, blk)</text>
+  <text x="640" y="606" class="mono">openVaultFile(path)</text>
 
   <line x1="782" y1="565" x2="808" y2="565" class="pipe-green" marker-end="url(#arrow-green)" />
 
   <!-- Step B -->
   <rect x="812" y="512" width="160" height="106" rx="6" class="card-route" />
   <text x="824" y="534" class="title-sm">Shell Resolver</text>
-  <text x="824" y="552" class="mono-green">Capability Lookup</text>
-  <text x="824" y="574" class="label-muted">Finds window type</text>
-  <text x="824" y="590" class="label-muted">declaring capability:</text>
-  <text x="824" y="606" class="mono-green">nom_entity_host</text>
+  <text x="824" y="552" class="mono-green">file_routing.js</text>
+  <text x="824" y="574" class="label-muted">Matches capability or</text>
+  <text x="824" y="590" class="label-muted">file_handler + slot:</text>
+  <text x="824" y="606" class="mono-green">host / window_slot</text>
 
   <line x1="972" y1="565" x2="998" y2="565" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
   <!-- Step C -->
   <rect x="1002" y="512" width="154" height="106" rx="6" class="card-multi" />
   <text x="1014" y="534" class="title-sm">Target Window</text>
-  <text x="1014" y="552" class="mono">e.g. app-docs</text>
-  <text x="1014" y="574" class="label-muted">Focus open host or</text>
-  <text x="1014" y="590" class="label-muted">spawn default -&gt;</text>
-  <text x="1014" y="606" class="mono">onOpenEntity(...)</text>
+  <text x="1014" y="552" class="mono">app-docs / images</text>
+  <text x="1014" y="574" class="label-muted">Focus matching tile,</text>
+  <text x="1014" y="590" class="label-muted">spawn, or OS open -&gt;</text>
+  <text x="1014" y="606" class="mono">onOpenEntity / File</text>
 
   <!-- Bare shell guarantee -->
   <rect x="628" y="632" width="528" height="44" rx="6" class="sub-card" />
-  <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-docs/images/sync/log:</text>
-  <text x="642" y="666" class="label-muted">bare Tile Shell still operates Workspaces 1..9, Settings, Vaults, and External plugins.</text>
+  <text x="642" y="650" class="mono">STRATOMICON_DISABLE_APP_PLUGINS=1 removes app-docs/sync/log:</text>
+  <text x="642" y="666" class="label-muted">optional Core (app-images/gallery/pdf) toggle in Settings; bare Shell stays live.</text>
 </svg>

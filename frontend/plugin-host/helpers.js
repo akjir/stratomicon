@@ -185,6 +185,7 @@ export function isPluginActive(plugin) {
     }
     if (
         plugin.status === "disabled" ||
+        plugin.status === "disabled_by_dependency" ||
         plugin.status === "disabled_by_external_policy" ||
         plugin.status === "disabled_by_wasm"
     ) {

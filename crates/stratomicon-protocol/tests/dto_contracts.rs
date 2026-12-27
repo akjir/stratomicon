@@ -330,6 +330,36 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
     assert_eq!(wasm_json["trustRequirement"], "explicit_wasm_opt_in");
     assert_eq!(wasm_json["riskLevel"], "high");
     assert_eq!(wasm_json["riskLabel"], "High (WASM)");
+    assert_eq!(wasm_json["requires"], serde_json::json!([]));
+    assert_eq!(wasm_json["missingDependencies"], serde_json::json!([]));
+
+    let dep_dir = ext_plugins.join("ext-dependent");
+    fs::create_dir_all(&dep_dir).expect("create dependent dir");
+    fs::write(
+        dep_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 8eXtDpDt01 2026-12-27T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-dependent\n    name \"Dependent\"\n    version 0.1.0\n    origin external\n    requires missing-base\n}\n",
+    )
+    .expect("write dependent manifest");
+    let config_path = root.join("config.nom");
+    let _ = bridge
+        .configure_config_path(&config_path)
+        .expect("configure config path");
+    let _ = bridge
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+    let dep_dtos = bridge.list_plugins().expect("list plugins with dependent");
+    let dep_dto = dep_dtos
+        .iter()
+        .find(|entry| entry.id == "ext-dependent")
+        .expect("ext-dependent dto");
+    let dep_json = serde_json::to_value(dep_dto).expect("serialize dependent dto");
+    assert_eq!(dep_json["active"], false);
+    assert_eq!(dep_json["status"], "disabled_by_dependency");
+    assert_eq!(dep_json["requires"], serde_json::json!(["missing-base"]));
+    assert_eq!(
+        dep_json["missingDependencies"],
+        serde_json::json!(["missing-base"])
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

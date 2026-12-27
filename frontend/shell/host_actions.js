@@ -20,6 +20,7 @@ import {
     formatShellError,
     isStaleVaultTransition,
 } from "./dom.js";
+import { createShellFileRouter, resolveOrSpawnHostWindow } from "./file_routing.js";
 
 /**
  * Creates the Tile App Shell action, routing, appearance, command, shortcut, and config handlers.
@@ -202,33 +203,16 @@ export function createShellHostActions(context) {
         return true;
     };
 
-    const openVaultFile = (relativePath, openOptions = {}) => {
-        if (typeof relativePath !== "string" || relativePath.trim().length === 0) {
-            return false;
-        }
-        const hostType = workspaceStore.findVaultFileHostWindowType();
-        if (!hostType) {
-            return false;
-        }
-        const targetRecord = resolveOrSpawnHostWindow(workspaceStore, hostType, openOptions, spawnWindowByType);
-        if (!targetRecord) {
-            return false;
-        }
-        const payload = {
-            newWindow: Boolean(openOptions?.newWindow),
-            relativePath: relativePath.trim(),
-            windowId: targetRecord.windowId,
-        };
-        if (typeof hostType.onOpenVaultFile === "function") {
-            try {
-                hostType.onOpenVaultFile(payload);
-            } catch (error) {
-                logShellListenerError(state, "shell:open-vault-file", error);
-            }
-        }
-        emit("shell:open-vault-file", payload);
-        return true;
-    };
+    const fileRouter = createShellFileRouter({
+        emit,
+        notify,
+        openEntity,
+        spawnWindowByType,
+        state,
+        workspaceStore,
+    });
+    const openFileHandlerWindow = fileRouter.openFileHandlerWindow;
+    const openVaultFile = fileRouter.openVaultFile;
 
     const duplicateWindowById = (windowId, placement = "auto") => {
         if (typeof windowId !== "string" || windowId.length === 0) {
@@ -629,6 +613,7 @@ export function createShellHostActions(context) {
         moveWindowToNextWorkspace,
         openCommandPalette,
         openEntity,
+        openFileHandlerWindow,
         openVaultFile,
         pruneClosingWindowIds,
         redoLayout,
@@ -638,41 +623,4 @@ export function createShellHostActions(context) {
         splitFocusedWindow,
         syncPresetCommands: builtInCommands.syncPresetCommands,
     };
-}
-
-/**
- * Resolves an existing window matching `hostType` (focusing it when found) or spawns a new one.
- * @param {any} workspaceStore Active workspace store.
- * @param {{ typeId: string }} hostType Target host window type specification.
- * @param {{ newWindow?: boolean, placement?: string } | null | undefined} openOptions Routing options.
- * @param {(typeId: string, spawnOptions?: Record<string, unknown>) => any} spawnWindowByType Window spawner callback.
- * @returns {any}
- */
-function resolveOrSpawnHostWindow(workspaceStore, hostType, openOptions, spawnWindowByType) {
-    const openInNewWindow = Boolean(openOptions?.newWindow);
-    /** @type {TileWindowRecord | null} */
-    let targetRecord = null;
-    if (!openInNewWindow) {
-        const activeWorkspace = workspaceStore.getActiveWorkspace();
-        const focused = activeWorkspace?.focusedWindowId
-            ? workspaceStore.getWindow(activeWorkspace.focusedWindowId)
-            : null;
-        if (focused?.typeId === hostType.typeId) {
-            targetRecord = focused;
-        } else {
-            targetRecord =
-                workspaceStore
-                    .getWorkspaceWindows(workspaceStore.getActiveWorkspaceId())
-                    .find((entry) => entry.typeId === hostType.typeId) ??
-                workspaceStore.getAllWindows().find((entry) => entry.typeId === hostType.typeId) ??
-                null;
-        }
-    }
-    if (targetRecord) {
-        workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
-        return targetRecord;
-    }
-    return spawnWindowByType(hostType.typeId, {
-        placement: openOptions?.placement ?? "auto",
-    });
 }

@@ -450,7 +450,7 @@
  *   openEntityById: (entityId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }) => Promise<void>,
  *   openEntityInNewWindow: (entityId: string, placement?: "auto" | "bottom" | "right", sourcePaneId?: string, blockId?: string | null, announceBlock?: boolean) => void,
  *   openExternalVaultFile: (relativePath: string) => Promise<void>,
- *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewWindow?: boolean, paneId?: string, placement?: "auto" | "bottom" | "right" }) => Promise<void>,
+ *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewWindow?: boolean, opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null, paneId?: string, placement?: "auto" | "bottom" | "right" }) => Promise<void>,
  *   openVaultFileInNewWindow: (relativePath: string, placement?: "auto" | "bottom" | "right", sourcePaneId?: string) => Promise<void>,
  *   refreshHistoryButtons: (paneId?: string) => void,
  *   setEditMode: (nextEditMode: boolean, paneId?: string) => Promise<void>,

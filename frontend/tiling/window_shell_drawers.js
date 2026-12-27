@@ -35,6 +35,11 @@ const DRAWER_SIDE_CONFIG = Object.freeze({
     right: { activeKey: "activeRightViewId", cssProperty: "--tile-right-drawer-width", openKey: "rightOpen" },
 });
 const DRAWER_SIDES = Object.freeze(/** @type {const} */ (["left", "right", "bottom"]));
+const DRAWER_TAB_BAR_HORIZONTAL_PADDING_PX = 12;
+const DRAWER_TAB_ESTIMATED_CHAR_PX = 5.8;
+const DRAWER_TAB_ESTIMATED_CHROME_PX = 34;
+const DRAWER_TAB_FIT_BUFFER_PX = 2;
+const DRAWER_TAB_GAP_PX = 3;
 const MIN_CENTER_SURFACE_HEIGHT_PX = 120;
 const MIN_CENTER_SURFACE_WIDTH_PX = 250;
 const SIDE_DRAWERS = Object.freeze(/** @type {const} */ (["left", "right"]));
@@ -71,6 +76,8 @@ export function createWindowDrawers(options) {
     let closingViaOverlayScrim = false;
     /** @type {HTMLElement | null} */
     let preOverlayDrawerFocus = null;
+    /** @type {ResizeObserver | null} */
+    let drawerResizeObserver = null;
 
     const drawersBySide = {
         bottom: buildDrawerDom(documentObject, "bottom"),
@@ -226,7 +233,58 @@ export function createWindowDrawers(options) {
         }
     };
 
+    const handleDrawerTabsKeyDown = (event) => {
+        if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
+            return false;
+        }
+        const keyName = String(event.key ?? "");
+        if (
+            keyName !== "ArrowLeft" &&
+            keyName !== "ArrowRight" &&
+            keyName !== "Home" &&
+            keyName !== "End"
+        ) {
+            return false;
+        }
+        const eventTarget = /** @type {{ closest?: (selector: string) => Element | null } | null} */ (
+            event.target ?? null
+        );
+        const focusedTab = /** @type {HTMLElement | null} */ (
+            eventTarget?.closest?.(".tile-drawer-tab[data-drawer-view-id]") ?? null
+        );
+        if (!focusedTab) {
+            return false;
+        }
+        const owningSide = DRAWER_SIDES.find((side) => drawersBySide[side].tabs.contains(focusedTab));
+        if (!owningSide) {
+            return false;
+        }
+        const tabButtons = /** @type {Array<HTMLElement>} */ ([
+            ...drawersBySide[owningSide].tabs.querySelectorAll(".tile-drawer-tab[data-drawer-view-id]"),
+        ]);
+        if (tabButtons.length <= 1) {
+            return false;
+        }
+        const currentIndex = tabButtons.indexOf(focusedTab);
+        const nextIndex = resolveDrawerTabKeyIndex(tabButtons.length, currentIndex, keyName);
+        const nextTab = tabButtons[nextIndex];
+        const nextViewId = nextTab?.dataset.drawerViewId ?? "";
+        if (!nextTab || nextViewId.length === 0) {
+            return false;
+        }
+        event.preventDefault?.();
+        const activeKey = DRAWER_SIDE_CONFIG[owningSide].activeKey;
+        drawerState[activeKey] = nextViewId;
+        callbacks.onDrawerStateChange({ [activeKey]: nextViewId });
+        syncDrawerLayoutMode();
+        nextTab.focus?.();
+        return true;
+    };
+
     const handleRootOverlayKeyDown = (event) => {
+        if (handleDrawerTabsKeyDown(event)) {
+            return;
+        }
         if (!lastOverlayScrimActive || event.defaultPrevented || event.key !== "Tab") {
             return;
         }
@@ -265,6 +323,73 @@ export function createWindowDrawers(options) {
             (mirrorMode !== "docked" &&
                 (currentWidthPx < WINDOW_COMPACT_THRESHOLD_PX || bothOpenCompact));
         applyDrawerMode(mirrorOverlay ? "overlay" : "docked");
+    };
+
+    const resolveFallbackDrawerInnerWidth = (side) => {
+        const windowWidth = getGeometry().width;
+        const { leftWidth, rightWidth } = computeClampedDrawerWidths(drawerState);
+        const isOverlay = lastDrawerMode === "overlay";
+        if (side === "left") {
+            const effective =
+                isOverlay && windowWidth > 0 ? Math.min(leftWidth, Math.round(windowWidth * 0.84)) : leftWidth;
+            return Math.max(0, effective - 1);
+        }
+        if (side === "right") {
+            const effective =
+                isOverlay && windowWidth > 0 ? Math.min(rightWidth, Math.round(windowWidth * 0.84)) : rightWidth;
+            return Math.max(0, effective - 1);
+        }
+        if (windowWidth <= 0) {
+            return 0;
+        }
+        const dockedLeft =
+            !isOverlay && drawerViews.left.length > 0 && drawerState.leftOpen ? leftWidth : 0;
+        const dockedRight =
+            !isOverlay && drawerViews.right.length > 0 && drawerState.rightOpen ? rightWidth : 0;
+        return Math.max(0, windowWidth - dockedLeft - dockedRight);
+    };
+
+    /**
+     * Synchronizes drawer tab bar layout mode (`"full"` vs `"compact"`) against available width.
+     * @param {WindowDrawerSide} side Drawer side.
+     * @param {number | null} [explicitInnerWidthPx] Optional live inner width avoiding layout reads during drag.
+     */
+    const syncDrawerTabLayout = (side, explicitInnerWidthPx = null) => {
+        if (isDisposed() || !isValidDrawerSide(side)) {
+            return;
+        }
+        const list = drawerViews[side];
+        const drawerDom = drawersBySide[side];
+        if (list.length <= 1 || drawerDom.root.hidden) {
+            return;
+        }
+        const density = documentObject.documentElement?.dataset?.density ?? "";
+        if (density !== drawerDom.lastObservedDensity) {
+            drawerDom.lastObservedDensity = density;
+            drawerDom.measuredFullWidthPx = null;
+        }
+        const liveClientWidth = Number(drawerDom.tabs.clientWidth) || 0;
+        const availableWidthPx =
+            typeof explicitInnerWidthPx === "number" &&
+            Number.isFinite(explicitInnerWidthPx) &&
+            explicitInnerWidthPx > 0
+                ? Math.floor(explicitInnerWidthPx)
+                : liveClientWidth > 0
+                  ? Math.floor(liveClientWidth)
+                  : resolveFallbackDrawerInnerWidth(side);
+        if (drawerDom.measuredFullWidthPx === null && liveClientWidth > 0) {
+            const measured = measureDrawerTabsFullWidth(drawerDom.tabs);
+            if (measured > 0) {
+                drawerDom.measuredFullWidthPx = measured;
+            }
+        }
+        const requiredFullWidthPx = drawerDom.measuredFullWidthPx ?? estimateFullTabsWidthPx(list);
+        const nextTabMode =
+            availableWidthPx > 0 && requiredFullWidthPx > availableWidthPx ? "compact" : "full";
+        if (nextTabMode !== drawerDom.lastTabMode) {
+            drawerDom.lastTabMode = nextTabMode;
+            drawerDom.tabs.dataset.tabMode = nextTabMode;
+        }
     };
 
     const syncMountedDrawerView = (side, isOpen) => {
@@ -407,7 +532,11 @@ export function createWindowDrawers(options) {
         }
         applyOverlayScrimState(overlayScrimActive);
         for (const side of DRAWER_SIDES) {
-            syncMountedDrawerView(side, openState[DRAWER_SIDE_CONFIG[side].openKey]);
+            const isOpen = openState[DRAWER_SIDE_CONFIG[side].openKey];
+            syncMountedDrawerView(side, isOpen);
+            if (isOpen) {
+                syncDrawerTabLayout(side);
+            }
         }
         if (overlayBecameActive) {
             if (!hasExternalFocus) {
@@ -456,6 +585,9 @@ export function createWindowDrawers(options) {
         drawersBySide[side].tabs.replaceChildren();
         drawersBySide[side].lastTabSignature = "";
         drawersBySide[side].lastTabStructureSignature = "";
+        drawersBySide[side].lastTabMode = "";
+        drawersBySide[side].measuredFullWidthPx = null;
+        delete drawersBySide[side].tabs.dataset.tabMode;
         drawersBySide[side].body.replaceChildren();
     };
 
@@ -584,6 +716,23 @@ export function createWindowDrawers(options) {
         );
     }
 
+    const ResizeObserverCtor = documentObject.defaultView?.ResizeObserver;
+    if (typeof ResizeObserverCtor === "function") {
+        drawerResizeObserver = new ResizeObserverCtor(() => {
+            if (isDisposed()) {
+                return;
+            }
+            for (const side of DRAWER_SIDES) {
+                if (!drawersBySide[side].root.hidden && drawerViews[side].length > 1) {
+                    syncDrawerTabLayout(side);
+                }
+            }
+        });
+        for (const side of DRAWER_SIDES) {
+            drawerResizeObserver.observe(drawersBySide[side].root);
+        }
+    }
+
     return {
         activateDrawerView(side, viewId) {
             if (isDisposed() || !isValidDrawerSide(side)) {
@@ -608,6 +757,10 @@ export function createWindowDrawers(options) {
         dispose() {
             externalDrawerMirror = null;
             preOverlayDrawerFocus = null;
+            if (drawerResizeObserver !== null) {
+                drawerResizeObserver.disconnect();
+                drawerResizeObserver = null;
+            }
             for (const side of DRAWER_SIDES) {
                 drawerViews[side].length = 0;
                 drawerViewsVersion[side] += 1;
@@ -729,6 +882,10 @@ export function createWindowDrawers(options) {
                 if (drawerState[widthKey] !== clamped) {
                     drawerState[widthKey] = clamped;
                     setDrawerCssMetric(side, clamped);
+                    syncDrawerTabLayout(side, Math.max(0, clamped - 1));
+                    if (!drawersBySide.bottom.root.hidden && drawerViews.bottom.length > 1) {
+                        syncDrawerTabLayout("bottom");
+                    }
                 }
             }
             return clamped;
@@ -791,7 +948,16 @@ function buildDrawerDom(documentObject, side) {
     body.className = "tile-drawer-body";
 
     root.append(tabs, body);
-    return { body, lastTabSignature: "", lastTabStructureSignature: "", root, tabs };
+    return {
+        body,
+        lastObservedDensity: "",
+        lastTabMode: "",
+        lastTabSignature: "",
+        lastTabStructureSignature: "",
+        measuredFullWidthPx: /** @type {number | null} */ (null),
+        root,
+        tabs,
+    };
 }
 
 function buildDrawerResizeHandle(documentObject, side) {
@@ -802,6 +968,18 @@ function buildDrawerResizeHandle(documentObject, side) {
     handle.setAttribute("aria-label", `Resize ${side} drawer`);
     handle.hidden = true;
     return handle;
+}
+
+function estimateFullTabsWidthPx(views) {
+    let totalWidth = DRAWER_TAB_BAR_HORIZONTAL_PADDING_PX + DRAWER_TAB_FIT_BUFFER_PX;
+    for (const view of views) {
+        totalWidth +=
+            DRAWER_TAB_ESTIMATED_CHROME_PX + view.title.length * DRAWER_TAB_ESTIMATED_CHAR_PX;
+    }
+    if (views.length > 1) {
+        totalWidth += (views.length - 1) * DRAWER_TAB_GAP_PX;
+    }
+    return Math.ceil(totalWidth);
 }
 
 function invokeDrawerCleanup(entry) {
@@ -821,6 +999,31 @@ function invokeDrawerCleanup(entry) {
     }
 }
 
+function measureDrawerTabsFullWidth(tabsElement) {
+    tabsElement.dataset.tabMeasure = "true";
+    try {
+        let totalWidth = DRAWER_TAB_BAR_HORIZONTAL_PADDING_PX + DRAWER_TAB_FIT_BUFFER_PX;
+        let measuredCount = 0;
+        for (const child of tabsElement.children) {
+            const rectWidth = Number(child.getBoundingClientRect?.().width) || 0;
+            const buttonWidth = rectWidth > 0 ? rectWidth : Number(/** @type {HTMLElement} */ (child).offsetWidth) || 0;
+            if (buttonWidth > 0) {
+                totalWidth += buttonWidth;
+                measuredCount += 1;
+            }
+        }
+        if (measuredCount === 0) {
+            return 0;
+        }
+        if (measuredCount > 1) {
+            totalWidth += (measuredCount - 1) * DRAWER_TAB_GAP_PX;
+        }
+        return Math.ceil(totalWidth);
+    } finally {
+        delete tabsElement.dataset.tabMeasure;
+    }
+}
+
 function renderDrawerTabBar(documentObject, drawerDom, views, activeId) {
     const structureSignature =
         views.length <= 1
@@ -834,31 +1037,56 @@ function renderDrawerTabBar(documentObject, drawerDom, views, activeId) {
     drawerDom.tabs.hidden = views.length <= 1;
     if (views.length <= 1) {
         drawerDom.lastTabStructureSignature = "single";
+        drawerDom.lastTabMode = "";
+        drawerDom.measuredFullWidthPx = null;
+        delete drawerDom.tabs.dataset.tabMode;
         drawerDom.tabs.replaceChildren();
         return;
     }
     if (drawerDom.lastTabStructureSignature === structureSignature) {
         for (const button of drawerDom.tabs.querySelectorAll(".tile-drawer-tab")) {
             const viewId = button.getAttribute("data-drawer-view-id");
-            button.setAttribute("aria-selected", String(viewId === activeId));
+            const isSelected = viewId === activeId;
+            button.setAttribute("aria-selected", String(isSelected));
+            button.setAttribute("tabindex", isSelected ? "0" : "-1");
         }
         return;
     }
     drawerDom.lastTabStructureSignature = structureSignature;
+    drawerDom.lastTabMode = "";
+    drawerDom.measuredFullWidthPx = null;
     const fragment = documentObject.createDocumentFragment();
     for (const view of views) {
+        const isSelected = view.id === activeId;
         const button = documentObject.createElement("button");
         button.type = "button";
         button.className = "tile-drawer-tab";
         button.setAttribute("role", "tab");
-        button.setAttribute("aria-selected", String(view.id === activeId));
+        button.setAttribute("aria-selected", String(isSelected));
+        button.setAttribute("aria-label", view.title);
         button.setAttribute("data-drawer-view-id", view.id);
+        button.setAttribute("tabindex", isSelected ? "0" : "-1");
         button.title = view.title;
+        const label = documentObject.createElement("span");
+        label.className = "tile-drawer-tab-label";
+        label.textContent = view.title;
         button.append(
             createShellIcon(documentObject, view.icon ?? "folder", "ui-icon-xs"),
-            documentObject.createTextNode(view.title)
+            label
         );
         fragment.appendChild(button);
     }
     drawerDom.tabs.replaceChildren(fragment);
+}
+
+function resolveDrawerTabKeyIndex(totalCount, currentIndex, keyName) {
+    if (keyName === "Home") {
+        return 0;
+    }
+    if (keyName === "End") {
+        return totalCount - 1;
+    }
+    const baseIndex = currentIndex >= 0 ? currentIndex : 0;
+    const step = keyName === "ArrowRight" ? 1 : -1;
+    return (baseIndex + step + totalCount) % totalCount;
 }

@@ -1499,6 +1499,10 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     const appImagesFiles = fs
         .readdirSync(appImagesDirectory)
         .filter((fileName) => fileName.endsWith(".js"));
+    const appGalleryDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-gallery", "ui");
+    const appGalleryFiles = fs
+        .readdirSync(appGalleryDirectory)
+        .filter((fileName) => fileName.endsWith(".js"));
 
     const allCheckedScripts = [
         ...frontendJavascriptFiles.map((relativePath) => ({
@@ -1516,6 +1520,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             allowTauri: false,
             label: `plugins/core/app-images/ui/${fileName}`,
             path: path.join(appImagesDirectory, fileName),
+        })),
+        ...appGalleryFiles.map((fileName) => ({
+            allowTauri: false,
+            label: `plugins/core/app-gallery/ui/${fileName}`,
+            path: path.join(appGalleryDirectory, fileName),
         })),
         {
             allowTauri: false,
@@ -4475,4 +4484,104 @@ test("regression: HTTP SSE stops mid-chunk dispatch on dispose() and cancels unr
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(postDisposeBodyCancelled, 1, "post-fetch disposed SSE response.body must be cancelled");
+});
+
+test("transport parity: Tauri IPC and HTTP adapters normalize plugin requires, missingDependencies, disabled_by_dependency, and handler.windowSlot", async () => {
+    const rawPlugins = [
+        {
+            active: false,
+            activeWasmEnabled: false,
+            approvedHostPermissions: [],
+            blockHandlers: [],
+            configModules: [],
+            description: "Gallery plugin",
+            enabled: true,
+            entityHandlers: [],
+            fileHandlers: [],
+            hasWasm: false,
+            id: "app-gallery",
+            missingDependencies: ["app-images"],
+            name: "Gallery",
+            origin: "core",
+            permissions: ["file:read", "file:write"],
+            required: false,
+            requires: ["app-images"],
+            riskLevel: "low",
+            status: "disabled_by_dependency",
+            ui: { entry: "ui/app-gallery.js", styles: "ui/app-gallery.css", tagName: null },
+            uiSlots: [],
+            version: "0.1.0",
+            wasmApproved: false,
+            wasmHash: null,
+            wasmMode: "none",
+        },
+    ];
+    const rawOpened = {
+        fileName: "hero.jpg",
+        handler: {
+            extensions: [".jpg"],
+            mimeTypes: ["image/jpeg"],
+            mode: "view",
+            priority: 100,
+            windowSlot: "viewer",
+        },
+        hasWasm: false,
+        kind: "plugin_handled",
+        pluginId: "app-images",
+        relativePath: "assets/hero.jpg",
+        sizeBytes: 4096,
+        syncRules: {
+            pluginId: "app-images",
+            rules: {
+                memoryAuthority: "disk_first",
+                onConflict: "keep_both",
+                strategy: "binary_atomic",
+                watchExternalChanges: "reload",
+            },
+        },
+        uiEntry: "ui/app-images.js",
+        uiStyles: "ui/app-images.css",
+        uiTagName: "stratomicon-image-viewer",
+        wasmEnabled: false,
+    };
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command) {
+                if (command === "list_plugins") {
+                    return structuredClone(rawPlugins);
+                }
+                if (command === "open_vault_file") {
+                    return structuredClone(rawOpened);
+                }
+                return null;
+            },
+        },
+    });
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url) {
+            const payload = String(url).includes("/api/plugins") ? rawPlugins : rawOpened;
+            return {
+                async json() {
+                    return structuredClone(payload);
+                },
+                ok: true,
+                status: 200,
+            };
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        const plugins = await adapter.listPlugins();
+        assert.equal(plugins.length, 1);
+        assert.equal(plugins[0].status, "disabled_by_dependency");
+        assert.equal(plugins[0].active, false);
+        assert.deepEqual(plugins[0].requires, ["app-images"]);
+        assert.deepEqual(plugins[0].missingDependencies, ["app-images"]);
+
+        const opened = await adapter.openVaultFile("assets/hero.jpg");
+        assert.equal(opened.kind, "plugin_handled");
+        assert.equal(opened.handler.windowSlot, "viewer");
+    }
 });

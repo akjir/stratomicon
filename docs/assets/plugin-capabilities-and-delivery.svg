@@ -68,7 +68,7 @@
 
   <!-- ================= BAND 1: MANIFEST DECLARATIONS (plugin.nom) ================= -->
   <rect x="28" y="72" width="1144" height="148" rx="10" class="panel" />
-  <text x="44" y="96" class="title-md">1. Plugin Package Declaration (plugin.nom, STRAT-PLUGIN 0.4.0, unpacked directory or .nomp archive)</text>
+  <text x="44" y="96" class="title-md">1. Plugin Package Declaration (plugin.nom, STRAT-PLUGIN 0.4.0 / 0.5.0-draft, unpacked dir or .nomp)</text>
 
   <g transform="translate(44, 108)">
     <rect x="0" y="0" width="358" height="98" rx="8" class="card" />
@@ -77,7 +77,7 @@
     <text x="14" y="45" class="mono">ui { entry, styles, tag_name }</text>
     <text x="14" y="61" class="mono">ui_slot { region: window | top_bar |</text>
     <text x="14" y="75" class="mono">          ribbon_action | settings }</text>
-    <text x="14" y="90" class="label-muted">window_mode single|multi, capabilities, min_width/height</text>
+    <text x="14" y="90" class="label-muted">window_mode single|multi, placement top|none, caps</text>
   </g>
 
   <g transform="translate(420, 108)">
@@ -86,15 +86,15 @@
     <line x1="14" y1="28" x2="344" y2="28" class="divider" />
     <text x="14" y="45" class="mono-green">ruleset_file { path } (STRAT-RULESET 0.5.0)</text>
     <text x="14" y="61" class="mono-green">view_file { path } (table | list | board)</text>
-    <text x="14" y="76" class="mono-purple">entity_handler / block_handler (STRAT-PLUGIN-019)</text>
-    <text x="14" y="91" class="mono-purple">file_handler { extensions, mime_types, mode }</text>
+    <text x="14" y="76" class="mono-purple">entity/block_handler (&lt;id&gt;_&lt;noun&gt; Opt Core + Ext)</text>
+    <text x="14" y="91" class="mono-purple">file_handler { extensions, mime_types, window_slot }</text>
   </g>
 
   <g transform="translate(796, 108)">
     <rect x="0" y="0" width="360" height="98" rx="8" class="card" />
     <text x="14" y="20" class="title-sm">C. Permissions, Config, Sync &amp; WASM</text>
     <line x1="14" y1="28" x2="346" y2="28" class="divider" />
-    <text x="14" y="45" class="mono">permissions: file:* config:* sync:* wasm:execute</text>
+    <text x="14" y="45" class="mono">requires &lt;id...&gt; | perms: file/config/sync/wasm</text>
     <text x="14" y="61" class="mono-amber">host-pinned: system_fs:read|write|trash os:launch</text>
     <text x="14" y="76" class="mono">config_section { section, tier_policy }</text>
     <text x="14" y="91" class="mono-amber">wasm { path, mode: optional|required, commands }</text>
@@ -171,7 +171,7 @@
     <text x="14" y="107" class="label-muted">• Direct frozen capability proxies</text>
     <text x="14" y="122" class="label-muted">• Shared STRATOMICON_UI + WindowShell</text>
     <text x="14" y="137" class="label-muted">• Zero hardcoded Shell DOM hooks</text>
-    <text x="14" y="158" class="mono">app-docs / images / sync / log, pdf</text>
+    <text x="14" y="158" class="mono">app-docs/sync/log, app-images/gallery, pdf</text>
     <text x="14" y="173" class="label-muted">Adds Core-only host admin methods</text>
   </g>
 
@@ -202,7 +202,7 @@
     <text x="12" y="124" class="label-md">Windows &amp; Entity-Blind Routing:</text>
     <text x="12" y="139" class="mono">spawnWindow / focusWindow / closeWindow</text>
     <text x="12" y="154" class="mono">getFocusedWindowId / getOpenWindows</text>
-    <text x="12" y="169" class="mono">openEntity(id) / openVaultFile(path)</text>
+    <text x="12" y="169" class="mono">openEntity(id) / openVaultFile(p, opts)</text>
     <text x="12" y="188" class="label-md">UX, Icons, State &amp; Bus:</text>
     <text x="12" y="203" class="mono">notify / showConfirm / showPrompt</text>
     <text x="12" y="218" class="mono">copyText / openSettings / closeSettings</text>

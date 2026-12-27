@@ -3,7 +3,7 @@
 
 /**
  * Epoch-guarded binary image import, desktop OS file drop, and validated CRUD prompt actions
- * for Stratomicon's multi-window `app-images` workspace.
+ * for Stratomicon's single-window `app-gallery` plugin.
  */
 
 import {
@@ -19,7 +19,7 @@ import {
     normalizeImportFolder,
     resolveSupportedImageExtension,
     splitStemExtension,
-} from "./image_model.js";
+} from "./gallery_model.js";
 
 const ASCII_UPPERCASE_PATTERN = /[A-Z]/g;
 const DUPLICATE_SLASH_PATTERN = /\/{2,}/g;
@@ -32,10 +32,9 @@ const WINDOWS_VERBATIM_UNC_PREFIX_PATTERN = /^\/\/\?\/UNC\//i;
 /**
  * @typedef {{
  *   activeFolder: string | null,
- *   mode: "gallery" | "lightbox",
  *   selectedPath: string | null,
  *   windowId: string,
- * }} ImageActionPaneTarget
+ * }} GalleryActionPaneTarget
  */
 
 /**
@@ -43,22 +42,23 @@ const WINDOWS_VERBATIM_UNC_PREFIX_PATTERN = /^\/\/\?\/UNC\//i;
  *   dimensionsByPath: Map<string, { naturalHeight: number, naturalWidth: number }>,
  *   filesApi: Readonly<PluginFilesApi> | null | undefined,
  *   getAllVaultPaths: () => Set<string>,
- *   getPreferences: () => import("./image_model.js").ImagePreferences,
+ *   getPreferences: () => import("./gallery_model.js").GalleryPreferences,
  *   isDisposed: () => boolean,
  *   isPaneOpen: (windowId: string) => boolean,
+ *   onOpenVaultImage: (pane: any, relativePath: string, newWindow?: boolean) => void,
  *   onStateChanged: () => void,
  *   refreshVaultImages: () => Promise<void>,
  *   shell: Readonly<ShellPluginApi>,
  *   syncWindowView: (pane: any) => void,
- * }} ImageGalleryActionDeps
+ * }} GalleryActionDeps
  */
 
 /**
  * Imports one or more browser `File` objects (file picker, HTML5 drop, clipboard paste) into the
  * open vault via `filesApi.createBinaryVaultFile`, guarding against oversized payloads, unsupported
  * MIME types, disposal, and cross-vault epoch switches.
- * @param {ImageGalleryActionDeps} deps Workspace dependencies.
- * @param {ImageActionPaneTarget} pane Target Images pane.
+ * @param {GalleryActionDeps} deps Workspace dependencies.
+ * @param {GalleryActionPaneTarget} pane Target Gallery pane.
  * @param {FileList | Array<File> | null | undefined} fileList Candidate browser files.
  */
 export async function importBrowserImageFiles(deps, pane, fileList) {
@@ -164,10 +164,11 @@ export async function importBrowserImageFiles(deps, pane, fileList) {
 }
 
 /**
- * Handles desktop Tauri OS file drops (`windowShell.onExternalFileDrop`): opens already-in-vault
- * images directly in Lightbox or imports external host files via Core-only `filesApi.importVaultFile`.
- * @param {ImageGalleryActionDeps} deps Workspace dependencies.
- * @param {ImageActionPaneTarget} pane Target Images pane.
+ * Handles desktop Tauri OS file drops (`windowShell.onExternalFileDrop`): routes already-in-vault
+ * images through Shell file handling (`onOpenVaultImage`) or imports external host files via
+ * Core-only `filesApi.importVaultFile`.
+ * @param {GalleryActionDeps} deps Workspace dependencies.
+ * @param {GalleryActionPaneTarget} pane Target Gallery pane.
  * @param {{ paths?: ReadonlyArray<string> } | null | undefined} dropEvent Host file drop payload.
  */
 export async function handleExternalOsDrop(deps, pane, dropEvent) {
@@ -285,8 +286,8 @@ export async function handleExternalOsDrop(deps, pane, dropEvent) {
     }
     if (selectedTarget !== null) {
         pane.selectedPath = selectedTarget;
-        pane.mode = "lightbox";
         deps.syncWindowView(pane);
+        deps.onOpenVaultImage(pane, selectedTarget, false);
         deps.onStateChanged();
         return;
     }
@@ -296,8 +297,8 @@ export async function handleExternalOsDrop(deps, pane, dropEvent) {
 /**
  * Runs a validated CRUD action (`rename`, `move`, `duplicate`, `delete`) on one vault image,
  * verifying `vaultEpoch` and pane liveness across interactive prompt/confirm awaits.
- * @param {ImageGalleryActionDeps} deps Workspace dependencies.
- * @param {ImageActionPaneTarget} pane Active Images pane.
+ * @param {GalleryActionDeps} deps Workspace dependencies.
+ * @param {GalleryActionPaneTarget} pane Active Gallery pane.
  * @param {"rename" | "move" | "duplicate" | "delete"} action Mutation action kind.
  * @param {VaultFileEntry} entry Target vault image entry.
  */
@@ -441,7 +442,6 @@ export async function runImageMutationAction(deps, pane, action, entry) {
             dimensionsByPath.delete(entry.relativePath);
             if (pane.selectedPath === entry.relativePath) {
                 pane.selectedPath = null;
-                pane.mode = "gallery";
             }
             await deps.refreshVaultImages();
             if (!isStale()) {

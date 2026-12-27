@@ -1,22 +1,21 @@
 # Core Images Plugin (`app-images`)
 
-First-party mandatory Core plugin (`origin core`, `required true`, version `0.10.0`) providing Stratomicon's multi-window image workspace, standalone vault image viewer, and `.nom` `image` embed block without WASM or external dependencies.
+First-party optional Core plugin (`origin core`, `required false`) providing Stratomicon's multi-window `Image viewer`, embedded image viewer fallback, and `.nom` `app-images_image` embed block without WASM or external dependencies. Vault gallery browsing and image import live in the companion optional Core plugin `app-gallery` (`requires app-images`).
 
 ## Capabilities
 
-- **Multi-window Images workspace (`app-images:images`, `window_mode multi`):** Responsive gallery grid with density and sort controls, Folders & filters left drawer, Details & actions right drawer, lightbox viewer, and per-window session-state persistence.
-- **Standalone image file handler (`<stratomicon-image-viewer>`):** Handles `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, and `.svg` inside `app-docs` with zoom (`10%` to `1600%`, fit, fit width, `100%`, cursor-anchored `Ctrl/Meta+Wheel`), pointer drag-to-pan, 90-degree rotation, horizontal/vertical flip, four contrast backdrops (Theme, Checkerboard, Dark, Light), pixelated rendering toggle, sibling navigation, metadata readout, and external OS launch.
-- **`.nom` `image` embed block (`<stratomicon-image-block>` + `rulesets/image.nom`):** Canonical Framed Block Card for embedding vault images inside any open `.nom` entity with searchable vault image picker, caption, alt text, alignment (`left`/`center`/`right`), width preset (`auto`/`small`/`medium`/`full`), backdrop, lossless `NOM-EXT-001` unknown-field preservation, and direct paste/drop image import.
-- **Image import into vault:** Supports file picker import, clipboard image paste (`Ctrl+V`), HTML5 drag-and-drop, and desktop Tauri OS drag-and-drop into the active folder or configured default import folder (`assets/images`).
-- **Settings (`Settings -> Images`):** Persists default fit mode, backdrop, gallery density, pixelated zoom rendering, and import folder in `config.nom` under the `app-images` plugin scope.
+- **Multi-window Image viewer (`app-images:viewer`, `window_mode multi`, `placement none`):** Opens supported vault images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, `.svg`) in dedicated Tile Windows routed by Shell `file_handler` (`window_slot viewer`) without registering a Ribbon icon. Supports zoom (`10%` to `1600%`, fit, fit width, `100%`, cursor-anchored `Ctrl/Meta+Wheel`), pointer drag-to-pan, 90-degree rotation, horizontal/vertical flip, four contrast backdrops (Theme, Checkerboard, Dark, Light), pixelated rendering toggle, sibling navigation, metadata readout, and external OS launch.
+- **Embedded viewer fallback (`<stratomicon-image-viewer>`):** Provides the inline `file_handler` custom element when hosted inside a `vault_file_host` surface, with an `Open in window` handoff to `app-images:viewer`.
+- **`.nom` `app-images_image` embed block (`<stratomicon-image-block>` + `rulesets/image.nom`):** Registered under strict external-plugin namespace parity (`namespace app-images`, `directive app-images_image`). Renders as a Canonical Framed Block Card with searchable existing-vault image picker, alt text, caption, alignment (`left`/`center`/`right`), width preset (`auto`/`small`/`medium`/`full`), backdrop, and lossless `NOM-EXT-001` unknown-field preservation. Disabling `app-images` deactivates `app-images_image` processing in visual Display mode while preserving lossless Raw `.nom` editing.
+- **Settings (`Settings -> Images`):** Persists device-local viewer preferences (`default_fit_mode`, `default_backdrop`, `pixelated_rendering`) in `config.nom` under the `app-images` plugin scope.
 
 ## Security Boundaries
 
+- Read-only vault file access (`config:read`, `config:write`, `file:read`); holds zero `file:write` permissions.
 - All images, including `.svg`, render strictly through `<img>` elements and never inject raw SVG markup into the DOM.
 - Vault image URLs are resolved through `transport.resolveVaultFileUrl` (`stratomicon-plugin://` or `/api/files/raw/` with sandboxed SVG CSP) with a bounded `readVaultFileBase64` (`bytesBase64`) fallback whose managed `Blob` URLs are revoked on teardown and reclaimed on `trimPluginMemory()`.
-- Binary image writes validate vault-relative non-`.nom` paths, strict RFC 4648 base64, and `MAX_VAULT_BINARY_BYTES` (`32 MiB`); OS external path import is restricted to Tauri IPC and verified Core plugins holding `file:write`.
 
-## Keyboard Shortcuts (Viewer & Lightbox)
+## Keyboard Shortcuts (Image Viewer)
 
 | Key | Action |
 | :--- | :--- |
@@ -27,5 +26,5 @@ First-party mandatory Core plugin (`origin core`, `required true`, version `0.10
 | `H` / `V` | Flip horizontal / flip vertical |
 | `B` | Cycle backdrop (Theme, Checkerboard, Dark, Light) |
 | `P` | Toggle pixelated rendering |
-| `ArrowLeft` / `ArrowRight` | Previous / next image |
-| `Escape` | Return to gallery (lightbox) |
+| `I` | Toggle metadata bar |
+| `ArrowLeft` / `ArrowRight` | Previous / next sibling image |

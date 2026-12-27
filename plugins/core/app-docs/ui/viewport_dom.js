@@ -5,7 +5,7 @@
  * Modular safe-DOM pane and banner builders composing the central `app-base` viewport body.
  */
 
-import { formatDirectiveLabel } from "./nom_ast_helpers.js";
+import { formatNamespacedDirectiveLabel } from "./nom_ast_helpers.js";
 import { buildTextButton } from "./panel_dom.js";
 import { buildRawEditorDom } from "./raw_editor.js";
 
@@ -391,15 +391,33 @@ export function syncAddBlockBar(documentObject, viewport, blockRules, onAddBlock
     if (!viewport?.addBlockButtons) {
         return;
     }
+    const rules = Array.isArray(blockRules) ? blockRules : [];
+    /** @type {Map<string, number>} */
+    const baseLabelCounts = new Map();
+    for (const rule of rules) {
+        const base = formatNamespacedDirectiveLabel(rule.directive, rule.namespace, false);
+        baseLabelCounts.set(base, (baseLabelCounts.get(base) ?? 0) + 1);
+    }
     const fragment = documentObject.createDocumentFragment();
-    for (const rule of blockRules ?? []) {
+    for (const rule of rules) {
+        const base = formatNamespacedDirectiveLabel(rule.directive, rule.namespace, false);
+        const label = formatNamespacedDirectiveLabel(
+            rule.directive,
+            rule.namespace,
+            (baseLabelCounts.get(base) ?? 0) > 1
+        );
         const button = buildTextButton(
             documentObject,
-            formatDirectiveLabel(rule.directive),
+            label,
             "btn btn-subtle btn-xs",
             "button"
         );
         button.setAttribute("data-display-add-block", rule.directive);
+        if (typeof rule.description === "string" && rule.description.length > 0) {
+            button.title = `${rule.description} (${rule.directive})`;
+        } else {
+            button.title = rule.directive;
+        }
         button.addEventListener("click", () => {
             onAddBlock(rule.directive);
         });

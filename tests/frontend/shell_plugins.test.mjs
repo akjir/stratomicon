@@ -9,12 +9,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { sortPluginsForLoad } from "../../frontend/shell/dom.js";
 import { createShellApiForPlugin } from "../../frontend/shell/plugin_api.js";
 import {
     createRibbonActionRegistrar,
     createTopBarStatusItemRegistrar,
     createWindowTypeRegistrar,
 } from "../../frontend/shell/plugin_registrars.js";
+import { renderPluginsOverview } from "../../frontend/views/plugins.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
@@ -1246,4 +1248,86 @@ test("shell_plugin_registrars validates specs, enforces per-plugin caps, reserve
     disposeWin();
     disposeWin();
     assert.equal(unregisterCalls, 1, "window type disposer must be idempotent");
+});
+
+test("sortPluginsForLoad topologically orders dependencies before dependents and Plugins view renders disabled_by_dependency state cleanly", () => {
+    // app-gallery sorts alphabetically before app-images, yet requires app-images.
+    const ordered = sortPluginsForLoad([
+        { id: "app-gallery", origin: "core", required: false, requires: ["app-images"] },
+        { id: "app-images", origin: "core", required: false, requires: [] },
+        { id: "app-docs", origin: "core", required: true, requires: [] },
+    ]);
+    assert.deepEqual(
+        ordered.map((plugin) => plugin.id),
+        ["app-docs", "app-images", "app-gallery"],
+        "mandatory Core loads first, followed by prerequisites before dependents"
+    );
+
+    // Plugins Settings UI renders disabled_by_dependency badge, locked switch tooltip, and Requires row.
+    const doc = createMockDocumentFromIndexHtml();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const expandedPluginIds = new Set(["app-gallery"]);
+    renderPluginsOverview(
+        container,
+        [
+            {
+                active: false,
+                enabled: false,
+                id: "app-images",
+                missingDependencies: [],
+                name: "Images",
+                origin: "core",
+                permissions: ["file:read"],
+                required: false,
+                requires: [],
+                riskLevel: "low",
+                status: "disabled",
+                version: "0.10.0",
+                wasmMode: "none",
+            },
+            {
+                active: false,
+                enabled: true,
+                id: "app-gallery",
+                missingDependencies: ["app-images"],
+                name: "Gallery",
+                origin: "core",
+                permissions: ["file:read", "file:write"],
+                required: false,
+                requires: ["app-images"],
+                riskLevel: "low",
+                status: "disabled_by_dependency",
+                version: "0.1.0",
+                wasmMode: "none",
+            },
+        ],
+        {
+            allowExternalPlugins: false,
+            expandedPluginIds,
+            globalWasmEnabled: false,
+            onToggleExternalApproval() {},
+            onToggleGlobalWasm() {},
+            onTogglePluginEnabled() {},
+        }
+    );
+
+    const galleryCard = container.querySelector('[data-plugin-id="app-gallery"]');
+    assert.ok(galleryCard, "Gallery plugin card must render");
+    assert.ok(
+        galleryCard.textContent.includes("Dependency required"),
+        "summary row must show Dependency required hint badge"
+    );
+    assert.ok(
+        galleryCard.textContent.includes("Requires") &&
+            galleryCard.textContent.includes("Images (app-images) (inactive)"),
+        "expanded details must show Requires row with inactive dependency label"
+    );
+    const toggleBtn = galleryCard.querySelector('[data-action="toggle-plugin-enabled"]');
+    assert.ok(toggleBtn);
+    assert.equal(toggleBtn.disabled, true, "toggle switch must be disabled while prerequisite is inactive");
+    assert.ok(
+        toggleBtn.title.includes("Images"),
+        "disabled toggle tooltip must identify the missing prerequisite plugin"
+    );
 });

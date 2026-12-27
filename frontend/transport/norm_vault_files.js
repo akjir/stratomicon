@@ -582,7 +582,26 @@ function normalizeOpenedPluginHandled(record, transportKind) {
             transportKind
         );
     }
-    return /** @type {OpenedPluginHandledFile} */ (/** @type {unknown} */ (record));
+    const rawHandler =
+        record.handler && typeof record.handler === "object" && !Array.isArray(record.handler)
+            ? /** @type {Record<string, unknown>} */ (record.handler)
+            : null;
+    if (rawHandler === null) {
+        return /** @type {OpenedPluginHandledFile} */ (/** @type {unknown} */ (record));
+    }
+    const windowSlot =
+        typeof rawHandler.windowSlot === "string" && rawHandler.windowSlot.trim().length > 0
+            ? rawHandler.windowSlot.trim()
+            : null;
+    return /** @type {OpenedPluginHandledFile} */ (
+        /** @type {unknown} */ ({
+            ...record,
+            handler: {
+                ...rawHandler,
+                windowSlot,
+            },
+        })
+    );
 }
 
 /**

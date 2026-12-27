@@ -73,6 +73,13 @@ export function renderPluginsOverview(container, plugins, options) {
         options.expandedPluginIds instanceof Set ? options.expandedPluginIds : new Set();
     const sortedPlugins = sortPluginsAlphabetically(Array.isArray(plugins) ? plugins : []);
     const normalizedRuntimeErrors = normalizeRuntimeErrorsMap(options.runtimeErrors);
+    /** @type {Map<string, string>} */
+    const pluginNamesById = new Map();
+    for (const plugin of sortedPlugins) {
+        if (typeof plugin?.id === "string" && plugin.id.length > 0) {
+            pluginNamesById.set(plugin.id, plugin.name || plugin.id);
+        }
+    }
 
     const rowOptions = {
         allowExternalPlugins,
@@ -82,6 +89,7 @@ export function renderPluginsOverview(container, plugins, options) {
         onToggleExpanded: options.onToggleExpanded ?? null,
         onToggleExternalApproval: options.onToggleExternalApproval,
         onTogglePluginEnabled: options.onTogglePluginEnabled ?? null,
+        pluginNamesById,
         pluginSettingsTabIds: options.pluginSettingsTabIds ?? null,
         runtimeErrors: normalizedRuntimeErrors,
     };
@@ -316,6 +324,7 @@ function matchesPluginSearch(plugin, normalizedQuery) {
         CODE_AUDITABILITY_LABELS.get(trustProfile.codeAuditability) ??
             trustProfile.codeAuditability,
         ...collectHandlerExtensions(plugin.fileHandlers),
+        ...(Array.isArray(plugin.requires) ? plugin.requires : []),
     ]
         .filter((part) => typeof part === "string" && part.length > 0)
         .join(" ")
@@ -328,7 +337,7 @@ function matchesPluginSearch(plugin, normalizedQuery) {
  * @param {HTMLElement} rowList Target list container.
  * @param {Array<PluginDescriptor>} sortedPlugins Alphabetically sorted plugin descriptors.
  * @param {string} rawQuery Raw search input text.
- * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginSettingsTabIds: Map<string, string> | null, runtimeErrors: Map<string, string> }} rowOptions Shared card options and callbacks.
+ * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginNamesById?: Map<string, string> | null, pluginSettingsTabIds: Map<string, string> | null, runtimeErrors: Map<string, string> }} rowOptions Shared card options and callbacks.
  */
 function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
     const documentObject = rowList.ownerDocument;
@@ -363,6 +372,7 @@ function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
             onToggleExpanded: rowOptions.onToggleExpanded,
             onToggleExternalApproval: rowOptions.onToggleExternalApproval,
             onTogglePluginEnabled: rowOptions.onTogglePluginEnabled,
+            pluginNamesById: rowOptions.pluginNamesById,
             settingsTabId,
         });
         const runtimeError = rowOptions.runtimeErrors?.get(plugin.id) ?? null;

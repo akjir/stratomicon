@@ -1,0 +1,42 @@
+NOM 1.0.0
+
+plugin 6gAlApP100 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-gallery
+    name "Gallery"
+    version 0.1.0
+    description "Optional core single-window vault image gallery, filter and details drawers, file management, and image import."
+    origin core
+    requires app-images
+    permissions config:read config:write file:read file:write
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/app-gallery.js"
+        styles "ui/app-gallery.css"
+    }
+
+    ui_slot slot-gallery 2026-12-27T00:00:00Z {
+        id gallery
+        region window
+        title "Gallery"
+        icon gallery
+        window_mode single
+        placement top
+        min_width 360
+        min_height 260
+        order 20
+    }
+
+    ui_slot slot-gallery-settings 2026-12-27T00:00:00Z {
+        id gallery-settings
+        region settings
+        title "Gallery"
+        order 26
+    }
+
+    config_section cfg-config 2026-12-27T00:00:00Z {
+        section config
+        tier_policy device_only
+        description "Device-local gallery grid density and image import folder preferences."
+    }
+}

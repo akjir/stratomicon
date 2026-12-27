@@ -128,9 +128,15 @@ export function normalizePluginDescriptor(payload, transportKind) {
             : [],
         id: String(record.id),
         isolationLevel: trustProfile.isolationLevel,
+        missingDependencies: Array.isArray(record.missingDependencies)
+            ? record.missingDependencies.filter((entry) => typeof entry === "string")
+            : [],
         name: String(record.name),
         origin: String(record.origin),
         required: Boolean(record.required),
+        requires: Array.isArray(record.requires)
+            ? record.requires.filter((entry) => typeof entry === "string")
+            : [],
         riskLevel: String(record.riskLevel),
         status: String(record.status),
         trustRequirement: trustProfile.trustRequirement,
@@ -305,6 +311,7 @@ function resolveNormalizedPluginActive(record, enabled, wasmMode) {
     return (
         enabled &&
         record.status !== "disabled" &&
+        record.status !== "disabled_by_dependency" &&
         record.status !== "disabled_by_external_policy" &&
         record.status !== "disabled_by_wasm" &&
         !(record.status === "pending_wasm_approval" && wasmMode === "required")

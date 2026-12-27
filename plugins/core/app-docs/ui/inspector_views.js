@@ -14,7 +14,7 @@ import {
 } from "./editor_model.js";
 import { inlineToPlainText } from "./inline.js";
 import {
-    formatDirectiveLabel,
+    formatNamespacedDirectiveLabel,
     getBlockFieldInt,
     getBlockFieldString,
     getEntityTags,
@@ -141,7 +141,7 @@ export function createFormattingToolbar(documentObject, onFormat) {
  * @param {NomBlock} block Building block AST node.
  * @returns {string}
  */
-export function formatBlockTypeLabel(block) {
+export function formatBlockTypeLabel(block, blockRule = null) {
     if (block.directive === "code") {
         const language = getBlockFieldString(block, "language", "").trim();
         return language.length > 0 ? `Code (${language})` : "Code";
@@ -157,7 +157,10 @@ export function formatBlockTypeLabel(block) {
         }
         return "Heading";
     }
-    return BLOCK_TYPE_LABELS.get(block.directive) ?? formatDirectiveLabel(block.directive);
+    return (
+        BLOCK_TYPE_LABELS.get(block.directive) ??
+        formatNamespacedDirectiveLabel(block.directive, blockRule?.namespace ?? null, false)
+    );
 }
 
 /**

@@ -74,12 +74,14 @@ export function renderGenericBlockView(container, nomContext) {
         return;
     }
 
+    const canEditVisually =
+        nomContext.isEditing && !nomContext.readOnly && (nomContext.blockRule ?? null) !== null;
     const wrapper = documentObject.createElement("div");
-    wrapper.className = nomContext.isEditing
+    wrapper.className = canEditVisually
         ? "schema-form-editor field-stack"
         : "schema-form-resting";
 
-    if (nomContext.isEditing && !nomContext.readOnly) {
+    if (canEditVisually) {
         renderBlockEditorContents(documentObject, wrapper, block, nomContext);
     } else {
         renderBlockRestingContents(documentObject, wrapper, block, nomContext, false, 1);
