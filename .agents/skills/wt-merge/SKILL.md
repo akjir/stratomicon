@@ -1,13 +1,13 @@
 ---
 name: wt-merge
-description: Lists, squash-merges, version-bumps, fully verifies, commits, and cleans up local wt/<slug> worktrees into main (rolling back main cleanly to HEAD on failure), or discards them safely. Triggered by /wt-merge [list | <slug> [push] | discard <slug>].
+description: Lists, automatically rebases on conflict, squash-merges, version-bumps, fully verifies, commits, and cleans up local wt/<slug> worktrees into main (rolling back main cleanly to HEAD on failure), or discards them safely. Triggered by /wt-merge [list | <slug> [push] | discard <slug>].
 ---
 
 # Worktree Merge and Cleanup Workflow (`/wt-merge`)
 
 Trigger: `/wt-merge [list | <slug> [push] | discard <slug>]`.
 
-Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local branch `wt/<slug>` into `main`, apply commit-time architectural minor version bumps, run full `scripts/verify.sh` on `main`, commit cleanly on `main` (pushing `main` only when `push` is specified), and delete the temporary worktree and local `wt/<slug>` branch.
+Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local branch `wt/<slug>` into `main` (automatically rebasing `wt/<slug>` onto `main` inside its worktree if conflicts occur), apply commit-time architectural minor version bumps, run full `scripts/verify.sh` on `main`, commit cleanly on `main` (pushing `main` only when `push` is specified), and delete the temporary worktree and local `wt/<slug>` branch.
 - Never push any `wt/<slug>` branch to any remote.
 - Never touch or delete branches outside the `wt/` prefix (enforced by `scripts/wt.sh`).
 - On verification failure or staging-guard failure, restore `main` cleanly back to HEAD via `scripts/wt.sh rollback-main` and keep `wt/<slug>` and its worktree intact for fixes.
@@ -26,7 +26,12 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
 1. **Remote Check (only if `push`):** Verify `git remote get-url origin` succeeds; abort before mutating anything if `origin` is missing.
 2. **Pre-Flight and Squash-Merge:**
    - Run `scripts/wt.sh merge-squash <slug>`. This enforces: primary repo is on `main` and completely clean, `wt/<slug>` exists with no upstream tracking branch, the worktree is clean, and at least 1 commit is ahead of `main`; then executes `git merge --squash wt/<slug>`.
-   - **If conflicts occur:** `scripts/wt.sh merge-squash` restores `main` cleanly (`git reset --merge` and `git clean -fd`) and lists the conflicting files while keeping `wt/<slug>` intact. Stop immediately and report the conflicting files plus the rebase command (`git -C "<worktree>" rebase main`) so conflicts can be resolved inside the worktree before retrying `/wt-merge <slug>`.
+   - **If conflicts occur (automatic worktree rebase and resolution):** `scripts/wt.sh merge-squash` restores `main` cleanly (`git reset --merge` and `git clean -fd`) and lists the conflicting files while keeping `wt/<slug>` intact in `<worktree>`. Automatically resolve conflicts inside `<worktree>` before retrying the squash-merge:
+     1. Run `timeout 60 env GIT_EDITOR=true git -C "<worktree>" rebase main`.
+     2. On each rebase conflict stop, inspect unmerged paths via `git -C "<worktree>" diff --name-only --diff-filter=U` and review both `main` and `wt/<slug>` changes.
+     3. Edit each conflicted file in `<worktree>` to preserve both `main` and `wt/<slug>` behavior, documentation, and tests cleanly, verify zero conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) remain, stage resolved files with `git -C "<worktree>" add <paths>`, and continue via `timeout 60 env GIT_EDITOR=true git -C "<worktree>" rebase --continue` (or `git -C "<worktree>" rebase --skip` if a rebased commit becomes empty). Repeat until the rebase completes.
+     4. **Ambiguity safety guard:** If a conflict involves genuinely incompatible architectural, contract, or behavioral choices that cannot be resolved unambiguously without user input (or if rebase fails unexpectedly), run `git -C "<worktree>" rebase --abort`, leave `main` clean and `wt/<slug>` intact, and stop to report the conflicting options to the user.
+     5. Once `<worktree>` is clean after rebase (`git -C "<worktree>" status --short` is empty), re-run `scripts/wt.sh merge-squash <slug>` on `main` and proceed directly to Step 3 (if `wt/<slug>` is now 0 commits ahead of `main` because `main` already includes all changes, stop without mutating `main` and ask whether to run `/wt-merge discard <slug>`).
    - **If the squashed diff is empty (`git diff --cached --quiet`):** Stop without creating an empty commit on `main`; inform the user and ask whether to run `/wt-merge discard <slug>`.
 3. **Architectural Minor Version Bump (Commit Time Only):**
    - Inspect the squashed diff on `main` (`git status --porcelain` and `git diff --cached --stat`).
@@ -47,4 +52,4 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
 7. **Push (Only if `push`):**
    - Run `git push origin main` (never push `wt/<slug>`).
 8. **Report:**
-   - Report `git log -n 1 --oneline`, bumped versions (if any), cleanup confirmation, `git status -sb`, and `scripts/wt.sh list`.
+   - Report `git log -n 1 --oneline`, resolved rebase conflicts (if any), bumped versions (if any), cleanup confirmation, `git status -sb`, and `scripts/wt.sh list`.
