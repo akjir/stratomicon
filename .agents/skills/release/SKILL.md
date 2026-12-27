@@ -24,7 +24,7 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
 4. `README.md`: update the development status or version note if it references a specific version.
 5. `docs/codebase-map.md` (Section 1.2 Crates and Plugins Version Matrix): update crate and any bumped plugin versions so `scripts/check-rules.py` parity passes.
 6. Run `cargo check --workspace` to refresh local `Cargo.lock` (gitignored unless explicitly tracked).
-7. Confirm with the user before bumping `plugins/core/*/plugin.nom`, `plugins/core/pdf/wasm/Cargo.toml`, or `plugins/core/pdf/wasm/src/abi.rs` (`PLUGIN_INFO_JSON`, running `scripts/build-plugin-wasm.sh` if the PDF WASM crate changes so `plugins/core/pdf/pdf_inspector.wasm` stays in sync).
+7. Confirm with the user before bumping `plugins/core/*/plugin.nom` (syncing version assertions in `crates/stratomicon-plugin/tests/plugin_system.rs`), `plugins/core/app-pdf/wasm/Cargo.toml`, or `plugins/core/app-pdf/wasm/src/abi.rs` (`PLUGIN_INFO_JSON`, running `scripts/build-plugin-wasm.sh` if the PDF WASM crate changes so `plugins/core/app-pdf/pdf_toolkit.wasm` stays in sync).
 
 ## 3. Changelog (`CHANGELOG.md`, Optional)
 Never create `CHANGELOG.md` unless explicitly requested by the user.
@@ -33,7 +33,7 @@ Never create `CHANGELOG.md` unless explicitly requested by the user.
 
 ## 4. Post-Bump Verification, Commit, Tag & Push
 1. Re-run `scripts/verify.sh` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` (abort and fix or roll back on failure).
-2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `config.nom`, `.env`, private keys, credentials) are staged.
+2. Run `git add -A`; inspect `git status --short` and `git diff --cached --stat`. Abort if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `plugins/**/rulesets/`, `.env`, private keys, credentials) are staged.
 3. Commit, create an annotated tag (no `v`), verify clean `git status --porcelain`, and push:
    ```bash
    git commit -m "Release <VERSION>"

@@ -15,7 +15,7 @@ Audit **every file in an isolated context window**:
    - `/red changed`: verify `git rev-parse --is-inside-work-tree` (abort if not Git); collect non-deleted tracked + untracked (`git diff --name-only --diff-filter=d HEAD -- '*.rs' '*.js' '*.css' '*.html' '*/plugin.nom'` and `git ls-files --others --exclude-standard -- '*.rs' '*.js' '*.css' '*.html' '*/plugin.nom'`); stop if empty.
    - Spawn **1 `research` subagent per file** (`Model: "inherit"`) with Sec 2 rules, directing `.rs` -> `.agents/skills/rust-standards/SKILL.md` (+ `references/` as needed) and `.js`/`.mjs` -> `.agents/skills/javascript-standards/SKILL.md` (+ `references/` as needed). Audit ONLY the assigned file (read external files solely to verify contracts/helpers).
 3. **Full Project (`/red`, `/red all`):** 1 `research` subagent per hand-written prod file in bottom-up waves (wait per wave):
-   - **Wave 1:** `crates/stratomicon-library/src/**`, `crates/stratomicon-plugin/src/**`, `crates/stratomicon-ruleset/src/**`, `plugins/core/pdf/wasm/src/**`
+   - **Wave 1:** `crates/stratomicon-library/src/**`, `crates/stratomicon-plugin/src/**`, `crates/stratomicon-ruleset/src/**`, `plugins/core/app-pdf/wasm/src/**`
    - **Wave 2:** `crates/stratomicon-core/src/**`, `crates/stratomicon-protocol/src/**`
    - **Wave 3:** `crates/stratomicon-server/src/**`, `crates/stratomicon-app/src/**`, `crates/stratomicon-app/build.rs`
    - **Wave 4:** `frontend/**/*.{js,html,css}`, `plugins/core/*/ui/*.{js,css}`, `plugins/core/*/plugin.nom`
