@@ -29,7 +29,12 @@ import {
     startInlineFileRename,
     startInlineFolderRename,
 } from "./file_actions.js";
-import { instantiateTemplateRequest, scaffoldEntityRequest } from "./nom_ast_helpers.js";
+import {
+    extractTemplatePrompts,
+    instantiateTemplateWithMeta,
+    resolveTemplateDefaults,
+    scaffoldEntityRequest,
+} from "./nom_ast_helpers.js";
 import {
     beginDocumentSave,
     isPaneMounted,
@@ -42,6 +47,7 @@ import { renderVaultFileTree } from "./views.js";
 import {
     focusAndPlaceCaret,
     formatErrorMessage,
+    parentFolderPath,
     populateEntityCreateSelect,
     uncollapseAncestorFolders,
 } from "./workspace_helpers.js";
@@ -141,18 +147,35 @@ export async function createFromTemplate(runtime, controllers, templateDetail, p
     if (targetPane === null || !(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
         return;
     }
-    const defaultRelativePath = allocateUntitledEntityPath(state.allEntities, "");
+    if (runtime.disposed) {
+        return;
+    }
+    const capturedGeneration = state.vaultGeneration;
+    const resolvedDefaults = resolveTemplateDefaults(templateDetail);
+    const defaultRelativePath =
+        resolvedDefaults.titlePattern.length > 0
+            ? resolvedDefaults.defaultFolder.length > 0
+                ? `${resolvedDefaults.defaultFolder}/${resolvedDefaults.titlePattern}.nom`
+                : `${resolvedDefaults.titlePattern}.nom`
+            : allocateUntitledEntityPath(state.allEntities, resolvedDefaults.defaultFolder);
     const defaultStem = extractTitleFromRelativePath(defaultRelativePath);
+    const defaultPromptValue =
+        resolvedDefaults.defaultFolder.length > 0
+            ? `${resolvedDefaults.defaultFolder}/${defaultStem}`
+            : defaultStem;
     let relativePath = defaultRelativePath;
     let title = defaultStem;
     if (typeof shell.showPrompt === "function") {
         const entered = await shell.showPrompt({
             confirmLabel: "Create",
-            defaultValue: defaultStem,
+            defaultValue: defaultPromptValue,
             label: "File name or relative path (optional folder prefix)",
-            placeholder: defaultStem,
+            placeholder: defaultPromptValue,
             title: `Create from template "${templateDetail.title || templateDetail.file.entity.id}"`,
         });
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
+        }
         if (entered === null || entered === undefined) {
             return;
         }
@@ -171,7 +194,7 @@ export async function createFromTemplate(runtime, controllers, templateDetail, p
             title = titleCheck.trimmed;
         }
     }
-    const request = instantiateTemplateRequest(
+    const { cursorBlockId, request } = instantiateTemplateWithMeta(
         templateDetail,
         state.activeSchema,
         title,
@@ -179,15 +202,21 @@ export async function createFromTemplate(runtime, controllers, templateDetail, p
     );
     try {
         const created = await transport.createEntity(request);
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
+        }
         await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
-            focusTitle: true,
+            cursorBlockId,
+            focusTitle: cursorBlockId === null,
         });
         controllers.save.setNotice(
             `Created ${created.relativePath} from template ${templateDetail.title || templateDetail.file.entity.id}.`,
             "success"
         );
     } catch (error) {
-        controllers.save.setNotice(formatErrorMessage(error), "error");
+        if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
     }
 }
 
@@ -258,18 +287,58 @@ export async function handleCreateEntitySubmit(runtime, controllers, event, pane
     if (resolved === null) {
         return;
     }
+    const capturedGeneration = state.vaultGeneration;
+    const titleAutoFilled = filesElements.createTitleInput.dataset.autoFilledByTemplate === "true";
+    const pathAutoFilled = filesElements.createPathInput.dataset.autoFilledByTemplate === "true";
     try {
         /** @type {CreateEntityRequest} */
         let request;
+        /** @type {string | null} */
+        let cursorBlockId = null;
         if (resolved.selection.startsWith("template:")) {
             const templateId = resolved.selection.slice("template:".length);
             const templateDetail = await transport.getEntity(templateId);
-            request = instantiateTemplateRequest(
+            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                return;
+            }
+            if (
+                extractTemplatePrompts(templateDetail).length > 0 &&
+                typeof runtime.shell.showDialog === "function" &&
+                typeof controllers.explorer.openNewFromTemplateDialog === "function"
+            ) {
+                const rawPath = filesElements.createPathInput.value.trim();
+                const userFolderPrefix = pathAutoFilled
+                    ? ""
+                    : rawPath.endsWith("/")
+                      ? rawPath.replace(/^\/+|\/+$/g, "")
+                      : resolved.relativePath
+                        ? parentFolderPath(resolved.relativePath)
+                        : "";
+                await controllers.explorer.openNewFromTemplateDialog({
+                    folderPrefix: userFolderPrefix,
+                    initialTemplateDetail: templateDetail,
+                    initialTemplateId: templateDetail.file.entity.id,
+                    initialTitle: titleAutoFilled ? "" : resolved.title,
+                    lockedTemplate: true,
+                    paneId: targetPane.paneId,
+                });
+                return;
+            }
+            let effectiveRelativePath = resolved.relativePath;
+            if (effectiveRelativePath === null) {
+                const defaults = resolveTemplateDefaults(templateDetail);
+                if (defaults.defaultFolder.length > 0) {
+                    effectiveRelativePath = `${defaults.defaultFolder}/${resolved.title}.nom`;
+                }
+            }
+            const instantiated = instantiateTemplateWithMeta(
                 templateDetail,
                 state.activeSchema,
                 resolved.title,
-                resolved.relativePath
+                effectiveRelativePath
             );
+            request = instantiated.request;
+            cursorBlockId = instantiated.cursorBlockId;
         } else {
             const directive = resolved.selection.startsWith("entity:")
                 ? resolved.selection.slice("entity:".length)
@@ -282,16 +351,24 @@ export async function handleCreateEntitySubmit(runtime, controllers, event, pane
             );
         }
         const created = await transport.createEntity(request);
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
+        }
         filesElements.createTitleInput.value = "";
+        delete filesElements.createTitleInput.dataset.autoFilledByTemplate;
         filesElements.createPathInput.value = "";
+        delete filesElements.createPathInput.dataset.autoFilledByTemplate;
         filesElements.createDocDrawer.hidden = true;
         filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
         await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
+            cursorBlockId,
             focusTitle: false,
         });
         controllers.save.setNotice(`Created ${created.relativePath}.`, "success");
     } catch (error) {
-        controllers.save.setNotice(formatErrorMessage(error), "error");
+        if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
     }
 }
 
@@ -456,8 +533,69 @@ export function openCreateDrawer(runtime, preset = "entity:document", folderPref
     if (preset) {
         filesElements.createTemplateSelect.value = preset;
     }
+    if (filesElements.createTitleInput.dataset.autoFilledByTemplate === "true") {
+        filesElements.createTitleInput.value = "";
+    }
+    delete filesElements.createTitleInput.dataset.autoFilledByTemplate;
+    delete filesElements.createPathInput.dataset.autoFilledByTemplate;
     filesElements.createPathInput.value = folderPrefix ? `${folderPrefix}/` : "";
+    syncCreateDrawerTemplateDefaults(runtime, pane.paneId);
     focusAndPlaceCaret(filesElements.createTitleInput);
+}
+
+/**
+ * Applies a selected template's `default_folder` and `title_pattern` onto the sidebar Create drawer
+ * inputs without overwriting user-entered values.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} [paneId] Target window ID.
+ */
+export function syncCreateDrawerTemplateDefaults(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
+    const filesElements = pane?.drawers.files ?? null;
+    if (!filesElements) {
+        return;
+    }
+    const selection = filesElements.createTemplateSelect.value || "entity:document";
+    if (!selection.startsWith("template:")) {
+        if (filesElements.createTitleInput.dataset.autoFilledByTemplate === "true") {
+            filesElements.createTitleInput.value = "";
+            delete filesElements.createTitleInput.dataset.autoFilledByTemplate;
+        }
+        if (filesElements.createPathInput.dataset.autoFilledByTemplate === "true") {
+            filesElements.createPathInput.value = "";
+            delete filesElements.createPathInput.dataset.autoFilledByTemplate;
+        }
+        return;
+    }
+    const templateId = selection.slice("template:".length);
+    const summary = runtime.state.entityLookup.get(templateId) ?? null;
+    if (summary === null) {
+        return;
+    }
+    const defaults = resolveTemplateDefaults(summary);
+    const canFillPath =
+        filesElements.createPathInput.value.trim().length === 0 ||
+        filesElements.createPathInput.dataset.autoFilledByTemplate === "true";
+    if (canFillPath) {
+        filesElements.createPathInput.value =
+            defaults.defaultFolder.length > 0 ? `${defaults.defaultFolder}/` : "";
+        if (defaults.defaultFolder.length > 0) {
+            filesElements.createPathInput.dataset.autoFilledByTemplate = "true";
+        } else {
+            delete filesElements.createPathInput.dataset.autoFilledByTemplate;
+        }
+    }
+    const canFillTitle =
+        filesElements.createTitleInput.value.trim().length === 0 ||
+        filesElements.createTitleInput.dataset.autoFilledByTemplate === "true";
+    if (canFillTitle) {
+        filesElements.createTitleInput.value = defaults.titlePattern;
+        if (defaults.titlePattern.length > 0) {
+            filesElements.createTitleInput.dataset.autoFilledByTemplate = "true";
+        } else {
+            delete filesElements.createTitleInput.dataset.autoFilledByTemplate;
+        }
+    }
 }
 
 /**
@@ -578,10 +716,10 @@ export function toggleFolderCollapsed(runtime, controllers, folderPath) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} targetPane Destination window runtime.
  * @param {EntityDetail} created Created entity detail returned by core.
- * @param {{ focusTitle: boolean }} options Focus preference after creation.
+ * @param {{ cursorBlockId?: string | null, focusTitle: boolean }} options Focus preference after creation.
  * @returns {Promise<void>}
  */
-async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created, options) {
+export async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created, options) {
     const { shell, state } = runtime;
     targetPane.loadSequence += 1;
     shell.focusWindow(targetPane.paneId);
@@ -648,7 +786,12 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
     targetPane.inlineAutoSaved = false;
     targetPane.editMode = true;
     targetPane.rawMode = false;
-    const firstBlock = created.file.entity.blocks[0] ?? null;
+    const cursorBlock =
+        typeof options.cursorBlockId === "string" && options.cursorBlockId.length > 0
+            ? (created.file.entity.blocks.find((block) => block.id === options.cursorBlockId) ??
+              null)
+            : null;
+    const firstBlock = cursorBlock ?? created.file.entity.blocks[0] ?? null;
     targetPane.inlineTarget = options.focusTitle
         ? { kind: "title" }
         : firstBlock

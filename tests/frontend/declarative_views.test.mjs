@@ -2244,3 +2244,187 @@ test("Declarative view compiles and renders block-field columns (properties) wit
         { blockDirective: "properties", by: "field", direction: "asc", field: "typ" },
     ]);
 });
+
+test("declarative create_entity template instantiation strips template metadata, honors default_folder, expands placeholders, and preserves verbatim code.body", async (t) => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    const createdRequests = [];
+    const transport = {
+        async createEntity(request) {
+            createdRequests.push(request);
+            return { file: { entity: { id: "CreatedDoc1" } } };
+        },
+        async getEntity() {
+            return {
+                file: {
+                    entity: {
+                        blocks: [
+                            {
+                                children: [
+                                    {
+                                        arguments: [
+                                            {
+                                                kind: "quoted",
+                                                value: "Item {{title}} in {{folder}} on {{date}} ({{prompt:Team|Core}})",
+                                            },
+                                        ],
+                                        kind: "field",
+                                        name: "body",
+                                    },
+                                ],
+                                directive: "text",
+                                id: "origTx",
+                            },
+                            {
+                                children: [
+                                    {
+                                        arguments: [{ kind: "quoted", value: "{{title}} verbatim" }],
+                                        kind: "field",
+                                        name: "body",
+                                    },
+                                ],
+                                directive: "code",
+                                id: "origCd",
+                            },
+                        ],
+                        directive: "template",
+                        fields: [
+                            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+                            { arguments: [{ kind: "bare", value: "document" }], name: "target_entity" },
+                            { arguments: [{ kind: "quoted", value: "Summary" }], name: "description" },
+                            { arguments: [{ kind: "quoted", value: "journal/{{year}}" }], name: "default_folder" },
+                            { arguments: [{ kind: "quoted", value: "{{date}} Entry" }], name: "title_pattern" },
+                            { arguments: [{ kind: "quoted", value: "daily" }], name: "tags" },
+                        ],
+                        id: "TmplDoc001",
+                    },
+                },
+                title: "Daily",
+            };
+        },
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [],
+                limit: 10,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 0,
+            };
+        },
+    };
+
+    const viewSpec = makeTableViewSpec({
+        actions: [
+            {
+                kind: "create_entity",
+                label: "New Entry",
+                template: "TmplDoc001",
+            },
+        ],
+        source: {
+            entityType: "document",
+            filters: [],
+            pathPrefix: null,
+            sorts: [],
+            target: "entities",
+        },
+    });
+    const handle = mountDeclarativeView(container, viewSpec, { documentObject, transport });
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    container.querySelector('[data-action="dview-create-entity"]').dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(createdRequests.length, 1);
+    const req = createdRequests[0];
+    assert.equal(req.directive, "document");
+    assert.match(req.relativePath, /^journal\/\d{4}\/Entry [0-9A-Za-z]{6}\.nom$/);
+    const fieldNames = req.fields.map((field) => field.name);
+    assert.equal(fieldNames.includes("doc_spec"), true);
+    assert.equal(fieldNames.includes("template"), true);
+    assert.equal(fieldNames.includes("tags"), true);
+    assert.equal(fieldNames.includes("template_spec"), false);
+    assert.equal(fieldNames.includes("description"), false);
+    assert.equal(fieldNames.includes("default_folder"), false);
+    assert.equal(fieldNames.includes("title_pattern"), false);
+    assert.match(req.blocks[0].children[0].arguments[0].value, /^Item Entry [0-9A-Za-z]{6} in journal\/\d{4} on \d{4}-\d{2}-\d{2} \(Core\)$/);
+    assert.equal(req.blocks[1].children[0].arguments[0].value, "{{title}} verbatim");
+});
+
+test("declarative create_entity template rejects Windows reserved default_folder and deduplicates expanded tags", async (t) => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    const createdRequests = [];
+    const transport = {
+        async createEntity(request) {
+            createdRequests.push(request);
+            return { file: { entity: { id: "CreatedDoc2" } } };
+        },
+        async getEntity() {
+            return {
+                file: {
+                    entity: {
+                        blocks: [],
+                        directive: "template",
+                        fields: [
+                            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+                            { arguments: [{ kind: "bare", value: "document" }], name: "target_entity" },
+                            { arguments: [{ kind: "quoted", value: "CON/sub" }], name: "default_folder" },
+                            {
+                                arguments: [
+                                    { kind: "quoted", value: "daily" },
+                                    { kind: "quoted", value: "{{prompt:Tag|daily}}" },
+                                    { kind: "quoted", value: "   " },
+                                ],
+                                name: "tags",
+                            },
+                        ],
+                        id: "TmplDoc002",
+                    },
+                },
+                title: "Reserved",
+            };
+        },
+        async queryVault() {
+            return {
+                hasMore: false,
+                indexStatus: "current",
+                items: [],
+                limit: 10,
+                nextCursor: null,
+                nextOffset: null,
+                offset: 0,
+                target: "entities",
+                totalCount: 0,
+            };
+        },
+    };
+
+    const viewSpec = makeTableViewSpec({
+        actions: [{ kind: "create_entity", label: "Safe Entry", template: "TmplDoc002" }],
+        source: { entityType: "document", filters: [], pathPrefix: null, sorts: [], target: "entities" },
+    });
+    const handle = mountDeclarativeView(container, viewSpec, { documentObject, transport });
+    t.after(() => handle.dispose());
+    await flushMicrotasks();
+
+    container.querySelector('[data-action="dview-create-entity"]').dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(createdRequests.length, 1);
+    const req = createdRequests[0];
+    assert.match(req.relativePath, /^Safe Entry [0-9A-Za-z]{6}\.nom$/, "Reserved default_folder must fall back to vault root");
+    const tagsField = req.fields.find((field) => field.name === "tags");
+    assert.deepEqual(
+        tagsField?.arguments.map((arg) => arg.value),
+        ["daily"],
+        "Expanded declarative tags must be deduplicated and stripped of blanks"
+    );
+});

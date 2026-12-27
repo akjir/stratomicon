@@ -40,6 +40,8 @@ All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT
    - **Property Key Validation (`NOM-LEX-003`):** Visual `properties` block editors validate field keys against full `NOM-LEX-003` directive syntax (`[a-zA-Z_][a-zA-Z0-9_-]*`, optional single `::`, `1..=64` ASCII bytes), matching `stratomicon-library::is_valid_directive_name`.
 6. **Document Entity Aliases (`STRAT-DOC-003`):**
    - Extends `document` (`ent-document`, documents only; `template` omits `aliases`) with optional direct entity field `aliases` (`cardinality 0 1`, `arg rest` of `1..=64` `QuotedString` values, each `1..=128` Unicode scalars; omitted completely when empty per `NOM-GRAM-001`). See Section 3.
+7. **Template Defaults, Placeholder Expansion, and Apply-to-Existing (`STRAT-DOC-004`, `STRAT-DOC-008`):**
+   - Extends `template` (`ent-template`) with optional direct entity fields `default_folder` and `title_pattern`, defines deterministic single-pass `{{...}}` placeholder and `{{prompt:...}}` expansion during client-side instantiation (skipping verbatim `code.body`), and specifies non-destructive template application to existing entities. See Section 4.
 
 ## 2. Additional Mandatory Core Building Blocks (`STRAT-DOC-005`)
 
@@ -85,10 +87,61 @@ Direct Entity field (`depth == 1`, preceding Top-Level Blocks) declared on `ent-
    - `[[` trigger detection MUST treat `:` as a block deep-link separator (`[[<entity_id>:<block_query>`) only when the prefix before `:` is a valid 10-character Base62 `<entity_id>` (`NOM-ID-001`), so alias queries containing colons remain entity lookups.
    - Selecting an alias-matched candidate in `[[` autocomplete MUST insert the canonical unlabeled interlink `[[<entity_id>]]` by default (`Enter` or `Tab`) so rendered labels track live filename renames, and SHOULD support `Shift+Enter` or `Shift+Click` to insert a labeled interlink `[[<entity_id>|<matched_alias>]]` (sanitizing `[`, `]`, `|`, line breaks, and control characters so `NOM-ADDR-001` framing stays valid, and falling back to canonical `[[<entity_id>]]` if sanitization leaves an empty label).
 
-## 4. Backward Compatibility and Migration Notes (`0.2.0` to `0.3.0`)
+## 4. Template Defaults, Placeholder Expansion, and Apply-to-Existing (`STRAT-DOC-004`, `STRAT-DOC-008`)
+
+### 4.1 Optional `template` Default Path and Title Fields (`STRAT-DOC-004`)
+
+Extends `ent-template` in `plugins/core/app-docs/rulesets/document.nom` with two optional direct Entity fields (`depth == 1`, omitted completely when empty per `NOM-GRAM-001`):
+
+| Field Name | Cardinality | Argument Form | Normative Rule |
+| :--- | :--- | :--- | :--- |
+| `default_folder` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 1 256`) | Optional vault-relative destination folder prefix (for example `"tasks"` or `"journal/{{year}}/{{month}}"`). Expanded values MUST normalize to safe vault-relative segments (rejecting `.`, `..`, NUL, controls, `BiDi`, and forbidden OS filename characters). |
+| `title_pattern` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 1 200`) | Optional starter filename-stem pattern (for example `"{{date}}"` or `"{{date}} - {{prompt:Topic}}"`), expanded before cross-platform filename validation. |
+
+Both `default_folder` and `title_pattern` are template-only metadata fields and MUST be omitted from the instantiated entity's direct fields alongside `template_spec`, `target_entity`, and `description`.
+
+### 4.2 Deterministic Client-Side Placeholder Expansion (`STRAT-DOC-008`)
+
+Client-side template instantiation and template application expand `{{...}}` tokens using a deterministic single-pass `O(N)` linear scanner (no backtracking regexes) without mutating the source `template` file:
+
+1. **Built-In Placeholders:** Local system calendar time is used for human-facing date/time tokens; strict UTC is used for `{{utc}}`:
+   - `{{title}}`: Instantiated or target entity filename-stem title.
+   - `{{date}}`: Local calendar date `YYYY-MM-DD`.
+   - `{{time}}`: Local 24-hour time `HH:MM`.
+   - `{{datetime}}`: Local `YYYY-MM-DD HH:MM`.
+   - `{{utc}}`: Strict `NOM-TYPE-001` UTC timestamp `YYYY-MM-DDTHH:MM:SSZ`.
+   - `{{year}}`, `{{month}}`, `{{day}}`: Zero-padded local `YYYY`, `MM`, `DD`.
+   - `{{weekday}}`: English local weekday name (`Monday` through `Sunday`).
+   - `{{week}}`: ISO-8601 week identifier `YYYY-Www`.
+   - `{{date+Nd}}` / `{{date-Nd}}`: Local `YYYY-MM-DD` offset by `+N` or `-N` calendar days (`1 <= N <= 3650`).
+   - `{{folder}}`: Normalized vault-relative parent folder of the instantiated or target entity (`""` at vault root).
+   - `{{template}}`: Filename-stem title of the source template entity.
+   - `{{cursor}}`: Expands to `""`; authoring UIs SHOULD focus the first cloned block that contained `{{cursor}}` when opening the instantiated entity in Edit mode.
+2. **Custom Prompt Variables (`{{prompt:<label>}}`, `{{prompt:<label>|<default>}}`):**
+   - Clients scan `default_folder`, `title_pattern`, starter `tags`, and eligible block/sub-block `QuotedString` fields in declaration order, extracting unique prompt variables keyed by trimmed `<label>` (`1..=64` Unicode scalars, capped at `MAX_TEMPLATE_PROMPTS = 32`).
+   - Repeated occurrences of the same `<label>` prompt the user once and substitute the entered value everywhere. If no user value is supplied (such as headless or declarative instantiation), `<default>` (or `""`) is substituted.
+3. **Escaping, Verbatim `code` Exemption, and Bounds:**
+   - Prefixing with a single backslash (`\{{...}}`) emits literal `{{...}}` without expanding.
+   - Unrecognized `{{...}}` tokens remain literal plain text.
+   - Expansion applies to `QuotedString` arguments across cloned Top-Level Blocks, recursive Nested Sub-Blocks (up to depth `8`), and starter `tags`.
+   - Verbatim `code` block payloads (`block.directive == "code"`, field `body`) MUST NOT expand `{{...}}` placeholders, preserving `STRAT-DOC-005` verbatim snippet semantics.
+   - Expanded strings MUST satisfy Layer 1 lexical safety (`NOM-LEX-001`, `NOM-VAL-002` `MAX_TOKEN_BYTES`) before persistence; expanded tags exceeding `64` scalars or becoming empty are omitted cleanly.
+
+### 4.3 Applying a Template to an Existing Entity (`STRAT-DOC-008`)
+
+Authoring clients (`app-docs`) support applying any compatible `template` (`target_entity == active_entity.directive`) to an already-existing `.nom` entity:
+
+1. **Identity and Metadata Preservation:** Applying a template MUST preserve `entity.id`, `entity.directive`, relative file path, `aliases`, and unrecognized direct fields (`NOM-EXT-001`).
+2. **Fresh Block IDs and Tombstone Safety (`NOM-SYNC-008`):** Every cloned Top-Level Block MUST receive a fresh sibling-unique 6-character Base62 `<block_id>` disjoint from all live block IDs (at any depth) and all active `deleted` tombstones in the target entity, with `modified = null`.
+3. **Insertion Modes:** Clients default to non-destructive `append` (adding cloned blocks after existing blocks), and MAY offer `prepend` (before existing blocks) and explicit `replace` (replacing existing blocks so `NOM Sync` records proper tombstones for removed blocks).
+4. **Tags and Provenance:** Starter `tags` (after placeholder expansion) merge into existing tags with deduplication when enabled. Direct field `template <template_id>` is set ONLY when the target entity schema supports `template` (`entity_id`) and the target entity does not already declare `template`.
+5. **Atomic Save and Undo:** Persistence executes via a single OCC-guarded `save_entity` mutation (`NOM-SYNC-003`) so undo history (`Ctrl+Z`) reverts the entire template application in one step.
+
+## 5. Backward Compatibility and Migration Notes (`0.2.0` to `0.3.0`)
 
 - `doc_spec 0.1.0` and `template_spec 0.1.0` entity headers remain unchanged.
-- `list`, `divider`, and optional `document.aliases` are strictly additive under `namespace core`; all existing `STRAT-DOC 0.1.0` and `0.2.0` documents remain 100% conformant with zero migration required.
+- `list`, `divider`, optional `document.aliases`, and optional `template.default_folder` / `template.title_pattern` are strictly additive under `namespace core`; all existing `STRAT-DOC 0.1.0` and `0.2.0` documents and templates remain 100% conformant with zero migration required.
+- Existing templates without `{{...}}` placeholders behave identically to `STRAT-DOC 0.2.0`, and literal `{{...}}` tokens inside `code.body` or unrecognized names remain unchanged.
 - Existing `.nom` files authored under `STRAT-DOC 0.2.0` containing unprefixed `image <block_id> <utc> { ... }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`). They render as unrecognized read-only blocks in visual Display mode until updated to `app-images::image` in Raw `.nom` mode.
 - New image blocks inserted by `app-docs` (when `app-images` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-images::image` blocks.
 - Forward-link stub creation uses standard `doc_spec 0.1.0` `document` entities and canonical `NOM-ADDR-001` interlinks, requiring zero `.nom` format or `SQLite` index migration.

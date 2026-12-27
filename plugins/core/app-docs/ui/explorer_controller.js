@@ -9,7 +9,6 @@
 import {
     createEmptyFileInFolder,
     createFolderPath,
-    createFromTemplate,
     createStubEntityForLink,
     handleCreateEntitySubmit,
     handleMoveEntitySubmit,
@@ -17,6 +16,7 @@ import {
     openFolderDrawer,
     rebuildLookupAndSelectors,
     renderFileTree,
+    syncCreateDrawerTemplateDefaults,
     toggleCollapseAllFolders,
     toggleFolderCollapsed,
 } from "./explorer_tree_controller.js";
@@ -50,6 +50,13 @@ import {
     syncSearchFilters,
     updateQuickSwitcherList,
 } from "./search_inspector_controller.js";
+import {
+    closeActiveTemplateDialog,
+    createFromTemplateWithDialog,
+    openApplyTemplateDialog,
+    openNewFromTemplateDialog,
+    openSaveAsTemplateDialog,
+} from "./template_dialogs.js";
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -69,6 +76,7 @@ export function createExplorerController(runtime, controllers) {
         cancelInlineFileRename: () => cancelInlineFileRename(runtime, controllers),
         cancelInlineFolderRename: () => cancelInlineFolderRename(runtime, controllers),
         closeQuickSwitcher: () => closeQuickSwitcher(runtime),
+        closeTemplateDialog: () => closeActiveTemplateDialog(runtime),
         commitInlineFileRename: (relativePath, rawNextDisplayName, options = {}) =>
             commitInlineFileRename(runtime, controllers, relativePath, rawNextDisplayName, options),
         commitInlineFolderRename: (folderPath, rawNextFolderName, options = {}) =>
@@ -80,7 +88,7 @@ export function createExplorerController(runtime, controllers) {
         createFolderPath: (rawFolderPath, paneId) =>
             createFolderPath(runtime, controllers, rawFolderPath, paneId),
         createFromTemplate: (templateDetail, paneId) =>
-            createFromTemplate(runtime, controllers, templateDetail, paneId),
+            createFromTemplateWithDialog(runtime, controllers, templateDetail, paneId),
         createPlainTextFileInFolder: (folderPath = "", paneId) =>
             createPlainTextFileInFolder(runtime, controllers, folderPath, paneId),
         createStubEntityForLink: (target) => createStubEntityForLink(runtime, controllers, target),
@@ -99,11 +107,17 @@ export function createExplorerController(runtime, controllers) {
             moveFolderToFolder(runtime, controllers, sourceFolderPath, targetParentFolderPath),
         moveVaultFileToPath: (oldRelativePath, newRelativePath, options = {}) =>
             moveVaultFileToPath(runtime, controllers, oldRelativePath, newRelativePath, options),
+        openApplyTemplateDialog: (paneId) =>
+            openApplyTemplateDialog(runtime, controllers, paneId),
         openCreateDrawer: (preset = "entity:document", folderPrefix = "", paneId) =>
             openCreateDrawer(runtime, preset, folderPrefix, paneId),
         openFolderDrawer: (folderPrefix = "", paneId) =>
             openFolderDrawer(runtime, folderPrefix, paneId),
+        openNewFromTemplateDialog: (options = {}) =>
+            openNewFromTemplateDialog(runtime, controllers, options),
         openQuickSwitcher: () => openQuickSwitcher(runtime, controllers),
+        openSaveAsTemplateDialog: (options = {}) =>
+            openSaveAsTemplateDialog(runtime, controllers, options),
         promptMoveFolder: (folderPath) => promptMoveFolder(runtime, controllers, folderPath),
         rebuildIndex: async () => {
             for (const pane of runtime.getVisiblePanes()) {
@@ -125,6 +139,8 @@ export function createExplorerController(runtime, controllers) {
             startInlineFileRename(runtime, controllers, relativePath, paneId),
         startInlineFolderRename: (folderPath, paneId) =>
             startInlineFolderRename(runtime, controllers, folderPath, paneId),
+        syncCreateDrawerTemplateDefaults: (paneId) =>
+            syncCreateDrawerTemplateDefaults(runtime, paneId),
         syncRightPanelViews: (paneId) => syncRightPanelViews(runtime, controllers, paneId),
         syncSearchFilters: (paneId) => syncSearchFilters(runtime, controllers, paneId),
         toggleCollapseAllFolders: () => toggleCollapseAllFolders(runtime, controllers),

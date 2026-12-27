@@ -5,10 +5,12 @@ template 8tPlT4sK1b 2026-12-06T12:00:00Z {
     target_entity document
     description "Starter layout for a structured task document."
     tags "task"
+    default_folder "tasks"
 
     properties tpl-props 2026-12-06T12:00:00Z {
         status "open"
         priority "medium"
+        created "{{date}}"
     }
 
     checklist tpl-steps 2026-12-06T12:00:00Z {

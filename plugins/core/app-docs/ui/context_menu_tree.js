@@ -27,6 +27,7 @@ export function buildFileMenuItems(entityId, context) {
     const relativePath = summary?.relativePath ?? null;
     const folderPath = relativePath ? parentFolderPath(relativePath) : "";
     const isBookmarked = findBookmarkItem(state.bookmarks, "entity", entityId) !== null;
+    const isTemplate = summary?.directive === "template";
     /** @type {Array<ContextMenuItem>} */
     const items = [
         { label: "Open", onSelect: () => actions.openEntity(entityId, paneId) },
@@ -38,6 +39,14 @@ export function buildFileMenuItems(entityId, context) {
             label: "Open to the right",
             onSelect: () => actions.openEntityInNewWindow(entityId, "right", paneId),
         },
+    ];
+    if (isTemplate && typeof actions.createFromTemplateById === "function") {
+        items.push({
+            label: "Create from template...",
+            onSelect: () => actions.createFromTemplateById?.(entityId, paneId),
+        });
+    }
+    items.push(
         { type: "separator" },
         {
             label: isBookmarked ? "Edit bookmark..." : "Add to bookmarks...",
@@ -50,8 +59,8 @@ export function buildFileMenuItems(entityId, context) {
                     },
                     paneId
                 ),
-        },
-    ];
+        }
+    );
     if (isBookmarked) {
         items.push({
             label: "Remove from bookmarks",
@@ -80,6 +89,12 @@ export function buildFileMenuItems(entityId, context) {
         },
         { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${entityId}]]`) }
     );
+    if (!isTemplate && typeof actions.saveAsTemplate === "function") {
+        items.push({
+            label: "Save as template...",
+            onSelect: () => actions.saveAsTemplate?.(entityId, paneId),
+        });
+    }
     if (canRevealInExplorer && relativePath !== null) {
         items.push({
             label: "Reveal in system explorer",
@@ -124,6 +139,10 @@ export function buildFolderMenuItems(folderPath, context) {
         {
             label: "New entity or from template",
             onSelect: () => actions.openCreateDrawer("entity:document", folderPath, paneId),
+        },
+        {
+            label: "New from template...",
+            onSelect: () => actions.newFromTemplate?.(folderPath, paneId),
         },
         { label: "New subfolder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) },
         { type: "separator" },
@@ -187,6 +206,10 @@ export function buildSidebarEmptyMenuItems(context) {
         {
             label: "New entity or from template",
             onSelect: () => actions.openCreateDrawer("entity:document", "", paneId),
+        },
+        {
+            label: "New from template...",
+            onSelect: () => actions.newFromTemplate?.("", paneId),
         },
         { type: "separator" },
         {

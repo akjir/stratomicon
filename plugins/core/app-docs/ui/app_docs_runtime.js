@@ -257,6 +257,7 @@ export function createWorkspaceRuntime(context) {
         shell: context.shell,
         state,
         stateApi: context.state ?? null,
+        templateDialogHandle: null,
         transport: context.transport,
         ui: context.ui ?? null,
         windows,
@@ -277,6 +278,10 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
     if (runtime.quickSwitcherDialogHandle !== null) {
         runtime.quickSwitcherDialogHandle.close();
         runtime.quickSwitcherDialogHandle = null;
+    }
+    if (runtime.templateDialogHandle !== null && runtime.templateDialogHandle !== undefined) {
+        runtime.templateDialogHandle.close();
+        runtime.templateDialogHandle = null;
     }
     controllers.save?.clearAutoSaveTimer("all");
     controllers.save?.clearRawValidationTimer("all");

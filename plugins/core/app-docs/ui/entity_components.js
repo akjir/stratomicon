@@ -13,17 +13,27 @@ import {
     resolveEntityLookup,
 } from "./block_ui_helpers.js";
 import {
+    TEMPLATE_PLACEHOLDER_CHIPS,
     cloneNomAst,
     getDirectFieldString,
     getEntityAliases,
     getEntityTags,
     removeDirectField,
     setDirectField,
+    validateTemplateDefaultFolder,
+    validateTemplateTitlePattern,
 } from "./nom_ast_helpers.js";
 import { buildUnrecognizedFieldsSection } from "./schema_form_view.js";
 
 const DOCUMENT_KNOWN_FIELDS = new Set(["aliases", "doc_spec", "tags", "template"]);
-const TEMPLATE_KNOWN_FIELDS = new Set(["description", "tags", "target_entity", "template_spec"]);
+const TEMPLATE_KNOWN_FIELDS = new Set([
+    "default_folder",
+    "description",
+    "tags",
+    "target_entity",
+    "template_spec",
+    "title_pattern",
+]);
 
 /**
  * Renders the `<stratomicon-document-view>` entity handler (template provenance chip, tags,
@@ -391,8 +401,8 @@ function buildInlineTagsSection(documentObject, entity, nom) {
 }
 
 /**
- * Builds the template header metadata bar with `target_entity`, editable `description`,
- * and "Create document from template" trigger (`STRAT-DOC-008`).
+ * Builds the template header metadata bar with `target_entity`, usage count, editable `description`,
+ * `default_folder`, `title_pattern`, placeholder insert helpers, and "Create from template" trigger.
  * @param {Document} documentObject DOM document factory.
  * @param {NomEntity} entity Template entity AST.
  * @param {NomHandlerViewContext} nom Entity view context.
@@ -404,6 +414,9 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
 
     const topRow = documentObject.createElement("div");
     topRow.className = "template-meta-top";
+
+    const topLeft = documentObject.createElement("div");
+    topLeft.className = "template-meta-top-left";
 
     const targetEntity = getDirectFieldString(entity.fields, "target_entity", "document");
     if (!nom.readOnly) {
@@ -434,13 +447,35 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
             nom.onMutateFile?.(nextFile);
         });
         targetWrap.append(targetLabel, targetSelect);
-        topRow.appendChild(targetWrap);
+        topLeft.appendChild(targetWrap);
     } else {
         const targetBadge = documentObject.createElement("span");
         targetBadge.className = "pill pill-template";
         targetBadge.textContent = `Target: ${targetEntity}`;
-        topRow.appendChild(targetBadge);
+        topLeft.appendChild(targetBadge);
     }
+
+    const usageCount = countTemplateInstances(entity.id, nom.entities);
+    const usageNoun = targetEntity === "document" ? "document" : "item";
+    const usageLabel =
+        usageCount === 1 ? `Used by 1 ${usageNoun}` : `Used by ${usageCount} ${usageNoun}s`;
+    if (typeof nom.onShowBacklinks === "function") {
+        const usageButton = documentObject.createElement("button");
+        usageButton.type = "button";
+        usageButton.className = "pill template-usage-pill";
+        usageButton.textContent = usageLabel;
+        usageButton.title = "Show documents linked to this template in Backlinks";
+        usageButton.addEventListener("click", () => {
+            nom.onShowBacklinks?.();
+        });
+        topLeft.appendChild(usageButton);
+    } else {
+        const usagePill = documentObject.createElement("span");
+        usagePill.className = "pill template-usage-pill";
+        usagePill.textContent = usageLabel;
+        topLeft.appendChild(usagePill);
+    }
+    topRow.appendChild(topLeft);
 
     if (nom.detail && typeof nom.onCreateFromTemplate === "function") {
         const instantiateButton = documentObject.createElement("button");
@@ -455,6 +490,9 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
     card.appendChild(topRow);
 
     const descriptionText = getDirectFieldString(entity.fields, "description", "");
+    const defaultFolderText = getDirectFieldString(entity.fields, "default_folder", "");
+    const titlePatternText = getDirectFieldString(entity.fields, "title_pattern", "");
+
     if (!nom.readOnly) {
         const descInput = documentObject.createElement("input");
         descInput.type = "text";
@@ -463,7 +501,9 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
         descInput.placeholder = "Optional template description";
         descInput.setAttribute("aria-label", "Template description");
         descInput.value = descriptionText;
-        descInput.addEventListener("change", () => {
+        let descDirty = false;
+        const commitDescription = () => {
+            descDirty = false;
             if (!nom.file) {
                 return;
             }
@@ -472,19 +512,254 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
             if (trimmed.length === 0) {
                 removeDirectField(nextFile.entity.fields, "description");
             } else {
-                setDirectField(nextFile.entity.fields, "description", [{ kind: "quoted", value: trimmed }]);
+                setDirectField(nextFile.entity.fields, "description", [
+                    { kind: "quoted", value: trimmed },
+                ]);
             }
             nom.onMutateFile?.(nextFile);
+        };
+        descInput.addEventListener("input", () => {
+            descDirty = true;
+        });
+        descInput.addEventListener("change", commitDescription);
+        descInput.addEventListener("blur", () => {
+            if (descDirty) {
+                commitDescription();
+            }
         });
         card.appendChild(descInput);
-    } else if (descriptionText.trim().length > 0) {
-        const descParagraph = documentObject.createElement("p");
-        descParagraph.className = "muted-note template-description-text";
-        descParagraph.textContent = descriptionText;
-        card.appendChild(descParagraph);
+
+        const validationNote = documentObject.createElement("p");
+        validationNote.className = "template-meta-error";
+        validationNote.hidden = true;
+
+        const defaultsGrid = documentObject.createElement("div");
+        defaultsGrid.className = "template-defaults-grid";
+
+        const folderWrap = documentObject.createElement("label");
+        folderWrap.className = "template-default-field";
+        const folderLabel = documentObject.createElement("span");
+        folderLabel.className = "muted-note";
+        folderLabel.textContent = "Default folder";
+        const folderInput = documentObject.createElement("input");
+        folderInput.type = "text";
+        folderInput.className = "text-input mono-input template-default-folder-input";
+        folderInput.dataset.nomPlainInput = "true";
+        folderInput.placeholder = "e.g. tasks or journal/{{year}}/{{month}}";
+        folderInput.setAttribute("aria-label", "Default folder");
+        folderInput.value = defaultFolderText;
+        let folderDirty = false;
+        const commitDefaultFolder = () => {
+            folderDirty = false;
+            if (!nom.file) {
+                return;
+            }
+            const check = validateTemplateDefaultFolder(folderInput.value);
+            if (!check.valid) {
+                validationNote.textContent = check.message ?? "Invalid default folder.";
+                validationNote.hidden = false;
+                return;
+            }
+            validationNote.hidden = true;
+            folderInput.value = check.normalized;
+            const nextFile = cloneNomAst(nom.file);
+            if (check.normalized.length === 0) {
+                removeDirectField(nextFile.entity.fields, "default_folder");
+            } else {
+                setDirectField(nextFile.entity.fields, "default_folder", [
+                    { kind: "quoted", value: check.normalized },
+                ]);
+            }
+            nom.onMutateFile?.(nextFile);
+        };
+        folderInput.addEventListener("input", () => {
+            folderDirty = true;
+        });
+        folderInput.addEventListener("change", commitDefaultFolder);
+        folderInput.addEventListener("blur", () => {
+            if (folderDirty) {
+                commitDefaultFolder();
+            }
+        });
+        folderWrap.append(folderLabel, folderInput);
+
+        const patternWrap = documentObject.createElement("label");
+        patternWrap.className = "template-default-field";
+        const patternLabel = documentObject.createElement("span");
+        patternLabel.className = "muted-note";
+        patternLabel.textContent = "Title pattern";
+        const patternInput = documentObject.createElement("input");
+        patternInput.type = "text";
+        patternInput.className = "text-input template-title-pattern-input";
+        patternInput.dataset.nomPlainInput = "true";
+        patternInput.placeholder = "e.g. {{date}} Meeting notes";
+        patternInput.setAttribute("aria-label", "Starter title pattern");
+        patternInput.value = titlePatternText;
+        let patternDirty = false;
+        const commitTitlePattern = () => {
+            patternDirty = false;
+            if (!nom.file) {
+                return;
+            }
+            const check = validateTemplateTitlePattern(patternInput.value);
+            if (!check.valid) {
+                validationNote.textContent = check.message ?? "Invalid title pattern.";
+                validationNote.hidden = false;
+                return;
+            }
+            validationNote.hidden = true;
+            patternInput.value = check.trimmed;
+            const nextFile = cloneNomAst(nom.file);
+            if (check.trimmed.length === 0) {
+                removeDirectField(nextFile.entity.fields, "title_pattern");
+            } else {
+                setDirectField(nextFile.entity.fields, "title_pattern", [
+                    { kind: "quoted", value: check.trimmed },
+                ]);
+            }
+            nom.onMutateFile?.(nextFile);
+        };
+        patternInput.addEventListener("input", () => {
+            patternDirty = true;
+        });
+        patternInput.addEventListener("change", commitTitlePattern);
+        patternInput.addEventListener("blur", () => {
+            if (patternDirty) {
+                commitTitlePattern();
+            }
+        });
+        patternWrap.append(patternLabel, patternInput);
+
+        defaultsGrid.append(folderWrap, patternWrap);
+        card.append(defaultsGrid, validationNote);
+        card.appendChild(buildTemplatePlaceholderBar(documentObject, nom));
+    } else {
+        if (descriptionText.trim().length > 0) {
+            const descParagraph = documentObject.createElement("p");
+            descParagraph.className = "muted-note template-description-text";
+            descParagraph.textContent = descriptionText;
+            card.appendChild(descParagraph);
+        }
+        if (defaultFolderText.trim().length > 0 || titlePatternText.trim().length > 0) {
+            const defaultsSummary = documentObject.createElement("div");
+            defaultsSummary.className = "template-defaults-summary";
+            if (defaultFolderText.trim().length > 0) {
+                const folderChip = documentObject.createElement("span");
+                folderChip.className = "template-meta-chip";
+                folderChip.textContent = `Folder: ${defaultFolderText.trim()}`;
+                defaultsSummary.appendChild(folderChip);
+            }
+            if (titlePatternText.trim().length > 0) {
+                const patternChip = documentObject.createElement("span");
+                patternChip.className = "template-meta-chip";
+                patternChip.textContent = `Title: ${titlePatternText.trim()}`;
+                defaultsSummary.appendChild(patternChip);
+            }
+            card.appendChild(defaultsSummary);
+        }
     }
 
     return card;
+}
+
+/**
+ * Builds the clickable placeholder chip strip for `<stratomicon-template-view>` Edit mode.
+ * Clicking a chip inserts its token at the active text input caret or copies it to the clipboard.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomHandlerViewContext} nom Entity view context.
+ * @returns {HTMLDivElement}
+ */
+function buildTemplatePlaceholderBar(documentObject, nom) {
+    const bar = documentObject.createElement("div");
+    bar.className = "template-placeholder-bar";
+
+    const hint = documentObject.createElement("span");
+    hint.className = "muted-note template-placeholder-hint";
+    hint.textContent = "Placeholders:";
+    bar.appendChild(hint);
+
+    for (const chip of TEMPLATE_PLACEHOLDER_CHIPS) {
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = "template-placeholder-chip";
+        button.dataset.templatePlaceholder = chip.token;
+        button.textContent = chip.label;
+        button.title = `${chip.description} (click to insert at cursor or copy)`;
+        preventMouseDownFocusLoss(button);
+        button.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!insertPlaceholderAtActiveInput(documentObject, chip.token)) {
+                void nom.onCopyText?.(chip.token, "placeholder");
+            }
+        });
+        bar.appendChild(button);
+    }
+    return bar;
+}
+
+/**
+ * Counts vault entities whose direct `template` field references `templateId`.
+ * @param {string} templateId Template entity ID.
+ * @param {Array<EntitySummary> | null | undefined} entities Indexed entity summaries.
+ * @returns {number}
+ */
+function countTemplateInstances(templateId, entities) {
+    if (!templateId || !Array.isArray(entities)) {
+        return 0;
+    }
+    let count = 0;
+    for (const summary of entities) {
+        if (
+            summary?.id !== templateId &&
+            getDirectFieldString(summary?.fields, "template", "") === templateId
+        ) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/**
+ * Inserts `token` at the active editable text input or textarea selection inside `documentObject`.
+ * Returns `false` when no editable text field is focused.
+ * @param {Document} documentObject Active DOM document.
+ * @param {string} token Placeholder token string (for example `"{{date}}"`).
+ * @returns {boolean}
+ */
+function insertPlaceholderAtActiveInput(documentObject, token) {
+    const active = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */ (
+        documentObject?.activeElement ?? null
+    );
+    if (!active) {
+        return false;
+    }
+    const isTextField =
+        active.tagName === "TEXTAREA" ||
+        (active.tagName === "INPUT" &&
+            !["button", "checkbox", "file", "radio", "reset", "submit"].includes(
+                String(active.type ?? "text").toLowerCase()
+            ));
+    if (!isTextField || active.readOnly || active.disabled || typeof active.value !== "string") {
+        return false;
+    }
+    const start = Number.isSafeInteger(active.selectionStart)
+        ? active.selectionStart
+        : active.value.length;
+    const end = Number.isSafeInteger(active.selectionEnd) ? active.selectionEnd : start;
+    active.value = `${active.value.slice(0, start)}${token}${active.value.slice(end)}`;
+    const nextCaret = start + token.length;
+    if (typeof active.setSelectionRange === "function") {
+        active.setSelectionRange(nextCaret, nextCaret);
+    }
+    if (typeof active.dispatchEvent === "function") {
+        active.dispatchEvent(
+            typeof Event === "function"
+                ? new Event("input", { bubbles: true })
+                : /** @type {any} */ ({ bubbles: true, type: "input" })
+        );
+    }
+    return true;
 }
 
 /**

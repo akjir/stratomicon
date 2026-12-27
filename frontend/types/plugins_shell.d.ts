@@ -1040,6 +1040,7 @@ interface NomHandlerViewContext {
         } | null
     ) => void;
     onSelectTag?: (tag: string) => void;
+    onShowBacklinks?: () => void;
     onStartEdit?: (
         focusHint?: {
             col?: number;

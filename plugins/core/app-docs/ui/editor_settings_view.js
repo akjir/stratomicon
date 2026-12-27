@@ -15,6 +15,7 @@ import {
 const WORKSPACE_SHORTCUT_ROWS = Object.freeze([
     ["Ctrl+O", "Open quick file switcher across all vault files"],
     ["Ctrl+N", "Create a new entity or instantiate a template"],
+    ["Ctrl+Shift+N", "Open searchable New from template picker"],
     ["Ctrl+Z / Ctrl+Shift+Z", "Undo or redo structured document edits"],
     ["Ctrl+B / I / E / L", "Format bold, italic, inline code, or insert interlink"],
     ["Ctrl+Shift+X / H", "Format strikethrough or highlight"],

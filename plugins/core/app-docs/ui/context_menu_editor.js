@@ -365,9 +365,10 @@ export function buildWorkspaceMenuItems(context) {
         const rawLocked = isRawModeLocked(pane);
         items.push({ type: "separator" });
         if (pane.activeDetail !== null && pane.editMode && !pane.rawMode) {
+            const activeEntity = pane.draftFile?.entity ?? pane.activeDetail.file.entity;
             const quickAddDirective = resolveQuickAddBlockDirective(
                 context.state.activeSchema,
-                pane.draftFile?.entity ?? pane.activeDetail.file.entity
+                activeEntity
             );
             if (quickAddDirective !== null) {
                 items.push({
@@ -375,6 +376,21 @@ export function buildWorkspaceMenuItems(context) {
                     onSelect: () => actions.addBlock(quickAddDirective, null, paneId),
                 });
             }
+            if (
+                activeEntity.directive !== "template" &&
+                typeof actions.applyTemplate === "function"
+            ) {
+                items.push({
+                    label: "Apply template...",
+                    onSelect: () => actions.applyTemplate?.(paneId),
+                });
+            }
+        }
+        if (pane.activeDetail !== null && typeof actions.saveAsTemplate === "function") {
+            items.push({
+                label: "Save as template...",
+                onSelect: () => actions.saveAsTemplate?.(pane.activeDetail?.file.entity.id, paneId),
+            });
         }
         items.push(
             {

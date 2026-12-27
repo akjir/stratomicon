@@ -676,6 +676,7 @@ tests_for_core_plugin() {
                 tests/frontend/sandbox_modules_and_nom_parity.test.mjs \
                 tests/frontend/schema_and_components.test.mjs \
                 tests/frontend/tags_model.test.mjs \
+                tests/frontend/template_ux.test.mjs \
                 tests/frontend/workspace_model.test.mjs
             ;;
         app-gallery)

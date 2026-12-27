@@ -179,6 +179,11 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onSelectTag: (tag) => {
             controllers.bookmarksTags?.openTagInSearch(tag, paneId);
         },
+        onShowBacklinks: () => {
+            pane.windowShell?.setDrawerOpen("right", true);
+            pane.windowShell?.activateDrawerView("right", "backlinks");
+            controllers.explorer.syncRightPanelViews(paneId);
+        },
         onStartBlockDrag: (event, cardElement, sourceIndex) => {
             pane.blockDragController?.beginDrag(event, {
                 blockIndex: sourceIndex,
@@ -520,9 +525,10 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     viewport.displayPane.dataset.mode = pane.editMode ? "edit" : "display";
     viewport.rawPane.dataset.mode = pane.editMode ? "edit" : "display";
 
+    const activeEntity = detail !== null ? (pane.draftFile?.entity ?? detail.file.entity) : null;
     const allowedBlockRules =
-        detail !== null
-            ? findBlockRulesForEntityNode(state.activeSchema, pane.draftFile?.entity ?? detail.file.entity)
+        activeEntity !== null
+            ? findBlockRulesForEntityNode(state.activeSchema, activeEntity)
             : [];
     viewport.addBlockBar.hidden =
         !pane.editMode || detail === null || allowedBlockRules.length === 0;
@@ -530,6 +536,15 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
             void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
         });
+    }
+    if (viewport.emptyDocApplyTemplateButton) {
+        const showApplyTemplateButton =
+            !viewport.addBlockBar.hidden &&
+            activeEntity !== null &&
+            activeEntity.directive !== "template" &&
+            (activeEntity.blocks?.length ?? 0) === 0 &&
+            state.allEntities.some((summary) => summary?.directive === "template");
+        viewport.emptyDocApplyTemplateButton.hidden = !showApplyTemplateButton;
     }
 
     syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));

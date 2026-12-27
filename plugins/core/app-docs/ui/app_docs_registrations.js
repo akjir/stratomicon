@@ -145,6 +145,8 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.inline.handleDisplayAddBlock(blockType, insertAfterIndex, paneId),
         applyInlineFormat: (inputElement, formatKind) =>
             runtime.autocomplete.applyFormatToField(inputElement, formatKind),
+        applyTemplate: (paneId) =>
+            void controllers.explorer.openApplyTemplateDialog?.(paneId),
         bookmarkActiveView: (paneId) =>
             controllers.bookmarksTags?.openBookmarkDialogForActiveView(paneId),
         bookmarkTarget: (target, paneId) =>
@@ -155,6 +157,12 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.bookmarksTags?.promptCreateSubgroup(parentGroupPath, paneId),
         createEmptyFile: (folderPath, paneId) =>
             void controllers.explorer.createEmptyFileInFolder(folderPath, paneId),
+        createFromTemplateById: (templateId, paneId) =>
+            void controllers.explorer.openNewFromTemplateDialog?.({
+                initialTemplateId: templateId,
+                lockedTemplate: true,
+                paneId,
+            }),
         createPlainTextFile: (folderPath, paneId) =>
             void controllers.explorer.createPlainTextFileInFolder?.(folderPath, paneId),
         deleteBookmarkGroup: (groupPath, paneId) =>
@@ -183,6 +191,11 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.explorer.promptMoveFolder?.(folderPath, paneId),
         navigateLink: (targetId, blockId, paneId, inNewWindow = false) =>
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId, inNewWindow),
+        newFromTemplate: (folderPath = "", paneId) =>
+            void controllers.explorer.openNewFromTemplateDialog?.({
+                folderPrefix: folderPath,
+                paneId,
+            }),
         newWindow: (sourcePaneId) => controllers.navigation.handleNewEmptyWindow(sourcePaneId),
         openBlockInsertPicker: (blockId, blockIndex, insertPosition = "below", paneId) =>
             void controllers.inline.handleOpenInlineBlockPicker(
@@ -243,6 +256,8 @@ export function buildContextMenuActions(runtime, controllers) {
         revertRawEntity: (paneId) => {
             controllers.save.revertRawEntity(paneId);
         },
+        saveAsTemplate: (entityId = null, paneId) =>
+            void controllers.explorer.openSaveAsTemplateDialog?.({ entityId, paneId }),
         saveRawEntity: (paneId) =>
             void controllers.save.saveRawEntity({ fromAutoSave: false }, paneId),
         setEditMode: (nextEditMode, paneId) =>
@@ -572,6 +587,50 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                 },
                 title: "Show Tags panel",
                 when: () => runtime.getFocusedPane() !== null,
+            }),
+            shell.registerCommand({
+                category: "Templates",
+                description: "Create a new document or entity from a vault template with placeholder expansion.",
+                icon: "template",
+                id: "app-docs:new-from-template",
+                keywords: ["template", "new", "create", "daily", "scaffold"],
+                run: () => {
+                    void controllers.explorer.openNewFromTemplateDialog?.();
+                },
+                shortcut: "Ctrl+Shift+N",
+                title: "New from template...",
+                when: () => runtime.getFocusedPane() !== null,
+            }),
+            shell.registerCommand({
+                category: "Templates",
+                description: "Insert or replace blocks on the active document from a compatible template.",
+                icon: "template",
+                id: "app-docs:apply-template",
+                keywords: ["template", "apply", "insert", "snippet"],
+                run: () => {
+                    void controllers.explorer.openApplyTemplateDialog?.();
+                },
+                title: "Apply template to active document...",
+                when: () => {
+                    const pane = runtime.getFocusedPane();
+                    return Boolean(
+                        pane?.activeDetail &&
+                            !pane.rawMode &&
+                            pane.activeDetail.file.entity.directive !== "template"
+                    );
+                },
+            }),
+            shell.registerCommand({
+                category: "Templates",
+                description: "Convert the active .nom document or entity into a reusable template.",
+                icon: "template",
+                id: "app-docs:save-as-template",
+                keywords: ["template", "save", "convert", "blueprint"],
+                run: () => {
+                    void controllers.explorer.openSaveAsTemplateDialog?.();
+                },
+                title: "Save active document as template...",
+                when: () => Boolean(runtime.getFocusedPane()?.activeDetail),
             })
         );
     }
@@ -1056,6 +1115,10 @@ function handleGlobalKeydown(runtime, controllers, event) {
         return;
     }
     if (event.shiftKey) {
+        if (key === "n") {
+            event.preventDefault();
+            void controllers.explorer.openNewFromTemplateDialog?.({ paneId: focusedPane.paneId });
+        }
         return;
     }
     if (key === "o") {

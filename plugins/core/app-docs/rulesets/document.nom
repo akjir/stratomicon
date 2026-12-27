@@ -104,6 +104,24 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
                 length 1 64
             }
         }
+        field default-folder {
+            name default_folder
+            cardinality 0 1
+            description "Optional default vault folder path for instantiated entities."
+            arg 1 {
+                type string
+                length 1 256
+            }
+        }
+        field title-pattern {
+            name title_pattern
+            cardinality 0 1
+            description "Optional starter filename pattern with template placeholders."
+            arg 1 {
+                type string
+                length 1 200
+            }
+        }
     }
 
     block_rule blk-text 2026-12-06T00:00:00Z {

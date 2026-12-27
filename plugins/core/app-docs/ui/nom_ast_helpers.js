@@ -45,8 +45,21 @@ export {
     findEntityRule,
     findSubBlockRule,
     findSubBlockRulesForParent,
-    instantiateTemplateRequest,
     scaffoldBlockFromRule,
     scaffoldEntityRequest,
     scaffoldFieldsFromRules,
 } from "./nom_schema_scaffold.js";
+export {
+    TEMPLATE_METADATA_FIELDS,
+    TEMPLATE_PLACEHOLDER_CHIPS,
+    applyTemplateToEntityFile,
+    buildTemplateFromEntity,
+    expandTemplateString,
+    extractTemplatePrompts,
+    getTemplateFieldMetadata,
+    instantiateTemplateRequest,
+    instantiateTemplateWithMeta,
+    resolveTemplateDefaults,
+    validateTemplateDefaultFolder,
+    validateTemplateTitlePattern,
+} from "./template_engine.js";

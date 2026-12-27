@@ -16,9 +16,55 @@ import {
 
 const BARE_FIELD_VALUE_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const BUILTIN_WEEKDAYS = Object.freeze([
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+]);
+const DECLARATIVE_TEMPLATE_METADATA_FIELDS = new Set([
+    "default_folder",
+    "description",
+    "target_entity",
+    "template_spec",
+    "title_pattern",
+]);
 const FALLBACK_ID_PRIME_STEP = 1_000_003;
 const FALLBACK_ID_STATE = { counter: 0 };
 const GENERATED_BLOCK_ID_LEN = 6;
+const MAX_DATE_OFFSET_DAYS = 3650;
+const MAX_DECLARATIVE_EXPANDED_BYTES = 65_530;
+const MAX_DECLARATIVE_FOLDER_SCALARS = 256;
+const MAX_DECLARATIVE_TAG_COUNT = 64;
+const MAX_DECLARATIVE_TAG_SCALARS = 64;
+const MILLISECONDS_PER_DAY = 86_400_000;
+const WINDOWS_RESERVED_FOLDER_NAMES = new Set([
+    "AUX",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "CON",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "NUL",
+    "PRN",
+]);
 
 /**
  * Builds a `CreateEntityRequest` from a declarative `create_entity` action (template or directive).
@@ -28,21 +74,47 @@ const GENERATED_BLOCK_ID_LEN = 6;
  * @returns {Promise<CreateEntityRequest>}
  */
 export async function buildCreateEntityPayload(transport, viewSpec, action) {
-    const rawTargetFolder = action.targetFolder ?? viewSpec.source?.pathPrefix ?? null;
-    const targetFolder =
-        typeof rawTargetFolder === "string"
-            ? rawTargetFolder.trim().replace(/^\/+|\/+$/g, "")
+    const rawExplicitFolder = action.targetFolder ?? viewSpec.source?.pathPrefix ?? null;
+    let targetFolder =
+        typeof rawExplicitFolder === "string"
+            ? rawExplicitFolder.trim().replace(/^\/+|\/+$/g, "")
             : "";
     const baseTitle = sanitizeDefaultEntityTitle(action.label || "Untitled");
     const uniqueSuffix = generateRandomBase62(GENERATED_BLOCK_ID_LEN);
     const title = `${baseTitle} ${uniqueSuffix}`;
-    const relativePath = targetFolder.length > 0 ? `${targetFolder}/${title}.nom` : `${title}.nom`;
 
     const templateDetail = await resolveActionTemplateDetail(transport, action.template ?? null);
     if (templateDetail !== null) {
-        return instantiateDeclarativeTemplate(templateDetail, viewSpec, action, title, relativePath);
+        const now = new Date();
+        if (targetFolder.length === 0) {
+            const rawDefaultFolder = getTemplateDirectFieldString(
+                templateDetail.file?.entity?.fields,
+                "default_folder"
+            );
+            if (rawDefaultFolder.length > 0) {
+                const expandedFolder = expandDeclarativePlaceholderString(rawDefaultFolder, {
+                    folder: "",
+                    now,
+                    templateTitle: templateDetail.title || templateDetail.file.entity.id,
+                    title,
+                });
+                targetFolder = sanitizeSafeRelativeFolder(expandedFolder);
+            }
+        }
+        const relativePath =
+            targetFolder.length > 0 ? `${targetFolder}/${title}.nom` : `${title}.nom`;
+        return instantiateDeclarativeTemplate(
+            templateDetail,
+            viewSpec,
+            action,
+            title,
+            relativePath,
+            targetFolder,
+            now
+        );
     }
 
+    const relativePath = targetFolder.length > 0 ? `${targetFolder}/${title}.nom` : `${title}.nom`;
     const directive = action.entityType ?? viewSpec.source?.entityType ?? "document";
     return {
         blocks: [],
@@ -404,27 +476,39 @@ function allocateUniqueBlockId(usedIds) {
 
 /**
  * Deep-clones a `.nom` block while assigning unique fresh Base62 IDs across top-level and nested
- * sub-blocks and clearing stale timestamps.
+ * sub-blocks, clearing stale timestamps, and expanding `STRAT-DOC-008` placeholders on non-code
+ * `QuotedString` arguments.
  * @param {NomBlock} block Source template block.
  * @param {Set<string>} usedIds Shared set of already allocated block IDs.
+ * @param {{ folder: string, now: Date, templateTitle: string, title: string }} placeholderContext Expansion context.
  * @returns {NomBlock}
  */
-function cloneBlockWithFreshId(block, usedIds) {
+function cloneBlockWithFreshId(block, usedIds, placeholderContext) {
     const freshId = allocateUniqueBlockId(usedIds);
+    const isCodeBlock = block.directive === "code";
     return {
         children: (block.children ?? []).map((member) => {
             if (member.kind === "field") {
+                const skipExpand = isCodeBlock && member.name === "body";
                 return {
                     arguments: (member.arguments ?? []).map((argument) => ({
                         kind: argument.kind,
-                        value: argument.value,
+                        value:
+                            !skipExpand &&
+                            argument.kind === "quoted" &&
+                            typeof argument.value === "string"
+                                ? expandDeclarativePlaceholderString(
+                                      argument.value,
+                                      placeholderContext
+                                  )
+                                : argument.value,
                     })),
                     kind: "field",
                     name: member.name,
                 };
             }
             return {
-                ...cloneBlockWithFreshId(member, usedIds),
+                ...cloneBlockWithFreshId(member, usedIds, placeholderContext),
                 kind: "sub_block",
             };
         }),
@@ -464,52 +548,103 @@ function generateRandomBase62(length) {
 }
 
 /**
- * Clones a loaded template entity into a `CreateEntityRequest` with fresh block IDs.
+ * Clones a loaded template entity into a `CreateEntityRequest` with fresh block IDs, stripped
+ * template-only metadata, `doc_spec` scaffolding for `document`, and `STRAT-DOC-008` placeholder expansion.
  * @param {EntityDetail} templateDetail Loaded template entity detail.
  * @param {DeclarativeViewSpec} viewSpec Enclosing view specification.
  * @param {DeclarativeViewActionSpec} action Create action spec.
  * @param {string} title New entity filename-stem title.
  * @param {string} relativePath Target vault-relative `.nom` path.
+ * @param {string} folder Target vault-relative parent folder.
+ * @param {Date} now Instantiation clock timestamp.
  * @returns {CreateEntityRequest}
  */
-function instantiateDeclarativeTemplate(templateDetail, viewSpec, action, title, relativePath) {
+function instantiateDeclarativeTemplate(
+    templateDetail,
+    viewSpec,
+    action,
+    title,
+    relativePath,
+    folder,
+    now
+) {
     const templateEntity = templateDetail.file.entity;
-    const templateTargetField = (templateEntity.fields ?? []).find(
-        (field) => field?.name === "target_entity"
+    const templateTargetDirective = getTemplateDirectFieldString(
+        templateEntity.fields,
+        "target_entity"
     );
-    const templateTargetDirective = templateTargetField?.arguments?.[0]?.value ?? null;
     const directive =
         action.entityType ??
-        (typeof templateTargetDirective === "string" && templateTargetDirective.length > 0
-            ? templateTargetDirective
-            : null) ??
+        (templateTargetDirective.length > 0 ? templateTargetDirective : null) ??
         viewSpec.source?.entityType ??
         "document";
+    const placeholderContext = {
+        folder,
+        now,
+        templateTitle: templateDetail.title || templateEntity.id,
+        title,
+    };
 
     /** @type {Array<NomField>} */
     const fields = [];
     for (const field of templateEntity.fields ?? []) {
-        if (!field || field.name === "target_entity") {
+        if (!field || DECLARATIVE_TEMPLATE_METADATA_FIELDS.has(field.name)) {
+            continue;
+        }
+        const expandedArgs = (field.arguments ?? []).map((argument) => ({
+            kind: argument.kind,
+            value:
+                argument.kind === "quoted" && typeof argument.value === "string"
+                    ? expandDeclarativePlaceholderString(argument.value, placeholderContext)
+                    : argument.value,
+        }));
+        if (field.name === "tags") {
+            const seenTags = new Set();
+            /** @type {Array<{ kind: "quoted", value: string }>} */
+            const cleanTags = [];
+            for (const argument of expandedArgs) {
+                if (cleanTags.length >= MAX_DECLARATIVE_TAG_COUNT) {
+                    break;
+                }
+                const cleaned = stripDeclarativeControls(String(argument.value ?? ""), true).trim();
+                if (
+                    cleaned.length === 0 ||
+                    Array.from(cleaned).length > MAX_DECLARATIVE_TAG_SCALARS ||
+                    seenTags.has(cleaned)
+                ) {
+                    continue;
+                }
+                seenTags.add(cleaned);
+                cleanTags.push({ kind: "quoted", value: cleaned });
+            }
+            if (cleanTags.length > 0) {
+                fields.push({ arguments: cleanTags, name: "tags" });
+            }
             continue;
         }
         fields.push({
-            arguments: (field.arguments ?? []).map((argument) => ({
-                kind: argument.kind,
-                value: argument.value,
-            })),
+            arguments: expandedArgs,
             name: field.name,
         });
     }
-    if (directive === "document" && !fields.some((field) => field.name === "template")) {
-        fields.push({
-            arguments: [{ kind: "bare", value: templateEntity.id }],
-            name: "template",
-        });
+    if (directive === "document") {
+        if (!fields.some((field) => field.name === "doc_spec")) {
+            fields.unshift({
+                arguments: [{ kind: "bare", value: "0.1.0" }],
+                name: "doc_spec",
+            });
+        }
+        if (!fields.some((field) => field.name === "template")) {
+            fields.push({
+                arguments: [{ kind: "bare", value: templateEntity.id }],
+                name: "template",
+            });
+        }
     }
 
     const usedIds = new Set();
     const blocks = (templateEntity.blocks ?? []).map((block) =>
-        cloneBlockWithFreshId(block, usedIds)
+        cloneBlockWithFreshId(block, usedIds, placeholderContext)
     );
 
     return {
@@ -519,6 +654,271 @@ function instantiateDeclarativeTemplate(templateDetail, viewSpec, action, title,
         relativePath,
         title,
     };
+}
+
+/**
+ * Single-pass `O(N)` `STRAT-DOC-008` placeholder expander for declarative view template actions.
+ * @param {string} source Raw template string.
+ * @param {{ folder: string, now: Date, templateTitle: string, title: string }} context Expansion context.
+ * @returns {string}
+ */
+function expandDeclarativePlaceholderString(source, context) {
+    if (typeof source !== "string" || source.length === 0 || !source.includes("{{")) {
+        return source;
+    }
+    let output = "";
+    let cursor = 0;
+    while (cursor < source.length) {
+        const nextOpen = source.indexOf("{{", cursor);
+        if (nextOpen === -1) {
+            output += source.slice(cursor);
+            break;
+        }
+        if (nextOpen > cursor && source[nextOpen - 1] === "\\") {
+            const escapedClose = source.indexOf("}}", nextOpen + 2);
+            const escapedNested = source.indexOf("{{", nextOpen + 2);
+            if (escapedClose !== -1 && (escapedNested === -1 || escapedNested > escapedClose)) {
+                output += source.slice(cursor, nextOpen - 1);
+                output += source.slice(nextOpen, escapedClose + 2);
+                cursor = escapedClose + 2;
+                continue;
+            }
+        }
+        output += source.slice(cursor, nextOpen);
+        const closeIndex = source.indexOf("}}", nextOpen + 2);
+        if (closeIndex === -1) {
+            output += source.slice(nextOpen);
+            break;
+        }
+        const nestedOpen = source.indexOf("{{", nextOpen + 2);
+        if (nestedOpen !== -1 && nestedOpen < closeIndex) {
+            output += source.slice(nextOpen, nestedOpen);
+            cursor = nestedOpen;
+            continue;
+        }
+        const expression = source.slice(nextOpen + 2, closeIndex);
+        const replacement = resolveDeclarativePlaceholder(expression, context);
+        output += replacement !== null ? replacement : source.slice(nextOpen, closeIndex + 2);
+        cursor = closeIndex + 2;
+    }
+    const sanitized = stripDeclarativeControls(output, false);
+    if (computeDeclarativeUtf8Bytes(sanitized) > MAX_DECLARATIVE_EXPANDED_BYTES) {
+        throw new Error("Expanded template value exceeds the maximum NOM string size.");
+    }
+    return sanitized;
+}
+
+/**
+ * Reads a direct string field value from a template entity's field list.
+ * @param {Array<NomField> | null | undefined} fields Direct entity fields.
+ * @param {string} fieldName Target field name.
+ * @returns {string}
+ */
+function getTemplateDirectFieldString(fields, fieldName) {
+    const found = (Array.isArray(fields) ? fields : []).find((field) => field?.name === fieldName);
+    const value = found?.arguments?.[0]?.value;
+    return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Evaluates one inner `{{expression}}` for declarative template instantiation (returns `null` if unknown).
+ * @param {string} expression Inner placeholder name.
+ * @param {{ folder: string, now: Date, templateTitle: string, title: string }} context Expansion context.
+ * @returns {string | null}
+ */
+function resolveDeclarativePlaceholder(expression, context) {
+    const now = context.now;
+    const pad2 = (value) => String(value).padStart(2, "0");
+    const pad4 = (value) => String(value).padStart(4, "0");
+    const formatDate = (date) =>
+        `${pad4(date.getFullYear())}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+
+    if (expression === "cursor") {
+        return "";
+    }
+    if (expression === "title") {
+        return context.title;
+    }
+    if (expression === "date") {
+        return formatDate(now);
+    }
+    if (expression === "time") {
+        return `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+    }
+    if (expression === "datetime") {
+        return `${formatDate(now)} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+    }
+    if (expression === "utc") {
+        return `${pad4(now.getUTCFullYear())}-${pad2(now.getUTCMonth() + 1)}-${pad2(now.getUTCDate())}T${pad2(now.getUTCHours())}:${pad2(now.getUTCMinutes())}:${pad2(now.getUTCSeconds())}Z`;
+    }
+    if (expression === "year") {
+        return pad4(now.getFullYear());
+    }
+    if (expression === "month") {
+        return pad2(now.getMonth() + 1);
+    }
+    if (expression === "day") {
+        return pad2(now.getDate());
+    }
+    if (expression === "weekday") {
+        return BUILTIN_WEEKDAYS[now.getDay()];
+    }
+    if (expression === "week") {
+        const utcDate = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+        const isoDay = utcDate.getUTCDay() || 7;
+        utcDate.setUTCDate(utcDate.getUTCDate() + 4 - isoDay);
+        const yearStart = new Date(Date.UTC(utcDate.getUTCFullYear(), 0, 1));
+        const weekNum = Math.ceil(
+            (Math.floor((utcDate.getTime() - yearStart.getTime()) / MILLISECONDS_PER_DAY) + 1) / 7
+        );
+        return `${pad4(utcDate.getUTCFullYear())}-W${pad2(weekNum)}`;
+    }
+    if (expression === "folder") {
+        return context.folder;
+    }
+    if (expression === "template") {
+        return context.templateTitle;
+    }
+    if (expression.startsWith("date") && expression.endsWith("d") && expression.length >= 7) {
+        const sign = expression[4];
+        const digits = expression.slice(5, -1);
+        if ((sign === "+" || sign === "-") && isAsciiDigits(digits, 4)) {
+            const days = Number.parseInt(digits, 10);
+            if (Number.isSafeInteger(days) && days >= 1 && days <= MAX_DATE_OFFSET_DAYS) {
+                const shifted = new Date(
+                    now.getFullYear(),
+                    now.getMonth(),
+                    now.getDate() + (sign === "-" ? -days : days)
+                );
+                return formatDate(shifted);
+            }
+        }
+    }
+    if (expression.startsWith("prompt:")) {
+        const rest = expression.slice("prompt:".length);
+        const pipeIndex = rest.indexOf("|");
+        const label = (pipeIndex === -1 ? rest : rest.slice(0, pipeIndex)).trim();
+        if (label.length > 0 && Array.from(label).length <= 64) {
+            return pipeIndex === -1 ? "" : rest.slice(pipeIndex + 1);
+        }
+    }
+    return null;
+}
+
+/**
+ * Validates and normalizes an expanded vault-relative folder path for declarative template creation.
+ * @param {string} rawFolder Candidate folder string.
+ * @returns {string}
+ */
+function sanitizeSafeRelativeFolder(rawFolder) {
+    const trimmed = String(rawFolder ?? "")
+        .trim()
+        .replaceAll("\\", "/")
+        .replace(/^\/+|\/+$/g, "");
+    if (
+        trimmed.length === 0 ||
+        Array.from(trimmed).length > MAX_DECLARATIVE_FOLDER_SCALARS ||
+        stripDeclarativeControls(trimmed, true) !== trimmed
+    ) {
+        return "";
+    }
+    const cleanSegments = [];
+    for (const rawSegment of trimmed.split("/")) {
+        const segment = rawSegment.trim();
+        const dotIndex = segment.indexOf(".");
+        const baseName = (dotIndex === -1 ? segment : segment.slice(0, dotIndex))
+            .trimEnd()
+            .toUpperCase();
+        if (
+            segment.length === 0 ||
+            segment === "." ||
+            segment === ".." ||
+            segment.startsWith(".") ||
+            segment.endsWith(".") ||
+            WINDOWS_RESERVED_FOLDER_NAMES.has(baseName) ||
+            /[<>:"/\\|?*]/.test(segment)
+        ) {
+            return "";
+        }
+        cleanSegments.push(segment);
+    }
+    return cleanSegments.join("/");
+}
+
+/**
+ * Computes UTF-8 byte length of `text` without allocations.
+ * @param {string} text Candidate string.
+ * @returns {number}
+ */
+function computeDeclarativeUtf8Bytes(text) {
+    let bytes = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        const codePoint = text.codePointAt(index);
+        if (codePoint === undefined) {
+            break;
+        }
+        if (codePoint <= 0x7f) {
+            bytes += 1;
+        } else if (codePoint <= 0x7ff) {
+            bytes += 2;
+        } else if (codePoint <= 0xffff) {
+            bytes += 3;
+        } else {
+            bytes += 4;
+            index += 1;
+        }
+    }
+    return bytes;
+}
+
+/**
+ * Returns true when `text` consists of `1..=maxLength` ASCII digits.
+ * @param {string} text Candidate digit string.
+ * @param {number} maxLength Maximum allowed digit count.
+ * @returns {boolean}
+ */
+function isAsciiDigits(text, maxLength) {
+    if (text.length === 0 || text.length > maxLength) {
+        return false;
+    }
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code < 0x30 || code > 0x39) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Strips disallowed Layer-1 control, BOM, and BiDi override characters from declarative template output.
+ * @param {string} text Candidate string.
+ * @param {boolean} singleLine When true, strips `\t` and `\n` as well.
+ * @returns {string}
+ */
+function stripDeclarativeControls(text, singleLine) {
+    let output = "";
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        const isAllowedWhitespace = !singleLine && (code === 0x09 || code === 0x0a);
+        const isBidi =
+            code === 0x061c ||
+            code === 0x200e ||
+            code === 0x200f ||
+            (code >= 0x202a && code <= 0x202e) ||
+            (code >= 0x2066 && code <= 0x2069);
+        if (
+            (!isAllowedWhitespace && code < 0x20) ||
+            code === 0x7f ||
+            (code >= 0x80 && code <= 0x9f) ||
+            code === 0xfeff ||
+            isBidi
+        ) {
+            continue;
+        }
+        output += text[index];
+    }
+    return output;
 }
 
 function replaceOrAppendEntityField(rawFields, fieldName, tokenKind, rawValue) {

@@ -114,7 +114,7 @@ export function buildMoveFileForm(documentObject, elementId) {
  * Builds the structured Display/Edit `.nom` entity pane (header, validation banner, block stack, add bar).
  * @param {Document} documentObject DOM document factory.
  * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
- * @returns {{ addBlockBar: HTMLDivElement, addBlockButtons: HTMLDivElement, displayBlocks: HTMLDivElement, displayHeaderMetaSlot: HTMLDivElement, displayPane: HTMLDivElement, displayTitleSlot: HTMLDivElement, displayValidationBanner: HTMLDivElement }}
+ * @returns {{ addBlockBar: HTMLDivElement, addBlockButtons: HTMLDivElement, displayBlocks: HTMLDivElement, displayHeaderMetaSlot: HTMLDivElement, displayPane: HTMLDivElement, displayTitleSlot: HTMLDivElement, displayValidationBanner: HTMLDivElement, emptyDocApplyTemplateButton: HTMLButtonElement }}
  */
 export function buildViewportDisplayPane(documentObject, elementId) {
     const displayPane = documentObject.createElement("div");
@@ -155,6 +155,15 @@ export function buildViewportDisplayPane(documentObject, elementId) {
     const addBlockButtons = documentObject.createElement("div");
     addBlockButtons.className = "inline-group add-block-buttons";
     addBlockBar.appendChild(addBlockButtons);
+    const emptyDocApplyTemplateButton = buildTextButton(
+        documentObject,
+        "Apply template...",
+        "btn btn-subtle btn-xs add-block-template-btn",
+        "button",
+        elementId("empty-doc-apply-template-button")
+    );
+    emptyDocApplyTemplateButton.hidden = true;
+    addBlockBar.appendChild(emptyDocApplyTemplateButton);
     displayPane.appendChild(addBlockBar);
 
     return {
@@ -165,6 +174,7 @@ export function buildViewportDisplayPane(documentObject, elementId) {
         displayPane,
         displayTitleSlot,
         displayValidationBanner,
+        emptyDocApplyTemplateButton,
     };
 }
 

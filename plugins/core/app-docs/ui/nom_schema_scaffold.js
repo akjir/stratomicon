@@ -2,17 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure `ActiveSchema` introspection, Base62 ID allocation, rule-driven `.nom` scaffolding,
- * and `STRAT-DOC-008` client-side template instantiation helpers.
+ * Pure `ActiveSchema` introspection, Base62 ID allocation, and rule-driven `.nom` scaffolding helpers.
  */
 
 import {
-    cloneNomAst,
     collectUsedBlockIds,
     getDirectFieldString,
-    getEntityTags,
-    isValidDirectiveName,
-    setDirectField,
 } from "./nom_ast_queries.js";
 
 const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -284,63 +279,6 @@ export function findSubBlockRulesForParent(schema, parentRule) {
         }
     }
     return Array.from(chosen.values(), (entry) => entry.rule);
-}
-
-/**
- * Builds a `CreateEntityRequest` by instantiating `templateDetail` purely on the client side
- * (`STRAT-DOC-008`), allocating fresh Base62 IDs for every Top-Level Block and setting `template`.
- * @param {EntityDetail} templateDetail Loaded `.nom` template entity detail.
- * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.
- * @param {string} newTitle Filename-stem title for the new entity.
- * @param {string | null} [relativePath] Optional explicit relative vault `.nom` path.
- * @returns {CreateEntityRequest}
- */
-export function instantiateTemplateRequest(templateDetail, schema, newTitle, relativePath = null) {
-    const templateEntity = templateDetail.file.entity;
-    const rawTargetDirective = getDirectFieldString(templateEntity.fields, "target_entity", "document");
-    const targetDirective = isValidDirectiveName(rawTargetDirective) ? rawTargetDirective : "document";
-    const targetRule = findEntityRule(schema, targetDirective);
-    const fields = scaffoldFieldsFromRules(targetRule?.fields ?? []);
-
-    const supportsTemplateProvenance =
-        targetDirective === "document" ||
-        (targetRule?.fields ?? []).some(
-            (fieldRule) =>
-                fieldRule?.name === "template" &&
-                fieldRule.fixedArgs?.[0]?.primitiveType === "entity_id"
-        );
-    if (supportsTemplateProvenance) {
-        setDirectField(fields, "template", [{ kind: "bare", value: templateEntity.id }]);
-    }
-
-    const templateTags = getEntityTags(templateEntity.fields);
-    if (templateTags.length > 0) {
-        setDirectField(
-            fields,
-            "tags",
-            templateTags.map((tag) => ({ kind: "quoted", value: tag }))
-        );
-    }
-
-    const allocatedIds = new Set();
-    /** @type {Array<NomBlock>} */
-    const blocks = [];
-    for (const sourceBlock of templateEntity.blocks ?? []) {
-        const cloned = cloneNomAst(sourceBlock);
-        const freshId = allocateBase62BlockId(null, allocatedIds);
-        allocatedIds.add(freshId);
-        cloned.id = freshId;
-        cloned.modified = null;
-        blocks.push(cloned);
-    }
-
-    return {
-        blocks,
-        directive: targetDirective,
-        fields,
-        relativePath,
-        title: newTitle,
-    };
 }
 
 /**

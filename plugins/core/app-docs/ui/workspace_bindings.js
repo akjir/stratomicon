@@ -135,6 +135,28 @@ export function bindFilesPaneListeners(controllers, pane, disposers) {
         disposers
     );
     addListener(
+        filesElements.createTemplateSelect,
+        "change",
+        () => controllers.explorer.syncCreateDrawerTemplateDefaults?.(paneId),
+        disposers
+    );
+    addListener(
+        filesElements.createTitleInput,
+        "input",
+        () => {
+            delete filesElements.createTitleInput.dataset.autoFilledByTemplate;
+        },
+        disposers
+    );
+    addListener(
+        filesElements.createPathInput,
+        "input",
+        () => {
+            delete filesElements.createPathInput.dataset.autoFilledByTemplate;
+        },
+        disposers
+    );
+    addListener(
         filesElements.createDocForm,
         "submit",
         (event) => void controllers.explorer.handleCreateEntitySubmit(event, paneId),
@@ -578,6 +600,12 @@ function bindViewportHeaderListeners(controllers, pane) {
     const viewport = pane.viewport;
     const paneId = pane.paneId;
 
+    addListener(
+        viewport.emptyDocApplyTemplateButton,
+        "click",
+        () => void controllers.explorer.openApplyTemplateDialog?.(paneId),
+        pane.disposers
+    );
     addListener(
         viewport.emptyWindowNoteButton,
         "click",
