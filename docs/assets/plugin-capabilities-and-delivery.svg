@@ -227,10 +227,10 @@
     <text x="12" y="154" class="mono">setDrawerOpen / activateDrawerView</text>
     <text x="12" y="169" class="label-muted">left/right/bottom (&lt;= 12 tabs/side);</text>
     <text x="12" y="183" class="label-muted">docked &gt;= 520px, overlay &lt; 520px</text>
-    <text x="12" y="202" class="label-md">Lifecycle, Geometry &amp; Drops:</text>
+    <text x="12" y="202" class="label-md">Lifecycle, Geometry &amp; Transfer:</text>
     <text x="12" y="217" class="mono">getMetrics() / focus() / close()</text>
-    <text x="12" y="232" class="mono">onBeforeClose / onCaptureCloseState</text>
-    <text x="12" y="245" class="mono">onExternalFileDrop(handler)</text>
+    <text x="12" y="232" class="mono">onBeforeClose / Capture / FileDrop</text>
+    <text x="12" y="245" class="mono">startDrag / registerDropTarget</text>
   </g>
 
   <!-- Domain 3: Built-In UI Kit -->

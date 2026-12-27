@@ -44,13 +44,24 @@
     z-index: -1;
 }
 
+.tile-window.is-transfer-keepalive-hidden {
+    opacity: 0;
+    pointer-events: none;
+    z-index: -1;
+}
+
 .tile-window.is-dragging-source {
     opacity: 0.45;
 }
 
-.tile-window.is-external-drag-over {
+.tile-window.is-external-drag-over,
+.tile-window.is-transfer-drop-valid {
     border-color: var(--accent);
     box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.tile-window.is-transfer-drop-rejected {
+    border-color: var(--border);
 }
 
 /* Decision 6B: Ultra-Minimal Hyprland Border-Only Hover-Reveal Header */

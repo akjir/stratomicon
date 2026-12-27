@@ -570,12 +570,13 @@ export function subscribeTransportStreams(hostDeps, transport) {
 /**
  * Subscribes shell drag cleanup, popover dismissal, session persistence, and `window:focused`
  * emissions to `workspaceStore` mutations.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, getDragController: () => any, getExternalFileDrop: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, getDataTransfer?: () => any, getDragController: () => any, getExternalFileDrop: () => any, getSessionStateController: () => any, getTilingStage: () => any, isModalOpen: () => boolean, overlayController: any, pruneClosedWindowActiveEntities?: () => void, pruneClosingWindowIds: () => void, reconcileShellView: () => void, syncActiveEntityForFocusedWindow?: (windowId: string | null) => void, syncPresetCommands?: () => void, workspaceStore: any }} context Workspace store subscription context.
  * @returns {() => void}
  */
 export function subscribeWorkspaceStore(context) {
     const {
         emit,
+        getDataTransfer,
         getDragController,
         getExternalFileDrop,
         getSessionStateController,
@@ -598,6 +599,7 @@ export function subscribeWorkspaceStore(context) {
             getDragController()?.cancel();
             getExternalFileDrop()?.clearHighlight();
         }
+        getDataTransfer?.()?.handleWorkspaceStoreChange?.(reason);
         if (POPOVER_CLOSE_REASONS.has(reason)) {
             overlayController.closePopover();
         }

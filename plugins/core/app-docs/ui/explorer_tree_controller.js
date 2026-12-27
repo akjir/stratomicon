@@ -923,6 +923,7 @@ function renderFileTreeForPane(runtime, controllers, pane) {
                 pane.fileDragController?.beginDrag(event, {
                     displayName: fileDescriptor.displayName,
                     dragKind: "file",
+                    entityId: fileDescriptor.entityId ?? null,
                     itemElement,
                     onDropToFolder: (sourceRelativePath, targetFolderPath) => {
                         void moveFileToFolder(

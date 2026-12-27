@@ -10,7 +10,7 @@
 import { createBlockDragController } from "./block_drag.js";
 import { resolveContextMenuItems } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
-import { createFileTreeDragController } from "./file_tree_drag.js";
+import { createFileTreeDragController, createFileTreeDropTarget } from "./file_tree_drag.js";
 import { buildHistoryDrawerDom, refreshHistoryDrawer } from "./history_drawer_view.js";
 import { displayOpenedInvalidNom, displayOpenedVaultFile } from "./pane_loader.js";
 import { openOrRenderCachedSearch } from "./search_inspector_controller.js";
@@ -484,6 +484,51 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                         )
                     );
                 }
+                if (typeof windowShell.registerDropTarget === "function") {
+                    pane.disposers.push(
+                        windowShell.registerDropTarget(
+                            createFileTreeDropTarget({
+                                getScrollContainer: () => pane.drawers.files?.treeScroll ?? null,
+                                getTreeContainer: () => pane.drawers.files?.documentList ?? null,
+                                getViewportContainer: () => pane.container ?? null,
+                                onCopyFileToFolder: (sourceRelativePath, targetFolderPath) =>
+                                    controllers.explorer.copyFileToFolder?.(
+                                        sourceRelativePath,
+                                        targetFolderPath
+                                    ) ?? false,
+                                onMoveFileToFolder: (sourceRelativePath, targetFolderPath) =>
+                                    controllers.explorer.moveFileToFolder(
+                                        sourceRelativePath,
+                                        targetFolderPath
+                                    ),
+                                onMoveFolderToFolder: (sourceFolderPath, targetFolderPath) =>
+                                    controllers.explorer.moveFolderToFolder?.(
+                                        sourceFolderPath,
+                                        targetFolderPath
+                                    ) ?? false,
+                                onOpenDroppedFile: ({ entityId, relativePath }) => {
+                                    const resolvedEntityId =
+                                        entityId ??
+                                        runtime.state.allEntities.find(
+                                            (summary) => summary.relativePath === relativePath
+                                        )?.id ??
+                                        null;
+                                    if (resolvedEntityId !== null) {
+                                        return controllers.navigation.openEntityById(
+                                            resolvedEntityId,
+                                            null,
+                                            { paneId: windowId }
+                                        );
+                                    }
+                                    return controllers.navigation.openVaultFileByPath(
+                                        relativePath,
+                                        { paneId: windowId }
+                                    );
+                                },
+                            })
+                        )
+                    );
+                }
 
                 const shouldOpenDefault = state.pendingDefaultOpen;
                 state.pendingDefaultOpen = false;
@@ -809,6 +854,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
                     globalObject: runtime.globalObject,
                     scrollContainer: pane.drawers.files.treeScroll,
                     treeContainer: pane.drawers.files.documentList,
+                    windowShell,
                 });
                 bindFilesPaneListeners(controllers, pane, drawerDisposers);
                 populateEntityCreateSelect(

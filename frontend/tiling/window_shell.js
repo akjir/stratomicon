@@ -10,6 +10,11 @@
  * `WindowShellApi`, and enforces deterministic disposal.
  */
 
+import {
+    MAX_DROP_TARGETS_PER_WINDOW,
+    createRejectedTransferResult,
+    normalizeTransferTypes,
+} from "../shared/data_transfer.js";
 import { hasHiddenOrInertAncestor } from "../shared/dom.js";
 import { WINDOW_COMPACT_THRESHOLD_PX, WINDOW_WIDE_THRESHOLD_PX, sanitizeLabel } from "./types.js";
 import { createWindowDrawers } from "./window_shell_drawers.js";
@@ -19,7 +24,7 @@ const MAX_MOUNT_ERROR_LENGTH = 280;
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
  * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
@@ -31,11 +36,14 @@ export function createWindowShell(options) {
     const beforeCloseGuards = new Set();
     /** @type {(() => unknown) | null} */
     let captureCloseStateHandler = null;
+    /** @type {Set<RegisteredWindowDropTarget>} */
+    const dropTargets = new Set();
     /** @type {Set<(event: ExternalFileDropEvent) => void>} */
     const externalFileDropHandlers = new Set();
 
     let currentWidthPx = 800;
     let currentHeightPx = 600;
+    let dragSourceKeepAlive = false;
     let headerMode = "pinned";
     let isDisposed = false;
     let isMountingPlugin = false;
@@ -47,6 +55,8 @@ export function createWindowShell(options) {
     let lastSizeClass = "wide";
     let lastFocused = false;
     let lastHidden = false;
+    /** @type {"valid" | "rejected" | null} */
+    let transferDropState = null;
     /** @type {HTMLElement | null} */
     let lastFocusedDescendant = null;
     /** @type {(() => unknown) | null} */
@@ -189,6 +199,27 @@ export function createWindowShell(options) {
         { signal: abortController.signal }
     );
 
+    const collectAcceptedDropTypes = () => {
+        /** @type {Array<string>} */
+        const aggregated = [];
+        for (const target of dropTargets) {
+            for (const transferType of target.accepts) {
+                if (!aggregated.includes(transferType)) {
+                    aggregated.push(transferType);
+                }
+            }
+        }
+        return Object.freeze(aggregated);
+    };
+
+    const syncHiddenPresentation = () => {
+        const keepAliveWhileHidden = lastHidden && dragSourceKeepAlive;
+        root.classList.toggle("is-hidden-tile", lastHidden && !keepAliveWhileHidden);
+        root.classList.toggle("is-transfer-keepalive-hidden", keepAliveWhileHidden);
+        root.setAttribute("aria-hidden", lastHidden ? "true" : "false");
+        root.inert = lastHidden && !keepAliveWhileHidden;
+    };
+
     /** @type {WindowShellApi} */
     const windowShellApi = Object.freeze({
         activateDrawerView(side, viewId) {
@@ -246,6 +277,41 @@ export function createWindowShell(options) {
         registerDrawerView(side, spec) {
             return drawersController.registerDrawerView(side, spec);
         },
+        registerDropTarget(spec) {
+            if (
+                isDisposed ||
+                spec === null ||
+                typeof spec !== "object" ||
+                typeof spec.onDragOver !== "function" ||
+                typeof spec.onDrop !== "function" ||
+                dropTargets.size >= MAX_DROP_TARGETS_PER_WINDOW
+            ) {
+                return () => {};
+            }
+            const accepts = normalizeTransferTypes(spec.accepts);
+            if (accepts.length === 0) {
+                return () => {};
+            }
+            /** @type {RegisteredWindowDropTarget} */
+            const entry = {
+                accepts,
+                onDragLeave: typeof spec.onDragLeave === "function" ? spec.onDragLeave : null,
+                onDragOver: spec.onDragOver,
+                onDrop: spec.onDrop,
+            };
+            dropTargets.add(entry);
+            callbacks?.onDropTargetsChanged?.(windowId, collectAcceptedDropTypes());
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                if (dropTargets.delete(entry) && !isDisposed) {
+                    callbacks?.onDropTargetsChanged?.(windowId, collectAcceptedDropTypes());
+                }
+            };
+        },
         setDirty(dirty) {
             headerController.setDirty(dirty);
         },
@@ -266,6 +332,12 @@ export function createWindowShell(options) {
         },
         setTitle(nextTitle) {
             headerController.setTitle(nextTitle);
+        },
+        startDrag(pointerEvent, spec) {
+            if (isDisposed || typeof callbacks?.onStartTransferDrag !== "function") {
+                return Promise.resolve(createRejectedTransferResult({ cancelled: true }));
+            }
+            return callbacks.onStartTransferDrag(windowId, pointerEvent, spec);
         },
     });
 
@@ -423,7 +495,16 @@ export function createWindowShell(options) {
             blurActiveElementIfInsideRoot();
             beforeCloseGuards.clear();
             captureCloseStateHandler = null;
+            dropTargets.clear();
             externalFileDropHandlers.clear();
+            dragSourceKeepAlive = false;
+            transferDropState = null;
+            root.classList.remove(
+                "is-transfer-drop-valid",
+                "is-transfer-drop-rejected",
+                "is-transfer-keepalive-hidden"
+            );
+            callbacks?.onDropTargetsChanged?.(windowId, Object.freeze([]));
             abortController.abort();
             drawersController.dispose();
             /** @type {unknown} */
@@ -458,10 +539,31 @@ export function createWindowShell(options) {
             root.remove();
         },
         focusTile,
+        getAcceptedDropTypes: collectAcceptedDropTypes,
+        getBodyClientRect: () =>
+            typeof body.getBoundingClientRect === "function"
+                ? body.getBoundingClientRect()
+                : typeof root.getBoundingClientRect === "function"
+                  ? root.getBoundingClientRect()
+                  : null,
         getDrawerAvailability: () => drawersController.getDrawerAvailability(),
         getDrawerState: () => drawersController.getDrawerState(),
+        getDropTargets: () => [...dropTargets],
         mountPlugin: mountPluginContent,
         root,
+        setDragSourceKeepAlive(active) {
+            const nextKeepAlive = Boolean(active);
+            if (nextKeepAlive === dragSourceKeepAlive) {
+                return;
+            }
+            dragSourceKeepAlive = nextKeepAlive;
+            if (!isDisposed) {
+                syncHiddenPresentation();
+                if (lastHidden && !dragSourceKeepAlive) {
+                    blurActiveElementIfInsideRoot();
+                }
+            }
+        },
         setDrawerHeightLive: (nextHeightPx) => drawersController.setDrawerHeightLive(nextHeightPx),
         setDrawerWidthLive: (side, nextWidthPx) =>
             drawersController.setDrawerWidthLive(side, nextWidthPx),
@@ -469,7 +571,7 @@ export function createWindowShell(options) {
             drawersController.setExternalDrawerMirror(mirrorConfig),
         setFocused(focused) {
             const nextFocused = Boolean(focused);
-            if (!nextFocused) {
+            if (!nextFocused && !dragSourceKeepAlive) {
                 blurActiveElementIfInsideRoot();
             }
             if (nextFocused !== lastFocused) {
@@ -479,15 +581,23 @@ export function createWindowShell(options) {
         },
         setHidden(hidden) {
             const nextHidden = Boolean(hidden);
-            if (nextHidden) {
+            if (nextHidden && !dragSourceKeepAlive) {
                 blurActiveElementIfInsideRoot();
             }
             if (nextHidden !== lastHidden) {
                 lastHidden = nextHidden;
-                root.classList.toggle("is-hidden-tile", nextHidden);
-                root.setAttribute("aria-hidden", nextHidden ? "true" : "false");
-                root.inert = nextHidden;
+                syncHiddenPresentation();
             }
+        },
+        setTransferDropState(nextState) {
+            const normalized =
+                nextState === "valid" || nextState === "rejected" ? nextState : null;
+            if (normalized === transferDropState) {
+                return;
+            }
+            transferDropState = normalized;
+            root.classList.toggle("is-transfer-drop-valid", normalized === "valid");
+            root.classList.toggle("is-transfer-drop-rejected", normalized === "rejected");
         },
         syncRecord(nextRecord) {
             headerController.syncRecordMeta(nextRecord);

@@ -18,6 +18,7 @@ const CLICK_SUPPRESSION_WINDOW_MS = 250;
 const DRAG_ACTIVATION_THRESHOLD_PX = 6;
 const GHOST_OFFSET_X_PX = 14;
 const GHOST_OFFSET_Y_PX = 12;
+export const VAULT_FILES_TRANSFER_TYPE = "stratomicon/vault-files";
 
 /**
  * @typedef {{
@@ -62,6 +63,7 @@ const GHOST_OFFSET_Y_PX = 12;
  *     dragOptions: {
  *       displayName: string,
  *       dragKind?: "file" | "folder",
+ *       entityId?: string | null,
  *       itemElement: HTMLElement,
  *       onDropToFolder: (sourceRelativePath: string, targetFolderPath: string) => void,
  *       relativePath: string,
@@ -75,13 +77,16 @@ const GHOST_OFFSET_Y_PX = 12;
  */
 
 /**
- * Creates a leak-free pointer drag controller for moving files onto folders or vault root in the sidepanel tree.
+ * Creates a leak-free pointer drag controller for moving or copying files and folders within or
+ * across Tile Windows via `windowShell.startDrag`, falling back to standalone local dragging when
+ * mounted without a `windowShell` handle.
  * @param {{
  *   documentObject: Document,
  *   globalObject?: StratomiconGlobalObject,
  *   scrollContainer?: HTMLElement | null,
  *   treeContainer?: HTMLElement | null,
- * }} options Controller DOM bindings.
+ *   windowShell?: Readonly<WindowShellApi> | null,
+ * }} options Controller DOM and shell bindings.
  * @returns {FileTreeDragController}
  */
 export function createFileTreeDragController(options) {
@@ -89,10 +94,26 @@ export function createFileTreeDragController(options) {
     const globalObject = options.globalObject ?? globalThis;
     const scrollContainer = options.scrollContainer ?? null;
     const treeContainer = options.treeContainer ?? null;
+    const windowShell = options.windowShell ?? null;
 
     /** @type {FileDragSession | null} */
     let activeSession = null;
+    /** @type {{ activated: boolean, detachMove: (() => void) | null, itemElement: HTMLElement | null } | null} */
+    let activeShellDrag = null;
     let suppressClickUntil = 0;
+
+    const clearActiveShellDrag = (expectedToken = null) => {
+        if (activeShellDrag === null) {
+            return;
+        }
+        if (expectedToken !== null && activeShellDrag !== expectedToken) {
+            return;
+        }
+        activeShellDrag.detachMove?.();
+        activeShellDrag.detachMove = null;
+        activeShellDrag.itemElement?.classList?.remove("tree-file-dragging");
+        activeShellDrag = null;
+    };
 
     const detachSessionListeners = () => {
         documentObject.removeEventListener("pointermove", handlePointerMove);
@@ -132,6 +153,7 @@ export function createFileTreeDragController(options) {
 
     const cancel = () => {
         detachSessionListeners();
+        clearActiveShellDrag();
         if (activeSession === null) {
             return;
         }
@@ -299,6 +321,91 @@ export function createFileTreeDragController(options) {
                 return;
             }
 
+            if (windowShell !== null && typeof windowShell.startDrag === "function") {
+                clearActiveShellDrag();
+                const dragKind = dragOptions.dragKind === "folder" ? "folder" : "file";
+                const displayName = dragOptions.displayName || dragOptions.relativePath;
+                const entry = {
+                    displayName,
+                    entityId:
+                        typeof dragOptions.entityId === "string" && dragOptions.entityId.length > 0
+                            ? dragOptions.entityId
+                            : null,
+                    kind: dragKind,
+                    relativePath: dragOptions.relativePath,
+                };
+                const dragPointerId = Number.isFinite(event?.pointerId) ? event.pointerId : null;
+                const shellDragToken = {
+                    activated: false,
+                    detachMove: /** @type {(() => void) | null} */ (null),
+                    itemElement: dragOptions.itemElement ?? null,
+                };
+                const handleThresholdMove = (moveEvent) => {
+                    if (activeShellDrag !== shellDragToken || shellDragToken.activated) {
+                        return;
+                    }
+                    if (
+                        dragPointerId !== null &&
+                        Number.isFinite(moveEvent?.pointerId) &&
+                        moveEvent.pointerId !== dragPointerId
+                    ) {
+                        return;
+                    }
+                    const nextX = Number.isFinite(moveEvent?.clientX) ? moveEvent.clientX : null;
+                    const nextY = Number.isFinite(moveEvent?.clientY) ? moveEvent.clientY : null;
+                    if (
+                        nextX !== null &&
+                        nextY !== null &&
+                        Math.hypot(nextX - startPointerX, nextY - startPointerY) >=
+                            DRAG_ACTIVATION_THRESHOLD_PX
+                    ) {
+                        shellDragToken.activated = true;
+                        shellDragToken.itemElement?.classList?.add("tree-file-dragging");
+                        shellDragToken.detachMove?.();
+                        shellDragToken.detachMove = null;
+                    }
+                };
+                documentObject.addEventListener("pointermove", handleThresholdMove, {
+                    passive: true,
+                });
+                shellDragToken.detachMove = () => {
+                    documentObject.removeEventListener("pointermove", handleThresholdMove);
+                };
+                activeShellDrag = shellDragToken;
+                void windowShell
+                    .startDrag(event, {
+                        allowedEffects: dragKind === "folder" ? ["move"] : ["move", "copy"],
+                        hints: { kinds: [dragKind] },
+                        itemCount: 1,
+                        payload: { entries: [entry] },
+                        preview: {
+                            count: 1,
+                            icon: dragKind === "folder" ? "folder" : "file",
+                            label: displayName,
+                        },
+                        samePluginMeta: {
+                            entries: [
+                                {
+                                    kind: dragKind,
+                                    parentFolder: parentFolderPath(dragOptions.relativePath),
+                                    relativePath: dragOptions.relativePath,
+                                },
+                            ],
+                        },
+                        types: [VAULT_FILES_TRANSFER_TYPE],
+                    })
+                    .then((result) => {
+                        clearActiveShellDrag(shellDragToken);
+                        if (result && (result.accepted || !result.cancelled)) {
+                            armClickSuppression();
+                        }
+                    })
+                    .catch(() => {
+                        clearActiveShellDrag(shellDragToken);
+                    });
+                return;
+            }
+
             const pointerId = Number.isFinite(event?.pointerId) ? event.pointerId : null;
             const captureTarget = /** @type {HTMLElement | null} */ (
                 event?.currentTarget ?? event?.target ?? null
@@ -342,7 +449,10 @@ export function createFileTreeDragController(options) {
             documentObject.removeEventListener("click", handleSuppressedClick, true);
         },
         isDragging() {
-            return activeSession !== null && activeSession.active;
+            return (
+                (activeSession !== null && activeSession.active) ||
+                (activeShellDrag !== null && activeShellDrag.activated)
+            );
         },
         shouldSuppressClick() {
             if (suppressClickUntil === 0) {
@@ -360,15 +470,296 @@ export function createFileTreeDragController(options) {
 }
 
 /**
+ * Builds a `windowShell.registerDropTarget` handler for one `app-docs` window supporting:
+ * - Moving or `Ctrl`-copying files and folders onto any folder or vault root in the Left Files drawer.
+ * - Opening a dragged file directly when dropped onto a sibling window's central viewport.
+ * @param {{
+ *   getScrollContainer: () => HTMLElement | null,
+ *   getTreeContainer: () => HTMLElement | null,
+ *   getViewportContainer: () => HTMLElement | null,
+ *   onCopyFileToFolder: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean> | boolean,
+ *   onMoveFileToFolder: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean> | boolean,
+ *   onMoveFolderToFolder: (sourceFolderPath: string, targetFolderPath: string) => Promise<boolean> | boolean,
+ *   onOpenDroppedFile: (entry: { entityId: string | null, relativePath: string }) => Promise<void> | void,
+ * }} options Drop target bindings.
+ * @returns {WindowDropTargetSpec}
+ */
+export function createFileTreeDropTarget(options) {
+    const {
+        getScrollContainer,
+        getTreeContainer,
+        getViewportContainer,
+        onCopyFileToFolder,
+        onMoveFileToFolder,
+        onMoveFolderToFolder,
+        onOpenDroppedFile,
+    } = options;
+
+    /** @type {number | null} */
+    let cachedSessionId = null;
+    /** @type {Array<FolderDropRectMetric>} */
+    let cachedFolderMetrics = [];
+    /** @type {Map<string, Element>} */
+    let cachedFolderRowsByPath = new Map();
+    /** @type {{ bottom: number, left: number, right: number, top: number } | null} */
+    let cachedRootBounds = null;
+    /** @type {{ bottom: number, left: number, right: number, top: number } | null} */
+    let cachedScrollBounds = null;
+    let cachedStartScrollTop = 0;
+    /** @type {Element | null} */
+    let highlightedFolderRow = null;
+    /** @type {HTMLElement | null} */
+    let highlightedRootTree = null;
+
+    const clearHighlights = () => {
+        if (highlightedFolderRow !== null) {
+            highlightedFolderRow.classList.remove("tree-folder-drop-target");
+            highlightedFolderRow = null;
+        }
+        if (highlightedRootTree !== null) {
+            highlightedRootTree.classList.remove("file-tree-drop-root");
+            highlightedRootTree = null;
+        }
+    };
+
+    const resetCache = () => {
+        cachedSessionId = null;
+        cachedFolderMetrics = [];
+        cachedFolderRowsByPath = new Map();
+        cachedRootBounds = null;
+        cachedScrollBounds = null;
+        cachedStartScrollTop = 0;
+    };
+
+    const ensureTreeMetrics = (sessionId, scrollContainer, treeContainer) => {
+        if (cachedSessionId === sessionId && cachedRootBounds !== null) {
+            return;
+        }
+        cachedSessionId = sessionId;
+        cachedScrollBounds = readBoundingRect(scrollContainer);
+        cachedRootBounds =
+            scrollContainer !== null ? cachedScrollBounds : readBoundingRect(treeContainer);
+        cachedStartScrollTop = readScrollTop(scrollContainer);
+        cachedFolderMetrics = collectFolderMetrics(treeContainer);
+        cachedFolderRowsByPath = collectFolderRowsByPath(treeContainer);
+    };
+
+    const resolveOfferEntryMeta = (offer) => {
+        const metaEntries = Array.isArray(offer?.samePluginMeta?.entries)
+            ? offer.samePluginMeta.entries
+            : null;
+        const firstMeta = metaEntries?.[0] ?? null;
+        if (firstMeta && typeof firstMeta === "object" && typeof firstMeta.relativePath === "string") {
+            return {
+                dragKind: firstMeta.kind === "folder" ? "folder" : "file",
+                sourceRelativePath: firstMeta.relativePath,
+            };
+        }
+        const hintKinds = Array.isArray(offer?.hints?.kinds) ? offer.hints.kinds : [];
+        return {
+            dragKind: hintKinds[0] === "folder" ? "folder" : "file",
+            sourceRelativePath: "__external_vault_entry__",
+        };
+    };
+
+    const isPointOverViewport = (pointerX, pointerY) => {
+        const viewportContainer = getViewportContainer();
+        if (viewportContainer === null || isElementHidden(viewportContainer)) {
+            return false;
+        }
+        const viewportRect = readBoundingRect(viewportContainer);
+        if (viewportRect === null) {
+            return false;
+        }
+        if (viewportRect.right === viewportRect.left && viewportRect.bottom === viewportRect.top) {
+            return true;
+        }
+        return isPointInsideRect(viewportRect, pointerX, pointerY);
+    };
+
+    const resolveTreeDestination = (sessionId, pointerX, pointerY, dragKind, sourceRelativePath, allowSameParent, allowAutoScroll) => {
+        const treeContainer = getTreeContainer();
+        const scrollContainer = getScrollContainer();
+        if (treeContainer === null || isElementHidden(treeContainer)) {
+            return null;
+        }
+        ensureTreeMetrics(sessionId, scrollContainer, treeContainer);
+        if (!isPointInsideRect(cachedRootBounds, pointerX, pointerY)) {
+            return null;
+        }
+        if (allowAutoScroll) {
+            applyEdgeAutoScroll(
+                scrollContainer,
+                pointerY,
+                AUTO_SCROLL_EDGE_PX,
+                AUTO_SCROLL_STEP_PX,
+                cachedScrollBounds
+            );
+        }
+        const scrollDelta = readScrollTop(scrollContainer) - cachedStartScrollTop;
+        const resolution = resolveFileDropTarget(
+            cachedFolderMetrics,
+            cachedRootBounds,
+            sourceRelativePath,
+            pointerX,
+            pointerY,
+            scrollDelta,
+            dragKind,
+            allowSameParent
+        );
+        return { resolution, treeContainer };
+    };
+
+    return {
+        accepts: [VAULT_FILES_TRANSFER_TYPE],
+        onDragLeave() {
+            clearHighlights();
+            resetCache();
+        },
+        onDragOver(offer) {
+            const { dragKind, sourceRelativePath } = resolveOfferEntryMeta(offer);
+            const effect =
+                offer.requestedEffect === "copy" &&
+                dragKind === "file" &&
+                offer.allowedEffects.includes("copy")
+                    ? "copy"
+                    : "move";
+            const allowSameParent = effect === "copy" && dragKind === "file";
+            const treeMatch = resolveTreeDestination(
+                offer.sessionId,
+                offer.clientX,
+                offer.clientY,
+                dragKind,
+                sourceRelativePath,
+                allowSameParent,
+                true
+            );
+            if (treeMatch !== null) {
+                clearHighlights();
+                if (!treeMatch.resolution.changed || treeMatch.resolution.targetFolderPath === null) {
+                    return { accepted: false };
+                }
+                if (treeMatch.resolution.targetKind === "folder") {
+                    const folderRow =
+                        cachedFolderRowsByPath.get(treeMatch.resolution.targetFolderPath) ?? null;
+                    if (folderRow !== null) {
+                        folderRow.classList.add("tree-folder-drop-target");
+                        highlightedFolderRow = folderRow;
+                    }
+                } else if (treeMatch.resolution.targetKind === "root") {
+                    treeMatch.treeContainer.classList.add("file-tree-drop-root");
+                    highlightedRootTree = treeMatch.treeContainer;
+                }
+                const targetName =
+                    treeMatch.resolution.targetFolderPath.length > 0
+                        ? treeMatch.resolution.targetFolderPath.split("/").pop() ||
+                          treeMatch.resolution.targetFolderPath
+                        : "Vault root";
+                const verb = effect === "copy" ? "Copy" : "Move";
+                return { accepted: true, effect, label: `${verb} to ${targetName}` };
+            }
+
+            clearHighlights();
+            if (
+                !offer.isSameWindow &&
+                dragKind === "file" &&
+                isPointOverViewport(offer.clientX, offer.clientY)
+            ) {
+                return {
+                    accepted: true,
+                    effect: offer.allowedEffects.includes("copy")
+                        ? "copy"
+                        : offer.allowedEffects[0],
+                    label: "Open in window",
+                };
+            }
+            return { accepted: false };
+        },
+        async onDrop(transfer) {
+            const payloadRecord =
+                transfer?.payload && typeof transfer.payload === "object"
+                    ? /** @type {{ entries?: unknown }} */ (transfer.payload)
+                    : null;
+            const rawEntries = Array.isArray(payloadRecord?.entries)
+                ? payloadRecord.entries
+                : [];
+            const firstEntry = rawEntries[0] ?? null;
+            const sourceRelativePath =
+                firstEntry && typeof firstEntry.relativePath === "string"
+                    ? firstEntry.relativePath.trim()
+                    : "";
+            const dragKind = firstEntry?.kind === "folder" ? "folder" : "file";
+            const entityId =
+                typeof firstEntry?.entityId === "string" && firstEntry.entityId.length > 0
+                    ? firstEntry.entityId
+                    : null;
+
+            const effect =
+                transfer.effect === "copy" &&
+                dragKind === "file" &&
+                transfer.allowedEffects.includes("copy")
+                    ? "copy"
+                    : "move";
+            const allowSameParent = effect === "copy" && dragKind === "file";
+            const treeMatch =
+                sourceRelativePath.length > 0
+                    ? resolveTreeDestination(
+                          transfer.sessionId,
+                          transfer.clientX,
+                          transfer.clientY,
+                          dragKind,
+                          sourceRelativePath,
+                          allowSameParent,
+                          false
+                      )
+                    : null;
+
+            clearHighlights();
+            resetCache();
+
+            if (sourceRelativePath.length === 0) {
+                return { accepted: false };
+            }
+            if (treeMatch !== null) {
+                if (!treeMatch.resolution.changed || treeMatch.resolution.targetFolderPath === null) {
+                    return { accepted: false };
+                }
+                const targetFolderPath = treeMatch.resolution.targetFolderPath;
+                const succeeded =
+                    dragKind === "folder"
+                        ? await onMoveFolderToFolder(sourceRelativePath, targetFolderPath)
+                        : effect === "copy"
+                          ? await onCopyFileToFolder(sourceRelativePath, targetFolderPath)
+                          : await onMoveFileToFolder(sourceRelativePath, targetFolderPath);
+                return succeeded ? { accepted: true, effect } : { accepted: false };
+            }
+
+            if (
+                !transfer.isSameWindow &&
+                dragKind === "file" &&
+                isPointOverViewport(transfer.clientX, transfer.clientY)
+            ) {
+                await onOpenDroppedFile({ entityId, relativePath: sourceRelativePath });
+                return { accepted: true, effect: transfer.effect };
+            }
+            return { accepted: false };
+        },
+    };
+}
+
+/**
  * Resolves the drop folder path for dragging `sourceRelativePath` to viewport coordinates `(pointerX, pointerY)`.
  * Picks the deepest nested folder containing the pointer, or vault root `""` when over root tree space.
- * Returns `changed: false` when the pointer is outside the tree or resolves to the file's current parent folder.
+ * Returns `changed: false` when the pointer is outside the tree or resolves to the file's current parent folder
+ * (unless `allowSameParent` is true for file copy operations).
  * @param {Array<FolderDropRectMetric>} folderMetrics Bounding rectangles of rendered folder groups.
  * @param {{ bottom: number, left: number, right: number, top: number } | null} rootBounds Bounding rect of the tree pane.
  * @param {string} sourceRelativePath Normalized relative path of the dragged file.
  * @param {number} pointerX Active pointer viewport X coordinate.
  * @param {number} pointerY Active pointer viewport Y coordinate.
  * @param {number} [folderScrollOffsetY] Optional scroll delta added to `pointerY` against cached folder rects.
+ * @param {"file" | "folder"} [dragKind] Dragged item kind.
+ * @param {boolean} [allowSameParent] Whether dropping onto the source's current parent folder is valid (copy mode).
  * @returns {{ changed: boolean, targetFolderPath: string | null, targetKind: "folder" | "root" | null }}
  */
 export function resolveFileDropTarget(
@@ -378,7 +769,8 @@ export function resolveFileDropTarget(
     pointerX,
     pointerY,
     folderScrollOffsetY = 0,
-    dragKind = "file"
+    dragKind = "file",
+    allowSameParent = false
 ) {
     if (
         typeof sourceRelativePath !== "string" ||
@@ -417,7 +809,7 @@ export function resolveFileDropTarget(
 
     const resolvedFolder = bestFolder !== null ? bestFolder.folderPath : "";
     const resolvedKind = bestFolder !== null ? "folder" : "root";
-    if (resolvedFolder === currentParent) {
+    if (!allowSameParent && resolvedFolder === currentParent) {
         return { changed: false, targetFolderPath: resolvedFolder, targetKind: null };
     }
     return {
@@ -475,6 +867,17 @@ function collectFolderRowsByPath(treeContainer) {
         }
     }
     return rowsByPath;
+}
+
+function isElementHidden(element) {
+    let current = /** @type {HTMLElement | null} */ (element);
+    while (current !== null && current !== undefined) {
+        if (current.hidden) {
+            return true;
+        }
+        current = /** @type {HTMLElement | null} */ (current.parentNode ?? null);
+    }
+    return false;
 }
 
 /**

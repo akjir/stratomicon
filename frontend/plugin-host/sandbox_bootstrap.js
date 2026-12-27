@@ -15,6 +15,7 @@ import {
     buildSandboxFrameCsp,
     computeSha256Base64,
 } from "./sandbox_crypto.js";
+import { createSandboxWindowTransferController } from "./sandbox_transfer.js";
 import { createSandboxComponents } from "./sandbox_ui_components.js";
 import { createSandboxDomAndTheme } from "./sandbox_ui_dom.js";
 import { createSandboxInteractions } from "./sandbox_ui_interactions.js";
@@ -41,6 +42,7 @@ export function buildSandboxBootstrapScriptSource() {
         createSandboxComponents.toString(),
         createSandboxOverlayService.toString(),
         createSandboxInteractions.toString(),
+        createSandboxWindowTransferController.toString(),
         createSandboxWindowController.toString(),
         createSandboxPluginContext.toString(),
         `(${runSandboxBootstrap.toString()})(window, document, undefined, {`,
@@ -50,6 +52,7 @@ export function buildSandboxBootstrapScriptSource() {
         "    createSandboxOverlayService,",
         "    createSandboxPluginContext,",
         "    createSandboxWindowController,",
+        "    createSandboxWindowTransferController,",
         `    shellIcons: ${serializedShellIcons},`,
         "});",
         "})();",
@@ -101,6 +104,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         createSandboxOverlayService,
         createSandboxPluginContext,
         createSandboxWindowController,
+        createSandboxWindowTransferController,
         shellIcons: Object.fromEntries(ICON_DEFINITIONS),
     };
 
@@ -193,7 +197,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeTokens: Object.freeze({}),
         activeVaultEpoch: 0,
         activeWidthPx: 640,
-        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, deliverExternalFileDrop: (payload: unknown) => void, handleDrawerCommand: (command: unknown) => void, onResize: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
+        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, deliverExternalFileDrop: (payload: unknown) => void, handleDrawerCommand: (command: unknown) => void, handleTransferComplete?: (payload: unknown) => void, handleTransferDrop?: (message: unknown) => void, handleTransferLeave?: () => void, handleTransferOver?: (message: unknown) => void, onResize: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
         activeWindowController: null,
         /** @type {string | null} */
         activeWindowId: null,
@@ -407,11 +411,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
 
     const buildWindowController = (rootElement, initialDrawerState) =>
         resolvedModules.createSandboxWindowController({
+            createWindowTransferController: resolvedModules.createSandboxWindowTransferController,
             documentObject,
             getDimensions: () => ({ height: runtime.activeHeightPx, width: runtime.activeWidthPx }),
             initialDrawerState,
             lifecycleSignal: lifecycleController.signal,
             mountedCleanups,
+            postBridgeMessage,
             reportPluginError,
             rootElement,
             sendRpcRequest,
@@ -724,6 +730,12 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 runtime.activeWindowController?.triggerHeaderAction(payload.id);
             }
         },
+        "window:transfer-complete": (payload) => {
+            runtime.activeWindowController?.handleTransferComplete?.(payload);
+        },
+        "window:transfer-leave": () => {
+            runtime.activeWindowController?.handleTransferLeave?.();
+        },
     };
 
     const handlePortMessage = (message) => {
@@ -759,6 +771,32 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             Promise.resolve()
                 .then(() => runtime.activeWindowController?.checkBeforeClose() ?? true)
                 .then((allowed) => reply(allowed !== false), () => reply(false));
+            return;
+        }
+        if (message.type === "host:transfer-over") {
+            if (typeof runtime.activeWindowController?.handleTransferOver === "function") {
+                runtime.activeWindowController.handleTransferOver(message);
+            } else {
+                postBridgeMessage({
+                    requestId: message.requestId,
+                    result: { accepted: false, effect: "none", label: null },
+                    sessionId: message.sessionId,
+                    type: "sandbox:transfer-over-result",
+                });
+            }
+            return;
+        }
+        if (message.type === "host:transfer-drop") {
+            if (typeof runtime.activeWindowController?.handleTransferDrop === "function") {
+                runtime.activeWindowController.handleTransferDrop(message);
+            } else {
+                postBridgeMessage({
+                    requestId: message.requestId,
+                    result: { accepted: false, effect: "none" },
+                    sessionId: message.sessionId,
+                    type: "sandbox:transfer-drop-result",
+                });
+            }
             return;
         }
         if (

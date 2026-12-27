@@ -451,6 +451,72 @@ export async function deleteVaultFileByPath(runtime, controllers, relativePath) 
 }
 
 /**
+ * Copies `sourceRelativePath` into `targetFolderPath` (`""` for vault root) via `PluginFilesApi.copyVaultFile`,
+ * allocating a collision-free suffix when an entry with the same name already exists in the destination folder.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} sourceRelativePath Normalized source vault-relative file path.
+ * @param {string} targetFolderPath Destination folder path (`""` for vault root).
+ * @returns {Promise<boolean>}
+ */
+export async function copyFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath) {
+    const { state, transport } = runtime;
+    const normalizedSource = normalizeVaultRelativePath(sourceRelativePath);
+    const normalizedFolder = normalizeVaultRelativePath(targetFolderPath);
+    if (normalizedSource.length === 0 || state.isCommittingRename) {
+        return false;
+    }
+    const targetRelativePath = allocateCopyVaultFilePathInFolder(
+        state,
+        normalizedSource,
+        normalizedFolder
+    );
+    if (targetRelativePath === null) {
+        return false;
+    }
+    const expectedGeneration = state.vaultGeneration;
+    state.isCommittingRename = true;
+    try {
+        const copied = await invokePluginCopyVaultFile(runtime, normalizedSource, targetRelativePath);
+        if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+            return false;
+        }
+        uncollapseAncestorFolders(state.collapsedFolders, copied.relativePath);
+        if (copied.isNom && copied.entityId && typeof transport.getEntity === "function") {
+            const detail = await transport.getEntity(copied.entityId);
+            if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+                commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, detail));
+            }
+        } else if (copied.isNom) {
+            commitCatalogDeltaUi(
+                runtime,
+                controllers,
+                applyInvalidNomCatalogDelta(state, copied.relativePath, copied.sizeBytes)
+            );
+        } else {
+            commitCatalogDeltaUi(
+                runtime,
+                controllers,
+                applyVaultFileChangedCatalogDelta(state, {
+                    changeKind: "created",
+                    relativePath: copied.relativePath,
+                    type: "vault_file_changed",
+                })
+            );
+        }
+        controllers.save.setNotice(`Copied file to ${copied.relativePath}.`, "success");
+        return true;
+    } catch (error) {
+        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
+        return false;
+    } finally {
+        state.isCommittingRename = false;
+    }
+}
+
+/**
  * Duplicates a `.nom` or non-`.nom` vault file alongside the original via `PluginFilesApi.copyVaultFile`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -1025,14 +1091,32 @@ function invokePluginRenameFolder(runtime, oldFolderPath, newFolderName) {
     return Promise.reject(new Error("Renaming vault folders is unavailable in this environment."));
 }
 
+function allocateCopyVaultFilePathInFolder(state, sourceRelativePath, targetFolderPath) {
+    const baseTarget = buildMovedVaultFilePath(sourceRelativePath, targetFolderPath);
+    if (baseTarget === null) {
+        return null;
+    }
+    const existingPaths = collectExistingVaultFilePathsLower(state);
+    if (!existingPaths.has(baseTarget.toLowerCase())) {
+        return baseTarget;
+    }
+    const { displayName, extensionSuffix } = splitFileNameStemExtension(
+        extractVaultFileName(sourceRelativePath)
+    );
+    for (let suffixIndex = 1; suffixIndex < 1000; suffixIndex += 1) {
+        const suffix = suffixIndex === 1 ? " Copy" : ` Copy ${suffixIndex}`;
+        const candidateName = `${displayName}${suffix}${extensionSuffix}`;
+        const candidatePath =
+            targetFolderPath.length > 0 ? `${targetFolderPath}/${candidateName}` : candidateName;
+        if (!existingPaths.has(candidatePath.toLowerCase())) {
+            return candidatePath;
+        }
+    }
+    return `${baseTarget}.copy`;
+}
+
 function allocateDuplicateVaultFilePath(state, sourceRelativePath) {
-    const existingPaths = new Set();
-    for (const file of state.vaultFiles ?? []) {
-        existingPaths.add(normalizeVaultRelativePath(file?.relativePath).toLowerCase());
-    }
-    for (const entity of state.allEntities ?? []) {
-        existingPaths.add(normalizeVaultRelativePath(entity?.relativePath).toLowerCase());
-    }
+    const existingPaths = collectExistingVaultFilePathsLower(state);
     const parent = parentFolderPath(sourceRelativePath);
     const { displayName, extensionSuffix } = splitFileNameStemExtension(
         extractVaultFileName(sourceRelativePath)
@@ -1046,6 +1130,17 @@ function allocateDuplicateVaultFilePath(state, sourceRelativePath) {
         }
     }
     return `${sourceRelativePath}.copy`;
+}
+
+function collectExistingVaultFilePathsLower(state) {
+    const existingPaths = new Set();
+    for (const file of state.vaultFiles ?? []) {
+        existingPaths.add(normalizeVaultRelativePath(file?.relativePath).toLowerCase());
+    }
+    for (const entity of state.allEntities ?? []) {
+        existingPaths.add(normalizeVaultRelativePath(entity?.relativePath).toLowerCase());
+    }
+    return existingPaths;
 }
 
 function clearPaneActiveResource(runtime, controllers, pane) {

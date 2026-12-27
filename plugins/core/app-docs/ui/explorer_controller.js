@@ -25,6 +25,7 @@ import {
     cancelInlineFolderRename,
     commitInlineFileRename,
     commitInlineFolderRename,
+    copyFileToFolder,
     createPlainTextFileInFolder,
     deleteFolderByPath,
     deleteVaultFileByPath,
@@ -89,6 +90,8 @@ export function createExplorerController(runtime, controllers) {
             commitInlineFileRename(runtime, controllers, relativePath, rawNextDisplayName, options),
         commitInlineFolderRename: (folderPath, rawNextFolderName, options = {}) =>
             commitInlineFolderRename(runtime, controllers, folderPath, rawNextFolderName, options),
+        copyFileToFolder: (sourceRelativePath, targetFolderPath) =>
+            copyFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
         copyInterlinkToken: (token) => copyInterlinkToken(runtime, controllers, token),
         copyPlainText: (text, label = "text") => copyPlainText(runtime, controllers, text, label),
         createEmptyFileInFolder: (folderPath = "", paneId) =>

@@ -591,6 +591,7 @@ tests_for_frontend_layer() {
                 tests/frontend/shell_i18n_and_a11y.test.mjs \
                 tests/frontend/host_api_extensions.test.mjs \
                 tests/frontend/tile_workspace_store.test.mjs \
+                tests/frontend/window_data_transfer.test.mjs \
                 tests/frontend/mock_dom.test.mjs
             ;;
         declarative)
@@ -602,7 +603,8 @@ tests_for_frontend_layer() {
                 tests/frontend/tile_layout_solver.test.mjs \
                 tests/frontend/tile_responsive_policy.test.mjs \
                 tests/frontend/tile_workspace_store.test.mjs \
-                tests/frontend/tile_shell_integration.test.mjs
+                tests/frontend/tile_shell_integration.test.mjs \
+                tests/frontend/window_data_transfer.test.mjs
             ;;
         plugin-host)
             printf '%s\n' \
@@ -613,6 +615,7 @@ tests_for_frontend_layer() {
                 tests/frontend/plugins_and_files.test.mjs \
                 tests/frontend/host_api_extensions.test.mjs \
                 tests/frontend/shell_plugin_lifecycle.test.mjs \
+                tests/frontend/window_data_transfer.test.mjs \
                 tests/frontend/styles.test.mjs
             ;;
         views)
@@ -636,6 +639,7 @@ tests_for_frontend_layer() {
                 tests/frontend/shell_i18n_and_a11y.test.mjs \
                 tests/frontend/frontend_0_10_integration.test.mjs \
                 tests/frontend/tile_shell_integration.test.mjs \
+                tests/frontend/window_data_transfer.test.mjs \
                 tests/frontend/workspace_session_state.test.mjs \
                 tests/frontend/vault_exclusions.test.mjs \
                 tests/frontend/styles.test.mjs
@@ -683,6 +687,7 @@ tests_for_core_plugin() {
                 tests/frontend/template_ux.test.mjs \
                 tests/frontend/vault_exclusions.test.mjs \
                 tests/frontend/wiki_authoring_aids.test.mjs \
+                tests/frontend/window_data_transfer.test.mjs \
                 tests/frontend/workspace_model.test.mjs
             ;;
         app-gallery)

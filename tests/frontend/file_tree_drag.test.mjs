@@ -11,6 +11,7 @@ import test from "node:test";
 
 import {
     createFileTreeDragController,
+    createFileTreeDropTarget,
     resolveFileDropTarget,
 } from "../../plugins/core/app-docs/ui/file_tree_drag.js";
 import {
@@ -1201,4 +1202,366 @@ test("createFileTreeDragController caches folder and scroll bounds on drag activ
     } finally {
         controller.dispose();
     }
+});
+
+test("app-docs transfers vault files and folders between two tiled windows (move, Ctrl copy, viewport open, and folder rejection)", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const stageElement = documentObject.getElementById("tile-stage");
+    stageElement.getBoundingClientRect = () => ({
+        bottom: 800,
+        height: 762,
+        left: 44,
+        right: 1200,
+        top: 38,
+        width: 1156,
+    });
+
+    const transport = createFakeTransport({ includeRawTextFile: true });
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 800,
+            innerWidth: 1200,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks(8);
+
+        // Spawn a second side-by-side app-docs window via split button.
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks(12);
+        const windows = documentObject.querySelectorAll(".tile-window");
+        assert.equal(windows.length >= 2, true, "Expected two app-docs windows after split");
+        const firstWindowId = windows[0].dataset.windowId;
+        const secondWindowId = windows[1].dataset.windowId;
+        const win1Root = documentObject.querySelector(`[data-window-id="${firstWindowId}"]`);
+        const win2Root = documentObject.querySelector(`[data-window-id="${secondWindowId}"]`);
+        assert.ok(win1Root && win2Root);
+
+        // Open Files drawer on both windows and assign non-overlapping bounding boxes.
+        for (const [winRoot, leftOffset, listId] of [
+            [win1Root, 44, "document-list"],
+            [win2Root, 625, `${secondWindowId}-document-list`],
+        ]) {
+            const leftToggle = winRoot.querySelector(".tile-window-left-toggle");
+            if (leftToggle && leftToggle.getAttribute("aria-pressed") !== "true") {
+                leftToggle.click();
+            }
+            const documentList = documentObject.getElementById(listId);
+            const treeScroll = documentList?.parentNode ?? null;
+            const surface = winRoot.querySelector(".tile-window-surface");
+            assert.ok(treeScroll && documentList && surface);
+            treeScroll.getBoundingClientRect = () => ({
+                bottom: 760,
+                height: 690,
+                left: leftOffset,
+                right: leftOffset + 220,
+                top: 70,
+                width: 220,
+            });
+            documentList.getBoundingClientRect = () => ({
+                bottom: 760,
+                height: 690,
+                left: leftOffset,
+                right: leftOffset + 220,
+                top: 70,
+                width: 220,
+            });
+            surface.getBoundingClientRect = () => ({
+                bottom: 760,
+                height: 690,
+                left: leftOffset + 224,
+                right: leftOffset + 570,
+                top: 70,
+                width: 346,
+            });
+        }
+        await flushMicrotasks(8);
+
+        const win1List = documentObject.getElementById("document-list");
+        const win2List = documentObject.getElementById(`${secondWindowId}-document-list`);
+        const setWin2FolderRects = () => {
+            const projectsGroup = win2List
+                .querySelectorAll(".tree-folder-group")
+                .find((group) => group.getAttribute("data-folder-group-path") === "projects");
+            const scratchGroup = win2List
+                .querySelectorAll(".tree-folder-group")
+                .find((group) => group.getAttribute("data-folder-group-path") === "scratch");
+            if (projectsGroup) {
+                projectsGroup.getBoundingClientRect = () => ({
+                    bottom: 240,
+                    height: 80,
+                    left: 630,
+                    right: 840,
+                    top: 160,
+                    width: 210,
+                });
+            }
+            if (scratchGroup) {
+                scratchGroup.getBoundingClientRect = () => ({
+                    bottom: 360,
+                    height: 80,
+                    left: 630,
+                    right: 840,
+                    top: 280,
+                    width: 210,
+                });
+            }
+        };
+        setWin2FolderRects();
+
+        // 1. Cross-window MOVE: drag Welcome.nom from Window 1 Files drawer onto Window 2 projects folder.
+        const welcomeItem = win1List
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
+        assert.ok(welcomeItem);
+        welcomeItem.dispatchEvent({
+            button: 0,
+            clientX: 90,
+            clientY: 120,
+            currentTarget: welcomeItem,
+            pointerId: 31,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 700, clientY: 200, pointerId: 31, type: "pointermove" });
+        await flushMicrotasks(4);
+        const win2ProjectsRow = win2List
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.getAttribute("data-folder-path") === "projects");
+        assert.equal(
+            win2ProjectsRow?.classList.contains("tree-folder-drop-target"),
+            true,
+            "Hovering Window 2 folder during cross-window drag must highlight Window 2 folder row"
+        );
+        documentObject.dispatchEvent({ clientX: 700, clientY: 200, pointerId: 31, type: "pointerup" });
+        await flushMicrotasks(12);
+        assert.equal(transport.calls.pluginMoveVaultFile.length, 1);
+        assert.deepEqual(transport.calls.pluginMoveVaultFile[0], {
+            newRelativePath: "projects/Welcome to Stratomicon.nom",
+            oldRelativePath: "Welcome to Stratomicon.nom",
+            pluginId: "app-docs",
+        });
+
+        // 2. Cross-window CTRL COPY: drag projects/Welcome.nom with Ctrl onto Window 2 scratch folder.
+        setWin2FolderRects();
+        const movedWelcomeItem = win1List
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
+        assert.ok(movedWelcomeItem);
+        movedWelcomeItem.dispatchEvent({
+            button: 0,
+            clientX: 90,
+            clientY: 190,
+            ctrlKey: true,
+            currentTarget: movedWelcomeItem,
+            pointerId: 32,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({
+            clientX: 700,
+            clientY: 310,
+            ctrlKey: true,
+            pointerId: 32,
+            type: "pointermove",
+        });
+        documentObject.dispatchEvent({
+            clientX: 700,
+            clientY: 310,
+            ctrlKey: true,
+            pointerId: 32,
+            type: "pointerup",
+        });
+        await flushMicrotasks(12);
+        assert.equal(transport.calls.pluginCopyVaultFile.length, 1);
+        assert.deepEqual(transport.calls.pluginCopyVaultFile[0], {
+            pluginId: "app-docs",
+            sourceRelativePath: "projects/Welcome to Stratomicon.nom",
+            targetRelativePath: "scratch/Welcome to Stratomicon.nom",
+        });
+
+        // 3. Cross-window FILE DROP ON VIEWPORT: drag Core architecture.nom onto Window 2 central surface opens it in Window 2.
+        const coreItem = win1List
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        assert.ok(coreItem);
+        coreItem.dispatchEvent({
+            button: 0,
+            clientX: 90,
+            clientY: 210,
+            currentTarget: coreItem,
+            pointerId: 33,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 960, clientY: 240, pointerId: 33, type: "pointermove" });
+        documentObject.dispatchEvent({ clientX: 960, clientY: 240, pointerId: 33, type: "pointerup" });
+        await flushMicrotasks(16);
+        const win2Title = win2Root.querySelector(".tile-window-title")?.textContent ?? "";
+        assert.ok(
+            win2Title.includes("Core architecture"),
+            `Expected Window 2 to open dragged file, got title: ${win2Title}`
+        );
+
+        // 4. Cross-window FOLDER DROP ON VIEWPORT is explicitly rejected (no moveFolder call).
+        setWin2FolderRects();
+        const scratchFolderRow = win1List
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.getAttribute("data-folder-path") === "scratch");
+        assert.ok(scratchFolderRow);
+        scratchFolderRow.dispatchEvent({
+            button: 0,
+            clientX: 90,
+            clientY: 280,
+            currentTarget: scratchFolderRow,
+            pointerId: 34,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 960, clientY: 240, pointerId: 34, type: "pointermove" });
+        documentObject.dispatchEvent({ clientX: 960, clientY: 240, pointerId: 34, type: "pointerup" });
+        await flushMicrotasks(10);
+        assert.equal(
+            transport.calls.pluginMoveFolder.length,
+            0,
+            "Dropping a folder onto sibling viewport must be rejected"
+        );
+
+        // 5. Cross-window FOLDER MOVE onto Window 2 projects folder succeeds.
+        setWin2FolderRects();
+        scratchFolderRow.dispatchEvent({
+            button: 0,
+            clientX: 90,
+            clientY: 280,
+            currentTarget: scratchFolderRow,
+            pointerId: 35,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 700, clientY: 200, pointerId: 35, type: "pointermove" });
+        documentObject.dispatchEvent({ clientX: 700, clientY: 200, pointerId: 35, type: "pointerup" });
+        await flushMicrotasks(12);
+        assert.equal(transport.calls.pluginMoveFolder.length, 1);
+        assert.deepEqual(transport.calls.pluginMoveFolder[0], {
+            newRelativePath: "projects/scratch",
+            oldRelativePath: "scratch",
+            pluginId: "app-docs",
+        });
+    } finally {
+        app.dispose();
+    }
+});
+
+test("shell-backed file drag waits for 6px threshold and file tree drop target rejects hidden viewports", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const rowElement = documentObject.createElement("div");
+    let resolveStartDrag = null;
+    const controller = createFileTreeDragController({
+        documentObject,
+        windowShell: /** @type {any} */ ({
+            startDrag: () =>
+                new Promise((resolve) => {
+                    resolveStartDrag = resolve;
+                }),
+        }),
+    });
+
+    controller.beginDrag(
+        /** @type {any} */ ({
+            button: 0,
+            clientX: 40,
+            clientY: 40,
+            currentTarget: rowElement,
+            pointerId: 5,
+            type: "pointerdown",
+        }),
+        {
+            displayName: "Note",
+            dragKind: "file",
+            itemElement: rowElement,
+            onDropToFolder: () => {},
+            relativePath: "Note.nom",
+        }
+    );
+    assert.equal(controller.isDragging(), false, "Drag must not activate before 6px threshold");
+    assert.equal(rowElement.classList.contains("tree-file-dragging"), false);
+
+    documentObject.dispatchEvent({ clientX: 43, clientY: 40, pointerId: 5, type: "pointermove" });
+    assert.equal(controller.isDragging(), false);
+    assert.equal(rowElement.classList.contains("tree-file-dragging"), false);
+
+    documentObject.dispatchEvent({ clientX: 50, clientY: 40, pointerId: 5, type: "pointermove" });
+    assert.equal(controller.isDragging(), true);
+    assert.equal(rowElement.classList.contains("tree-file-dragging"), true);
+
+    resolveStartDrag?.({ accepted: false, cancelled: true, effect: "none", targetWindowId: null });
+    await flushMicrotasks(4);
+    assert.equal(controller.isDragging(), false);
+    assert.equal(rowElement.classList.contains("tree-file-dragging"), false);
+    controller.dispose();
+
+    const hiddenViewport = documentObject.createElement("div");
+    hiddenViewport.hidden = true;
+    hiddenViewport.getBoundingClientRect = () => ({
+        bottom: 400,
+        height: 400,
+        left: 0,
+        right: 400,
+        top: 0,
+        width: 400,
+    });
+    let openedCount = 0;
+    const dropTarget = createFileTreeDropTarget({
+        getScrollContainer: () => null,
+        getTreeContainer: () => null,
+        getViewportContainer: () => hiddenViewport,
+        onCopyFileToFolder: () => false,
+        onMoveFileToFolder: () => false,
+        onMoveFolderToFolder: () => false,
+        onOpenDroppedFile: () => {
+            openedCount += 1;
+        },
+    });
+    const overResult = dropTarget.onDragOver(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 120,
+            clientY: 120,
+            hints: { kinds: ["file"] },
+            isSamePlugin: true,
+            isSameWindow: false,
+            itemCount: 1,
+            localX: 120,
+            localY: 120,
+            requestedEffect: "move",
+            sessionId: 9,
+            sourcePluginId: "app-docs",
+            sourceWindowId: "w-1",
+            types: ["stratomicon/vault-files"],
+        })
+    );
+    assert.equal(overResult.accepted, false, "Hidden viewport must reject onDragOver");
+    const dropResult = await dropTarget.onDrop(
+        /** @type {any} */ ({
+            allowedEffects: ["move", "copy"],
+            clientX: 120,
+            clientY: 120,
+            effect: "move",
+            hints: { kinds: ["file"] },
+            isSamePlugin: true,
+            isSameWindow: false,
+            itemCount: 1,
+            localX: 120,
+            localY: 120,
+            payload: { entries: [{ kind: "file", relativePath: "Note.nom" }] },
+            requestedEffect: "move",
+            sessionId: 9,
+            sourcePluginId: "app-docs",
+            sourceWindowId: "w-1",
+            types: ["stratomicon/vault-files"],
+        })
+    );
+    assert.equal(dropResult.accepted, false, "Hidden viewport must reject onDrop");
+    assert.equal(openedCount, 0);
 });

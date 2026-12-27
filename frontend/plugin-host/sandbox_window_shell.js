@@ -12,11 +12,13 @@
  * Builds the in-iframe window body layout (left, right, and bottom drawers plus main surface)
  * and frozen `windowShell` API bound to host RPC and resize synchronization.
  * @param {{
+ *   createWindowTransferController?: (deps: Record<string, any>) => any,
  *   documentObject: any,
  *   getDimensions: () => { height: number, width: number },
  *   initialDrawerState?: Record<string, any> | null,
  *   lifecycleSignal: AbortSignal,
  *   mountedCleanups: Array<() => void>,
+ *   postBridgeMessage?: (payload: Record<string, any>) => void,
  *   reportPluginError: (rawError: unknown, fatal: boolean) => void,
  *   rootElement: any,
  *   sendRpcRequest: (method: string, params?: Record<string, any>) => Promise<any>,
@@ -25,11 +27,13 @@
  */
 export function createSandboxWindowController(runtimeDeps) {
     const {
+        createWindowTransferController = null,
         documentObject,
         getDimensions,
         initialDrawerState = null,
         lifecycleSignal,
         mountedCleanups,
+        postBridgeMessage = () => {},
         reportPluginError,
         rootElement,
         sendRpcRequest,
@@ -658,6 +662,18 @@ export function createSandboxWindowController(runtimeDeps) {
         }).catch(() => {});
     };
 
+    const transferController =
+        typeof createWindowTransferController === "function"
+            ? createWindowTransferController({
+                  documentObject,
+                  isDisposed,
+                  postBridgeMessage,
+                  reportPluginError,
+                  sendRpcRequest,
+                  windowObject,
+              })
+            : null;
+
     const windowShellApi = Object.freeze({
         activateDrawerView(side, viewId) {
             if (isDisposed() || !isValidSide(side)) {
@@ -763,6 +779,9 @@ export function createSandboxWindowController(runtimeDeps) {
                 }
             };
         },
+        registerDropTarget(spec) {
+            return transferController ? transferController.registerDropTarget(spec) : () => {};
+        },
         setDirty: (dirty) => sendRpcRequest("windowShell.setDirty", { dirty: Boolean(dirty) }),
         setDrawerOpen: (side, open) => toggleSide(side, Boolean(open), { shellToggle: false }),
         setHeaderActions(actions) {
@@ -806,6 +825,18 @@ export function createSandboxWindowController(runtimeDeps) {
                 subtitle: typeof subtitle === "string" ? subtitle : null,
             }),
         setTitle: (title) => sendRpcRequest("windowShell.setTitle", { title: String(title ?? "") }),
+        startDrag(pointerEvent, spec) {
+            return transferController
+                ? transferController.startDrag(pointerEvent, spec)
+                : Promise.resolve(
+                      Object.freeze({
+                          accepted: false,
+                          cancelled: true,
+                          effect: "none",
+                          targetWindowId: null,
+                      })
+                  );
+        },
     });
 
     mountedCleanups.push(() => {
@@ -837,6 +868,7 @@ export function createSandboxWindowController(runtimeDeps) {
         externalFileDropHandlers.clear();
         captureCloseStateHandlers.clear();
         headerActionHandlers.clear();
+        transferController?.dispose();
         for (const side of drawerSides) {
             drawerViews[side].length = 0;
             disposeAllDrawersForSide(side);
@@ -897,6 +929,36 @@ export function createSandboxWindowController(runtimeDeps) {
             } else if (command.type === "activate-view" && typeof command.viewId === "string") {
                 windowShellApi.activateDrawerView(command.side, command.viewId);
             }
+        },
+        handleTransferComplete(payload) {
+            transferController?.handleTransferComplete(payload);
+        },
+        handleTransferDrop(message) {
+            if (transferController) {
+                void transferController.handleTransferDrop(message);
+                return;
+            }
+            postBridgeMessage({
+                requestId: message?.requestId,
+                result: { accepted: false, effect: "none" },
+                sessionId: message?.sessionId,
+                type: "sandbox:transfer-drop-result",
+            });
+        },
+        handleTransferLeave() {
+            transferController?.handleTransferLeave();
+        },
+        handleTransferOver(message) {
+            if (transferController) {
+                void transferController.handleTransferOver(message);
+                return;
+            }
+            postBridgeMessage({
+                requestId: message?.requestId,
+                result: { accepted: false, effect: "none", label: null },
+                sessionId: message?.sessionId,
+                type: "sandbox:transfer-over-result",
+            });
         },
         onResize() {
             if (isDisposed()) {

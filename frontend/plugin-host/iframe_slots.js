@@ -168,6 +168,10 @@ export function activateSandboxedExternalPluginWithMount(
             onIframeReplaced: extraOptions.onIframeReplaced,
             onSandboxShortcut: context.dispatchSandboxShortcut,
             onShellEvent: on,
+            onTransferCancel: extraOptions.onTransferCancel,
+            onTransferChannelClosed: extraOptions.onTransferChannelClosed,
+            onTransferEnd: extraOptions.onTransferEnd,
+            onTransferMove: extraOptions.onTransferMove,
             plugin,
             restoredState: extraOptions.restoredState ?? null,
             restoreWorkspaceState: state.restoreWorkspaceState !== false,
@@ -675,6 +679,14 @@ function registerManifestSlotsInSandbox(args) {
                         onFocusFromSandbox: () => context.focusWindowFromSandbox?.(windowId),
                         onIframeReplaced: (nextIframe) =>
                             context.registerWindowIframe?.(windowId, nextIframe),
+                        onTransferCancel: (payload) =>
+                            context.dataTransferBridge?.cancelExternalDrag(windowId, payload),
+                        onTransferChannelClosed: () =>
+                            context.dataTransferBridge?.handleExternalWindowDisconnected(windowId),
+                        onTransferEnd: (payload) =>
+                            context.dataTransferBridge?.finishExternalDrag(windowId, payload),
+                        onTransferMove: (payload) =>
+                            context.dataTransferBridge?.updateExternalDragMove(windowId, payload),
                         restoredState,
                         title: slot.title || plugin.name || plugin.id,
                         windowId,
@@ -683,6 +695,11 @@ function registerManifestSlotsInSandbox(args) {
                             focus: () => windowShell.focus(),
                             getMetrics: () => windowShell.getMetrics(),
                             setDirty: (dirty) => windowShell.setDirty(dirty),
+                            setDropTargetConfig: (config) =>
+                                context.dataTransferBridge?.setExternalDropTargetConfig(
+                                    windowId,
+                                    config
+                                ),
                             setHeaderActions: (actions) => {
                                 const buttons = buildSandboxHeaderActionButtons(
                                     documentObject,
@@ -699,6 +716,11 @@ function registerManifestSlotsInSandbox(args) {
                             setIcon: (iconName) => windowShell.setIcon(iconName),
                             setSubtitle: (subtitle) => windowShell.setSubtitle(subtitle),
                             setTitle: (nextTitle) => windowShell.setTitle(nextTitle),
+                            startTransferDrag: (payload) =>
+                                context.dataTransferBridge?.beginExternalDrag(windowId, payload) ?? {
+                                    reason: "Cross-window transfer drag is unavailable.",
+                                    sessionId: null,
+                                },
                             syncDrawers: (payload) => {
                                 const hostShell = context.getWindowShell?.(windowId);
                                 if (!payload) {
@@ -753,9 +775,37 @@ function registerManifestSlotsInSandbox(args) {
                                   mounted.handle.sendEvent("window:external-file-drop", dropEvent)
                               )
                             : () => {};
+                    const unregisterExternalTransferBridge =
+                        typeof context.dataTransferBridge?.registerExternalWindow === "function"
+                            ? context.dataTransferBridge.registerExternalWindow(windowId, {
+                                  getIframeElement: () => mounted.handle.element,
+                                  notifyComplete: (sessionId, result) =>
+                                      mounted.handle.sendEvent("window:transfer-complete", {
+                                          result,
+                                          sessionId,
+                                      }),
+                                  notifyLeave: (sessionId) =>
+                                      mounted.handle.sendEvent("window:transfer-leave", {
+                                          sessionId,
+                                      }),
+                                  requestDrop: (sessionId, transfer, timeoutMs) =>
+                                      mounted.handle.requestTransferDrop(
+                                          sessionId,
+                                          transfer,
+                                          timeoutMs
+                                      ),
+                                  requestOver: (sessionId, offer, timeoutMs) =>
+                                      mounted.handle.requestTransferOver(
+                                          sessionId,
+                                          offer,
+                                          timeoutMs
+                                      ),
+                              })
+                            : () => {};
                     context.registerWindowIframe?.(windowId, mounted.handle.element);
                     return () => {
                         windowHandlesById.delete(windowId);
+                        unregisterExternalTransferBridge();
                         unsubscribeBeforeClose();
                         unsubscribeExternalDrop();
                         windowShell?.setHeaderActions?.([]);

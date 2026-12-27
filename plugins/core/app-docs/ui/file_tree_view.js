@@ -45,7 +45,7 @@ const VAULT_TREE_DOM_CACHE = new WeakMap();
  * @param {HTMLElement} container File tree container element.
  * @param {VaultTreeRoot} tree Root vault file tree.
  * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, maxVisibleFilesPerFolder?: number, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewWindow: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewWindow: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderDrag?: (event: PointerEvent, itemElement: HTMLElement, folderDescriptor: { displayName: string, folderPath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewWindow: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewWindow: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, entityId?: string | null, relativePath: string }) => void, onStartFolderDrag?: (event: PointerEvent, itemElement: HTMLElement, folderDescriptor: { displayName: string, folderPath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  */
 export function renderVaultFileTree(container, tree, viewState, callbacks) {
     const cache = acquireVaultTreeCache(container, callbacks);
@@ -287,7 +287,12 @@ function bindDelegatedTreeListeners(container, cache) {
             return;
         }
         const displayName = targetButton.getAttribute("data-display-name") ?? relativePath;
-        cache.callbacks.onStartFileDrag?.(event, targetButton, { displayName, relativePath });
+        const entityId = targetButton.getAttribute("data-entity-id");
+        cache.callbacks.onStartFileDrag?.(event, targetButton, {
+            displayName,
+            entityId: entityId && entityId.length > 0 ? entityId : null,
+            relativePath,
+        });
     });
 
     container.addEventListener("keydown", (event) => {

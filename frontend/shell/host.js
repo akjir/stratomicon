@@ -34,6 +34,7 @@ import {
     logShellListenerError,
 } from "./chrome_bindings.js";
 import { createShellCommandRegistry } from "./command_registry.js";
+import { createShellDataTransferController } from "./data_transfer.js";
 import {
     advanceVaultTransitionGeneration,
     createInitialShellState,
@@ -68,7 +69,7 @@ const TRANSPORT_UNSUBSCRIBE_KEYS = Object.freeze([
 
 /**
  * Creates the 3-Region Tile App Shell skeleton and Plugin GUI Framework runtime.
- * @param {{ autoSaveDebounceMs?: number, documentObject: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number }} options Shell host options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject: Document, dropCommitTimeoutMs?: number, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, hoverProbeTimeoutMs?: number, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, workspaceHoverSwitchDelayMs?: number }} options Shell host options.
  * @returns {ShellHost}
  */
 export function createShellHost(options) {
@@ -108,6 +109,9 @@ export function createShellHost(options) {
             return;
         }
         const nextInert = isModalOpen();
+        if (nextInert) {
+            dataTransferController?.cancel();
+        }
         if (elements.appShell.inert !== nextInert) {
             elements.appShell.inert = nextInert;
         }
@@ -170,6 +174,7 @@ export function createShellHost(options) {
     let ribbonBar = /** @type {any} */ (null);
     let tilingStage = /** @type {any} */ (null);
     let dragController = /** @type {any} */ (null);
+    let dataTransferController = /** @type {any} */ (null);
     let externalFileDrop = /** @type {any} */ (null);
     let viewportObservers = /** @type {{ ensureColorSchemeObserver: () => MediaQueryList | null } | null} */ (
         null
@@ -253,6 +258,21 @@ export function createShellHost(options) {
         store: workspaceStore,
     });
 
+    dataTransferController = createShellDataTransferController({
+        documentObject,
+        dropCommitTimeoutMs: options.dropCommitTimeoutMs,
+        getDragController: () => dragController,
+        getExternalFileDrop: () => externalFileDrop,
+        getStageElement: () => elements.stage,
+        getTilingStage: () => tilingStage,
+        getVaultEpoch: () => state.activeVaultEpoch,
+        globalObject,
+        hoverProbeTimeoutMs: options.hoverProbeTimeoutMs,
+        isModalOpen,
+        workspaceHoverSwitchDelayMs: options.workspaceHoverSwitchDelayMs,
+        workspaceStore,
+    });
+
     tilingStage = createTilingStage({
         container: elements.stage,
         documentObject,
@@ -262,10 +282,23 @@ export function createShellHost(options) {
         onResetSplitRatio: (splitId) =>
             workspaceStore.setSplitRatio(workspaceStore.getActiveWorkspaceId(), splitId, 0.5),
         onSpawnType: actions.launchWindowFromRibbon,
-        onStartDrawerResize: (event, windowId, side) =>
-            dragController?.startDrawerResize(event, windowId, side),
-        onStartGutterResize: (event, gutter) => dragController?.startGutterResize(event, gutter),
-        onStartWindowDrag: (event, windowId) => dragController?.startWindowDrag(event, windowId),
+        onStartDrawerResize: (event, windowId, side) => {
+            if (!dataTransferController.isDragging()) {
+                dragController?.startDrawerResize(event, windowId, side);
+            }
+        },
+        onStartGutterResize: (event, gutter) => {
+            if (!dataTransferController.isDragging()) {
+                dragController?.startGutterResize(event, gutter);
+            }
+        },
+        onStartTransferDrag: (windowId, pointerEvent, spec) =>
+            dataTransferController.startCoreDrag(windowId, pointerEvent, spec),
+        onStartWindowDrag: (event, windowId) => {
+            if (!dataTransferController.isDragging()) {
+                dragController?.startWindowDrag(event, windowId);
+            }
+        },
         onWindowAction: actions.handleWindowAction,
         store: workspaceStore,
     });
@@ -383,6 +416,7 @@ export function createShellHost(options) {
 
     const unsubscribeStore = subscribeWorkspaceStore({
         emit,
+        getDataTransfer: () => dataTransferController,
         getDragController: () => dragController,
         getExternalFileDrop: () => externalFileDrop,
         getSessionStateController: () => sessionStateController,
@@ -398,7 +432,9 @@ export function createShellHost(options) {
     });
     disposers.push(
         unsubscribeStore,
-        on("config:changed", () => viewport.renderRibbon())
+        on("config:changed", () => viewport.renderRibbon()),
+        on("vault:opened", () => dataTransferController.cancel()),
+        on("vault:closed", () => dataTransferController.cancel())
     );
 
     vaultController = createVaultViewController({
@@ -422,7 +458,7 @@ export function createShellHost(options) {
         emit,
         getStageClientRect: () => elements.stage?.getBoundingClientRect?.() ?? null,
         getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
-        isModalOpen,
+        isModalOpen: () => isModalOpen() || dataTransferController.isDragging(),
         resolveWindowAtPoint: (clientX, clientY, getCachedStageClientRect) =>
             tilingStage.resolveWindowAtPoint(clientX, clientY, getCachedStageClientRect),
     });
@@ -433,6 +469,7 @@ export function createShellHost(options) {
         commandRegistry,
         contextMenu,
         copyText,
+        dataTransferBridge: dataTransferController,
         dispatchSandboxShortcut: (shortcut) => shortcutsBinding.dispatchSyntheticKeyDown(shortcut),
         documentObject,
         elements,
@@ -561,6 +598,7 @@ export function createShellHost(options) {
     const hostDeps = {
         captureConfigWriteState: actions.captureConfigWriteState,
         contextMenu,
+        dataTransferController,
         disposers,
         dragController,
         elements,
@@ -738,6 +776,7 @@ async function bootstrapShellHost(hostDeps, transport) {
 function disposeShellHost(hostDeps) {
     const {
         contextMenu,
+        dataTransferController,
         disposers,
         dragController,
         externalFileDrop,
@@ -771,6 +810,7 @@ function disposeShellHost(hostDeps) {
     }
     externalFileDrop.clearHighlight();
     sessionStateController.dispose();
+    dataTransferController.dispose();
     dragController.dispose();
     fastSwitcher.dispose();
     shortcutsModal.dispose();

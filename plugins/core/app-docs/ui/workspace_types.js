@@ -94,7 +94,7 @@
 
 /**
  * @typedef {{
- *   beginDrag: (event: PointerEvent, dragOptions: { displayName: string, dragKind?: "file" | "folder", itemElement: HTMLElement, onDropToFolder: (sourceRelativePath: string, targetFolderPath: string) => void, relativePath: string }) => void,
+ *   beginDrag: (event: PointerEvent, dragOptions: { displayName: string, dragKind?: "file" | "folder", entityId?: string | null, itemElement: HTMLElement, onDropToFolder: (sourceRelativePath: string, targetFolderPath: string) => void, relativePath: string }) => void,
  *   cancel: () => void,
  *   dispose: () => void,
  *   isDragging: () => boolean,
@@ -440,6 +440,7 @@
  *   closeTemplateDialog?: () => void,
  *   commitInlineFileRename: (relativePath: string, rawNextDisplayName: string, options?: { fromBlur?: boolean }) => Promise<boolean>,
  *   commitInlineFolderRename: (folderPath: string, rawNextFolderName: string, options?: { fromBlur?: boolean }) => Promise<boolean>,
+ *   copyFileToFolder?: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean>,
  *   copyInterlinkToken: (token: string) => Promise<void>,
  *   copyPlainText: (text: string, label?: string) => Promise<boolean>,
  *   createEmptyFileInFolder: (folderPath?: string, paneId?: string) => Promise<void>,

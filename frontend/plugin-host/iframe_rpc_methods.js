@@ -6,6 +6,7 @@
  * sandboxed external UI plugin `<iframe>` instances.
  */
 
+import { normalizeTransferTypes } from "../shared/data_transfer.js";
 import { TransportError } from "../transport/errors.js";
 import { isReservedShellEventTopic } from "./sandbox.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
@@ -744,6 +745,13 @@ function attachWindowShellRpcMethods(
     table.set("windowShell.getMetrics", () => windowShellCallbacks.getMetrics?.() ?? null);
     setAction("windowShell.setBeforeCloseGuardActive", (params) => windowShellCallbacks.setBeforeCloseGuardActive?.(Boolean(params.active)));
     setAction("windowShell.setDirty", (params) => windowShellCallbacks.setDirty?.(Boolean(params.dirty)));
+    setAction("windowShell.setDropTargetConfig", (params) => {
+        const accepts = normalizeTransferTypes(params.accepts);
+        windowShellCallbacks.setDropTargetConfig?.({
+            accepts,
+            active: Boolean(params.active) && accepts.length > 0,
+        });
+    });
     setAction("windowShell.setHeaderActions", (params) => windowShellCallbacks.setHeaderActions?.(sanitizeHeaderActionDescriptors(params.actions)));
     setAction("windowShell.setHeaderBadge", (params) =>
         windowShellCallbacks.setHeaderBadge?.(
@@ -761,6 +769,31 @@ function attachWindowShellRpcMethods(
         windowShellCallbacks.setSubtitle?.(typeof params.subtitle === "string" ? clampString(params.subtitle, MAX_TITLE_CHARS) : null)
     );
     setAction("windowShell.setTitle", (params) => windowShellCallbacks.setTitle?.(clampString(String(params.title ?? ""), MAX_TITLE_CHARS)));
+    table.set("windowShell.startTransferDrag", (params) => {
+        if (isModalOpen() || !isInteractiveAuthorized()) {
+            throw bridgeError("permission_denied", "Window requires active focus to start a transfer drag.");
+        }
+        if (typeof windowShellCallbacks.startTransferDrag !== "function") {
+            throw bridgeError("transport_unavailable", "Cross-window transfer drag is unavailable in this environment.");
+        }
+        const clientX = Number(params.clientX);
+        const clientY = Number(params.clientY);
+        if (!Number.isFinite(clientX) || !Number.isFinite(clientY) || !isPlainObject(params.spec)) {
+            throw bridgeError("invalid_params", "startTransferDrag requires finite coordinates and a drag spec object.");
+        }
+        const started = windowShellCallbacks.startTransferDrag({
+            altKey: Boolean(params.altKey),
+            clientX,
+            clientY,
+            ctrlKey: Boolean(params.ctrlKey),
+            shiftKey: Boolean(params.shiftKey),
+            spec: params.spec,
+        });
+        if (!started || !Number.isSafeInteger(started.sessionId)) {
+            throw bridgeError("invalid_params", started?.reason || "Transfer drag could not be started.");
+        }
+        return { sessionId: started.sessionId };
+    });
     setAction("windowShell.syncDrawers", (params) => windowShellCallbacks.syncDrawers?.(params));
 }
 

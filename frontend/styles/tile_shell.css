@@ -82,11 +82,16 @@
     overflow: hidden;
 }
 
-body.tile-is-dragging {
+body.tile-is-dragging,
+body.tile-is-transfer-dragging {
     user-select: none;
 }
 
 body.tile-is-dragging iframe {
+    pointer-events: none;
+}
+
+body.tile-is-transfer-dragging iframe:not([data-transfer-drag-source="true"]) {
     pointer-events: none;
 }
 

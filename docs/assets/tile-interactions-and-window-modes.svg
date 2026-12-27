@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
   <title id="title">Tile Interactions: 6-Zone Drag-and-Drop, Window Cardinality, and Entity-Blind Routing</title>
-  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity, shell.openVaultFile, and shell.openExternalLink routing through nom_entity_host, file_handler.window_slot, and link_handler.window_slot without hardcoding app-docs.</desc>
+  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, host-brokered cross-window typed data transfer with Top Bar workspace hover-switch, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity, shell.openVaultFile, and shell.openExternalLink routing through nom_entity_host, file_handler.window_slot, and link_handler.window_slot without hardcoding app-docs.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -51,7 +51,7 @@
 
   <!-- Zone 6: Top Bar Workspace Pills -->
   <rect x="44" y="116" width="534" height="58" rx="6" class="zone-ws" />
-  <text x="58" y="136" class="label-md">Zone 6: Top Bar Workspace Pills (Drop to move window to WS N)</text>
+  <text x="58" y="136" class="label-md">Zone 6: Top Bar Workspace Pills (Drop window or hover 450ms mid-transfer)</text>
   <rect x="58" y="144" width="38" height="22" rx="4" class="pill-ws" />
   <text x="77" y="159" text-anchor="middle" class="mono">1·2</text>
   <rect x="102" y="144" width="44" height="22" rx="4" class="pill-ws-drop" />
@@ -104,8 +104,8 @@
   <!-- Drag & Resize Notes -->
   <rect x="44" y="582" width="534" height="96" rx="6" class="sub-card" />
   <text x="58" y="604" class="label-muted">• Start drag from Window Header grip (⋮⋮) or Alt+Drag anywhere inside a tile; Escape cancels.</text>
-  <text x="58" y="622" class="label-muted">• Iframe pointer shields activate during drag/resize so sandboxed iframes stay responsive.</text>
-  <text x="58" y="640" class="label-muted">• Drag any split gutter to resize (clamped 0.15..0.85 respecting plugin min_width / min_height).</text>
+  <text x="58" y="622" class="label-muted">• Cross-window typed transfer (startDrag/registerDropTarget) is strict default-deny.</text>
+  <text x="58" y="640" class="label-muted">• Iframe shields + split gutters (0.15..0.85 respecting plugin min_width / min_height).</text>
   <text x="58" y="658" class="mono">• Double-click a gutter or press Alt+B (Balance) to reset splits evenly to 50/50.</text>
 
   <!-- ================= RIGHT TOP: window_mode multi vs single ================= -->

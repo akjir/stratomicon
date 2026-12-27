@@ -51,6 +51,8 @@ import {
 
 const DEFAULT_BEFORE_CLOSE_TIMEOUT_MS = 2_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+const DEFAULT_TRANSFER_DROP_TIMEOUT_MS = 15_000;
+const DEFAULT_TRANSFER_OVER_TIMEOUT_MS = 250;
 export const DEFAULT_UNMOUNT_TIMEOUT_MS = 120;
 const MAX_PLUGIN_ERRORS_PER_SECOND = 20;
 const MAX_QUEUED_PRE_MOUNT_EVENTS = 16;
@@ -165,8 +167,13 @@ export function mountSandboxedPluginIframe(container, options) {
     let initialized = false;
     let sessionGeneration = 0;
     let nextBeforeCloseRequestId = 1;
+    let nextTransferRequestId = 1;
     /** @type {Map<number, { resolve: (allowed: boolean) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingBeforeCloseChecks = new Map();
+    /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingTransferDropChecks = new Map();
+    /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingTransferOverChecks = new Map();
     /** @type {Record<string, unknown> | null} */
     let latestNomContext = options.nomContext
         ? serializeNomContextSnapshot(options.nomContext, surface)
@@ -328,6 +335,23 @@ export function mountSandboxedPluginIframe(container, options) {
         }
     };
 
+    const resolvePendingTransferChecks = () => {
+        for (const [checkId, pending] of [...pendingTransferOverChecks.entries()]) {
+            pendingTransferOverChecks.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve({ accepted: false, effect: "none", label: null });
+        }
+        for (const [checkId, pending] of [...pendingTransferDropChecks.entries()]) {
+            pendingTransferDropChecks.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve({ accepted: false, effect: "none" });
+        }
+    };
+
     const syncDrawersCallback = /** @type {((payload: Record<string, any> | null) => void) | undefined} */ (
         options.windowShellCallbacks?.syncDrawers
     );
@@ -337,6 +361,9 @@ export function mountSandboxedPluginIframe(container, options) {
         currentRpcDispatcher?.dispose();
         runHostCleanups();
         resolvePendingBeforeCloseChecks(true);
+        resolvePendingTransferChecks();
+        options.windowShellCallbacks?.setDropTargetConfig?.({ accepts: [], active: false });
+        options.onTransferChannelClosed?.();
         hasBeforeCloseGuard = false;
         initialized = false;
         pendingPreMountEvents.length = 0;
@@ -486,6 +513,95 @@ export function mountSandboxedPluginIframe(container, options) {
                     clearTimeout(entry.timerId);
                 }
                 resolve(true);
+            }
+        });
+    };
+
+    const requestTransferOver = (sessionId, offer, explicitTimeoutMs = DEFAULT_TRANSFER_OVER_TIMEOUT_MS) => {
+        const port = activePort;
+        if (disposed || unmounting || !initialized || port === null) {
+            return Promise.resolve({ accepted: false, effect: "none", label: null });
+        }
+        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, DEFAULT_TRANSFER_OVER_TIMEOUT_MS);
+        const requestId = nextTransferRequestId;
+        nextTransferRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                resolve,
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            entry.timerId = setTimeout(() => {
+                if (!pendingTransferOverChecks.has(requestId)) {
+                    return;
+                }
+                pendingTransferOverChecks.delete(requestId);
+                entry.timerId = null;
+                resolve({ accepted: false, effect: "none", label: null });
+            }, effectiveTimeoutMs);
+            /** @type {any} */ (entry.timerId)?.unref?.();
+            pendingTransferOverChecks.set(requestId, entry);
+            try {
+                port.postMessage({
+                    offer,
+                    protocol: PLUGIN_BRIDGE_PROTOCOL,
+                    requestId,
+                    sessionId,
+                    type: "host:transfer-over",
+                });
+            } catch {
+                pendingTransferOverChecks.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve({ accepted: false, effect: "none", label: null });
+            }
+        });
+    };
+
+    const requestTransferDrop = (sessionId, transfer, explicitTimeoutMs = DEFAULT_TRANSFER_DROP_TIMEOUT_MS) => {
+        const port = activePort;
+        if (disposed || unmounting || !initialized || port === null) {
+            return Promise.resolve({ accepted: false, effect: "none" });
+        }
+        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, DEFAULT_TRANSFER_DROP_TIMEOUT_MS);
+        const requestId = nextTransferRequestId;
+        nextTransferRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                resolve,
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            const armTimer = () => {
+                entry.timerId = setTimeout(() => {
+                    if (!pendingTransferDropChecks.has(requestId)) {
+                        return;
+                    }
+                    if (isModalOpen()) {
+                        armTimer();
+                        return;
+                    }
+                    pendingTransferDropChecks.delete(requestId);
+                    entry.timerId = null;
+                    resolve({ accepted: false, effect: "none" });
+                }, effectiveTimeoutMs);
+                /** @type {any} */ (entry.timerId)?.unref?.();
+            };
+            pendingTransferDropChecks.set(requestId, entry);
+            armTimer();
+            try {
+                port.postMessage({
+                    protocol: PLUGIN_BRIDGE_PROTOCOL,
+                    requestId,
+                    sessionId,
+                    transfer,
+                    type: "host:transfer-drop",
+                });
+            } catch {
+                pendingTransferDropChecks.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve({ accepted: false, effect: "none" });
             }
         });
     };
@@ -697,6 +813,55 @@ export function mountSandboxedPluginIframe(container, options) {
                     }
                     pending.resolve(payload.allowed !== false);
                 }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:transfer-over-result"
+            ) {
+                const pending = pendingTransferOverChecks.get(payload.requestId);
+                if (pending) {
+                    pendingTransferOverChecks.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    pending.resolve(payload.result ?? { accepted: false, effect: "none", label: null });
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:transfer-drop-result"
+            ) {
+                const pending = pendingTransferDropChecks.get(payload.requestId);
+                if (pending) {
+                    pendingTransferDropChecks.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    pending.resolve(payload.result ?? { accepted: false, effect: "none" });
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:transfer-move"
+            ) {
+                options.onTransferMove?.(payload);
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:transfer-end"
+            ) {
+                options.onTransferEnd?.(payload);
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:transfer-cancel"
+            ) {
+                options.onTransferCancel?.(payload);
                 return;
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "plugin:error") {
@@ -928,6 +1093,8 @@ export function mountSandboxedPluginIframe(container, options) {
             return currentReady;
         },
         requestBeforeClose,
+        requestTransferDrop,
+        requestTransferOver,
         retry,
         sendEvent,
         sendNomUpdate(nextNomContext) {

@@ -39,19 +39,21 @@ const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
  */
 export function createTilingStage(options) {
     const {
         container,
         documentObject,
         globalObject,
+        onDropTargetsChanged,
         onFocusWindow,
         onKeyboardResizeSplit,
         onResetSplitRatio,
         onSpawnType,
         onStartDrawerResize,
         onStartGutterResize,
+        onStartTransferDrag,
         onStartWindowDrag,
         onWindowAction,
         store,
@@ -63,6 +65,8 @@ export function createTilingStage(options) {
     const mountedGutters = new Map();
     /** @type {WeakMap<HTMLIFrameElement, string>} */
     const iframeToWindowId = new WeakMap();
+    /** @type {Map<string, HTMLIFrameElement>} */
+    const windowIdToIframe = new Map();
     /** @type {TileStageLayout} */
     let latestLayout = createEmptyStageLayout();
     let latestEffectiveMode = "tiled";
@@ -332,9 +336,11 @@ export function createTilingStage(options) {
                 onClose: (id) => onWindowAction("close", id),
                 onDrawerStateChange: (id, patch, changeOptions) =>
                     store.updateWindowDrawerState(id, patch, changeOptions),
+                onDropTargetsChanged,
                 onFocus: (id) => onFocusWindow(id),
                 onOpenActionMenu: openActionMenuForWindow,
                 onStartDrawerResize,
+                onStartTransferDrag,
                 onStartWindowDrag,
                 onToggleMaximize: (id) => onWindowAction("toggle-maximize", id),
                 onUpdateMeta: (id, patch) => store.updateWindowMeta(id, patch),
@@ -353,6 +359,7 @@ export function createTilingStage(options) {
         const iframes = shell.root.querySelectorAll?.("iframe") ?? [];
         for (const iframe of iframes) {
             iframeToWindowId.set(iframe, record.windowId);
+            windowIdToIframe.set(record.windowId, iframe);
         }
         return shell;
     };
@@ -553,6 +560,7 @@ export function createTilingStage(options) {
             if (nextRecord === null || shell.typeId !== nextRecord.typeId) {
                 shell.dispose();
                 mountedShells.delete(windowId);
+                windowIdToIframe.delete(windowId);
             }
         }
         for (const record of allWindows) {
@@ -716,14 +724,21 @@ export function createTilingStage(options) {
      * @param {number} clientX
      * @param {number} clientY
      * @param {(() => DOMRect | null) | null} [getCachedStageClientRect]
+     * @param {{ fallbackToFocused?: boolean } | null} [hitOptions]
      * @returns {string | null}
      */
-    const resolveWindowAtPoint = (clientX, clientY, getCachedStageClientRect = null) => {
+    const resolveWindowAtPoint = (
+        clientX,
+        clientY,
+        getCachedStageClientRect = null,
+        hitOptions = null
+    ) => {
+        const fallbackToFocused = hitOptions?.fallbackToFocused !== false;
         const activeWorkspace = store.getActiveWorkspace();
         if (!activeWorkspace || !activeWorkspace.root) {
             return null;
         }
-        if (latestEffectiveMode !== "tiled") {
+        if (latestEffectiveMode !== "tiled" && fallbackToFocused) {
             return activeWorkspace.focusedWindowId ?? null;
         }
         const stageClientRect =
@@ -732,6 +747,20 @@ export function createTilingStage(options) {
                 : typeof container.getBoundingClientRect === "function"
                   ? container.getBoundingClientRect()
                   : null;
+        if (latestEffectiveMode !== "tiled") {
+            if (
+                stageClientRect &&
+                stageClientRect.width > 0 &&
+                stageClientRect.height > 0 &&
+                (clientX < stageClientRect.left ||
+                    clientX > stageClientRect.right ||
+                    clientY < stageClientRect.top ||
+                    clientY > stageClientRect.bottom)
+            ) {
+                return null;
+            }
+            return activeWorkspace.focusedWindowId ?? null;
+        }
         if (stageClientRect && stageClientRect.width > 0 && stageClientRect.height > 0) {
             const localX = clientX - stageClientRect.left;
             const localY = clientY - stageClientRect.top;
@@ -745,8 +774,30 @@ export function createTilingStage(options) {
                     return windowId;
                 }
             }
+            return fallbackToFocused ? (activeWorkspace.focusedWindowId ?? null) : null;
         }
-        return activeWorkspace.focusedWindowId ?? null;
+        for (const windowId of latestLayout.leafRects.keys()) {
+            const shell = mountedShells.get(windowId);
+            const rect =
+                typeof shell?.root?.getBoundingClientRect === "function"
+                    ? shell.root.getBoundingClientRect()
+                    : null;
+            if (
+                rect &&
+                rect.width > 0 &&
+                rect.height > 0 &&
+                clientX >= rect.left &&
+                clientX <= rect.right &&
+                clientY >= rect.top &&
+                clientY <= rect.bottom
+            ) {
+                return windowId;
+            }
+        }
+        if (latestLayout.leafRects.size === 1) {
+            return latestLayout.leafRects.keys().next().value ?? null;
+        }
+        return fallbackToFocused ? (activeWorkspace.focusedWindowId ?? null) : null;
     };
 
     return {
@@ -803,6 +854,7 @@ export function createTilingStage(options) {
                 shell.dispose();
             }
             mountedShells.clear();
+            windowIdToIframe.clear();
             lastEmptyLaunchpadSignature = "";
             emptyLaunchpad.replaceChildren();
             windowsLayer.remove();
@@ -817,12 +869,14 @@ export function createTilingStage(options) {
             }
         },
         getLatestLayout: () => latestLayout,
+        getWindowIframe: (windowId) => windowIdToIframe.get(windowId) ?? null,
         getWindowShell: (windowId) => mountedShells.get(windowId) ?? null,
         isActionMenuOpen: () => activeActionMenu !== null,
         reconcile,
         registerWindowIframe(windowId, iframeElement) {
             if (iframeElement && mountedShells.has(windowId)) {
                 iframeToWindowId.set(iframeElement, windowId);
+                windowIdToIframe.set(windowId, iframeElement);
             }
         },
         resolveWindowAtPoint,

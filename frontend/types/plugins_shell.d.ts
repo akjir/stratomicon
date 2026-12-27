@@ -670,6 +670,133 @@ interface SandboxShortcutPayload {
     shiftKey: boolean;
 }
 
+/** Allowed cross-window data transfer effect token. */
+type WindowTransferEffect = "copy" | "move";
+
+/** Visual preview metadata displayed on the host-rendered transfer ghost pill. */
+interface WindowTransferPreview {
+    count?: number | null;
+    icon?: string | null;
+    label: string;
+}
+
+/** Caller specification passed to `windowShell.startDrag(pointerEvent, spec)`. */
+interface WindowTransferDragSpec {
+    allowedEffects?: ReadonlyArray<WindowTransferEffect>;
+    hints?: Record<string, unknown> | null;
+    itemCount?: number;
+    payload: unknown;
+    preview?: WindowTransferPreview;
+    samePluginMeta?: Record<string, unknown> | null;
+    thresholdPx?: number;
+    types: ReadonlyArray<string>;
+}
+
+/** Normalized and deeply frozen drag spec stored by the Shell transfer broker. */
+interface NormalizedWindowTransferDragSpec {
+    allowedEffects: ReadonlyArray<WindowTransferEffect>;
+    hints: Record<string, unknown> | null;
+    itemCount: number;
+    payload: unknown;
+    preview: Readonly<{ count: number | null; icon: string | null; label: string }>;
+    samePluginMeta: Record<string, unknown> | null;
+    thresholdPx: number;
+    types: ReadonlyArray<string>;
+}
+
+/** Metadata-only hover offer delivered to `onDragOver` (never carries `payload`). */
+interface WindowTransferOffer {
+    allowedEffects: ReadonlyArray<WindowTransferEffect>;
+    clientX: number;
+    clientY: number;
+    hints: Record<string, unknown> | null;
+    isSamePlugin: boolean;
+    isSameWindow: boolean;
+    itemCount: number;
+    localX: number;
+    localY: number;
+    requestedEffect: WindowTransferEffect;
+    samePluginMeta?: Record<string, unknown> | null;
+    sessionId: number;
+    sourcePluginId: string;
+    sourceWindowId: string;
+    types: ReadonlyArray<string>;
+}
+
+/** Final accepted transfer payload delivered to `onDrop` after pointer release. */
+interface WindowTransferDropPayload extends WindowTransferOffer {
+    effect: WindowTransferEffect;
+    payload: unknown;
+}
+
+/** Normalized default-deny hover evaluation returned by `onDragOver`. */
+interface WindowDropEvaluation {
+    accepted: boolean;
+    effect: WindowTransferEffect | "none";
+    label: string | null;
+}
+
+/** Normalized default-deny commit result returned by `onDrop`. */
+interface WindowDropCommitResult {
+    accepted: boolean;
+    effect: WindowTransferEffect | "none";
+}
+
+/** Explicit opt-in drop target handler registered via `windowShell.registerDropTarget`. */
+interface WindowDropTargetSpec {
+    accepts: ReadonlyArray<string>;
+    onDragLeave?: () => void;
+    onDragOver: (
+        offer: Readonly<WindowTransferOffer>
+    ) =>
+        | Promise<boolean | { accepted: boolean; effect?: WindowTransferEffect; label?: string | null } | null | undefined>
+        | boolean
+        | { accepted: boolean; effect?: WindowTransferEffect; label?: string | null }
+        | null
+        | undefined;
+    onDrop: (
+        transfer: Readonly<WindowTransferDropPayload>
+    ) =>
+        | Promise<boolean | { accepted: boolean; effect?: WindowTransferEffect } | null | undefined>
+        | boolean
+        | { accepted: boolean; effect?: WindowTransferEffect }
+        | null
+        | undefined;
+}
+
+/** Internal registered drop target record stored per `WindowShell`. */
+interface RegisteredWindowDropTarget {
+    accepts: ReadonlyArray<string>;
+    onDragLeave: (() => void) | null;
+    onDragOver: WindowDropTargetSpec["onDragOver"];
+    onDrop: WindowDropTargetSpec["onDrop"];
+}
+
+/** Final frozen outcome resolved by `windowShell.startDrag(...)`. */
+interface WindowTransferResult {
+    accepted: boolean;
+    cancelled: boolean;
+    effect: WindowTransferEffect | "none";
+    targetWindowId: string | null;
+}
+
+/** Host-side transfer bridge handle registered for one external sandboxed plugin window. */
+interface ExternalTransferWindowBridge {
+    getIframeElement: () => HTMLIFrameElement | null;
+    notifyComplete: (sessionId: number, result: Readonly<WindowTransferResult>) => boolean;
+    notifyLeave: (sessionId: number) => boolean;
+    requestDrop: (
+        sessionId: number,
+        transfer: Readonly<WindowTransferDropPayload>,
+        timeoutMs?: number
+    ) => Promise<unknown>;
+    requestOver: (
+        sessionId: number,
+        offer: Readonly<WindowTransferOffer>,
+        timeoutMs?: number
+    ) => Promise<unknown>;
+}
+
 /** Frozen per-window mini-shell API injected as `windowContext.windowShell`. */
 interface WindowShellApi {
     activateDrawerView: (side: WindowDrawerSide, viewId: string) => void;
@@ -680,6 +807,7 @@ interface WindowShellApi {
     onCaptureCloseState: (handler: () => unknown) => () => void;
     onExternalFileDrop: (handler: (event: ExternalFileDropEvent) => void) => () => void;
     registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
+    registerDropTarget: (spec: WindowDropTargetSpec) => () => void;
     setDirty: (dirty: boolean) => void;
     setDrawerOpen: (side: WindowDrawerSide, open: boolean) => void;
     setHeaderActions: (elements: Array<HTMLElement | WindowHeaderActionDescriptor>) => void;
@@ -687,6 +815,10 @@ interface WindowShellApi {
     setIcon: (iconName: string) => void;
     setSubtitle: (subtitle: string | null) => void;
     setTitle: (nextTitle: string) => void;
+    startDrag: (
+        pointerEvent: PointerEvent | Record<string, any>,
+        spec: WindowTransferDragSpec
+    ) => Promise<Readonly<WindowTransferResult>>;
 }
 
 /** Frozen mount context passed into `registerWindowType({ mount })` for each window instance. */
@@ -712,14 +844,18 @@ interface MountedWindowShell {
     deliverExternalFileDrop: (payload: ExternalFileDropEvent) => boolean;
     dispose: () => void;
     focusTile?: () => void;
+    getAcceptedDropTypes?: () => ReadonlyArray<string>;
+    getBodyClientRect?: () => DOMRect | null;
     getDrawerAvailability: () => { bottom: boolean; left: boolean; right: boolean };
     getDrawerState: () => WindowDrawerState;
+    getDropTargets?: () => ReadonlyArray<RegisteredWindowDropTarget>;
     mountPlugin: (
         typeSpec: TileWindowTypeRegistration | null,
         workspaceId: number,
         mountExtras?: { launchParams?: Record<string, unknown> | null; restoredState?: unknown }
     ) => void;
     root: HTMLElement;
+    setDragSourceKeepAlive?: (active: boolean) => void;
     setDrawerHeightLive: (nextHeightPx: number) => number;
     setDrawerWidthLive: (side: "left" | "right", nextWidthPx: number) => number;
     setExternalDrawerMirror: (
@@ -738,6 +874,7 @@ interface MountedWindowShell {
     ) => void;
     setFocused: (focused: boolean) => void;
     setHidden: (hidden: boolean) => void;
+    setTransferDropState?: (state: "rejected" | "valid" | null) => void;
     syncRecord: (nextRecord: TileWindowRecord) => void;
     toggleDrawer: (side: WindowDrawerSide, explicitOpen?: boolean | null) => boolean;
     typeId: string;
@@ -1121,6 +1258,10 @@ interface MountNomPluginElementOptions {
     }) => void;
     onSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
     onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
+    onTransferCancel?: (payload: Record<string, any>) => void;
+    onTransferChannelClosed?: () => void;
+    onTransferEnd?: (payload: Record<string, any>) => void;
+    onTransferMove?: (payload: Record<string, any>) => void;
     sanitizeNomContext?: ((nomContext: NomHandlerViewContext) => NomHandlerViewContext) | null;
     stylesSource?: string | null;
     transport: StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined;
@@ -1201,6 +1342,10 @@ interface MountSandboxedPluginIframeOptions {
     onPluginError?: (message: string) => void;
     onSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
     onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
+    onTransferCancel?: (payload: Record<string, any>) => void;
+    onTransferChannelClosed?: () => void;
+    onTransferEnd?: (payload: Record<string, any>) => void;
+    onTransferMove?: (payload: Record<string, any>) => void;
     plugin:
         | PluginDescriptor
         | {
@@ -1243,11 +1388,16 @@ interface MountSandboxedPluginIframeOptions {
         getMetrics?: () => WindowMetrics;
         setBeforeCloseGuardActive?: (active: boolean) => void;
         setDirty?: (dirty: boolean) => void;
+        setDropTargetConfig?: (config: { accepts: ReadonlyArray<string>; active: boolean }) => void;
         setHeaderActions?: (actions: WindowHeaderActionDescriptor[]) => void;
         setHeaderBadge?: (text: string | null, tone?: string) => void;
         setIcon?: (iconName: string) => void;
         setSubtitle?: (subtitle: string | null) => void;
         setTitle?: (title: string) => void;
+        startTransferDrag?: (payload: Record<string, any>) => {
+            reason?: string;
+            sessionId: number | null;
+        };
         syncDrawers?: (payload: Record<string, any>) => void;
     } | null;
     workspaceId?: number;
@@ -1262,6 +1412,16 @@ interface SandboxedIframeMountHandle {
     readonly isInitialized: boolean;
     ready: Promise<boolean>;
     requestBeforeClose: (timeoutMs?: number) => Promise<boolean>;
+    requestTransferDrop: (
+        sessionId: number,
+        transfer: Readonly<WindowTransferDropPayload>,
+        timeoutMs?: number
+    ) => Promise<unknown>;
+    requestTransferOver: (
+        sessionId: number,
+        offer: Readonly<WindowTransferOffer>,
+        timeoutMs?: number
+    ) => Promise<unknown>;
     retry: () => Promise<boolean>;
     sendEvent: (eventName: string, payload?: unknown) => boolean;
     sendNomUpdate: (nextNomContext: NomHandlerViewContext) => void;
@@ -1845,6 +2005,24 @@ interface ShellPluginManagerContext {
     commandRegistry?: ShellCommandRegistry;
     contextMenu: ContextMenuController;
     copyText?: (text: string) => Promise<boolean>;
+    dataTransferBridge?: {
+        beginExternalDrag: (
+            windowId: string,
+            payload: Record<string, any>
+        ) => { reason?: string; sessionId: number | null };
+        cancelExternalDrag: (windowId: string, payload: Record<string, any>) => void;
+        finishExternalDrag: (windowId: string, payload: Record<string, any>) => void;
+        handleExternalWindowDisconnected: (windowId: string) => void;
+        registerExternalWindow: (
+            windowId: string,
+            bridge: ExternalTransferWindowBridge
+        ) => () => void;
+        setExternalDropTargetConfig: (
+            windowId: string,
+            config: { accepts: ReadonlyArray<string>; active: boolean }
+        ) => void;
+        updateExternalDragMove: (windowId: string, payload: Record<string, any>) => void;
+    };
     dispatchSandboxShortcut?: (shortcut: SandboxShortcutPayload) => void;
     documentObject: Document;
     elements: Record<string, any>;

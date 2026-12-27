@@ -117,7 +117,7 @@
   <rect x="56" y="504" width="558" height="68" rx="5" class="drawer-box" />
   <text x="68" y="524" class="title-sm">Bottom Drawer (opt-in, default height 160px)</text>
   <text x="68" y="543" class="label-muted">e.g. app-log Event detail inspector. Zero drawers registered -&gt; zero drawer header buttons shown.</text>
-  <text x="68" y="560" class="mono">External iframes mirror L/R/B drawers inside the frame coordinated via plugin-bridge/1.</text>
+  <text x="68" y="560" class="mono">External iframes mirror drawers + startDrag/registerDropTarget over plugin-bridge/1.</text>
 
   <!-- Responsive Breakpoint Strip -->
   <rect x="44" y="596" width="582" height="122" rx="6" class="sub-card" />
