@@ -171,7 +171,7 @@
     <text x="14" y="107" class="label-muted">• Direct frozen capability proxies</text>
     <text x="14" y="122" class="label-muted">• Shared STRATOMICON_UI + WindowShell</text>
     <text x="14" y="137" class="label-muted">• Zero hardcoded Shell DOM hooks</text>
-    <text x="14" y="158" class="mono">app-docs/sync/log, app-images/gallery, pdf</text>
+    <text x="14" y="158" class="mono">app-docs/sync/log, app-images/gallery/pdf</text>
     <text x="14" y="173" class="label-muted">Adds Core-only host admin methods</text>
   </g>
 

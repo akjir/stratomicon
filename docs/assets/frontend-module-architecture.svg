@@ -210,7 +210,7 @@
   <line x1="1000" y1="325" x2="1160" y2="325" stroke="#2c4461" />
   <text x="1000" y="343" class="label-muted">• app-docs / sync / log (req)</text>
   <text x="1000" y="359" class="label-muted">• app-images / gallery (opt)</text>
-  <text x="1000" y="375" class="label-muted">• pdf (optional core + WASM)</text>
+  <text x="1000" y="375" class="label-muted">• app-pdf (optional core + WASM)</text>
   <text x="1000" y="395" class="mono">0 frontend/ imports</text>
   <text x="1000" y="409" class="mono-muted">Frozen context.* only</text>
 

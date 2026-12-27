@@ -2,7 +2,7 @@
 
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
-This reference documents every public function, namespace, event, permission gate, numeric bound, and security boundary exposed by the Stratomicon **Tile App Shell** and **Plugin Runtime**. It covers both **Verified Core plugins** (`app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `pdf`) and **Sandboxed External plugins** (`<iframe sandbox="allow-scripts">` over `plugin-bridge/1` RPC, Declarative-Only plugins, and `wasmi` ABI v2 modules).
+This reference documents every public function, namespace, event, permission gate, numeric bound, and security boundary exposed by the Stratomicon **Tile App Shell** and **Plugin Runtime**. It covers both **Verified Core plugins** (`app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `app-pdf`) and **Sandboxed External plugins** (`<iframe sandbox="allow-scripts">` over `plugin-bridge/1` RPC, Declarative-Only plugins, and `wasmi` ABI v2 modules).
 
 For visual walkthroughs and step-by-step tutorials, see the [Plugin Capabilities and Delivery Guide](plugin-capabilities-overview.md), [Tile Shell Architecture](tile-shell-architecture.md), [Plugin Development Guide](plugins.md), and [UI Kit Developer Guide](ui-kit.md). For normative contracts, see [STRAT-PLUGIN `0.4.0`](../specs/strat-plugin-spec-0.4.0.md) (and working draft [`0.5.0-draft`](../specs/strat-plugin-spec-0.5.0-draft.md)), [UI Framework `0.2.0`](../specs/strat-ui-framework-spec-0.2.0.md), and [UI Kit `0.1.0`](../specs/strat-ui-kit-spec-0.1.0.md) (and working draft [`0.2.0-draft`](../specs/strat-ui-kit-spec-0.2.0-draft.md)).
 

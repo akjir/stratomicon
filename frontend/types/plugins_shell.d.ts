@@ -1271,6 +1271,7 @@ interface PluginFileHostContext {
         relativePath: string;
         sizeBytes: number;
     };
+    files?: Readonly<PluginFilesApi>;
     handler: Readonly<FileHandlerSpec>;
     hasWasm: boolean;
     log: Readonly<PluginLogApi>;

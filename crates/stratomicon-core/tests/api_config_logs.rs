@@ -155,7 +155,7 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
         .expect("allowing external plugins must succeed");
 
     let server_scope = ConfigScope::module("server").expect("server scope");
-    let pdf_scope = ConfigScope::plugin("pdf").expect("pdf scope");
+    let pdf_scope = ConfigScope::plugin("app-pdf").expect("app-pdf scope");
     let other_plugin_scope = ConfigScope::plugin("silent-plugin").expect("other plugin scope");
 
     let updated = core
@@ -166,15 +166,20 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
             && updated.raw_nom.contains("auto_start true\n")
     );
 
-    // Core pdf plugin holds config:read and config:write: can read server/global and write own scope
+    // Core app-pdf plugin holds config:read and config:write: can read server/global and write own scope
     let read_server_auto = core
-        .plugin_get_config_option("pdf", &server_scope, "auto_start")
-        .expect("pdf plugin with config:read must read module options");
+        .plugin_get_config_option("app-pdf", &server_scope, "auto_start")
+        .expect("app-pdf plugin with config:read must read module options");
     assert_eq!(read_server_auto, Some(ConfigValue::Bool(true)));
 
     let pdf_section = core
-        .plugin_set_config_option("pdf", &pdf_scope, "default_zoom", ConfigValue::Integer(150))
-        .expect("pdf plugin with config:write must write its own scope");
+        .plugin_set_config_option(
+            "app-pdf",
+            &pdf_scope,
+            "default_zoom",
+            ConfigValue::Integer(150),
+        )
+        .expect("app-pdf plugin with config:write must write its own scope");
     assert_eq!(
         pdf_section.get("default_zoom"),
         Some(&ConfigValue::Integer(150))
@@ -182,12 +187,17 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
 
     // Plugin CANNOT write to module scopes (server/core/global) or another plugin's scope!
     assert!(matches!(
-        core.plugin_set_config_option("pdf", &server_scope, "auto_start", ConfigValue::Bool(false)),
+        core.plugin_set_config_option(
+            "app-pdf",
+            &server_scope,
+            "auto_start",
+            ConfigValue::Bool(false)
+        ),
         Err(CoreError::ConfigScopeForbidden)
     ));
     assert!(matches!(
         core.plugin_set_config_option(
-            "pdf",
+            "app-pdf",
             &other_plugin_scope,
             "hijack",
             ConfigValue::Bool(true)
@@ -434,9 +444,10 @@ fn core_api_verified_core_load_logs_unwhitelisted_rejections() {
     let config_file = temp_vault.join(".stratomicon").join("config.nom");
     let core_plugins_dir = common::repo_core_plugins_dir();
     let pdf_hash =
-        stratomicon_plugin::compute_directory_package_sha256(&core_plugins_dir.join("pdf"))
-            .expect("hash pdf");
-    let whitelist = CorePluginWhitelist::from_static_pairs(&[("pdf", &pdf_hash)]).expect("list");
+        stratomicon_plugin::compute_directory_package_sha256(&core_plugins_dir.join("app-pdf"))
+            .expect("hash app-pdf");
+    let whitelist =
+        CorePluginWhitelist::from_static_pairs(&[("app-pdf", &pdf_hash)]).expect("list");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
@@ -452,7 +463,7 @@ fn core_api_verified_core_load_logs_unwhitelisted_rejections() {
     let report = core
         .configure_core_plugins_dir_verified(&core_plugins_dir, &whitelist, &[])
         .expect("verified load must succeed");
-    assert_eq!(report.loaded_ids, vec!["pdf".to_owned()]);
+    assert_eq!(report.loaded_ids, vec!["app-pdf".to_owned()]);
     assert_ne!(report.rejected, Vec::new());
 
     let snapshot = core.get_log_snapshot();
@@ -555,7 +566,12 @@ fn plugin_scoped_config_apis_enforce_core_module_ownership() {
     ));
 
     assert!(matches!(
-        core.plugin_set_config_option("pdf", &editor_scope, "tab_width", ConfigValue::Integer(8)),
+        core.plugin_set_config_option(
+            "app-pdf",
+            &editor_scope,
+            "tab_width",
+            ConfigValue::Integer(8)
+        ),
         Err(CoreError::ConfigScopeForbidden)
     ));
     assert!(matches!(
@@ -929,7 +945,7 @@ fn plugin_log_deltas_batches_retained_files_and_core_permissions_work_end_to_end
         ))
     ));
     assert!(matches!(
-        core.plugin_list_log_files("pdf"),
+        core.plugin_list_log_files("app-pdf"),
         Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
     ));
     assert!(matches!(
@@ -939,7 +955,7 @@ fn plugin_log_deltas_batches_retained_files_and_core_permissions_work_end_to_end
         ))
     ));
     assert!(matches!(
-        core.plugin_require_log_permission("pdf", true),
+        core.plugin_require_log_permission("app-pdf", true),
         Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
     ));
 
@@ -1302,19 +1318,19 @@ fn rate_limited_plugin_log_event_batch_and_wasm_emit_logs_updated_for_coalesced_
         "plugin_log_batch must emit CoreEvent::LogsUpdated for coalesced plugin.log.rate_limited warning"
     );
 
-    // 3. apply_wasm_log_entries path on `pdf`: exhaust 128 events, then commit WASM response with 1 log.
+    // 3. apply_wasm_log_entries path on `app-pdf`: exhaust 128 events, then commit WASM response with 1 log.
     for _ in 0..4 {
         let _ = core
-            .plugin_log_batch("pdf", &make_batch(32))
-            .expect("fill pdf rate-limit bucket");
+            .plugin_log_batch("app-pdf", &make_batch(32))
+            .expect("fill app-pdf rate-limit bucket");
     }
     let prepared = core
         .prepare_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "sample.pdf" }),
         )
-        .expect("prepare pdf command");
+        .expect("prepare app-pdf command");
     let seq_before_wasm = core.get_runtime_status().event_seq;
     let warn_before_wasm = core.get_log_snapshot().warning_count;
     core.commit_plugin_command(
@@ -1323,7 +1339,7 @@ fn rate_limited_plugin_log_event_batch_and_wasm_emit_logs_updated_for_coalesced_
             "logs": [{ "level": "info", "event": "wasm.drop" }]
         }),
     )
-    .expect("commit pdf response with rate-limited log");
+    .expect("commit app-pdf response with rate-limited log");
     assert_eq!(core.get_log_snapshot().warning_count, warn_before_wasm + 1);
     let wasm_emitted = match core.events_since(seq_before_wasm) {
         EventReplay::Events(envelopes) => envelopes

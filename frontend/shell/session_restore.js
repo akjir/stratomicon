@@ -58,10 +58,16 @@ import {
  */
 
 const LEGACY_PLUGIN_STATE_SOURCES = Object.freeze(
-    new Map([["app-docs", "app-base"]])
+    new Map([
+        ["app-docs", "app-base"],
+        ["app-pdf", "pdf"],
+    ])
 );
 const LEGACY_WINDOW_PLUGIN_ALIASES = Object.freeze(
-    new Map([["app-base", "app-docs"]])
+    new Map([
+        ["app-base", "app-docs"],
+        ["pdf", "app-pdf"],
+    ])
 );
 const LEGACY_WINDOW_TYPE_ALIASES = Object.freeze(
     new Map([["app-base:nom-workspace", "app-docs:documents"]])

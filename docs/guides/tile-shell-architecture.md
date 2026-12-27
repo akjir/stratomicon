@@ -107,8 +107,8 @@ From a plugin's viewpoint, **no plugin ever touches Shell DOM, `fetch()`, or Tau
 
 1. **External JS UI plugins** sit behind a hard `<iframe sandbox="allow-scripts">` wall (opaque `"null"` origin, SHA-256-pinned CSP, `connect-src 'none'`). Inside their window, they still get full visual freedom (`stratomicon-ui.css`, all 7 safe-DOM `context.ui` namespaces with 19 component builders, live theme/density/motion sync, Command Palette actions via `context.shell.registerCommand`, and `windowShell` drawers coordinated with the host window header over `plugin-bridge/1` RPC). If an external frame fails or crashes, an in-place crash card offers `"Retry plugin"` (`handle.retry()`) without disturbing BSP tile geometry.
 2. **Declarative-only plugins** (`task-tracker`) execute zero JavaScript and zero WebAssembly; the Shell renders their `.nom` view definitions natively as multi-window tiles with Kanban board drag-and-drop, roving-tabindex keyboard row navigation, and persisted filter/sort state.
-3. **Sandboxed WASM plugins** (`pdf` or external compute) run in a fuel-metered, memory-capped `wasmi` ABI v2 sandbox reading files only via streaming host slices, with hash-pinned user approval for external binaries.
-4. **Verified Core plugins (`app-docs`, `app-sync`, `app-log` mandatory; `app-images`, `app-gallery`, `pdf` optional)** are verified at build time by the SHA-256 Core whitelist (`crates/stratomicon-app/build.rs`) and run in the Shell realm for zero-latency 60fps typing. Crucially, `app-docs`, `app-sync`, `app-log`, `app-images`, and `app-gallery` have **zero hardcoded hooks in `frontend/`**: they use the exact same `context.shell`, `windowShell`, `context.ui`, and `context.state` abstractions as any other plugin.
+3. **Sandboxed WASM plugins** (`app-pdf` or external compute) run in a fuel-metered, memory-capped `wasmi` ABI v2 sandbox reading files only via streaming host slices, with hash-pinned user approval for external binaries.
+4. **Verified Core plugins (`app-docs`, `app-sync`, `app-log` mandatory; `app-images`, `app-gallery`, `app-pdf` optional)** are verified at build time by the SHA-256 Core whitelist (`crates/stratomicon-app/build.rs`) and run in the Shell realm for zero-latency 60fps typing. Crucially, `app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, and `app-pdf` have **zero hardcoded hooks in `frontend/`**: they use the exact same `context.shell`, `windowShell`, `context.ui`, and `context.state` abstractions as any other plugin.
 
 ### Example: How Entity-Blind Routing Works Without Hardcoding `app-docs`
 
@@ -130,7 +130,7 @@ sequenceDiagram
     Notes->>Notes: Open document view & scroll to block
 ```
 
-If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, mandatory Core `app-docs`, `app-log`, and `app-sync` are completely absent (while optional Core `app-images`, `app-gallery`, and `pdf` are independently toggleable in Settings -> Plugins) and the bare Tile Shell still works cleanly with Workspaces `1..9`, Vault switching, Settings, External plugins, and Declarative views.
+If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, mandatory Core `app-docs`, `app-log`, and `app-sync` are completely absent (while optional Core `app-images`, `app-gallery`, and `app-pdf` are independently toggleable in Settings -> Plugins) and the bare Tile Shell still works cleanly with Workspaces `1..9`, Vault switching, Settings, External plugins, and Declarative views.
 
 ## 8. Frontend Module Structure and Enforced Layer DAG
 

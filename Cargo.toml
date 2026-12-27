@@ -9,7 +9,7 @@ members = [
     "crates/stratomicon-app",
 ]
 exclude = [
-    "plugins/core/pdf/wasm",
+    "plugins/core/app-pdf/wasm",
 ]
 resolver = "2"
 

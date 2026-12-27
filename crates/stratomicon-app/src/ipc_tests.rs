@@ -316,7 +316,7 @@ fn app_state_dispatches_vault_files_runs_pdf_wasm_and_persists_raw_text() {
         .expect("list_plugins must succeed");
     assert!(plugins
         .iter()
-        .any(|plugin| plugin.id == "pdf" && plugin.risk_label == "High (WASM)"));
+        .any(|plugin| plugin.id == "app-pdf" && plugin.risk_label == "High (WASM)"));
 
     let opened_pdf = state
         .core()
@@ -328,17 +328,17 @@ fn app_state_dispatches_vault_files_runs_pdf_wasm_and_persists_raw_text() {
             ref plugin_id,
             wasm_enabled: true,
             ..
-        } if plugin_id == "pdf"
+        } if plugin_id == "app-pdf"
     ));
 
     let metadata = state
         .core()
         .invoke_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "paper.pdf" }),
         )
-        .expect("pdf WASM command must succeed over AppState");
+        .expect("app-pdf WASM command must succeed over AppState");
     assert_eq!(metadata["pdfVersion"], Value::String("1.5".into()));
     assert_eq!(metadata["isValidPdf"], Value::Bool(true));
 
@@ -511,27 +511,27 @@ fn verify_app_state_plugin_config_isolation(state: &AppState) {
     let read_auto = state
         .core()
         .plugin_get_config(
-            "pdf",
+            "app-pdf",
             ConfigScopeDto {
                 kind: "module".into(),
                 name: "server".into(),
             },
             Some("auto_start"),
         )
-        .expect("pdf plugin must read server.auto_start");
+        .expect("app-pdf plugin must read server.auto_start");
     assert_eq!(read_auto, Value::Bool(true));
 
     let pdf_cfg = state
         .core()
-        .plugin_set_config_option("pdf", None, "default_zoom", &serde_json::json!(110))
-        .expect("pdf plugin must set own config option");
+        .plugin_set_config_option("app-pdf", None, "default_zoom", &serde_json::json!(110))
+        .expect("app-pdf plugin must set own config option");
     assert_eq!(pdf_cfg["default_zoom"], serde_json::json!(110));
 
     assert_eq!(
         state
             .core()
             .plugin_set_config_option(
-                "pdf",
+                "app-pdf",
                 Some(ConfigScopeDto {
                     kind: "module".into(),
                     name: "server".into(),
@@ -618,7 +618,7 @@ fn app_state_verifies_core_plugin_whitelist_and_enforces_logging_isolation() {
     assert_eq!(
         state
             .core()
-            .plugin_get_logs("pdf")
+            .plugin_get_logs("app-pdf")
             .expect_err("core plugin without log:read must not read full logs")
             .code(),
         "plugin_permission_denied"
@@ -657,7 +657,7 @@ fn setup_verified_logging_app_state(temp_root: &Path) -> AppState {
     assert_eq!(report.rejected, Vec::new());
     assert!(report.loaded_ids.iter().any(|id| id == "app-docs"));
     assert!(report.loaded_ids.iter().any(|id| id == "app-log"));
-    assert!(report.loaded_ids.iter().any(|id| id == "pdf"));
+    assert!(report.loaded_ids.iter().any(|id| id == "app-pdf"));
 
     let ext_dir = temp_vault
         .join(".stratomicon")
@@ -875,15 +875,15 @@ fn app_state_lists_sets_and_routes_file_handlers_with_camel_case_json() {
     assert_eq!(encoded_entry["isBinary"], Value::Bool(true));
     assert_eq!(
         encoded_entry["defaultPluginId"],
-        Value::String("pdf".into())
+        Value::String("app-pdf".into())
     );
     assert_eq!(
         encoded_entry["effectiveHandler"],
-        Value::String("plugin:pdf".into())
+        Value::String("plugin:app-pdf".into())
     );
     assert_eq!(
         encoded_entry["availablePlugins"][0]["handlerId"],
-        Value::String("plugin:pdf".into())
+        Value::String("plugin:app-pdf".into())
     );
 
     let binary_opened = state
@@ -1105,8 +1105,8 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
 
     let denied = state
         .core()
-        .plugin_move_vault_file("pdf", "archive/final.txt", "final.txt", None)
-        .expect_err("pdf plugin without file:write must be denied");
+        .plugin_move_vault_file("app-images", "archive/final.txt", "final.txt", None)
+        .expect_err("app-images plugin without file:write must be denied");
     assert_eq!(denied.code(), "plugin_permission_denied");
 
     let _ = fs::remove_dir_all(&workspace);
@@ -1201,8 +1201,8 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
     assert_eq!(
         state
             .core()
-            .plugin_rename_folder("pdf", "journal", "blocked")
-            .expect_err("pdf without file:write must be denied")
+            .plugin_rename_folder("app-images", "journal", "blocked")
+            .expect_err("app-images without file:write must be denied")
             .code(),
         "plugin_permission_denied"
     );

@@ -58,7 +58,7 @@ Full & Inner-Loop Modes:
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
                         tiling, plugin-host, views, shell, root, all). Repeatable.
   --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-images, app-log,
-                        app-sync, pdf). Repeatable.
+                        app-pdf, app-sync). Repeatable.
 
 Modifiers:
   --e2e                 Also run headless Chromium CDP E2E smoke suite (scripts/run-frontend-e2e.mjs).
@@ -653,8 +653,10 @@ tests_for_core_plugin() {
                 tests/frontend/conflict_resolution_ui.test.mjs \
                 tests/frontend/app_docs_finalization.test.mjs
             ;;
-        pdf)
-            printf '%s\n' tests/frontend/plugins_and_files.test.mjs
+        app-pdf)
+            printf '%s\n' \
+                tests/frontend/app_pdf.test.mjs \
+                tests/frontend/plugins_and_files.test.mjs
             ;;
         *)
             echo "Unknown Core plugin: $1" >&2
@@ -790,9 +792,9 @@ run_scoped_verification() {
                     crate_dir="${crate_dir%%/*}"
                     crates+=("$crate_dir")
                     ;;
-                plugins/core/pdf/wasm/*)
+                plugins/core/app-pdf/wasm/*)
                     crates+=(pdf-wasm)
-                    plugins+=(pdf)
+                    plugins+=(app-pdf)
                     ;;
                 plugins/core/*/*)
                     local plugin_id="${file_path#plugins/core/}"
@@ -861,7 +863,7 @@ run_scoped_verification() {
     # 1. Scoped rule & hygiene checks.
     for item in "${unique_crates[@]}"; do
         if [[ "$item" == "pdf-wasm" ]]; then
-            rule_paths+=("plugins/core/pdf/wasm")
+            rule_paths+=("plugins/core/app-pdf/wasm")
         else
             rule_paths+=("crates/${item}")
         fi
@@ -921,14 +923,14 @@ run_scoped_verification() {
             done
             run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${pkg_args[@]}" --lib --tests --no-fail-fast
         fi
-        if [[ "$run_wasm" == "true" && -f plugins/core/pdf/wasm/Cargo.toml ]]; then
-            echo "[scope] Checking pdf/wasm fmt, Clippy, and tests..."
-            run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/pdf/wasm/Cargo.toml -- --check
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --all-targets -- -D warnings
+        if [[ "$run_wasm" == "true" && -f plugins/core/app-pdf/wasm/Cargo.toml ]]; then
+            echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
+            run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/app-pdf/wasm/Cargo.toml -- --check
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --all-targets -- -D warnings
             if has_rust_target "wasm32-unknown-unknown"; then
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
             fi
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/pdf/wasm/Cargo.toml --no-fail-fast
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --no-fail-fast
         fi
     fi
 
@@ -943,11 +945,11 @@ run_scoped_verification() {
         while IFS= read -r test_file; do
             [[ -f "$test_file" ]] && collected_js_tests+=("$test_file")
         done < <(tests_for_core_plugin "$item")
-        if [[ "$item" == "pdf" && -f plugins/core/pdf/wasm/Cargo.toml ]] && ! printf '%s\n' "${unique_crates[@]:-}" | grep -Fxq "pdf-wasm"; then
-            echo "[scope] Checking pdf/wasm fmt, Clippy, and tests..."
-            run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/pdf/wasm/Cargo.toml -- --check
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --all-targets -- -D warnings
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/pdf/wasm/Cargo.toml --no-fail-fast
+        if [[ "$item" == "app-pdf" && -f plugins/core/app-pdf/wasm/Cargo.toml ]] && ! printf '%s\n' "${unique_crates[@]:-}" | grep -Fxq "pdf-wasm"; then
+            echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
+            run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/app-pdf/wasm/Cargo.toml -- --check
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --all-targets -- -D warnings
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --no-fail-fast
         fi
     done
     for item in "${extra_js_tests[@]}"; do

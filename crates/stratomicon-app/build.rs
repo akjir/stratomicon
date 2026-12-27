@@ -28,8 +28,8 @@ const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &[
     "app-gallery",
     "app-images",
     "app-log",
+    "app-pdf",
     "app-sync",
-    "pdf",
 ];
 
 /// Relative path from this crate root to the bundled Core plugins workspace directory.

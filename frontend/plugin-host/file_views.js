@@ -21,6 +21,7 @@ import {
 } from "./lazy_runtime.js";
 import {
     createScopedPluginConfigApi,
+    createScopedPluginFilesApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
 import { acquirePluginStylesheet } from "./style_registry.js";
@@ -287,6 +288,7 @@ export async function mountPluginHostView(container, openedFile, options) {
                 relativePath: openedFile.relativePath,
                 sizeBytes: openedFile.sizeBytes,
             }),
+            files: createScopedPluginFilesApi(scopedTransport, targetPlugin),
             handler: freezeFileHandlerSpec(openedFile.handler),
             hasWasm: Boolean(openedFile.hasWasm),
             log: createPluginLogApi(scopedTransport, openedFile.pluginId),

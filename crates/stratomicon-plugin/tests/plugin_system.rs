@@ -96,7 +96,7 @@ fn file_classifier_routes_all_four_dispatch_paths_accurately() {
     let loaded = registry
         .load_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins directory must load");
-    assert!(loaded >= 1, "core pdf plugin must load");
+    assert!(loaded >= 1, "core app-pdf plugin must load");
 
     // 1. Native .nom document
     assert_eq!(
@@ -122,12 +122,18 @@ fn file_classifier_routes_all_four_dispatch_paths_accurately() {
         matches!(
             &pdf_dispatch,
             FileDispatchResult::PluginHandled {
+                handler,
                 plugin_id,
                 ui_entry: Some(entry),
+                ui_styles: Some(styles),
                 ui_tag_name: Some(tag),
                 has_wasm: true,
                 ..
-            } if plugin_id == "pdf" && entry == "ui/pdf-viewer.js" && tag == "stratomicon-pdf-viewer"
+            } if plugin_id == "app-pdf"
+                && entry == "ui/app-pdf.js"
+                && styles == "ui/app-pdf.css"
+                && tag == "stratomicon-pdf-viewer"
+                && handler.window_slot.as_deref() == Some("viewer")
         ),
         "expected PluginHandled for .pdf, got {pdf_dispatch:?}"
     );
@@ -306,7 +312,7 @@ fn sync_rule_resolution_returns_pdf_binary_atomic_keep_both_and_handler_preceden
         .expect("core plugins must load");
 
     let pdf_rules = registry.sync_rules_for("papers/architecture.pdf");
-    assert_eq!(pdf_rules.plugin_id.as_deref(), Some("pdf"));
+    assert_eq!(pdf_rules.plugin_id.as_deref(), Some("app-pdf"));
     assert_eq!(pdf_rules.rules.strategy, SyncStrategy::BinaryAtomic);
     assert_eq!(
         pdf_rules.rules.on_conflict,
@@ -346,7 +352,7 @@ plugin 2eXtPdF001 2026-12-06T00:00:00Z {
             .resolve_file_handler("sample.pdf", None)
             .expect("pdf handler must resolve")
             .plugin_id,
-        "pdf",
+        "app-pdf",
         "Core plugin must win over External on equal priority"
     );
 
@@ -387,7 +393,7 @@ plugin 3pRoPdF001 2026-12-06T00:00:00Z {
 #[test]
 fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
     let core_dir = core_plugins_dir();
-    let wasm_artifact = core_dir.join("pdf").join("pdf_inspector.wasm");
+    let wasm_artifact = core_dir.join("app-pdf").join("pdf_toolkit.wasm");
     assert!(
         wasm_artifact.is_file(),
         "expected compiled WASM artifact at {}",
@@ -400,11 +406,12 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         .expect("core plugins directory must load");
 
     let info = registry
-        .inspect_wasm_plugin_info("pdf")
+        .inspect_wasm_plugin_info("app-pdf")
         .expect("stratomicon_plugin_info must execute inside wasmi sandbox");
     assert_eq!(info.abi_version, WASM_ABI_VERSION);
-    assert_eq!(info.plugin_id, "pdf");
-    assert_eq!(info.commands, vec!["inspect_pdf"]);
+    assert_eq!(info.plugin_id, "app-pdf");
+    assert_eq!(info.version, "0.10.0");
+    assert_eq!(info.commands, vec!["inspect_pdf", "plan_pdf_transform"]);
 
     let minimal_pdf = concat!(
         "%PDF-1.6\n",
@@ -417,7 +424,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
     );
     let file_input = WasmFileInput::Bytes(Arc::from(minimal_pdf.as_bytes()));
     let response = registry
-        .invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input)
+        .invoke_command_with_file("app-pdf", "inspect_pdf", &json!({}), &file_input)
         .expect("inspect_pdf command must succeed inside WASM ABI v2 sandbox");
 
     assert_eq!(response["isValidPdf"], json!(true));
@@ -430,15 +437,15 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
 
     // Disabling a plugin evicts its compiled WASM module immediately.
     registry
-        .set_plugin_enabled("pdf", false)
-        .expect("disabling pdf must succeed");
+        .set_plugin_enabled("app-pdf", false)
+        .expect("disabling app-pdf must succeed");
     assert_eq!(registry.cached_wasm_module_count(), 0);
     registry
-        .set_plugin_enabled("pdf", true)
-        .expect("re-enabling pdf must succeed");
+        .set_plugin_enabled("app-pdf", true)
+        .expect("re-enabling app-pdf must succeed");
     let _ = registry
-        .invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input)
-        .expect("re-enabled pdf must recompile and execute");
+        .invoke_command_with_file("app-pdf", "inspect_pdf", &json!({}), &file_input)
+        .expect("re-enabled app-pdf must recompile and execute");
     assert_eq!(registry.cached_wasm_module_count(), 1);
 
     // Disabling WASM globally clears cached modules and causes graceful degradation.
@@ -460,7 +467,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         }
     ));
     assert!(matches!(
-        registry.invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input),
+        registry.invoke_command_with_file("app-pdf", "inspect_pdf", &json!({}), &file_input),
         Err(PluginError::WasmDisabled)
     ));
 
@@ -475,7 +482,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         .load_core_plugins_dir(&core_dir)
         .expect("core plugins must load");
     let fuel_error = fuel_registry
-        .invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input)
+        .invoke_command_with_file("app-pdf", "inspect_pdf", &json!({}), &file_input)
         .expect_err("tight fuel budget must trap guest execution");
     assert!(matches!(
         fuel_error,
@@ -484,10 +491,10 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
 
     // Asset reading contains paths strictly inside the plugin root.
     assert!(registry
-        .read_plugin_asset("pdf", "ui/pdf-viewer.js", 4 * 1024 * 1024)
+        .read_plugin_asset("app-pdf", "ui/app-pdf.js", 4 * 1024 * 1024)
         .is_ok());
     assert!(matches!(
-        registry.read_plugin_asset("pdf", "../pdf/plugin.nom", 4 * 1024 * 1024),
+        registry.read_plugin_asset("app-pdf", "../app-pdf/plugin.nom", 4 * 1024 * 1024),
         Err(PluginError::InvalidRelativePath)
     ));
 }
@@ -751,8 +758,10 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
         .load_core_plugins_dir(&core_plugins_dir())
-        .expect("core plugins dir with app-docs, app-images, app-log, app-sync, pdf must load");
-    assert!(loaded >= 5, "expected all 5 bundled core plugins");
+        .expect(
+            "core plugins dir with app-docs, app-gallery, app-images, app-log, app-pdf, app-sync must load",
+        );
+    assert!(loaded >= 6, "expected all 6 bundled core plugins");
 
     let plugins = registry.list_plugins();
     let app_docs = plugins
@@ -913,6 +922,59 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         stratomicon_plugin::ConfigTierPolicy::DeviceOnly,
         "app-gallery config section must enforce device_only tier policy"
     );
+
+    let app_pdf = plugins
+        .iter()
+        .find(|entry| entry.id == "app-pdf")
+        .expect("bundled optional core app-pdf plugin must be discovered");
+    assert_eq!(app_pdf.name, "PDF viewer");
+    assert_eq!(app_pdf.version, "0.10.0");
+    assert_eq!(app_pdf.origin, PluginOrigin::Core);
+    assert!(!app_pdf.required, "app-pdf must be optional Core");
+    assert!(app_pdf.active);
+    assert!(app_pdf.wasm_declared);
+    assert!(app_pdf.wasm_artifact_available);
+    assert!(app_pdf.wasm_enabled);
+    assert_eq!(
+        app_pdf.permissions,
+        vec![
+            PluginPermission::ConfigRead,
+            PluginPermission::ConfigWrite,
+            PluginPermission::FileRead,
+            PluginPermission::FileWrite,
+            PluginPermission::SyncRules,
+            PluginPermission::WasmExecute,
+        ]
+    );
+    assert_eq!(
+        app_pdf.ui.as_ref().map(|ui| ui.entry.as_str()),
+        Some("ui/app-pdf.js")
+    );
+    assert_eq!(
+        app_pdf.ui.as_ref().and_then(|ui| ui.tag_name.as_deref()),
+        Some("stratomicon-pdf-viewer")
+    );
+    assert_eq!(
+        app_pdf.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
+        Some("ui/app-pdf.css")
+    );
+    assert!(app_pdf.ui_slots.iter().any(|slot| {
+        slot.region == UiRegion::Window
+            && slot.id == "viewer"
+            && slot.title == "PDF viewer"
+            && slot.icon.as_deref() == Some("file-text")
+            && slot.window_mode == Some(WindowMode::Multi)
+            && slot.placement == Some(SlotPlacement::None)
+            && slot.min_width == Some(360)
+            && slot.min_height == Some(260)
+            && slot.order == 22
+    }));
+    assert!(app_pdf.file_handlers.iter().any(|handler| {
+        handler.extensions == vec![".pdf".to_owned()]
+            && handler.mime_types == vec!["application/pdf".to_owned()]
+            && handler.priority == 100
+            && handler.window_slot.as_deref() == Some("viewer")
+    }));
 }
 
 #[test]
@@ -1004,7 +1066,10 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
     let loaded = registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("excluding @required must still load optional core plugins");
-    assert!(loaded >= 1, "expected optional core plugin (pdf) to load");
+    assert!(
+        loaded >= 3,
+        "expected optional core plugins (app-gallery, app-images, app-pdf) to load"
+    );
 
     let plugins = registry.list_plugins();
     assert!(
@@ -1012,17 +1077,21 @@ fn load_core_plugins_dir_excluding_skips_required_and_explicit_ids_while_trackin
         "all required core plugins must be excluded by @required"
     );
     assert!(registry.is_known_core_plugin("app-docs"));
+    assert!(registry.is_known_core_plugin("app-gallery"));
     assert!(registry.is_known_core_plugin("app-images"));
     assert!(registry.is_known_core_plugin("app-log"));
+    assert!(registry.is_known_core_plugin("app-pdf"));
     assert!(registry.is_known_core_plugin("app-sync"));
     assert!(
         !registry.is_known_core_plugin("unknown-external"),
         "unknown plugin IDs must not receive Core quotas"
     );
-    assert!(
-        plugins.iter().any(|entry| entry.id == "pdf"),
-        "non-required core plugin pdf must remain registered"
-    );
+    for optional_id in ["app-gallery", "app-images", "app-pdf"] {
+        assert!(
+            plugins.iter().any(|entry| entry.id == optional_id),
+            "non-required core plugin {optional_id} must remain registered"
+        );
+    }
     assert!(matches!(
         registry.read_plugin_asset("app-docs", "ui/app-docs.js", 4 * 1024 * 1024),
         Err(PluginError::PluginNotFound)
@@ -1053,29 +1122,67 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins() {
+    use stratomicon_plugin::EXCLUDE_REQUIRED_CORE_PLUGINS;
+
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
         .load_core_plugins_dir_excluding(&core_plugins_dir(), &["app-*"])
-        .expect("excluding app-* must load non-app core plugins cleanly");
-    assert!(loaded >= 1, "expected pdf core plugin to load");
+        .expect("excluding app-* must succeed even when every bundled core plugin is app-*");
+    assert_eq!(
+        loaded, 0,
+        "all bundled core plugins use the app-* prefix and must be excluded"
+    );
 
     let plugins = registry.list_plugins();
     assert!(
-        !plugins.iter().any(|entry| entry.id.starts_with("app-")),
-        "app-* wildcard must exclude app-base, app-log, and any future app-* plugin"
+        plugins.is_empty(),
+        "app-* wildcard must exclude all bundled core app-* plugins"
     );
-    assert!(
-        plugins.iter().any(|entry| entry.id == "pdf"),
-        "non-app core plugin pdf must remain loaded"
-    );
+    for excluded_id in [
+        "app-docs",
+        "app-gallery",
+        "app-images",
+        "app-log",
+        "app-pdf",
+        "app-sync",
+    ] {
+        assert!(
+            registry.is_known_core_plugin(excluded_id),
+            "excluded bundled core plugin {excluded_id} must remain tracked as known core"
+        );
+    }
     assert!(matches!(
-        registry.read_plugin_asset("app-base", "ui/app-base.js", 4 * 1024 * 1024),
+        registry.read_plugin_asset("app-docs", "ui/app-docs.js", 4 * 1024 * 1024),
         Err(PluginError::PluginNotFound)
     ));
     assert!(matches!(
         registry.read_plugin_asset("app-log", "ui/app-log.js", 4 * 1024 * 1024),
         Err(PluginError::PluginNotFound)
     ));
+    assert!(matches!(
+        registry.read_plugin_asset("app-pdf", "ui/app-pdf.js", 4 * 1024 * 1024),
+        Err(PluginError::PluginNotFound)
+    ));
+
+    // In contrast, @required excludes only required Core plugins while keeping optional Core
+    // app-* plugins (app-gallery, app-images, app-pdf) active.
+    let mut optional_only_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let optional_loaded = optional_only_registry
+        .load_core_plugins_dir_excluding(&core_plugins_dir(), &[EXCLUDE_REQUIRED_CORE_PLUGINS])
+        .expect("excluding @required must keep optional core app-* plugins active");
+    assert_eq!(optional_loaded, 3);
+    for optional_id in ["app-gallery", "app-images", "app-pdf"] {
+        assert!(
+            optional_only_registry.is_plugin_active(optional_id),
+            "optional core plugin {optional_id} must stay active under @required"
+        );
+    }
+    for required_id in ["app-docs", "app-log", "app-sync"] {
+        assert!(
+            !optional_only_registry.contains_plugin(required_id),
+            "required core plugin {required_id} must be excluded under @required"
+        );
+    }
 
     let temp_root = unique_temp_dir("wildcard-exclude-future");
     let future_app_dir = temp_root.join("app-future");
@@ -1419,13 +1526,13 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
 
     // Core PDF plugin is non-required and disables cleanly across every runtime surface.
     let disabled_pdf = registry
-        .set_plugin_enabled("pdf", false)
-        .expect("disabling core pdf plugin must succeed");
+        .set_plugin_enabled("app-pdf", false)
+        .expect("disabling core app-pdf plugin must succeed");
     assert!(!disabled_pdf.enabled);
     assert!(!disabled_pdf.active);
     assert_eq!(disabled_pdf.status, PluginStatus::Disabled);
     assert!(!disabled_pdf.wasm_enabled);
-    assert!(!registry.is_plugin_active("pdf"));
+    assert!(!registry.is_plugin_active("app-pdf"));
     assert!(registry
         .resolve_file_handler("manual.pdf", Some("application/pdf"))
         .is_none());
@@ -1441,23 +1548,23 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
     ));
     assert!(registry.sync_rules_for("manual.pdf").plugin_id.is_none());
     assert!(matches!(
-        registry.read_plugin_asset("pdf", "ui/pdf-viewer.js", 4 * 1024 * 1024),
+        registry.read_plugin_asset("app-pdf", "ui/app-pdf.js", 4 * 1024 * 1024),
         Err(PluginError::PluginDisabled)
     ));
     assert!(matches!(
-        registry.invoke_command("pdf", "inspect_pdf", &json!({})),
+        registry.invoke_command("app-pdf", "inspect_pdf", &json!({})),
         Err(PluginError::PluginDisabled)
     ));
     assert!(matches!(
-        registry.require_permission("pdf", PluginPermission::ConfigRead),
+        registry.require_permission("app-pdf", PluginPermission::ConfigRead),
         Err(PluginError::PluginDisabled)
     ));
-    assert!(!registry.has_permission("pdf", PluginPermission::ConfigRead));
+    assert!(!registry.has_permission("app-pdf", PluginPermission::ConfigRead));
 
-    // Re-enabling core pdf restores file dispatch, assets, and permissions.
+    // Re-enabling core app-pdf restores file dispatch, assets, and permissions.
     let enabled_pdf = registry
-        .set_plugin_enabled("pdf", true)
-        .expect("re-enabling core pdf must succeed");
+        .set_plugin_enabled("app-pdf", true)
+        .expect("re-enabling core app-pdf must succeed");
     assert!(enabled_pdf.enabled);
     assert!(enabled_pdf.active);
     assert_eq!(enabled_pdf.status, PluginStatus::Active);
@@ -1465,7 +1572,7 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
         .resolve_file_handler("manual.pdf", Some("application/pdf"))
         .is_some());
     assert!(registry
-        .read_plugin_asset("pdf", "ui/pdf-viewer.js", 4 * 1024 * 1024)
+        .read_plugin_asset("app-pdf", "ui/app-pdf.js", 4 * 1024 * 1024)
         .is_ok());
 }
 
@@ -1729,7 +1836,7 @@ plugin 8aLtPdF001 2026-12-06T00:00:00Z {
 
     let initial_pdf_handlers = registry.matching_file_handlers_for_extension(".pdf");
     assert_eq!(initial_pdf_handlers.len(), 1);
-    assert_eq!(initial_pdf_handlers[0].plugin_id, "pdf");
+    assert_eq!(initial_pdf_handlers[0].plugin_id, "app-pdf");
 
     registry.set_allow_external_plugins(true);
     assert!(is_known_handled_extension(&registry, ".ttask"));
@@ -1743,7 +1850,7 @@ plugin 8aLtPdF001 2026-12-06T00:00:00Z {
             .iter()
             .map(|candidate| candidate.plugin_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["pdf", "alt-pdf"]
+        vec!["app-pdf", "alt-pdf"]
     );
 
     let explicit_alt = registry

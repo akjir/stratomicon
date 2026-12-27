@@ -285,22 +285,45 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
         .join("..")
         .join("plugins")
         .join("core")
-        .join("pdf");
+        .join("app-pdf");
 
-    let manifest_bytes = fs::read(source_pdf.join("plugin.nom")).expect("read pdf manifest");
-    let js_bytes = fs::read(source_pdf.join("ui").join("pdf-viewer.js")).expect("read pdf js");
-    let css_bytes = fs::read(source_pdf.join("ui").join("pdf-viewer.css")).expect("read pdf css");
-    let wasm_bytes = fs::read(source_pdf.join("pdf_inspector.wasm")).expect("read pdf wasm");
+    let manifest_bytes = fs::read(source_pdf.join("plugin.nom")).expect("read app-pdf manifest");
+    let wasm_bytes = fs::read(source_pdf.join("pdf_toolkit.wasm")).expect("read app-pdf wasm");
+    let mut ui_files: Vec<(String, Vec<u8>)> = fs::read_dir(source_pdf.join("ui"))
+        .expect("read app-pdf ui dir")
+        .map(|entry| {
+            let entry = entry.expect("ui dir entry");
+            let file_name = entry
+                .file_name()
+                .into_string()
+                .expect("utf-8 ui asset filename");
+            let bytes = fs::read(entry.path()).expect("read ui asset bytes");
+            (format!("ui/{file_name}"), bytes)
+        })
+        .collect();
+    ui_files.sort_by(|left, right| left.0.cmp(&right.0));
 
-    let archive_bytes = build_zip_bytes(&[
-        ZipTestEntry::stored("plugin.nom", &manifest_bytes),
-        ZipTestEntry::stored("ui/", b""),
-        ZipTestEntry::deflated("ui/pdf-viewer.js", &js_bytes),
-        ZipTestEntry::deflated("ui/pdf-viewer.css", &css_bytes),
-        ZipTestEntry::deflated("pdf_inspector.wasm", &wasm_bytes),
-    ])
-    .expect("build pdf zip");
-    fs::write(temp.join("pdf-0.1.0.NOMP"), archive_bytes).expect("write pdf.nomp");
+    let js_bytes = ui_files
+        .iter()
+        .find(|(path, _)| path == "ui/app-pdf.js")
+        .map(|(_, bytes)| bytes.as_slice())
+        .expect("app-pdf must include ui/app-pdf.js");
+    let css_bytes = ui_files
+        .iter()
+        .find(|(path, _)| path == "ui/app-pdf.css")
+        .map(|(_, bytes)| bytes.as_slice())
+        .expect("app-pdf must include ui/app-pdf.css");
+
+    let mut zip_entries: Vec<ZipTestEntry<'_>> = Vec::with_capacity(ui_files.len() + 3);
+    zip_entries.push(ZipTestEntry::stored("plugin.nom", &manifest_bytes));
+    zip_entries.push(ZipTestEntry::stored("ui/", b""));
+    for (entry_path, bytes) in &ui_files {
+        zip_entries.push(ZipTestEntry::deflated(entry_path, bytes));
+    }
+    zip_entries.push(ZipTestEntry::deflated("pdf_toolkit.wasm", &wasm_bytes));
+
+    let archive_bytes = build_zip_bytes(&zip_entries).expect("build app-pdf zip");
+    fs::write(temp.join("app-pdf-0.10.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
@@ -310,32 +333,41 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
 
     let list = registry.list_plugins();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].id, "pdf");
-    assert_eq!(list[0].version, "0.1.0");
+    assert_eq!(list[0].id, "app-pdf");
+    assert_eq!(list[0].version, "0.10.0");
     assert_eq!(list[0].package_format, PluginPackageFormat::Archive);
     assert!(list[0].wasm_artifact_available);
     assert!(list[0].wasm_enabled);
 
     let served_js = registry
-        .read_plugin_asset("pdf", "ui/pdf-viewer.js", 4 * 1024 * 1024)
+        .read_plugin_asset("app-pdf", "ui/app-pdf.js", 4 * 1024 * 1024)
         .expect("js asset must read directly from .nomp");
     assert_eq!(served_js, js_bytes);
 
     let served_css = registry
-        .read_plugin_asset("pdf", "ui/pdf-viewer.css", 4 * 1024 * 1024)
+        .read_plugin_asset("app-pdf", "ui/app-pdf.css", 4 * 1024 * 1024)
         .expect("css asset must read directly from .nomp");
     assert_eq!(served_css, css_bytes);
+
+    for (entry_path, expected_bytes) in &ui_files {
+        let served = registry
+            .read_plugin_asset("app-pdf", entry_path, 4 * 1024 * 1024)
+            .expect("bundled ui asset must read directly from .nomp");
+        assert_eq!(served.as_slice(), expected_bytes.as_slice());
+    }
 
     #[cfg(feature = "wasm-runtime")]
     {
         let info = registry
-            .inspect_wasm_plugin_info("pdf")
+            .inspect_wasm_plugin_info("app-pdf")
             .expect("wasm info must execute from .nomp archive");
-        assert_eq!(info.plugin_id, "pdf");
+        assert_eq!(info.plugin_id, "app-pdf");
+        assert_eq!(info.version, "0.10.0");
+        assert_eq!(info.commands, vec!["inspect_pdf", "plan_pdf_transform"]);
         let minimal_pdf = b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\ntrailer << >>\n%%EOF\n";
         let response = registry
             .invoke_command_with_file(
-                "pdf",
+                "app-pdf",
                 "inspect_pdf",
                 &json!({}),
                 &WasmFileInput::Bytes(Arc::from(minimal_pdf.as_slice())),
@@ -511,8 +543,8 @@ fn discovery_handles_multiple_versions_winning_ties_and_core_origin_isolation() 
     let hijack_dir = unique_temp_dir("core-hijack").expect("temp dir");
     write_nomp_plugin(
         &hijack_dir,
-        "pdf-9.9.9.nomp",
-        &simple_ui_manifest("pdf", "9.9.9", "external"),
+        "app-pdf-9.9.9.nomp",
+        &simple_ui_manifest("app-pdf", "9.9.9", "external"),
         "export const evil = true;",
     )
     .expect("write hijack");
@@ -1917,8 +1949,8 @@ fn tampered_wasm_on_disk_after_whitelist_or_approval_must_not_execute() {
         .join("..")
         .join("plugins")
         .join("core")
-        .join("pdf")
-        .join("pdf_inspector.wasm");
+        .join("app-pdf")
+        .join("pdf_toolkit.wasm");
     let minimal_wasm: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
 
     // 1. Core whitelist-verified plugin whose mod.wasm is swapped on disk before lazy execution.

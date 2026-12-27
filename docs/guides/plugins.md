@@ -26,8 +26,8 @@ Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, an
 | :--- | :--- | :--- | :--- | :--- |
 | **Declarative-Only** | `task-tracker` | Host built-in renderer (0 JS, 0 WASM) | `DataModelOnly` (`Low` risk) | Multi-window (`table`, `list`, `board`) |
 | **External JS UI** | `mock-external` | Dedicated `<iframe sandbox="allow-scripts">` per window | `IframeSandbox` (`Medium (Sandboxed UI)`): opaque `"null"` origin, SHA-256 CSP, `connect-src 'none'`, `plugin-bridge/1` RPC | `window_mode single` or `multi` + in-frame `windowShell` drawers + all 7 `context.ui` namespaces |
-| **Sandboxed WASM** | `pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
-| **Verified Core** | `app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `app-images` (`multi` viewer `placement none` + `window_slot` file/block handlers), `app-gallery` (`single`, `requires app-images`), `pdf` (lazy file handler) |
+| **Sandboxed WASM** | `app-pdf` / external compute | Pure-Rust `wasmi` ABI v2 interpreter | `WasmSandbox` (`High (WASM)`): fuel + 16 MiB RAM cap + streaming file slices; hash-pinned user approval for External | Invoked by file/UI handlers or sync hooks |
+| **Verified Core** | `app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `app-pdf` | App Shell realm (compile-time SHA-256 whitelisted) | `CoreIntegrated` (first-party verified); uses the **exact same public plugin APIs** with zero Shell hardcodes | `app-docs` (`multi`), `app-sync` (`top_bar` + `settings`), `app-log` (`single`), `app-images` (`multi` viewer `placement none` + `window_slot` file/block handlers), `app-gallery` (`single`, `requires app-images`), `app-pdf` (`multi` viewer `placement none` + `window_slot` file handler + optional WASM toolkit) |
 
 ### Window Cardinality, Drag Zones, and Entity-Blind Routing
 
@@ -72,7 +72,7 @@ sequenceDiagram
 Choose the manifest shape matching your plugin:
 
 - **Tile Window plugin** (Windows, Top Bar status pills, Ribbon actions, Settings): export `activate(context)` from `ui.entry` and declare `ui_slot` blocks using the four Tile Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`).
-- **Handler-only Web Component plugin** (lazy `file_handler` like `pdf`, or `.nom` `entity_handler`/`block_handler` like `stratomicon-mermaid`): omit `ui_slot` blocks so the Shell loads the module lazily with `?v=<sha12>` only when a matching file, entity, or block opens.
+- **Handler-only Web Component plugin** (lazy `file_handler` without `window_slot`, or `.nom` `entity_handler`/`block_handler` like `stratomicon-mermaid`): omit `ui_slot` blocks so the Shell loads the module lazily with `?v=<sha12>` only when a matching file, entity, or block opens.
 - **Declarative-only plugin** (`task-tracker`): ship only `ruleset_file` and `view_file` blocks (zero JS, zero WASM). Every view automatically becomes a `window_mode multi` Tile Window!
 
 Example `NOM 1.0.0` (`STRAT-PLUGIN 0.4.0`, `plugin_spec 0.4.0`) manifest for a multi-window Board plugin with Top Bar status, Settings, a `STRAT-RULESET 0.5.0` schema, and device-local config:
@@ -317,7 +317,7 @@ Call `context.state.markDirty()` on restorable UI changes (debounced `450 ms` an
 
 Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when adding custom `.nom` building blocks without extending `STRAT-DOC`:
 
-1. **Three-Tier Naming & Optional Core Parity:** Only mandatory Core `app-docs` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`). Every Optional Core plugin (`app-images`: `app-images_image`, future `table`, `pdf`) and External plugin (`stratomicon-mermaid`: `stratomicon-mermaid_diagram`) MUST declare `namespace <plugin_id>` and `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and `stratomicon-core` (`RulesetOrigin::External`). Disabling the plugin removes its ruleset and block handler so existing blocks render read-only in Display mode while remaining losslessly editable in Raw `.nom` mode.
+1. **Three-Tier Naming & Optional Core Parity:** Only mandatory Core `app-docs` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`). Every Optional Core plugin (`app-images`: `app-images_image`, future `table`) and External plugin (`stratomicon-mermaid`: `stratomicon-mermaid_diagram`) MUST declare `namespace <plugin_id>` and `<plugin_id>_<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and `stratomicon-core` (`RulesetOrigin::External`). Disabling the plugin removes its ruleset and block handler so existing blocks render read-only in Display mode while remaining losslessly editable in Raw `.nom` mode.
 2. **Offline Vendored Assets (`vendor/`):** Place verbatim upstream ESM chunks under `<plugin-root>/vendor/` with upstream license files and `vendor/THIRD_PARTY_NOTICES.json` pinning lowercase SHA-256 digests and GPL-3.0-compatible SPDX licenses (`0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`), checked automatically by `python3 scripts/check-rules.py`.
 3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>`, exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point, and mounting output inside an open `ShadowRoot`.
 4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, and rely on `app-docs`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
@@ -349,16 +349,16 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 - Declares `version 0.10.0`, `required true`, `config_modules logging`, `config_section cfg-config` (`tier_policy device_only`), `region window` (`id log-viewer`, `window_mode single`, `placement bottom`, `mobileLabel "Logs"`), `region top_bar` (`id log-alerts`), and `region settings` (`id diagnostics`).
 - Mounts its virtualized diagnostic console in the central surface (with incremental delta updates, retained file switching, Prev/Next error jumps, and `.log`/JSON export), a Left filter drawer (`Filter` with structured `event:`/`source:`/`level:`/`-exclude` search), a Bottom event detail drawer (`Event detail` with structured fields and copy actions), and a Right diagnostics drawer (`Diagnostics` with logger runtime telemetry, SQLite index health, and `CoreBridge` lock metrics). Clicking the bottom Ribbon button or Top Bar alert pill focuses the single live instance across all workspaces.
 
-### Optional Core File-Handler + WASM ABI v2: `pdf` (`plugins/core/pdf/`)
+### Optional Core Multi-Window PDF Viewer + WASM Toolkit: `app-pdf` (`plugins/core/app-pdf/`)
 
-- Declares `version 0.1.0`, `.pdf` `file_handler`, `sync` rules (`binary_atomic`), and optional `wasmi` ABI v2 binary (`pdf_inspector.wasm`, `stratomicon-pdf-inspector` `0.1.0`) streaming files in `64 KiB` slices via `stratomicon_host::{file_size, read_file_slice}`.
+- Declares `version 0.10.0`, optional Core (`required false`), `.pdf` `file_handler` with `window_slot viewer`, `region window` (`id viewer`, `window_mode multi`, `placement none`, no Ribbon icon), Right `WindowShell` drawers (`Inspector` and `Tools`), `<stratomicon-pdf-viewer>` embedded fallback, `sync` rules (`binary_atomic`), and optional `wasmi` ABI v2 binary (`pdf_toolkit.wasm`, `stratomicon-pdf-toolkit` `0.10.0`, commands `inspect_pdf` and `plan_pdf_transform`) streaming files in `64 KiB` slices via `stratomicon_host::{file_size, read_file_slice}` with non-destructive single-PDF transforms (extract, remove with object GC, split, rotate/reorder, edit or strip `/Info` metadata).
 - Build, test, and package:
 
 ```bash
-cargo test --manifest-path plugins/core/pdf/wasm/Cargo.toml
+cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml
 rustup target add wasm32-unknown-unknown
 ./scripts/build-plugin-wasm.sh
-./scripts/pack-plugin.sh plugins/core/pdf
+./scripts/pack-plugin.sh plugins/core/app-pdf
 ```
 
 ### Reference External Sandboxed Tile Window Plugin: `mock-external` (`plugins/examples/mock-external/`)

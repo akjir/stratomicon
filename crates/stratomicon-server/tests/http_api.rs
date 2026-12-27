@@ -574,14 +574,14 @@ mod tests {
         .await;
         assert_eq!(open_pdf_status, StatusCode::OK);
         assert_eq!(opened_pdf["kind"], json!("plugin_handled"));
-        assert_eq!(opened_pdf["pluginId"], json!("pdf"));
+        assert_eq!(opened_pdf["pluginId"], json!("app-pdf"));
 
         let (invoke_status, pdf_meta) = send_json(
             &router,
             Method::POST,
             "/api/plugins/invoke",
             Some(json!({
-                "pluginId": "pdf",
+                "pluginId": "app-pdf",
                 "command": "inspect_pdf",
                 "payload": { "relativePath": "manual.pdf" }
             })),
@@ -607,7 +607,7 @@ mod tests {
         )
         .await;
         assert_eq!(sync_status, StatusCode::OK);
-        assert_eq!(sync_rules["pluginId"], json!("pdf"));
+        assert_eq!(sync_rules["pluginId"], json!("app-pdf"));
 
         let (open_txt_status, opened_txt) = send_json(
             router,
@@ -666,7 +666,7 @@ mod tests {
         let (asset_status, asset_headers, asset_bytes) = send_raw(
             router,
             Method::GET,
-            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            "/api/plugins/app-pdf/assets/ui/app-pdf.js",
             &[],
         )
         .await;
@@ -686,7 +686,7 @@ mod tests {
         let (asset_escape_status, _, _) = send_raw(
             router,
             Method::GET,
-            "/api/plugins/pdf/assets/%2e%2e/Cargo.toml",
+            "/api/plugins/app-pdf/assets/%2e%2e/Cargo.toml",
             &[],
         )
         .await;
@@ -730,7 +730,7 @@ mod tests {
             .as_array()
             .expect("plugins")
             .iter()
-            .any(|entry| entry["id"] == "pdf" && entry["wasmEnabled"] == false));
+            .any(|entry| entry["id"] == "app-pdf" && entry["wasmEnabled"] == false));
     }
 
     #[tokio::test]
@@ -890,7 +890,7 @@ mod tests {
             Method::POST,
             "/api/plugins/config/get",
             Some(json!({
-                "pluginId": "pdf",
+                "pluginId": "app-pdf",
                 "scope": { "kind": "module", "name": "server" },
                 "key": "auto_start"
             })),
@@ -905,7 +905,7 @@ mod tests {
             Method::POST,
             "/api/plugins/config/set",
             Some(json!({
-                "pluginId": "pdf",
+                "pluginId": "app-pdf",
                 "key": "default_zoom",
                 "value": 125
             })),
@@ -920,7 +920,7 @@ mod tests {
             Method::POST,
             "/api/plugins/config/set",
             Some(json!({
-                "pluginId": "pdf",
+                "pluginId": "app-pdf",
                 "scope": { "kind": "module", "name": "server" },
                 "key": "auto_start",
                 "value": false
@@ -1249,12 +1249,12 @@ mod tests {
         assert_eq!(active_ext["active"], json!(true));
         assert_eq!(active_ext["status"], json!("active"));
 
-        // Core pdf disables cleanly and blocks its assets with 403.
+        // Core app-pdf disables cleanly and blocks its assets with 403.
         let (disable_status, disabled_pdf) = send_json(
             &router,
             Method::POST,
             "/api/plugins/enabled",
-            Some(json!({ "pluginId": "pdf", "enabled": false })),
+            Some(json!({ "pluginId": "app-pdf", "enabled": false })),
             &[],
         )
         .await;
@@ -1267,7 +1267,7 @@ mod tests {
         let (asset_status, _, _) = send_raw(
             &router,
             Method::GET,
-            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            "/api/plugins/app-pdf/assets/ui/app-pdf.js",
             &[],
         )
         .await;
@@ -1362,11 +1362,11 @@ mod tests {
             .find(|entry| entry["extension"] == json!(".pdf"))
             .expect(".pdf entry");
         assert_eq!(pdf_entry["isBinary"], json!(true));
-        assert_eq!(pdf_entry["defaultPluginId"], json!("pdf"));
-        assert_eq!(pdf_entry["effectiveHandler"], json!("plugin:pdf"));
+        assert_eq!(pdf_entry["defaultPluginId"], json!("app-pdf"));
+        assert_eq!(pdf_entry["effectiveHandler"], json!("plugin:app-pdf"));
         assert_eq!(
             pdf_entry["availablePlugins"][0]["handlerId"],
-            json!("plugin:pdf")
+            json!("plugin:app-pdf")
         );
 
         let (bin_status, bin_body) = send_json(
@@ -1691,7 +1691,7 @@ mod tests {
             Method::POST,
             "/api/plugins/files/move",
             Some(json!({
-                "pluginId": "pdf",
+                "pluginId": "app-images",
                 "oldRelativePath": "notes/draft.txt",
                 "newRelativePath": "archive/draft.txt"
             })),
@@ -1772,7 +1772,7 @@ mod tests {
             ),
             (
                 "/api/plugins/folders/rename",
-                json!({ "pluginId": "pdf", "oldRelativePath": "journal", "newName": "blocked" }),
+                json!({ "pluginId": "app-images", "oldRelativePath": "journal", "newName": "blocked" }),
                 StatusCode::FORBIDDEN,
                 "plugin_permission_denied",
             ),
@@ -2026,7 +2026,7 @@ mod tests {
         let (plugin_status, plugin_headers, _) = send_raw(
             &router,
             Method::GET,
-            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            "/api/plugins/app-pdf/assets/ui/app-pdf.js",
             &[],
         )
         .await;
@@ -2039,7 +2039,7 @@ mod tests {
         let (plugin_cached_status, _, plugin_cached_bytes) = send_raw(
             &router,
             Method::GET,
-            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            "/api/plugins/app-pdf/assets/ui/app-pdf.js",
             &[("if-none-match", plugin_etag.as_str())],
         )
         .await;
@@ -2054,7 +2054,7 @@ mod tests {
         let (plugin_slash_status, _, _) = send_raw(
             &router,
             Method::GET,
-            "/api/plugins/pdf%2Fevil/assets/ui/pdf-viewer.js",
+            "/api/plugins/app-pdf%2Fevil/assets/ui/app-pdf.js",
             &[],
         )
         .await;
@@ -2144,7 +2144,7 @@ mod tests {
             Method::POST,
             "/api/plugins/invoke",
             Some(json!({
-                "pluginId": "pdf",
+                "pluginId": "app-pdf",
                 "command": "inspect_pdf",
                 "payload": { "relativePath": "manual.pdf" }
             })),
@@ -2551,7 +2551,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             .expect("core plugins");
         let router = build_router(state);
 
-        let asset_uri = "/api/plugins/pdf/assets/ui/pdf-viewer.js";
+        let asset_uri = "/api/plugins/app-pdf/assets/ui/app-pdf.js";
         let (full_status, full_headers, full_bytes) =
             send_raw(&router, Method::GET, asset_uri, &[]).await;
         assert_eq!(full_status, StatusCode::OK);
@@ -3264,7 +3264,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             Method::POST,
             "/api/plugins/files/create-binary",
             Some(json!({
-                "pluginId": "pdf",
+                "pluginId": "app-images",
                 "relativePath": "assets/denied.png",
                 "bytesBase64": "AAAA"
             })),
@@ -3508,7 +3508,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             &router,
             Method::POST,
             "/api/plugins/diagnostics/lock-telemetry",
-            Some(json!({ "pluginId": "pdf" })),
+            Some(json!({ "pluginId": "app-pdf" })),
             &[],
         )
         .await;
@@ -3869,7 +3869,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
         for uri in [
             "/api/files/raw/manual.pdf",
-            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            "/api/plugins/app-pdf/assets/ui/app-pdf.js",
         ] {
             let (full_status, full_headers, full_body) =
                 send_raw(&router, Method::GET, uri, &[("host", "127.0.0.1:3847")]).await;

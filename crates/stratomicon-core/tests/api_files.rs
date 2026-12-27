@@ -50,7 +50,7 @@ fn assert_invalid_move_targets_rejected(core: &mut CoreApi) {
 }
 
 fn assert_move_permission_boundaries(core: &mut CoreApi) -> Result<(), Box<dyn std::error::Error>> {
-    for denied_plugin in ["pdf", "app-log"] {
+    for denied_plugin in ["app-images", "app-log"] {
         assert!(
             matches!(
                 core.plugin_move_vault_file(
@@ -282,7 +282,7 @@ fn verify_file_handling_reload_and_plugin_disable(
         } if folder_path.is_empty()
     ));
 
-    let _ = reloaded.set_plugin_enabled("pdf", false)?;
+    let _ = reloaded.set_plugin_enabled("app-pdf", false)?;
     let pdf_after_disable = reloaded
         .list_file_handlers()
         .into_iter()
@@ -313,7 +313,7 @@ fn verify_pdf_override_transitions(core: &mut CoreApi) -> Result<(), Box<dyn std
         } if extension == ".pdf"
             && file_name == "spec.pdf"
             && folder_path == "notes/daily/friday"
-            && sync_rules.plugin_id.as_deref() == Some("pdf")
+            && sync_rules.plugin_id.as_deref() == Some("app-pdf")
     ));
 
     let _ = core.set_file_handler(".pdf", "none")?;
@@ -333,7 +333,7 @@ fn verify_pdf_override_transitions(core: &mut CoreApi) -> Result<(), Box<dyn std
         .find(|entry| entry.extension == ".pdf")
         .ok_or_else(|| std::io::Error::other("missing .pdf entry"))?;
     assert_eq!(pdf_auto.configured_handler, None);
-    assert_eq!(pdf_auto.effective_handler, "plugin:pdf");
+    assert_eq!(pdf_auto.effective_handler, "plugin:app-pdf");
     assert!(matches!(
         core.open_vault_file("notes/daily/friday/spec.pdf", None)?,
         OpenedVaultFile::PluginHandled { .. }
@@ -383,7 +383,7 @@ fn core_api_dispatches_all_file_types_saves_raw_text_and_executes_core_pdf_wasm(
         OpenedVaultFile::PluginHandled {
             dispatch: FileDispatchResult::PluginHandled { ref plugin_id, wasm_enabled: true, .. },
             ..
-        } if plugin_id == "pdf"
+        } if plugin_id == "app-pdf"
     ));
 
     let pdf_sync = core
@@ -397,7 +397,7 @@ fn core_api_dispatches_all_file_types_saves_raw_text_and_executes_core_pdf_wasm(
 
     let metadata = core
         .invoke_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "docs/manual.pdf" }),
         )
@@ -481,10 +481,10 @@ fn file_handling_preferences_route_plugins_external_none_auto_and_persist_across
         .expect(".pdf must appear in file handlers");
     assert!(pdf_entry.is_binary);
     assert_eq!(pdf_entry.configured_handler, None);
-    assert_eq!(pdf_entry.default_plugin_id.as_deref(), Some("pdf"));
-    assert_eq!(pdf_entry.effective_handler, "plugin:pdf");
+    assert_eq!(pdf_entry.default_plugin_id.as_deref(), Some("app-pdf"));
+    assert_eq!(pdf_entry.effective_handler, "plugin:app-pdf");
     assert_eq!(pdf_entry.available_plugins.len(), 1);
-    assert_eq!(pdf_entry.available_plugins[0].handler_id, "plugin:pdf");
+    assert_eq!(pdf_entry.available_plugins[0].handler_id, "plugin:app-pdf");
 
     verify_binary_folder_and_extension_metadata(&core).expect("verify binary metadata");
 
@@ -683,7 +683,7 @@ fn rename_folder_enforces_vault_state_plugin_file_write_permission_and_collision
     assert!(vault_dir.join("journal/scratch.txt").is_file());
     assert!(!vault_dir.join("notes").exists());
 
-    for denied_plugin in ["pdf", "app-log"] {
+    for denied_plugin in ["app-images", "app-log"] {
         assert!(
             matches!(
                 core.plugin_rename_folder(denied_plugin, "journal", "notes"),
@@ -737,7 +737,7 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
         setup_plugin_permissions_vault("plugin-scoped-files").expect("setup vault");
 
     assert!(core
-        .plugin_read_vault_file_base64("pdf", "notes.txt")
+        .plugin_read_vault_file_base64("app-pdf", "notes.txt")
         .is_ok());
     assert!(matches!(
         core.plugin_read_vault_file_base64("mock-external", "notes.txt"),
@@ -754,9 +754,9 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
             "updated",
             initial_notes_rev.as_str(),
         )
-        .expect("app-base with file:write must save raw text");
+        .expect("app-docs with file:write must save raw text");
     assert!(matches!(
-        core.plugin_save_raw_text_file("pdf", "notes.txt", "blocked", &saved_notes.revision),
+        core.plugin_save_raw_text_file("app-images", "notes.txt", "blocked", &saved_notes.revision),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
             permission: "file:write"
         }))
@@ -772,8 +772,18 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
             permission: "file:write"
         }))
     ));
+    assert!(core
+        .plugin_save_raw_text_file(
+            "app-pdf",
+            "notes.txt",
+            "updated by app-pdf",
+            &saved_notes.revision
+        )
+        .is_ok());
 
-    assert!(core.plugin_get_sync_rules_for("pdf", "notes.txt").is_ok());
+    assert!(core
+        .plugin_get_sync_rules_for("app-pdf", "notes.txt")
+        .is_ok());
     assert!(matches!(
         core.plugin_get_sync_rules_for("app-docs", "notes.txt"),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
@@ -968,14 +978,20 @@ fn create_binary_vault_file_enforces_base64_paths_permissions_and_non_overwrite(
     assert_eq!(plugin_created.size_bytes, 4);
 
     assert!(matches!(
-        core.plugin_create_binary_vault_file("pdf", "assets/images/denied.png", png_base64),
+        core.plugin_create_binary_vault_file("app-images", "assets/images/denied.png", png_base64),
         Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
     ));
     assert!(core
         .require_core_plugin_permission("app-docs", stratomicon_core::PluginPermission::FileWrite)
         .is_ok());
+    assert!(core
+        .require_core_plugin_permission("app-pdf", stratomicon_core::PluginPermission::FileWrite)
+        .is_ok());
     assert!(matches!(
-        core.require_core_plugin_permission("pdf", stratomicon_core::PluginPermission::FileWrite),
+        core.require_core_plugin_permission(
+            "app-images",
+            stratomicon_core::PluginPermission::FileWrite
+        ),
         Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
     ));
 

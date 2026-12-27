@@ -54,7 +54,7 @@
             "build",
             "crates/stratomicon-app/gen",
             "dist",
-            "plugins/core/pdf/wasm/target",
+            "plugins/core/app-pdf/wasm/target",
             "target"
         ],
         "rust-analyzer.imports.granularity.group": "module",
@@ -62,7 +62,7 @@
         "rust-analyzer.imports.prefix": "crate",
         "rust-analyzer.linkedProjects": [
             "Cargo.toml",
-            "plugins/core/pdf/wasm/Cargo.toml"
+            "plugins/core/app-pdf/wasm/Cargo.toml"
         ],
         "rust-analyzer.procMacro.enable": true,
         "search.exclude": {
@@ -320,7 +320,7 @@
                 "args": [
                     "test",
                     "--manifest-path",
-                    "plugins/core/pdf/wasm/Cargo.toml"
+                    "plugins/core/app-pdf/wasm/Cargo.toml"
                 ],
                 "options": {
                     "cwd": "${workspaceFolder}"
@@ -548,10 +548,10 @@
                     "plugins/core/app-gallery",
                     "plugins/core/app-images",
                     "plugins/core/app-log",
-                    "plugins/core/app-sync",
-                    "plugins/core/pdf"
+                    "plugins/core/app-pdf",
+                    "plugins/core/app-sync"
                 ],
-                "default": "plugins/core/pdf"
+                "default": "plugins/core/app-pdf"
             }
         ]
     },

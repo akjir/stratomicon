@@ -1503,6 +1503,10 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     const appGalleryFiles = fs
         .readdirSync(appGalleryDirectory)
         .filter((fileName) => fileName.endsWith(".js"));
+    const appPdfDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-pdf", "ui");
+    const appPdfFiles = fs
+        .readdirSync(appPdfDirectory)
+        .filter((fileName) => fileName.endsWith(".js"));
 
     const allCheckedScripts = [
         ...frontendJavascriptFiles.map((relativePath) => ({
@@ -1531,11 +1535,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             label: "plugins/core/app-log/ui/app-log.js",
             path: path.join(REPOSITORY_ROOT, "plugins", "core", "app-log", "ui", "app-log.js"),
         },
-        {
+        ...appPdfFiles.map((fileName) => ({
             allowTauri: false,
-            label: "plugins/core/pdf/ui/pdf-viewer.js",
-            path: path.join(REPOSITORY_ROOT, "plugins", "core", "pdf", "ui", "pdf-viewer.js"),
-        },
+            label: `plugins/core/app-pdf/ui/${fileName}`,
+            path: path.join(appPdfDirectory, fileName),
+        })),
         {
             allowTauri: false,
             label: "plugins/examples/mock-external/ui/mock-external.js",

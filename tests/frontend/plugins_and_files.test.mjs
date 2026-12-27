@@ -26,7 +26,7 @@ import {
     StratomiconPdfViewer,
     disposePluginRuntime as disposePdfPluginRuntime,
     trimPluginMemory as trimPdfPluginMemory,
-} from "../../plugins/core/pdf/ui/pdf-viewer.js";
+} from "../../plugins/core/app-pdf/ui/app-pdf.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
@@ -274,10 +274,10 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
     const pdfPluginDescriptor = {
         active: true,
         enabled: true,
-        id: "pdf",
+        id: "app-pdf",
         name: "PDF viewer",
         origin: "core",
-        permissions: ["file:read", "sync:rules", "wasm:execute"],
+        permissions: ["file:read", "file:write", "sync:rules", "wasm:execute"],
         required: false,
         riskLevel: "high",
         status: "active",
@@ -293,11 +293,11 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
             handler: { extensions: [".pdf"], mimeTypes: ["application/pdf"], mode: "view", priority: 100 },
             hasWasm: true,
             kind: "plugin_handled",
-            pluginId: "pdf",
+            pluginId: "app-pdf",
             relativePath: "docs/spec.pdf",
             sizeBytes: 512,
-            uiEntry: "ui/pdf-viewer.js",
-            uiStyles: "ui/pdf-viewer.css",
+            uiEntry: "ui/app-pdf.js",
+            uiStyles: "ui/app-pdf.css",
             uiTagName: "stratomicon-pdf-viewer",
             wasmEnabled: true,
         },
@@ -312,14 +312,14 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
     );
 
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.deepEqual(importedUrls, ["stratomicon-plugin://localhost/plugins/pdf/ui/pdf-viewer.js"]);
+    assert.deepEqual(importedUrls, ["stratomicon-plugin://localhost/plugins/app-pdf/ui/app-pdf.js"]);
     assert.equal(doc.head.childNodes.length, 1, "plugin stylesheet must mount into head");
     assert.ok(container.querySelector("iframe"), "PDF viewer must mount iframe preview");
     assert.ok(container.textContent.includes("PDF 1.7"), "WASM metadata version must render");
     assert.ok(container.textContent.includes("3 pages (est.)"), "WASM page estimate must render");
     assert.equal(calls[0].command, "invoke_plugin_command");
 
-    container.querySelector(".pdf-viewer-open-external").click();
+    container.querySelector('[data-action="open-externally"]').click();
     assert.equal(calls[1].command, "open_file_externally");
     assert.equal(calls[1].args.relativePath, "docs/spec.pdf");
 
@@ -335,10 +335,10 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
             handler: { extensions: [".pdf"], mimeTypes: ["application/pdf"], mode: "view", priority: 100 },
             hasWasm: true,
             kind: "plugin_handled",
-            pluginId: "pdf",
+            pluginId: "app-pdf",
             relativePath: "docs/spec.pdf",
             sizeBytes: 512,
-            uiEntry: "ui/pdf-viewer.js",
+            uiEntry: "ui/app-pdf.js",
             uiStyles: null,
             uiTagName: "stratomicon-pdf-viewer",
             wasmEnabled: false,
@@ -353,7 +353,7 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(calls.length, 0, "disabled WASM must not invoke WASM commands");
     assert.ok(container.querySelector("iframe"), "PDF preview must continue working without WASM");
-    assert.ok(container.textContent.includes("graceful degradation"));
+    assert.ok(container.textContent.includes("WASM disabled"));
     degradedHost.dispose();
 });
 
@@ -998,9 +998,10 @@ test("StratomiconPdfViewer guards concurrent renders against Blob URL leaks, gua
         const viewer = doc.createElement("stratomicon-pdf-viewer");
         doc.body.appendChild(viewer);
         const contextA = makeContext("docs/guide.pdf");
+        const contextB = makeContext("docs/guide-2.pdf");
         viewer.setPluginContext(contextA);
-        viewer.connectedCallback();
-        assert.equal(pendingReads.length, 2, "concurrent setPluginContext + connectedCallback trigger two reads");
+        viewer.setPluginContext(contextB);
+        assert.equal(pendingReads.length, 2, "rapid setPluginContext calls trigger two reads");
 
         // Resolve the superseded first read BEFORE the second read settles.
         pendingReads[0].resolve({ bytesBase64: Buffer.from("%PDF-1.7\n").toString("base64") });
@@ -1021,7 +1022,7 @@ test("StratomiconPdfViewer guards concurrent renders against Blob URL leaks, gua
 
         // 2. Open externally rejection is caught cleanly and shows inline status alert without unhandled rejection.
         openExternalShouldReject = true;
-        viewer.querySelector(".pdf-viewer-open-external").click();
+        viewer.querySelector('[data-action="open-externally"]').click();
         await new Promise((resolve) => setTimeout(resolve, 10));
         assert.equal(unhandledRejections.length, 0, "Open externally failure must not produce an unhandled rejection");
         const alertBanner = viewer.querySelector('[role="alert"]');
@@ -1039,12 +1040,12 @@ test("StratomiconPdfViewer guards concurrent renders against Blob URL leaks, gua
         pendingReads.length = 0;
         detachedViewer.setPluginContext(makeContext("docs/detached.pdf"));
         assert.equal(pendingReads.length, 1);
-        const viewportBeforeDetach = detachedViewer.querySelector(".pdf-viewer-viewport");
+        const viewportBeforeDetach = detachedViewer.querySelector(".app-pdf-stage");
         detachedViewer.disconnectedCallback();
         pendingReads[0].reject(new Error("read failed after detach"));
         await new Promise((resolve) => setTimeout(resolve, 0));
         assert.equal(
-            viewportBeforeDetach?.querySelector(".pdf-viewer-fallback"),
+            viewportBeforeDetach?.querySelector(".app-pdf-fallback-card"),
             null,
             "rejected read after disconnect must NOT mutate detached viewport DOM"
         );
@@ -1800,7 +1801,7 @@ test("StratomiconPdfViewer restores trimmed preview on visibilitychange, cleans 
         assert.equal(doc.listenerCount(), 1, "trimmed viewer must attach visibilitychange restore listener");
 
         // Clicking Open externally while trimmed still reports error inline despite incremented generation.
-        viewer.querySelector(".pdf-viewer-open-external").click();
+        viewer.querySelector('[data-action="open-externally"]').click();
         await new Promise((resolve) => setTimeout(resolve, 0));
         const alertBanner = viewer.querySelector('[role="alert"]');
         assert.equal(alertBanner?.hidden, false, "Open externally error must display even after trim");

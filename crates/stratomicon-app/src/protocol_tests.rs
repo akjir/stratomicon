@@ -85,10 +85,10 @@ fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> TestProtoc
 #[test]
 fn protocol_parser_accepts_valid_routes_and_rejects_traversal_and_null_smuggling() {
     assert_eq!(
-        parse_protocol_route("/plugins/pdf/ui/pdf-viewer.js"),
+        parse_protocol_route("/plugins/app-pdf/ui/app-pdf.js"),
         Ok(PluginProtocolRoute::PluginAsset {
-            asset_path: "ui/pdf-viewer.js".into(),
-            plugin_id: "pdf".into(),
+            asset_path: "ui/app-pdf.js".into(),
+            plugin_id: "app-pdf".into(),
         })
     );
     assert_eq!(
@@ -101,12 +101,12 @@ fn protocol_parser_accepts_valid_routes_and_rejects_traversal_and_null_smuggling
     for bad_uri in [
         "/",
         "/unknown/file.js",
-        "/plugins/../ui/pdf-viewer.js",
-        "/plugins/%2e%2e/ui/pdf-viewer.js",
-        "/plugins/BadId/ui/pdf-viewer.js",
-        "/plugins/pdf/../secret.txt",
-        "/plugins/pdf/%2e%2e/secret.txt",
-        "/plugins/pdf/ui/bad%00.js",
+        "/plugins/../ui/app-pdf.js",
+        "/plugins/%2e%2e/ui/app-pdf.js",
+        "/plugins/BadId/ui/app-pdf.js",
+        "/plugins/app-pdf/../secret.txt",
+        "/plugins/app-pdf/%2e%2e/secret.txt",
+        "/plugins/app-pdf/ui/bad%00.js",
         "/vault/..%2fetc/passwd",
         "/vault/.stratomicon/index.sqlite3",
         "/vault/docs\\secret.pdf",
@@ -131,7 +131,7 @@ fn protocol_resolver_serves_core_pdf_assets_and_blocks_escapes() {
         .configure_core_plugins_dir(&core_plugins)
         .expect("core plugins must load");
 
-    let script = resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js");
+    let script = resolve_protocol_response(&state, "/plugins/app-pdf/ui/app-pdf.js");
     assert_eq!(script.status_code, 200);
     assert_eq!(script.content_type, "text/javascript; charset=utf-8");
     assert!(
@@ -139,10 +139,10 @@ fn protocol_resolver_serves_core_pdf_assets_and_blocks_escapes() {
         "served asset must contain Web Component source"
     );
 
-    let missing = resolve_protocol_response(&state, "/plugins/pdf/ui/does-not-exist.js");
+    let missing = resolve_protocol_response(&state, "/plugins/app-pdf/ui/does-not-exist.js");
     assert_eq!(missing.status_code, 404);
 
-    let escape = resolve_protocol_response(&state, "/plugins/pdf/../../Cargo.toml");
+    let escape = resolve_protocol_response(&state, "/plugins/app-pdf/../../Cargo.toml");
     assert_eq!(escape.status_code, 400);
 }
 
@@ -163,7 +163,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
     let initial = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         None,
         None,
@@ -202,7 +202,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
     let cached = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         Some(&etag),
         None,
@@ -227,7 +227,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
     let weak_cached = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         Some(&format!("\"other\", W/{etag}")),
         None,
@@ -238,7 +238,7 @@ fn protocol_http_response_emits_etag_cache_control_expose_headers_and_returns_30
     let mismatched_response = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         Some("\"00000000000000000000000000000000\""),
         None,
@@ -318,7 +318,7 @@ fn protocol_http_response_supports_plugin_asset_range_206_416_and_304() {
     let full = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         None,
         None,
@@ -336,7 +336,7 @@ fn protocol_http_response_supports_plugin_asset_range_206_416_and_304() {
     let not_modified = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         Some(&etag),
         Some("bytes=0-15"),
@@ -347,7 +347,7 @@ fn protocol_http_response_supports_plugin_asset_range_206_416_and_304() {
     let partial = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         None,
         Some("bytes=0-15"),
@@ -379,7 +379,7 @@ fn protocol_http_response_supports_plugin_asset_range_206_416_and_304() {
     let unsatisfiable = build_plugin_protocol_http_response(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
         None,
         Some(&format!("bytes={}-{}", total_len + 10, total_len + 20)),
@@ -667,7 +667,7 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
 
     let plugins = state.core().list_plugins().expect("list plugins");
     assert!(!plugins.iter().any(|entry| entry.required));
-    assert!(plugins.iter().any(|entry| entry.id == "pdf"));
+    assert!(plugins.iter().any(|entry| entry.id == "app-pdf"));
 
     let excluded_docs = resolve_protocol_response(&state, "/plugins/app-docs/ui/app-docs.js");
     assert_eq!(excluded_docs.status_code, 404);
@@ -685,7 +685,7 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
         resolve_protocol_response(&state, "/plugins/app-gallery/ui/app-gallery.js");
     assert_eq!(optional_gallery.status_code, 200);
 
-    let pdf_asset = resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js");
+    let pdf_asset = resolve_protocol_response(&state, "/plugins/app-pdf/ui/app-pdf.js");
     assert_eq!(pdf_asset.status_code, 200);
 
     // Wildcard app-* exclusion (STRATOMICON_DISABLE_APP_PLUGINS=1) excludes all app-* plugins.
@@ -694,6 +694,10 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
         .core()
         .configure_core_plugins_dir_excluding(&core_plugins, &["app-*"])
         .expect("core plugins must load with app-* excluded");
+    assert_eq!(
+        resolve_protocol_response(&skeleton_state, "/plugins/app-docs/ui/app-docs.js").status_code,
+        404
+    );
     assert_eq!(
         resolve_protocol_response(&skeleton_state, "/plugins/app-images/ui/app-images.js")
             .status_code,
@@ -705,8 +709,8 @@ fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pd
         404
     );
     assert_eq!(
-        resolve_protocol_response(&skeleton_state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
-        200
+        resolve_protocol_response(&skeleton_state, "/plugins/app-pdf/ui/app-pdf.js").status_code,
+        404
     );
 }
 
@@ -724,24 +728,24 @@ fn protocol_resolver_blocks_disabled_plugin_assets_with_forbidden() {
         .expect("core plugins must load");
 
     assert_eq!(
-        resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
+        resolve_protocol_response(&state, "/plugins/app-pdf/ui/app-pdf.js").status_code,
         200
     );
     let disabled = state
-        .set_plugin_enabled("pdf", false)
-        .expect("disabling pdf plugin must succeed");
+        .set_plugin_enabled("app-pdf", false)
+        .expect("disabling app-pdf plugin must succeed");
     assert!(!disabled.active);
     assert_eq!(
-        resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
+        resolve_protocol_response(&state, "/plugins/app-pdf/ui/app-pdf.js").status_code,
         403
     );
 
     let reenabled = state
-        .set_plugin_enabled("pdf", true)
-        .expect("re-enabling pdf plugin must succeed");
+        .set_plugin_enabled("app-pdf", true)
+        .expect("re-enabling app-pdf plugin must succeed");
     assert!(reenabled.active);
     assert_eq!(
-        resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
+        resolve_protocol_response(&state, "/plugins/app-pdf/ui/app-pdf.js").status_code,
         200
     );
 
@@ -826,7 +830,7 @@ fn plugin_protocol_serves_core_plugin_module_with_plugin_self_origin_cors() {
         let response = build_plugin_protocol_http_response(
             &state,
             &HttpMethod::GET,
-            "/plugins/pdf/ui/pdf-viewer.js",
+            "/plugins/app-pdf/ui/app-pdf.js",
             Some(iframe_origin),
             None,
             None,
@@ -1243,7 +1247,7 @@ fn preflight_helper_restricts_vault_routes_to_tauri_webview_origins_only() {
     );
 
     let plugin_from_plugin = build_plugin_protocol_preflight_response(
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("stratomicon-plugin://localhost"),
     );
     assert_eq!(plugin_from_plugin.status().as_u16(), 204);
@@ -1283,7 +1287,7 @@ fn protocol_head_invalid_routes_return_http_400_with_empty_body() {
 #[test]
 fn protocol_preflight_allows_if_range_header_per_rfc9110() {
     let preflight = build_plugin_protocol_preflight_response(
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         Some("tauri://localhost"),
     );
     let allow_headers = preflight
@@ -1302,7 +1306,7 @@ fn protocol_preflight_allows_if_range_header_per_rfc9110() {
     duplicate_origin_headers.append(ORIGIN, HeaderValue::from_static("tauri://localhost"));
     duplicate_origin_headers.append(ORIGIN, HeaderValue::from_static("https://evil.example"));
     let duplicate_preflight = build_plugin_protocol_preflight_response_from_headers(
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &duplicate_origin_headers,
     );
     assert_eq!(duplicate_preflight.status().as_u16(), 204);
@@ -1332,7 +1336,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
     let full = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &initial_headers,
     );
     assert_eq!(full.status().as_u16(), 200);
@@ -1357,7 +1361,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
     let matching_get = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &matching_headers,
     );
     assert_eq!(matching_get.status().as_u16(), 206);
@@ -1366,7 +1370,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
     let matching_head = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::HEAD,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &matching_headers,
     );
     assert_eq!(matching_head.status().as_u16(), 206);
@@ -1394,7 +1398,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
     let response_416 = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &matching_unsatisfiable,
     );
     assert_eq!(response_416.status().as_u16(), 416);
@@ -1431,7 +1435,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
             let get_response = build_plugin_protocol_http_response_from_headers(
                 &state,
                 &HttpMethod::GET,
-                "/plugins/pdf/ui/pdf-viewer.js",
+                "/plugins/app-pdf/ui/app-pdf.js",
                 &headers,
             );
             assert_eq!(
@@ -1444,7 +1448,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
             let head_response = build_plugin_protocol_http_response_from_headers(
                 &state,
                 &HttpMethod::HEAD,
-                "/plugins/pdf/ui/pdf-viewer.js",
+                "/plugins/app-pdf/ui/app-pdf.js",
                 &headers,
             );
             assert_eq!(
@@ -1470,7 +1474,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
     let duplicate_response = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &duplicate_if_range,
     );
     assert_eq!(
@@ -1491,7 +1495,7 @@ fn protocol_plugin_asset_enforces_rfc9110_if_range_on_get_and_head() {
     let not_modified = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &precedence_headers,
     );
     assert_eq!(not_modified.status().as_u16(), 304);
@@ -1615,7 +1619,7 @@ fn protocol_combines_multiple_if_none_match_and_ignores_duplicate_range_or_origi
     let plugin_full = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &HeaderMap::new(),
     );
     let plugin_etag = plugin_full
@@ -1639,7 +1643,7 @@ fn protocol_combines_multiple_if_none_match_and_ignores_duplicate_range_or_origi
 
     // 1. Multiple If-None-Match header lines combine per RFC 9110 Section 5.3.
     for (uri_path, current_etag) in [
-        ("/plugins/pdf/ui/pdf-viewer.js", plugin_etag.as_str()),
+        ("/plugins/app-pdf/ui/app-pdf.js", plugin_etag.as_str()),
         ("/vault/sample.pdf", vault_etag.as_str()),
     ] {
         let mut headers = HeaderMap::new();
@@ -1675,7 +1679,7 @@ fn protocol_combines_multiple_if_none_match_and_ignores_duplicate_range_or_origi
     let excess_response = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &excess_headers,
     );
     assert_eq!(excess_response.status().as_u16(), 200);
@@ -1694,7 +1698,7 @@ fn protocol_combines_multiple_if_none_match_and_ignores_duplicate_range_or_origi
     let oversized_if_none_match_response = build_plugin_protocol_http_response_from_headers(
         &state,
         &HttpMethod::GET,
-        "/plugins/pdf/ui/pdf-viewer.js",
+        "/plugins/app-pdf/ui/app-pdf.js",
         &oversized_if_none_match,
     );
     assert_eq!(oversized_if_none_match_response.status().as_u16(), 200);
@@ -1702,7 +1706,7 @@ fn protocol_combines_multiple_if_none_match_and_ignores_duplicate_range_or_origi
     // 3. Duplicate Range headers and oversized Range headers must be ignored (200 OK full content).
     for (uri_path, expected_body) in [
         (
-            "/plugins/pdf/ui/pdf-viewer.js",
+            "/plugins/app-pdf/ui/app-pdf.js",
             plugin_full.body().as_slice(),
         ),
         ("/vault/sample.pdf", vault_payload.as_slice()),

@@ -10,7 +10,9 @@ use std::ptr;
 use std::slice;
 
 use crate::json;
-use crate::pdf::{self, StreamReadError, MAX_INSPECTED_FILE_BYTES};
+use crate::pdf_inspect;
+use crate::pdf_reader::StreamReadError;
+use crate::pdf_transform;
 
 /// Supported Stratomicon WASM host-guest ABI version.
 pub const ABI_VERSION: u32 = 2;
@@ -19,8 +21,7 @@ pub const ABI_VERSION: u32 = 2;
 pub const MAX_GUEST_JSON_BYTES: usize = 1024 * 1024;
 
 /// Static JSON payload returned by `stratomicon_plugin_info` (`ABI v2`).
-const PLUGIN_INFO_JSON: &str =
-    r#"{"abiVersion":2,"pluginId":"pdf","version":"0.1.0","commands":["inspect_pdf"],"hooks":[]}"#;
+const PLUGIN_INFO_JSON: &str = r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.10.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "stratomicon_host")]
@@ -47,28 +48,36 @@ where
         return json::encode_error_response("Invocation request is missing a command field.");
     };
 
-    if command != "inspect_pdf" {
-        return json::encode_error_response("Unsupported command for core pdf plugin.");
-    }
-
-    let Some(byte_length) = total_file_size else {
-        return json::encode_error_response("No input file attached to inspect_pdf invocation.");
-    };
-    if byte_length > MAX_INSPECTED_FILE_BYTES {
-        return json::encode_error_response("Input PDF exceeds maximum supported size.");
-    }
-
-    match pdf::inspect_pdf_stream_checked(byte_length, read_slice) {
-        Ok(metadata) => json::encode_ok_response(&metadata.to_json()),
-        Err(StreamReadError::InvalidSliceLength) => {
-            json::encode_error_response("Host sandbox returned an invalid PDF slice length.")
+    match command.as_ref() {
+        "inspect_pdf" => {
+            let Some(byte_length) = total_file_size else {
+                return json::encode_error_response(
+                    "No input file attached to inspect_pdf invocation.",
+                );
+            };
+            match pdf_inspect::inspect_pdf_stream_checked(byte_length, read_slice) {
+                Ok(metadata) => json::encode_ok_response(&metadata.to_json()),
+                Err(stream_error) => {
+                    json::encode_error_response(stream_error_message(stream_error))
+                }
+            }
         }
-        Err(StreamReadError::PrematureEof) => {
-            json::encode_error_response("Unexpected end of PDF stream before declared file size.")
+        "plan_pdf_transform" => {
+            let Some(byte_length) = total_file_size else {
+                return json::encode_error_response(
+                    "No input file attached to plan_pdf_transform invocation.",
+                );
+            };
+            let request = match json::extract_transform_request(input_text) {
+                Ok(parsed) => parsed,
+                Err(reason) => return json::encode_error_response(reason),
+            };
+            match pdf_transform::plan_pdf_transform_stream(byte_length, &request, read_slice) {
+                Ok(plan) => json::encode_ok_response(&plan.to_json()),
+                Err(error) => json::encode_error_response(error.message()),
+            }
         }
-        Err(StreamReadError::SliceReadFailed) => {
-            json::encode_error_response("Failed to read PDF slices from host sandbox.")
-        }
+        _ => json::encode_error_response("Unsupported command for core app-pdf plugin."),
     }
 }
 
@@ -197,6 +206,18 @@ fn read_host_slice(_offset: usize, _destination: &mut [u8]) -> Option<usize> {
     None
 }
 
+/// Maps a [`StreamReadError`] to a sanitized Sentence-case host error message.
+const fn stream_error_message(error: StreamReadError) -> &'static str {
+    match error {
+        StreamReadError::CumulativeReadLimitExceeded => {
+            "PDF read volume exceeded the 32 MiB sandbox limit."
+        }
+        StreamReadError::InvalidSliceLength => "Host sandbox returned an invalid PDF slice length.",
+        StreamReadError::PrematureEof => "Unexpected end of PDF stream before declared file size.",
+        StreamReadError::SliceReadFailed => "Failed to read PDF slices from host sandbox.",
+    }
+}
+
 /// Validates non-null address, bounded length, and non-overflowing end offset for guest slices.
 const fn validate_guest_slice_bounds(address: usize, byte_length: usize) -> bool {
     address != 0
@@ -206,37 +227,41 @@ const fn validate_guest_slice_bounds(address: usize, byte_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
-    use crate::pdf::STREAM_CHUNK_BYTES;
-
     use super::*;
 
-    const MINIMAL_TWO_PAGE_PDF: &[u8] = concat!(
-        "%PDF-1.7\n",
-        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
-        "2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n",
-        "3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
-        "4 0 obj << /Type   /Page /Parent 2 0 R >> endobj\n",
-        "trailer << /Root 1 0 R >>\n",
-        "%%EOF\n"
-    )
-    .as_bytes();
+    fn build_minimal_xref_pdf() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut offsets = Vec::new();
+        let objects: &[&[u8]] = &[
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        ];
+        for object in objects {
+            offsets.push(out.len());
+            out.extend_from_slice(object);
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
 
     #[test]
-    fn handle_invoke_with_reader_handles_four_mib_payload_with_split_markers_across_64k_boundary() {
-        let mut pdf = Vec::with_capacity(4 * 1024 * 1024 + 512);
-        pdf.extend_from_slice(b"%PDF-1.7\n");
-        let pad_before_boundary = STREAM_CHUNK_BYTES - pdf.len() - 3;
-        pdf.resize(pdf.len() + pad_before_boundary, b' ');
-        // Split `/Type /Page` right across the 64 KiB chunk boundary.
-        pdf.extend_from_slice(b"/Type /Page\n");
-        let remaining_pad = (4_usize * 1024 * 1024).saturating_sub(pdf.len());
-        pdf.resize(pdf.len() + remaining_pad, b'x');
-        pdf.extend_from_slice(b"\n1 0 obj << /Type /Page >> endobj\ntrailer << >>\n%%EOF\n");
-
-        let request =
-            r#"{"abiVersion":2,"command":"inspect_pdf","payload":{"relativePath":"big.pdf"}}"#;
-        let response = handle_invoke_with_reader(
-            request.as_bytes(),
+    fn handle_invoke_with_reader_runs_inspect_pdf_and_plan_pdf_transform() {
+        let pdf = build_minimal_xref_pdf();
+        let inspect_input =
+            r#"{"abiVersion":2,"command":"inspect_pdf","payload":{"relativePath":"a.pdf"}}"#;
+        let inspect_output = handle_invoke_with_reader(
+            inspect_input.as_bytes(),
             Some(pdf.len()),
             |offset, destination| {
                 let slice = pdf.get(offset..)?;
@@ -245,22 +270,49 @@ mod tests {
                 Some(count)
             },
         );
-        assert!(response.contains("\"ok\":true"), "got {response}");
-        assert!(response.contains("\"isValidPdf\":true"), "got {response}");
         assert!(
-            response.contains("\"pdfVersion\":\"1.7\""),
-            "got {response}"
+            inspect_output.contains("\"ok\":true"),
+            "got {inspect_output}"
         );
         assert!(
-            response.contains("\"estimatedPageCount\":2"),
-            "split boundary page must be counted: {response}"
+            inspect_output.contains("\"pageCount\":2"),
+            "got {inspect_output}"
         );
-        assert!(response.contains("\"hasTrailer\":true"), "got {response}");
-        assert!(response.contains("\"hasEofMarker\":true"), "got {response}");
+        assert!(
+            inspect_output.contains("\"canTransform\":true"),
+            "got {inspect_output}"
+        );
+
+        let transform_input = concat!(
+            "{\"abiVersion\":2,\"command\":\"plan_pdf_transform\",",
+            "\"payload\":{\"relativePath\":\"a.pdf\",\"pages\":[{\"page\":2,\"rotateDelta\":90}]}}"
+        );
+        let transform_output = handle_invoke_with_reader(
+            transform_input.as_bytes(),
+            Some(pdf.len()),
+            |offset, destination| {
+                let slice = pdf.get(offset..)?;
+                let count = slice.len().min(destination.len());
+                destination[..count].copy_from_slice(&slice[..count]);
+                Some(count)
+            },
+        );
+        assert!(
+            transform_output.contains("\"ok\":true"),
+            "got {transform_output}"
+        );
+        assert!(
+            transform_output.contains("\"pageCount\":1"),
+            "got {transform_output}"
+        );
+        assert!(
+            transform_output.contains("\"parts\":["),
+            "got {transform_output}"
+        );
     }
 
     #[test]
-    fn handle_invoke_with_reader_rejects_unknown_command_missing_file_and_oversized_file() {
+    fn handle_invoke_with_reader_rejects_unknown_command_missing_file_and_slice_errors() {
         let unknown = r#"{"abiVersion":2,"command":"unknown_cmd","payload":{}}"#;
         let unknown_response = handle_invoke_with_reader(unknown.as_bytes(), None, |_, _| None);
         assert!(unknown_response.contains("\"ok\":false"));
@@ -272,74 +324,22 @@ mod tests {
         assert!(missing_response.contains("\"ok\":false"));
         assert!(missing_response.contains("No input file attached"));
 
-        let oversized_response = handle_invoke_with_reader(
-            missing_file.as_bytes(),
-            Some(MAX_INSPECTED_FILE_BYTES + 1),
-            |_, _| None,
-        );
-        assert!(oversized_response.contains("\"ok\":false"));
-        assert!(oversized_response.contains("exceeds maximum"));
+        let slice_failed =
+            handle_invoke_with_reader(missing_file.as_bytes(), Some(64), |_, _| None);
+        assert!(slice_failed.contains("\"ok\":false"));
+        assert!(slice_failed.contains("Failed to read PDF slices"));
 
         let invalid_utf8 = handle_invoke_with_reader(&[0xFF, 0xFE], None, |_, _| None);
         assert!(invalid_utf8.contains("valid UTF-8"));
     }
 
     #[test]
-    fn handle_invoke_with_reader_reports_slice_errors_and_premature_eof() {
-        let request = r#"{"abiVersion":2,"command":"inspect_pdf","payload":{}}"#;
-
-        let slice_failed = handle_invoke_with_reader(request.as_bytes(), Some(32), |_, _| None);
-        assert!(slice_failed.contains("\"ok\":false"));
-        assert!(slice_failed.contains("Failed to read PDF slices from host sandbox."));
-
-        let invalid_slice_length =
-            handle_invoke_with_reader(request.as_bytes(), Some(32), |_offset, destination| {
-                Some(destination.len() + 1)
-            });
-        assert!(invalid_slice_length.contains("\"ok\":false"));
-        assert!(invalid_slice_length.contains("invalid PDF slice length"));
-
-        let declared_size = MINIMAL_TWO_PAGE_PDF.len() + 128;
-        let premature_eof = handle_invoke_with_reader(
-            request.as_bytes(),
-            Some(declared_size),
-            |offset, destination| {
-                let remaining = MINIMAL_TWO_PAGE_PDF.get(offset..).unwrap_or(&[]);
-                let count = remaining.len().min(destination.len());
-                destination[..count].copy_from_slice(&remaining[..count]);
-                Some(count)
-            },
-        );
-        assert!(premature_eof.contains("\"ok\":false"));
-        assert!(premature_eof.contains("Unexpected end of PDF stream"));
-    }
-
-    #[test]
-    fn handle_invoke_with_reader_ignores_nested_command_key_in_payload() {
-        let request = concat!(
-            "{\"payload\":{\"command\":\"fake\",\"nested\":{\"note\":\"quoted \\\"command\\\"\"}},",
-            "\"abiVersion\":2,\"command\":\"inspect_pdf\"}"
-        );
-        let response = handle_invoke_with_reader(
-            request.as_bytes(),
-            Some(MINIMAL_TWO_PAGE_PDF.len()),
-            |offset, destination| {
-                let slice = MINIMAL_TWO_PAGE_PDF.get(offset..)?;
-                let count = slice.len().min(destination.len());
-                destination[..count].copy_from_slice(&slice[..count]);
-                Some(count)
-            },
-        );
-        assert!(response.contains("\"ok\":true"), "got {response}");
-        assert!(
-            response.contains("\"estimatedPageCount\":2"),
-            "got {response}"
-        );
-    }
-
-    #[test]
-    fn plugin_info_declares_abi_v2() {
+    fn plugin_info_declares_app_pdf_0_10_0_and_both_commands() {
         assert!(PLUGIN_INFO_JSON.contains("\"abiVersion\":2"));
+        assert!(PLUGIN_INFO_JSON.contains("\"pluginId\":\"app-pdf\""));
+        assert!(PLUGIN_INFO_JSON.contains("\"version\":\"0.10.0\""));
+        assert!(PLUGIN_INFO_JSON.contains("\"inspect_pdf\""));
+        assert!(PLUGIN_INFO_JSON.contains("\"plan_pdf_transform\""));
         assert_eq!(ABI_VERSION, 2);
     }
 

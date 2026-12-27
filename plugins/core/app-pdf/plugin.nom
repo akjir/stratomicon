@@ -1,0 +1,50 @@
+NOM 1.0.0
+
+plugin 7pDfApP100 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-pdf
+    name "PDF viewer"
+    version 0.10.0
+    description "Optional core multi-window PDF viewer, WASM metadata inspector, and single-PDF toolkit (extract, remove, split, rotate, reorder, metadata)."
+    origin core
+    permissions config:read config:write file:read file:write sync:rules wasm:execute
+
+    file_handler fh-pdf 2026-12-27T00:00:00Z {
+        extensions ".pdf"
+        mime_types "application/pdf"
+        priority 100
+        mode view
+        window_slot viewer
+    }
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/app-pdf.js"
+        tag_name stratomicon-pdf-viewer
+        styles "ui/app-pdf.css"
+    }
+
+    ui_slot slot-viewer 2026-12-27T00:00:00Z {
+        id viewer
+        region window
+        title "PDF viewer"
+        icon file-text
+        window_mode multi
+        placement none
+        min_width 360
+        min_height 260
+        order 22
+    }
+
+    wasm wasm-main 2026-12-27T00:00:00Z {
+        path "pdf_toolkit.wasm"
+        mode optional
+        commands inspect_pdf plan_pdf_transform
+    }
+
+    sync sync-main 2026-12-27T00:00:00Z {
+        strategy binary_atomic
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
+    }
+}

@@ -296,7 +296,7 @@ fn sanitize_plugin_entries(
 }
 
 /// Maps renamed legacy first-party plugin IDs to their canonical successor during state load.
-const LEGACY_PLUGIN_ID_ALIASES: &[(&str, &str)] = &[("app-base", "app-docs")];
+const LEGACY_PLUGIN_ID_ALIASES: &[(&str, &str)] = &[("app-base", "app-docs"), ("pdf", "app-pdf")];
 
 /// Resolves any renamed legacy plugin ID to its canonical key when no canonical entry already exists.
 fn canonicalize_loaded_plugin_id<'a>(
@@ -449,13 +449,17 @@ mod tests {
                 "app-base": {
                     "version": 3,
                     "data": { "active": "legacy" }
+                },
+                "pdf": {
+                    "version": 1,
+                    "data": { "windows": {} }
                 }
             }
         });
         let legacy_bytes = serde_json::to_vec(&legacy_payload).expect("serialize legacy envelope");
         let (migrated, dropped) =
             parse_and_sanitize_envelope(&legacy_bytes, "8pQr2mK4nV", &|plugin_id| {
-                if plugin_id == "app-docs" {
+                if matches!(plugin_id, "app-docs" | "app-pdf") {
                     MAX_CORE_PLUGIN_STATE_BYTES
                 } else {
                     MAX_EXTERNAL_PLUGIN_STATE_BYTES
@@ -464,9 +468,14 @@ mod tests {
             .expect("legacy envelope must migrate");
         assert_eq!(dropped, Vec::<String>::new());
         assert!(!migrated.plugins.contains_key("app-base"));
+        assert!(!migrated.plugins.contains_key("pdf"));
         assert_eq!(
             migrated.plugins.get("app-docs").map(|entry| &entry.data),
             Some(&json!({ "active": "legacy" }))
+        );
+        assert_eq!(
+            migrated.plugins.get("app-pdf").map(|entry| &entry.data),
+            Some(&json!({ "windows": {} }))
         );
 
         let both_payload = json!({

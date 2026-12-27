@@ -157,8 +157,8 @@ fn verify_reloaded_plugin_persistence(
     let reloaded_plugins = reloaded.list_plugins();
     let reloaded_pdf = reloaded_plugins
         .iter()
-        .find(|entry| entry.id == "pdf")
-        .ok_or("reloaded pdf missing")?;
+        .find(|entry| entry.id == "app-pdf")
+        .ok_or("reloaded app-pdf missing")?;
     assert!(!reloaded_pdf.enabled);
     assert!(!reloaded_pdf.active);
     assert_eq!(reloaded_pdf.status, PluginStatus::Disabled);
@@ -224,8 +224,8 @@ plugin 1cUsTwSm01 2026-12-06T00:00:00Z {
     let plugins = core.list_plugins();
     let pdf_plugin = plugins
         .iter()
-        .find(|entry| entry.id == "pdf")
-        .expect("core pdf plugin must be listed");
+        .find(|entry| entry.id == "app-pdf")
+        .expect("core app-pdf plugin must be listed");
     assert_eq!(pdf_plugin.origin, PluginOrigin::Core);
     assert_eq!(pdf_plugin.risk_level, RiskLevel::High);
     assert_eq!(pdf_plugin.status, PluginStatus::Active);
@@ -251,8 +251,8 @@ plugin 1cUsTwSm01 2026-12-06T00:00:00Z {
         .expect("disabling global WASM must succeed");
     let pdf_degraded = degraded
         .iter()
-        .find(|entry| entry.id == "pdf")
-        .expect("pdf plugin must remain listed");
+        .find(|entry| entry.id == "app-pdf")
+        .expect("app-pdf plugin must remain listed");
     assert_eq!(pdf_degraded.status, PluginStatus::ActiveWithoutWasm);
     assert!(!pdf_degraded.wasm_enabled);
 
@@ -278,7 +278,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     let core_count = core
         .configure_core_plugins_dir_excluding(&core_plugins_dir, &["app-*"])
         .expect("excluding app-* through CoreApi must succeed");
-    assert!(core_count >= 1, "expected pdf core plugin to load");
+    assert_eq!(
+        core_count, 0,
+        "all bundled app-* core plugins must be excluded"
+    );
 
     let _ = core
         .open_vault(temp_vault.to_str().expect("utf8 path"), true)
@@ -290,8 +293,8 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         "mandatory Core plugins (app-docs, app-log, app-sync) must be absent from CoreApi plugin list"
     );
     assert!(
-        plugins.iter().any(|entry| entry.id == "pdf"),
-        "pdf core plugin must remain available"
+        !plugins.iter().any(|entry| entry.id.starts_with("app-")),
+        "all app-* core plugins must be excluded by app-* wildcard"
     );
     assert!(
         plugins.iter().any(|entry| entry.id == "custom-note-tool"),
@@ -314,14 +317,37 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
     assert!(matches!(
+        core.read_plugin_asset("app-pdf", "ui/app-pdf.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
+    assert!(matches!(
         core.read_plugin_asset("app-sync", "ui/app-sync.js"),
         Err(CoreError::Plugin(PluginError::PluginNotFound))
     ));
 
+    let optional_only_count = core
+        .configure_core_plugins_dir_excluding(
+            &core_plugins_dir,
+            &["app-docs", "app-log", "app-sync"],
+        )
+        .expect("excluding only mandatory core plugins must keep optional core plugins");
+    assert_eq!(
+        optional_only_count, 3,
+        "optional core plugins (app-gallery, app-images, app-pdf) must remain available"
+    );
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-pdf"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "custom-note-tool"));
+
     let restored_count = core
         .configure_core_plugins_dir(&core_plugins_dir)
         .expect("reloading core plugins without exclusions must restore app-* plugins");
-    assert_eq!(restored_count, core_count + 5);
+    assert_eq!(restored_count, core_count + 6);
     assert!(core
         .list_plugins()
         .iter()
@@ -338,6 +364,10 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
         .list_plugins()
         .iter()
         .any(|entry| entry.id == "app-log"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-pdf"));
     assert!(core
         .list_plugins()
         .iter()
@@ -395,8 +425,8 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
     }
 
     let disabled_pdf = core
-        .set_plugin_enabled("pdf", false)
-        .expect("disabling core pdf must succeed");
+        .set_plugin_enabled("app-pdf", false)
+        .expect("disabling core app-pdf must succeed");
     assert!(!disabled_pdf.enabled && !disabled_pdf.active);
     assert_eq!(disabled_pdf.status, PluginStatus::Disabled);
     assert_eq!(disabled_pdf.wasm_mode, WasmMode::Optional);
@@ -406,15 +436,21 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
         OpenedVaultFile::BinaryUnsupported { .. }
     ));
     assert!(matches!(
-        core.read_plugin_asset("pdf", "ui/pdf-viewer.js"),
+        core.read_plugin_asset("app-pdf", "ui/app-pdf.js"),
         Err(CoreError::Plugin(PluginError::PluginDisabled))
     ));
     assert!(matches!(
-        core.plugin_get_config_option("pdf", &plugins_scope, "wasm_enabled"),
+        core.plugin_get_config_option("app-pdf", &plugins_scope, "wasm_enabled"),
         Err(CoreError::Plugin(PluginError::PluginDisabled))
     ));
     assert!(matches!(
-        core.plugin_log_event("pdf", LogLevel::Info, "pdf.test", &BTreeMap::new(), None),
+        core.plugin_log_event(
+            "app-pdf",
+            LogLevel::Info,
+            "pdf.test",
+            &BTreeMap::new(),
+            None
+        ),
         Err(CoreError::Plugin(PluginError::PluginDisabled))
     ));
 
@@ -640,8 +676,8 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root.join("plugins/core/app-gallery/plugin.nom"),
         repo_root.join("plugins/core/app-images/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
+        repo_root.join("plugins/core/app-pdf/plugin.nom"),
         repo_root.join("plugins/core/app-sync/plugin.nom"),
-        repo_root.join("plugins/core/pdf/plugin.nom"),
         repo_root.join("plugins/examples/mock-external/plugin.nom"),
         repo_root.join("plugins/examples/task-tracker/plugin.nom"),
     ];
@@ -792,11 +828,11 @@ fn off_lock_wasm_command_streams_file_without_base64_and_rejects_stale_epoch_or_
     // 1. Prepare -> off-lock execute -> commit succeeds and inspects streamed PDF pages accurately.
     let prepared = core
         .prepare_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "sample.pdf" }),
         )
-        .expect("prepare pdf command");
+        .expect("prepare app-pdf command");
     let response = prepared.execute().expect("off-lock ABI v2 execution");
     assert_eq!(response["isValidPdf"], serde_json::json!(true));
     assert_eq!(response["pdfVersion"], serde_json::json!("1.7"));
@@ -807,23 +843,27 @@ fn off_lock_wasm_command_streams_file_without_base64_and_rejects_stale_epoch_or_
     // 2. Disabling plugin mid-flight rejects commit.
     let prepared_before_disable = core
         .prepare_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "sample.pdf" }),
         )
         .expect("prepare before disable");
     let response_before_disable = prepared_before_disable.execute().expect("execute off-lock");
-    let _ = core.set_plugin_enabled("pdf", false).expect("disable pdf");
+    let _ = core
+        .set_plugin_enabled("app-pdf", false)
+        .expect("disable app-pdf");
     assert!(matches!(
         core.commit_plugin_command(&prepared_before_disable, &response_before_disable),
         Err(CoreError::Plugin(PluginError::PluginDisabled))
     ));
-    let _ = core.set_plugin_enabled("pdf", true).expect("re-enable pdf");
+    let _ = core
+        .set_plugin_enabled("app-pdf", true)
+        .expect("re-enable app-pdf");
 
-    // 3. Disabling global WASM mid-flight rejects commit even for optional-WASM plugins like pdf.
+    // 3. Disabling global WASM mid-flight rejects commit even for optional-WASM plugins like app-pdf.
     let prepared_before_wasm_off = core
         .prepare_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "sample.pdf" }),
         )
@@ -845,7 +885,7 @@ fn off_lock_wasm_command_streams_file_without_base64_and_rejects_stale_epoch_or_
     // 4. Closing vault mid-flight rejects commit with StaleVaultEpoch.
     let prepared_before_close = core
         .prepare_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "sample.pdf" }),
         )
@@ -1216,7 +1256,7 @@ fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_di
     )
     .expect("copy mock-external");
 
-    // Step 1: Register vault and disable `pdf` in device config while leaving allow_external = false.
+    // Step 1: Register vault and disable `app-pdf` in device config while leaving allow_external = false.
     let mut setup_core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = setup_core
         .configure_config_path(&config_file)
@@ -1227,8 +1267,8 @@ fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_di
     let vault_str = vault_dir.to_str().expect("utf8 path");
     let _ = setup_core.open_vault(vault_str, false).expect("open vault");
     let _ = setup_core
-        .set_plugin_enabled("pdf", false)
-        .expect("disable pdf in device tier");
+        .set_plugin_enabled("app-pdf", false)
+        .expect("disable app-pdf in device tier");
     let vault_id = setup_core
         .list_vaults()
         .active_vault_id
@@ -1258,7 +1298,7 @@ fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_di
     .expect("write vault_local config.nom");
 
     // Step 3: Reopen in a fresh CoreApi: mock-external must activate AND compile its ruleset on open_vault,
-    // while device-disabled `pdf` must remain disabled!
+    // while device-disabled `app-pdf` must remain disabled!
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
         .configure_config_path(&config_file)
@@ -1279,8 +1319,8 @@ fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_di
     );
     let pdf_desc = plugins
         .iter()
-        .find(|entry| entry.id == "pdf")
-        .expect("pdf listed");
+        .find(|entry| entry.id == "app-pdf")
+        .expect("app-pdf listed");
     assert!(
         !pdf_desc.enabled && !pdf_desc.active,
         "vault_local plugins block must preserve device-tier disabled plugins"
@@ -1379,7 +1419,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
         PluginTrustRequirement::BuiltInTrusted
     );
 
-    let pdf = find("pdf");
+    let pdf = find("app-pdf");
     assert_eq!(pdf.execution_model, PluginExecutionModel::CoreIntegrated);
     assert_eq!(pdf.isolation_level, PluginIsolationLevel::None);
     assert_eq!(
@@ -1636,10 +1676,10 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
 
     let core_dir = workspace.join("core-plugins");
     copy_directory_tree(
-        &common::repo_core_plugins_dir().join("pdf"),
-        &core_dir.join("pdf"),
+        &common::repo_core_plugins_dir().join("app-pdf"),
+        &core_dir.join("app-pdf"),
     )
-    .expect("copy pdf core plugin");
+    .expect("copy app-pdf core plugin");
     let opt_toggle_dir = core_dir.join("opt-toggle");
     fs::create_dir_all(&opt_toggle_dir).expect("create opt-toggle dir");
     fs::write(
@@ -1648,7 +1688,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     )
     .expect("write opt-toggle manifest");
 
-    // Step 1: In device config, disable `opt-toggle`, keep `pdf` enabled, keep `allow_external = false`.
+    // Step 1: In device config, disable `opt-toggle`, keep `app-pdf` enabled, keep `allow_external = false`.
     let mut setup = CoreApi::new(RuntimeMode::LocalVault);
     let _ = setup
         .configure_config_path(&config_file)
@@ -1667,7 +1707,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         .expect("registered vault id");
     assert!(setup.close_vault());
 
-    // Step 2: Write vault_local config overriding allow_external=true, pdf=disabled, opt-toggle=enabled.
+    // Step 2: Write vault_local config overriding allow_external=true, app-pdf=disabled, opt-toggle=enabled.
     let vault_local_dir = workspace.join("app").join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
     fs::write(
@@ -1681,7 +1721,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
                 "    vault_id {vault_id}\n\n",
                 "    plugins 3xN9rT 2026-12-06T12:00:00Z {{\n",
                 "        allow_external true\n",
-                "        plugin pdf {{\n",
+                "        plugin app-pdf {{\n",
                 "            enabled false\n",
                 "        }}\n",
                 "        plugin opt-toggle {{\n",
@@ -1715,7 +1755,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     // Step 4: Inspect fresh CoreApi opening a different vault (pure device config):
     // - allow_external must still be false (not leaked from vault_local)
     // - opt-toggle must still be disabled in device config (not erased by vault_local)
-    // - pdf must still be enabled in device config (not leaked as disabled from vault_local)
+    // - app-pdf must still be enabled in device config (not leaked as disabled from vault_local)
     // - ext-toggle is disabled in device config
     let mut clean = CoreApi::new(RuntimeMode::LocalVault);
     let _ = clean
@@ -1743,11 +1783,11 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     let clean_plugins = clean.list_plugins();
     let pdf_clean = clean_plugins
         .iter()
-        .find(|entry| entry.id == "pdf")
-        .expect("pdf listed");
+        .find(|entry| entry.id == "app-pdf")
+        .expect("app-pdf listed");
     assert!(
         pdf_clean.enabled && pdf_clean.active,
-        "vault_local pdf disable must never leak into device config.nom"
+        "vault_local app-pdf disable must never leak into device config.nom"
     );
     let opt_toggle_clean = clean_plugins
         .iter()
@@ -1768,16 +1808,16 @@ fn wasm_commit_enforces_mutation_cap_and_rejects_in_place_plugin_reload() {
     let core_copy_dir = workspace.join("core-plugins");
     fs::create_dir_all(&vault_dir).expect("create vault");
     copy_directory_tree(
-        &common::repo_core_plugins_dir().join("pdf"),
-        &core_copy_dir.join("pdf"),
+        &common::repo_core_plugins_dir().join("app-pdf"),
+        &core_copy_dir.join("app-pdf"),
     )
-    .expect("copy core pdf plugin");
+    .expect("copy core app-pdf plugin");
     fs::write(vault_dir.join("sample.pdf"), b"%PDF-1.7\n%%EOF\n").expect("write pdf");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
         .configure_core_plugins_dir(&core_copy_dir)
-        .expect("load copied pdf plugin");
+        .expect("load copied app-pdf plugin");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
@@ -1785,11 +1825,11 @@ fn wasm_commit_enforces_mutation_cap_and_rejects_in_place_plugin_reload() {
     // 1. >64 configMutations in a single WASM commit must be rejected before applying.
     let prepared = core
         .prepare_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "sample.pdf" }),
         )
-        .expect("prepare pdf command");
+        .expect("prepare app-pdf command");
     let excessive_mutations: Vec<serde_json::Value> = (0..65)
         .map(|index| serde_json::json!({ "key": format!("opt_{index}"), "value": index }))
         .collect();
@@ -1802,7 +1842,7 @@ fn wasm_commit_enforces_mutation_cap_and_rejects_in_place_plugin_reload() {
     // 2. Modifying the plugin package and reloading Core plugins in-place (same vault_epoch)
     // must cause commit_plugin_command to reject the stale prepared command.
     fs::write(
-        core_copy_dir.join("pdf").join("ui").join("pdf-viewer.css"),
+        core_copy_dir.join("app-pdf").join("ui").join("app-pdf.css"),
         "/* reloaded package hash */\n",
     )
     .expect("mutate copied core plugin file");
@@ -1847,7 +1887,7 @@ fn prepared_wasm_command_rejects_intermediate_directory_symlink_toctou_swap() {
 
     let prepared = core
         .prepare_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "docs/sample.pdf" }),
         )
@@ -1940,10 +1980,10 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
     let vault_dir = workspace.join("vault");
     let core_dir = workspace.join("core-plugins");
     copy_directory_tree(
-        &common::repo_core_plugins_dir().join("pdf"),
-        &core_dir.join("pdf"),
+        &common::repo_core_plugins_dir().join("app-pdf"),
+        &core_dir.join("app-pdf"),
     )
-    .expect("copy pdf plugin");
+    .expect("copy app-pdf plugin");
     let opt_dir = core_dir.join("opt-toggle");
     fs::create_dir_all(&opt_dir).expect("create opt-toggle dir");
     fs::write(
@@ -2002,7 +2042,7 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
     assert!(setup.close_vault());
 
     // Write vault_local granting allow_external, host permissions, opt-toggle enabled=true,
-    // while explicitly denying wasm_approved=false on ext-host and enabled=false on pdf.
+    // while explicitly denying wasm_approved=false on ext-host and enabled=false on app-pdf.
     let vault_local_dir = config_dir.join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
     fs::write(
@@ -2024,7 +2064,7 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
                 "        plugin opt-toggle {{\n",
                 "            enabled true\n",
                 "        }}\n",
-                "        plugin pdf {{\n",
+                "        plugin app-pdf {{\n",
                 "            enabled false\n",
                 "        }}\n",
                 "    }}\n",
@@ -2066,8 +2106,8 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
         "vault_local wasm_approved=false deny must remain effective in memory"
     );
     let pdf_attempt = core
-        .set_plugin_enabled("pdf", true)
-        .expect("device pdf enable write");
+        .set_plugin_enabled("app-pdf", true)
+        .expect("device app-pdf enable write");
     assert!(
         !pdf_attempt.enabled && !pdf_attempt.active,
         "vault_local enabled=false deny must remain effective in memory"

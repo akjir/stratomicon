@@ -160,8 +160,8 @@ For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`), `plugin-host/sandbox_
 5. **`app-gallery` (100% Pure Optional Core Single-Window Image Gallery & Import Plugin):**
    - Declares `version 0.1.0`, `required false`, `requires app-images`, `permissions config:read config:write file:read file:write`, `region window` (`id gallery`, `window_mode single`, `placement top`, `icon gallery`), `region settings` (`id gallery-settings`, title `"Gallery"`), and `config_section config` (`device_only`).
    - Provides the single-window vault-wide image overview (lazy thumbnail grid, Left `Folders & filters` drawer, Right `Details` drawer with metadata, `Copy .nom block` emitting `app-images_image`, and file CRUD) and owns all image imports (file picker, HTML5 drop, clipboard paste, Tauri OS external drop). Opening an image routes strictly through `shell.openVaultFile(path, { newWindow, siblings })`.
-6. **Optional Core PDF Plugin (`pdf`):**
-   - `pdf` renders PDFs with optional WASM metadata inspection (`mermaid` moved to the standalone external plugin `stratomicon-mermaid`).
+6. **Optional Core PDF Plugin (`app-pdf`):**
+   - `app-pdf` (`version 0.10.0`, `required false`, `window_mode multi`, `placement none`, `file_handler.window_slot viewer`) renders PDFs in dedicated viewer Tile Windows (and `<stratomicon-pdf-viewer>` embedded fallback) with Right `WindowShell` `Inspector` and `Tools` drawers backed by optional `wasmi` ABI v2 inspection and non-destructive single-PDF transforms (`mermaid` moved to the standalone external plugin `stratomicon-mermaid`).
 7. **Zero-Code Declarative `.nom` Views (`shell/declarative_views.js`, `frontend/declarative/`):**
    - Every validated `DeclarativeViewSpec` (`table`, `list`, `board`) from active plugins automatically registers as a `window_mode: "multi"` Tile Window Type (`declarative-view:<pluginId>:<viewId>`).
    - Clicking `open_entity` actions calls entity-blind `shell.openEntity(entityId, blockId)` without naming `app-docs`.

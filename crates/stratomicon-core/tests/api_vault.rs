@@ -728,7 +728,7 @@ fn core_api_trim_memory_clears_wasm_cache_and_trims_open_index() {
         .expect("open vault");
     let _ = core
         .invoke_plugin_command(
-            "pdf",
+            "app-pdf",
             "inspect_pdf",
             &serde_json::json!({ "relativePath": "doc.pdf" }),
         )

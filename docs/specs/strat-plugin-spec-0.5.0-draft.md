@@ -46,7 +46,7 @@ Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, 
   - [A.2 Normative Rule ID Index (`STRAT-PLUGIN-TRACE-001`)](#a2-normative-rule-id-index-strat-plugin-trace-001)
 - [Appendix B: Canonical Worked Examples and Core `plugin` Ruleset *(Informative)*](#appendix-b-canonical-worked-examples-and-core-plugin-ruleset-informative)
   - [B.1 Mandatory Core Shell UI Plugin (`app-docs`)](#b1-mandatory-core-shell-ui-plugin-app-docs)
-  - [B.2 Optional Core File-Handler and WASM Plugin (`pdf`)](#b2-optional-core-file-handler-and-wasm-plugin-pdf)
+  - [B.2 Optional Core Multi-Window File-Handler and WASM Plugin (`app-pdf`)](#b2-optional-core-multi-window-file-handler-and-wasm-plugin-app-pdf)
   - [B.3 External Multi-Window Plugin With Ruleset and Config Section Policy (`board-view`)](#b3-external-multi-window-plugin-with-ruleset-and-config-section-policy-board-view)
   - [B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)](#b4-core-plugin-manifest-ruleset-strat-ruleset-050)
 
@@ -319,7 +319,7 @@ Both unpacked directories and `.nomp` archive roots share one canonical runtime 
 
 Layout and path invariants:
 
-1. **Exact Root Manifest:** `plugin.nom` MUST exist directly at `<package-root>/plugin.nom`. Nested wrapper directories inside a `.nomp` archive (such as `pdf/plugin.nom`) MUST be rejected (`InvalidArchive`).
+1. **Exact Root Manifest:** `plugin.nom` MUST exist directly at `<package-root>/plugin.nom`. Nested wrapper directories inside a `.nomp` archive (such as `app-pdf/plugin.nom`) MUST be rejected (`InvalidArchive`).
 2. **Excluded Development Trees:** Top-level development directories `node_modules`, `target`, `tests`, and `wasm` (`PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS`), hidden dot-entries (segments starting with `.`), symlinks, and `*.nomp` files MUST be excluded identically from `.nomp` archives and from `stratomicon-plugin-sha256-v1` hashing. Unpacked development folders MAY keep Rust WASM sources under `wasm/src/` while placing compiled binaries at `<package-root>/<module>.wasm` (or another non-excluded runtime folder).
 3. **Vendored Third-Party Assets (`vendor/`):** Plugins bundling offline third-party browser runtimes (for example Mermaid ESM chunks) MUST place them inside `<package-root>/vendor/` alongside a machine-readable `vendor/THIRD_PARTY_NOTICES.json` manifest (recording `name`, `version`, GPL-3.0-compatible `spdxLicense`, bundled `licenseFile`, `https://` `sourceUrl`, and exact SHA-256 digests for every vendored runtime file). Every file under `vendor/` is included in `stratomicon-plugin-sha256-v1`, `.nomp` packaging, and the Core SHA-256 whitelist, and MUST obey `MAX_PLUGIN_ASSET_BYTES` (`4 MiB` per file) and `MAX_ARCHIVE_ENTRIES` (`512` total runtime files per plugin).
 4. **Strict Relative Path Validation (`normalize_plugin_relative_path`):** Every manifest path (`ui.entry`, `ui.styles`, `wasm.path`, `ruleset_file.path`, `vault_seed.source`) and every protocol asset request path MUST satisfy all rules (`InvalidRelativePath` on violation):
@@ -357,10 +357,10 @@ Scanning a plugin directory (bundled Core directory or `<vault>/.stratomicon/plu
    - All other files and directories lacking `plugin.nom` are ignored.
    - Missing plugin directories yield zero plugins rather than an error.
 2. **Declared Ruleset and Seed Presence Verification:** During package discovery (Directory or `.nomp`), every `ruleset_file.path` declared in `plugin.nom` MUST exist inside the package as a regular contained file, fit within `MAX_RULESET_FILE_BYTES` (`256 KiB`), and decode as valid UTF-8 (`RulesetFileNotFound`, `RulesetFileTooLarge`, `RulesetInvalidUtf8`). Every `vault_seed.source` declared in a Core `plugin.nom` MUST similarly exist inside the package as a regular contained file, fit within `MAX_SEED_FILE_BYTES` (`256 KiB`), and decode as valid UTF-8 (`SeedFileNotFound`, `SeedFileTooLarge`, `SeedInvalidUtf8`).
-3. **Exclusion Patterns (`STRATOMICON_DISABLE_APP_PLUGINS`):** Core loading supports exact ID or trailing-`*` prefix exclusions (for example `app-*` when `STRATOMICON_DISABLE_APP_PLUGINS` is truthy), skipping matching Core plugins before duplicate checks and whitelist verification so bare App Shell skeleton mode leaves non-`app-*` Core plugins (`pdf`) and External plugins functional.
+3. **Exclusion Patterns (`STRATOMICON_DISABLE_APP_PLUGINS`):** Core loading supports exact IDs, trailing-`*` prefix exclusions (such as `app-*`), and the `@required` sentinel (`EXCLUDE_REQUIRED_CORE_PLUGINS`, used when `STRATOMICON_DISABLE_APP_PLUGINS` is truthy), skipping matching Core plugins before duplicate checks and whitelist verification so bare App Shell skeleton mode excludes mandatory Core plugins (`app-docs`, `app-log`, `app-sync`) while leaving optional Core plugins (`app-gallery`, `app-images`, `app-pdf`) and External plugins functional.
 4. **Intra-Directory Version and Format Precedence:** When multiple packages inside the same scanned directory declare the same `<plugin_id>`:
    - **Highest `SemVer 2.0.0` wins** per SemVer 2.0.0 Section 11 (release outranks pre-release, numeric pre-release identifiers compare numerically and sort below alphanumeric identifiers, build metadata `+...` is validated syntactically and ignored for precedence), regardless of format.
-   - **Directory overrides `.nomp` on equal `SemVer 2.0.0`** (for example unpacked `pdf/` at `0.1.0` overrides `pdf-0.1.0.nomp` at `0.1.0`).
+   - **Directory overrides `.nomp` on equal `SemVer 2.0.0`** (for example unpacked `app-pdf/` at `0.10.0` overrides `app-pdf-0.10.0.nomp` at `0.10.0`).
    - **Ambiguous Winning Tie Rejection:** If two or more candidates tie for the highest `(version, format)` pair, loading MUST fail deterministically with `DuplicatePluginId`.
 5. **Strict Origin Isolation Across Scan Tiers:**
    - **External Tier (`PluginOrigin::External`):** Any candidate declaring `origin core`, `required true`, `ui_slot.placement == bottom`, `vault_seed`, `log:read`, or `log:manage` MUST be rejected with `OriginMismatch`. An external plugin MUST NOT override any previously loaded Core plugin ID (`DuplicatePluginId`), regardless of version number.
@@ -374,7 +374,7 @@ Stratomicon computes one deterministic, format-independent SHA-256 digest in zer
 2. **Included File Set:** All regular, non-hidden runtime files under `<package-root>/` (including `plugin.nom`, `rulesets/*`, `ui/*`, `vendor/*`, `assets/*`, `*.wasm`, and optional `README.md`/`LICENSE`), excluding `PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS` (`node_modules`, `target`, `tests`, `wasm`), hidden dot-entries, symlinks, and `*.nomp` files, sorted strictly by normalized forward-slash relative path in ascending unsigned ASCII byte order.
 3. **Per-Entry Framing:** `<relative_path_utf8>\0` + `u64_be(byte_length)` + `<raw_file_bytes>`.
 4. **Directory and `.nomp` Parity:** An unpacked directory and its `.nomp` archive packed with `./scripts/pack-plugin.sh` MUST yield the exact same 64-character lowercase hexadecimal SHA-256 digest.
-5. **Compile-Time Core Whitelist (`stratomicon-app`):** `crates/stratomicon-app/build.rs` hashes the static first-party Core plugin allowlist (`app-docs`, `app-gallery`, `app-images`, `app-log`, `app-sync`, `pdf`) during compilation, embeds the immutable `(plugin_id, sha256_hex)` table into `crates/stratomicon-app/src/core_plugins/whitelist.rs`, and embeds all runtime Core plugin files for atomic app-local materialization on Android and standalone installs (`crates/stratomicon-app/src/core_plugins/bundle.rs`).
+5. **Compile-Time Core Whitelist (`stratomicon-app`):** `crates/stratomicon-app/build.rs` hashes the static first-party Core plugin allowlist (`app-docs`, `app-gallery`, `app-images`, `app-log`, `app-pdf`, `app-sync`) during compilation, embeds the immutable `(plugin_id, sha256_hex)` table into `crates/stratomicon-app/src/core_plugins/whitelist.rs`, and embeds all runtime Core plugin files for atomic app-local materialization on Android and standalone installs (`crates/stratomicon-app/src/core_plugins/bundle.rs`).
 6. **Fail-Closed Verification:** `CoreApi::configure_core_plugins_dir_verified` verifies every Core candidate using constant-time byte comparison (`constant_time_eq_bytes`), rejecting unknown IDs (`core_plugin_not_whitelisted`) and tampered files (`core_plugin_hash_mismatch`) into `CorePluginLoadReport::rejected` (logged at `ERROR` under `PLUGIN`) while permitting intact whitelisted Core plugins to load.
 
 ## 4. Risk Model, Trust Policy, Lifecycle, and Capabilities
@@ -418,7 +418,7 @@ Runtime plugin trust state persists strictly in `local_only` / `device_only` tie
 
 1. **Global WASM Kill-Switch (`plugins.wasm_enabled`, `device_only`, default `true`):** Controls sandboxed WASM execution across all plugins (Core and External).
 2. **External Plugin Opt-In (`plugins.allow_external`, `local_only`, default `false`):** External plugins discovered under `<vault>/.stratomicon/plugins/` at vault startup remain listed in `PluginStatus::DisabledByExternalPolicy` (locked in Settings, blocked from asset serving, file dispatch, ruleset activation, config access, and WASM execution) until explicitly enabled (`set_allow_external_plugins(true)`). Enabling external plugins in the App Shell displays a security warning confirmation dialog (`role="alertdialog"`) clearly distinguishing declarative-only plugins (no executable code), external JS UI plugins (running inside a sandboxed `<iframe>` over permission-checked `plugin-bridge/1` RPC without host DOM, session token, or direct Tauri IPC access, while disclosing remaining risks of permission misuse and in-panel UI phishing), and external WASM plugins (running in an isolated WASM sandbox with individual hash-pinned approval), and atomically re-scans `<vault>/.stratomicon/plugins/`. Re-enabling a disabled external JS UI plugin in Settings also requires explicit user confirmation explaining the sandboxed `<iframe>` model and remaining permission/panel risks.
-3. **Per-Plugin Enablement (`plugins` -> `plugin <plugin_id> { enabled <bool> }`, `local_only`, default `true`):** Non-required Core plugins (such as `pdf`) and External plugins can be toggled off (`PluginStatus::Disabled`), immediately unloading UI modules, stylesheets, slots, file handlers, sync rules, rulesets, and returning `HTTP 403` on asset URLs. Mandatory Core plugins (`required true`) MUST reject disablement with `RequiredPluginCannotBeDisabled`.
+3. **Per-Plugin Enablement (`plugins` -> `plugin <plugin_id> { enabled <bool> }`, `local_only`, default `true`):** Non-required Core plugins (such as `app-pdf`) and External plugins can be toggled off (`PluginStatus::Disabled`), immediately unloading UI modules, stylesheets, slots, file handlers, sync rules, rulesets, and returning `HTTP 403` on asset URLs. Mandatory Core plugins (`required true`) MUST reject disablement with `RequiredPluginCannotBeDisabled`.
 4. **Hash-Pinned External WASM Approval (`wasm_approved`, `wasm_sha256`, `wasm_approved_at`, `local_only`):**
    - `set_external_wasm_approval` applies strictly to `PluginOrigin::External` plugins and MUST reject `PluginOrigin::Core` plugins with `OriginMismatch`.
    - Approving an external plugin records `wasm_approved true`, `wasm_sha256 "<64-char hex>"` pinning the exact canonical `stratomicon-plugin-sha256-v1` digest of the loaded external plugin package (`package_sha256`), and `wasm_approved_at <utc_timestamp>` (`STRAT-CONFIG-008`).
@@ -801,40 +801,53 @@ plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {
 }
 ```
 
-### B.2 Optional Core File-Handler and WASM Plugin (`pdf`)
+### B.2 Optional Core Multi-Window File-Handler and WASM Plugin (`app-pdf`)
 
 ```text
 NOM 1.0.0
 
-plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
+plugin 7pDfApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.4.0
-    id pdf
+    id app-pdf
     name "PDF viewer"
-    version 0.1.0
-    description "Displays PDF files inside the workspace and inspects PDF metadata with an optional sandboxed WASM module."
+    version 0.10.0
+    description "Optional core multi-window PDF viewer, WASM metadata inspector, and single-PDF toolkit (extract, remove, split, rotate, reorder, metadata)."
     origin core
-    permissions config:read config:write file:read sync:rules wasm:execute
+    permissions config:read config:write file:read file:write sync:rules wasm:execute
 
-    file_handler fh-pdf 2026-12-06T00:00:00Z {
+    file_handler fh-pdf 2026-12-27T00:00:00Z {
         extensions ".pdf"
         mime_types "application/pdf"
         priority 100
         mode view
+        window_slot viewer
     }
 
-    ui ui-main 2026-12-06T00:00:00Z {
-        entry "ui/pdf-viewer.js"
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/app-pdf.js"
         tag_name stratomicon-pdf-viewer
-        styles "ui/pdf-viewer.css"
+        styles "ui/app-pdf.css"
     }
 
-    wasm wasm-main 2026-12-06T00:00:00Z {
-        path "pdf_inspector.wasm"
+    ui_slot slot-viewer 2026-12-27T00:00:00Z {
+        id viewer
+        region window
+        title "PDF viewer"
+        icon file-text
+        window_mode multi
+        placement none
+        min_width 360
+        min_height 260
+        order 22
+    }
+
+    wasm wasm-main 2026-12-27T00:00:00Z {
+        path "pdf_toolkit.wasm"
         mode optional
-        commands inspect_pdf
+        commands inspect_pdf plan_pdf_transform
     }
 
-    sync sync-main 2026-12-06T00:00:00Z {
+    sync sync-main 2026-12-27T00:00:00Z {
         strategy binary_atomic
         on_conflict keep_both
         watch_external_changes reload

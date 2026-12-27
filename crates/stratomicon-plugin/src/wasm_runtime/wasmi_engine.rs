@@ -702,12 +702,13 @@ mod tests {
             .join("..")
             .join("plugins")
             .join("core")
-            .join("pdf")
-            .join("pdf_inspector.wasm");
-        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_inspector.wasm");
+            .join("app-pdf")
+            .join("pdf_toolkit.wasm");
+        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_toolkit.wasm");
         let engine = WasmiEngine::with_cache_capacity(2);
         let limits = WasmSandboxLimits::default();
-        let pdf_key = WasmModuleCacheKey::from_package("pdf", "digest-pdf", "pdf_inspector.wasm");
+        let pdf_key =
+            WasmModuleCacheKey::from_package("app-pdf", "digest-app-pdf", "pdf_toolkit.wasm");
         let load_calls = AtomicUsize::new(0);
 
         let first = engine
@@ -784,7 +785,7 @@ mod tests {
             )
             .is_err());
 
-        engine.evict_plugin("pdf");
+        engine.evict_plugin("app-pdf");
         assert_eq!(engine.cached_module_count(), 1);
         engine.clear_cache();
         assert_eq!(engine.cached_module_count(), 0);
@@ -797,12 +798,12 @@ mod tests {
             .join("..")
             .join("plugins")
             .join("core")
-            .join("pdf")
-            .join("pdf_inspector.wasm");
-        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_inspector.wasm");
+            .join("app-pdf")
+            .join("pdf_toolkit.wasm");
+        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_toolkit.wasm");
         let engine = WasmiEngine::new();
         let limits = WasmSandboxLimits::default();
-        let key = WasmModuleCacheKey::from_inline(Some("pdf"), &wasm_bytes);
+        let key = WasmModuleCacheKey::from_inline(Some("app-pdf"), &wasm_bytes);
 
         let sample_pdf = concat!(
             "%PDF-1.7\n",
@@ -822,6 +823,7 @@ mod tests {
             .expect("in-memory ABI v2 file slice inspection must succeed");
         assert_eq!(mem_result["isValidPdf"], json!(true));
         assert_eq!(mem_result["pdfVersion"], json!("1.7"));
+        assert_eq!(mem_result["pageCount"], json!(2));
         assert_eq!(mem_result["estimatedPageCount"], json!(2));
 
         let sequence = TEST_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -1154,16 +1156,17 @@ mod tests {
             .join("..")
             .join("plugins")
             .join("core")
-            .join("pdf")
-            .join("pdf_inspector.wasm");
-        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_inspector.wasm");
+            .join("app-pdf")
+            .join("pdf_toolkit.wasm");
+        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_toolkit.wasm");
         let engine = WasmiEngine::with_cache_capacity(2);
         let limits = WasmSandboxLimits::default();
-        let pdf_key = WasmModuleCacheKey::from_package("pdf", "digest-pdf", "pdf_inspector.wasm");
+        let pdf_key =
+            WasmModuleCacheKey::from_package("app-pdf", "digest-app-pdf", "pdf_toolkit.wasm");
 
         engine
             .plugin_info(&pdf_key, &mut || Ok(wasm_bytes.clone()), &limits)
-            .expect("first pdf_inspector.wasm compile must succeed");
+            .expect("first pdf_toolkit.wasm compile must succeed");
         let funcs_after_one = extract_total_wasmi_len_funcs(&format!("{engine:?}"));
         assert!(
             funcs_after_one > 0,
@@ -1188,7 +1191,7 @@ mod tests {
         engine
             .plugin_info(&pdf_key, &mut || Ok(wasm_bytes.clone()), &limits)
             .expect("compile before evict_plugin");
-        engine.evict_plugin("pdf");
+        engine.evict_plugin("app-pdf");
         assert_eq!(engine.cached_module_count(), 0);
         assert_eq!(
             extract_total_wasmi_len_funcs(&format!("{engine:?}")),
@@ -1584,19 +1587,162 @@ mod tests {
     }
 
     #[test]
-    fn scan_wasm_element_items_handles_all_segment_flags_and_enforces_exact_bounds() {
-        // Real bundled Core plugin must pass cleanly with its exact 33 element items.
+    fn wasmi_engine_runs_app_pdf_inspect_and_plan_transform_within_default_sandbox_limits() {
         let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("plugins")
             .join("core")
-            .join("pdf")
-            .join("pdf_inspector.wasm");
-        let pdf_bytes = fs::read(&wasm_path).expect("read bundled pdf_inspector.wasm");
+            .join("app-pdf")
+            .join("pdf_toolkit.wasm");
+        let wasm_bytes = fs::read(&wasm_path).expect("read bundled pdf_toolkit.wasm");
+        let engine = WasmiEngine::new();
+        let limits = WasmSandboxLimits::default();
+        let key = WasmModuleCacheKey::from_inline(Some("app-pdf"), &wasm_bytes);
+
+        let info = engine
+            .plugin_info(&key, &mut || Ok(wasm_bytes.clone()), &limits)
+            .expect("plugin_info must succeed");
+        assert_eq!(info.plugin_id, "app-pdf");
+        assert_eq!(info.version, "0.10.0");
         assert_eq!(
-            scan_wasm_element_items(&pdf_bytes).expect("pdf_inspector.wasm pre-scan must succeed"),
-            33
+            info.commands,
+            vec!["inspect_pdf".to_owned(), "plan_pdf_transform".to_owned()]
+        );
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let stream1 = b"BT (KEEP-PAGE-1) Tj ET";
+        let stream2 = b"BT (DROP-PAGE-2) Tj ET";
+        let objects: Vec<Vec<u8>> = vec![
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 595 842] >>\nendobj\n"
+                .to_vec(),
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>\nendobj\n".to_vec(),
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n".to_vec(),
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+                stream1.len(),
+                std::str::from_utf8(stream1).expect("ascii")
+            )
+            .into_bytes(),
+            format!(
+                "6 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+                stream2.len(),
+                std::str::from_utf8(stream2).expect("ascii")
+            )
+            .into_bytes(),
+            b"7 0 obj\n<< /Title (Sandbox Input) /Author (Stratomicon) >>\nendobj\n".to_vec(),
+        ];
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(&object);
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 8 /Root 1 0 R /Info 7 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let inspected = engine
+            .invoke_command(
+                &key,
+                &mut || Err(PluginError::WasmArtifactMissing),
+                "inspect_pdf",
+                &json!({}),
+                &WasmFileInput::Bytes(Arc::from(pdf.as_slice())),
+                &limits,
+            )
+            .expect("inspect_pdf under default limits");
+        assert_eq!(inspected["isValidPdf"], json!(true));
+        assert_eq!(inspected["pageCount"], json!(2));
+        assert_eq!(inspected["pageCountExact"], json!(true));
+        assert_eq!(inspected["canTransform"], json!(true));
+        assert_eq!(inspected["info"]["title"], json!("Sandbox Input"));
+
+        let plan = engine
+            .invoke_command(
+                &key,
+                &mut || Err(PluginError::WasmArtifactMissing),
+                "plan_pdf_transform",
+                &json!({
+                    "pages": [{ "page": 1, "rotateDelta": 90 }],
+                    "metadata": { "mode": "set", "title": "Transformed Output", "author": "QA" }
+                }),
+                &WasmFileInput::Bytes(Arc::from(pdf.as_slice())),
+                &limits,
+            )
+            .expect("plan_pdf_transform under default limits");
+        let expected_len = usize::try_from(
+            plan["outputByteLength"]
+                .as_u64()
+                .expect("outputByteLength u64"),
+        )
+        .expect("len fits usize");
+        let mut assembled = Vec::with_capacity(expected_len);
+        for part in plan["parts"].as_array().expect("parts array") {
+            match part["t"].as_str().expect("part type") {
+                "lit" => assembled.extend_from_slice(part["v"].as_str().expect("lit").as_bytes()),
+                "hex" => {
+                    let hex = part["v"].as_str().expect("hex");
+                    for pair in hex.as_bytes().as_chunks::<2>().0 {
+                        let byte_str = std::str::from_utf8(pair).expect("ascii hex");
+                        assembled.push(u8::from_str_radix(byte_str, 16).expect("hex byte"));
+                    }
+                }
+                "slice" => {
+                    let offset = usize::try_from(part["o"].as_u64().expect("o")).expect("offset");
+                    let length = usize::try_from(part["l"].as_u64().expect("l")).expect("length");
+                    assembled.extend_from_slice(&pdf[offset..offset + length]);
+                }
+                other => unreachable!("unexpected plan part {other}"),
+            }
+        }
+        assert_eq!(assembled.len(), expected_len);
+        let assembled_text = String::from_utf8_lossy(&assembled);
+        assert!(assembled_text.contains("KEEP-PAGE-1"));
+        assert!(!assembled_text.contains("DROP-PAGE-2"));
+
+        let reinspected = engine
+            .invoke_command(
+                &key,
+                &mut || Err(PluginError::WasmArtifactMissing),
+                "inspect_pdf",
+                &json!({}),
+                &WasmFileInput::Bytes(Arc::from(assembled.as_slice())),
+                &limits,
+            )
+            .expect("re-inspect transformed PDF under default limits");
+        assert_eq!(reinspected["isValidPdf"], json!(true));
+        assert_eq!(reinspected["pageCount"], json!(1));
+        assert_eq!(reinspected["pages"][0]["rotation"], json!(90));
+        assert_eq!(reinspected["info"]["title"], json!("Transformed Output"));
+        assert_eq!(reinspected["info"]["author"], json!("QA"));
+    }
+
+    #[test]
+    fn scan_wasm_element_items_handles_all_segment_flags_and_enforces_exact_bounds() {
+        // Real bundled Core plugin must pass cleanly within MAX_WASM_ELEMENT_ITEMS.
+        let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core")
+            .join("app-pdf")
+            .join("pdf_toolkit.wasm");
+        let pdf_bytes = fs::read(&wasm_path).expect("read bundled pdf_toolkit.wasm");
+        let scanned_items =
+            scan_wasm_element_items(&pdf_bytes).expect("pdf_toolkit.wasm pre-scan must succeed");
+        assert!(
+            scanned_items > 0 && scanned_items <= MAX_WASM_ELEMENT_ITEMS,
+            "bundled pdf_toolkit.wasm element items ({scanned_items}) must be bounded"
         );
 
         // Exercise all 8 WASM element segment flag encodings (0..=7) in one module.

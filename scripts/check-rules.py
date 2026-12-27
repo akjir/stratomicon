@@ -180,7 +180,7 @@ VERSION_MATRIX_TRIGGER_PATHS = frozenset(
         "docs/codebase-map.md",
         "frontend/index.html",
         "frontend/views/vault.js",
-        "plugins/core/pdf/wasm/src/abi.rs",
+        "plugins/core/app-pdf/wasm/src/abi.rs",
     }
 )
 BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
@@ -3580,30 +3580,38 @@ def check_version_mirrors(
                     f"{actual_core_ids} must match plugins/core/*/plugin.nom IDs {expected_core_ids}"
                 )
 
-    pdf_crate = crates.get("stratomicon-pdf-inspector")
+    pdf_crate = crates.get("stratomicon-pdf-toolkit")
     if pdf_crate is not None:
-        abi_path = root / "plugins" / "core" / "pdf" / "wasm" / "src" / "abi.rs"
+        abi_path = root / "plugins" / "core" / "app-pdf" / "wasm" / "src" / "abi.rs"
         if not abi_path.is_file():
-            errors.append("plugins/core/pdf/wasm/src/abi.rs: missing PDF WASM ABI source")
+            errors.append("plugins/core/app-pdf/wasm/src/abi.rs: missing PDF WASM ABI source")
         else:
             abi_match = PDF_WASM_PLUGIN_INFO_RE.search(abi_path.read_text(encoding="utf-8"))
             if abi_match is None:
                 errors.append(
-                    "plugins/core/pdf/wasm/src/abi.rs: missing PLUGIN_INFO_JSON literal"
+                    "plugins/core/app-pdf/wasm/src/abi.rs: missing PLUGIN_INFO_JSON literal"
                 )
             else:
                 try:
                     info_payload = json.loads(abi_match.group(1))
                 except json.JSONDecodeError as error:
                     errors.append(
-                        f"plugins/core/pdf/wasm/src/abi.rs: invalid PLUGIN_INFO_JSON ({error})"
+                        f"plugins/core/app-pdf/wasm/src/abi.rs: invalid PLUGIN_INFO_JSON ({error})"
                     )
                 else:
                     abi_version = info_payload.get("version") if isinstance(info_payload, dict) else None
+                    abi_plugin_id = (
+                        info_payload.get("pluginId") if isinstance(info_payload, dict) else None
+                    )
+                    if abi_plugin_id != "app-pdf":
+                        errors.append(
+                            f"plugins/core/app-pdf/wasm/src/abi.rs: PLUGIN_INFO_JSON pluginId "
+                            f"{abi_plugin_id!r} must equal 'app-pdf'"
+                        )
                     if abi_version != pdf_crate["version"]:
                         errors.append(
-                            f"plugins/core/pdf/wasm/src/abi.rs: PLUGIN_INFO_JSON version "
-                            f"{abi_version!r} must match stratomicon-pdf-inspector version "
+                            f"plugins/core/app-pdf/wasm/src/abi.rs: PLUGIN_INFO_JSON version "
+                            f"{abi_version!r} must match stratomicon-pdf-toolkit version "
                             f"'{pdf_crate['version']}'"
                         )
 
@@ -3997,7 +4005,7 @@ def main() -> int:
         files = [
             path
             for path in files
-            if path.relative_to(ROOT).as_posix().startswith(("crates/", "plugins/core/pdf/wasm/"))
+            if path.relative_to(ROOT).as_posix().startswith(("crates/", "plugins/core/app-pdf/wasm/"))
             or path.name in {"Cargo.toml", "rust-toolchain.toml"}
         ]
     elif args.scope == "js":

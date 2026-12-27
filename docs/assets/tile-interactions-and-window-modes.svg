@@ -183,7 +183,7 @@
   <!-- Step C -->
   <rect x="1002" y="512" width="154" height="106" rx="6" class="card-multi" />
   <text x="1014" y="534" class="title-sm">Target Window</text>
-  <text x="1014" y="552" class="mono">app-docs / images</text>
+  <text x="1014" y="552" class="mono">app-docs / images / pdf</text>
   <text x="1014" y="574" class="label-muted">Focus matching tile,</text>
   <text x="1014" y="590" class="label-muted">spawn, or OS open -&gt;</text>
   <text x="1014" y="606" class="mono">onOpenEntity / File</text>

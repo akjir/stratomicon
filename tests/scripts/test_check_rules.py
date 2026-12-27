@@ -503,7 +503,7 @@ run_rust_tests() {
         script = """\
 run_clippy_checks() {
     run_with_timeout 300 cargo clippy --workspace --all-targets -- -D warnings
-    run_with_timeout 300 cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+    run_with_timeout 300 cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 }
 run_cross_clippy_checks() {
     run_with_timeout 300 cargo clippy --workspace --all-targets --target "$target" -- -D warnings
@@ -815,7 +815,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             "Cargo.toml": (
                 "[workspace]\n"
                 'members = ["crates/stratomicon-core", "crates/stratomicon-app"]\n'
-                'exclude = ["plugins/core/pdf/wasm"]\n'
+                'exclude = ["plugins/core/app-pdf/wasm"]\n'
                 "\n"
                 "[workspace.package]\n"
                 'version = "0.10.0"\n'
@@ -832,7 +832,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             ),
             "crates/stratomicon-app/tauri.conf.json": '{\n  "version": "0.10.0"\n}\n',
             "crates/stratomicon-app/build.rs": (
-                'const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-docs", "pdf"];\n'
+                'const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-docs", "app-pdf"];\n'
             ),
             "frontend/index.html": (
                 '<div class="vault-manager-version" id="vault-manager-version">Version 0.10.0</div>\n'
@@ -854,24 +854,24 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
                 "    }\n"
                 "}\n"
             ),
-            "plugins/core/pdf/plugin.nom": (
+            "plugins/core/app-pdf/plugin.nom": (
                 "NOM 1.0.0\n\n"
-                "plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {\n"
+                "plugin 7pDfApP100 2026-12-27T00:00:00Z {\n"
                 "    plugin_spec 0.4.0\n"
-                "    id pdf\n"
+                "    id app-pdf\n"
                 '    name "PDF viewer"\n'
-                "    version 0.1.0\n"
+                "    version 0.10.0\n"
                 "    origin core\n"
                 "}\n"
             ),
-            "plugins/core/pdf/wasm/Cargo.toml": (
+            "plugins/core/app-pdf/wasm/Cargo.toml": (
                 "[package]\n"
-                'name = "stratomicon-pdf-inspector"\n'
-                'version = "0.1.0"\n'
+                'name = "stratomicon-pdf-toolkit"\n'
+                'version = "0.10.0"\n'
             ),
-            "plugins/core/pdf/wasm/src/abi.rs": (
+            "plugins/core/app-pdf/wasm/src/abi.rs": (
                 'const PLUGIN_INFO_JSON: &str =\n'
-                '    r#"{"abiVersion":2,"pluginId":"pdf","version":"0.1.0","commands":["inspect_pdf"],"hooks":[]}"#;\n'
+                '    r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.10.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;\n'
             ),
             "plugins/examples/mock-external/plugin.nom": (
                 "NOM 1.0.0\n\n"
@@ -890,11 +890,11 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
                 "| :--- | :--- | :--- | :--- |\n"
                 "| `stratomicon-core` | `0.10.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |\n"
                 "| `stratomicon-app` | `0.10.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |\n"
-                "| `stratomicon-pdf-inspector` | `0.1.0` | `standalone` | [`plugins/core/pdf/wasm/Cargo.toml`](../plugins/core/pdf/wasm/Cargo.toml) |\n\n"
+                "| `stratomicon-pdf-toolkit` | `0.10.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |\n\n"
                 "| Plugin ID | Name | Version | Origin | Required | Manifest |\n"
                 "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
                 "| `app-docs` | Documents | `0.10.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |\n"
-                "| `pdf` | PDF viewer | `0.1.0` | `core` | `false` | [`plugins/core/pdf/plugin.nom`](../plugins/core/pdf/plugin.nom) |\n"
+                "| `app-pdf` | PDF viewer | `0.10.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |\n"
                 "| `mock-external` | Mock external plugin | `0.1.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |\n"
             ),
         }
@@ -948,7 +948,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             "| :--- | :--- | :--- | :--- |\n"
             "| `stratomicon-core` | `0.9.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |\n"
             "| `stratomicon-ghost` | `0.10.0` | `workspace` | [`crates/stratomicon-ghost/Cargo.toml`](../crates/stratomicon-ghost/Cargo.toml) |\n"
-            "| `stratomicon-pdf-inspector` | `0.1.0` | `standalone` | [`plugins/core/pdf/wasm/Cargo.toml`](../plugins/core/pdf/wasm/Cargo.toml) |\n\n"
+            "| `stratomicon-pdf-toolkit` | `0.10.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |\n\n"
             "| Plugin ID | Name | Version | Origin | Required | Manifest |\n"
             "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
             "| `app-docs` | Documents | `0.1.0` | `core` | `false` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |\n"
@@ -960,7 +960,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
         self.assertIn("stratomicon-app", joined)
         self.assertIn("stratomicon-ghost", joined)
         self.assertIn("app-docs", joined)
-        self.assertIn("pdf", joined)
+        self.assertIn("app-pdf", joined)
         self.assertIn("stale-plugin", joined)
 
     def test_detects_mirror_and_whitelist_drift(self) -> None:
@@ -975,9 +975,9 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
                 "crates/stratomicon-app/build.rs": (
                     'const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-docs"];\n'
                 ),
-                "plugins/core/pdf/wasm/src/abi.rs": (
+                "plugins/core/app-pdf/wasm/src/abi.rs": (
                     'const PLUGIN_INFO_JSON: &str =\n'
-                    '    r#"{"abiVersion":2,"pluginId":"pdf","version":"0.2.0","commands":["inspect_pdf"],"hooks":[]}"#;\n'
+                    '    r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.2.0","commands":["inspect_pdf"],"hooks":[]}"#;\n'
                 ),
             }
         )
