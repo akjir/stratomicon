@@ -129,6 +129,40 @@ class VerifySinceScopedTests(unittest.TestCase):
         )
         self.assertEqual(with_fast.returncode, 2)
 
+    def test_changed_maps_core_plugin_manifests_rulesets_seeds_and_views_to_rust_crates(self) -> None:
+        """Core plugin manifests, rulesets, starter seeds, and views trigger Rust crate checks while pure UI edits do not."""
+        # Pure UI file under plugins/core/<id>/ui/ stays scoped to the plugin JS/rules checks.
+        ui_file = self.repo_dir / "plugins" / "core" / "app-docs" / "ui" / "view.js"
+        ui_file.parent.mkdir(parents=True, exist_ok=True)
+        ui_file.write_text("export const ok = true;\n", encoding="utf-8", newline="\n")
+        ui_res = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--changed"], cwd=self.repo_dir)
+        self.assertIn("plugins:  app-docs", ui_res.stdout)
+        self.assertNotIn("crates:", ui_res.stdout)
+        ui_file.unlink()
+
+        # Manifest, ruleset, starter seed, and declarative view files must also verify plugin/core/server crates.
+        for rel_path in (
+            "plugins/core/app-docs/plugin.nom",
+            "plugins/core/app-docs/rulesets/document.nom",
+            "plugins/core/app-docs/assets/starter/Welcome.nom",
+            "plugins/core/app-docs/views/summary.nom",
+        ):
+            target = self.repo_dir / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("NOM 1.0.0\n", encoding="utf-8", newline="\n")
+            res = run_cmd(
+                [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+                cwd=self.repo_dir,
+                check=False,
+            )
+            self.assertIn(
+                "crates:   stratomicon-core stratomicon-plugin stratomicon-server",
+                res.stdout,
+                f"expected Rust crates for {rel_path}, got:\n{res.stdout}\n{res.stderr}",
+            )
+            self.assertIn("plugins:  app-docs", res.stdout)
+            target.unlink()
+
 
 class ResolveBashExecutableTests(unittest.TestCase):
     """Verifies Windows Bash lookup skips System32/WindowsApps WSL stubs in favor of Git Bash."""

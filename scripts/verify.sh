@@ -885,6 +885,12 @@ run_scoped_verification() {
                     crates+=(pdf-wasm)
                     plugins+=(app-pdf)
                     ;;
+                plugins/core/*/plugin.nom|plugins/core/*/rulesets/*|plugins/core/*/assets/starter/*|plugins/core/*/views/*)
+                    local plugin_id="${file_path#plugins/core/}"
+                    plugin_id="${plugin_id%%/*}"
+                    plugins+=("$plugin_id")
+                    crates+=(stratomicon-plugin stratomicon-core stratomicon-server)
+                    ;;
                 plugins/core/*/*)
                     local plugin_id="${file_path#plugins/core/}"
                     plugin_id="${plugin_id%%/*}"

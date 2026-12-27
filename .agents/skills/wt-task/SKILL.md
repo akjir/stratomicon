@@ -33,6 +33,8 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
    cd "<worktree>" && CARGO_TARGET_DIR="<cargo_target_dir>" timeout 300 scripts/verify.sh --changed --since main
    ```
    Add targeted unit/integration test commands if needed. Fix all failures until green.
+   - **Shared target-cache fingerprint guard:** Because sibling worktrees share `CARGO_TARGET_DIR` (`../stratomicon-wt/.target`), Cargo may reuse a binary baked with another worktree's `env!("CARGO_MANIFEST_DIR")`. If `cargo test` prints `Finished` without recompiling edited files or fails with `NotFound` referencing another worktree path, run `touch` on the tested crate's `src/lib.rs` and/or `tests/integration.rs` to force clean recompilation against `<worktree>` without dirtying `git status`.
+   - **Bundled Core plugin manifest/ruleset/seed/view changes:** `scripts/verify.sh --changed` automatically includes `stratomicon-plugin`, `stratomicon-core`, and `stratomicon-server` whenever `plugins/core/*/plugin.nom`, `rulesets/*`, `assets/starter/*`, or `views/*` change; if invoking `--plugin <id>` manually without `--changed`, also pass `--crate plugin --crate core --crate server` so MCP schema/seed byte-budget and conformance regressions fail inside the worktree before `/wt-merge`.
 
 ## 4. Auto-Commit 1 (Implementation)
 1. Verify current branch in `<worktree>` equals `wt/<slug>`: `git -C "<worktree>" branch --show-current`. Abort if not `wt/<slug>`.
@@ -41,7 +43,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 4. Commit with a concise factual imperative English subject (`P-LANG-RULES`, no version-bump body): `git -C "<worktree>" commit -m "<subject>"`.
 
 ## 5. Audit Implementation for Verifiable Defects and Optimize
-1. Inspect `git -C "<worktree>" diff main..HEAD` strictly scoped to files and hunks touched by the task (never run an unbounded repo-wide scan).
+1. Inspect `git -C "<worktree>" diff main...HEAD` strictly scoped to files and hunks touched by the task (using three-dot merge-base syntax so concurrent commits on `main` do not pollute the diff; never run an unbounded repo-wide scan).
 2. Check for verifiable defects (logic bugs, unhandled edge cases, missing regression tests, security/panic/resource-leak/boundary violations, `AGENTS.md`/`rust-standards`/`javascript-standards`/`check-rules.py` violations) and concrete, measurable optimizations (avoidable allocations, algorithmic complexity, redundant work). Reject speculative rewrites and scope expansion (`P-CONVERGENCE`).
 3. If any verifiable defects or concrete optimizations are found, apply minimal fixes, add/update tests proving each fix, and re-run branch-wide scoped verification inside `<worktree>` (in a separate tool turn after edits complete):
    ```bash
@@ -56,7 +58,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 Confirm `git -C "<worktree>" status --short` is empty, then stop and report:
 - Branch (`wt/<slug>`), worktree path, and base `main` commit
 - Commits created (`git -C "<worktree>" log --oneline main..HEAD`)
-- Changed files (`git -C "<worktree>" diff --stat main..HEAD`)
+- Changed files (`git -C "<worktree>" diff --stat main...HEAD`)
 - Verifiable defects/optimizations addressed in Step 5 (or `none`)
 - Scoped verification commands passed
 - Next steps: `/wt-merge <slug>` to squash-merge, verify, version-bump, commit on `main`, and clean up; `/wt-task continue <slug> <adjustment>` for follow-up edits; or `/wt-merge discard <slug>` to abort cleanly.
