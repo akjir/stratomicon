@@ -103,6 +103,7 @@ const RATE_WINDOW_MS = 1_000;
  *   sharedCommandState?: { activeCount: number } | null,
  *   sharedModalState?: { activeCount: number } | null,
  *   shellApi?: Readonly<ShellPluginApi> | null,
+ *   surfaceCallbacks?: { onReportHeight?: (heightPx: number) => void } | null,
  *   windowShellCallbacks?: { close?: () => void, focus?: () => void, getMetrics?: () => WindowMetrics, setBeforeCloseGuardActive?: (active: boolean) => void, setDirty?: (dirty: boolean) => void, setHeaderActions?: (actions: WindowHeaderActionDescriptor[]) => void, setHeaderBadge?: (text: string | null, tone?: string) => void, setIcon?: (iconName: string) => void, setSubtitle?: (subtitle: string | null) => void, setTitle?: (title: string) => void, syncDrawers?: (payload: Record<string, any>) => void } | null,
  * }} options Bound host capabilities and limits.
  * @returns {{ beginUnmount: () => void, dispose: () => void, handleRequest: (rawMessage: unknown) => Promise<PluginBridgeResponse>, handleUnmountStateSave: (rawMessage: unknown) => Promise<PluginBridgeResponse> }}

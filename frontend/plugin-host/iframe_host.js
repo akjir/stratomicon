@@ -59,6 +59,7 @@ const MAX_QUEUED_PRE_MOUNT_EVENTS = 16;
 const MAX_REPORTED_FRAME_HEIGHT_PX = 2_400;
 const MAX_SANDBOX_FOCUS_PER_SECOND = 20;
 const MIN_REPORTED_FRAME_HEIGHT_PX = 48;
+const MIN_REPORTED_SETTINGS_FRAME_HEIGHT_PX = 120;
 const PLUGIN_ERROR_RATE_WINDOW_MS = 1_000;
 const QUEUEABLE_PRE_MOUNT_EVENTS = new Set([
     "plugin:custom-event",
@@ -245,6 +246,19 @@ export function mountSandboxedPluginIframe(container, options) {
           }
         : null;
 
+    const surfaceCallbacks =
+        surface === "settings"
+            ? {
+                  onReportHeight(heightPx) {
+                      const clamped = Math.min(
+                          MAX_REPORTED_FRAME_HEIGHT_PX,
+                          Math.max(MIN_REPORTED_SETTINGS_FRAME_HEIGHT_PX, Math.round(heightPx))
+                      );
+                      currentIframe.style.height = `${clamped}px`;
+                  },
+              }
+            : null;
+
     const resolvedWindowShellCallbacks = options.windowShellCallbacks
         ? {
               ...options.windowShellCallbacks,
@@ -299,6 +313,7 @@ export function mountSandboxedPluginIframe(container, options) {
             sharedCommandState: options.sharedCommandState ?? null,
             sharedModalState: options.sharedModalState ?? null,
             shellApi: options.shellApi ?? null,
+            surfaceCallbacks,
             windowShellCallbacks: resolvedWindowShellCallbacks,
         });
 

@@ -8,6 +8,84 @@
 import { TransportError, requireArray, requireRecord } from "./errors.js";
 
 /**
+ * Normalizes a system-file open routing outcome returned by `plugin_resolve_system_file_open`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ResolvedSystemFileOpen}
+ */
+export function normalizeResolvedSystemFileOpen(payload, transportKind) {
+    const message = "Backend returned an invalid system file routing payload.";
+    const record = requireRecord(payload, message, transportKind);
+    if (record.kind === "vault_file") {
+        if (typeof record.relativePath !== "string" || record.relativePath.trim().length === 0) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        return {
+            kind: "vault_file",
+            relativePath: record.relativePath.trim(),
+        };
+    }
+    if (record.kind === "external_open") {
+        if (typeof record.absolutePath !== "string" || record.absolutePath.trim().length === 0) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        return {
+            absolutePath: record.absolutePath.trim(),
+            fileName: typeof record.fileName === "string" ? record.fileName : "",
+            kind: "external_open",
+            mimeType: typeof record.mimeType === "string" ? record.mimeType : "",
+        };
+    }
+    if (record.kind === "plugin_handled") {
+        if (
+            typeof record.grantToken !== "string" ||
+            typeof record.pluginId !== "string" ||
+            typeof record.windowSlot !== "string" ||
+            typeof record.displayPath !== "string"
+        ) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        return {
+            displayPath: record.displayPath,
+            fileName: typeof record.fileName === "string" ? record.fileName : "",
+            grantToken: record.grantToken,
+            kind: "plugin_handled",
+            mimeType: typeof record.mimeType === "string" ? record.mimeType : "",
+            pluginId: record.pluginId,
+            sizeBytes: Number.isFinite(record.sizeBytes) ? /** @type {number} */ (record.sizeBytes) : 0,
+            windowSlot: record.windowSlot,
+        };
+    }
+    if (record.kind === "unhandled") {
+        return { kind: "unhandled" };
+    }
+    throw new TransportError("invalid_response", message, transportKind);
+}
+
+/**
+ * Normalizes a base64 binary payload returned by `read_system_file_grant_base64`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SystemFileBinary}
+ */
+export function normalizeSystemFileBinary(payload, transportKind) {
+    const message = "Backend returned an invalid system file binary payload.";
+    const record = requireRecord(payload, message, transportKind);
+    if (typeof record.bytesBase64 !== "string" || typeof record.fileName !== "string") {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        bytesBase64: record.bytesBase64,
+        fileName: record.fileName,
+        mimeType:
+            typeof record.mimeType === "string" && record.mimeType.length > 0
+                ? record.mimeType
+                : "application/octet-stream",
+        sizeBytes: Number.isFinite(record.sizeBytes) ? /** @type {number} */ (record.sizeBytes) : 0,
+    };
+}
+
+/**
  * Normalizes a list of OS applications returned by `plugin_system_fs_list_open_with_apps`.
  * @param {unknown} payload Raw IPC response.
  * @param {string} transportKind Origin transport identifier.

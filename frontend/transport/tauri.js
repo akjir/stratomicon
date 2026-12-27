@@ -23,6 +23,7 @@ import {
     assertValidClipboardText,
     bindSharedRpcMethods,
     resolvePluginAssetUrl,
+    resolveSystemFileUrl,
     resolveVaultFileUrl,
 } from "./shared.js";
 import {
@@ -133,6 +134,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         },
         resolveSandboxFrameUrl() {
             return `${protocolOrigin}/sandbox`;
+        },
+        resolveSystemFileUrl(token) {
+            return resolveSystemFileUrl(`${protocolOrigin}/system-file`, token);
         },
         resolveVaultFileUrl(relativePath) {
             return resolveVaultFileUrl(`${protocolOrigin}/vault`, relativePath);

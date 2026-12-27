@@ -64,6 +64,7 @@ export function createShellApiForPlugin(
         openEntity,
         openExternalLink,
         openFileHandlerWindow,
+        openSystemFile,
         openVaultFile,
         openVaultPath,
         overlayController,
@@ -291,6 +292,36 @@ export function createShellApiForPlugin(
                 return false;
             }
             return openFileHandlerWindow(openedFile, openOptions);
+        },
+        openSystemFile(absolutePath, openOptions = {}) {
+            if (
+                !isAlive() ||
+                typeof openSystemFile !== "function" ||
+                typeof absolutePath !== "string" ||
+                absolutePath.trim().length === 0
+            ) {
+                return Promise.resolve(false);
+            }
+            if (!isAuthorizedInteractive()) {
+                return Promise.resolve(false);
+            }
+            const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
+            const declared = Array.isArray(latestDescriptor?.permissions)
+                ? latestDescriptor.permissions
+                : [];
+            const approved = Array.isArray(latestDescriptor?.approvedHostPermissions)
+                ? latestDescriptor.approvedHostPermissions
+                : [];
+            if (!declared.includes("system_fs:read") || !approved.includes("system_fs:read")) {
+                return Promise.resolve(false);
+            }
+            const userActivation = globalObject?.navigator?.userActivation;
+            const hasActiveUserActivation = !userActivation || Boolean(userActivation.isActive);
+            return Promise.resolve(
+                openSystemFile(latestDescriptor, absolutePath.trim(), openOptions, {
+                    hasActiveUserActivation,
+                })
+            );
         },
         openVaultFile(relativePath, openOptions = {}) {
             if (

@@ -24,7 +24,7 @@ use crate::history::HistoryRetentionPolicy;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::storage::files::{
     FileHandlerPluginOption, FileHandlerPreferenceEntry, LinkHandlerPluginOption,
-    LinkHandlerPreferenceEntry,
+    LinkHandlerPreferenceEntry, SystemFileDispatch,
 };
 use crate::sync::webdav_config::WebDavConfig;
 
@@ -122,6 +122,49 @@ impl ConfigService {
                     fields.insert("vault_id".to_owned(), vault_id.to_owned());
                 },
             );
+        }
+    }
+
+    /// Classifies an out-of-vault desktop file honoring the exact `Settings -> File handling`
+    /// precedence applied to vault files (`external`, `none`, `plugin:<id>`, or default registry).
+    #[must_use]
+    pub(crate) fn classify_system_file(
+        &self,
+        plugins: &PluginRegistry,
+        file_name: &str,
+        mime_type: Option<&str>,
+        sample: &[u8],
+        size_bytes: u64,
+    ) -> SystemFileDispatch {
+        if stratomicon_plugin::has_nom_extension(file_name) {
+            return SystemFileDispatch::Unhandled;
+        }
+        let extension = stratomicon_plugin::extract_lowercase_extension(file_name);
+        let is_known_extension = extension.as_deref().is_some_and(|extension_token| {
+            stratomicon_plugin::is_known_handled_extension(plugins, extension_token)
+        });
+        let configured_override = if is_known_extension {
+            self.configured_file_handler_override(extension.as_deref())
+        } else {
+            None
+        };
+        if configured_override == Some(FILE_HANDLER_EXTERNAL) {
+            return SystemFileDispatch::ExternalOpen;
+        }
+        match Self::classify_with_file_handler_override(
+            plugins,
+            configured_override,
+            file_name,
+            mime_type,
+            sample,
+            size_bytes,
+        ) {
+            FileDispatchResult::PluginHandled {
+                handler, plugin_id, ..
+            } => SystemFileDispatch::PluginHandled { handler, plugin_id },
+            FileDispatchResult::NativeNom
+            | FileDispatchResult::RawText { .. }
+            | FileDispatchResult::BinaryUnsupported { .. } => SystemFileDispatch::Unhandled,
         }
     }
 

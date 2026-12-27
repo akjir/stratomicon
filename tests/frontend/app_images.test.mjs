@@ -931,3 +931,154 @@ test("image_viewport applies live preferences, wraps rotated canvas, and guards 
 
     controller.dispose();
 });
+
+test("app-images:viewer renders host-granted out-of-vault system images via <img> without listVaultFiles rejection and revokes grants on teardown", async (t) => {
+    const harness = createFakeImagesShellHarness([makeImageEntry("assets/vault-only.png", 1024)]);
+    const createdBlobs = [];
+    const revokedBlobs = [];
+    harness.context.globalObject.URL = {
+        createObjectURL(blob) {
+            const url = `blob:system-${createdBlobs.length + 1}`;
+            createdBlobs.push({ blob, url });
+            return url;
+        },
+        revokeObjectURL(url) {
+            revokedBlobs.push(url);
+        },
+    };
+    const activation = await activateAppImages(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    const windowType = harness.getRegisteredWindowType();
+    assert.equal(
+        typeof windowType?.onOpenSystemFile,
+        "function",
+        "app-images:viewer must register onOpenSystemFile"
+    );
+
+    const revokedTokens = [];
+    let readBase64Calls = 0;
+    const svgToken = "A".repeat(44);
+    const svgBase64 = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+        "utf8"
+    ).toString("base64");
+    const makeGrantDescriptor = (grantToken, displayPath, fileName, mimeType, bytesBase64) =>
+        Object.freeze({
+            displayPath,
+            fileName,
+            fileUrl: `stratomicon-plugin://localhost/system-file/${grantToken}`,
+            grantToken,
+            mimeType,
+            async readBase64() {
+                readBase64Calls += 1;
+                return { bytesBase64, fileName, mimeType, sizeBytes: 128 };
+            },
+            async revoke() {
+                revokedTokens.push(grantToken);
+                return true;
+            },
+            sizeBytes: 128,
+        });
+
+    const firstSystemFile = makeGrantDescriptor(
+        svgToken,
+        "/home/stefan/Pictures/diagram.svg",
+        "diagram.svg",
+        "image/svg+xml",
+        svgBase64
+    );
+
+    const paneContainer = harness.doc.createElement("div");
+    let capturedTitle = "";
+    let capturedSubtitle = "";
+    const unmountPane = windowType.mount({
+        container: paneContainer,
+        launchParams: { systemFile: firstSystemFile },
+        restoredState: null,
+        windowId: "win-sys-1",
+        windowShell: {
+            onCaptureCloseState: () => () => {},
+            setHeaderBadge() {},
+            setSubtitle(next) {
+                capturedSubtitle = next ?? "";
+            },
+            setTitle(next) {
+                capturedTitle = next ?? "";
+            },
+        },
+    });
+    // Immediate post-mount onOpenSystemFile with the SAME grantToken must not revoke it.
+    windowType.onOpenSystemFile({
+        newWindow: true,
+        systemFile: firstSystemFile,
+        windowId: "win-sys-1",
+    });
+    await flushMicrotasks();
+
+    assert.deepEqual(revokedTokens, [], "same grantToken re-delivered after mount must not be revoked");
+    assert.equal(capturedTitle, "diagram.svg");
+    assert.equal(capturedSubtitle, "/home/stefan/Pictures/diagram.svg");
+
+    const img = paneContainer.querySelector("img.image-viewer-img");
+    assert.ok(img, "system image must render through <img> even when absent from listVaultFiles()");
+    assert.equal(
+        paneContainer.querySelector("svg"),
+        null,
+        "SVG system files must never inject raw <svg> DOM markup"
+    );
+    assert.equal(
+        img.src,
+        `stratomicon-plugin://localhost/system-file/${svgToken}`,
+        "system image must load via bounded stratomicon-plugin:// grant URL first"
+    );
+
+    const openExternalButton = paneContainer.querySelector('[data-action="open-external"]');
+    assert.ok(openExternalButton);
+    assert.equal(
+        openExternalButton.hidden,
+        true,
+        "Open externally button must be hidden for read-only host-granted system images"
+    );
+
+    // Ephemeral system grant must never be persisted to workspace_state.json.
+    const capturedState = harness.getRegisteredStateProvider()?.capture?.();
+    assert.equal(capturedState?.windows?.["win-sys-1"]?.relativePath ?? null, null);
+
+    // Direct URL failure falls back to readBase64() Blob URL, and trimPluginMemory() reclaims it cleanly.
+    img.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(readBase64Calls, 1);
+    assert.equal(img.src, "blob:system-1");
+    assert.equal(createdBlobs[0].blob.type, "image/svg+xml");
+
+    trimPluginMemory();
+    assert.deepEqual(revokedBlobs, ["blob:system-1"]);
+    assert.equal(img.getAttribute("src"), null);
+    assert.deepEqual(revokedTokens, [], "trimPluginMemory must preserve live grant for visibility restore");
+
+    // Switching to another system grant revokes the previous grant cleanly.
+    const secondToken = "B".repeat(44);
+    const secondSystemFile = makeGrantDescriptor(
+        secondToken,
+        "/home/stefan/Pictures/photo.webp",
+        "photo.webp",
+        "image/webp",
+        PNG_HEADER_BASE64
+    );
+    windowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: secondSystemFile,
+        windowId: "win-sys-1",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedTokens, [svgToken], "switching images must revoke previous system grant");
+    assert.equal(img.src, `stratomicon-plugin://localhost/system-file/${secondToken}`);
+
+    // Closing the viewer window revokes the active system grant cleanly.
+    unmountPane();
+    assert.deepEqual(revokedTokens, [svgToken, secondToken], "closing viewer must revoke active system grant");
+});

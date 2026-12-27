@@ -7874,3 +7874,284 @@ test("Rust /sandbox static loader script executes single-use host:bootstrap and 
     assert.equal(appendedBody.length, 1);
     assert.equal(appendedHead.length, 1);
 });
+
+test("external plugin settings iframe auto-sizes on slot:activate and dynamic content resize without clipping", async (t) => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const windowShellCss = fs.readFileSync(
+        path.join(repoRoot, "frontend/styles/window_shell.css"),
+        "utf8"
+    );
+    assert.match(
+        windowShellCss,
+        /\.plugin-sandbox-host\[data-plugin-surface="settings"\][\s\S]*?flex:\s*none;[\s\S]*?height:\s*auto;/,
+        "window_shell.css must give settings sandbox host flex: none and height: auto"
+    );
+    assert.match(
+        windowShellCss,
+        /\.plugin-sandbox-iframe-settings\s*\{[\s\S]*?flex:\s*none;[\s\S]*?min-height:\s*120px;/,
+        "window_shell.css must configure settings sandbox iframe with flex: none and 120px min-height"
+    );
+    assert.ok(
+        SANDBOX_BASE_STYLES.includes('html[data-surface="settings"]') &&
+            SANDBOX_BASE_STYLES.includes('html[data-surface="settings"] body') &&
+            SANDBOX_BASE_STYLES.includes('html[data-surface="settings"] #plugin-root'),
+        "SANDBOX_BASE_STYLES must set height: auto for settings surface root elements"
+    );
+
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let currentMeasuredHeight = 0;
+    /** @type {Array<() => void>} */
+    const resizeCallbacks = [];
+    let resizeObserverDisconnected = false;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-settings-height": {
+                activate(context) {
+                    const card = context.document?.createElement?.("section");
+                    if (card && context.container) {
+                        context.container.appendChild(card);
+                    }
+                    return { dispose() {} };
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "export function activate() {}",
+        globalObject: harness.globalObject,
+        onIframeMounted(info) {
+            harness.onSandboxIframeMounted(info);
+            const mountedFrame = harness.frames.at(-1);
+            const root = mountedFrame.frameDocument.getElementById("plugin-root");
+            Object.defineProperty(root, "scrollHeight", {
+                configurable: true,
+                get: () => currentMeasuredHeight,
+            });
+            root.getBoundingClientRect = () => ({
+                bottom: currentMeasuredHeight,
+                height: currentMeasuredHeight,
+                left: 0,
+                right: 640,
+                top: 0,
+                width: 640,
+            });
+            mountedFrame.frameWindow.ResizeObserver = class FakeResizeObserver {
+                constructor(callback) {
+                    this.callback = callback;
+                    resizeCallbacks.push(callback);
+                }
+                disconnect() {
+                    resizeObserverDisconnected = true;
+                }
+                observe() {}
+            };
+        },
+        plugin: {
+            id: "ext-settings-height",
+            name: "Settings Height",
+            origin: "external",
+            permissions: [],
+        },
+        slotId: "settings",
+        surface: "settings",
+    });
+
+    t.after(() => handle.dispose({ immediate: true }));
+
+    assert.equal(await handle.ready, true);
+    await settleSandboxMessages(40);
+
+    const iframe = container.querySelector("iframe");
+    assert.ok(iframe, "settings sandbox iframe must be mounted");
+    assert.equal(iframe.className.includes("plugin-sandbox-iframe-settings"), true);
+    assert.equal(
+        iframe.style.height ?? "",
+        "",
+        "initial 0px hidden measurement must not apply an empty or collapsed height"
+    );
+
+    // Selecting the settings tab unhides the pane and emits slot:activate.
+    currentMeasuredHeight = 460;
+    handle.sendEvent("slot:activate", { slotId: "settings" });
+    await settleSandboxMessages(45);
+    assert.equal(
+        iframe.style.height,
+        "460px",
+        "slot:activate must re-measure settings content and resize iframe height"
+    );
+
+    // Dynamic content growth triggers ResizeObserver and expands iframe height.
+    currentMeasuredHeight = 720;
+    assert.ok(resizeCallbacks.length > 0, "settings surface must attach ResizeObserver");
+    for (const notifyResize of resizeCallbacks) {
+        notifyResize();
+    }
+    await settleSandboxMessages(45);
+    assert.equal(
+        iframe.style.height,
+        "720px",
+        "dynamic content resize must update settings iframe height"
+    );
+
+    // Floor and ceiling bounds clamp to [120, 2400].
+    currentMeasuredHeight = 9_999;
+    for (const notifyResize of resizeCallbacks) {
+        notifyResize();
+    }
+    await settleSandboxMessages(45);
+    assert.equal(iframe.style.height, "2400px", "reported settings height must clamp to 2400px");
+
+    currentMeasuredHeight = 40;
+    for (const notifyResize of resizeCallbacks) {
+        notifyResize();
+    }
+    await settleSandboxMessages(45);
+    assert.equal(iframe.style.height, "120px", "reported settings height must clamp to 120px floor");
+
+    await handle.disposeAsync();
+    assert.equal(resizeObserverDisconnected, true, "ResizeObserver must disconnect on teardown");
+});
+
+test("surface.reportHeight RPC enforces surface scope, clamping, and numeric validation", async () => {
+    const reportedHeights = [];
+    const settingsDispatcher = createPluginBridgeRpcDispatcher({
+        isAlive: () => true,
+        plugin: { id: "ext-settings-rpc", origin: "external", permissions: [] },
+        scopedConfig: {},
+        scopedLog: { event: () => Promise.resolve() },
+        scopedTransport: {},
+        surfaceCallbacks: {
+            onReportHeight(heightPx) {
+                reportedHeights.push(heightPx);
+            },
+        },
+    });
+    const validResponse = await settingsDispatcher.handleRequest({
+        id: 1,
+        method: "surface.reportHeight",
+        params: { heightPx: 540 },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(validResponse.ok, true);
+    assert.deepEqual(reportedHeights, [540]);
+
+    const nanResponse = await settingsDispatcher.handleRequest({
+        id: 2,
+        method: "surface.reportHeight",
+        params: { heightPx: "not-a-number" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(nanResponse.ok, false);
+    assert.equal(nanResponse.error.code, "invalid_params");
+    assert.deepEqual(reportedHeights, [540]);
+
+    const windowDispatcher = createPluginBridgeRpcDispatcher({
+        isAlive: () => true,
+        plugin: { id: "ext-window-rpc", origin: "external", permissions: [] },
+        scopedConfig: {},
+        scopedLog: { event: () => Promise.resolve() },
+        scopedTransport: {},
+    });
+    const rejectedWindowResponse = await windowDispatcher.handleRequest({
+        id: 3,
+        method: "surface.reportHeight",
+        params: { heightPx: 540 },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(rejectedWindowResponse.ok, false);
+    assert.equal(rejectedWindowResponse.error.code, "unknown_method");
+});
+
+test("shell.openSystemFile RPC enforces interactive focus, approved system_fs:read, and forwards options", async () => {
+    let interactiveAuthorized = false;
+    let userActivationActive = false;
+    const forwardedCalls = [];
+
+    const makeDispatcher = (plugin) =>
+        createPluginBridgeRpcDispatcher({
+            globalObject: {
+                navigator: {
+                    get userActivation() {
+                        return { isActive: userActivationActive };
+                    },
+                },
+            },
+            isAlive: () => true,
+            isAuthorizedInteractive: () => interactiveAuthorized,
+            plugin,
+            scopedConfig: {},
+            scopedLog: { event: () => Promise.resolve() },
+            scopedTransport: {},
+            shellApi: {
+                openSystemFile(absolutePath, options) {
+                    forwardedCalls.push({ absolutePath, options });
+                    return Promise.resolve(true);
+                },
+            },
+        });
+
+    const unapproved = makeDispatcher({
+        approvedHostPermissions: [],
+        id: "ext-files-unapproved",
+        origin: "external",
+        permissions: ["system_fs:read"],
+    });
+    interactiveAuthorized = true;
+    const unapprovedResp = await unapproved.handleRequest({
+        id: 1,
+        method: "shell.openSystemFile",
+        params: { absolutePath: "/home/stefan/Pictures/photo.webp" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(unapprovedResp.ok, false);
+    assert.equal(unapprovedResp.error.code, "permission_denied");
+
+    const approved = makeDispatcher({
+        approvedHostPermissions: ["system_fs:read"],
+        id: "ext-files-approved",
+        origin: "external",
+        permissions: ["system_fs:read"],
+    });
+    interactiveAuthorized = false;
+    const unfocusedResp = await approved.handleRequest({
+        id: 2,
+        method: "shell.openSystemFile",
+        params: { absolutePath: "/home/stefan/Pictures/photo.webp" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(unfocusedResp.ok, false);
+    assert.equal(unfocusedResp.error.code, "permission_denied");
+
+    interactiveAuthorized = true;
+    userActivationActive = true;
+    const validResp = await approved.handleRequest({
+        id: 3,
+        method: "shell.openSystemFile",
+        params: {
+            absolutePath: "/home/stefan/Pictures/photo.webp",
+            options: { mimeType: "image/webp", newWindow: true },
+        },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(validResp.ok, true);
+    assert.equal(validResp.result, true);
+    assert.deepEqual(forwardedCalls, [
+        {
+            absolutePath: "/home/stefan/Pictures/photo.webp",
+            options: { mimeType: "image/webp", newWindow: true },
+        },
+    ]);
+});

@@ -202,7 +202,7 @@
     <text x="12" y="124" class="label-md">Windows &amp; Entity-Blind Routing:</text>
     <text x="12" y="139" class="mono">spawnWindow / focusWindow / closeWindow</text>
     <text x="12" y="154" class="mono">getFocusedWindowId / getOpenWindows</text>
-    <text x="12" y="169" class="mono">openEntity / openVaultFile / openExternalLink</text>
+    <text x="12" y="169" class="mono">openEntity / Vault / SystemFile / ExtLink</text>
     <text x="12" y="188" class="label-md">UX, Icons, State &amp; Bus:</text>
     <text x="12" y="203" class="mono">notify / showConfirm / showPrompt</text>
     <text x="12" y="218" class="mono">copyText / openSettings / closeSettings</text>
@@ -272,7 +272,7 @@
     <text x="12" y="135" class="mono-purple">onCommitInline / onCancelInline</text>
     <text x="12" y="150" class="mono-purple">onRegisterCardChrome("framed")</text>
     <text x="12" y="165" class="mono-purple">onRegisterCommitMode / FocusTarget</text>
-    <text x="12" y="180" class="mono-purple">reportHeight (auto ResizeObserver)</text>
+    <text x="12" y="180" class="mono-purple">reportHeight (nom + settings auto-size)</text>
     <text x="12" y="199" class="label-md">Non-.nom File Handler Context:</text>
     <text x="12" y="214" class="mono">file, handler, syncRules, hasWasm,</text>
     <text x="12" y="229" class="mono">wasmEnabled, openExternally()</text>

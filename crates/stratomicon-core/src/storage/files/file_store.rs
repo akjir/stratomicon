@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -59,7 +59,9 @@ use super::ops::{
     is_same_physical_file_simulating_case_insensitive_mount,
     verify_move_target_without_mkdir_simulating_case_insensitive_mount,
 };
-use super::types::{ResolvedFolderRename, VaultFileEntry, MAX_VAULT_BINARY_BYTES};
+use super::types::{
+    ResolvedFolderRename, VaultContainmentCheck, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
+};
 
 /// Maximum number of non-hidden directories scanned inside a single vault.
 pub(crate) const MAX_VAULT_FOLDERS: usize = 50_000;
@@ -441,6 +443,99 @@ impl FileStore {
             parent.push(segment);
         }
         true
+    }
+
+    /// Checks whether a validated absolute desktop path resides inside this open vault root.
+    ///
+    /// Inspects lexical containment before canonicalizing existing ancestor directories so
+    /// vault-internal symlinks cannot escape as outside paths and external directory symlinks
+    /// targeting `.stratomicon/` or `core.excluded_paths` never leak file existence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::FileNotFound`] when an in-vault, non-hidden, non-excluded target is
+    /// missing, or [`CoreError::Io`] on unexpected filesystem errors.
+    pub(crate) fn inspect_system_path_containment(
+        &self,
+        absolute_path: &Path,
+    ) -> Result<VaultContainmentCheck, CoreError> {
+        let relative_tail = self
+            .strip_vault_prefix_lexical(absolute_path)
+            .or_else(|| self.strip_vault_prefix_via_canonical_ancestor(absolute_path));
+        let Some(relative_tail) = relative_tail else {
+            return Ok(VaultContainmentCheck::OutsideVault);
+        };
+
+        let mut segments = Vec::new();
+        for component in relative_tail.components() {
+            let Component::Normal(segment) = component else {
+                return Ok(VaultContainmentCheck::InternalOrExcluded);
+            };
+            let Some(segment_text) = segment.to_str() else {
+                return Ok(VaultContainmentCheck::InternalOrExcluded);
+            };
+            if segment_text.is_empty() || segment_text.starts_with('.') {
+                return Ok(VaultContainmentCheck::InternalOrExcluded);
+            }
+            segments.push(segment_text);
+        }
+        if segments.is_empty() {
+            return Ok(VaultContainmentCheck::InternalOrExcluded);
+        }
+
+        let candidate_relative = segments.join("/");
+        if self.exclusions.is_file_excluded(&candidate_relative) {
+            return Ok(VaultContainmentCheck::InternalOrExcluded);
+        }
+
+        let Ok(validated) = RelativeVaultPath::parse(&candidate_relative) else {
+            return Ok(VaultContainmentCheck::UnsafeVaultSymlink);
+        };
+
+        match self.resolve_contained_file(&validated) {
+            Ok(_) => Ok(VaultContainmentCheck::VaultFile {
+                relative_path: validated.as_str().to_owned(),
+            }),
+            Err(CoreError::PathExcluded) => Ok(VaultContainmentCheck::InternalOrExcluded),
+            Err(CoreError::InvalidRelativeVaultPath) => {
+                Ok(VaultContainmentCheck::UnsafeVaultSymlink)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Strips `canonical_root` or `root_directory` lexically without dereferencing symlinks.
+    fn strip_vault_prefix_lexical(&self, absolute_path: &Path) -> Option<PathBuf> {
+        absolute_path
+            .strip_prefix(&self.canonical_root)
+            .or_else(|_| absolute_path.strip_prefix(&self.root_directory))
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
+    /// Canonicalizes the deepest existing ancestor of `absolute_path`, re-appends any trailing
+    /// segments, and strips `canonical_root` when the resolved path lands inside the vault.
+    fn strip_vault_prefix_via_canonical_ancestor(&self, absolute_path: &Path) -> Option<PathBuf> {
+        let mut current = absolute_path.parent()?;
+        let mut tail_components = vec![absolute_path.file_name()?.to_os_string()];
+        while !current.exists() {
+            let Some(segment) = current.file_name() else {
+                break;
+            };
+            tail_components.push(segment.to_os_string());
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            current = parent;
+        }
+        let mut resolved = fs::canonicalize(current).ok()?;
+        for segment in tail_components.into_iter().rev() {
+            resolved.push(segment);
+        }
+        resolved
+            .strip_prefix(&self.canonical_root)
+            .ok()
+            .map(Path::to_path_buf)
     }
 
     /// Returns true when `left` and `right` refer to the exact same physical file on disk.

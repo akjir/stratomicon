@@ -495,6 +495,7 @@ export function createShellHost(options) {
         openEntity: actions.openEntity,
         openExternalLink: actions.openExternalLink,
         openFileHandlerWindow: actions.openFileHandlerWindow,
+        openSystemFile: actions.openSystemFile,
         openVaultFile: actions.openVaultFile,
         openVaultPath: vaultLifecycle.openVaultPath,
         overlayController,

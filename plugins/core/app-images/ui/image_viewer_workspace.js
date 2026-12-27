@@ -25,6 +25,7 @@ const EVENT_REFRESH_DEBOUNCE_MS = 120;
  *   fileName: string,
  *   relativePath: string | null,
  *   sizeBytes: number,
+ *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
  *   viewportController: ReturnType<typeof createImageViewportController> | null,
  *   windowId: string,
  *   windowShell: WindowShellApi,
@@ -71,6 +72,20 @@ export function createImageViewerWorkspaceController(options) {
         if (pane.viewportController !== null) {
             pane.viewportController.dispose();
             pane.viewportController = null;
+        }
+    };
+
+    const revokePaneSystemFile = (pane, exceptGrantToken = null) => {
+        const activeSystemFile = pane.systemFile;
+        if (
+            activeSystemFile === null ||
+            (exceptGrantToken !== null && activeSystemFile.grantToken === exceptGrantToken)
+        ) {
+            return;
+        }
+        pane.systemFile = null;
+        if (typeof activeSystemFile.revoke === "function") {
+            void Promise.resolve(activeSystemFile.revoke()).catch(() => {});
         }
     };
 
@@ -123,6 +138,17 @@ export function createImageViewerWorkspaceController(options) {
     };
 
     const syncWindowHeader = (pane) => {
+        if (pane.systemFile !== null) {
+            const activeName =
+                pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath);
+            pane.windowShell.setTitle(activeName);
+            pane.windowShell.setSubtitle(pane.systemFile.displayPath);
+            pane.windowShell.setHeaderBadge(
+                getImageFormatBadge(activeName || pane.systemFile.displayPath),
+                "neutral"
+            );
+            return;
+        }
         if (pane.relativePath === null) {
             pane.windowShell.setTitle("Image viewer");
             pane.windowShell.setSubtitle(null);
@@ -158,6 +184,44 @@ export function createImageViewerWorkspaceController(options) {
         }
         syncWindowHeader(pane);
 
+        if (pane.systemFile !== null) {
+            const systemEntry = {
+                displayPath: pane.systemFile.displayPath,
+                fileName: pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath),
+                fileUrl: pane.systemFile.fileUrl,
+                grantToken: pane.systemFile.grantToken,
+                mimeType: pane.systemFile.mimeType,
+                readBase64: pane.systemFile.readBase64,
+                relativePath: pane.systemFile.displayPath,
+                sizeBytes: pane.systemFile.sizeBytes,
+                sourceKind: /** @type {"system"} */ ("system"),
+            };
+            const targetKey = `system:${systemEntry.grantToken}`;
+            if (pane.viewportController !== null) {
+                pane.viewportController.setSiblings([]);
+                if (pane.viewportController.getCurrentSourceKey() !== targetKey) {
+                    pane.viewportController.loadFile(systemEntry);
+                }
+                return;
+            }
+            const host = documentObject.createElement("div");
+            host.className = "app-images-viewer-root";
+            pane.container.replaceChildren(host);
+            pane.viewportController = createImageViewportController({
+                container: host,
+                documentObject,
+                file: systemEntry,
+                globalObject,
+                isInteractionBlocked: () =>
+                    Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
+                loaderScope: "workspace",
+                preferences: getPreferences(),
+                siblings: [],
+                transport,
+            });
+            return;
+        }
+
         if (pane.relativePath === null) {
             renderEmptySurface(
                 pane,
@@ -181,8 +245,8 @@ export function createImageViewerWorkspaceController(options) {
 
         if (pane.viewportController !== null) {
             pane.viewportController.setSiblings(siblings);
-            const currentPath = pane.viewportController.getCurrentRelativePath();
-            if (currentPath !== activeEntry.relativePath) {
+            const targetKey = `vault:${activeEntry.relativePath}`;
+            if (pane.viewportController.getCurrentSourceKey() !== targetKey) {
                 pane.viewportController.loadFile(activeEntry);
             } else if (
                 syncOptions.cacheBustToken &&
@@ -266,6 +330,7 @@ export function createImageViewerWorkspaceController(options) {
 
     const cleanupPane = (pane) => {
         disposeViewport(pane);
+        revokePaneSystemFile(pane);
         for (const dispose of pane.disposers) {
             if (typeof dispose === "function") {
                 dispose();
@@ -281,33 +346,45 @@ export function createImageViewerWorkspaceController(options) {
             savedWindowStates.get(windowId) ??
             null;
         const launch = launchParams && typeof launchParams === "object" ? launchParams : null;
+        const seededSystemFile = isValidSystemFileDescriptor(launch?.systemFile)
+            ? launch.systemFile
+            : null;
         const seededPath =
-            typeof launch?.relativePath === "string" && launch.relativePath.trim().length > 0
-                ? launch.relativePath.trim()
-                : typeof saved?.relativePath === "string" && saved.relativePath.trim().length > 0
-                  ? saved.relativePath.trim()
-                  : null;
-        const explicitSiblingPaths = normalizeSiblingPathList(launch?.siblings ?? saved?.siblings);
+            seededSystemFile !== null
+                ? null
+                : typeof launch?.relativePath === "string" && launch.relativePath.trim().length > 0
+                  ? launch.relativePath.trim()
+                  : typeof saved?.relativePath === "string" && saved.relativePath.trim().length > 0
+                    ? saved.relativePath.trim()
+                    : null;
+        const explicitSiblingPaths =
+            seededSystemFile !== null
+                ? null
+                : normalizeSiblingPathList(launch?.siblings ?? saved?.siblings);
 
         const launchOpened =
             launch?.opened && typeof launch.opened === "object"
                 ? /** @type {Record<string, unknown>} */ (launch.opened)
                 : null;
         const seededFileName =
-            typeof launch?.fileName === "string" && launch.fileName.length > 0
-                ? launch.fileName
-                : typeof launchOpened?.fileName === "string" && launchOpened.fileName.length > 0
-                  ? launchOpened.fileName
-                  : seededPath !== null
-                    ? extractFileName(seededPath)
-                    : "";
+            seededSystemFile !== null
+                ? seededSystemFile.fileName || extractFileName(seededSystemFile.displayPath)
+                : typeof launch?.fileName === "string" && launch.fileName.length > 0
+                  ? launch.fileName
+                  : typeof launchOpened?.fileName === "string" && launchOpened.fileName.length > 0
+                    ? launchOpened.fileName
+                    : seededPath !== null
+                      ? extractFileName(seededPath)
+                      : "";
         const seededSizeBytes =
-            typeof launch?.sizeBytes === "number" && Number.isFinite(launch.sizeBytes)
-                ? launch.sizeBytes
-                : typeof launchOpened?.sizeBytes === "number" &&
-                    Number.isFinite(launchOpened.sizeBytes)
-                  ? launchOpened.sizeBytes
-                  : 0;
+            seededSystemFile !== null
+                ? seededSystemFile.sizeBytes
+                : typeof launch?.sizeBytes === "number" && Number.isFinite(launch.sizeBytes)
+                  ? launch.sizeBytes
+                  : typeof launchOpened?.sizeBytes === "number" &&
+                      Number.isFinite(launchOpened.sizeBytes)
+                    ? launchOpened.sizeBytes
+                    : 0;
 
         /** @type {ViewerWindowRuntime} */
         const pane = {
@@ -317,6 +394,7 @@ export function createImageViewerWorkspaceController(options) {
             fileName: seededFileName,
             relativePath: seededPath,
             sizeBytes: seededSizeBytes,
+            systemFile: seededSystemFile,
             viewportController: null,
             windowId,
             windowShell,
@@ -330,7 +408,9 @@ export function createImageViewerWorkspaceController(options) {
         }
 
         syncWindowView(pane);
-        void refreshVaultImages();
+        if (pane.systemFile === null) {
+            void refreshVaultImages();
+        }
 
         return () => {
             openWindows.delete(windowId);
@@ -356,6 +436,7 @@ export function createImageViewerWorkspaceController(options) {
                     savedWindowStates.set(windowId, record);
                     const mountedPane = openWindows.get(windowId);
                     if (mountedPane) {
+                        revokePaneSystemFile(mountedPane);
                         mountedPane.relativePath =
                             typeof record.relativePath === "string" &&
                             record.relativePath.trim().length > 0
@@ -401,6 +482,7 @@ export function createImageViewerWorkspaceController(options) {
             hasLoadedVaultImages = false;
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
+                revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";
                 pane.sizeBytes = 0;
@@ -491,6 +573,24 @@ export function createImageViewerWorkspaceController(options) {
             scheduleVaultRefresh();
         },
         mount,
+        openSystemFile(payload) {
+            const windowId = typeof payload?.windowId === "string" ? payload.windowId : "";
+            const nextSystemFile = isValidSystemFileDescriptor(payload?.systemFile)
+                ? payload.systemFile
+                : null;
+            const pane = openWindows.get(windowId);
+            if (!pane || nextSystemFile === null) {
+                return;
+            }
+            revokePaneSystemFile(pane, nextSystemFile.grantToken);
+            pane.systemFile = nextSystemFile;
+            pane.relativePath = null;
+            pane.fileName =
+                nextSystemFile.fileName || extractFileName(nextSystemFile.displayPath);
+            pane.sizeBytes = nextSystemFile.sizeBytes;
+            pane.explicitSiblingPaths = null;
+            syncWindowView(pane);
+        },
         openVaultFile(payload) {
             const windowId = typeof payload?.windowId === "string" ? payload.windowId : "";
             const normalized =
@@ -499,6 +599,7 @@ export function createImageViewerWorkspaceController(options) {
             if (!pane || normalized.length === 0) {
                 return;
             }
+            revokePaneSystemFile(pane);
             const openedFile =
                 payload?.opened && typeof payload.opened === "object"
                     ? /** @type {Record<string, unknown>} */ (payload.opened)
@@ -535,6 +636,7 @@ export function createImageViewerWorkspaceController(options) {
         resetState() {
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
+                revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";
                 pane.sizeBytes = 0;
@@ -621,11 +723,36 @@ function rewriteFolderPathPrefix(candidatePath, oldFolder, newFolder) {
 }
 
 /**
+ * Returns true when `candidate` is a valid host-brokered system image descriptor.
+ * @param {unknown} candidate Candidate descriptor.
+ * @returns {candidate is Readonly<ShellSystemFileDescriptor>}
+ */
+function isValidSystemFileDescriptor(candidate) {
+    if (!candidate || typeof candidate !== "object") {
+        return false;
+    }
+    const record = /** @type {Record<string, unknown>} */ (candidate);
+    return (
+        typeof record.grantToken === "string" &&
+        record.grantToken.length > 0 &&
+        typeof record.displayPath === "string" &&
+        record.displayPath.length > 0
+    );
+}
+
+/**
  * Serializes one viewer window's durable state for `workspace_state.json`.
+ * Ephemeral out-of-vault capability grants are intentionally excluded from persistence.
  * @param {ViewerWindowRuntime} pane Active viewer window runtime.
  * @returns {Record<string, unknown>}
  */
 function serializePaneState(pane) {
+    if (pane.systemFile !== null) {
+        return {
+            relativePath: null,
+            siblings: null,
+        };
+    }
     return {
         relativePath: pane.relativePath,
         siblings: pane.explicitSiblingPaths,

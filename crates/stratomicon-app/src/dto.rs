@@ -30,10 +30,10 @@ pub use stratomicon_protocol::{
 };
 
 pub use crate::system_fs::dto::{
-    SystemAppInfoDto, SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto,
-    SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto,
-    SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
-    SystemPlaceEntryDto, SystemTrashEntryDto,
+    ResolvedSystemFileOpenDto, SystemAppInfoDto, SystemDirListingDto, SystemFileBinaryDto,
+    SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto, SystemFsCompressOptionsDto,
+    SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto, SystemFsRecentsOptionsDto,
+    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 
 /// Capability bit indicating support for opening verified vault files in external system apps.

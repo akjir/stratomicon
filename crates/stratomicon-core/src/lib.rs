@@ -163,8 +163,8 @@ pub use crate::services::{
 pub use crate::storage::files::{
     DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, LinkHandlerPluginOption,
     LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
-    VaultBinaryFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
-    DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
+    SystemFileDispatch, VaultBinaryFile, VaultContainmentCheck, VaultFileEntry, VaultFileFilter,
+    VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
     MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
 };
 pub use crate::storage::index::{

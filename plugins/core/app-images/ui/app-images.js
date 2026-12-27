@@ -180,6 +180,7 @@ export async function activate(context) {
             minHeight: 260,
             minWidth: 360,
             mount: (windowContext) => workspaceController.mount(windowContext),
+            onOpenSystemFile: (payload) => workspaceController.openSystemFile(payload),
             onOpenVaultFile: (payload) => workspaceController.openVaultFile(payload),
             order: 20,
             placement: "none",

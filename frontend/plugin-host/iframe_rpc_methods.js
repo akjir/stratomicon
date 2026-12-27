@@ -94,6 +94,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         sharedCommandState = null,
         sharedModalState = null,
         shellApi = null,
+        surfaceCallbacks = null,
         windowShellCallbacks = null,
     } = options;
     const pluginId = String(plugin?.id ?? "");
@@ -310,10 +311,18 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         activeModalReleasers,
         onCustomShellEvent,
         dispatchCommandRun,
+        isInteractiveAuthorized,
         requireExternalLaunchActivation
     );
     attachWindowShellRpcMethods(table, windowShellCallbacks, isInteractiveAuthorized, isModalOpen);
-    attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, plugin, requireExternalLaunchActivation);
+    attachSurfaceRpcMethods(
+        table,
+        nomCallbacks,
+        fileCallbacks,
+        surfaceCallbacks,
+        plugin,
+        requireExternalLaunchActivation
+    );
     return table;
 }
 
@@ -396,6 +405,7 @@ function attachShellRpcMethods(
     activeModalReleasers,
     onCustomShellEvent,
     dispatchCommandRun,
+    isInteractiveAuthorized,
     requireExternalLaunchActivation
 ) {
     if (shellApi === null) {
@@ -499,6 +509,29 @@ function attachShellRpcMethods(
         );
         return true;
     });
+    table.set("shell.openSystemFile", (params) => {
+        if (!isInteractiveAuthorized()) {
+            throw bridgeError(
+                "permission_denied",
+                `Plugin ${pluginId} requires active focus to invoke shell.openSystemFile.`
+            );
+        }
+        if (
+            !pluginPermissions.permissions.has("system_fs:read") ||
+            !pluginPermissions.approvedHost.has("system_fs:read")
+        ) {
+            throw bridgeError(
+                "permission_denied",
+                `Plugin ${pluginId} lacks declared and approved host permission system_fs:read.`
+            );
+        }
+        return typeof shellApi.openSystemFile === "function"
+            ? shellApi.openSystemFile(
+                  String(params.absolutePath ?? ""),
+                  isPlainObject(params.options) ? params.options : {}
+              )
+            : false;
+    });
     table.set("shell.openVaultFile", (params) =>
         typeof shellApi.openVaultFile === "function"
             ? shellApi.openVaultFile(
@@ -596,6 +629,7 @@ function attachSurfaceRpcMethods(
     table,
     nomCallbacks,
     fileCallbacks,
+    surfaceCallbacks,
     plugin,
     requireExternalLaunchActivation
 ) {
@@ -696,6 +730,20 @@ function attachSurfaceRpcMethods(
                 requireExternalLaunchActivation("file.openExternally");
             }
             fileCallbacks.onOpenExternally();
+            return true;
+        });
+    }
+
+    if (surfaceCallbacks !== null && typeof surfaceCallbacks.onReportHeight === "function") {
+        table.set("surface.reportHeight", (params) => {
+            const heightPx = Number(params.heightPx);
+            if (!Number.isFinite(heightPx) || heightPx <= 0) {
+                throw bridgeError(
+                    "invalid_params",
+                    "surface.reportHeight requires a finite positive heightPx."
+                );
+            }
+            surfaceCallbacks.onReportHeight(heightPx);
             return true;
         });
     }

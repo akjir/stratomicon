@@ -679,6 +679,19 @@ export function resolvePluginAssetUrl(
 }
 
 /**
+ * Validates a 44-character Base62 host-brokered system-file capability token onto a trusted URL prefix.
+ * @param {string} basePrefix Trusted origin/route prefix without trailing slash.
+ * @param {unknown} token Candidate capability grant token.
+ * @returns {string | null}
+ */
+export function resolveSystemFileUrl(basePrefix, token) {
+    if (typeof token !== "string" || !/^[0-9A-Za-z]{44}$/.test(token)) {
+        return null;
+    }
+    return `${basePrefix}/${token}`;
+}
+
+/**
  * Encodes a vault-relative file path onto a trusted URL prefix, rejecting traversal.
  * @param {string} basePrefix Trusted origin/route prefix without trailing slash.
  * @param {unknown} relativePath Candidate relative vault file path.

@@ -4,12 +4,57 @@
 //! Thin [`CoreApi`] facade delegating file-handler and link-handler preference operations to
 //! [`crate::services::ConfigService`].
 
+use std::path::Path;
+
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::services::EventLogSink;
-use crate::storage::files::{FileHandlerPreferenceEntry, LinkHandlerPreferenceEntry};
+use crate::storage::files::{
+    FileHandlerPreferenceEntry, LinkHandlerPreferenceEntry, SystemFileDispatch,
+    VaultContainmentCheck,
+};
 
 impl CoreApi {
+    /// Classifies an out-of-vault desktop file against local `Settings -> File handling` overrides
+    /// and the active plugin `file_handler` registry using the same precedence as `open_vault_file`.
+    #[must_use]
+    pub fn classify_system_file(
+        &self,
+        file_name: &str,
+        mime_type: Option<&str>,
+        sample: &[u8],
+        size_bytes: u64,
+    ) -> SystemFileDispatch {
+        self.config.classify_system_file(
+            self.plugins.registry(),
+            file_name,
+            mime_type,
+            sample,
+            size_bytes,
+        )
+    }
+
+    /// Checks whether a validated desktop absolute path resides inside the active vault root,
+    /// rejecting vault-internal symlinks and classifying `.stratomicon/` or `core.excluded_paths`
+    /// without probing leaf existence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::FileNotFound`] when an in-vault, non-hidden, non-excluded target does
+    /// not exist, or [`CoreError::Io`] on unexpected filesystem errors.
+    pub fn inspect_system_path_in_vault(
+        &self,
+        absolute_path: &Path,
+    ) -> Result<VaultContainmentCheck, CoreError> {
+        match self.vault_session.open_vault_ref() {
+            Ok(open_vault) => open_vault
+                .files()
+                .inspect_system_path_containment(absolute_path),
+            Err(CoreError::VaultNotOpen) => Ok(VaultContainmentCheck::OutsideVault),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Lists all known non-`.nom` extensions with active plugin options, persisted overrides,
     /// and effective file handling routing sorted alphabetically by extension.
     #[must_use]

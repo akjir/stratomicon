@@ -14,13 +14,59 @@ use tauri::{AppHandle, State};
 
 use crate::commands;
 use crate::dto::{
-    SystemAppInfoDto, SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto,
-    SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto,
-    SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
-    SystemPlaceEntryDto, SystemTrashEntryDto,
+    ResolvedSystemFileOpenDto, SystemAppInfoDto, SystemDirListingDto, SystemFileBinaryDto,
+    SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto, SystemFsCompressOptionsDto,
+    SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto, SystemFsRecentsOptionsDto,
+    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 use crate::ipc::{AppState, IpcError};
 use crate::system_fs;
+
+/// Handles the `plugin_resolve_system_file_open` IPC command (`system_fs:read`).
+#[tauri::command]
+pub(crate) async fn plugin_resolve_system_file_open(
+    plugin_id: String,
+    path: String,
+    mime_type: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ResolvedSystemFileOpenDto, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled plugin_resolve_system_file_open IPC request.",
+        move |app_state| {
+            app_state.plugin_resolve_system_file_open(&plugin_id, &path, mime_type.as_deref())
+        },
+    )
+    .await
+}
+
+/// Handles the `read_system_file_grant_base64` IPC command scoped strictly to a live capability token.
+#[tauri::command]
+pub(crate) async fn read_system_file_grant_base64(
+    token: String,
+    state: State<'_, AppState>,
+) -> Result<SystemFileBinaryDto, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled read_system_file_grant_base64 IPC request.",
+        move |app_state| app_state.read_system_file_grant_base64(&token),
+    )
+    .await
+}
+
+/// Handles the `revoke_system_file_grant` IPC command revoking a single capability grant token.
+#[tauri::command]
+pub(crate) async fn revoke_system_file_grant(
+    token: String,
+    state: State<'_, AppState>,
+) -> Result<bool, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled revoke_system_file_grant IPC request.",
+        move |app_state| app_state.revoke_system_file_grant(&token),
+    )
+    .await
+}
 
 /// Handles the `plugin_system_fs_cancel_job` IPC command (requires any active `system_fs:*` permission).
 #[tauri::command]

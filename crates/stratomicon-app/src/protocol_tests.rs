@@ -2038,3 +2038,193 @@ fn protocol_sandbox_route_serves_static_loader_with_exact_csp_sha256_and_strict_
         assert_eq!(bad_head.body().as_slice(), b"");
     }
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn protocol_system_file_route_serves_grants_with_no_store_svg_sandbox_csp_and_strict_cors() {
+    use crate::core_plugins::build_core_plugin_whitelist;
+    use crate::dto::ResolvedSystemFileOpenDto;
+
+    let root = unique_temp_dir("system-file-route");
+    let vault_dir = root.join("vault");
+    let external_dir = root.join("external");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    std::fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+    std::fs::create_dir_all(&external_dir).expect("create external dir");
+    std::fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsPr01 2026-12-27T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let svg_payload = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    let svg_path = external_dir.join("vector.svg");
+    std::fs::write(&svg_path, svg_payload).expect("write svg");
+
+    let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config");
+    let _ = state
+        .core()
+        .configure_core_plugins_dir_verified(
+            &core_plugins_dir,
+            &build_core_plugin_whitelist().expect("core plugin whitelist"),
+            &[],
+        )
+        .expect("load core plugins");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+        .expect("approve system_fs:read");
+
+    let token = match state
+        .plugin_resolve_system_file_open("files-host", svg_path.to_str().expect("utf8 svg"), None)
+        .expect("resolve svg")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
+        _ => None,
+    }
+    .expect("expected PluginHandled for svg");
+    let uri = format!("/system-file/{token}");
+    assert_eq!(
+        parse_protocol_route(&uri),
+        Ok(PluginProtocolRoute::SystemFile {
+            token: token.clone(),
+        })
+    );
+    for malformed in [
+        "/system-file/short",
+        "/system-file/../secret",
+        "/system-file/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/extra",
+    ] {
+        assert!(parse_protocol_route(malformed).is_err());
+    }
+
+    // Trusted Tauri WebView origin receives bytes, Cache-Control: no-store, SVG sandbox CSP, and ETag.
+    let get_response = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        &uri,
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(get_response.status().as_u16(), 200);
+    assert_eq!(get_response.body().as_slice(), svg_payload);
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Cache-Control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Content-Security-Policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(ACTIVE_DOCUMENT_SANDBOX_CSP)
+    );
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+    let etag = get_response
+        .headers()
+        .get("ETag")
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag present")
+        .to_owned();
+
+    // Untrusted and plugin-protocol origins must never receive CORS headers on /system-file/*.
+    for blocked_origin in [
+        "stratomicon-plugin://localhost",
+        "https://evil.example",
+        "null",
+    ] {
+        let resp = build_plugin_protocol_http_response(
+            &state,
+            &HttpMethod::GET,
+            &uri,
+            Some(blocked_origin),
+            None,
+            None,
+        );
+        assert!(
+            resp.headers().get("Access-Control-Allow-Origin").is_none(),
+            "/system-file/* must not emit ACAO for {blocked_origin}"
+        );
+    }
+
+    // HEAD, 304 Not Modified, and 206 Partial Content work cleanly.
+    let head_resp = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        &uri,
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(head_resp.status().as_u16(), 200);
+    assert_eq!(head_resp.body().as_slice(), b"");
+
+    let not_modified = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        &uri,
+        Some("tauri://localhost"),
+        Some(&etag),
+        None,
+    );
+    assert_eq!(not_modified.status().as_u16(), 304);
+
+    let partial = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        &uri,
+        Some("tauri://localhost"),
+        None,
+        Some("bytes=0-3"),
+    );
+    assert_eq!(partial.status().as_u16(), 206);
+    assert_eq!(partial.body().as_slice(), b"<svg");
+
+    // Revoking the grant returns 404 immediately.
+    assert!(state.revoke_system_file_grant(&token).expect("revoke"));
+    let after_revoke = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        &uri,
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(after_revoke.status().as_u16(), 404);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

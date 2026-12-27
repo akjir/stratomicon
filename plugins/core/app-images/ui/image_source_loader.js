@@ -15,6 +15,15 @@ import { decodeBase64ToBytes, mimeTypeForImagePath } from "./image_model.js";
 /**
  * @typedef {"lazy" | "workspace"} ImageLoaderScope
  * @typedef {{
+ *   displayPath?: string,
+ *   fileName?: string,
+ *   fileUrl?: string | null,
+ *   kind: "system",
+ *   mimeType?: string,
+ *   readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
+ * }} SystemImageLoaderSource
+ * @typedef {{ kind: "vault", relativePath: string } | SystemImageLoaderSource} ManagedImageSource
+ * @typedef {{
  *   dispose: () => void,
  *   restoreIfTrimmed: () => void,
  *   scope: ImageLoaderScope,
@@ -50,7 +59,8 @@ export function createManagedImageLoader(options) {
 
     /** @type {string | null} */
     let activeBlobUrl = null;
-    let currentRelativePath = "";
+    /** @type {ManagedImageSource | null} */
+    let currentSource = null;
     let disposed = false;
     /** @type {string | null} */
     let expectedSrc = null;
@@ -100,15 +110,25 @@ export function createManagedImageLoader(options) {
         return currentAttr === expectedSrc || imageElement.src === expectedSrc;
     };
 
-    const loadFromBase64Fallback = async (relativePath, loadGeneration) => {
-        const binaryFile = await readBinaryFilePayload(options.transport, relativePath);
+    const loadErrorMessage = (source) =>
+        source?.kind === "system"
+            ? "Could not load this system image."
+            : "Could not load this image from the vault.";
+
+    const loadFromBase64Fallback = async (source, loadGeneration) => {
+        const binaryFile =
+            source.kind === "system"
+                ? typeof source.readBase64 === "function"
+                    ? await source.readBase64()
+                    : null
+                : await readBinaryFilePayload(options.transport, source.relativePath);
         if (disposed || trimmed || loadGeneration !== generation) {
             return;
         }
         const rawBase64 =
             typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
         if (rawBase64 === null || rawBase64.length === 0) {
-            options.onError?.("Could not load this image from the vault.");
+            options.onError?.(loadErrorMessage(source));
             return;
         }
         const bytes = decodeBase64ToBytes(rawBase64, globalObject);
@@ -125,10 +145,18 @@ export function createManagedImageLoader(options) {
             return;
         }
 
+        const fallbackPath =
+            source.kind === "system"
+                ? source.fileName || source.displayPath || ""
+                : source.relativePath;
         const mimeType =
             typeof binaryFile?.mimeType === "string" && binaryFile.mimeType.length > 0
                 ? binaryFile.mimeType
-                : mimeTypeForImagePath(relativePath);
+                : source.kind === "system" &&
+                    typeof source.mimeType === "string" &&
+                    source.mimeType.length > 0
+                  ? source.mimeType
+                  : mimeTypeForImagePath(fallbackPath);
         revokeActiveBlobUrl();
         const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: mimeType });
         const blobUrl = createObjectURL(blob);
@@ -143,7 +171,7 @@ export function createManagedImageLoader(options) {
     };
 
     const handleImageLoad = () => {
-        if (disposed || trimmed || currentRelativePath.length === 0 || !matchesExpectedSrc()) {
+        if (disposed || trimmed || currentSource === null || !matchesExpectedSrc()) {
             return;
         }
         options.onLoaded?.({
@@ -153,19 +181,20 @@ export function createManagedImageLoader(options) {
     };
 
     const handleImageError = () => {
-        if (disposed || trimmed || currentRelativePath.length === 0 || !matchesExpectedSrc()) {
+        if (disposed || trimmed || currentSource === null || !matchesExpectedSrc()) {
             return;
         }
+        const sourceSnapshot = currentSource;
         if (fallbackAttempted) {
-            options.onError?.("Could not load this image from the vault.");
+            options.onError?.(loadErrorMessage(sourceSnapshot));
             return;
         }
         fallbackAttempted = true;
         const loadGeneration = generation;
         clearImageSrc();
-        void loadFromBase64Fallback(currentRelativePath, loadGeneration).catch(() => {
+        void loadFromBase64Fallback(sourceSnapshot, loadGeneration).catch(() => {
             if (!disposed && !trimmed && loadGeneration === generation) {
-                options.onError?.("Could not load this image from the vault.");
+                options.onError?.(loadErrorMessage(sourceSnapshot));
             }
         });
     };
@@ -174,48 +203,53 @@ export function createManagedImageLoader(options) {
     imageElement.addEventListener("error", handleImageError);
 
     /**
-     * Loads `relativePath` into the bound `<img>`, cancelling any earlier in-flight request.
-     * @param {string} relativePath Vault-relative image path.
+     * Loads a vault-relative path or host-brokered system image descriptor into the bound `<img>`,
+     * cancelling any earlier in-flight request.
+     * @param {string | SystemImageLoaderSource | null | undefined} source Vault path or system descriptor.
      * @param {{ cacheBustToken?: string | number | null }} [loadOptions] Optional reload cache token.
      */
-    const load = (relativePath, loadOptions = {}) => {
+    const load = (source, loadOptions = {}) => {
         if (disposed) {
             return;
         }
         generation += 1;
         const loadGeneration = generation;
-        currentRelativePath = String(relativePath ?? "").trim();
+        currentSource = normalizeManagedImageSource(source);
         lastCacheBustToken = loadOptions.cacheBustToken ?? null;
         fallbackAttempted = false;
         trimmed = false;
         revokeActiveBlobUrl();
 
-        if (currentRelativePath.length === 0) {
+        if (currentSource === null) {
             clearImageSrc();
             return;
         }
 
-        const directUrl = resolveDirectVaultImageUrl(
-            options.transport,
-            currentRelativePath,
-            lastCacheBustToken
-        );
+        const directUrl =
+            currentSource.kind === "system"
+                ? appendCacheBustQuery(currentSource.fileUrl, lastCacheBustToken)
+                : resolveDirectVaultImageUrl(
+                      options.transport,
+                      currentSource.relativePath,
+                      lastCacheBustToken
+                  );
         if (directUrl !== null) {
             setImageSrc(directUrl);
             return;
         }
 
+        const sourceSnapshot = currentSource;
         clearImageSrc();
         fallbackAttempted = true;
-        void loadFromBase64Fallback(currentRelativePath, loadGeneration).catch(() => {
+        void loadFromBase64Fallback(sourceSnapshot, loadGeneration).catch(() => {
             if (!disposed && !trimmed && loadGeneration === generation) {
-                options.onError?.("Could not load this image from the vault.");
+                options.onError?.(loadErrorMessage(sourceSnapshot));
             }
         });
     };
 
     const trimMemory = () => {
-        if (disposed || currentRelativePath.length === 0) {
+        if (disposed || currentSource === null) {
             revokeActiveBlobUrl();
             return;
         }
@@ -230,7 +264,7 @@ export function createManagedImageLoader(options) {
             return;
         }
         generation += 1;
-        currentRelativePath = "";
+        currentSource = null;
         lastCacheBustToken = null;
         trimmed = false;
         revokeActiveBlobUrl();
@@ -238,10 +272,12 @@ export function createManagedImageLoader(options) {
     };
 
     const restoreIfTrimmed = () => {
-        if (disposed || !trimmed || currentRelativePath.length === 0) {
+        if (disposed || !trimmed || currentSource === null) {
             return;
         }
-        load(currentRelativePath, { cacheBustToken: lastCacheBustToken });
+        const sourceToRestore =
+            currentSource.kind === "vault" ? currentSource.relativePath : currentSource;
+        load(sourceToRestore, { cacheBustToken: lastCacheBustToken });
     };
 
     const dispose = () => {
@@ -300,6 +336,16 @@ export function resolveDirectVaultImageUrl(transport, relativePath, cacheBustTok
         return null;
     }
     const baseUrl = transport.resolveVaultFileUrl(relativePath);
+    return appendCacheBustQuery(baseUrl, cacheBustToken);
+}
+
+/**
+ * Appends an optional `?v=` cache-busting parameter to a non-empty trusted image URL.
+ * @param {string | null | undefined} baseUrl Trusted image URL.
+ * @param {string | number | null} [cacheBustToken] Optional cache-busting token.
+ * @returns {string | null}
+ */
+function appendCacheBustQuery(baseUrl, cacheBustToken = null) {
     if (typeof baseUrl !== "string" || baseUrl.length === 0) {
         return null;
     }
@@ -308,6 +354,37 @@ export function resolveDirectVaultImageUrl(transport, relativePath, cacheBustTok
     }
     const separator = baseUrl.includes("?") ? "&" : "?";
     return `${baseUrl}${separator}v=${encodeURIComponent(String(cacheBustToken))}`;
+}
+
+/**
+ * Normalizes a vault path string or host-granted system image descriptor.
+ * @param {string | SystemImageLoaderSource | null | undefined} rawSource Candidate loader source.
+ * @returns {ManagedImageSource | null}
+ */
+function normalizeManagedImageSource(rawSource) {
+    if (typeof rawSource === "string") {
+        const trimmedPath = rawSource.trim();
+        return trimmedPath.length > 0 ? { kind: "vault", relativePath: trimmedPath } : null;
+    }
+    if (rawSource && typeof rawSource === "object" && rawSource.kind === "system") {
+        const fileUrl =
+            typeof rawSource.fileUrl === "string" && rawSource.fileUrl.length > 0
+                ? rawSource.fileUrl
+                : null;
+        const readBase64 = typeof rawSource.readBase64 === "function" ? rawSource.readBase64 : null;
+        if (fileUrl === null && readBase64 === null) {
+            return null;
+        }
+        return {
+            displayPath: typeof rawSource.displayPath === "string" ? rawSource.displayPath : "",
+            fileName: typeof rawSource.fileName === "string" ? rawSource.fileName : "",
+            fileUrl,
+            kind: "system",
+            mimeType: typeof rawSource.mimeType === "string" ? rawSource.mimeType : "",
+            readBase64,
+        };
+    }
+    return null;
 }
 
 /**

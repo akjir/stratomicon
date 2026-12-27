@@ -617,3 +617,37 @@ interface VaultBinaryFile {
     revision: string;
     sizeBytes: number;
 }
+
+/** Classified out-of-vault or in-vault desktop file open resolution DTO. */
+type ResolvedSystemFileOpen =
+    | {
+          absolutePath: string;
+          fileName: string;
+          kind: "external_open";
+          mimeType: string;
+      }
+    | {
+          displayPath: string;
+          fileName: string;
+          grantToken: string;
+          kind: "plugin_handled";
+          mimeType: string;
+          pluginId: string;
+          sizeBytes: number;
+          windowSlot: string;
+      }
+    | {
+          kind: "unhandled";
+      }
+    | {
+          kind: "vault_file";
+          relativePath: string;
+      };
+
+/** Base64-encoded binary desktop system file payload scoped strictly to one capability grant. */
+interface SystemFileBinary {
+    bytesBase64: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+}

@@ -12,8 +12,8 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `161` |
-| Tauri IPC commands (`tauri.enabled`) | `161` |
+| Total public RPC commands | `164` |
+| Tauri IPC commands (`tauri.enabled`) | `164` |
 | HTTP RPC commands (`http.enabled`) | `123` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `43` |
 | Auxiliary HTTP/streaming endpoints | `5` |
@@ -120,6 +120,7 @@
 | `plugin_remove_config_option` | `config` | `write` | `none` | `plugin_remove_config_option` | `POST /api/plugins/config/remove` | off | `pluginRemoveConfigOption` | `JsonValue` | `plugin_capability_gated` |
 | `plugin_rename_folder` | `folders` | `write` | `none` | `plugin_rename_folder` | `POST /api/plugins/folders/rename` | off | `pluginRenameFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
 | `plugin_reset_lock_telemetry` | `diagnostics` | `write` | `none` | `plugin_reset_lock_telemetry` | `POST /api/plugins/diagnostics/lock-telemetry/reset` | off | `pluginResetLockTelemetry` | `LockTelemetrySnapshotDto` | `plugin_capability_gated` |
+| `plugin_resolve_system_file_open` | `system_fs` | `read` | `none` | `plugin_resolve_system_file_open` | off | off | `pluginResolveSystemFileOpen` | `ResolvedSystemFileOpenDto` | `desktop_host_only` |
 | `plugin_reveal_logs_directory` | `logging` | `read` | `none` | `plugin_reveal_logs_directory` | `POST /api/plugins/logs/reveal-dir` | off | `pluginRevealLogsDirectory` | `null` | `plugin_capability_gated` |
 | `plugin_save_raw_text_file` | `files` | `write` | `required` | `plugin_save_raw_text_file` | `POST /api/plugins/files/save-raw-text` | off | `pluginSaveRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
 | `plugin_save_workspace_state` | `workspace` | `write` | `none` | `plugin_save_workspace_state` | `POST /api/plugins/workspace-state/save` | off | `pluginSaveWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
@@ -151,6 +152,7 @@
 | `purge_document_history` | `history` | `write` | `none` | `purge_document_history` | `POST /api/history/purge-document` | off | `purgeDocumentHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `purge_vault_history` | `history` | `write` | `none` | `purge_vault_history` | `POST /api/history/purge-vault` | off | `purgeVaultHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `query_vault` | `entities` | `read` | `none` | `query_vault` | `POST /api/query` | `query_vault` | `queryVault` | `QueryResultDto` | `core_read` |
+| `read_system_file_grant_base64` | `system_fs` | `read` | `none` | `read_system_file_grant_base64` | off | off | `readSystemFileGrantBase64` | `SystemFileBinaryDto` | `desktop_host_only` |
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |
 | `remove_config_option` | `config` | `write` | `none` | `remove_config_option` | `POST /api/config/remove` | off | `removeConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |
@@ -164,6 +166,7 @@
 | `restore_document_version` | `history` | `write` | `optional` | `restore_document_version` | `POST /api/history/restore` | `restore_document_version` | `restoreDocumentVersion` | `RestoreDocumentVersionResultDto` | `core_write` |
 | `reveal_file_in_explorer` | `platform` | `read` | `none` | `reveal_file_in_explorer` | `POST /api/files/reveal` | off | `revealFileInExplorer` | `null` | `native_platform_ui` |
 | `reveal_vault_in_explorer` | `platform` | `read` | `none` | `reveal_vault_in_explorer` | `POST /api/vaults/reveal` | off | `revealVaultInExplorer` | `null` | `native_platform_ui` |
+| `revoke_system_file_grant` | `system_fs` | `write` | `none` | `revoke_system_file_grant` | off | off | `revokeSystemFileGrant` | `boolean` | `desktop_host_only` |
 | `save_entity` | `entities` | `write` | `required` | `save_entity` | `POST /api/entities/save` | `save_entity` | `saveEntity` | `EntityDetailDto` | `core_write` |
 | `save_file` | `platform` | `read` | `none` | `save_file` | off | off | `saveFile` | `Option<String>` | `native_platform_ui` |
 | `save_raw_config_nom` | `config` | `write` | `none` | `save_raw_config_nom` | `POST /api/config/save-raw` | off | `saveRawConfigNom` | `ConfigSnapshotDto` | `privileged_config_mutation` |

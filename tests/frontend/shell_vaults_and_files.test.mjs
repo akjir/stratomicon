@@ -10,6 +10,7 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import { deriveExternalPluginsPath } from "../../frontend/shell/dom.js";
+import { createShellFileRouter } from "../../frontend/shell/file_routing.js";
 import { createShellSettingsController } from "../../frontend/views/settings.js";
 import { createVaultViewController } from "../../frontend/views/vault.js";
 import {
@@ -2767,4 +2768,482 @@ test("shell.openExternalLink routes URLs and local paths across OS external, non
     } finally {
         app.dispose();
     }
+});
+
+test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and unsupported-slot files with security gates", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const openedVaultFiles = [];
+    const externalAppOpens = [];
+    const revokedTokens = [];
+    const imageSystemOpens = [];
+    let resolveMode = "plugin_images";
+    let userActivationActive = true;
+    let filesPluginShellApi = null;
+    let unapprovedPluginShellApi = null;
+
+    const grantTokenWebp = "W".repeat(44);
+    const grantTokenPdf = "P".repeat(44);
+
+    const plugins = [
+        {
+            ...createAppBasePluginDescriptor(),
+            id: "app-docs",
+            ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host", "vault_file_host"],
+                    default: true,
+                    id: "documents",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Documents",
+                    windowMode: "multi",
+                },
+            ],
+        },
+        {
+            active: true,
+            approvedHostPermissions: [],
+            enabled: true,
+            fileHandlers: [
+                {
+                    extensions: [".webp", ".png"],
+                    mimeTypes: ["image/webp", "image/png"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "viewer",
+                },
+            ],
+            id: "app-images",
+            missingDependencies: [],
+            name: "Images",
+            origin: "core",
+            permissions: ["file:read"],
+            required: false,
+            requires: [],
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/app-images.js", styles: null, tagName: "stratomicon-image-viewer" },
+            uiSlots: [
+                {
+                    id: "viewer",
+                    order: 20,
+                    placement: "none",
+                    region: "window",
+                    title: "Image viewer",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.3.0",
+        },
+        {
+            active: true,
+            approvedHostPermissions: [],
+            enabled: true,
+            fileHandlers: [
+                {
+                    extensions: [".pdf"],
+                    mimeTypes: ["application/pdf"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "viewer",
+                },
+            ],
+            id: "app-pdf",
+            missingDependencies: [],
+            name: "PDF",
+            origin: "core",
+            permissions: ["file:read"],
+            required: false,
+            requires: [],
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/app-pdf.js", styles: null, tagName: "stratomicon-pdf-viewer" },
+            uiSlots: [
+                {
+                    id: "viewer",
+                    order: 22,
+                    placement: "none",
+                    region: "window",
+                    title: "PDF viewer",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.11.0",
+        },
+        {
+            active: true,
+            approvedHostPermissions: ["system_fs:read", "os:launch"],
+            enabled: true,
+            fileHandlers: [],
+            id: "files-core-caller",
+            missingDependencies: [],
+            name: "Files Caller",
+            origin: "core",
+            permissions: ["file:read", "system_fs:read", "os:launch"],
+            required: false,
+            requires: [],
+            riskLevel: "high",
+            status: "active",
+            ui: { entry: "ui/files-caller.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    id: "browser",
+                    order: 30,
+                    placement: "top",
+                    region: "window",
+                    title: "Files Caller",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.1.0",
+        },
+        {
+            active: true,
+            approvedHostPermissions: [],
+            enabled: true,
+            fileHandlers: [],
+            id: "unapproved-caller",
+            missingDependencies: [],
+            name: "Unapproved Caller",
+            origin: "core",
+            permissions: ["system_fs:read"],
+            required: false,
+            requires: [],
+            riskLevel: "high",
+            status: "active",
+            ui: { entry: "ui/unapproved-caller.js", styles: null, tagName: null },
+            uiSlots: [],
+            version: "0.1.0",
+        },
+    ];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(plugins);
+        },
+        async openVaultFile(relativePath) {
+            openedVaultFiles.push(relativePath);
+            return {
+                fileName: relativePath.split("/").pop(),
+                handler: {
+                    extensions: [".webp"],
+                    mimeTypes: ["image/webp"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "viewer",
+                },
+                hasWasm: false,
+                kind: "plugin_handled",
+                pluginId: "app-images",
+                relativePath,
+                sizeBytes: 1024,
+                syncRules: null,
+                uiEntry: "ui/app-images.js",
+                uiStyles: null,
+                uiTagName: "stratomicon-image-viewer",
+                wasmEnabled: false,
+            };
+        },
+        async pluginResolveSystemFileOpen(pluginId, absolutePath) {
+            if (resolveMode === "vault_file") {
+                return { kind: "vault_file", relativePath: "photos/inside.webp" };
+            }
+            if (resolveMode === "external") {
+                return {
+                    absolutePath,
+                    fileName: "photo.webp",
+                    kind: "external_open",
+                    mimeType: "image/webp",
+                };
+            }
+            if (resolveMode === "none") {
+                return { kind: "unhandled" };
+            }
+            if (resolveMode === "plugin_pdf_unsupported") {
+                return {
+                    displayPath: absolutePath,
+                    fileName: "doc.pdf",
+                    grantToken: grantTokenPdf,
+                    kind: "plugin_handled",
+                    mimeType: "application/pdf",
+                    pluginId: "app-pdf",
+                    sizeBytes: 4096,
+                    windowSlot: "viewer",
+                };
+            }
+            return {
+                displayPath: absolutePath,
+                fileName: "photo.webp",
+                grantToken: grantTokenWebp,
+                kind: "plugin_handled",
+                mimeType: "image/webp",
+                pluginId: "app-images",
+                sizeBytes: 2048,
+                windowSlot: "viewer",
+            };
+        },
+        async pluginSystemFsOpenWithApp(pluginId, absolutePath, appId) {
+            externalAppOpens.push({ absolutePath, appId, pluginId });
+            return null;
+        },
+        async readSystemFileGrantBase64(token) {
+            return {
+                bytesBase64: Buffer.from("webp-bytes").toString("base64"),
+                fileName: "photo.webp",
+                mimeType: "image/webp",
+                sizeBytes: 10,
+            };
+        },
+        resolveSystemFileUrl(token) {
+            return `stratomicon-plugin://localhost/system-file/${token}`;
+        },
+        async revokeSystemFileGrant(token) {
+            revokedTokens.push(token);
+            return true;
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            navigator: {
+                get userActivation() {
+                    return { isActive: userActivationActive };
+                },
+            },
+            removeEventListener() {},
+        },
+        importPluginModule: async (url) => {
+            if (url === "mock-plugin://app-docs/ui/app-docs.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            capabilities: ["nom_entity_host", "vault_file_host"],
+                            default: true,
+                            id: "app-docs:documents",
+                            mount: () => () => {},
+                            title: "Documents",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://app-images/ui/app-images.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            id: "app-images:viewer",
+                            mount: () => () => {},
+                            onOpenSystemFile: (payload) => imageSystemOpens.push(payload),
+                            onOpenVaultFile: () => {},
+                            placement: "none",
+                            title: "Image viewer",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://app-pdf/ui/app-pdf.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            id: "app-pdf:viewer",
+                            mount: () => () => {},
+                            onOpenVaultFile: () => {},
+                            placement: "none",
+                            title: "PDF viewer",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://files-core-caller/ui/files-caller.js") {
+                return {
+                    activate(ctx) {
+                        filesPluginShellApi = ctx.shell;
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://unapproved-caller/ui/unapproved-caller.js") {
+                return {
+                    activate(ctx) {
+                        unapprovedPluginShellApi = ctx.shell;
+                        return { dispose() {} };
+                    },
+                };
+            }
+            throw new Error(`Unexpected module import: ${url}`);
+        },
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+    await flushMicrotasks();
+
+    // 1. Caller lacking hash-pinned approved system_fs:read is denied.
+    assert.equal(
+        await unapprovedPluginShellApi.openSystemFile("/home/stefan/Pictures/photo.webp"),
+        false
+    );
+
+    // 2. Out-of-vault .webp routed to app-images:viewer with host-brokered single-file descriptor.
+    resolveMode = "plugin_images";
+    assert.equal(
+        await filesPluginShellApi.openSystemFile("/home/stefan/Pictures/photo.webp"),
+        true
+    );
+    assert.equal(imageSystemOpens.length, 1);
+    assert.equal(imageSystemOpens[0].systemFile.grantToken, grantTokenWebp);
+    assert.equal(
+        imageSystemOpens[0].systemFile.fileUrl,
+        `stratomicon-plugin://localhost/system-file/${grantTokenWebp}`
+    );
+    const b64 = await imageSystemOpens[0].systemFile.readBase64();
+    assert.equal(b64.mimeType, "image/webp");
+
+    // 3. In-vault path delegates directly to openVaultFile without minting a grant.
+    resolveMode = "vault_file";
+    assert.equal(
+        await filesPluginShellApi.openSystemFile("/vault/photos/inside.webp", {
+            siblings: ["photos/inside.webp"],
+        }),
+        true
+    );
+    assert.deepEqual(openedVaultFiles, ["photos/inside.webp"]);
+
+    // 4. Settings -> File handling = "external" invokes OS default opener and returns true.
+    resolveMode = "external";
+    assert.equal(
+        await filesPluginShellApi.openSystemFile("/home/stefan/Pictures/photo.webp"),
+        true
+    );
+    assert.deepEqual(externalAppOpens, [
+        {
+            absolutePath: "/home/stefan/Pictures/photo.webp",
+            appId: null,
+            pluginId: "files-core-caller",
+        },
+    ]);
+
+    // 5. Settings -> File handling = "none" returns false for clean caller fallback.
+    resolveMode = "none";
+    assert.equal(
+        await filesPluginShellApi.openSystemFile("/home/stefan/Pictures/photo.webp"),
+        false
+    );
+
+    // 6. Plugin handler without onOpenSystemFile revokes grant immediately and returns false.
+    resolveMode = "plugin_pdf_unsupported";
+    assert.equal(
+        await filesPluginShellApi.openSystemFile("/home/stefan/Documents/doc.pdf"),
+        false
+    );
+    assert.deepEqual(revokedTokens, [grantTokenPdf]);
+});
+
+test("createShellFileRouter enforces userActivation and approved os:launch for external openSystemFile external_open overrides", async () => {
+    const launched = [];
+    const notifications = [];
+    const router = createShellFileRouter({
+        emit() {},
+        notify(message, tone) {
+            notifications.push({ message, tone });
+        },
+        openEntity() {
+            return false;
+        },
+        spawnWindowByType() {
+            return null;
+        },
+        state: {
+            activeVaultEpoch: 1,
+            disposed: false,
+            pluginDescriptors: new Map(),
+            transport: {
+                kind: "tauri",
+                async pluginResolveSystemFileOpen(_pluginId, absolutePath) {
+                    return {
+                        absolutePath,
+                        fileName: "photo.webp",
+                        kind: "external_open",
+                        mimeType: "image/webp",
+                    };
+                },
+                async pluginSystemFsOpenWithApp(pluginId, absolutePath, appId) {
+                    launched.push({ absolutePath, appId, pluginId });
+                    return null;
+                },
+            },
+        },
+        workspaceStore: {
+            findVaultFileHostWindowType: () => null,
+            getWindowType: () => null,
+        },
+    });
+
+    const externalWithoutOsLaunch = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read"],
+        enabled: true,
+        id: "stratomicon-files",
+        origin: "external",
+        permissions: ["system_fs:read", "os:launch"],
+        status: "active",
+    };
+    const externalWithOsLaunch = {
+        ...externalWithoutOsLaunch,
+        approvedHostPermissions: ["system_fs:read", "os:launch"],
+    };
+
+    // Inactive user activation must fail closed with permission_denied.
+    await assert.rejects(
+        () =>
+            router.openSystemFile(
+                externalWithOsLaunch,
+                "/home/stefan/Pictures/photo.webp",
+                {},
+                { hasActiveUserActivation: false }
+            ),
+        (error) => error?.code === "permission_denied"
+    );
+
+    // Unapproved os:launch must fail closed with permission_denied even with active gesture.
+    await assert.rejects(
+        () =>
+            router.openSystemFile(
+                externalWithoutOsLaunch,
+                "/home/stefan/Pictures/photo.webp",
+                {},
+                { hasActiveUserActivation: true }
+            ),
+        (error) => error?.code === "permission_denied"
+    );
+
+    // Active gesture + approved os:launch invokes OS default opener and returns true.
+    assert.equal(
+        await router.openSystemFile(
+            externalWithOsLaunch,
+            "/home/stefan/Pictures/photo.webp",
+            {},
+            { hasActiveUserActivation: true }
+        ),
+        true
+    );
+    assert.deepEqual(launched, [
+        {
+            absolutePath: "/home/stefan/Pictures/photo.webp",
+            appId: null,
+            pluginId: "stratomicon-files",
+        },
+    ]);
+    assert.equal(notifications.length, 1);
 });

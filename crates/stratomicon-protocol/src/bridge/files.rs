@@ -3,11 +3,12 @@
 
 //! Vault file discovery, routing, raw/binary file access, and sync rules on [`CoreBridge`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
     if_none_match_matches, parse_single_byte_range, ByteRangeResult, ConditionalFileRead, CoreApi,
-    CoreReadSession, ResolvedSyncRules, VaultFileFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
+    CoreReadSession, ResolvedSyncRules, SystemFileDispatch, VaultContainmentCheck, VaultFileFilter,
+    MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -19,6 +20,38 @@ use crate::files::{
 };
 
 impl CoreBridge {
+    /// Classifies an out-of-vault desktop file against local `Settings -> File handling` overrides
+    /// and the active plugin `file_handler` registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn classify_system_file(
+        &self,
+        file_name: &str,
+        mime_type: Option<&str>,
+        sample: &[u8],
+        size_bytes: u64,
+    ) -> Result<SystemFileDispatch, CoreBridgeError> {
+        self.read_core("classify_system_file", |core| {
+            Ok(core.classify_system_file(file_name, mime_type, sample, size_bytes))
+        })
+    }
+
+    /// Checks whether a validated desktop absolute path resides inside the active vault root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when an in-vault, non-excluded file is missing or I/O fails.
+    pub fn inspect_system_path_in_vault(
+        &self,
+        absolute_path: &Path,
+    ) -> Result<VaultContainmentCheck, CoreBridgeError> {
+        self.read_core("inspect_system_path_in_vault", |core| {
+            core.inspect_system_path_in_vault(absolute_path)
+        })
+    }
+
     /// Copies a `.nom` or non-`.nom` vault file to a new relative path inside the active vault.
     ///
     /// # Errors

@@ -6,6 +6,7 @@
 //! Supported routes:
 //! - `/plugins/<plugin_id>/<asset_path>` -> read-only plugin UI JS/CSS assets contained in plugin root
 //! - `/sandbox` -> immutable static HTML loader for isolated external UI plugin iframes
+//! - `/system-file/<grant_token>` -> read-only host-brokered single-file system grants
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use std::borrow::Cow;
@@ -21,6 +22,7 @@ use tauri::http::{HeaderMap, Method as HttpMethod, Response as HttpResponse};
 
 use crate::error::IpcError;
 use crate::ipc::AppState;
+use crate::system_fs::is_valid_grant_token;
 
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
@@ -106,6 +108,11 @@ pub enum PluginProtocolRoute {
     },
     /// Immutable static HTML loader document for isolated external UI plugin iframes.
     SandboxHost,
+    /// Read-only host-brokered out-of-vault desktop file addressed by an unguessable capability token.
+    SystemFile {
+        /// Exact 44-character Base62 grant token.
+        token: String,
+    },
     /// Read-only file inside the currently open vault.
     VaultFile {
         /// Normalized relative path inside the active vault.
@@ -168,6 +175,14 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
                 plugin_id,
             })
         }
+        "system-file" => {
+            if !is_valid_grant_token(remainder) {
+                return Err("System file grant token is invalid.");
+            }
+            Ok(PluginProtocolRoute::SystemFile {
+                token: remainder.to_owned(),
+            })
+        }
         "vault" => {
             let relative_path = percent_decode_path(remainder)?;
             if relative_path.is_empty() || has_unsafe_relative_path_pattern(&relative_path) {
@@ -222,6 +237,11 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     };
 
     let if_none_match = extract_if_none_match_header(headers);
+    let cache_control = if matches!(&route, PluginProtocolRoute::SystemFile { .. }) {
+        "no-store"
+    } else {
+        "no-cache"
+    };
     let outcome = match route {
         PluginProtocolRoute::PluginAsset {
             asset_path,
@@ -256,6 +276,29 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
             result.map_err(IpcError::from)
         }
         PluginProtocolRoute::SandboxHost => return build_sandbox_host_route_response(method),
+        PluginProtocolRoute::SystemFile { token } => {
+            // System-file grants emit weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110
+            // Sections 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range`
+            // must be ignored.
+            let range_header = if headers.contains_key(IF_RANGE) {
+                None
+            } else {
+                extract_single_range_header(headers)
+            };
+            if is_head {
+                state.head_system_file_grant_conditional(
+                    &token,
+                    if_none_match.as_deref(),
+                    range_header,
+                )
+            } else {
+                state.read_system_file_grant_conditional(
+                    &token,
+                    if_none_match.as_deref(),
+                    range_header,
+                )
+            }
+        }
         PluginProtocolRoute::VaultFile { relative_path } => {
             // Vault files emit only weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110
             // Sections 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range`
@@ -283,7 +326,9 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     };
 
     match outcome {
-        Ok(conditional) => build_conditional_http_response(conditional, allowed_origin, is_head),
+        Ok(conditional) => {
+            build_conditional_http_response(conditional, allowed_origin, cache_control, is_head)
+        }
         Err(error) => build_error_http_response(
             status_code_for_ipc_error(&error),
             if is_head {
@@ -369,13 +414,14 @@ fn allowed_vault_protocol_origin(raw_origin: Option<&str>) -> Option<&'static st
 fn build_conditional_http_response(
     conditional: ConditionalBinaryResponse,
     allowed_origin: Option<&'static str>,
+    cache_control: &'static str,
     is_head: bool,
 ) -> HttpResponse<Vec<u8>> {
     match conditional {
         ConditionalBinaryResponse::NotModified { etag } => {
             let mut builder = HttpResponse::builder()
                 .status(304)
-                .header("Cache-Control", "no-cache")
+                .header("Cache-Control", cache_control)
                 .header("ETag", etag)
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
@@ -416,7 +462,7 @@ fn build_conditional_http_response(
                 .header("Accept-Ranges", "bytes")
                 .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
                 .header("Content-Length", content_length)
-                .header("Cache-Control", "no-cache")
+                .header("Cache-Control", cache_control)
                 .header("ETag", etag)
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
@@ -445,7 +491,7 @@ fn build_conditional_http_response(
                 .header("Accept-Ranges", "bytes")
                 .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
                 .header("Content-Length", content_length)
-                .header("Cache-Control", "no-cache")
+                .header("Cache-Control", cache_control)
                 .header("ETag", etag)
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
@@ -471,7 +517,7 @@ fn build_conditional_http_response(
                 .status(200)
                 .header("Content-Type", content_type)
                 .header("Content-Length", content_length)
-                .header("Cache-Control", "no-cache")
+                .header("Cache-Control", cache_control)
                 .header("ETag", etag)
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
@@ -500,7 +546,7 @@ fn build_conditional_http_response(
                 .status(200)
                 .header("Content-Type", content_type)
                 .header("Content-Length", content_length)
-                .header("Cache-Control", "no-cache")
+                .header("Cache-Control", cache_control)
                 .header("ETag", etag)
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
@@ -738,9 +784,8 @@ fn resolve_allowed_origin_for_route(
     match parsed_route {
         Ok(PluginProtocolRoute::PluginAsset { .. }) => allowed_plugin_protocol_origin(raw_origin),
         Ok(PluginProtocolRoute::SandboxHost) => None,
-        Ok(PluginProtocolRoute::VaultFile { .. }) | Err(_) => {
-            allowed_vault_protocol_origin(raw_origin)
-        }
+        Ok(PluginProtocolRoute::SystemFile { .. } | PluginProtocolRoute::VaultFile { .. })
+        | Err(_) => allowed_vault_protocol_origin(raw_origin),
     }
 }
 
@@ -769,13 +814,21 @@ fn status_code_for_ipc_error(error: &IpcError) -> u16 {
     match error.code() {
         "core_plugin_hash_mismatch"
         | "core_plugin_not_whitelisted"
+        | "host_permission_approval_required"
         | "path_excluded"
         | "plugin_disabled"
         | "plugin_permission_denied" => 403,
-        "file_not_found" | "plugin_asset_not_found" | "plugin_not_found" => 404,
+        "file_not_found"
+        | "plugin_asset_not_found"
+        | "plugin_not_found"
+        | "system_fs_not_found" => 404,
         "stale_vault_epoch" => 409,
-        "plugin_asset_too_large" | "raw_text_file_too_large" => 413,
-        "invalid_plugin_relative_path" | "invalid_relative_vault_path" | "vault_not_open" => 400,
+        "binary_file_too_large" | "plugin_asset_too_large" | "raw_text_file_too_large" => 413,
+        "invalid_plugin_relative_path"
+        | "invalid_relative_vault_path"
+        | "system_fs_invalid_path"
+        | "vault_not_open" => 400,
+        "system_fs_unavailable" => 503,
         _ => 500,
     }
 }

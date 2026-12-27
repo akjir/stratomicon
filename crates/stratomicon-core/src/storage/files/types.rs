@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use stratomicon_plugin::{FileDispatchResult, PluginOrigin, ResolvedSyncRules};
+use stratomicon_plugin::{FileDispatchResult, FileHandlerSpec, PluginOrigin, ResolvedSyncRules};
 
 use crate::index_health::IndexHealthStatus;
 use crate::nom::{EntityDetail, NomDiagnostic};
@@ -242,6 +242,39 @@ pub struct RenamedFolder {
     pub new_relative_path: String,
     /// Normalized relative folder path before renaming.
     pub old_relative_path: String,
+}
+
+/// Host-level `Settings -> File handling` classification outcome for an out-of-vault desktop file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SystemFileDispatch {
+    /// Local `file-handling` override routes this extension to the OS external opener.
+    ExternalOpen,
+    /// An active plugin file handler won dispatch (`Settings -> File handling` or default registry).
+    PluginHandled {
+        /// Handler spec declared by the winning plugin.
+        handler: FileHandlerSpec,
+        /// Stable lowercase identifier of the winning active plugin.
+        plugin_id: String,
+    },
+    /// Configured to `"none"`, targets `.nom`, or no active plugin handles this file type.
+    Unhandled,
+}
+
+/// Outcome of checking whether a validated desktop absolute path resides inside the active vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VaultContainmentCheck {
+    /// Path resides inside the open vault root as a hidden/internal (`.stratomicon`, dot-segment)
+    /// or `core.excluded_paths`-matched entry, which must not be opened or leaked.
+    InternalOrExcluded,
+    /// Path is outside the open vault (or no vault is currently open).
+    OutsideVault,
+    /// Path resides inside the open vault root and violates symlink or containment rules.
+    UnsafeVaultSymlink,
+    /// Path is an existing regular non-symlink, non-excluded vault file.
+    VaultFile {
+        /// Normalized forward-slash relative path inside the active vault.
+        relative_path: String,
+    },
 }
 
 /// Binary vault file payload encoded as base64 for transport-agnostic plugin previews.

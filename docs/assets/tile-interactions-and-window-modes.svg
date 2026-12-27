@@ -165,7 +165,7 @@
   <text x="640" y="534" class="title-sm">Caller Plugin</text>
   <text x="640" y="552" class="mono-green">e.g. Board / Gallery</text>
   <text x="640" y="570" class="mono">openEntity(id, blk)</text>
-  <text x="640" y="588" class="mono">openVaultFile(path)</text>
+  <text x="640" y="588" class="mono">openVault/SystemFile</text>
   <text x="640" y="606" class="mono">openExternalLink()</text>
 
   <line x1="782" y1="565" x2="808" y2="565" class="pipe-green" marker-end="url(#arrow-green)" />

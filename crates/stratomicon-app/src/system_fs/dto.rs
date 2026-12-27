@@ -5,6 +5,62 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Serializable routing outcome returned by `plugin_resolve_system_file_open`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolvedSystemFileOpenDto {
+    /// Out-of-vault file configured to open with the OS external opener.
+    #[serde(rename_all = "camelCase")]
+    ExternalOpen {
+        /// Validated absolute OS path to launch externally.
+        absolute_path: String,
+        /// Base filename segment.
+        file_name: String,
+        /// Inferred MIME content type.
+        mime_type: String,
+    },
+    /// Out-of-vault file routed to an active plugin `file_handler` with a single-file capability grant.
+    #[serde(rename_all = "camelCase")]
+    PluginHandled {
+        /// Validated display path shown in read-only viewer chrome.
+        display_path: String,
+        /// Base filename segment.
+        file_name: String,
+        /// Unguessable single-file read-only capability token.
+        grant_token: String,
+        /// Inferred MIME content type.
+        mime_type: String,
+        /// Stable identifier of the winning active viewer plugin.
+        plugin_id: String,
+        /// Exact file byte length observed when minting the grant.
+        size_bytes: u64,
+        /// Declared `region window` slot identifier for the viewer plugin.
+        window_slot: String,
+    },
+    /// Configured to `"none"`, hidden/excluded inside vault, or no active handler supports the file.
+    Unhandled,
+    /// Active vault file that must be delegated to `openVaultFile(relativePath, options)`.
+    #[serde(rename_all = "camelCase")]
+    VaultFile {
+        /// Normalized forward-slash relative path inside the active vault.
+        relative_path: String,
+    },
+}
+
+/// Serializable base64 payload returned by `read_system_file_grant_base64`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFileBinaryDto {
+    /// RFC 4648 base64 representation of the granted regular file bytes.
+    pub bytes_base64: String,
+    /// Base filename segment without directory prefix.
+    pub file_name: String,
+    /// Inferred MIME content type.
+    pub mime_type: String,
+    /// Exact byte length of the raw file.
+    pub size_bytes: u64,
+}
+
 /// Serializable system application descriptor returned by `listOpenWithApps`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -433,6 +433,11 @@ interface StratomiconTransport {
         newName: string
     ) => Promise<RenamedFolder>;
     pluginResetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
+    pluginResolveSystemFileOpen?: (
+        pluginId: string,
+        path: string,
+        mimeType?: string | null
+    ) => Promise<ResolvedSystemFileOpen>;
     pluginRevealLogsDirectory?: (pluginId: string) => Promise<null>;
     pluginSaveRawTextFile: (
         pluginId: string,
@@ -530,6 +535,7 @@ interface StratomiconTransport {
     purgeDocumentHistory?: (request: PurgeDocumentHistoryRequest) => Promise<PurgeHistoryResult>;
     purgeVaultHistory?: () => Promise<PurgeHistoryResult>;
     queryVault: (query?: VaultQuery) => Promise<QueryResult>;
+    readSystemFileGrantBase64?: (token: string) => Promise<SystemFileBinary>;
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
     removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
@@ -547,9 +553,11 @@ interface StratomiconTransport {
     ) => Promise<RestoreDocumentVersionResult>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveSandboxFrameUrl?: () => string | null;
+    resolveSystemFileUrl?: (token: string) => string | null;
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;
     revealVaultInExplorer: (vaultId: string) => Promise<null>;
+    revokeSystemFileGrant?: (token: string) => Promise<boolean>;
     saveEntity: (
         file: NomFile,
         expectedRevision: string,
@@ -762,6 +770,11 @@ interface ScopedPluginTransport {
         newName: string
     ) => Promise<RenamedFolder>;
     pluginResetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
+    pluginResolveSystemFileOpen?: (
+        pluginId: string,
+        path: string,
+        mimeType?: string | null
+    ) => Promise<ResolvedSystemFileOpen>;
     pluginRevealLogsDirectory?: (pluginId: string) => Promise<null>;
     pluginSaveRawTextFile: (
         pluginId: string,

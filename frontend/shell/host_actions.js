@@ -318,6 +318,7 @@ export function createShellHostActions(context) {
         workspaceStore,
     });
     const openFileHandlerWindow = fileRouter.openFileHandlerWindow;
+    const openSystemFile = fileRouter.openSystemFile;
     const openVaultFile = fileRouter.openVaultFile;
     const linkRouter = createShellLinkRouter({
         emit,
@@ -737,6 +738,7 @@ export function createShellHostActions(context) {
         openEntity,
         openExternalLink,
         openFileHandlerWindow,
+        openSystemFile,
         openVaultFile,
         pruneClosedWindowActiveEntities,
         pruneClosingWindowIds,

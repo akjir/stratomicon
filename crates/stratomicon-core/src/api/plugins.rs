@@ -81,6 +81,12 @@ impl CoreApi {
         )
     }
 
+    /// Returns true when `plugin_id` is registered and currently active.
+    #[must_use]
+    pub fn is_plugin_active(&self, plugin_id: &str) -> bool {
+        self.plugins.registry().require_active(plugin_id).is_ok()
+    }
+
     /// Lists all loaded plugins with origin, risk classification, and active WASM status.
     #[must_use]
     pub fn list_plugins(&self) -> Vec<PluginDescriptor> {

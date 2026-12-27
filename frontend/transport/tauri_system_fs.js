@@ -6,8 +6,10 @@
  */
 
 import {
+    normalizeResolvedSystemFileOpen,
     normalizeSystemAppList,
     normalizeSystemDirListing,
+    normalizeSystemFileBinary,
     normalizeSystemFsBatchOutcomes,
     normalizeSystemFsCapabilities,
     normalizeSystemFsEntry,
@@ -23,6 +25,14 @@ import {
  */
 export function createTauriSystemFsMethods(invoke) {
     return {
+        async pluginResolveSystemFileOpen(pluginId, path, mimeType = null) {
+            const payload = await invoke("plugin_resolve_system_file_open", {
+                mimeType,
+                path,
+                pluginId,
+            });
+            return normalizeResolvedSystemFileOpen(payload, "tauri");
+        },
         async pluginSystemFsCancelJob(pluginId, jobId) {
             const payload = await invoke("plugin_system_fs_cancel_job", { jobId, pluginId });
             return Boolean(payload);
@@ -173,6 +183,14 @@ export function createTauriSystemFsMethods(invoke) {
                 pluginId,
             });
             return typeof payload === "string" && payload.length > 0 ? payload : null;
+        },
+        async readSystemFileGrantBase64(token) {
+            const payload = await invoke("read_system_file_grant_base64", { token });
+            return normalizeSystemFileBinary(payload, "tauri");
+        },
+        async revokeSystemFileGrant(token) {
+            const payload = await invoke("revoke_system_file_grant", { token });
+            return Boolean(payload);
         },
     };
 }

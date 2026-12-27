@@ -209,6 +209,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         mountedElement: null,
         mountedTagName: "",
         nextRequestId: 1,
+        /** @type {(() => void) | null} */
+        remeasureAutoHeight: null,
         stateDirty: false,
         /** @type {ReturnType<typeof setTimeout> | null} */
         stateSaveTimerId: null,
@@ -550,6 +552,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         runtime.mountedTagName = "";
         runtime.activeNomBaseContext = null;
         runtime.activeNomContextBuilder = null;
+        runtime.remeasureAutoHeight = null;
         const wasConnected = Boolean(elementToDisconnect?.isConnected);
         const resolvedTagName =
             mountedTagName ||
@@ -651,6 +654,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 runtime.activeWindowController?.onResize();
             }
             emitLocalEvent("resize", payload);
+            if (runtime.activeSurface === "settings") {
+                runtime.remeasureAutoHeight?.();
+            }
         },
         "session-state:changed": (payload) => {
             runtime.activeRestoreWorkspaceState = Boolean(payload?.enabled);
@@ -707,6 +713,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "slot:activate": (payload) => {
             invokeHandlerList(slotActivateHandlers, undefined);
             emitLocalEvent("slot:activate", payload);
+            runtime.remeasureAutoHeight?.();
         },
         "theme:changed": (payload) => {
             applyThemeSnapshot(payload);
@@ -925,7 +932,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         return loadPromise;
     };
 
-    const attachAutoHeightReporter = (targetElement) => {
+    const attachAutoHeightReporter = (targetElement, reportMethod = "nom.reportHeight") => {
         if (!targetElement) {
             return;
         }
@@ -946,7 +953,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 return;
             }
             lastReportedHeight = measured;
-            void sendRpcRequest("nom.reportHeight", { heightPx: measured }).catch(() => {});
+            void sendRpcRequest(reportMethod, { heightPx: measured }).catch(() => {});
         };
         const scheduleMeasure = () => {
             if (runtime.disposed || timerId !== null) {
@@ -983,7 +990,12 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 mountedCleanups.push(() => mutationObserver.disconnect());
             });
         }
+        runtime.remeasureAutoHeight = () => {
+            measureAndReport();
+            scheduleMeasure();
+        };
         mountedCleanups.push(() => {
+            runtime.remeasureAutoHeight = null;
             if (timerId !== null) {
                 clearTimeout(timerId);
                 timerId = null;
@@ -1123,6 +1135,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             registerLifecycleCleanup(entryResult);
             if (runtime.disposed) {
                 return;
+            }
+            if (runtime.activeSurface === "settings" && rootElement) {
+                attachAutoHeightReporter(rootElement, "surface.reportHeight");
             }
         }
 

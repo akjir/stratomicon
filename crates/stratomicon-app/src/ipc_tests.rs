@@ -1860,3 +1860,338 @@ fn permission_scoped_system_fs_jobs_cancel_selectively_and_reject_stale_vault_ep
     drop(write_lease);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn resolve_system_file_open_honors_file_handling_permissions_containment_and_revocation() {
+    let root = unique_temp_vault("sys-file-open");
+    let vault_dir = root.join("vault");
+    let external_dir = root.join("external");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(plugin_dir.join("ui")).expect("create external plugin dir");
+    fs::create_dir_all(vault_dir.join("photos")).expect("create vault photos dir");
+    fs::create_dir_all(vault_dir.join("private")).expect("create excluded vault dir");
+    fs::create_dir_all(&external_dir).expect("create external dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsOp01 2026-12-27T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read os:launch\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let webp_bytes =
+        b"RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00";
+    let outside_webp = external_dir.join("photo.webp");
+    fs::write(&outside_webp, webp_bytes).expect("write outside webp");
+    let vault_webp = vault_dir.join("photos").join("inside.webp");
+    fs::write(&vault_webp, webp_bytes).expect("write inside webp");
+    let excluded_webp = vault_dir.join("private").join("secret.webp");
+    fs::write(&excluded_webp, webp_bytes).expect("write excluded webp");
+
+    let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config");
+    let _ = state
+        .core()
+        .configure_core_plugins_dir_verified(
+            &core_plugins_dir,
+            &build_core_plugin_whitelist().expect("core plugin whitelist"),
+            &[],
+        )
+        .expect("load core plugins");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .core()
+        .set_config_option(
+            ConfigScopeDto {
+                kind: "module".into(),
+                name: "core".into(),
+                tier: None,
+            },
+            "excluded_paths",
+            &serde_json::json!(["private/**"]),
+        )
+        .expect("set excluded paths");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+
+    let outside_str = outside_webp.to_str().expect("utf8 outside path");
+
+    // Unapproved system_fs:read must fail closed before reading any file.
+    let unapproved_err = state
+        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .expect_err("unapproved system_fs:read must be rejected");
+    assert_eq!(unapproved_err.code(), "host_permission_approval_required");
+
+    // Approve system_fs:read and verify path validation rejects unsafe inputs.
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+        .expect("approve system_fs:read");
+    for bad_path in [
+        "",
+        "relative/photo.webp",
+        "/tmp/../etc/passwd",
+        "/tmp/bad\0.webp",
+        "/tmp/bad\u{202E}.webp",
+    ] {
+        let err = state
+            .plugin_resolve_system_file_open("files-host", bad_path, None)
+            .expect_err("unsafe path must be rejected");
+        assert_eq!(err.code(), "system_fs_invalid_path");
+    }
+
+    // In-vault regular file delegates to openVaultFile without minting a grant.
+    let in_vault = state
+        .plugin_resolve_system_file_open(
+            "files-host",
+            vault_webp.to_str().expect("utf8 vault webp"),
+            None,
+        )
+        .expect("in-vault webp resolves");
+    assert_eq!(
+        in_vault,
+        ResolvedSystemFileOpenDto::VaultFile {
+            relative_path: "photos/inside.webp".to_owned(),
+        }
+    );
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 0);
+
+    // Missing in-vault non-excluded paths report the same system_fs_not_found code as missing outside paths.
+    let missing_in_vault = vault_dir.join("photos").join("missing.webp");
+    let missing_in_vault_err = state
+        .plugin_resolve_system_file_open(
+            "files-host",
+            missing_in_vault.to_str().expect("utf8 missing vault path"),
+            None,
+        )
+        .expect_err("missing in-vault file must fail");
+    assert_eq!(missing_in_vault_err.code(), "system_fs_not_found");
+
+    // .stratomicon/ and core.excluded_paths return Unhandled without existence leakage.
+    for hidden_or_excluded in [
+        vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("files-host")
+            .join("plugin.nom"),
+        vault_dir.join(".stratomicon").join("does-not-exist.webp"),
+        excluded_webp.clone(),
+        vault_dir.join("private").join("missing.webp"),
+    ] {
+        let outcome = state
+            .plugin_resolve_system_file_open(
+                "files-host",
+                hidden_or_excluded.to_str().expect("utf8 hidden path"),
+                None,
+            )
+            .expect("internal/excluded must return Unhandled without oracle");
+        assert_eq!(outcome, ResolvedSystemFileOpenDto::Unhandled);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let vault_symlink = vault_dir.join("photos").join("escape.webp");
+        symlink(&outside_webp, &vault_symlink).expect("create vault symlink");
+        let symlink_err = state
+            .plugin_resolve_system_file_open(
+                "files-host",
+                vault_symlink.to_str().expect("utf8 symlink"),
+                None,
+            )
+            .expect_err("in-vault symlink must fail");
+        assert_eq!(symlink_err.code(), "system_fs_invalid_path");
+
+        let outside_symlink = external_dir.join("link.webp");
+        symlink(&outside_webp, &outside_symlink).expect("create outside symlink");
+        let outside_symlink_err = state
+            .plugin_resolve_system_file_open(
+                "files-host",
+                outside_symlink.to_str().expect("utf8 outside symlink"),
+                None,
+            )
+            .expect_err("out-of-vault symlink must fail");
+        assert_eq!(outside_symlink_err.code(), "system_fs_invalid_path");
+    }
+
+    // Default Settings -> File handling routes .webp to app-images:viewer with a single-file grant.
+    let resolved = state
+        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .expect("out-of-vault webp resolves to app-images");
+    let grant_token = match resolved {
+        ResolvedSystemFileOpenDto::PluginHandled {
+            display_path,
+            file_name,
+            grant_token,
+            mime_type,
+            plugin_id,
+            size_bytes,
+            window_slot,
+        } => {
+            assert_eq!(display_path, outside_str);
+            assert_eq!(file_name, "photo.webp");
+            assert_eq!(mime_type, "image/webp");
+            assert_eq!(plugin_id, "app-images");
+            assert_eq!(window_slot, "viewer");
+            assert_eq!(size_bytes, u64::try_from(webp_bytes.len()).expect("len"));
+            Some(grant_token)
+        }
+        _ => None,
+    }
+    .expect("expected PluginHandled for .webp");
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 1);
+
+    // Bounded base64 reader serves exact file bytes using only the capability token.
+    let binary = state
+        .read_system_file_grant_base64(&grant_token)
+        .expect("base64 read via grant must succeed");
+    assert_eq!(binary.file_name, "photo.webp");
+    assert_eq!(binary.mime_type, "image/webp");
+    assert_eq!(
+        stratomicon_library::decode_base64_strict(&binary.bytes_base64, 1024).expect("valid b64"),
+        webp_bytes
+    );
+
+    // Explicit revoke invalidates the token immediately.
+    assert!(state
+        .revoke_system_file_grant(&grant_token)
+        .expect("revoke token"));
+    assert_eq!(
+        state
+            .read_system_file_grant_base64(&grant_token)
+            .expect_err("revoked grant must fail")
+            .code(),
+        "system_fs_not_found"
+    );
+
+    #[cfg(unix)]
+    {
+        // Replacing a granted file with a different inode invalidates and evicts the grant.
+        let swap_path = external_dir.join("swap.webp");
+        let replacement_path = external_dir.join("swap-new.webp");
+        fs::write(&swap_path, webp_bytes).expect("write initial swap webp");
+        let swap_str = swap_path.to_str().expect("utf8 swap path");
+        let swap_token = match state
+            .plugin_resolve_system_file_open("files-host", swap_str, None)
+            .expect("mint grant for swap webp")
+        {
+            ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
+            _ => None,
+        }
+        .expect("expected PluginHandled for swap.webp");
+        fs::write(&replacement_path, webp_bytes).expect("write replacement webp");
+        fs::rename(&replacement_path, &swap_path).expect("atomically replace inode");
+        assert_eq!(
+            state
+                .read_system_file_grant_base64(&swap_token)
+                .expect_err("inode swap must reject live grant")
+                .code(),
+            "system_fs_invalid_path"
+        );
+        assert_eq!(
+            state.system_fs_runtime().active_grant_count(),
+            0,
+            "failed inode check must evict the stale grant"
+        );
+    }
+
+    // Settings -> File handling = "external" returns ExternalOpen without minting a grant.
+    let _ = state
+        .core()
+        .set_file_handler(".webp", "external")
+        .expect("set .webp external");
+    assert_eq!(
+        state
+            .plugin_resolve_system_file_open("files-host", outside_str, None)
+            .expect("external override resolves"),
+        ResolvedSystemFileOpenDto::ExternalOpen {
+            absolute_path: outside_str.to_owned(),
+            file_name: "photo.webp".to_owned(),
+            mime_type: "image/webp".to_owned(),
+        }
+    );
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 0);
+
+    // Settings -> File handling = "none" returns Unhandled so caller can fall back.
+    let _ = state
+        .core()
+        .set_file_handler(".webp", "none")
+        .expect("set .webp none");
+    assert_eq!(
+        state
+            .plugin_resolve_system_file_open("files-host", outside_str, None)
+            .expect("none override resolves"),
+        ResolvedSystemFileOpenDto::Unhandled
+    );
+
+    // Restore automatic handling, mint a grant, and verify revocation on caller permission revoke & target disable & vault close.
+    let _ = state
+        .core()
+        .set_file_handler(".webp", "auto")
+        .expect("restore .webp auto");
+    let token_for_perm_revoke = match state
+        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .expect("mint grant 1")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
+        _ => None,
+    }
+    .expect("expected PluginHandled for perm revoke test");
+    let _ = state
+        .set_plugin_host_permissions("files-host", &[])
+        .expect("revoke system_fs:read");
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 0);
+    assert!(state
+        .read_system_file_grant_base64(&token_for_perm_revoke)
+        .is_err());
+
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+        .expect("re-approve system_fs:read");
+    let token_for_target_disable = match state
+        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .expect("mint grant 2")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
+        _ => None,
+    }
+    .expect("expected PluginHandled for target disable test");
+    let _ = state
+        .set_plugin_enabled("app-images", false)
+        .expect("disable app-images");
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 0);
+    assert!(state
+        .read_system_file_grant_base64(&token_for_target_disable)
+        .is_err());
+
+    let _ = state
+        .set_plugin_enabled("app-images", true)
+        .expect("re-enable app-images");
+    let token_for_vault_close = match state
+        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .expect("mint grant 3")
+    {
+        ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
+        _ => None,
+    }
+    .expect("expected PluginHandled for vault close test");
+    let _ = state.close_vault().expect("close vault");
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 0);
+    assert!(state
+        .read_system_file_grant_base64(&token_for_vault_close)
+        .is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}

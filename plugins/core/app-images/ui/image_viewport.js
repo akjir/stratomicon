@@ -55,7 +55,7 @@ const BACKDROP_LABELS = Object.freeze({
  * @param {{
  *   container: HTMLElement,
  *   documentObject?: Document,
- *   file: { fileName?: string, relativePath: string, sizeBytes?: number },
+ *   file: { displayPath?: string, fileName?: string, fileUrl?: string | null, grantToken?: string | null, mimeType?: string, readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null, relativePath: string, sizeBytes?: number, sourceKind?: "vault" | "system" },
  *   globalObject?: StratomiconGlobalObject,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
@@ -142,15 +142,22 @@ export function createImageViewportController(options) {
         if (dims.length > 0) {
             parts.push(dims);
         }
-        parts.push(getImageFormatBadge(currentFile.relativePath));
+        parts.push(getImageFormatBadge(currentFile.fileName || currentFile.displayPath));
         if (typeof currentFile.sizeBytes === "number" && currentFile.sizeBytes >= 0) {
             parts.push(formatByteSize(currentFile.sizeBytes));
         }
-        parts.push(currentFile.relativePath);
+        parts.push(currentFile.displayPath);
         dom.metaBar.textContent = parts.join(" · ");
     };
 
     const updateSiblingControls = () => {
+        if (currentFile.sourceKind === "system") {
+            dom.navGroup.hidden = true;
+            dom.prevButton.disabled = true;
+            dom.nextButton.disabled = true;
+            dom.siblingReadout.textContent = "";
+            return;
+        }
         const nav = resolveSiblingNavigation(siblings, currentFile.relativePath);
         const showNav =
             typeof options.onNavigateSibling === "function" &&
@@ -161,6 +168,12 @@ export function createImageViewportController(options) {
         dom.nextButton.disabled = nav.nextPath === null;
         dom.siblingReadout.textContent =
             nav.currentIndex >= 0 ? `${nav.currentIndex + 1} / ${nav.totalCount}` : "";
+    };
+
+    const syncExternalActionVisibility = () => {
+        const isSystemGrant = currentFile.sourceKind === "system";
+        dom.openExternalButton.hidden = isSystemGrant;
+        dom.openExternalButton.disabled = isSystemGrant;
     };
 
     const computeStageAvailableBox = () => {
@@ -333,6 +346,9 @@ export function createImageViewportController(options) {
     };
 
     const openCurrentExternally = async () => {
+        if (currentFile.sourceKind === "system") {
+            return;
+        }
         const transport = options.transport;
         const relativePath = currentFile.relativePath;
         if (!relativePath) {
@@ -439,10 +455,25 @@ export function createImageViewportController(options) {
         state.zoomPercent = DEFAULT_ZOOM_PERCENT;
         dom.image.alt = currentFile.fileName;
         setStatusError("");
+        syncExternalActionVisibility();
         updateSiblingControls();
         updateMetadataBar();
         applyImagePresentation();
-        loader.load(currentFile.relativePath, loadOptions);
+        if (currentFile.sourceKind === "system") {
+            loader.load(
+                {
+                    displayPath: currentFile.displayPath,
+                    fileName: currentFile.fileName,
+                    fileUrl: currentFile.fileUrl,
+                    kind: "system",
+                    mimeType: currentFile.mimeType,
+                    readBase64: currentFile.readBase64,
+                },
+                loadOptions
+            );
+        } else {
+            loader.load(currentFile.relativePath, loadOptions);
+        }
     };
 
     loadFile(currentFile);
@@ -483,6 +514,10 @@ export function createImageViewportController(options) {
         },
         elements: dom,
         getCurrentRelativePath: () => currentFile.relativePath,
+        getCurrentSourceKey: () =>
+            currentFile.sourceKind === "system"
+                ? `system:${currentFile.grantToken ?? currentFile.displayPath}`
+                : `vault:${currentFile.relativePath}`,
         getState: () => ({ ...state }),
         loadFile,
         reload(cacheBustToken = Date.now()) {
@@ -893,19 +928,37 @@ function makeToolbarButton(documentObject, label, title) {
 }
 
 /**
- * Normalizes a partial file descriptor into `{ fileName, relativePath, sizeBytes }`.
- * @param {{ fileName?: string, relativePath: string, sizeBytes?: number } | null | undefined} file Candidate file metadata.
- * @returns {{ fileName: string, relativePath: string, sizeBytes: number }}
+ * Normalizes a partial vault or host-granted system image descriptor.
+ * @param {{ displayPath?: string, fileName?: string, fileUrl?: string | null, grantToken?: string | null, mimeType?: string, readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null, relativePath: string, sizeBytes?: number, sourceKind?: "vault" | "system" } | null | undefined} file Candidate file metadata.
+ * @returns {{ displayPath: string, fileName: string, fileUrl: string | null, grantToken: string | null, mimeType: string, readBase64: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null, relativePath: string, sizeBytes: number, sourceKind: "vault" | "system" }}
  */
 function normalizeFileDescriptor(file) {
+    const sourceKind = file?.sourceKind === "system" ? "system" : "vault";
     const relativePath = String(file?.relativePath ?? "").trim();
+    const displayPath =
+        typeof file?.displayPath === "string" && file.displayPath.trim().length > 0
+            ? file.displayPath.trim()
+            : relativePath;
     const fileName =
         typeof file?.fileName === "string" && file.fileName.length > 0
             ? file.fileName
-            : extractFileName(relativePath);
+            : extractFileName(displayPath);
     const sizeBytes =
         typeof file?.sizeBytes === "number" && Number.isFinite(file.sizeBytes)
             ? file.sizeBytes
             : 0;
-    return { fileName, relativePath, sizeBytes };
+    return {
+        displayPath,
+        fileName,
+        fileUrl: typeof file?.fileUrl === "string" && file.fileUrl.length > 0 ? file.fileUrl : null,
+        grantToken:
+            typeof file?.grantToken === "string" && file.grantToken.length > 0
+                ? file.grantToken
+                : null,
+        mimeType: typeof file?.mimeType === "string" ? file.mimeType : "",
+        readBase64: typeof file?.readBase64 === "function" ? file.readBase64 : null,
+        relativePath,
+        sizeBytes,
+        sourceKind,
+    };
 }

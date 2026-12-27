@@ -18,6 +18,7 @@ mod archive_zip;
 #[cfg(not(target_os = "android"))]
 mod desktop;
 pub(crate) mod dto;
+pub(crate) mod grants;
 mod jobs;
 #[cfg(not(target_os = "android"))]
 mod launch_ops;
@@ -58,6 +59,7 @@ pub(crate) use desktop::{
     open_terminal, open_with_app, rename_entry, restore_trash_entries, search_directory,
     set_executable, stat_path, trash_entries,
 };
+pub(crate) use grants::is_valid_grant_token;
 pub(crate) use jobs::JobLease;
 pub(crate) use runtime::SystemFsRuntime;
 pub(crate) use shared::build_capabilities;

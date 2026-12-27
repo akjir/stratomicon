@@ -232,6 +232,17 @@ impl CoreBridge {
         )
     }
 
+    /// Returns true when `plugin_id` is registered and currently active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn is_plugin_active(&self, plugin_id: &str) -> Result<bool, CoreBridgeError> {
+        self.read_core("is_plugin_active", |core| {
+            Ok(core.is_plugin_active(plugin_id))
+        })
+    }
+
     /// Verifies that `plugin_id` is active and holds an explicit hash-pinned approval for `permission`.
     ///
     /// # Errors

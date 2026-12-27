@@ -595,6 +595,8 @@ export function createSandboxPluginContext(runtimeDeps) {
         openExternalLink: (kind, target, options = {}) =>
             sendRpcRequest("shell.openExternalLink", { kind, options, target }),
         openSettings: (tabId) => sendRpcRequest("shell.openSettings", { tabId }),
+        openSystemFile: (absolutePath, options = {}) =>
+            sendRpcRequest("shell.openSystemFile", { absolutePath, options }),
         openVaultFile: (relativePath, options = {}) =>
             sendRpcRequest("shell.openVaultFile", { options, relativePath }),
         registerCommand: (spec) => {

@@ -9,11 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
     ConfigScope, ConfigValue, CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase,
-    MutationSource, PluginPermission, RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
+    MutationSource, PluginPermission, RuntimeMode, SystemFileDispatch, VaultContainmentCheck,
+    DEFAULT_SERVER_BIND_ADDRESS,
 };
-use stratomicon_protocol::CoreBridge;
+use stratomicon_protocol::{ConditionalBinaryResponse, CoreBridge};
 
-use crate::dto::{PluginDescriptorDto, RuntimeStatusDto, ServerStatusDto, SystemFsCapabilitiesDto};
+use crate::dto::{
+    PluginDescriptorDto, ResolvedSystemFileOpenDto, RuntimeStatusDto, ServerStatusDto,
+    SystemFileBinaryDto, SystemFsCapabilitiesDto,
+};
 use crate::server_manager::EmbeddedServerManager;
 use crate::system_fs::{self, JobLease, SystemFsRuntime};
 use crate::window_state::WindowStateTracker;
@@ -126,6 +130,217 @@ impl AppState {
         }
     }
 
+    /// Evaluates conditional `HEAD` headers for a host-brokered single-file system capability grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the grant token is invalid, revoked, unauthorized, or file I/O fails.
+    pub(crate) fn head_system_file_grant_conditional(
+        &self,
+        token: &str,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<ConditionalBinaryResponse, IpcError> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = (token, if_none_match, range_header);
+            system_fs::grants::android_unavailable_conditional()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let grant = self.resolve_verified_grant(token)?;
+            let outcome =
+                system_fs::grants::head_grant_conditional(&grant, if_none_match, range_header);
+            if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
+                let _ = self.system_fs.revoke_grant_token(token);
+            }
+            outcome
+        }
+    }
+
+    /// Resolves `Settings -> File handling` routing for a validated desktop file path requested by
+    /// an active plugin holding hash-pinned `system_fs:read`, delegating in-vault files to
+    /// `openVaultFile` and minting a bounded read-only capability grant for plugin-handled
+    /// out-of-vault files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when `system_fs:read` is unapproved, the path is unsafe or symlinked,
+    /// the target file does not exist, the vault epoch changed mid-flight, or the platform is Android.
+    pub fn plugin_resolve_system_file_open(
+        &self,
+        plugin_id: &str,
+        raw_path: &str,
+        mime_type: Option<&str>,
+    ) -> Result<ResolvedSystemFileOpenDto, IpcError> {
+        let validated_path = system_fs::grants::validate_open_system_path(raw_path)?;
+        #[cfg(target_os = "android")]
+        {
+            let _ = (plugin_id, validated_path, mime_type);
+            Err(IpcError::SystemFsUnavailable)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let expected_epoch = {
+                let core = self.bridge.lock_core()?;
+                core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+                let epoch = core.get_runtime_status().vault_epoch;
+                match core.inspect_system_path_in_vault(&validated_path) {
+                    Ok(VaultContainmentCheck::VaultFile { relative_path }) => {
+                        return Ok(ResolvedSystemFileOpenDto::VaultFile { relative_path });
+                    }
+                    Ok(VaultContainmentCheck::InternalOrExcluded) => {
+                        return Ok(ResolvedSystemFileOpenDto::Unhandled);
+                    }
+                    Ok(VaultContainmentCheck::UnsafeVaultSymlink) => {
+                        return Err(IpcError::SystemFsInvalidPath);
+                    }
+                    Ok(VaultContainmentCheck::OutsideVault) => epoch,
+                    Err(CoreError::FileNotFound) => return Err(IpcError::SystemFsNotFound),
+                    Err(error) => return Err(IpcError::from(error)),
+                }
+            };
+
+            let meta = system_fs::grants::open_and_sample_system_file(&validated_path)?;
+            let dispatch = {
+                let core = self.bridge.lock_core()?;
+                if core.get_runtime_status().vault_epoch != expected_epoch {
+                    return Err(IpcError::Core(CoreError::StaleVaultEpoch));
+                }
+                core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+                match core.inspect_system_path_in_vault(&meta.canonical_path) {
+                    Ok(VaultContainmentCheck::VaultFile { relative_path }) => {
+                        return Ok(ResolvedSystemFileOpenDto::VaultFile { relative_path });
+                    }
+                    Ok(VaultContainmentCheck::InternalOrExcluded) => {
+                        return Ok(ResolvedSystemFileOpenDto::Unhandled);
+                    }
+                    Ok(VaultContainmentCheck::UnsafeVaultSymlink) => {
+                        return Err(IpcError::SystemFsInvalidPath);
+                    }
+                    Ok(VaultContainmentCheck::OutsideVault) => {}
+                    Err(CoreError::FileNotFound) => return Err(IpcError::SystemFsNotFound),
+                    Err(error) => return Err(IpcError::from(error)),
+                }
+                core.classify_system_file(&meta.file_name, mime_type, &meta.sample, meta.size_bytes)
+            };
+
+            let content_type = stratomicon_library::mime_type_for_path(&meta.file_name);
+            match dispatch {
+                SystemFileDispatch::ExternalOpen => Ok(ResolvedSystemFileOpenDto::ExternalOpen {
+                    absolute_path: meta.display_path,
+                    file_name: meta.file_name,
+                    mime_type: content_type.to_owned(),
+                }),
+                SystemFileDispatch::PluginHandled {
+                    handler,
+                    plugin_id: target_plugin_id,
+                } => {
+                    let Some(window_slot) = handler
+                        .window_slot
+                        .filter(|slot_id| !slot_id.trim().is_empty())
+                    else {
+                        return Ok(ResolvedSystemFileOpenDto::Unhandled);
+                    };
+                    let grant_token =
+                        self.system_fs
+                            .mint_grant(system_fs::grants::SystemFileGrant {
+                                caller_plugin_id: plugin_id.to_owned(),
+                                canonical_path: meta.canonical_path,
+                                content_type,
+                                #[cfg(unix)]
+                                device: meta.device,
+                                file_name: meta.file_name.clone(),
+                                #[cfg(unix)]
+                                inode: meta.inode,
+                                target_plugin_id: target_plugin_id.clone(),
+                                vault_epoch: expected_epoch,
+                            })?;
+                    if let Err(error) = self.verify_system_file_grant_postcondition(
+                        plugin_id,
+                        &target_plugin_id,
+                        expected_epoch,
+                    ) {
+                        let _ = self.system_fs.revoke_grant_token(&grant_token);
+                        return Err(error);
+                    }
+                    Ok(ResolvedSystemFileOpenDto::PluginHandled {
+                        display_path: meta.display_path,
+                        file_name: meta.file_name,
+                        grant_token,
+                        mime_type: content_type.to_owned(),
+                        plugin_id: target_plugin_id,
+                        size_bytes: meta.size_bytes,
+                        window_slot,
+                    })
+                }
+                SystemFileDispatch::Unhandled => Ok(ResolvedSystemFileOpenDto::Unhandled),
+            }
+        }
+    }
+
+    /// Reads a bounded base64 payload from one live host-brokered single-file capability grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the grant token is invalid, revoked, unauthorized, oversized, or unreadable.
+    pub fn read_system_file_grant_base64(
+        &self,
+        token: &str,
+    ) -> Result<SystemFileBinaryDto, IpcError> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = token;
+            Err(IpcError::SystemFsUnavailable)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let grant = self.resolve_verified_grant(token)?;
+            let outcome = system_fs::grants::read_grant_base64(&grant);
+            if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
+                let _ = self.system_fs.revoke_grant_token(token);
+            }
+            outcome
+        }
+    }
+
+    /// Reads conditional `GET` bytes for a host-brokered single-file system capability grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the grant token is invalid, revoked, unauthorized, oversized, or unreadable.
+    pub(crate) fn read_system_file_grant_conditional(
+        &self,
+        token: &str,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<ConditionalBinaryResponse, IpcError> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = (token, if_none_match, range_header);
+            system_fs::grants::android_unavailable_conditional()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let grant = self.resolve_verified_grant(token)?;
+            let outcome =
+                system_fs::grants::read_grant_conditional(&grant, if_none_match, range_header);
+            if matches!(outcome, Err(IpcError::SystemFsInvalidPath)) {
+                let _ = self.system_fs.revoke_grant_token(token);
+            }
+            outcome
+        }
+    }
+
+    /// Revokes one host-brokered single-file capability grant token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the token syntax is invalid, the platform is Android, or locks fail.
+    pub fn revoke_system_file_grant(&self, token: &str) -> Result<bool, IpcError> {
+        self.system_fs.revoke_grant_token(token)
+    }
+
     /// Cancels an active desktop System-FS job owned by `plugin_id`, requiring any active
     /// `system_fs:*` permission (`system_fs:read`, `system_fs:write`, or `system_fs:trash`).
     ///
@@ -222,6 +437,7 @@ impl AppState {
             .collect();
         self.system_fs.unwatch_all_for_plugins(&revoked_plugin_ids);
         self.system_fs.cancel_jobs_for_descriptors(&descriptors);
+        self.system_fs.revoke_grants_for_descriptors(&descriptors);
         Ok(descriptors)
     }
 
@@ -246,6 +462,7 @@ impl AppState {
         if !descriptor.active {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
             self.system_fs.cancel_all_jobs_for_plugin(&descriptor.id);
+            self.system_fs.revoke_grants_for_plugin(&descriptor.id);
         }
         Ok(descriptor)
     }
@@ -270,6 +487,7 @@ impl AppState {
             .contains(&PluginPermission::SystemFsRead.as_str())
         {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
+            self.system_fs.revoke_grants_for_caller(&descriptor.id);
         }
         self.system_fs.cancel_unauthorized_jobs_for_plugin(
             &descriptor.id,
@@ -367,6 +585,47 @@ impl AppState {
         self.server.lock().map_err(|_| IpcError::StateUnavailable)
     }
 
+    /// Resolves a grant token and synchronously verifies that its `vault_epoch`, caller
+    /// `system_fs:read` approval, and target viewer plugin remain active, revoking stale grants.
+    #[cfg(not(target_os = "android"))]
+    fn resolve_verified_grant(
+        &self,
+        token: &str,
+    ) -> Result<system_fs::grants::SystemFileGrant, IpcError> {
+        let grant = self.system_fs.lookup_grant(token)?;
+        let verification = self.verify_system_file_grant_postcondition(
+            &grant.caller_plugin_id,
+            &grant.target_plugin_id,
+            grant.vault_epoch,
+        );
+        if let Err(error) = verification {
+            let _ = self.system_fs.revoke_grant_token(token);
+            return Err(error);
+        }
+        Ok(grant)
+    }
+
+    /// Re-verifies `vault_epoch`, caller `system_fs:read` approval, and target viewer active status.
+    #[cfg(not(target_os = "android"))]
+    fn verify_system_file_grant_postcondition(
+        &self,
+        caller_plugin_id: &str,
+        target_plugin_id: &str,
+        expected_epoch: u64,
+    ) -> Result<(), IpcError> {
+        let core = self.bridge.lock_core()?;
+        if core.get_runtime_status().vault_epoch != expected_epoch {
+            return Err(IpcError::Core(CoreError::StaleVaultEpoch));
+        }
+        core.require_plugin_host_permission(caller_plugin_id, PluginPermission::SystemFsRead)?;
+        if !core.is_plugin_active(target_plugin_id) {
+            return Err(IpcError::Core(CoreError::Plugin(
+                stratomicon_core::PluginError::PluginDisabled,
+            )));
+        }
+        Ok(())
+    }
+
     /// Verifies that `plugin_id` is active and holds at least one approved `system_fs:*` permission.
     fn require_any_system_fs_permission(&self, plugin_id: &str) -> Result<(), IpcError> {
         let core = self.bridge.lock_core()?;
@@ -456,6 +715,10 @@ fn handle_system_fs_revocation_event(
         CoreEvent::VaultClosed { .. } => {
             runtime.unwatch_all();
             runtime.cancel_all_jobs();
+            runtime.revoke_all_grants();
+        }
+        CoreEvent::VaultOpened { .. } => {
+            runtime.revoke_all_grants();
         }
         #[cfg(not(target_os = "android"))]
         CoreEvent::PluginsChanged => {

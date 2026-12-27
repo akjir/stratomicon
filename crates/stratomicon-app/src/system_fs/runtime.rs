@@ -10,22 +10,27 @@ use stratomicon_core::{CoreApi, PluginPermission};
 use crate::dto::PluginDescriptorDto;
 use crate::error::IpcError;
 
+#[cfg(not(target_os = "android"))]
+use super::grants::SystemFileGrant;
+use super::grants::SystemFileGrantRegistry;
 use super::jobs::{JobLease, JobRegistry};
 #[cfg(not(target_os = "android"))]
 use super::watcher::WatchRegistry;
 
-/// Off-lock runtime managing cancelable desktop System-FS jobs and active OS directory watches.
+/// Off-lock runtime managing cancelable desktop System-FS jobs, capability grants, and OS watches.
 pub struct SystemFsRuntime {
+    grants: Arc<SystemFileGrantRegistry>,
     jobs: Arc<JobRegistry>,
     #[cfg(not(target_os = "android"))]
     watches: Arc<WatchRegistry>,
 }
 
 impl SystemFsRuntime {
-    /// Creates an empty desktop System-FS job and watcher runtime.
+    /// Creates an empty desktop System-FS job, grant, and watcher runtime.
     #[must_use]
     pub fn new() -> Self {
         Self {
+            grants: Arc::new(SystemFileGrantRegistry::new()),
             jobs: Arc::new(JobRegistry::new()),
             #[cfg(not(target_os = "android"))]
             watches: Arc::new(WatchRegistry::new()),
@@ -94,6 +99,62 @@ impl SystemFsRuntime {
     #[must_use]
     pub fn has_active_watches(&self) -> bool {
         self.watches.has_active_watches()
+    }
+
+    /// Looks up a live single-file capability grant by token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] for invalid, missing, or revoked tokens.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn lookup_grant(&self, token: &str) -> Result<SystemFileGrant, IpcError> {
+        self.grants.lookup(token)
+    }
+
+    /// Mints a bounded single-file capability grant token for an out-of-vault desktop file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on lock failure or token allocation error.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn mint_grant(&self, grant: SystemFileGrant) -> Result<String, IpcError> {
+        self.grants.mint(grant)
+    }
+
+    /// Revokes every live system-file capability grant (on vault close/open transitions).
+    pub fn revoke_all_grants(&self) {
+        self.grants.revoke_all();
+    }
+
+    /// Revokes every system-file grant requested by `caller_plugin_id`.
+    pub fn revoke_grants_for_caller(&self, caller_plugin_id: &str) {
+        self.grants.revoke_for_caller(caller_plugin_id);
+    }
+
+    /// Reconciles live system-file grants against refreshed plugin descriptors.
+    pub fn revoke_grants_for_descriptors(&self, descriptors: &[PluginDescriptorDto]) {
+        self.grants.revoke_for_descriptors(descriptors);
+    }
+
+    /// Revokes every system-file grant involving `plugin_id` as caller or target viewer.
+    pub fn revoke_grants_for_plugin(&self, plugin_id: &str) {
+        self.grants.revoke_for_plugin(plugin_id);
+    }
+
+    /// Revokes one system-file capability grant by token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on invalid token syntax, Android unavailability, or lock poison.
+    pub fn revoke_grant_token(&self, token: &str) -> Result<bool, IpcError> {
+        self.grants.revoke_token(token)
+    }
+
+    /// Returns the number of live system-file capability grants (test helper).
+    #[cfg(all(test, not(target_os = "android")))]
+    #[must_use]
+    pub(crate) fn active_grant_count(&self) -> usize {
+        self.grants.len()
     }
 
     /// Registers a cancelable job bound to `plugin_id` and returns an RAII [`JobLease`].

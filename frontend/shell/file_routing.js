@@ -8,7 +8,7 @@
  * `vault_file_host` fallbacks without hardcoding any plugin ID or file type.
  */
 
-import { isPluginActive } from "../plugin-host/helpers.js";
+import { TransportError, isPluginActive } from "../plugin-host/helpers.js";
 import { logShellListenerError } from "./chrome_bindings.js";
 import { formatShellError } from "./dom.js";
 
@@ -257,8 +257,220 @@ export function createShellFileRouter(context) {
         }
     };
 
+    /**
+     * Authoritatively resolves a desktop file path requested by an active plugin holding
+     * hash-pinned `system_fs:read`, delegating in-vault files to `openVaultFile`, launching
+     * `external` overrides via OS opener, or opening a single-file host-brokered capability grant
+     * in a supporting `file_handler.window_slot` Tile Window.
+     * @param {PluginDescriptor} callerPlugin Verified active calling plugin descriptor.
+     * @param {string} absolutePath Absolute desktop file path.
+     * @param {ShellOpenSystemFileOptions} [openOptions] Routing options.
+     * @param {{ hasActiveUserActivation?: boolean }} [securityContext] Host interaction state captured synchronously.
+     * @returns {Promise<boolean>}
+     */
+    const openSystemFile = async (
+        callerPlugin,
+        absolutePath,
+        openOptions = {},
+        securityContext = {}
+    ) => {
+        if (typeof absolutePath !== "string" || absolutePath.trim().length === 0) {
+            return false;
+        }
+        const callerId = typeof callerPlugin?.id === "string" ? callerPlugin.id.trim() : "";
+        if (callerId.length === 0 || !isPluginActive(callerPlugin)) {
+            return false;
+        }
+        const declaredPermissions = Array.isArray(callerPlugin.permissions)
+            ? callerPlugin.permissions
+            : [];
+        const approvedHostPermissions = Array.isArray(callerPlugin.approvedHostPermissions)
+            ? callerPlugin.approvedHostPermissions
+            : [];
+        if (
+            !declaredPermissions.includes("system_fs:read") ||
+            !approvedHostPermissions.includes("system_fs:read")
+        ) {
+            return false;
+        }
+
+        const activeTransport = state.transport;
+        if (typeof activeTransport?.pluginResolveSystemFileOpen !== "function") {
+            return false;
+        }
+        const normalizedPath = absolutePath.trim();
+        const initialEpoch = state.activeVaultEpoch;
+        const mimeType =
+            typeof openOptions?.mimeType === "string" && openOptions.mimeType.trim().length > 0
+                ? openOptions.mimeType.trim()
+                : null;
+        const revokeGrantBestEffort = (grantToken) => {
+            if (
+                typeof grantToken === "string" &&
+                grantToken.length > 0 &&
+                typeof activeTransport.revokeSystemFileGrant === "function"
+            ) {
+                void activeTransport.revokeSystemFileGrant(grantToken).catch(() => {});
+            }
+        };
+
+        /** @type {ResolvedSystemFileOpen} */
+        let resolved;
+        try {
+            resolved = await activeTransport.pluginResolveSystemFileOpen(
+                callerId,
+                normalizedPath,
+                mimeType
+            );
+        } catch (error) {
+            if (!state.disposed && state.activeVaultEpoch === initialEpoch) {
+                notify(formatShellError(error), "error");
+            }
+            return false;
+        }
+
+        if (state.disposed || state.activeVaultEpoch !== initialEpoch || !resolved) {
+            if (resolved?.kind === "plugin_handled") {
+                revokeGrantBestEffort(resolved.grantToken);
+            }
+            return false;
+        }
+
+        if (resolved.kind === "vault_file") {
+            return openVaultFile(resolved.relativePath, openOptions);
+        }
+
+        if (resolved.kind === "external_open") {
+            const isCoreCaller = callerPlugin.origin === "core";
+            if (!isCoreCaller && securityContext.hasActiveUserActivation === false) {
+                throw new TransportError(
+                    "permission_denied",
+                    `Plugin ${callerId} requires active user interaction to open system files externally.`,
+                    "shell"
+                );
+            }
+            if (
+                !declaredPermissions.includes("os:launch") ||
+                !approvedHostPermissions.includes("os:launch")
+            ) {
+                throw new TransportError(
+                    "permission_denied",
+                    `Plugin ${callerId} lacks declared and approved host permission os:launch.`,
+                    "shell"
+                );
+            }
+            if (typeof activeTransport.pluginSystemFsOpenWithApp !== "function") {
+                return false;
+            }
+            await activeTransport.pluginSystemFsOpenWithApp(callerId, resolved.absolutePath, null);
+            if (state.disposed || state.activeVaultEpoch !== initialEpoch) {
+                return false;
+            }
+            notify(`Opened ${resolved.fileName || resolved.absolutePath} externally.`, "info");
+            return true;
+        }
+
+        if (resolved.kind !== "plugin_handled") {
+            return false;
+        }
+
+        const targetDescriptor = state.pluginDescriptors?.get(resolved.pluginId) ?? null;
+        const declaresMatchingSlot =
+            targetDescriptor !== null &&
+            isPluginActive(targetDescriptor) &&
+            Array.isArray(targetDescriptor.fileHandlers) &&
+            targetDescriptor.fileHandlers.some(
+                (handler) => handler?.windowSlot === resolved.windowSlot
+            );
+        const targetTypeId = `${resolved.pluginId}:${resolved.windowSlot}`;
+        const targetType = declaresMatchingSlot
+            ? workspaceStore.getWindowType(targetTypeId)
+            : null;
+        if (
+            !targetType ||
+            targetType.pluginId !== resolved.pluginId ||
+            typeof targetType.onOpenSystemFile !== "function"
+        ) {
+            revokeGrantBestEffort(resolved.grantToken);
+            return false;
+        }
+
+        const fileUrl =
+            typeof activeTransport.resolveSystemFileUrl === "function"
+                ? activeTransport.resolveSystemFileUrl(resolved.grantToken)
+                : null;
+        let grantRevoked = false;
+        const revoke = () => {
+            if (grantRevoked) {
+                return Promise.resolve(false);
+            }
+            grantRevoked = true;
+            if (typeof activeTransport.revokeSystemFileGrant !== "function") {
+                return Promise.resolve(false);
+            }
+            return activeTransport.revokeSystemFileGrant(resolved.grantToken).catch(() => false);
+        };
+        const readBase64 = () => {
+            if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
+                return Promise.reject(
+                    new TransportError(
+                        "system_fs_not_found",
+                        "System file grant is no longer active.",
+                        activeTransport.kind ?? "shell"
+                    )
+                );
+            }
+            if (typeof activeTransport.readSystemFileGrantBase64 !== "function") {
+                return Promise.reject(
+                    new TransportError(
+                        "transport_unavailable",
+                        "System file grant reader is unavailable.",
+                        activeTransport.kind ?? "shell"
+                    )
+                );
+            }
+            return activeTransport.readSystemFileGrantBase64(resolved.grantToken);
+        };
+
+        /** @type {Readonly<ShellSystemFileDescriptor>} */
+        const systemFile = Object.freeze({
+            displayPath: resolved.displayPath,
+            fileName: resolved.fileName,
+            fileUrl,
+            grantToken: resolved.grantToken,
+            mimeType: resolved.mimeType,
+            readBase64,
+            revoke,
+            sizeBytes: resolved.sizeBytes,
+        });
+
+        const openInNewWindow = Boolean(openOptions?.newWindow);
+        const targetRecord = spawnWindowByType(targetType.typeId, {
+            launchParams: { systemFile },
+            placement: openOptions?.placement ?? "auto",
+            targetWindowId: openOptions?.targetWindowId,
+        });
+        if (!targetRecord) {
+            void revoke();
+            return false;
+        }
+
+        const payload = {
+            newWindow: openInNewWindow,
+            systemFile,
+            windowId: targetRecord.windowId,
+        };
+        try {
+            targetType.onOpenSystemFile(payload);
+        } catch (error) {
+            logShellListenerError(state, "shell:open-system-file", error);
+        }
+        return true;
+    };
+
     return {
         openFileHandlerWindow,
+        openSystemFile,
         openVaultFile,
     };
 }

@@ -918,6 +918,34 @@ interface ShellOpenVaultFileOptions {
     targetWindowId?: string;
 }
 
+/** Routing options accepted by `shell.openSystemFile`. */
+interface ShellOpenSystemFileOptions {
+    mimeType?: string | null;
+    newWindow?: boolean;
+    placement?: string;
+    siblings?: string[] | null;
+    targetWindowId?: string;
+}
+
+/** Host-brokered single-file read-only capability descriptor delivered to supporting file handlers. */
+interface ShellSystemFileDescriptor {
+    displayPath: string;
+    fileName: string;
+    fileUrl: string | null;
+    grantToken: string;
+    mimeType: string;
+    readBase64: () => Promise<SystemFileBinary>;
+    revoke: () => Promise<boolean>;
+    sizeBytes: number;
+}
+
+/** Callback payload delivered to a `file_handler.window_slot` window via `onOpenSystemFile`. */
+interface ShellOpenSystemFilePayload {
+    newWindow: boolean;
+    systemFile: Readonly<ShellSystemFileDescriptor>;
+    windowId: string;
+}
+
 /** Routing options accepted by `shell.openExternalLink`. */
 interface ShellOpenExternalLinkOptions {
     label?: string | null;
@@ -956,6 +984,7 @@ interface TileWindowTypeRegistration {
           }) => void)
         | null;
     onOpenLink?: ((payload: ShellOpenLinkPayload) => void) | null;
+    onOpenSystemFile?: ((payload: ShellOpenSystemFilePayload) => void) | null;
     onOpenVaultFile:
         | ((payload: {
               newWindow: boolean;
@@ -1722,6 +1751,10 @@ interface ShellPluginApi {
         openOptions?: ShellOpenVaultFileOptions
     ) => boolean;
     openSettings: (tabId?: string) => void;
+    openSystemFile?: (
+        absolutePath: string,
+        openOptions?: ShellOpenSystemFileOptions
+    ) => Promise<boolean>;
     openVault: (
         rawPath: string | null,
         openOptions?: { mustExist?: boolean; seedIfEmpty?: boolean; throwOnError?: boolean }
@@ -1779,6 +1812,7 @@ interface ShellPluginApi {
             windowId: string;
         }) => void;
         onOpenLink?: (payload: ShellOpenLinkPayload) => void;
+        onOpenSystemFile?: (payload: ShellOpenSystemFilePayload) => void;
         onOpenVaultFile?: (payload: {
             newWindow: boolean;
             opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null;
@@ -2055,6 +2089,12 @@ interface ShellPluginManagerContext {
         openedFile: OpenedPluginHandledFile,
         openOptions?: ShellOpenVaultFileOptions
     ) => boolean;
+    openSystemFile?: (
+        callerPlugin: PluginDescriptor,
+        absolutePath: string,
+        openOptions?: ShellOpenSystemFileOptions,
+        securityContext?: { hasActiveUserActivation?: boolean }
+    ) => Promise<boolean>;
     openVaultFile: (
         relativePath: string,
         openOptions?: ShellOpenVaultFileOptions

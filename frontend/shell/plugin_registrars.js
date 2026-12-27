@@ -233,6 +233,8 @@ export function createWindowTypeRegistrar(context, plugin, registrarOptions = {}
             mount: spec.mount,
             onOpenEntity: typeof spec.onOpenEntity === "function" ? spec.onOpenEntity : null,
             onOpenLink: typeof spec.onOpenLink === "function" ? spec.onOpenLink : null,
+            onOpenSystemFile:
+                typeof spec.onOpenSystemFile === "function" ? spec.onOpenSystemFile : null,
             onOpenVaultFile:
                 typeof spec.onOpenVaultFile === "function" ? spec.onOpenVaultFile : null,
             order: Number.isFinite(spec.order) ? spec.order : 100,
