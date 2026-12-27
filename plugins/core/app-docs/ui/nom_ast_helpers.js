@@ -7,6 +7,8 @@
  */
 
 export {
+    MAX_ENTITY_ALIASES,
+    MAX_ENTITY_ALIAS_SCALARS,
     cloneNomAst,
     collectUsedBlockIds,
     formatDirectiveLabel,
@@ -20,6 +22,7 @@ export {
     getBlockSubBlocks,
     getDirectField,
     getDirectFieldString,
+    getEntityAliases,
     getEntityTags,
     isValidBlockId,
     isValidDirectiveName,
@@ -30,6 +33,7 @@ export {
     removeDirectField,
     setBlockDirectField,
     setDirectField,
+    setEntityAliases,
     setEntityTags,
 } from "./nom_ast_queries.js";
 export {

@@ -43,6 +43,17 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
                 length 1 64
             }
         }
+        field aliases {
+            name aliases
+            cardinality 0 1
+            description "Optional ordered alternate lookup names for Quick Switcher and interlink autocomplete."
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 1 128
+            }
+        }
     }
 
     entity_rule ent-template 2026-12-06T00:00:00Z {

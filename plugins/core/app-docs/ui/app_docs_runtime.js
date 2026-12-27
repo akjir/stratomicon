@@ -61,6 +61,7 @@ export function createWorkspaceRuntime(context) {
             pendingActiveLinksRefresh: false,
             pendingDefaultOpen: false,
             pendingFullCatalogResync: false,
+            pendingHydrateEntityIds: new Set(),
             quickSwitcherCandidates: [],
             quickSwitcherIndex: 0,
             quickSwitcherOpen: false,

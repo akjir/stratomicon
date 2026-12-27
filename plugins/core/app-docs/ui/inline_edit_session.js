@@ -6,9 +6,18 @@
  * commit transitions, and post-await entity guards for `app-base`.
  */
 
+import { validateNomStringControl } from "./block_ui_helpers.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import { cloneNomFile, nomFilesEqual, parseTagsInput } from "./editor_model.js";
-import { findBlockRule, getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
+import {
+    MAX_ENTITY_ALIASES,
+    MAX_ENTITY_ALIAS_SCALARS,
+    findBlockRule,
+    getEntityAliases,
+    getEntityTags,
+    setEntityAliases,
+    setEntityTags,
+} from "./nom_ast_helpers.js";
 import {
     isValidNomBlockChildren,
     sanitizeIncomingEntityFile,
@@ -101,6 +110,95 @@ export function clearPendingInlineBlur(runtime, paneId) {
     const pane = runtime.getPane(paneId);
     if (pane !== null) {
         clearPaneBlurState(pane);
+    }
+}
+
+/**
+ * Validates and appends a single trimmed alias entered in the inline aliases editor of `paneId`.
+ * Preserves commas and colons verbatim without splitting, enforces Layer 1 string controls and
+ * `STRAT-DOC` alias bounds (`1..=128` Unicode scalars, max `64` aliases), and deduplicates
+ * case-insensitively.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} rawAlias Raw single alias input.
+ * @param {boolean} [fromBlur] Whether triggered by focus loss instead of explicit submit.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @returns {Promise<boolean>}
+ */
+export async function commitInlineAliases(
+    runtime,
+    controllers,
+    rawAlias,
+    fromBlur = false,
+    paneId
+) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || pane.isCommittingInline) {
+        return false;
+    }
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    clearPendingInlineBlur(runtime, pane.paneId);
+    if (pane.activeDetail === null) {
+        return false;
+    }
+    const trimmedAlias = typeof rawAlias === "string" ? rawAlias.trim() : "";
+    if (trimmedAlias.length === 0) {
+        if (fromBlur) {
+            pane.inlineTarget = null;
+            pane.inlineOriginFile = null;
+            pane.inlineAutoSaved = false;
+            controllers.renderer.renderActiveWorkspace(pane.paneId);
+        } else {
+            cancelInlineEdit(runtime, controllers, pane.paneId);
+        }
+        return true;
+    }
+    const validation = validateNomStringControl(trimmedAlias, MAX_ENTITY_ALIAS_SCALARS);
+    if (!validation.ok) {
+        controllers.save.setNotice(
+            `Invalid alias: ${validation.message ?? "Check alias length and characters."}`,
+            "error"
+        );
+        return false;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    pane.isCommittingInline = true;
+    try {
+        if (runtime.state.inFlightSavePromise !== null) {
+            await controllers.save.waitForInFlightSave();
+        }
+        if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+            return false;
+        }
+        const nextFile = cloneNomFile(pane.activeDetail.file);
+        const existingAliases = getEntityAliases(nextFile.entity.fields);
+        const normalizedCandidate = trimmedAlias.toLowerCase();
+        if (existingAliases.some((entry) => entry.toLowerCase() === normalizedCandidate)) {
+            pane.inlineTarget = null;
+            pane.inlineOriginFile = null;
+            pane.inlineAutoSaved = false;
+            controllers.renderer.renderActiveWorkspace(pane.paneId);
+            controllers.save.setNotice("Alias already exists.", "info");
+            return true;
+        }
+        if (existingAliases.length >= MAX_ENTITY_ALIASES) {
+            controllers.save.setNotice(
+                `A document can have at most ${MAX_ENTITY_ALIASES} aliases.`,
+                "error"
+            );
+            return false;
+        }
+        existingAliases.push(trimmedAlias);
+        setEntityAliases(nextFile.entity, existingAliases);
+        return await controllers.save.saveStructuredEntity(
+            nextFile,
+            "Updated entity aliases.",
+            null,
+            pane.paneId
+        );
+    } finally {
+        pane.isCommittingInline = false;
     }
 }
 
@@ -257,6 +355,15 @@ export async function ensureInlineCommitted(runtime, controllers, pane) {
         pane.inlineTarget = null;
         pane.draftTitle = null;
         return true;
+    }
+    if (pane.inlineTarget?.kind === "aliases") {
+        const rawAlias =
+            pane.viewport?.displayPane?.querySelector?.(".inline-alias-input")?.value ?? "";
+        const committed = await commitInlineAliases(runtime, controllers, rawAlias, true, pane.paneId);
+        return (
+            committed &&
+            isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+        );
     }
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
@@ -608,6 +715,15 @@ async function commitPriorInlineTarget(runtime, controllers, pane) {
         pane.draftTitle = null;
         return true;
     }
+    if (pane.inlineTarget?.kind === "aliases") {
+        const rawAlias =
+            pane.viewport?.displayPane?.querySelector?.(".inline-alias-input")?.value ?? "";
+        const committed = await commitInlineAliases(runtime, controllers, rawAlias, true, pane.paneId);
+        return (
+            committed &&
+            isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+        );
+    }
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
             pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
@@ -691,7 +807,7 @@ function needsAsyncCommitForPriorTarget(controllers, pane) {
         pane.draftTitle = null;
         return false;
     }
-    if (pane.inlineTarget.kind === "tags") {
+    if (pane.inlineTarget.kind === "aliases" || pane.inlineTarget.kind === "tags") {
         return true;
     }
     return controllers.save.isStructuredDirty(pane.paneId);

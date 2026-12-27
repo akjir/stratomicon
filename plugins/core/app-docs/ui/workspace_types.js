@@ -63,7 +63,7 @@
  * @typedef {{
  *   blockId?: string | null,
  *   focusHint?: { entryIndex?: number, field?: string } | null,
- *   kind: "block" | "tags" | "title",
+ *   kind: "aliases" | "block" | "tags" | "title",
  * }} AppBaseInlineTarget
  */
 
@@ -256,6 +256,7 @@
  *   onApplyFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => void,
  *   onCancelInline: () => void,
  *   onCommitInline: () => Promise<boolean> | void,
+ *   onCommitInlineAliases?: (rawAlias: string, fromBlur?: boolean) => void,
  *   onCommitInlineTags: (rawTags: string, fromBlur?: boolean) => void,
  *   onCopyDeepLink: (blockId: string) => void,
  *   onCopyText: (text: string, label?: string) => Promise<boolean>,
@@ -271,10 +272,12 @@
  *   onOpenExternalLink?: (kind: LinkTargetKind, target: string, options?: ShellOpenExternalLinkOptions) => Promise<boolean> | boolean,
  *   onQuickDuplicateBlock: (blockIndex: number) => void,
  *   onQuickMoveBlock: (blockIndex: number, delta: number) => void,
+ *   onQuickRemoveAlias?: (aliasToRemove: string) => void,
  *   onQuickRemoveBlock: (blockIndex: number) => void,
  *   onQuickRemoveTag: (tagToRemove: string) => void,
  *   onRerender: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => void,
  *   onStartBlockDrag: (event: PointerEvent, cardElement: HTMLElement, sourceIndex: number) => void,
+ *   onStartInlineAliases?: () => void,
  *   onStartInlineBlock: (blockId: string, focusHint?: { entryIndex?: number, field?: string } | null) => void,
  *   onStartInlineTags: () => void,
  *   onStartInlineTitle: () => void,
@@ -305,6 +308,7 @@
  *   pendingActiveLinksRefresh: boolean,
  *   pendingDefaultOpen: boolean,
  *   pendingFullCatalogResync: boolean,
+ *   pendingHydrateEntityIds?: Set<string>,
  *   quickSwitcherCandidates: Array<any>,
  *   quickSwitcherIndex: number,
  *   quickSwitcherOpen: boolean,
@@ -423,6 +427,7 @@
  * @typedef {{
  *   cancelInlineEdit: (paneId?: string) => void,
  *   clearPendingInlineBlur: (paneId?: string | "all") => void,
+ *   commitInlineAliases: (rawAlias: string, fromBlur?: boolean, paneId?: string) => Promise<boolean>,
  *   commitInlineEdit: (paneId?: string) => Promise<boolean>,
  *   commitInlineTags: (rawTags: string, fromBlur?: boolean, paneId?: string) => Promise<void>,
  *   handleCapturePointerDown: (event: MouseEvent) => void,
@@ -435,6 +440,7 @@
  *   handleMutateFile: (updatedFile: NomFile, paneId?: string) => Promise<boolean>,
  *   handleQuickDuplicateBlock: (blockIndex: number, paneId?: string) => Promise<void>,
  *   handleQuickMoveBlock: (blockIndex: number, delta: number, paneId?: string) => Promise<void>,
+ *   handleQuickRemoveAlias: (aliasToRemove: string, paneId?: string) => Promise<void>,
  *   handleQuickRemoveBlock: (blockIndex: number, paneId?: string) => Promise<void>,
  *   handleQuickRemoveTag: (tagToRemove: string, paneId?: string) => Promise<void>,
  *   startInlineEdit: (nextTarget: AppBaseInlineTarget, paneId?: string) => Promise<void>,
@@ -475,7 +481,7 @@
  *   reloadActiveEntityFromDisk: (reloadOptions?: { force?: boolean, paneId?: string }) => Promise<void>,
  *   reloadActiveVaultFileFromDisk: (reloadOptions?: { force?: boolean, paneId?: string }) => Promise<void>,
  *   restoreSavedWorkspaceState: (saved: { data: unknown, version: number }) => Promise<boolean>,
- *   scheduleReactiveSync?: (syncOptions?: { fullCatalogResync?: boolean, refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }) => void,
+ *   scheduleReactiveSync?: (syncOptions?: { fullCatalogResync?: boolean, hydrateEntityId?: string | null, refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }) => void,
  *   showExternalChangeBanner: (paneId: string, message: string, conflictInfo: AppBaseExternalConflict) => void,
  * }} AppBaseReactiveController
  */
@@ -502,6 +508,7 @@
  *   flushPendingAutoSave: (paneId?: string | "all") => Promise<void>,
  *   formatRawBuffer: (paneId?: string) => boolean,
  *   getActiveEntityTitle: (paneId?: string) => string,
+ *   isAliasesDirty: (paneId?: string) => boolean,
  *   isPaneNomDirty: (paneId?: string) => boolean,
  *   isRawDirty: (paneId?: string) => boolean,
  *   isStructuredDirty: (paneId?: string) => boolean,

@@ -6,6 +6,7 @@
  * dirty drafts after IPC round-trips), active link refresh, and debounced reactive sync for `app-base`.
  */
 
+import { applyEntityDetailCatalogDelta, commitCatalogDeltaUi } from "./catalog_store.js";
 import { renderValidationBanner } from "./display_header_view.js";
 import {
     getPanesForDocument,
@@ -19,6 +20,7 @@ import { formatErrorMessage } from "./workspace_helpers.js";
 
 const EXTERNAL_CHANGE_CONFLICT_MESSAGE =
     "This file changed outside the editor. Unsaved local edits are preserved.";
+const MAX_HYDRATE_ENTITIES_PER_FLUSH = 16;
 const REACTIVE_REFRESH_DEBOUNCE_MS = 50;
 
 /**
@@ -42,6 +44,7 @@ export function clearReactiveRefreshTimer(runtime) {
     state.pendingActiveFileRefresh = false;
     state.pendingActiveLinksRefresh = false;
     state.pendingFullCatalogResync = false;
+    state.pendingHydrateEntityIds?.clear();
 }
 
 /**
@@ -299,7 +302,7 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
  * `syncOptions.fullCatalogResync` is explicitly requested (resync, sequence gap, index rebuild).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ fullCatalogResync?: boolean, refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }} [syncOptions] Coalesced refresh flags.
+ * @param {{ fullCatalogResync?: boolean, hydrateEntityId?: string | null, refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }} [syncOptions] Coalesced refresh flags.
  */
 export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
     if (runtime.disposed) {
@@ -310,13 +313,39 @@ export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
     const requestedEntity = Boolean(syncOptions.refreshActiveEntity);
     const requestedFile = Boolean(syncOptions.refreshActiveFile);
     const requestedLinks = Boolean(syncOptions.refreshActiveLinks);
-    if (!requestedFullResync && !requestedEntity && !requestedFile && !requestedLinks) {
+    const hydrateEntityId =
+        typeof syncOptions.hydrateEntityId === "string" && syncOptions.hydrateEntityId.length > 0
+            ? syncOptions.hydrateEntityId
+            : null;
+    if (
+        !requestedFullResync &&
+        !requestedEntity &&
+        !requestedFile &&
+        !requestedLinks &&
+        hydrateEntityId === null
+    ) {
         return;
     }
     state.pendingFullCatalogResync = state.pendingFullCatalogResync || requestedFullResync;
     state.pendingActiveEntityRefresh = state.pendingActiveEntityRefresh || requestedEntity;
     state.pendingActiveFileRefresh = state.pendingActiveFileRefresh || requestedFile;
     state.pendingActiveLinksRefresh = state.pendingActiveLinksRefresh || requestedLinks;
+    if (state.pendingFullCatalogResync) {
+        state.pendingHydrateEntityIds?.clear();
+    } else if (hydrateEntityId !== null) {
+        if (!(state.pendingHydrateEntityIds instanceof Set)) {
+            state.pendingHydrateEntityIds = new Set();
+        }
+        if (
+            !state.pendingHydrateEntityIds.has(hydrateEntityId) &&
+            state.pendingHydrateEntityIds.size >= MAX_HYDRATE_ENTITIES_PER_FLUSH
+        ) {
+            state.pendingFullCatalogResync = true;
+            state.pendingHydrateEntityIds.clear();
+        } else {
+            state.pendingHydrateEntityIds.add(hydrateEntityId);
+        }
+    }
     if (state.reactiveRefreshTimerId !== null) {
         clearTimeout(state.reactiveRefreshTimerId);
     }
@@ -329,17 +358,23 @@ export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
         const shouldRefreshEntity = state.pendingActiveEntityRefresh;
         const shouldRefreshFile = state.pendingActiveFileRefresh;
         const shouldRefreshLinks = state.pendingActiveLinksRefresh;
+        const hydrateEntityIds =
+            state.pendingHydrateEntityIds instanceof Set && state.pendingHydrateEntityIds.size > 0
+                ? [...state.pendingHydrateEntityIds]
+                : [];
         state.pendingFullCatalogResync = false;
         state.pendingActiveEntityRefresh = false;
         state.pendingActiveFileRefresh = false;
         state.pendingActiveLinksRefresh = false;
+        state.pendingHydrateEntityIds?.clear();
         void executeReactiveRefresh(
             runtime,
             controllers,
             shouldFullCatalogResync,
             shouldRefreshEntity,
             shouldRefreshFile,
-            shouldRefreshLinks
+            shouldRefreshLinks,
+            hydrateEntityIds
         );
     }, REACTIVE_REFRESH_DEBOUNCE_MS);
 }
@@ -466,7 +501,8 @@ async function executeReactiveRefresh(
     shouldFullCatalogResync,
     shouldRefreshEntity,
     shouldRefreshFile,
-    shouldRefreshLinks
+    shouldRefreshLinks,
+    hydrateEntityIds = []
 ) {
     const capturedGeneration = runtime.state.vaultGeneration;
     try {
@@ -487,8 +523,55 @@ async function executeReactiveRefresh(
         if (shouldRefreshFile) {
             await reloadActiveVaultFileFromDisk(runtime, controllers, { force: false });
         }
+        if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+            return;
+        }
+        if (!shouldFullCatalogResync && hydrateEntityIds.length > 0) {
+            await hydrateCatalogEntityDetails(
+                runtime,
+                controllers,
+                hydrateEntityIds,
+                capturedGeneration
+            );
+        }
     } catch {
         // Preserve workspace state when background reactive refresh encounters transient failure.
+    }
+}
+
+/**
+ * Hydrates direct entity metadata fields (such as `aliases` and `tags`) in the local catalog for
+ * a bounded batch of non-UI `CoreEvent` entity IDs via targeted `getEntity` lookups without
+ * issuing full `listEntities` catalog reloads.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<string>} entityIds Bounded list of entity IDs to hydrate.
+ * @param {number} capturedGeneration Vault lifecycle generation captured before awaiting.
+ * @returns {Promise<void>}
+ */
+async function hydrateCatalogEntityDetails(runtime, controllers, entityIds, capturedGeneration) {
+    const { state, transport } = runtime;
+    if (typeof transport?.getEntity !== "function") {
+        return;
+    }
+    for (const entityId of entityIds) {
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
+        }
+        if (!state.entityLookup?.has(entityId)) {
+            continue;
+        }
+        try {
+            const detail = await transport.getEntity(entityId);
+            if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                return;
+            }
+            if (detail?.file?.entity?.id === entityId && state.entityLookup?.has(entityId)) {
+                commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, detail));
+            }
+        } catch {
+            // Preserve catalog state if targeted background hydration fails transiently.
+        }
     }
 }
 
@@ -624,6 +707,7 @@ async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force)
         controllers.save.clearRawValidationTimer(pane.paneId);
         autocomplete.close();
         recordEntityRevision(state, refreshed);
+        commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, refreshed));
         if (doc !== null && doc.status === DOCUMENT_STATES.LOADING) {
             doc.transition({
                 detail: refreshed,

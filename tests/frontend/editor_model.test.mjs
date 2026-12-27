@@ -26,12 +26,15 @@ import {
     validateDraftNomFile,
     validateEntityFilenameTitle,
 } from "../../plugins/core/app-docs/ui/editor_model.js";
+import { parseInline } from "../../plugins/core/app-docs/ui/inline.js";
 import {
     getBlockFieldBool,
     getBlockFieldInt,
     getBlockFieldString,
     getBlockFieldsByName,
+    getEntityAliases,
     isValidBlockId,
+    setEntityAliases,
 } from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
 import { formatBlockTypeLabel } from "../../plugins/core/app-docs/ui/views.js";
 import {
@@ -868,4 +871,209 @@ test("buildCreateStubLinkCandidate resolves vault-root and explicit folder stubs
             `must reject invalid create-stub query ${JSON.stringify(invalidQuery)}`
         );
     }
+});
+
+test("getEntityAliases and setEntityAliases normalize, deduplicate case-insensitively, preserve commas/colons, and omit when empty", () => {
+    const entity = {
+        blocks: [],
+        directive: "document",
+        fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+        id: WELCOME_ENTITY_ID,
+        modified: "2026-12-27T00:00:00Z",
+    };
+
+    assert.deepEqual(getEntityAliases(entity.fields), []);
+
+    setEntityAliases(entity, [
+        "  Rat von Alkara  ",
+        "rat von alkara",
+        "Alkara, Rat von",
+        "English Original: Space Marines",
+        "",
+        "   ",
+    ]);
+    assert.deepEqual(getEntityAliases(entity.fields), [
+        "Rat von Alkara",
+        "Alkara, Rat von",
+        "English Original: Space Marines",
+    ]);
+    const aliasesField = entity.fields.find((field) => field.name === "aliases");
+    assert.ok(aliasesField, "aliases direct field must be written");
+    assert.deepEqual(aliasesField.arguments, [
+        { kind: "quoted", value: "Rat von Alkara" },
+        { kind: "quoted", value: "Alkara, Rat von" },
+        { kind: "quoted", value: "English Original: Space Marines" },
+    ]);
+
+    // Clearing all aliases omits the `aliases` statement while preserving sibling fields.
+    setEntityAliases(entity, []);
+    assert.equal(
+        entity.fields.some((field) => field.name === "aliases"),
+        false,
+        "empty aliases list must remove the direct field completely"
+    );
+    assert.equal(entity.fields.length, 1, "sibling doc_spec field must stay intact");
+});
+
+test("extractLinkTrigger, filterLinkCandidates, and insertLinkSuggestion support aliases, colons in alias queries, and Insertion I1 labels", () => {
+    // Non-entity-ID colon query must remain an entity/alias lookup instead of a block lookup.
+    const colonAliasTrigger = extractLinkTrigger("See [[English Original: Space", 29);
+    assert.deepEqual(colonAliasTrigger, {
+        blockQuery: null,
+        entityQuery: "English Original: Space",
+        isBlockLookup: false,
+        query: "English Original: Space",
+        triggerStart: 4,
+    });
+
+    // Valid 10-char Base62 entity ID + colon remains a block deep-link lookup.
+    const validBlockTrigger = extractLinkTrigger(`See [[${WELCOME_ENTITY_ID}:b1`, 19);
+    assert.deepEqual(validBlockTrigger, {
+        blockQuery: "b1",
+        entityQuery: WELCOME_ENTITY_ID,
+        isBlockLookup: true,
+        query: `${WELCOME_ENTITY_ID}:b1`,
+        triggerStart: 4,
+    });
+
+    const entities = [
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [
+                { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                {
+                    arguments: [
+                        { kind: "quoted", value: "Rat von Alkara" },
+                        { kind: "quoted", value: "Alkara Council" },
+                    ],
+                    name: "aliases",
+                },
+            ],
+            id: "1aLkArA001",
+            modified: "2026-12-27T00:00:00Z",
+            relativePath: "factions/Alkara Verteidigungsrat.nom",
+            titlePlain: "Alkara Verteidigungsrat",
+        },
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [
+                { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                {
+                    arguments: [
+                        { kind: "quoted", value: "Space Marines" },
+                        { kind: "quoted", value: "English Original: Space Marines" },
+                    ],
+                    name: "aliases",
+                },
+            ],
+            id: "2aStArT002",
+            modified: "2026-12-27T00:00:00Z",
+            relativePath: "factions/Adeptus Astartes.nom",
+            titlePlain: "Adeptus Astartes",
+        },
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "3sPcStA003",
+            modified: "2026-12-27T00:00:00Z",
+            relativePath: "notes/Deep Space Marines Tactics.nom",
+            titlePlain: "Deep Space Marines Tactics",
+        },
+        {
+            blockCount: 1,
+            directive: "lore::faction",
+            fields: [
+                {
+                    arguments: [{ kind: "quoted", value: "Imperium Guard" }],
+                    name: "aliases",
+                },
+            ],
+            id: "4eXtFn0004",
+            modified: "2026-12-27T00:00:00Z",
+            relativePath: "factions/Astra Militarum.nom",
+            titlePlain: "Astra Militarum",
+        },
+    ];
+
+    // Exact alias match ("Space Marines") must outrank substring title match ("Deep Space Marines Tactics").
+    const spaceMatches = filterLinkCandidates(
+        entities,
+        [],
+        WELCOME_ENTITY_ID,
+        { blockQuery: null, entityQuery: "Space Marines", isBlockLookup: false },
+        8
+    );
+    assert.equal(spaceMatches.length, 2);
+    assert.equal(spaceMatches[0].entityId, "2aStArT002");
+    assert.equal(spaceMatches[0].label, "Adeptus Astartes");
+    assert.equal(spaceMatches[0].matchedAlias, "Space Marines");
+    assert.ok(
+        spaceMatches[0].subtitle.includes("aka Space Marines"),
+        `autocomplete subtitle must show matched alias: ${spaceMatches[0].subtitle}`
+    );
+    assert.equal(spaceMatches[1].entityId, "3sPcStA003");
+    assert.equal(spaceMatches[1].matchedAlias, null);
+
+    // Colon-containing alias query finds Adeptus Astartes cleanly.
+    const colonMatches = filterLinkCandidates(
+        entities,
+        [],
+        WELCOME_ENTITY_ID,
+        colonAliasTrigger,
+        8
+    );
+    assert.equal(colonMatches.length, 1);
+    assert.equal(colonMatches[0].entityId, "2aStArT002");
+    assert.equal(colonMatches[0].matchedAlias, "English Original: Space Marines");
+
+    // External plugin entity declaring direct `aliases` field is also matched.
+    const extMatches = filterLinkCandidates(
+        entities,
+        [],
+        WELCOME_ENTITY_ID,
+        { blockQuery: null, entityQuery: "Imperium", isBlockLookup: false },
+        8
+    );
+    assert.equal(extMatches.length, 1);
+    assert.equal(extMatches[0].entityId, "4eXtFn0004");
+    assert.equal(extMatches[0].matchedAlias, "Imperium Guard");
+
+    // Insertion I1: default omits label; explicit label emits `[[<id>|<label>]]` and sanitizes delimiters.
+    assert.deepEqual(
+        insertLinkSuggestion("The [[Space Marines", 4, 19, "2aStArT002", null),
+        { cursorOffset: 18, text: "The [[2aStArT002]]" }
+    );
+    assert.deepEqual(
+        insertLinkSuggestion("The [[Space Marines", 4, 19, "2aStArT002", null, "Space Marines"),
+        { cursorOffset: 32, text: "The [[2aStArT002|Space Marines]]" }
+    );
+    const sanitizedInsert = insertLinkSuggestion(
+        "The [[bad",
+        4,
+        9,
+        "2aStArT002",
+        null,
+        "Bad[[Nested]|Label\nLine"
+    );
+    assert.deepEqual(sanitizedInsert, {
+        cursorOffset: 38,
+        text: "The [[2aStArT002|BadNestedLabel Line]]",
+    });
+    const parsedSpans = parseInline(sanitizedInsert.text);
+    assert.deepEqual(
+        parsedSpans.find((span) => span.type === "link"),
+        {
+            blockId: null,
+            label: "BadNestedLabel Line",
+            targetId: "2aStArT002",
+            type: "link",
+        }
+    );
+    assert.deepEqual(
+        insertLinkSuggestion("The [[bad", 4, 9, "2aStArT002", null, "[|]\n"),
+        { cursorOffset: 18, text: "The [[2aStArT002]]" }
+    );
 });

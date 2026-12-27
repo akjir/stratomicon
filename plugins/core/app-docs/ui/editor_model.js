@@ -12,6 +12,8 @@ import {
     findBlockRule,
     getBlockFieldBool,
     getBlockFieldInt,
+    getEntityAliases,
+    isValidEntityId,
     nomAstEqual,
     scaffoldBlockFromRule,
 } from "./nom_ast_helpers.js";
@@ -275,7 +277,7 @@ export function extractLinkTrigger(text, rawCursorOffset) {
     }
 
     const colonIndex = fragment.indexOf(":");
-    if (colonIndex !== -1) {
+    if (colonIndex !== -1 && isValidEntityId(fragment.slice(0, colonIndex))) {
         return {
             blockQuery: fragment.slice(colonIndex + 1),
             entityQuery: fragment.slice(0, colonIndex),
@@ -303,7 +305,7 @@ export function extractLinkTrigger(text, rawCursorOffset) {
  * @param {number} [rawLimit] Maximum suggestions to return.
  * @param {Array<NomBlock> | null} [remoteBlocks] Optional blocks loaded for another entity.
  * @param {string | null} [remoteEntityLabel] Optional display label for the remote target entity.
- * @returns {Array<{ blockId: string | null, entityId: string, label: string, subtitle: string }>}
+ * @returns {Array<{ blockId: string | null, entityId: string, label: string, matchedAlias: string | null, subtitle: string }>}
  */
 export function filterLinkCandidates(
     entities,
@@ -345,12 +347,14 @@ export function filterLinkCandidates(
 }
 
 /**
- * Replaces an active `[[...` trigger span with a canonical `[[<entityId>]]` or `[[<entityId>:<blockId>]]` token.
+ * Replaces an active `[[...` trigger span with a canonical `[[<entityId>]]`,
+ * `[[<entityId>:<blockId>]]`, or labeled `[[<address>|<label>]]` token.
  * @param {string} text Field text content.
  * @param {number} rawTriggerStart Start index of `[[`.
  * @param {number} rawCursorOffset Caret offset at insertion time.
  * @param {string} targetEntityId Selected 10-char Base62 entity ID.
  * @param {string | null} targetBlockId Optional selected block ID or path.
+ * @param {string | null} [rawLabel] Optional explicit display label (sanitized for `NOM-ADDR-001` framing).
  * @returns {{ cursorOffset: number, text: string }}
  */
 export function insertLinkSuggestion(
@@ -358,15 +362,16 @@ export function insertLinkSuggestion(
     rawTriggerStart,
     rawCursorOffset,
     targetEntityId,
-    targetBlockId
+    targetBlockId,
+    rawLabel = null
 ) {
     const source = typeof text === "string" ? text : "";
     const triggerStart = clampOffset(rawTriggerStart, source.length);
     const cursorOffset = Math.max(triggerStart, clampOffset(rawCursorOffset, source.length));
     const trailingOffset = source.startsWith("]]", cursorOffset) ? cursorOffset + 2 : cursorOffset;
-    const token = targetBlockId
-        ? `[[${targetEntityId}:${targetBlockId}]]`
-        : `[[${targetEntityId}]]`;
+    const address = targetBlockId ? `${targetEntityId}:${targetBlockId}` : targetEntityId;
+    const safeLabel = sanitizeInterlinkLabel(rawLabel);
+    const token = safeLabel.length > 0 ? `[[${address}|${safeLabel}]]` : `[[${address}]]`;
     const nextText = `${source.slice(0, triggerStart)}${token}${source.slice(trailingOffset)}`;
     return {
         cursorOffset: triggerStart + token.length,
@@ -634,7 +639,7 @@ function pathsMatchCaseInsensitive(rawPath, targetPath, targetLower) {
  * @param {string} rawBlockQuery Query typed after `:`.
  * @param {number} limit Maximum candidates.
  * @param {string} [entityLabel] Human-readable subtitle suffix identifying the entity.
- * @returns {Array<{ blockId: string, entityId: string, label: string, subtitle: string }>}
+ * @returns {Array<{ blockId: string, entityId: string, label: string, matchedAlias: null, subtitle: string }>}
  */
 function rankBlockCandidates(
     blocks,
@@ -647,7 +652,7 @@ function rankBlockCandidates(
         return [];
     }
     const needle = rawBlockQuery.trim().toLowerCase();
-    /** @type {Array<{ candidate: { blockId: string, entityId: string, label: string, subtitle: string }, compareKey: string, score: number }>} */
+    /** @type {Array<{ candidate: { blockId: string, entityId: string, label: string, matchedAlias: null, subtitle: string }, compareKey: string, score: number }>} */
     const topEntries = [];
 
     for (const block of blocks ?? []) {
@@ -675,6 +680,7 @@ function rankBlockCandidates(
                     blockId,
                     entityId: targetEntityId,
                     label: `:${blockId}`,
+                    matchedAlias: null,
                     subtitle: `${blockDirective} block in ${entityLabel}`,
                 },
                 compareKey: blockId,
@@ -688,30 +694,34 @@ function rankBlockCandidates(
 }
 
 /**
- * Filters and ranks vault entities for `[[...` interlink autocomplete.
+ * Filters and ranks vault entities for `[[...` interlink autocomplete across IDs, titles, aliases, and paths.
  * @param {Array<EntitySummary>} entities Vault entity summaries.
  * @param {string} rawQuery Query typed after `[[`.
  * @param {number} limit Maximum candidates.
- * @returns {Array<{ blockId: null, entityId: string, label: string, subtitle: string }>}
+ * @returns {Array<{ blockId: null, entityId: string, label: string, matchedAlias: string | null, subtitle: string }>}
  */
 function rankEntityCandidates(entities, rawQuery, limit) {
     if (limit <= 0) {
         return [];
     }
     const needle = rawQuery.trim().toLowerCase();
-    /** @type {Array<{ candidate: { blockId: null, entityId: string, label: string, subtitle: string }, compareKey: string, score: number }>} */
+    /** @type {Array<{ candidate: { blockId: null, entityId: string, label: string, matchedAlias: string | null, subtitle: string }, compareKey: string, score: number }>} */
     const topEntries = [];
 
     for (const summary of entities ?? []) {
         const id = String(summary.id ?? "");
         const title = String(summary.titlePlain || id);
         const relativePath = String(summary.relativePath ?? "");
-        const score = computeMatchScore(
-            needle,
-            id.toLowerCase(),
-            title.toLowerCase(),
-            relativePath.toLowerCase()
-        );
+        const { matchedAlias, score } =
+            needle.length === 0
+                ? { matchedAlias: null, score: 0 }
+                : scoreEntityLinkCandidate(
+                      needle,
+                      id.toLowerCase(),
+                      title.toLowerCase(),
+                      getEntityAliases(summary.fields),
+                      relativePath.toLowerCase()
+                  );
         if (score === -1) {
             continue;
         }
@@ -726,6 +736,7 @@ function rankEntityCandidates(entities, rawQuery, limit) {
         ) {
             continue;
         }
+        const baseMeta = `${id} · ${relativePath}`;
         insertTopRankedCandidate(
             topEntries,
             {
@@ -733,7 +744,8 @@ function rankEntityCandidates(entities, rawQuery, limit) {
                     blockId: null,
                     entityId: id,
                     label: title,
-                    subtitle: `${id} · ${relativePath}`,
+                    matchedAlias,
+                    subtitle: matchedAlias !== null ? `aka ${matchedAlias} · ${baseMeta}` : baseMeta,
                 },
                 compareKey: title,
                 score,
@@ -743,4 +755,97 @@ function rankEntityCandidates(entities, rawQuery, limit) {
     }
 
     return topEntries.map((entry) => entry.candidate);
+}
+
+/**
+ * Sanitizes an optional explicit interlink label so `[`, `]`, `|`, and line/control breaks never
+ * corrupt `[[<node_address>|<label>]]` framing (`NOM-ADDR-001`).
+ * @param {string | null | undefined} rawLabel Candidate explicit display label.
+ * @returns {string}
+ */
+function sanitizeInterlinkLabel(rawLabel) {
+    if (typeof rawLabel !== "string" || rawLabel.length === 0) {
+        return "";
+    }
+    let output = "";
+    let previousSpace = false;
+    for (let index = 0; index < rawLabel.length; index += 1) {
+        const character = rawLabel[index];
+        const code = rawLabel.charCodeAt(index);
+        if (character === "[" || character === "]" || character === "|") {
+            continue;
+        }
+        if (character === "\n" || character === "\r" || character === "\t") {
+            if (!previousSpace && output.length > 0) {
+                output += " ";
+                previousSpace = true;
+            }
+            continue;
+        }
+        if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+            continue;
+        }
+        output += character;
+        previousSpace = character === " ";
+    }
+    return output.trim();
+}
+
+/**
+ * Computes an entity autocomplete rank score (`0` = exact ID/title, `1` = exact alias,
+ * `2` = prefix ID/title, `3` = prefix alias, `4` = substring ID/title, `5` = substring alias,
+ * `6` = substring path, `-1` = no match) and the best matched alias when an alias drove the match.
+ * @param {string} needle Lowercased search query.
+ * @param {string} idLower Lowercased entity ID.
+ * @param {string} titleLower Lowercased filename-stem title.
+ * @param {Array<string>} aliases Ordered entity aliases.
+ * @param {string} pathLower Lowercased relative vault path.
+ * @returns {{ matchedAlias: string | null, score: number }}
+ */
+function scoreEntityLinkCandidate(needle, idLower, titleLower, aliases, pathLower) {
+    if (needle.length === 0) {
+        return { matchedAlias: null, score: 0 };
+    }
+    if (idLower === needle || titleLower === needle) {
+        return { matchedAlias: null, score: 0 };
+    }
+    let primaryScore = -1;
+    if (idLower.startsWith(needle) || titleLower.startsWith(needle)) {
+        primaryScore = 2;
+    } else if (idLower.includes(needle) || titleLower.includes(needle)) {
+        primaryScore = 4;
+    }
+
+    let bestAliasScore = -1;
+    /** @type {string | null} */
+    let bestAlias = null;
+    for (const alias of aliases) {
+        const aliasLower = alias.toLowerCase();
+        let aliasScore = -1;
+        if (aliasLower === needle) {
+            aliasScore = 1;
+        } else if (aliasLower.startsWith(needle)) {
+            aliasScore = 3;
+        } else if (aliasLower.includes(needle)) {
+            aliasScore = 5;
+        }
+        if (aliasScore !== -1 && (bestAliasScore === -1 || aliasScore < bestAliasScore)) {
+            bestAliasScore = aliasScore;
+            bestAlias = alias;
+        }
+    }
+
+    const pathScore = pathLower.includes(needle) ? 6 : -1;
+    let bestScore = primaryScore;
+    if (bestAliasScore !== -1 && (bestScore === -1 || bestAliasScore < bestScore)) {
+        bestScore = bestAliasScore;
+    }
+    if (pathScore !== -1 && (bestScore === -1 || pathScore < bestScore)) {
+        bestScore = pathScore;
+    }
+    const matchedAlias =
+        bestAlias !== null && (primaryScore === -1 || bestAliasScore < primaryScore)
+            ? bestAlias
+            : null;
+    return { matchedAlias, score: bestScore };
 }

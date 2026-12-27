@@ -63,6 +63,17 @@ export function renderQuickSwitcherList(container, candidates, selectedIndex, on
         }
         button.appendChild(topRow);
 
+        if (
+            !isVaultFile &&
+            typeof candidate.matchedAlias === "string" &&
+            candidate.matchedAlias.length > 0
+        ) {
+            const aliasSpan = documentObject.createElement("span");
+            aliasSpan.className = "quick-switcher-alias";
+            aliasSpan.textContent = `aka ${candidate.matchedAlias}`;
+            button.appendChild(aliasSpan);
+        }
+
         const pathSpan = documentObject.createElement("span");
         pathSpan.className = "quick-switcher-path";
         pathSpan.textContent = candidate.relativePath ?? "";

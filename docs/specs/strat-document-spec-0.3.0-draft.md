@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directives:** `document`, `template`
 
-This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to expand the mandatory `namespace core` `STRAT-DOC` building block set to eight `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`) while keeping optional domain blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and future optional blocks (such as `table`) owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
+This working draft updates **Stratomicon Document (`STRAT-DOC 0.2.0`)** to expand the mandatory `namespace core` `STRAT-DOC` building block set to eight `app-docs` core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`, `list`, `divider`), add an optional direct `aliases` lookup field on `document` entities, and keep optional domain blocks such as images (`app-images::image`, delivered by optional Core plugin `app-images`) and future optional blocks (such as `table`) owned by optional Core or External plugins under strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>` directive).
 
 `STRAT-DOC` continues to be delivered declaratively via `plugins/core/app-docs/rulesets/document.nom` and vanilla Web Component UI handlers (`entity_handler` and `block_handler`). `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type.
 
@@ -31,6 +31,8 @@ All normative rules from [STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) (`STRAT
    - **External Links (`url` and `local_path`):** Single-pass `O(N)` inline parsing recognizes validated `url` links (`[label](http(s)://...)` and bare `http(s)://...`, `<= 2048` UTF-8 bytes, no `@` userinfo, controls, backslashes, or `BiDi`) and validated `local_path` links (`[label](file:///...)`, bare `file:///...`, and explicit `[label](/abs/path)`, `[label](~/path)`, `[label](C:/path)` / `[label](C:\path)`, rejecting `..` traversal, UNC prefixes `//`/`\\`, non-local `file://host/...`, controls, and `BiDi`, and never autolinking bare `/foo/bar` prose). Activation routes through the Shell's authoritative `shell.openExternalLink(kind, target, options)` and local per-device `link-handling` overrides (`STRAT-CONFIG 0.10.0-draft`, `STRAT-PLUGIN 0.5.0-draft`), with OS local-path handling strictly reveal-only in the OS file manager (never executing files).
    - **Explicit Interlink Labels:** When a canonical interlink supplies an explicit label (`[[<entity_id>:<block_id>|<label>]]`), visual renderers MUST display `<label>` verbatim without appending ` :<block_id>` (preserving ` :<block_id>` only for unlabeled block links and retaining `<entity_id>:<block_id>` on element tooltips).
    - **Property Key Validation (`NOM-LEX-003`):** Visual `properties` block editors validate field keys against full `NOM-LEX-003` directive syntax (`[a-zA-Z_][a-zA-Z0-9_-]*`, optional single `::`, `1..=64` ASCII bytes), matching `stratomicon-library::is_valid_directive_name`.
+6. **Document Entity Aliases (`STRAT-DOC-003`):**
+   - Extends `document` (`ent-document`, documents only; `template` omits `aliases`) with optional direct entity field `aliases` (`cardinality 0 1`, `arg rest` of `1..=64` `QuotedString` values, each `1..=128` Unicode scalars; omitted completely when empty per `NOM-GRAM-001`). See Section 3.
 
 ## 2. Additional Mandatory Core Building Blocks (`STRAT-DOC-005`)
 
@@ -58,22 +60,41 @@ Horizontal visual section divider (`sub_blocks closed`, `unknown_fields preserve
 - Declares zero required or named fields. Canonical serialization (`NOM-SER-002`) emits an empty Top-Level Block with zero body statements (`divider <block_id> <modified_utc> {` followed on the next line by a matching indented `}`).
 - Authoring UIs MUST render a semantic horizontal rule (`<hr>`) in resting Display and Edit modes using identical borderless vertical/horizontal metrics (zero layout shift), MUST preserve unrecognized extra fields losslessly (`NOM-EXT-001`), and SHOULD persist newly added zero-field closed blocks immediately without opening an empty inline text editor while still allowing click/keyboard selection in Edit mode to access block actions (`Up`, `Down`, `Duplicate`, `Remove`, `:blockId` copy link).
 
-## 3. Backward Compatibility and Migration Notes (`0.2.0` to `0.3.0`)
+## 3. Document Entity `aliases` Field (`STRAT-DOC-003`)
+
+Direct Entity field (`depth == 1`, preceding Top-Level Blocks) declared on `ent-document` in `plugins/core/app-docs/rulesets/document.nom` (not declared on `ent-template` and never copied during `STRAT-DOC-008` template instantiation):
+
+| Field Name | Cardinality | Argument Form | Normative Rule |
+| :--- | :--- | :--- | :--- |
+| `aliases` | `0..=1` (Optional) | `1..=64` `QuotedString`s (`arg rest`) | Each alias MUST contain `1..=128` Unicode scalars (bounded to `<= 512` UTF-8 bytes, staying below `MAX_INDEXED_VALUE_BYTES = 1_024` without truncation). Omit the `aliases` statement completely when the document has zero aliases (`NOM-GRAM-001`). |
+
+**Normative Authoring, Indexing, and Lookup Rules:**
+
+1. **Filename-Stem Title Invariant Preserved:** `aliases` provides secondary lookup names (for example `"Rat von Alkara"` for `Alkara Verteidigungsrat.nom`, or `"Space Marines"` for `Adeptus Astartes.nom`) and MUST NOT replace the `.nom` filename stem as the document's canonical display title.
+2. **Authoring Normalization and Preservation:** Authoring UIs MUST trim leading and trailing whitespace on entered aliases, MUST NOT split aliases on commas or colons (allowing entries such as `"Alkara, Rat von"` or `"English Original: Space Marines"` verbatim), MUST reject empty values, values exceeding `128` Unicode scalars, Layer-1-invalid control/BiDi characters (`NOM-LEX-001`), or lists exceeding `64` aliases, SHOULD deduplicate case-insensitively while preserving first-entered casing, and MUST preserve all other direct fields, unknown fields, and blocks losslessly (`NOM-EXT-001`). Updating `aliases` via `CoreApi::set_entity_field` / `remove_entity_field` advances only `Entity.modified` without modifying unchanged block timestamps (`NOM-SYNC-003`).
+3. **Universal Indexing and External-Entity Parity:** Because `aliases` is a standard direct Entity field, `stratomicon-core` indexes every argument token rule-blindly into `entity_fields`, attaches it to `EntitySummary.fields`, exposes it to `VaultQuery`, and includes it in `entity_search_fts` with full `SQLite` rebuild parity (`STRAT-DOC-010`) and zero core hardcoding. Any external plugin entity that declares a direct `aliases` field with `QuotedString` arguments receives the same Quick Switcher and interlink autocomplete lookup behavior in `app-docs`.
+4. **Quick Switcher and `[[` Autocomplete Lookup (`STRAT-DOC-007`):**
+   - Quick Switcher and `[[` interlink autocomplete MUST match queries case-insensitively against `aliases` alongside filename-stem titles, IDs, and paths, ranking exact and prefix alias matches directly below exact and prefix title matches and surfacing the matched alias label in the result row (`aka <alias>`).
+   - `[[` trigger detection MUST treat `:` as a block deep-link separator (`[[<entity_id>:<block_query>`) only when the prefix before `:` is a valid 10-character Base62 `<entity_id>` (`NOM-ID-001`), so alias queries containing colons remain entity lookups.
+   - Selecting an alias-matched candidate in `[[` autocomplete MUST insert the canonical unlabeled interlink `[[<entity_id>]]` by default (`Enter` or `Tab`) so rendered labels track live filename renames, and SHOULD support `Shift+Enter` or `Shift+Click` to insert a labeled interlink `[[<entity_id>|<matched_alias>]]` (sanitizing `[`, `]`, `|`, line breaks, and control characters so `NOM-ADDR-001` framing stays valid, and falling back to canonical `[[<entity_id>]]` if sanitization leaves an empty label).
+
+## 4. Backward Compatibility and Migration Notes (`0.2.0` to `0.3.0`)
 
 - `doc_spec 0.1.0` and `template_spec 0.1.0` entity headers remain unchanged.
-- `list` and `divider` are strictly additive mandatory Core blocks under `namespace core`; all existing `STRAT-DOC 0.1.0` and `0.2.0` documents remain 100% conformant with zero migration required.
+- `list`, `divider`, and optional `document.aliases` are strictly additive under `namespace core`; all existing `STRAT-DOC 0.1.0` and `0.2.0` documents remain 100% conformant with zero migration required.
 - Existing `.nom` files authored under `STRAT-DOC 0.2.0` containing unprefixed `image <block_id> <utc> { ... }` blocks remain 100% Layer-1-valid and preserved losslessly across reads, saves, indexing, and sync (`NOM-EXT-001`). They render as unrecognized read-only blocks in visual Display mode until updated to `app-images::image` in Raw `.nom` mode.
 - New image blocks inserted by `app-docs` (when `app-images` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-images::image` blocks.
 - Forward-link stub creation uses standard `doc_spec 0.1.0` `document` entities and canonical `NOM-ADDR-001` interlinks, requiring zero `.nom` format or `SQLite` index migration.
 - Inline syntax remains 100% stored inside existing `NOM Base 1.0.0` quoted string fields with zero file format migration; vaults with existing `**[[...]]**` links gain indexed backlinks automatically on save or SQLite index rebuild.
 
-## Appendix A: Canonical `list` and `divider` Examples *(Informative)*
+## Appendix A: Canonical `aliases`, `list`, and `divider` Examples *(Informative)*
 
 ```text
 NOM 1.0.0
 
 document 4wElC0mE1a 2026-12-27T12:00:00Z {
     doc_spec 0.1.0
+    aliases "Rat von Alkara" "Space Marines"
 
     list b7lSt1 2026-12-27T12:00:00Z {
         style unordered

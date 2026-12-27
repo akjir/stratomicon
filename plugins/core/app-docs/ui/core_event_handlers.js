@@ -349,6 +349,13 @@ function handleCoreEntityCreated(runtime, controllers, envelope) {
         return;
     }
     commitCatalogDeltaUi(runtime, controllers, delta);
+    const createdEntityId =
+        typeof envelope?.event?.entityId === "string" && envelope.event.entityId.length > 0
+            ? envelope.event.entityId
+            : null;
+    if (delta.changed && envelope?.source !== "ui" && createdEntityId !== null) {
+        scheduleReactiveSync(runtime, controllers, { hydrateEntityId: createdEntityId });
+    }
 }
 
 /**
@@ -532,8 +539,16 @@ function handleCoreEntityUpdated(runtime, controllers, envelope) {
         (envelope?.source === "ui" && isActive) ||
         matchesLoadedRevision ||
         (eventRevision !== null && previousKnownRevision === eventRevision && isActive);
+    const shouldReloadActive = isActive && !isOwnUiSave;
+    const shouldHydrateCatalogFields =
+        delta.changed &&
+        envelope?.source !== "ui" &&
+        typeof entityId === "string" &&
+        entityId.length > 0 &&
+        !shouldReloadActive;
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveEntity: isActive && !isOwnUiSave,
+        hydrateEntityId: shouldHydrateCatalogFields ? entityId : null,
+        refreshActiveEntity: shouldReloadActive,
     });
 }
 

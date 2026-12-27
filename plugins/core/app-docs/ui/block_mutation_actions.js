@@ -22,7 +22,9 @@ import {
 import {
     findBlockRule,
     formatDirectiveLabel,
+    getEntityAliases,
     getEntityTags,
+    setEntityAliases,
     setEntityTags,
 } from "./nom_ast_helpers.js";
 import {
@@ -329,6 +331,41 @@ export async function handleQuickMoveBlock(runtime, controllers, blockIndex, del
         pane.inlineTarget = { blockId: movedBlockId, focusHint: null, kind: "block" };
         controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
     }
+}
+
+/**
+ * Removes one alias from `paneId`'s active document entity and persists the change.
+ * When the last alias is removed, omits the `aliases` field completely (`removeEntityField`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} aliasToRemove Exact alias string to remove.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @returns {Promise<void>}
+ */
+export async function handleQuickRemoveAlias(runtime, controllers, aliasToRemove, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    const remainingAliases = getEntityAliases(nextFile.entity.fields).filter(
+        (alias) => alias !== aliasToRemove
+    );
+    setEntityAliases(nextFile.entity, remainingAliases);
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        `Removed alias "${aliasToRemove}".`,
+        null,
+        pane.paneId
+    );
 }
 
 /**

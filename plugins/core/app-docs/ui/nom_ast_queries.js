@@ -11,6 +11,9 @@ const DIRECTIVE_SEGMENT_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
 const MAX_ADDRESS_BLOCK_DEPTH = 7;
 const MAX_DIRECTIVE_LENGTH = 64;
 
+export const MAX_ENTITY_ALIAS_SCALARS = 128;
+export const MAX_ENTITY_ALIASES = 64;
+
 /**
  * Produces a deep mutable clone of any JSON-serializable `.nom` AST node or array.
  * @template T
@@ -234,6 +237,25 @@ export function getDirectFieldString(fields, fieldName, fallback = "") {
 }
 
 /**
+ * Extracts ordered string aliases from a direct `aliases` field on an entity or summary.
+ * @param {Array<NomField> | null | undefined} fields Direct entity or summary field list.
+ * @returns {Array<string>}
+ */
+export function getEntityAliases(fields) {
+    const field = getDirectField(fields, "aliases");
+    if (!field || !Array.isArray(field.arguments)) {
+        return [];
+    }
+    const aliases = [];
+    for (const token of field.arguments) {
+        if (typeof token?.value === "string" && token.value.length > 0) {
+            aliases.push(token.value);
+        }
+    }
+    return aliases;
+}
+
+/**
  * Extracts ordered string tags from a direct `tags` field on an entity or summary.
  * @param {Array<NomField> | null | undefined} fields Direct entity or summary field list.
  * @returns {Array<string>}
@@ -448,6 +470,45 @@ export function setDirectField(fields, fieldName, argumentTokens) {
         }
     }
     fields.push({ arguments: argumentTokens, name: fieldName });
+}
+
+/**
+ * Updates or removes the direct `aliases` field on `entity` while preserving all other fields.
+ * Trims entries, deduplicates case-insensitively (preserving first-seen casing), caps at
+ * `MAX_ENTITY_ALIASES`, and removes the `aliases` field when empty (`NOM-GRAM-001`).
+ * @param {NomEntity} entity Mutable root entity node.
+ * @param {Array<string>} aliases Ordered alternate lookup names.
+ */
+export function setEntityAliases(entity, aliases) {
+    if (!Array.isArray(entity.fields)) {
+        entity.fields = [];
+    }
+    const cleaned = [];
+    const seenLower = new Set();
+    for (const rawAlias of aliases ?? []) {
+        if (cleaned.length >= MAX_ENTITY_ALIASES) {
+            break;
+        }
+        const trimmed = String(rawAlias ?? "").trim();
+        if (trimmed.length === 0) {
+            continue;
+        }
+        const folded = trimmed.toLowerCase();
+        if (seenLower.has(folded)) {
+            continue;
+        }
+        seenLower.add(folded);
+        cleaned.push(trimmed);
+    }
+    if (cleaned.length === 0) {
+        removeDirectField(entity.fields, "aliases");
+        return;
+    }
+    setDirectField(
+        entity.fields,
+        "aliases",
+        cleaned.map((alias) => ({ kind: "quoted", value: alias }))
+    );
 }
 
 /**

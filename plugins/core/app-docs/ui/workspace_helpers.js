@@ -6,7 +6,7 @@
  * core `app-base` UI controllers.
  */
 
-import { formatDirectiveLabel } from "./nom_ast_helpers.js";
+import { formatDirectiveLabel, getEntityAliases } from "./nom_ast_helpers.js";
 
 const BIDI_CONTROL_CHARACTERS = new Set([
     "\u061C",
@@ -246,7 +246,7 @@ export function extractVaultFileName(rawPath) {
 }
 
 /**
- * Filters and ranks vault entities for the Quick Switcher modal.
+ * Filters and ranks vault entities for the Quick Switcher modal (matching titles, aliases, IDs, paths, and directives).
  * @param {Array<EntitySummary>} entities All indexed entity summaries.
  * @param {string} rawQuery Search string typed by the user.
  * @param {number} limit Maximum results returned.
@@ -257,10 +257,22 @@ export function filterQuickSwitcherEntities(entities, rawQuery, limit) {
     const matches = [];
     for (const summary of entities ?? []) {
         const title = String(summary.titlePlain || summary.id).toLowerCase();
+        if (needle.length === 0) {
+            matches.push({ score: 0, summary, title });
+            continue;
+        }
+        const aliases = getEntityAliases(summary.fields);
         const identifier = String(summary.id ?? "").toLowerCase();
         const directive = String(summary.directive ?? "").toLowerCase();
         const relativePath = String(summary.relativePath ?? "").toLowerCase();
-        const score = scoreQuickSwitcherFields(needle, [title, identifier, relativePath, directive]);
+        const { score } = scoreQuickSwitcherEntity(
+            needle,
+            title,
+            aliases,
+            identifier,
+            relativePath,
+            directive
+        );
         if (score >= 0) {
             matches.push({ score, summary, title });
         }
@@ -271,29 +283,34 @@ export function filterQuickSwitcherEntities(entities, rawQuery, limit) {
 
 /**
  * Filters and ranks all vault files (`.nom` entities, invalid `.nom`, and non-`.nom` files)
- * for the Quick Switcher dialog using prefix, substring, and fuzzy subsequence ranking.
+ * for the Quick Switcher dialog using prefix, substring, alias, and fuzzy subsequence ranking.
  * @param {Array<EntitySummary>} entities Indexed entity summaries.
  * @param {Array<VaultFileEntry>} vaultFiles All discovered vault file entries.
  * @param {string} rawQuery Search string typed by the user.
  * @param {number} limit Maximum candidates returned.
- * @returns {Array<{ badgeText: string | null, directive: string | null, displayName: string, entityId: string | null, isInvalidNom: boolean, kind: "entity" | "vault_file", relativePath: string }>}
+ * @returns {Array<{ badgeText: string | null, directive: string | null, displayName: string, entityId: string | null, isInvalidNom: boolean, kind: "entity" | "vault_file", matchedAlias: string | null, relativePath: string }>}
  */
 export function filterQuickSwitcherItems(entities, vaultFiles, rawQuery, limit) {
     const needle = String(rawQuery ?? "").trim().toLowerCase();
     const indexedPaths = new Set();
-    /** @type {Array<{ item: { badgeText: string | null, directive: string | null, displayName: string, entityId: string | null, isInvalidNom: boolean, kind: "entity" | "vault_file", relativePath: string }, score: number, sortKey: string }>} */
+    /** @type {Array<{ item: { badgeText: string | null, directive: string | null, displayName: string, entityId: string | null, isInvalidNom: boolean, kind: "entity" | "vault_file", matchedAlias: string | null, relativePath: string }, score: number, sortKey: string }>} */
     const scored = [];
 
     for (const summary of entities ?? []) {
         const normalizedPath = normalizeVaultRelativePath(summary.relativePath);
         indexedPaths.add(normalizedPath.toLowerCase());
         const displayName = summary.titlePlain || summary.id;
-        const score = scoreQuickSwitcherFields(needle, [
-            displayName.toLowerCase(),
-            String(summary.id ?? "").toLowerCase(),
-            normalizedPath.toLowerCase(),
-            String(summary.directive ?? "").toLowerCase(),
-        ]);
+        const { matchedAlias, score } =
+            needle.length === 0
+                ? { matchedAlias: null, score: 0 }
+                : scoreQuickSwitcherEntity(
+                      needle,
+                      displayName.toLowerCase(),
+                      getEntityAliases(summary.fields),
+                      String(summary.id ?? "").toLowerCase(),
+                      normalizedPath.toLowerCase(),
+                      String(summary.directive ?? "").toLowerCase()
+                  );
         if (score >= 0) {
             scored.push({
                 item: {
@@ -303,6 +320,7 @@ export function filterQuickSwitcherItems(entities, vaultFiles, rawQuery, limit) 
                     entityId: summary.id,
                     isInvalidNom: false,
                     kind: "entity",
+                    matchedAlias,
                     relativePath: normalizedPath,
                 },
                 score,
@@ -338,6 +356,7 @@ export function filterQuickSwitcherItems(entities, vaultFiles, rawQuery, limit) 
                     entityId: null,
                     isInvalidNom,
                     kind: "vault_file",
+                    matchedAlias: null,
                     relativePath: normalizedPath,
                 },
                 score: score + 1,
@@ -356,6 +375,59 @@ export function filterQuickSwitcherItems(entities, vaultFiles, rawQuery, limit) 
 }
 
 /**
+ * Scores one indexed entity across title (slot 0), aliases (slot 1), ID (slot 2), path (slot 3),
+ * and directive (slot 4), returning the best score and winning alias when an alias drove the match.
+ * @param {string} needle Lowercased trimmed query string.
+ * @param {string} titleLower Lowercased filename-stem title.
+ * @param {Array<string>} aliases Ordered entity alias strings.
+ * @param {string} idLower Lowercased entity ID.
+ * @param {string} pathLower Lowercased relative vault path.
+ * @param {string} directiveLower Lowercased entity directive.
+ * @returns {{ matchedAlias: string | null, score: number }}
+ */
+function scoreQuickSwitcherEntity(needle, titleLower, aliases, idLower, pathLower, directiveLower) {
+    if (needle.length === 0) {
+        return { matchedAlias: null, score: 0 };
+    }
+    const titleScore = scoreSingleQuickSwitcherField(needle, titleLower, 0);
+    if (titleScore === 0) {
+        return { matchedAlias: null, score: 0 };
+    }
+    let bestAliasScore = -1;
+    /** @type {string | null} */
+    let bestAlias = null;
+    for (const alias of aliases) {
+        const aliasScore = scoreSingleQuickSwitcherField(needle, alias.toLowerCase(), 1);
+        if (aliasScore !== -1 && (bestAliasScore === -1 || aliasScore < bestAliasScore)) {
+            bestAliasScore = aliasScore;
+            bestAlias = alias;
+        }
+    }
+    const idScore = scoreSingleQuickSwitcherField(needle, idLower, 2);
+    const pathScore = scoreSingleQuickSwitcherField(needle, pathLower, 3);
+    const directiveScore = scoreSingleQuickSwitcherField(needle, directiveLower, 4);
+
+    let bestScore = titleScore;
+    if (bestAliasScore !== -1 && (bestScore === -1 || bestAliasScore < bestScore)) {
+        bestScore = bestAliasScore;
+    }
+    if (idScore !== -1 && (bestScore === -1 || idScore < bestScore)) {
+        bestScore = idScore;
+    }
+    if (pathScore !== -1 && (bestScore === -1 || pathScore < bestScore)) {
+        bestScore = pathScore;
+    }
+    if (directiveScore !== -1 && (bestScore === -1 || directiveScore < bestScore)) {
+        bestScore = directiveScore;
+    }
+    const matchedAlias =
+        bestAlias !== null && (titleScore === -1 || bestAliasScore < titleScore)
+            ? bestAlias
+            : null;
+    return { matchedAlias, score: bestScore };
+}
+
+/**
  * Scores a list of lowercased candidate fields against `needle` (`0` = best, `-1` = no match).
  * @param {string} needle Lowercased trimmed query string.
  * @param {Array<string>} fields Candidate lowercased fields in priority order.
@@ -367,33 +439,41 @@ function scoreQuickSwitcherFields(needle, fields) {
     }
     let best = -1;
     for (let fieldIndex = 0; fieldIndex < fields.length; fieldIndex += 1) {
-        const text = fields[fieldIndex];
-        if (!text) {
-            continue;
-        }
-        let fieldScore = -1;
-        if (text === needle) {
-            fieldScore = fieldIndex * 10;
-        } else if (text.startsWith(needle)) {
-            fieldScore = 100 + fieldIndex * 10;
-        } else {
-            const subIndex = text.indexOf(needle);
-            if (subIndex !== -1) {
-                const boundaryBonus =
-                    subIndex > 0 && /[\s/_-]/.test(text[subIndex - 1]) ? 0 : 20;
-                fieldScore = 200 + boundaryBonus + fieldIndex * 10 + Math.min(subIndex, 40);
-            } else {
-                const fuzzyGap = matchSubsequenceGap(needle, text);
-                if (fuzzyGap !== -1) {
-                    fieldScore = 400 + fieldIndex * 10 + Math.min(fuzzyGap, 80);
-                }
-            }
-        }
+        const fieldScore = scoreSingleQuickSwitcherField(needle, fields[fieldIndex], fieldIndex);
         if (fieldScore !== -1 && (best === -1 || fieldScore < best)) {
             best = fieldScore;
         }
     }
     return best;
+}
+
+/**
+ * Scores one lowercased candidate field against `needle` at priority slot `fieldIndex` (`-1` = no match).
+ * @param {string} needle Lowercased trimmed query string.
+ * @param {string} text Lowercased field text.
+ * @param {number} fieldIndex Priority slot weight (`0` = highest).
+ * @returns {number}
+ */
+function scoreSingleQuickSwitcherField(needle, text, fieldIndex) {
+    if (!text) {
+        return -1;
+    }
+    if (text === needle) {
+        return fieldIndex * 10;
+    }
+    if (text.startsWith(needle)) {
+        return 100 + fieldIndex * 10;
+    }
+    const subIndex = text.indexOf(needle);
+    if (subIndex !== -1) {
+        const boundaryBonus = subIndex > 0 && /[\s/_-]/.test(text[subIndex - 1]) ? 0 : 20;
+        return 200 + boundaryBonus + fieldIndex * 10 + Math.min(subIndex, 40);
+    }
+    const fuzzyGap = matchSubsequenceGap(needle, text);
+    if (fuzzyGap !== -1) {
+        return 400 + fieldIndex * 10 + Math.min(fuzzyGap, 80);
+    }
+    return -1;
 }
 
 function matchSubsequenceGap(needle, haystack) {

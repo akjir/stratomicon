@@ -17,6 +17,7 @@ import {
     formatNamespacedDirectiveLabel,
     getBlockFieldInt,
     getBlockFieldString,
+    getEntityAliases,
     getEntityTags,
 } from "./nom_ast_helpers.js";
 
@@ -578,6 +579,19 @@ function buildEntityListItem(
         headerRow.appendChild(badge);
     }
     button.appendChild(headerRow);
+
+    const aliases = getEntityAliases(summary.fields);
+    if (aliases.length > 0) {
+        const aliasLine = documentObject.createElement("div");
+        aliasLine.className = "doc-item-aliases";
+        appendHighlightedText(
+            documentObject,
+            aliasLine,
+            `aka ${aliases.join(" · ")}`,
+            highlightQuery
+        );
+        button.appendChild(aliasLine);
+    }
 
     const pathLine = documentObject.createElement("div");
     pathLine.className = "doc-item-path";

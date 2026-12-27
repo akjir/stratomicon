@@ -13,9 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
-    ArgumentToken, BlockMember, BlockNode, BlockRule, CoreApi, CoreError, CreateEntityRequest,
-    EntityFilter, EntityValidationStatus, FieldNode, LinkKind, OpenedVaultFile, RawNomSaveResult,
-    RulesetOrigin, RuntimeMode,
+    ArgSlotKind, ArgumentToken, BlockMember, BlockNode, BlockRule, CoreApi, CoreError,
+    CreateEntityRequest, EntityFilter, EntityValidationStatus, FieldFilterOp, FieldNode,
+    LengthRange, LinkKind, OpenedVaultFile, QueryFilter, QueryPagination, QueryTarget, QueryValue,
+    RawNomSaveResult, RemoveEntityFieldRequest, RulesetOrigin, RuntimeMode, SetEntityFieldRequest,
+    VaultQuery,
 };
 
 const ACME_BOARD_MANIFEST: &str = r#"NOM 1.0.0
@@ -1248,6 +1250,280 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
             .iter()
             .any(|record| record.block_id == "dIv001"),
         "removing divider block must emit a NOM Sync tombstone"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn strat_doc_0_3_0_document_aliases_validate_index_patch_and_rebuild() {
+    let vault_dir = unique_temp_dir("doc-aliases");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("seeded vault must open");
+
+    // 1. Active schema declares optional `aliases` on `document` only (not `template`).
+    let schema = core.ruleset_registry();
+    let doc_rule = schema
+        .entity_rule("document")
+        .expect("document entity_rule must exist");
+    let aliases_rule = doc_rule
+        .field_by_name("aliases")
+        .expect("document entity_rule must declare optional `aliases` field");
+    assert_eq!(aliases_rule.min_occurrences(), 0);
+    assert_eq!(aliases_rule.max_occurrences(), 1);
+    let rest_arg = aliases_rule
+        .rest_arg()
+        .expect("aliases field must use variadic `arg rest`");
+    assert_eq!(
+        rest_arg.kind(),
+        ArgSlotKind::Rest {
+            max_args: 64,
+            min_args: 1,
+        }
+    );
+    assert_eq!(
+        rest_arg.length_range(),
+        Some(LengthRange { max: 128, min: 1 })
+    );
+    let template_rule = schema
+        .entity_rule("template")
+        .expect("template entity_rule must exist");
+    assert!(
+        template_rule.field_by_name("aliases").is_none(),
+        "template entity_rule must not declare `aliases` (documents only)"
+    );
+
+    // 2. Create document with multi-word and colon-containing aliases, verify canonical .nom + SQLite + VaultQuery.
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: vec![BlockNode {
+                children: vec![BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::QuotedString(
+                        "Defense council overview.".into(),
+                    )],
+                    name: "body".into(),
+                    span: None,
+                })],
+                directive: "text".into(),
+                id: "tXt001".into(),
+                modified: None,
+                span: None,
+            }],
+            directive: "document".into(),
+            fields: vec![
+                FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("0.1.0".into())],
+                    name: "doc_spec".into(),
+                    span: None,
+                },
+                FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![
+                        ArgumentToken::QuotedString("Rat von Alkara".into()),
+                        ArgumentToken::QuotedString("English Original: Space Marines".into()),
+                    ],
+                    name: "aliases".into(),
+                    span: None,
+                },
+            ],
+            relative_path: Some("factions/Alkara Verteidigungsrat.nom".into()),
+            title: "Alkara Verteidigungsrat".into(),
+        })
+        .expect("document with valid aliases must create cleanly");
+    assert!(
+        created.validation.is_conformant(),
+        "document with valid aliases must be Layer-2-conformant: {:?}",
+        created.validation.diagnostics
+    );
+    assert!(
+        created
+            .raw_nom
+            .contains("    aliases \"Rat von Alkara\" \"English Original: Space Marines\""),
+        "canonical .nom must serialize aliases direct field"
+    );
+    let entity_id = created.file.entity.id.clone();
+    let initial_block_modified = created.file.entity.blocks[0].modified;
+
+    // SQLite FTS search and EntitySummary.fields expose aliases automatically.
+    let fts_matches = core
+        .list_entities(&EntityFilter {
+            search_query: Some("Rat von Alkara".into()),
+            ..EntityFilter::default()
+        })
+        .expect("FTS alias search must succeed");
+    assert_eq!(fts_matches.len(), 1);
+    assert_eq!(fts_matches[0].id, entity_id);
+    assert!(
+        fts_matches[0].fields.iter().any(|field| {
+            field.name == "aliases"
+                && field.arguments
+                    == vec![
+                        ArgumentToken::QuotedString("Rat von Alkara".into()),
+                        ArgumentToken::QuotedString("English Original: Space Marines".into()),
+                    ]
+        }),
+        "EntitySummary.fields must carry indexed aliases arguments"
+    );
+
+    let query_result = core
+        .query_vault(&VaultQuery {
+            filter: Some(QueryFilter::Field {
+                arg_index: None,
+                block_directive: None,
+                case_sensitive: Some(false),
+                field: "aliases".into(),
+                op: FieldFilterOp::Eq,
+                value: Some(QueryValue::String("rat von alkara".into())),
+                values: None,
+            }),
+            pagination: QueryPagination::default(),
+            select_fields: None,
+            sort: Vec::new(),
+            target: QueryTarget::Entities,
+        })
+        .expect("VaultQuery on aliases field must succeed");
+    assert_eq!(query_result.total_count, 1);
+
+    // 3. Granular OCC set_entity_field and remove_entity_field preserve untouched blocks and NOM Sync stamps.
+    let patched = core
+        .set_entity_field(&SetEntityFieldRequest {
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.clone(),
+            expected_revision: created.revision.clone(),
+            field: "aliases".into(),
+            value: vec![
+                ArgumentToken::QuotedString("Rat von Alkara".into()),
+                ArgumentToken::QuotedString("Space Marines".into()),
+            ],
+        })
+        .expect("set_entity_field on aliases must succeed");
+    let after_patch = core.get_entity(&entity_id).expect("reload patched entity");
+    assert_eq!(
+        after_patch.file.entity.blocks[0].modified, initial_block_modified,
+        "updating direct entity aliases must not advance unchanged block modified timestamp"
+    );
+    assert!(after_patch.validation.is_conformant());
+
+    let removed = core
+        .remove_entity_field(&RemoveEntityFieldRequest {
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.clone(),
+            expected_revision: patched.revision.clone(),
+            field: "aliases".into(),
+        })
+        .expect("remove_entity_field on aliases must succeed");
+    let after_remove = core.get_entity(&entity_id).expect("reload after remove");
+    assert!(
+        after_remove
+            .file
+            .entity
+            .fields
+            .iter()
+            .all(|field| field.name != "aliases"),
+        "removing aliases must omit the field completely"
+    );
+
+    // 4. Exact 128-scalar multi-byte Unicode alias succeeds and survives SQLite rebuild.
+    let max_unicode_alias: String = "ä".repeat(128);
+    let restored = core
+        .set_entity_field(&SetEntityFieldRequest {
+            change_group_id: None,
+            dry_run: false,
+            entity_id: entity_id.clone(),
+            expected_revision: removed.revision.clone(),
+            field: "aliases".into(),
+            value: vec![
+                ArgumentToken::QuotedString("Rat von Alkara".into()),
+                ArgumentToken::QuotedString(max_unicode_alias.clone()),
+            ],
+        })
+        .expect("128-scalar multi-byte alias must satisfy bounds");
+
+    core.rebuild_index().expect("rebuild index must succeed");
+    let rebuilt_matches = core
+        .list_entities(&EntityFilter {
+            search_query: Some("Rat von Alkara".into()),
+            ..EntityFilter::default()
+        })
+        .expect("search after rebuild must succeed");
+    assert_eq!(rebuilt_matches.len(), 1);
+    assert_eq!(rebuilt_matches[0].id, entity_id);
+    let rebuilt_entity = core.get_entity(&entity_id).expect("rebuilt entity");
+
+    // 5. Negative Layer 2 write-gate bounds (empty, > 128 scalars, > 64 args, bare word, duplicate statement).
+    let empty_err = core.set_entity_field(&SetEntityFieldRequest {
+        change_group_id: None,
+        dry_run: false,
+        entity_id: entity_id.clone(),
+        expected_revision: restored.revision.clone(),
+        field: "aliases".into(),
+        value: vec![ArgumentToken::QuotedString(String::new())],
+    });
+    assert!(
+        matches!(empty_err, Err(CoreError::SchemaValidationFailed { .. })),
+        "empty alias string must fail Layer 2 write-gate: {empty_err:?}"
+    );
+
+    let too_long_err = core.set_entity_field(&SetEntityFieldRequest {
+        change_group_id: None,
+        dry_run: false,
+        entity_id: entity_id.clone(),
+        expected_revision: restored.revision.clone(),
+        field: "aliases".into(),
+        value: vec![ArgumentToken::QuotedString("ä".repeat(129))],
+    });
+    assert!(
+        matches!(too_long_err, Err(CoreError::SchemaValidationFailed { .. })),
+        "129-scalar alias must fail Layer 2 write-gate: {too_long_err:?}"
+    );
+
+    let too_many_err = core.set_entity_field(&SetEntityFieldRequest {
+        change_group_id: None,
+        dry_run: false,
+        entity_id: entity_id.clone(),
+        expected_revision: restored.revision.clone(),
+        field: "aliases".into(),
+        value: (0..65)
+            .map(|index| ArgumentToken::QuotedString(format!("Alias {index}")))
+            .collect(),
+    });
+    assert!(
+        too_many_err.is_err(),
+        "65 aliases must be rejected by statement/ruleset bounds: {too_many_err:?}"
+    );
+
+    let bare_word_err = core.set_entity_field(&SetEntityFieldRequest {
+        change_group_id: None,
+        dry_run: false,
+        entity_id: entity_id.clone(),
+        expected_revision: restored.revision.clone(),
+        field: "aliases".into(),
+        value: vec![ArgumentToken::BareWord("SpaceMarines".into())],
+    });
+    assert!(
+        matches!(bare_word_err, Err(CoreError::SchemaValidationFailed { .. })),
+        "bare-word alias token must fail Layer 2 write-gate: {bare_word_err:?}"
+    );
+
+    let mut duplicate_aliases_file = rebuilt_entity.file.clone();
+    duplicate_aliases_file.entity.fields.push(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::QuotedString("Duplicate stmt".into())],
+        name: "aliases".into(),
+        span: None,
+    });
+    let dup_err = core.save_entity(&duplicate_aliases_file, &rebuilt_entity.revision);
+    assert!(
+        matches!(dup_err, Err(CoreError::SchemaValidationFailed { .. })),
+        "duplicate aliases statements must fail Layer 2 cardinality 0..=1: {dup_err:?}"
     );
 
     let _ = fs::remove_dir_all(&vault_dir);

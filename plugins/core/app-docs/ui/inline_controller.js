@@ -11,12 +11,14 @@ import {
     handleMutateFile,
     handleQuickDuplicateBlock,
     handleQuickMoveBlock,
+    handleQuickRemoveAlias,
     handleQuickRemoveBlock,
     handleQuickRemoveTag,
 } from "./block_mutation_actions.js";
 import {
     cancelInlineEdit,
     clearPendingInlineBlur,
+    commitInlineAliases,
     commitInlineEdit,
     commitInlineTags,
     handleCapturePointerDown,
@@ -43,6 +45,8 @@ export function createInlineController(runtime, controllers) {
     return {
         cancelInlineEdit: (paneId) => cancelInlineEdit(runtime, controllers, paneId),
         clearPendingInlineBlur: (paneId) => clearPendingInlineBlur(runtime, paneId),
+        commitInlineAliases: (rawAlias, fromBlur = false, paneId) =>
+            commitInlineAliases(runtime, controllers, rawAlias, fromBlur, paneId),
         commitInlineEdit: (paneId) => commitInlineEdit(runtime, controllers, paneId),
         commitInlineTags: (rawTags, fromBlur = false, paneId) =>
             commitInlineTags(runtime, controllers, rawTags, fromBlur, paneId),
@@ -64,6 +68,8 @@ export function createInlineController(runtime, controllers) {
             handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneId),
         handleQuickMoveBlock: (blockIndex, delta, paneId) =>
             handleQuickMoveBlock(runtime, controllers, blockIndex, delta, paneId),
+        handleQuickRemoveAlias: (aliasToRemove, paneId) =>
+            handleQuickRemoveAlias(runtime, controllers, aliasToRemove, paneId),
         handleQuickRemoveBlock: (blockIndex, paneId) =>
             handleQuickRemoveBlock(runtime, controllers, blockIndex, paneId),
         handleQuickRemoveTag: (tagToRemove, paneId) =>

@@ -64,6 +64,9 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             controllers.inline.cancelInlineEdit(paneId);
         },
         onCommitInline: () => controllers.inline.commitInlineEdit(paneId),
+        onCommitInlineAliases: (rawAlias, fromBlur = false) => {
+            void controllers.inline.commitInlineAliases(rawAlias, fromBlur, paneId);
+        },
         onCommitInlineTags: (rawTags, fromBlur = false) => {
             void controllers.inline.commitInlineTags(rawTags, fromBlur, paneId);
         },
@@ -124,6 +127,9 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onQuickMoveBlock: (blockIndex, delta) => {
             void controllers.inline.handleQuickMoveBlock(blockIndex, delta, paneId);
         },
+        onQuickRemoveAlias: (aliasToRemove) => {
+            void controllers.inline.handleQuickRemoveAlias(aliasToRemove, paneId);
+        },
         onQuickRemoveBlock: (blockIndex) => {
             void controllers.inline.handleQuickRemoveBlock(blockIndex, paneId);
         },
@@ -152,6 +158,9 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
                     );
                 },
             });
+        },
+        onStartInlineAliases: () => {
+            void controllers.inline.startInlineEdit({ kind: "aliases" }, paneId);
         },
         onStartInlineBlock: (blockId, focusHint) => {
             void controllers.inline.startInlineEdit({ blockId, focusHint, kind: "block" }, paneId);

@@ -954,7 +954,7 @@ interface NomHandlerViewContext {
     editingTarget?: {
         blockId?: string | null;
         focusHint?: { entryIndex?: number; field?: string } | null;
-        kind: "block" | "tags" | "title";
+        kind: "aliases" | "block" | "tags" | "title";
     } | null;
     entities?: EntitySummary[];
     entityLookup?: Map<string, EntitySummary>;
@@ -977,6 +977,7 @@ interface NomHandlerViewContext {
     ) => void;
     onCancelInline?: () => void;
     onCommitInline?: () => void;
+    onCommitInlineAliases?: (rawAlias: string, fromBlur?: boolean) => void;
     onCommitInlineTags?: (rawTags: string, fromBlur?: boolean) => void;
     onCopyText?: (text: string, label?: string) => Promise<boolean>;
     onCreateFromTemplate?: (templateDetail: EntityDetail) => Promise<void> | void;
@@ -997,6 +998,7 @@ interface NomHandlerViewContext {
         options?: ShellOpenExternalLinkOptions
     ) => Promise<boolean> | boolean;
     onOpenPluginSettings?: (() => void) | null;
+    onQuickRemoveAlias?: (aliasToRemove: string) => void;
     onQuickRemoveTag?: (tagToRemove: string) => void;
     onRegisterCardChrome?: (chrome: "default" | "framed") => void;
     onRegisterCommitMode?: (mode: "ctrl-enter" | "enter") => void;
@@ -1006,6 +1008,7 @@ interface NomHandlerViewContext {
     ) => void;
     onRerender?: (nextFocusHint?: { entryIndex?: number; field?: string } | null) => void;
     onStartEdit?: (focusHint?: { entryIndex?: number; field?: string } | null) => void;
+    onStartInlineAliases?: () => void;
     onStartInlineTags?: () => void;
     readOnly?: boolean;
     registerInlineField?: (

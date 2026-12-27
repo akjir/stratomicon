@@ -51,14 +51,15 @@ export function createLinkAutocomplete(options) {
     };
 
     const close = () => closeAutocompletePopover(popover, state);
-    const applyCandidate = (candidate) =>
+    const applyCandidate = (candidate, useAliasLabel = false) =>
         applyAutocompleteCandidate(
             documentObject,
             candidate,
             state,
             fieldRegistrations,
             onCreateStubEntity,
-            close
+            close,
+            useAliasLabel
         );
     const render = () =>
         renderAutocompletePopover(documentObject, globalObject, popover, state, applyCandidate, close);
@@ -172,12 +173,15 @@ export function createLinkAutocomplete(options) {
 
 /**
  * Inserts a selected autocomplete interlink candidate (or creates a stub entity first) into the active text field.
+ * Emits canonical `[[<entityId>]]` by default (`Enter`/`Tab`) or `[[<entityId>|<matchedAlias>]]`
+ * when `useAliasLabel` is true (`Shift+Enter`/`Shift+Click`) and an alias matched.
  * @param {Document} documentObject Active DOM document.
  * @param {any} candidate Selected suggestion entry.
  * @param {{ activeInput: HTMLInputElement | HTMLTextAreaElement | null, createSeq: number, creating: boolean, disposed: boolean, trigger: any }} state Live popover state.
  * @param {WeakMap<object, { disableFormatShortcuts: boolean, onValueChange: (nextValue: string) => void }>} fieldRegistrations Registered field descriptors.
  * @param {((target: { relativePath: string, title: string }) => Promise<{ entityId: string } | null> | { entityId: string } | null) | null} onCreateStubEntity Optional stub creator callback.
  * @param {() => void} close Popover close callback.
+ * @param {boolean} [useAliasLabel] True to insert a labeled interlink with `candidate.matchedAlias`.
  */
 function applyAutocompleteCandidate(
     documentObject,
@@ -185,7 +189,8 @@ function applyAutocompleteCandidate(
     state,
     fieldRegistrations,
     onCreateStubEntity,
-    close
+    close,
+    useAliasLabel = false
 ) {
     const inputElement = state.activeInput;
     const trigger = state.trigger;
@@ -210,6 +215,12 @@ function applyAutocompleteCandidate(
     const cursorOffset = Number.isFinite(inputElement.selectionStart)
         ? inputElement.selectionStart
         : inputElement.value.length;
+    const explicitLabel =
+        useAliasLabel &&
+        typeof candidate.matchedAlias === "string" &&
+        candidate.matchedAlias.length > 0
+            ? candidate.matchedAlias
+            : null;
     insertResolvedLinkIntoField(
         documentObject,
         inputElement,
@@ -217,7 +228,8 @@ function applyAutocompleteCandidate(
         cursorOffset,
         candidate.entityId,
         candidate.blockId,
-        updater
+        updater,
+        explicitLabel
     );
     close();
 }
@@ -397,7 +409,7 @@ function createAutocompletePopover(documentObject) {
  * @param {HTMLElement} popover Floating listbox element.
  * @param {{ activeInput: any, candidates: Array<any>, selectedIndex: number, trigger: any }} state Mutable state record.
  * @param {(inputElement: any, formatKind: any) => boolean} applyFormatToField Formatting helper.
- * @param {(candidate: any) => void} applyCandidate Candidate insertion callback.
+ * @param {(candidate: any, useAliasLabel?: boolean) => void} applyCandidate Candidate insertion callback.
  * @param {() => void} render Popover render callback.
  * @param {() => void} close Popover close callback.
  */
@@ -448,7 +460,8 @@ function dispatchAutocompleteKeydown(
     } else if (event.key === "Enter" || event.key === "Tab") {
         event.preventDefault();
         event.stopPropagation();
-        applyCandidate(state.candidates[state.selectedIndex]);
+        const useAliasLabel = event.key === "Enter" && Boolean(event.shiftKey);
+        applyCandidate(state.candidates[state.selectedIndex], useAliasLabel);
     } else if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -467,6 +480,7 @@ function dispatchAutocompleteKeydown(
  * @param {string} entityId Resolved 10-character Base62 entity ID.
  * @param {string | null} blockId Optional target block ID.
  * @param {((nextValue: string) => void) | undefined} updater Field change callback.
+ * @param {string | null} [explicitLabel] Optional sanitized display label (`[[<address>|<label>]]`).
  */
 function insertResolvedLinkIntoField(
     documentObject,
@@ -475,14 +489,16 @@ function insertResolvedLinkIntoField(
     cursorOffset,
     entityId,
     blockId,
-    updater
+    updater,
+    explicitLabel = null
 ) {
     const result = insertLinkSuggestion(
         inputElement.value,
         triggerStart,
         cursorOffset,
         entityId,
-        blockId
+        blockId,
+        explicitLabel
     );
     inputElement.value = result.text;
     if (typeof inputElement.setSelectionRange === "function") {
@@ -624,6 +640,7 @@ function refreshAutocompleteForInput(
         return;
     }
 
+    /** @type {Array<{ blockId: string | null, entityId: string | null, kind?: "create", label: string, matchedAlias?: string | null, relativePath?: string, subtitle: string, title?: string }>} */
     const candidates = filterLinkCandidates(
         context.entities,
         context.activeBlocks,
@@ -659,7 +676,7 @@ function refreshAutocompleteForInput(
  * @param {StratomiconGlobalObject} globalObject Host window/global scope.
  * @param {HTMLElement} popover Floating listbox element.
  * @param {{ activeInput: any, candidates: Array<any>, selectedIndex: number }} state Live popover state.
- * @param {(candidate: any) => void} applyCandidate Candidate insertion callback.
+ * @param {(candidate: any, useAliasLabel?: boolean) => void} applyCandidate Candidate insertion callback.
  * @param {() => void} close Popover close callback.
  */
 function renderAutocompletePopover(
@@ -707,11 +724,14 @@ function renderAutocompletePopover(
         subtitleNode.textContent = candidate.subtitle;
         optionButton.appendChild(subtitleNode);
 
+        if (typeof candidate.matchedAlias === "string" && candidate.matchedAlias.length > 0) {
+            optionButton.title = "Enter inserts canonical link; Shift+Enter inserts alias label";
+        }
         optionButton.addEventListener("mousedown", (event) => {
             event.preventDefault();
         });
-        optionButton.addEventListener("click", () => {
-            applyCandidate(candidate);
+        optionButton.addEventListener("click", (event) => {
+            applyCandidate(candidate, Boolean(event.shiftKey));
         });
         fragment.appendChild(optionButton);
     });

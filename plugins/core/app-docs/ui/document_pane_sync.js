@@ -301,6 +301,13 @@ function isSinglePaneLocallyDirty(runtime, controllers, pane) {
             return true;
         }
     }
+    if (pane.activeDetail !== null && pane.inlineTarget?.kind === "aliases") {
+        const rawAlias =
+            pane.viewport?.displayPane?.querySelector?.(".inline-alias-input")?.value ?? "";
+        if (typeof rawAlias === "string" && rawAlias.trim().length > 0) {
+            return true;
+        }
+    }
     if (pane.activeDetail !== null && pane.inlineTarget?.kind === "tags") {
         const rawTags =
             pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";

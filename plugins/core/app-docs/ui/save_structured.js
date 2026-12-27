@@ -144,6 +144,11 @@ export async function ensureActiveChangesSaved(runtime, controllers, paneId) {
         }
         return controllers.inline.commitInlineEdit(pane.paneId);
     }
+    if (pane.inlineTarget?.kind === "aliases") {
+        const rawAlias =
+            pane.viewport?.displayPane?.querySelector?.(".inline-alias-input")?.value ?? "";
+        return controllers.inline.commitInlineAliases(rawAlias, true, pane.paneId);
+    }
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
             pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
@@ -502,6 +507,14 @@ async function flushPaneAutoSave(runtime, controllers, pane) {
         pane.activeDetail === null ||
         pane.inlineTarget?.kind === "title"
     ) {
+        return;
+    }
+    if (pane.inlineTarget?.kind === "aliases") {
+        const rawAlias =
+            pane.viewport?.displayPane?.querySelector?.(".inline-alias-input")?.value ?? "";
+        if (typeof rawAlias === "string" && rawAlias.trim().length > 0) {
+            await controllers.inline.commitInlineAliases(rawAlias, true, pane.paneId);
+        }
         return;
     }
     if (pane.inlineTarget?.kind === "tags") {

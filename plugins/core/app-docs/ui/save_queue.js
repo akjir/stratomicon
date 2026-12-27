@@ -153,6 +153,22 @@ export function getActiveNomRelativePath(pane) {
 }
 
 /**
+ * Returns true when the inline alias editor in `paneId` is active and contains uncommitted text.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @returns {boolean}
+ */
+export function isAliasesDirty(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || pane.activeDetail === null || pane.inlineTarget?.kind !== "aliases") {
+        return false;
+    }
+    const rawAlias =
+        pane.viewport?.displayPane?.querySelector?.(".inline-alias-input")?.value ?? "";
+    return typeof rawAlias === "string" && rawAlias.trim().length > 0;
+}
+
+/**
  * Returns true when `pane` is still mounted in `runtime.windows` (or when `runtime.windows` is
  * omitted by lightweight unit-test mocks).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
@@ -188,7 +204,8 @@ export function isPaneNomDirty(runtime, paneOrId) {
     return (
         isStructuredDirty(runtime, pane.paneId) ||
         isTitleDirty(runtime, pane.paneId) ||
-        isTagsDirty(runtime, pane.paneId)
+        isTagsDirty(runtime, pane.paneId) ||
+        isAliasesDirty(runtime, pane.paneId)
     );
 }
 
