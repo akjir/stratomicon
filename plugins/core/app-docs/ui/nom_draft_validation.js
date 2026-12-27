@@ -191,7 +191,7 @@ export function validateDraftNomFile(file) {
         errors.push({
             blockId: null,
             field: "directive",
-            message: "Entity directive must be a valid lowercase identifier.",
+            message: "Entity directive must be a valid NOM identifier.",
         });
     }
 
@@ -358,7 +358,7 @@ function validateBlockNode(block, seenSiblingIds, errors) {
         errors.push({
             blockId: blockId || null,
             field: "directive",
-            message: `Block "${blockId}" directive must be a lowercase identifier.`,
+            message: `Block "${blockId}" directive must be a valid NOM identifier.`,
         });
     }
 
@@ -403,7 +403,7 @@ function validateSingleField(field, blockId, errors) {
         errors.push({
             blockId,
             field: fieldName || "field",
-            message: `Field name "${fieldName}" must be a lowercase identifier.`,
+            message: `Field name "${fieldName}" must be a valid NOM identifier.`,
         });
     }
     if (!Array.isArray(field?.arguments) || field.arguments.length === 0) {

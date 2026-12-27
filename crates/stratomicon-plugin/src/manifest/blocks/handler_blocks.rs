@@ -15,8 +15,8 @@ use crate::manifest::blocks::args::{
     self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3, SEEN_BIT_4,
 };
 use crate::manifest::types::{
-    BlockHandlerSpec, EntityHandlerSpec, FileHandlerMode, FileHandlerSpec,
-    DEFAULT_HANDLER_PRIORITY, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
+    BlockHandlerSpec, EntityHandlerSpec, FileHandlerMode, FileHandlerSpec, LinkHandlerSpec,
+    LinkTargetKind, DEFAULT_HANDLER_PRIORITY, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
     MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_HANDLER_TARGETS,
 };
 use crate::manifest::validate;
@@ -76,6 +76,24 @@ impl FileHandlerAccumulator {
             mime_types: Vec::new(),
             mode: FileHandlerMode::View,
             priority: DEFAULT_HANDLER_PRIORITY,
+            window_slot: None,
+        }
+    }
+}
+
+/// Internal accumulator populated while decoding a `link_handler` Top-Level Block.
+struct LinkHandlerAccumulator {
+    priority: u32,
+    targets: Vec<LinkTargetKind>,
+    window_slot: Option<String>,
+}
+
+impl LinkHandlerAccumulator {
+    /// Creates an empty [`LinkHandlerAccumulator`] with canonical defaults.
+    const fn new() -> Self {
+        Self {
+            priority: DEFAULT_HANDLER_PRIORITY,
+            targets: Vec::new(),
             window_slot: None,
         }
     }
@@ -164,6 +182,34 @@ pub(crate) fn parse_file_handler_block(block: &BlockNode) -> Result<FileHandlerS
         mode: accumulator.mode,
         priority: accumulator.priority,
         window_slot: accumulator.window_slot,
+    })
+}
+
+/// Parses a `link_handler` Top-Level Block (`STRAT-PLUGIN-005`).
+pub(crate) fn parse_link_handler_block(block: &BlockNode) -> Result<LinkHandlerSpec, PluginError> {
+    args::ensure_no_sub_blocks(block)?;
+    let mut seen_mask: u16 = 0;
+    let mut accumulator = LinkHandlerAccumulator::new();
+
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        apply_link_handler_field(&mut accumulator, &mut seen_mask, field)?;
+    }
+
+    if accumulator.targets.is_empty() {
+        return Err(PluginError::ManifestMissingField { field: "targets" });
+    }
+    let window_slot = accumulator
+        .window_slot
+        .ok_or(PluginError::ManifestMissingField {
+            field: "window_slot",
+        })?;
+    Ok(LinkHandlerSpec {
+        priority: accumulator.priority,
+        targets: accumulator.targets,
+        window_slot,
     })
 }
 
@@ -273,6 +319,67 @@ fn apply_file_handler_field(
         }
     }
     Ok(())
+}
+
+/// Applies one direct field inside a `link_handler` block to `accumulator`.
+fn apply_link_handler_field(
+    accumulator: &mut LinkHandlerAccumulator,
+    seen_mask: &mut u16,
+    field: &FieldNode,
+) -> Result<(), PluginError> {
+    let line = field.location().line;
+    match field.name.as_str() {
+        "targets" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_0, "targets", line)?;
+            accumulator.targets = parse_link_targets_field(field)?;
+        }
+        "priority" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_1, "priority", line)?;
+            accumulator.priority = args::parse_u32_argument(field)?;
+        }
+        "window_slot" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_2, "window_slot", line)?;
+            let raw = args::single_bare_argument(field)?;
+            if !is_valid_lowercase_identifier(raw) {
+                return Err(PluginError::ManifestInvalidValue { line });
+            }
+            accumulator.window_slot = Some(raw.to_owned());
+        }
+        other => {
+            return Err(PluginError::ManifestUnexpectedDirective {
+                directive: other.to_owned(),
+                line,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `link_handler.targets` `BareWord` list (`1..=2` unique tokens from `url`, `local_path`).
+fn parse_link_targets_field(field: &FieldNode) -> Result<Vec<LinkTargetKind>, PluginError> {
+    let line = field.location().line;
+    if field.arguments.is_empty() || field.arguments.len() > 2 {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    let mut parsed = Vec::with_capacity(field.arguments.len());
+    let mut seen_mask: u8 = 0;
+    for token in &field.arguments {
+        let ArgumentToken::BareWord(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        let target =
+            LinkTargetKind::from_str_name(raw).ok_or(PluginError::ManifestInvalidValue { line })?;
+        let bit = match target {
+            LinkTargetKind::LocalPath => 1 << 0,
+            LinkTargetKind::Url => 1 << 1,
+        };
+        if (seen_mask & bit) != 0 {
+            return Err(PluginError::ManifestInvalidValue { line });
+        }
+        seen_mask |= bit;
+        parsed.push(target);
+    }
+    Ok(parsed)
 }
 
 /// Parses an `applies_to` `BareWord` list (`*` or `1..=64` unique non-reserved lowercase directives).

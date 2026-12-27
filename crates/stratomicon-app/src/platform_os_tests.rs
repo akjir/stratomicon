@@ -618,3 +618,98 @@ fn normalize_dialog_file_path_rejects_non_utf8_paths_without_lossy_corruption() 
         "file:// URL decoding to non-UTF-8 bytes must be rejected"
     );
 }
+
+#[test]
+fn validate_external_http_url_and_inline_local_path_resolution_enforce_safety() {
+    assert_eq!(
+        validate_external_http_url("https://example.com/docs?a=1#top").expect("valid https url"),
+        "https://example.com/docs?a=1#top"
+    );
+    assert_eq!(
+        validate_external_http_url("http://127.0.0.1:8080/status").expect("valid http url"),
+        "http://127.0.0.1:8080/status"
+    );
+    for invalid_url in [
+        "",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://user:pass@example.com",
+        "https://example.com/bad\u{202E}url",
+        "https://example.com/has space",
+    ] {
+        assert!(
+            matches!(
+                validate_external_http_url(invalid_url),
+                Err(IpcError::ExternalOpenFailed)
+            ),
+            "expected ExternalOpenFailed for `{invalid_url}`"
+        );
+    }
+
+    #[cfg(windows)]
+    let (home_dir, direct_path, file_uri, expected_file_uri, expected_tilde) = (
+        PathBuf::from(r"C:\Users\Alice"),
+        r"C:\Users\Alice\Notes",
+        "file:///C:/Users/Alice/My%20Docs",
+        PathBuf::from("C:/Users/Alice/My Docs"),
+        PathBuf::from(r"C:\Users\Alice").join("Documents/Spec"),
+    );
+    #[cfg(not(windows))]
+    let (home_dir, direct_path, file_uri, expected_file_uri, expected_tilde) = (
+        PathBuf::from("/home/alice"),
+        "/home/alice/Notes",
+        "file:///home/alice/My%20Docs",
+        PathBuf::from("/home/alice/My Docs"),
+        PathBuf::from("/home/alice/Documents/Spec"),
+    );
+
+    assert_eq!(
+        resolve_inline_local_path_with_home(direct_path, Some(&home_dir)).expect("direct path"),
+        PathBuf::from(direct_path)
+    );
+    assert_eq!(
+        resolve_inline_local_path_with_home(file_uri, Some(&home_dir)).expect("file uri"),
+        expected_file_uri
+    );
+    assert_eq!(
+        resolve_inline_local_path_with_home("~", Some(&home_dir)).expect("home root"),
+        home_dir
+    );
+    assert_eq!(
+        resolve_inline_local_path_with_home("~/", Some(&home_dir)).expect("home trailing slash"),
+        home_dir
+    );
+    assert_eq!(
+        resolve_inline_local_path_with_home("~/Documents/Spec", Some(&home_dir))
+            .expect("tilde path"),
+        expected_tilde
+    );
+    assert!(matches!(
+        resolve_inline_local_path_with_home("~/Documents/Spec", None),
+        Err(IpcError::ExternalOpenFailed)
+    ));
+
+    for invalid_local in [
+        "",
+        "relative/path",
+        "/home/../etc/passwd",
+        "~/../etc/passwd",
+        "~//etc/passwd",
+        "~\\\\\\server\\share",
+        "~/C:/Windows",
+        "~\\C:\\Windows",
+        "//server/share",
+        "file://evil.example/share",
+        "file:///home/%2e%2e/secret",
+        "/tmp/-flag-dir",
+        "https://example.com",
+    ] {
+        assert!(
+            matches!(
+                resolve_inline_local_path_with_home(invalid_local, Some(&home_dir)),
+                Err(IpcError::ExternalOpenFailed)
+            ),
+            "expected ExternalOpenFailed for local path `{invalid_local}`"
+        );
+    }
+}

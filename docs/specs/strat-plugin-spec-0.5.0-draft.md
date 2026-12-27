@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directive:** `plugin`
 
-This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.5.0-draft`)**, a purely additive runtime and `plugin-bridge/1` extension on top of [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md) that retains the `plugin_spec 0.4.0` manifest wire format while adding: **First-Class Plugin Dependencies** (`requires <plugin_id...>` with `MAX_MANIFEST_DEPENDENCIES = 16`, cycle-safe least fixed-point evaluation, `PluginStatus::DisabledByDependency`, and `missingDependencies` on `PluginDescriptor`), **File-Handler Window Routing** (`file_handler.window_slot` paired with `ui_slot` `region window` and authoritative Shell routing via `CoreApi::open_vault_file`), **Strict External-Plugin Parity for Optional Core Block/Ruleset Plugins** (both `origin external` and optional `origin core` with `required false` enforce `<plugin_id>::<noun>` handler directives and `(RulesetOrigin::External, plugin.id)` compilation), **Unified Command Palette Registration** (`context.shell.registerCommand(spec)` across Core plugins and sandboxed External plugins over `plugin-bridge/1` `"shell.registerCommand"` / `"shell.unregisterCommand"` / host-only `"shell:command-run"`, capped at `MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32` with automatic unload revocation and spoof-blocking in `shell.emit`), **UI Density and Reduced-Motion Sandbox Propagation** (`density` and `motion` fields in `host:init.themeSnapshot` and `theme:changed` sandbox payloads synchronized onto iframe `documentElement` datasets), and **In-Place Sandbox Crash-Card Recovery** (`"Retry plugin"` button and `handle.retry()` with monotonic `sessionGeneration` invalidation and zero tile-reparenting). It preserves all `0.4.0` Tile Window Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`), single-window vs multi-window `window_mode`, Core-only `placement bottom`, `config_modules`, and `sync:manage`, capability-based `capabilities nom_entity_host` / `vault_file_host` routing, `min_width`/`min_height` constraints, **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) streaming file host imports and bounded LRU compiled-module caching, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, hash-pinned per-plugin desktop host-permission approvals (`system_fs:*`, `os:launch`), isolated `<iframe sandbox="allow-scripts">` execution over `plugin-bridge/1` `MessageChannel` RPC, zero-code declarative `.nom` views (`STRAT-PLUGIN-021`), four-axis `PluginTrustProfile` risk classifications, `vendor/` offline third-party asset governance, built-in `context.ui` injection, equal directory and `.nomp` package parity, `SemVer 2.0.0` precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing, `STRAT-RULESET 0.5.0` active-plugin-only recompilation, `STRAT-CONFIG 0.9.0` section tier policies, `.nom` entity/block Web Component dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
+This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.5.0-draft`)**, a purely additive runtime and `plugin-bridge/1` extension on top of [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md) that retains the `plugin_spec 0.4.0` manifest wire format while adding: **First-Class Plugin Dependencies** (`requires <plugin_id...>` with `MAX_MANIFEST_DEPENDENCIES = 16`, cycle-safe least fixed-point evaluation, `PluginStatus::DisabledByDependency`, and `missingDependencies` on `PluginDescriptor`), **File-Handler Window Routing** (`file_handler.window_slot` paired with `ui_slot` `region window` and authoritative Shell routing via `CoreApi::open_vault_file`), **Registrable External Link Handlers** (`link_handler` manifest blocks targeting `url` and/or `local_path` paired with `window_slot`, `CoreApi::list_link_handlers` / `set_link_handler`, authoritative `shell.openExternalLink`, and `onOpenLink` / host-only `"shell:open-link"` delivery), **Strict External-Plugin Parity for Optional Core Block/Ruleset Plugins** (both `origin external` and optional `origin core` with `required false` enforce `<plugin_id>::<noun>` handler directives and `(RulesetOrigin::External, plugin.id)` compilation), **Unified Command Palette Registration** (`context.shell.registerCommand(spec)` across Core plugins and sandboxed External plugins over `plugin-bridge/1` `"shell.registerCommand"` / `"shell.unregisterCommand"` / host-only `"shell:command-run"`, capped at `MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32` with automatic unload revocation and spoof-blocking in `shell.emit`), **UI Density and Reduced-Motion Sandbox Propagation** (`density` and `motion` fields in `host:init.themeSnapshot` and `theme:changed` sandbox payloads synchronized onto iframe `documentElement` datasets), and **In-Place Sandbox Crash-Card Recovery** (`"Retry plugin"` button and `handle.retry()` with monotonic `sessionGeneration` invalidation and zero tile-reparenting). It preserves all `0.4.0` Tile Window Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`), single-window vs multi-window `window_mode`, Core-only `placement bottom`, `config_modules`, and `sync:manage`, capability-based `capabilities nom_entity_host` / `vault_file_host` routing, `min_width`/`min_height` constraints, **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) streaming file host imports and bounded LRU compiled-module caching, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, hash-pinned per-plugin desktop host-permission approvals (`system_fs:*`, `os:launch`), isolated `<iframe sandbox="allow-scripts">` execution over `plugin-bridge/1` `MessageChannel` RPC, zero-code declarative `.nom` views (`STRAT-PLUGIN-021`), four-axis `PluginTrustProfile` risk classifications, `vendor/` offline third-party asset governance, built-in `context.ui` injection, equal directory and `.nomp` package parity, `SemVer 2.0.0` precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing, `STRAT-RULESET 0.5.0` active-plugin-only recompilation, `STRAT-CONFIG 0.9.0` section tier policies, `.nom` entity/block Web Component dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
 
 Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, and canonical serialization are defined in [NOM Base 1.0.0](nom-base-spec-1.0.0.md). Declarative meta-schema compilation and read-only validation are defined in [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md). Three-tier configuration persistence and least-privilege mediation are defined in [STRAT-CONFIG 0.9.0](strat-config-spec-0.9.0.md). App Shell chrome, layout, and frontend sandbox mechanics are defined in [UI Framework 0.2.0](strat-ui-framework-spec-0.2.0.md). Future `crates/stratomicon-sync` WebDAV transport internals and extended host capabilities beyond UI Framework and WASM ABI v2 remain outside this specification.
 
@@ -182,6 +182,14 @@ Declares non-`.nom` vault file-type routing (`MAX_MANIFEST_FILE_HANDLERS = 32`, 
 - `priority <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Precedence weight (higher wins).
 - `mode <mode>` *(Optional, `0..=1`, 1 `BareWord`: `view` | `edit`; default `view`)*: Read-only view or editable mode.
 - `window_slot <slot_id>` *(Optional, `0..=1`, 1 `BareWord`)*: Optional `ui_slot.id` referencing a `region window` slot declared in the same manifest (`ManifestInvalidValue` if syntax is invalid or no matching `region window` `ui_slot` exists). When present, the Tile App Shell opens matching files directly in the plugin's dedicated Tile Window (`<plugin_id>:<window_slot>`) via authoritative Shell file routing (`STRAT-PLUGIN-016`).
+
+#### 3a. `link_handler <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=8`)*
+
+Declares registrable routing for inline external web URLs (`url`) and local OS paths (`local_path`) (`MAX_MANIFEST_LINK_HANDLERS = 8`, `ManifestLimitExceeded` if exceeded):
+
+- `targets <target1> [<target2>]` *(Required, `1..=1`, `1..=2` unique `BareWord`s drawn from `url` and `local_path`)*: Link target kinds handled by this block (`ManifestMissingField("targets")` if omitted; `ManifestInvalidValue` on unknown or duplicate targets).
+- `priority <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Deterministic precedence weight (higher wins, tie-broken by `Core` over `External` and lexicographically smallest `<plugin_id>`).
+- `window_slot <slot_id>` *(Required, `1..=1`, 1 `BareWord`)*: `ui_slot.id` referencing a `region window` slot declared in the same manifest (`ManifestMissingField("window_slot")` if omitted; `ManifestInvalidValue` if no matching `region window` `ui_slot` exists). When routed to this plugin, the Tile App Shell delivers `{ kind, label, newWindow, target, windowId }` to `<plugin_id>:<window_slot>` via `onOpenLink` (Core) or host-only `"shell:open-link"` (External iframe) alongside `launchParams` on fresh window spawns.
 
 #### 4. `wasm <block_id> <modified_utc> { ... }` *(Optional Singleton, `0..=1`)*
 
@@ -495,6 +503,10 @@ Every plugin integrates with `STRAT-CONFIG 0.9.0` through its verified `<plugin_
    2. Local per-device `file-handling` overrides in `config.nom` (`STRAT-CONFIG-008`: `external`, `none`, or `plugin` targeting a matching active plugin) take precedence over automatic plugin routing.
    3. Automatic active plugin resolution (`PluginRegistry::resolve_file_handler`) selects the winning active handler deterministically by: (a) highest numeric `priority`, (b) `PluginOrigin::Core` over `PluginOrigin::External`, and (c) lexicographically smallest `<plugin_id>`. When the winning `file_handler` declares `window_slot <slot_id>`, the Tile App Shell routes `shell.openVaultFile(relativePath, options)` directly to the registered Tile Window `<plugin_id>:<slot_id>` (preferring an existing window matched via `findWindowForVaultFile` unless `newWindow: true`) without opening or focusing a `vault_file_host` window; when `file_handler` omits `window_slot`, the Shell routes to `vault_file_host` hosting the custom element `ui.tag_name`. For `external_open`, the Shell launches via `transport.openFileExternally` directly without focusing `vault_file_host` (falling back only if OS launch fails).
    4. Unmatched files fall back to built-in UTF-8 `RawText` (for valid UTF-8 files up to `MAX_RAW_TEXT_FILE_BYTES = 2_097_152` / `2 MiB`) or `BinaryUnsupported` with OS external application handoff.
+4. **Registrable External Link Routing (`link_handler` & `shell.openExternalLink`):**
+   1. Plugins MAY declare up to `MAX_MANIFEST_LINK_HANDLERS` (`8`) `link_handler` blocks in `plugin.nom` specifying `targets` (`url`, `local_path`, or both), `window_slot <slot_id>` (matching a declared `ui_slot` with `region window`), and optional numeric `priority` (default `100`).
+   2. `CoreApi::list_link_handlers` and `CoreApi::set_link_handler` expose effective per-device `link-handling` routing (`external`, `none`, or `plugin:<plugin_id>`, defaulting to highest-priority active `link_handler` plugin or `external` OS browser / reveal-only OS file manager when unconfigured).
+   3. The App Shell routes inline external links through authoritative `shell.openExternalLink(kind, target, options)` (`frontend/shell/link_routing.js`): `"none"` stops without launching, `"plugin:<id>"` validates the active plugin's declared `link_handler` and `window_slot` and delivers `{ kind, label, newWindow, target, windowId }` to `onOpenLink` (or host-only `"shell:open-link"` in sandboxed iframes), and `"external"` delegates strictly validated `http(s)://` URLs to the OS browser or validated local paths to reveal-only OS file manager inspection (`openExternalUrl` / `openLocalPathInFileManager`). Non-Core invocations over `plugin-bridge/1` (`shell.openExternalLink` and `nom.openExternalLink`) require active user activation and interactive focus.
 
 ### 5.4 Declarative Sync Rules and Programmatic Sync Hooks (`STRAT-PLUGIN-017`)
 
@@ -625,7 +637,7 @@ Both verified Core plugins (`frontend/shell/plugin_api.js`) and sandboxed Extern
 
 `STRAT-PLUGIN 0.5.0-draft` is a **purely additive** extension over [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md):
 
-1. **Additive Manifest Fields (`plugin_spec 0.4.0`):** `plugin.nom` retains `plugin_spec 0.4.0` while adding optional `requires <plugin_id...>` on `plugin` and optional `window_slot <slot_id>` on `file_handler`. `.nomp` archive structure, `stratomicon-plugin-sha256-v1` digests, `STRAT-CONFIG 0.9.0` section tiers, declarative `.nom` views (`view_spec 0.1.0`), and Host-Guest WASM ABI v2 remain unchanged. Existing External plugins targeting `STRAT-PLUGIN 0.4.0` load and execute without modification.
+1. **Additive Manifest Fields (`plugin_spec 0.4.0`):** `plugin.nom` retains `plugin_spec 0.4.0` while adding optional `requires <plugin_id...>` on `plugin`, optional `window_slot <slot_id>` on `file_handler`, and optional `link_handler` blocks (`targets`, `window_slot`, `priority`). `.nomp` archive structure, `stratomicon-plugin-sha256-v1` digests, `STRAT-CONFIG 0.9.0` section tiers, declarative `.nom` views (`view_spec 0.1.0`), and Host-Guest WASM ABI v2 remain unchanged. Existing External plugins targeting `STRAT-PLUGIN 0.4.0` load and execute without modification.
 2. **Optional Core Plugin Parity & `app-images` / `app-gallery` Split:** Optional Core plugins (`origin core`, `required false`) now compile rulesets with `(RulesetOrigin::External, plugin.id)` and require `<plugin_id>::<noun>` directives on `entity_handler` / `block_handler` (matching ADR-0001). Bundled `app-images` is now optional (`required false`, `directive app-images::image`, `file_handler.window_slot viewer`, `placement none`, no Ribbon icon); vault image browsing and import move to the new optional Core plugin `app-gallery` (`requires app-images`, `window_mode single`, `placement top`). Existing `.nom` documents containing pre-split unprefixed `image` or legacy `app-images_image` blocks remain Layer-1-valid and lossless in Raw `.nom` mode (`NOM-EXT-001`), and may be migrated to `app-images::image` by renaming the block directive.
 3. **Adopting `context.shell.registerCommand`:**
    - Plugins adding Command Palette actions SHOULD call `const dispose = context.shell.registerCommand({ id, title, category, keywords, run })` during `activate()` or window mount and invoke `dispose()` on teardown (the host also revokes remaining commands automatically on unload).
@@ -924,6 +936,7 @@ ruleset 5pLgNmRs04 2026-12-24T00:00:00Z {
         allow_block config_section 0 8
         allow_block entity_handler 0 32
         allow_block file_handler 0 32
+        allow_block link_handler 0 8
         allow_block ruleset_file 0 16
         allow_block sync 0 1
         allow_block ui 0 1
@@ -1211,6 +1224,41 @@ ruleset 5pLgNmRs04 2026-12-24T00:00:00Z {
         field window_slot {
             name window_slot
             cardinality 0 1
+            arg 1 {
+                type ident
+                length 1 64
+            }
+        }
+    }
+
+    block_rule blk-link-handler 2026-12-27T00:00:00Z {
+        directive link_handler
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 4
+        field targets {
+            name targets
+            cardinality 1 1
+            arg rest {
+                type enum
+                values url local_path
+                min_args 1
+                max_args 2
+            }
+        }
+        field priority {
+            name priority
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 0 4294967295
+                default 100
+            }
+        }
+        field window_slot {
+            name window_slot
+            cardinality 1 1
             arg 1 {
                 type ident
                 length 1 64

@@ -41,6 +41,7 @@ interface StratomiconGlobalObject {
     innerWidth?: number;
     location?: Location;
     navigator?: Navigator;
+    open?: Window["open"];
     removeEventListener?: Window["removeEventListener"];
     setInterval?: typeof setInterval;
     setTimeout?: typeof setTimeout;
@@ -311,6 +312,7 @@ interface StratomiconTransport {
     listEntitiesPage?: (filter?: EntityFilter) => Promise<EntityPage>;
     listFileHandlers: () => Promise<FileHandlerPreference[]>;
     listFolders: () => Promise<string[]>;
+    listLinkHandlers?: () => Promise<LinkHandlerPreference[]>;
     listPlugins: () => Promise<PluginDescriptor[]>;
     listSyncConflicts?: () => Promise<SyncConflictReport[]>;
     listVaultFiles: () => Promise<VaultFileEntry[]>;
@@ -337,7 +339,9 @@ interface StratomiconTransport {
         newRelativePath: string,
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
+    openExternalUrl?: (url: string) => Promise<null>;
     openFileExternally: (relativePath: string) => Promise<null>;
+    openLocalPathInFileManager?: (path: string) => Promise<null>;
     openVault: (
         rawPath?: string | null,
         seedIfEmpty?: boolean,
@@ -585,6 +589,7 @@ interface StratomiconTransport {
     setEntityField?: (request: SetEntityFieldRequest) => Promise<EntityMutationResult>;
     setFileHandler: (extension: string, handler: string) => Promise<FileHandlerPreference[]>;
     setGlobalWasmEnabled: (enabled: boolean) => Promise<PluginDescriptor[]>;
+    setLinkHandler?: (target: LinkTargetKind, handler: string) => Promise<LinkHandlerPreference[]>;
     setPluginEnabled: (pluginId: string, enabled: boolean) => Promise<PluginDescriptor>;
     setPluginHostPermissions?: (
         pluginId: string,

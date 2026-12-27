@@ -17,7 +17,8 @@ use super::types::{ConfigTier, ConfigValue, MAX_KNOWN_VAULTS};
 use super::validation::{
     ensure_tier_allows_directive, ensure_tier_allows_option, expect_single_bare_word,
     is_forbidden_sync_secret_key, is_valid_config_key, is_valid_file_handling_key,
-    is_valid_plugin_namespace, parse_field_to_config_value, validate_core_option_value,
+    is_valid_link_handling_key, is_valid_plugin_namespace, parse_field_to_config_value,
+    validate_core_option_value,
 };
 
 /// Accumulated policy fields parsed from one raw `plugin <id>` sub-block for validation.
@@ -44,6 +45,7 @@ pub(super) fn validate_raw_config_blocks(
         }
         match block.directive.as_str() {
             "file-handling" => validate_raw_file_handling_block(block)?,
+            "link-handling" => validate_raw_link_handling_block(block)?,
             "plugins" => validate_raw_plugins_block(tier, block)?,
             "vaults" => validate_raw_vaults_block(block)?,
             _ => validate_raw_core_scalar_block(tier, block)?,
@@ -209,6 +211,24 @@ fn validate_raw_handler_sub_block(sub_block: &BlockNode) -> Result<(), CoreError
         (Some("plugin"), Some(id)) if is_valid_plugin_namespace(id) => Ok(()),
         _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
     }
+}
+
+/// Validates `handler <target>` sub-blocks inside a raw `link-handling` Top-Level Block.
+fn validate_raw_link_handling_block(block: &BlockNode) -> Result<(), CoreError> {
+    let mut seen_targets: BTreeSet<&str> = BTreeSet::new();
+    for member in &block.children {
+        let BlockMember::SubBlock(sub_block) = member else {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        };
+        if sub_block.directive != "handler" || !is_valid_link_handling_key(&sub_block.id) {
+            return Err(CoreError::ConfigInvalidKey);
+        }
+        if !seen_targets.insert(sub_block.id.as_str()) {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        }
+        validate_raw_handler_sub_block(sub_block)?;
+    }
+    Ok(())
 }
 
 /// Validates hash-pinning invariants and unique keys inside one raw `plugin <id>` sub-block.

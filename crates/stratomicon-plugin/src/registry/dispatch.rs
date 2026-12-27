@@ -12,12 +12,14 @@ use stratomicon_library::constant_time_eq_bytes;
 
 use crate::error::PluginError;
 use crate::manifest::types::{
-    BlockHandlerSpec, EntityHandlerSpec, FileHandlerSpec, PluginOrigin, PluginPermission,
+    BlockHandlerSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec, LinkTargetKind,
+    PluginOrigin, PluginPermission,
 };
 use crate::registry::types::{
     load_wasm_bytes_for_plan, PluginDescriptor, PreparedWasmInvocation, RegisteredPlugin,
 };
 use crate::routing::file::{self, FileHandlerCandidate, HandlerMatchRef, ResolvedFileHandler};
+use crate::routing::link::{self, LinkHandlerCandidate, LinkHandlerMatchRef, ResolvedLinkHandler};
 use crate::routing::nom::{
     self, BlockHandlerMatchRef, EntityHandlerMatchRef, ResolvedBlockHandler, ResolvedEntityHandler,
 };
@@ -109,6 +111,7 @@ pub(crate) fn describe_plugin_with_active_set(
         host_permissions_declared,
         id: entry.manifest.id.clone(),
         isolation_level: profile.isolation_level,
+        link_handlers: entry.manifest.link_handlers.clone(),
         missing_dependencies,
         name: entry.manifest.name.clone(),
         origin: entry.origin,
@@ -414,6 +417,33 @@ pub(crate) fn matching_file_handlers_for_extension(
     matches
 }
 
+/// Returns all currently active plugins declaring a link handler for `target`, sorted in
+/// deterministic precedence order.
+#[must_use]
+pub(crate) fn matching_link_handlers_for_target(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    target: LinkTargetKind,
+) -> Vec<LinkHandlerCandidate> {
+    let active_ids = evaluate_effective_active_set(plugins, policy);
+    let mut matches = Vec::new();
+    for entry in plugins.values() {
+        if !active_ids.contains(entry.manifest.id.as_str()) {
+            continue;
+        }
+        if let Some(handler) = link::find_best_link_handler(&entry.manifest.link_handlers, target) {
+            matches.push(LinkHandlerCandidate {
+                handler: handler.clone(),
+                origin: entry.origin,
+                plugin_id: entry.manifest.id.clone(),
+                plugin_name: entry.manifest.name.clone(),
+            });
+        }
+    }
+    matches.sort_unstable_by(link::compare_candidate_precedence);
+    matches
+}
+
 /// Looks up `plugin_id` and rejects missing or currently inactive plugins.
 pub(crate) fn require_active_plugin<'a>(
     plugins: &'a BTreeMap<String, RegisteredPlugin>,
@@ -549,6 +579,51 @@ pub(crate) fn resolve_file_handler_for_plugin(
         normalized_mime.as_deref(),
     )?;
     Some(build_resolved_file_handler(policy, entry, handler))
+}
+
+/// Resolves the highest-precedence active registered link handler matching `target`.
+#[must_use]
+pub(crate) fn resolve_link_handler(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    target: LinkTargetKind,
+) -> Option<ResolvedLinkHandler> {
+    let active_ids = evaluate_effective_active_set(plugins, policy);
+    let mut best_match: Option<(&RegisteredPlugin, &LinkHandlerSpec)> = None;
+    for entry in plugins.values() {
+        if !active_ids.contains(entry.manifest.id.as_str()) {
+            continue;
+        }
+        if let Some(handler) = link::find_best_link_handler(&entry.manifest.link_handlers, target) {
+            best_match = Some(select_higher_link_handler(best_match, (entry, handler)));
+        }
+    }
+    let (winner, handler) = best_match?;
+    Some(link::build_resolved_link_handler(
+        &winner.manifest,
+        winner.origin,
+        handler,
+    ))
+}
+
+/// Resolves a matching active link handler belonging strictly to `plugin_id`.
+#[must_use]
+pub(crate) fn resolve_link_handler_for_plugin(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+    target: LinkTargetKind,
+) -> Option<ResolvedLinkHandler> {
+    let entry = plugins.get(plugin_id)?;
+    if !is_entry_active(plugins, policy, entry) {
+        return None;
+    }
+    let handler = link::find_best_link_handler(&entry.manifest.link_handlers, target)?;
+    Some(link::build_resolved_link_handler(
+        &entry.manifest,
+        entry.origin,
+        handler,
+    ))
 }
 
 /// Resolves effective declarative sync rules for `relative_path`.
@@ -793,6 +868,31 @@ fn select_higher_entity_handler<'a>(
         plugin_id: &best.0.manifest.id,
     };
     if nom::is_higher_entity_precedence(candidate_ref, best_ref) {
+        candidate
+    } else {
+        best
+    }
+}
+
+/// Compares two matching `(plugin, link_handler)` candidates using deterministic precedence order.
+fn select_higher_link_handler<'a>(
+    current: Option<(&'a RegisteredPlugin, &'a LinkHandlerSpec)>,
+    candidate: (&'a RegisteredPlugin, &'a LinkHandlerSpec),
+) -> (&'a RegisteredPlugin, &'a LinkHandlerSpec) {
+    let Some(best) = current else {
+        return candidate;
+    };
+    let candidate_ref = LinkHandlerMatchRef {
+        handler: candidate.1,
+        origin: candidate.0.origin,
+        plugin_id: &candidate.0.manifest.id,
+    };
+    let best_ref = LinkHandlerMatchRef {
+        handler: best.1,
+        origin: best.0.origin,
+        plugin_id: &best.0.manifest.id,
+    };
+    if link::is_higher_precedence(candidate_ref, best_ref) {
         candidate
     } else {
         best

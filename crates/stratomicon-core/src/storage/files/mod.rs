@@ -10,10 +10,11 @@ mod ops;
 mod types;
 
 pub use self::types::{
-    DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
-    OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
-    VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_PLUGIN_ASSET_BYTES,
-    MAX_VAULT_BINARY_BYTES, MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
+    DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, LinkHandlerPluginOption,
+    LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
+    VaultBinaryFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
+    DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
+    MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
 };
 
 pub(crate) use self::file_store::{ensure_vault_directories, FileStore};

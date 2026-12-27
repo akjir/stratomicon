@@ -50,6 +50,9 @@ pub const MAX_MANIFEST_FILE_HANDLERS: usize = 32;
 /// Maximum permitted target entity directives in one `block_handler.applies_to` field.
 pub const MAX_MANIFEST_HANDLER_TARGETS: usize = 64;
 
+/// Maximum permitted `link_handler` blocks inside a single plugin manifest (`STRAT-PLUGIN-006`).
+pub const MAX_MANIFEST_LINK_HANDLERS: usize = 16;
+
 /// Maximum permitted Unicode scalar count for `plugin.name` and `ui_slot.title`.
 pub const MAX_MANIFEST_NAME_SCALARS: usize = 128;
 
@@ -233,6 +236,49 @@ pub struct FileHandlerSpec {
     pub window_slot: Option<String>,
 }
 
+/// Declarative external link or local-path handler registered by a plugin manifest (`STRAT-PLUGIN-005`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkHandlerSpec {
+    /// Numeric precedence; higher values win during handler conflict resolution.
+    pub priority: u32,
+    /// Link target kinds handled by this entry (`url` and/or `local_path`).
+    pub targets: Vec<LinkTargetKind>,
+    /// `ui_slot` (`region window`) identifier opening handled links in this plugin's Tile Window.
+    pub window_slot: String,
+}
+
+/// Supported link target category routed through configurable Link handling preferences.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTargetKind {
+    /// Local OS filesystem path (`file:///...`, `/...`, `~/...`, or `C:/...`).
+    LocalPath,
+    /// Safe web URL (`http://` or `https://`).
+    Url,
+}
+
+impl LinkTargetKind {
+    /// Returns the canonical lowercase target identifier (`"url"` or `"local_path"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalPath => "local_path",
+            Self::Url => "url",
+        }
+    }
+
+    /// Parses a manifest or config link-target token into [`LinkTargetKind`].
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "local_path" => Some(Self::LocalPath),
+            "url" => Some(Self::Url),
+            _ => None,
+        }
+    }
+}
+
 /// Validated parsed representation of a `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest file.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -254,6 +300,9 @@ pub struct PluginManifest {
     pub file_handlers: Vec<FileHandlerSpec>,
     /// Canonical lowercase plugin identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
     pub id: String,
+    /// Declared external URL and local-path handlers.
+    #[serde(default)]
+    pub link_handlers: Vec<LinkHandlerSpec>,
     /// Human-readable Sentence-case plugin display name.
     pub name: String,
     /// Declared provenance verified against loader scan tier (`core` or `external`).
@@ -293,13 +342,14 @@ impl PluginManifest {
     }
 
     /// Returns true when the manifest declares any frontend JavaScript UI surface
-    /// (`ui`, `ui_slot`, `entity_handler`, or `block_handler`).
+    /// (`ui`, `ui_slot`, `entity_handler`, `block_handler`, or `link_handler`).
     #[must_use]
     pub fn has_ui_script(&self) -> bool {
         self.ui.is_some()
             || !self.ui_slots.is_empty()
             || !self.entity_handlers.is_empty()
             || !self.block_handlers.is_empty()
+            || !self.link_handlers.is_empty()
     }
 
     /// Returns all desktop host-privileged permissions declared by this manifest in sorted order.

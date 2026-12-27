@@ -79,6 +79,25 @@ export function normalizeFolderList(payload, transportKind) {
 }
 
 /**
+ * Validates an array of local external link handling preferences (`url`, `local_path`).
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<LinkHandlerPreference>}
+ */
+export function normalizeLinkHandlerList(payload, transportKind) {
+    const rawEntries = requireArray(
+        payload,
+        "Backend returned an invalid link handler list.",
+        transportKind
+    );
+    const entries = [];
+    for (const entry of rawEntries) {
+        entries.push(normalizeLinkHandlerEntry(entry, transportKind));
+    }
+    return entries;
+}
+
+/**
  * Validates a moved or renamed vault file payload returned by `moveVaultFile` or `pluginMoveVaultFile`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
@@ -477,6 +496,72 @@ function normalizeFileHandlerOption(payload, transportKind) {
         origin: record.origin,
         pluginId: record.pluginId,
         pluginName: record.pluginName,
+    };
+}
+
+/**
+ * Validates one local link handling preference entry returned by `listLinkHandlers` or `setLinkHandler`.
+ * @param {unknown} payload Raw deserialized preference row.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LinkHandlerPreference}
+ */
+function normalizeLinkHandlerEntry(payload, transportKind) {
+    const message = "Backend returned an invalid link handler preference.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidCore =
+        (record.target === "url" || record.target === "local_path") &&
+        typeof record.effectiveHandler === "string" &&
+        record.effectiveHandler.length > 0 &&
+        Array.isArray(record.availablePlugins);
+    const hasValidOptional =
+        (record.configuredHandler === null ||
+            record.configuredHandler === undefined ||
+            typeof record.configuredHandler === "string") &&
+        (record.defaultPluginId === null ||
+            record.defaultPluginId === undefined ||
+            typeof record.defaultPluginId === "string");
+    if (!hasValidCore || !hasValidOptional) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const rawAvailablePlugins = /** @type {Array<unknown>} */ (record.availablePlugins);
+    const availablePlugins = [];
+    for (const option of rawAvailablePlugins) {
+        availablePlugins.push(normalizeLinkHandlerOption(option, transportKind));
+    }
+    return {
+        availablePlugins,
+        configuredHandler: /** @type {string | null} */ (record.configuredHandler ?? null),
+        defaultPluginId: /** @type {string | null} */ (record.defaultPluginId ?? null),
+        effectiveHandler: /** @type {string} */ (record.effectiveHandler),
+        target: /** @type {LinkTargetKind} */ (record.target),
+    };
+}
+
+/**
+ * Validates one active plugin handler choice inside a link handler preference entry.
+ * @param {unknown} payload Raw deserialized plugin option.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LinkHandlerPluginOption}
+ */
+function normalizeLinkHandlerOption(payload, transportKind) {
+    const message = "Backend returned an invalid link handler plugin option.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.handlerId !== "string" ||
+        typeof record.origin !== "string" ||
+        typeof record.pluginId !== "string" ||
+        typeof record.pluginName !== "string" ||
+        typeof record.windowSlot !== "string" ||
+        record.windowSlot.trim().length === 0
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        handlerId: record.handlerId,
+        origin: record.origin,
+        pluginId: record.pluginId,
+        pluginName: record.pluginName,
+        windowSlot: record.windowSlot.trim(),
     };
 }
 

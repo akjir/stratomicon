@@ -6,8 +6,9 @@
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     DeletedFolder, FileDispatchResult, FileHandlerPluginOption, FileHandlerPreferenceEntry,
-    FileHandlerSpec, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
-    ResolvedSyncRules, VaultBinaryFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
+    FileHandlerSpec, LinkHandlerPluginOption, LinkHandlerPreferenceEntry, MovedVaultFile,
+    OpenedVaultFile, RawTextFileDetail, RenamedFolder, ResolvedSyncRules, VaultBinaryFile,
+    VaultFileEntry, VaultFileFilter, VaultFilePage,
 };
 
 use crate::entities::{EntityDetailDto, NomDiagnosticDto};
@@ -173,6 +174,66 @@ impl From<FileHandlerPreferenceEntry> for FileHandlerPreferenceDto {
             effective_handler: entry.effective_handler,
             extension: entry.extension,
             is_binary: entry.is_binary,
+        }
+    }
+}
+
+/// Serializable active plugin handler choice for an external link target kind.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkHandlerPluginOptionDto {
+    /// Canonical option value (`"plugin:<plugin_id>"`).
+    pub handler_id: String,
+    /// Provenance string (`"core"` or `"external"`).
+    pub origin: &'static str,
+    /// Stable lowercase plugin identifier.
+    pub plugin_id: String,
+    /// Human-readable plugin display name.
+    pub plugin_name: String,
+    /// Declared `region window` slot identifier opened by this link handler.
+    pub window_slot: String,
+}
+
+impl From<LinkHandlerPluginOption> for LinkHandlerPluginOptionDto {
+    fn from(option: LinkHandlerPluginOption) -> Self {
+        Self {
+            handler_id: option.handler_id,
+            origin: option.origin.as_str(),
+            plugin_id: option.plugin_id,
+            plugin_name: option.plugin_name,
+            window_slot: option.window_slot,
+        }
+    }
+}
+
+/// Serializable local link handling preference row for one external link target (`url` or `local_path`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkHandlerPreferenceDto {
+    /// Active plugins declaring a link handler for this target in precedence order.
+    pub available_plugins: Vec<LinkHandlerPluginOptionDto>,
+    /// Explicit local override from `config.nom`, or `None` for automatic default.
+    pub configured_handler: Option<String>,
+    /// Winning active plugin identifier selected automatically when no override is configured.
+    pub default_plugin_id: Option<String>,
+    /// Effective active handler (`"external"`, `"none"`, or `"plugin:<plugin_id>"`).
+    pub effective_handler: String,
+    /// Canonical link target identifier (`"url"` or `"local_path"`).
+    pub target: String,
+}
+
+impl From<LinkHandlerPreferenceEntry> for LinkHandlerPreferenceDto {
+    fn from(entry: LinkHandlerPreferenceEntry) -> Self {
+        Self {
+            available_plugins: entry
+                .available_plugins
+                .into_iter()
+                .map(LinkHandlerPluginOptionDto::from)
+                .collect(),
+            configured_handler: entry.configured_handler,
+            default_plugin_id: entry.default_plugin_id,
+            effective_handler: entry.effective_handler,
+            target: entry.target,
         }
     }
 }

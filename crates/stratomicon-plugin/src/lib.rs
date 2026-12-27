@@ -24,17 +24,18 @@ pub use crate::manifest::{
     is_valid_custom_element_tag, is_valid_plugin_identifier, normalize_plugin_relative_path,
     parse_plugin_manifest, validate_manifest_runtime_path, validate_vault_seed_target_path,
     BlockHandlerSpec, ConfigSectionSpec, ConfigTierPolicy, EntityHandlerSpec, FileHandlerMode,
-    FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec,
-    SlotPlacement, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmDependencyMode,
-    WasmMode, WasmSpec, WindowCapability, WindowMode, DEFAULT_HANDLER_PRIORITY,
-    DEFAULT_UI_SLOT_ORDER, DEFAULT_WINDOW_MIN_HEIGHT, DEFAULT_WINDOW_MIN_WIDTH,
-    MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_MODULES,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES, MAX_MANIFEST_DEPTH,
-    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_HANDLER_TARGETS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS,
-    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
-    MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH,
-    PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
+    FileHandlerSpec, LinkHandlerSpec, LinkTargetKind, PluginManifest, PluginOrigin,
+    PluginPermission, RulesetDeclSpec, SlotPlacement, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
+    ViewDeclSpec, WasmDependencyMode, WasmMode, WasmSpec, WindowCapability, WindowMode,
+    DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, DEFAULT_WINDOW_MIN_HEIGHT,
+    DEFAULT_WINDOW_MIN_WIDTH, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES,
+    MAX_MANIFEST_DEPTH, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
+    MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_RULESETS,
+    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
+    MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES, MAX_WINDOW_MIN_HEIGHT,
+    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
+    PLUGIN_SPEC_VERSION,
 };
 pub use crate::package::{
     compute_directory_package_sha256, has_nomp_extension, ConditionalPluginAssetRead,
@@ -55,6 +56,7 @@ pub use crate::routing::classifier::{
     MAX_RAW_TEXT_FILE_BYTES, TEXT_SNIFF_BYTES,
 };
 pub use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
+pub use crate::routing::link::{LinkHandlerCandidate, ResolvedLinkHandler, KNOWN_LINK_TARGETS};
 pub use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 pub use crate::security::{
     classify_risk, classify_risk_metadata, classify_trust_profile, PluginCodeAuditability,

@@ -7,15 +7,25 @@
  */
 
 const ALLOWED_HTTP_PROTOCOLS = new Set(["http:", "https:"]);
+const BIDI_OR_CONTROL_PATTERN =
+    /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
 const DEFAULT_TIMEOUT_MS = 10000;
 const FORBIDDEN_LOG_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const LEADING_DOT_SLASH_PATTERN = /^\.\//;
+const MAX_EXTERNAL_URL_BYTES = 2048;
+const MAX_LOCAL_PATH_BYTES = 2048;
 const MAX_LOG_FIELD_COUNT = 24;
 const MAX_LOG_FIELD_KEY_CHARS = 64;
 const MAX_LOG_FIELD_VALUE_CHARS = 512;
 const MAX_PLUGIN_LOG_BATCH_SIZE = 32;
 const PLUGIN_ID_URL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const TRAILING_SLASH_PATTERN = /\/+$/;
+const URL_PORT_PATTERN = /^[1-9]\d{0,4}$/;
+const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
+const UTF8_ENCODER = new TextEncoder();
+const WINDOWS_DRIVE_COLON_PATTERN = /^[A-Za-z]:/;
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:[/\\]/;
+const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:(?:$|[/\\])/;
 
 /** @type {Map<string, (adapter: StratomiconTransport, parameters: Record<string, any>) => Promise<unknown>>} */
 const TRANSPORT_CALL_HANDLERS = new Map([
@@ -357,6 +367,68 @@ export class TransportError extends Error {
 }
 
 /**
+ * Validates an external `http://` or `https://` URL before OS browser launch, matching Rust
+ * `stratomicon_library::uri::is_valid_http_url`.
+ * @param {unknown} rawUrl Candidate external URL.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {string}
+ */
+export function assertValidExternalHttpUrl(rawUrl, transportKind) {
+    if (typeof rawUrl !== "string") {
+        throw new TransportError(
+            "external_open_failed",
+            "External URL must be a valid HTTP or HTTPS address.",
+            transportKind
+        );
+    }
+    const trimmed = rawUrl.trim();
+    if (!isValidExternalHttpUrl(trimmed)) {
+        const afterScheme = trimmed.startsWith("https://")
+            ? trimmed.slice(8)
+            : trimmed.startsWith("http://")
+              ? trimmed.slice(7)
+              : "";
+        const authorityEnd = afterScheme.search(/[/?#]/);
+        const rawAuthority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+        if (rawAuthority.includes("@")) {
+            throw new TransportError(
+                "external_open_failed",
+                "External URL must not include embedded credentials.",
+                transportKind
+            );
+        }
+        throw new TransportError(
+            "external_open_failed",
+            "External URL must be a valid HTTP or HTTPS address without credentials or control characters.",
+            transportKind
+        );
+    }
+    return trimmed;
+}
+
+/**
+ * Validates a local OS path or `file:///` URI string before passing it to the transport layer,
+ * matching Rust `stratomicon_library::uri::is_valid_inline_local_path`.
+ * @param {unknown} rawPath Candidate local path string.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {string}
+ */
+export function assertValidLocalPathInput(rawPath, transportKind) {
+    if (typeof rawPath !== "string") {
+        throw new TransportError("invalid_path", "Local path must be a non-empty string.", transportKind);
+    }
+    const trimmed = rawPath.trim();
+    if (!isValidInlineLocalPath(trimmed)) {
+        throw new TransportError(
+            "invalid_path",
+            "Local path must be an absolute, home, or file:/// path without traversal or control characters.",
+            transportKind
+        );
+    }
+    return trimmed;
+}
+
+/**
  * Builds the platform-appropriate custom protocol origin for Tauri v2 (`stratomicon-plugin`).
  *
  * Matches Tauri v2's `convertFileSrc` contract: Windows and Android WebViews serve custom
@@ -426,6 +498,60 @@ export function encodeRelativePathSegments(rawPath) {
         encoded.push(encodeURIComponent(segment));
     }
     return encoded.length > 0 ? encoded.join("/") : null;
+}
+
+/**
+ * Returns true when `raw` is a safe lowercase `http://` or `https://` URL matching Rust
+ * `stratomicon_library::uri::is_valid_http_url`.
+ * @param {unknown} raw Candidate URL string.
+ * @returns {boolean}
+ */
+export function isValidExternalHttpUrl(raw) {
+    if (typeof raw !== "string" || raw.length === 0) {
+        return false;
+    }
+    const afterScheme = raw.startsWith("http://")
+        ? raw.slice(7)
+        : raw.startsWith("https://")
+          ? raw.slice(8)
+          : null;
+    if (afterScheme === null || computeUtf8ByteLength(raw) > MAX_EXTERNAL_URL_BYTES) {
+        return false;
+    }
+    if (raw.includes(" ") || raw.includes("\\") || BIDI_OR_CONTROL_PATTERN.test(raw)) {
+        return false;
+    }
+    const authorityEnd = afterScheme.search(/[/?#]/);
+    const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+    return isValidUrlAuthority(authority);
+}
+
+/**
+ * Returns true when `raw` is a safe inline local path (`file:///...`, Unix `/...`, home `~/...`,
+ * or Windows `C:/...` / `C:\...`), matching Rust `stratomicon_library::uri::is_valid_inline_local_path`.
+ * @param {unknown} raw Candidate local path string.
+ * @returns {boolean}
+ */
+export function isValidInlineLocalPath(raw) {
+    if (typeof raw !== "string" || raw.length === 0 || raw.trim() !== raw) {
+        return false;
+    }
+    if (
+        BIDI_OR_CONTROL_PATTERN.test(raw) ||
+        computeUtf8ByteLength(raw) > MAX_LOCAL_PATH_BYTES
+    ) {
+        return false;
+    }
+    if (raw.startsWith("file:///")) {
+        return !raw.includes(" ") && normalizeFileUriToLocalPath(raw) !== null;
+    }
+    if (raw.startsWith("file://")) {
+        return false;
+    }
+    if (!hasSupportedLocalPathPrefix(raw)) {
+        return false;
+    }
+    return !hasParentTraversalSegment(raw);
 }
 
 /**
@@ -822,8 +948,167 @@ function sanitizeFilePickerFilters(rawFilters) {
     return filters;
 }
 
+function computeUtf8ByteLength(text) {
+    let bytes = 0;
+    for (let index = 0; index < text.length; ) {
+        const codePoint = text.codePointAt(index);
+        if (codePoint === undefined) {
+            break;
+        }
+        if (codePoint <= 0x7f) {
+            bytes += 1;
+            index += 1;
+        } else if (codePoint <= 0x7ff) {
+            bytes += 2;
+            index += 1;
+        } else if (codePoint <= 0xffff) {
+            bytes += 3;
+            index += 1;
+        } else {
+            bytes += 4;
+            index += 2;
+        }
+    }
+    return bytes;
+}
+
+function decodePercentUtf8Strict(raw) {
+    const encoded = UTF8_ENCODER.encode(raw);
+    const decodedBytes = [];
+    for (let index = 0; index < encoded.length; index += 1) {
+        const current = encoded[index];
+        if (current === 0) {
+            return null;
+        }
+        if (current === 0x25) {
+            if (index + 2 >= encoded.length) {
+                return null;
+            }
+            const high = decodeHexNibble(encoded[index + 1]);
+            const low = decodeHexNibble(encoded[index + 2]);
+            if (high === null || low === null) {
+                return null;
+            }
+            const byteValue = (high << 4) | low;
+            if (byteValue === 0) {
+                return null;
+            }
+            decodedBytes.push(byteValue);
+            index += 2;
+        } else {
+            decodedBytes.push(current);
+        }
+    }
+    try {
+        return UTF8_DECODER_FATAL.decode(new Uint8Array(decodedBytes));
+    } catch {
+        return null;
+    }
+}
+
+function decodeHexNibble(byteValue) {
+    if (byteValue >= 0x30 && byteValue <= 0x39) {
+        return byteValue - 0x30;
+    }
+    if (byteValue >= 0x61 && byteValue <= 0x66) {
+        return byteValue - 0x61 + 10;
+    }
+    if (byteValue >= 0x41 && byteValue <= 0x46) {
+        return byteValue - 0x41 + 10;
+    }
+    return null;
+}
+
+function hasParentTraversalSegment(text) {
+    for (const segment of text.split(/[/\\]/)) {
+        if (segment === "..") {
+            return true;
+        }
+    }
+    return false;
+}
+
+function hasSupportedLocalPathPrefix(raw) {
+    if (raw.startsWith("/")) {
+        return !raw.startsWith("//");
+    }
+    if (raw === "~") {
+        return true;
+    }
+    if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+        const rest = raw.slice(2);
+        return (
+            !rest.startsWith("/") &&
+            !rest.startsWith("\\") &&
+            !WINDOWS_DRIVE_COLON_PATTERN.test(rest)
+        );
+    }
+    return WINDOWS_DRIVE_PREFIX_PATTERN.test(raw);
+}
+
 function isPlainFieldBag(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidUrlAuthority(authority) {
+    if (authority.length === 0 || authority.includes("@")) {
+        return false;
+    }
+    if (authority.startsWith("[")) {
+        const closeIndex = authority.indexOf("]");
+        if (closeIndex <= 1) {
+            return false;
+        }
+        const interior = authority.slice(1, closeIndex);
+        if (interior.includes("[") || interior.includes("]")) {
+            return false;
+        }
+        const trailing = authority.slice(closeIndex + 1);
+        if (trailing.length === 0) {
+            return true;
+        }
+        return trailing.startsWith(":") && isValidUrlPort(trailing.slice(1));
+    }
+    if (authority.includes("[") || authority.includes("]")) {
+        return false;
+    }
+    const colonIndex = authority.indexOf(":");
+    if (colonIndex === -1) {
+        return true;
+    }
+    return colonIndex > 0 && isValidUrlPort(authority.slice(colonIndex + 1));
+}
+
+function isValidUrlPort(port) {
+    if (!URL_PORT_PATTERN.test(port)) {
+        return false;
+    }
+    const numeric = Number(port);
+    return numeric >= 1 && numeric <= 65535;
+}
+
+function normalizeFileUriToLocalPath(raw) {
+    if (!raw.startsWith("file:///")) {
+        return null;
+    }
+    const encodedPath = raw.slice("file://".length);
+    if (encodedPath.length === 0 || BIDI_OR_CONTROL_PATTERN.test(encodedPath)) {
+        return null;
+    }
+    const decoded = decodePercentUtf8Strict(encodedPath);
+    if (
+        decoded === null ||
+        decoded.length === 0 ||
+        computeUtf8ByteLength(decoded) > MAX_LOCAL_PATH_BYTES ||
+        BIDI_OR_CONTROL_PATTERN.test(decoded)
+    ) {
+        return null;
+    }
+    const normalized = WINDOWS_FILE_URI_DRIVE_PATTERN.test(decoded) ? decoded.slice(1) : decoded;
+    if (normalized.startsWith("//") || normalized.startsWith("\\\\")) {
+        return null;
+    }
+    return hasParentTraversalSegment(normalized) ? null : normalized;
 }
 
 function stringifyLogFieldValue(value) {

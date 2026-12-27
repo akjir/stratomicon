@@ -545,6 +545,7 @@ mod tests {
                 entity_id: format!("7fLoOd00{plugin_index:02}"),
                 file_handlers: Vec::new(),
                 id: format!("ext-flood-{plugin_index:02}"),
+                link_handlers: Vec::new(),
                 name: format!("Flood {plugin_index}"),
                 origin: PluginOrigin::External,
                 permissions: Vec::new(),

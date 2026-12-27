@@ -16,6 +16,7 @@ import { validateNomStringControl } from "../../plugins/core/app-docs/ui/block_u
 import { resolveContextMenuItems } from "../../plugins/core/app-docs/ui/context_menu_items.js";
 import { mountDisplayBlockCard } from "../../plugins/core/app-docs/ui/display_block_frame.js";
 import { validateDraftNomFile } from "../../plugins/core/app-docs/ui/editor_model.js";
+import { renderInlineFragment, resolveLinkDisplayText } from "../../plugins/core/app-docs/ui/inline.js";
 import { startInlineEdit } from "../../plugins/core/app-docs/ui/inline_edit_session.js";
 import { formatListBlockDisplayText } from "../../plugins/core/app-docs/ui/list_block_component.js";
 import {
@@ -2692,4 +2693,161 @@ test("<stratomicon-divider-block> renders resting <hr>, opens edit frame in Edit
         "keep-divider-ext",
         "divider must preserve unrecognized fields losslessly (NOM-EXT-001)"
     );
+});
+
+test("explicit block link labels omit :blockId suffix, NOM-LEX-003 property keys validate cleanly, and external links render with click/context-menu actions", () => {
+    const documentObject = createMockDocument();
+    registerCoreNomComponents({
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    });
+    const entityLookup = new Map([
+        [WELCOME_ENTITY_ID, { id: WELCOME_ENTITY_ID, titlePlain: "Welcome Guide" }],
+    ]);
+
+    // 1. Explicit label omits :blockId while unlabeled block link keeps :blockId; tooltip always preserves :blockId.
+    const openedExternal = [];
+    const navigated = [];
+    const fragment = renderInlineFragment(
+        documentObject,
+        `**[[${WELCOME_ENTITY_ID}:b1|Custom Label]]** [[${WELCOME_ENTITY_ID}:b2]] *[Docs](https://example.com/spec)* [Folder](/home/user/docs)`,
+        entityLookup,
+        (targetId, blockId) => navigated.push({ blockId, targetId }),
+        {
+            onOpenExternalLink(kind, target, options) {
+                openedExternal.push({ kind, label: options?.label ?? null, target });
+                return true;
+            },
+        }
+    );
+    const host = documentObject.createElement("div");
+    host.appendChild(fragment);
+
+    const strongNode = host.querySelector("strong");
+    assert.ok(strongNode, "bold span must render as <strong>");
+    const customChip = strongNode.querySelector(".nom-link");
+    assert.ok(customChip, "nested [[...]] inside bold must render as .nom-link inside <strong>");
+    assert.equal(customChip.textContent, "Custom Label", "explicit label must NOT append :b1");
+    assert.equal(customChip.title, `${WELCOME_ENTITY_ID}:b1`, "tooltip must keep canonical entityId:blockId");
+
+    const allInternalChips = host.querySelectorAll(".nom-link");
+    assert.equal(allInternalChips.length, 2, "external links must NOT carry .nom-link class");
+    assert.equal(allInternalChips[1].textContent, "Welcome Guide :b2");
+    assert.equal(
+        resolveLinkDisplayText({ blockId: "b1", label: "Custom Label", targetId: WELCOME_ENTITY_ID }, entityLookup),
+        "Custom Label"
+    );
+
+    const emNode = host.querySelector("em");
+    assert.ok(emNode, "italic span must render as <em>");
+    const urlLink = emNode.querySelector("a.nom-external-link");
+    assert.ok(urlLink, "URL inside italic must render as <a class='nom-external-link'> inside <em>");
+    assert.equal(urlLink.getAttribute("href"), "https://example.com/spec");
+    assert.equal(urlLink.getAttribute("rel"), "noopener noreferrer");
+    assert.equal(urlLink.textContent, "Docs");
+    assert.equal(urlLink.dataset.externalLinkKind, "url");
+    assert.equal(urlLink.dataset.externalLinkTarget, "https://example.com/spec");
+
+    const localLink = host.querySelector(".nom-local-path-link");
+    assert.ok(localLink, "local path link must render as span.nom-local-path-link");
+    assert.equal(localLink.tagName, "SPAN");
+    assert.equal(localLink.getAttribute("role"), "link");
+    assert.equal(localLink.textContent, "Folder");
+
+    // Click and keyboard activation invoke onOpenExternalLink, while active text selection suppresses click.
+    urlLink.dispatchEvent({ preventDefault() {}, stopPropagation() {}, type: "click" });
+    localLink.dispatchEvent({ stopPropagation() {}, type: "click" });
+    localLink.dispatchEvent({ key: "Enter", preventDefault() {}, stopPropagation() {}, type: "keydown" });
+    documentObject.getSelection = () => ({ isCollapsed: false, toString: () => "Docs" });
+    urlLink.dispatchEvent({ preventDefault() {}, stopPropagation() {}, type: "click" });
+    documentObject.getSelection = () => ({ isCollapsed: true, toString: () => "" });
+    assert.deepEqual(openedExternal, [
+        { kind: "url", label: "Docs", target: "https://example.com/spec" },
+        { kind: "local_path", label: "Folder", target: "/home/user/docs" },
+        { kind: "local_path", label: "Folder", target: "/home/user/docs" },
+    ]);
+    assert.equal(navigated.length, 0);
+
+    // 2. Display-mode context menu on URL and local-path links.
+    const textBlock = makeBlock("text", "tXtE", [
+        { arguments: [{ kind: "quoted", value: "[Docs](https://example.com/spec) [Folder](/home/user/docs)" }], name: "body" },
+    ]);
+    const card = documentObject.createElement("section");
+    card.className = "block-card";
+    card.dataset.blockId = "tXtE";
+    card.appendChild(urlLink);
+    card.appendChild(localLink);
+    const contextOpened = [];
+    const contextCopied = [];
+    const baseContext = {
+        actions: {
+            copyText(text, label) {
+                contextCopied.push({ label, text });
+            },
+            navigateLink() {},
+            openExternalLink(kind, target, label) {
+                contextOpened.push({ kind, label, target });
+            },
+            setEditMode() {},
+            setRawMode() {},
+        },
+        pane: {
+            activeDetail: {
+                file: { deleted: [], entity: { blocks: [textBlock], directive: "document", fields: [], id: WELCOME_ENTITY_ID }, nomVersion: "1.0.0" },
+            },
+            draftFile: null,
+            editMode: false,
+            paneId: "win-1",
+            rawMode: false,
+        },
+        paneId: "win-1",
+        state: { entityLookup },
+    };
+    const urlMenu = resolveContextMenuItems(urlLink, baseContext);
+    assert.ok(urlMenu.some((item) => item.label === "Open link"));
+    assert.ok(urlMenu.some((item) => item.label === "Copy URL"));
+    assert.ok(urlMenu.some((item) => item.label === "Copy link text"));
+    urlMenu.find((item) => item.label === "Open link").onSelect();
+    urlMenu.find((item) => item.label === "Copy URL").onSelect();
+
+    const localMenu = resolveContextMenuItems(localLink, baseContext);
+    assert.ok(localMenu.some((item) => item.label === "Reveal in file manager"));
+    assert.ok(localMenu.some((item) => item.label === "Copy path"));
+    assert.ok(localMenu.some((item) => item.label === "Copy link text"));
+    localMenu.find((item) => item.label === "Reveal in file manager").onSelect();
+    localMenu.find((item) => item.label === "Copy path").onSelect();
+    assert.deepEqual(contextOpened, [
+        { kind: "url", label: "Docs", target: "https://example.com/spec" },
+        { kind: "local_path", label: "Folder", target: "/home/user/docs" },
+    ]);
+    assert.deepEqual(contextCopied, [
+        { label: "URL", text: "https://example.com/spec" },
+        { label: "path", text: "/home/user/docs" },
+    ]);
+
+    // 3. NOM-LEX-003 property key parity in isValidDirectiveName, properties editor, and draft validation.
+    for (const validKey of ["Status", "_private", "Due_Date", "Display-Name", "Acme::Field_1", "_ns::_key"]) {
+        assert.equal(isValidDirectiveName(validKey), true, `NOM-LEX-003 must accept ${validKey}`);
+    }
+    for (const invalidKey of ["", "7z", "-leading", "Bad Key", "a:b", "a::b::c"]) {
+        assert.equal(isValidDirectiveName(invalidKey), false, `NOM-LEX-003 must reject ${invalidKey}`);
+    }
+    const propsBlock = makeBlock("properties", "pRpN", [
+        { arguments: [{ kind: "quoted", value: "Ready" }], name: "Status" },
+        { arguments: [{ kind: "quoted", value: "Hidden" }], name: "_private" },
+    ]);
+    const propsEl = documentObject.createElement("stratomicon-properties-block");
+    propsEl.setPluginContext({
+        nom: { block: propsBlock, isEditing: true, onDirtyChange() {}, readOnly: false },
+    });
+    const keyInputs = propsEl.querySelectorAll(".prop-key-input");
+    assert.equal(keyInputs.length, 2);
+    assert.equal(keyInputs[0].classList.contains("input-invalid"), false, "Status key must not be marked invalid");
+    assert.equal(keyInputs[1].classList.contains("input-invalid"), false, "_private key must not be marked invalid");
+    const draftCheck = validateDraftNomFile({
+        deleted: [],
+        entity: { blocks: [propsBlock], directive: "document", fields: [], id: WELCOME_ENTITY_ID },
+        nomVersion: "1.0.0",
+    });
+    assert.equal(draftCheck.valid, true, "draft validation must accept NOM-LEX-003 property keys");
 });

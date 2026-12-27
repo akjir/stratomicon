@@ -6,7 +6,14 @@
  * plugin diagnostic logging across Core plugins, Web Components, and sandboxed iframes.
  */
 
-import { normalizeLogFields, normalizePluginLogBatchEntries } from "../transport/errors.js";
+import {
+    isValidExternalHttpUrl,
+    isValidInlineLocalPath,
+    normalizeLogFields,
+    normalizePluginLogBatchEntries,
+} from "../transport/errors.js";
+
+export { isValidExternalHttpUrl, isValidInlineLocalPath };
 
 const PACKAGE_VERSION_HEX_PATTERN = /^[0-9a-f]{12,64}$/;
 

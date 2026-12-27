@@ -344,6 +344,13 @@ export function createShellHost(options) {
         isOverlayModalOpen: () => overlayController.isModalOpen(),
         onConfirmAction: (spec) => overlayController.showConfirm(spec),
         onFileHandlersChanged: (handlers) => emit("file-handlers:changed", { handlers }),
+        onLinkHandlersChanged: (handlers) => {
+            state.linkHandlers = Array.isArray(handlers) ? handlers : [];
+            emit("link-handlers:changed", { handlers: state.linkHandlers });
+        },
+        onLinkHandlersSync: (handlers) => {
+            state.linkHandlers = Array.isArray(handlers) ? handlers : [];
+        },
         onModalStateChange: syncAppShellInert,
         onNotify: notify,
         onPluginsChanged: actions.handlePluginsChanged,
@@ -440,6 +447,7 @@ export function createShellHost(options) {
         on,
         onSandboxIframeMounted: options.onSandboxIframeMounted,
         openEntity: actions.openEntity,
+        openExternalLink: actions.openExternalLink,
         openFileHandlerWindow: actions.openFileHandlerWindow,
         openVaultFile: actions.openVaultFile,
         openVaultPath: vaultLifecycle.openVaultPath,
@@ -622,6 +630,7 @@ async function bootstrapShellHost(hostDeps, transport) {
         windowChrome.refreshPlatformCapabilities(),
         fetchOptionalBootstrapConfig(transport),
         settingsController.refreshPluginsList(),
+        settingsController.refreshLinkHandlers?.(),
     ]);
     if (state.disposed) {
         return;

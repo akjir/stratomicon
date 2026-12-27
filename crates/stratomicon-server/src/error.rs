@@ -518,6 +518,7 @@ mod tests {
             | CoreError::InvalidFileHandlerSelection
             | CoreError::InvalidFolderName
             | CoreError::InvalidIdentifier
+            | CoreError::InvalidLinkHandlerSelection
             | CoreError::InvalidLogFileName
             | CoreError::InvalidLogLevel
             | CoreError::InvalidLogSubsystem
@@ -536,6 +537,7 @@ mod tests {
             | CoreError::SyncConfigInvalid { .. }
             | CoreError::SyncConflictInvalidInput
             | CoreError::UnsupportedFileHandlerExtension
+            | CoreError::UnsupportedLinkHandlerTarget
             | CoreError::VaultMoveIntoSelf
             | CoreError::VaultNotOpen
             | CoreError::WorkspaceStateInvalidPayload => StatusCode::BAD_REQUEST,
@@ -776,6 +778,14 @@ mod tests {
             (
                 ServerError::Core(CoreError::UnsupportedFileHandlerExtension),
                 "unsupported_file_handler_extension",
+            ),
+            (
+                ServerError::Core(CoreError::InvalidLinkHandlerSelection),
+                "invalid_link_handler_selection",
+            ),
+            (
+                ServerError::Core(CoreError::UnsupportedLinkHandlerTarget),
+                "unsupported_link_handler_target",
             ),
         ];
 

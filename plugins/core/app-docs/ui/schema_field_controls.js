@@ -368,7 +368,10 @@ function appendRestingTokenNode(documentObject, parent, token, slotRule, nomCont
                 token.value,
                 lookup,
                 (targetId, blockPath) => nomContext.onNavigateEntity?.(targetId, blockPath),
-                { globalObject: nomContext.globalObject ?? null }
+                {
+                    globalObject: nomContext.globalObject ?? null,
+                    onOpenExternalLink: nomContext.onOpenExternalLink ?? null,
+                }
             )
         );
         return;

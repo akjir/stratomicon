@@ -75,7 +75,7 @@ export function createVaultViewController(options) {
         /** @type {string | null} */
         activeVaultPath: null,
         capabilitiesGeneration: 0,
-        coreVersion: "0.10.0",
+        coreVersion: "0.11.0",
         disposed: false,
         folderPickerAvailable: false,
         language: DEFAULT_LANGUAGE_CODE,

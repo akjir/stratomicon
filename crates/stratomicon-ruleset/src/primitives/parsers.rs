@@ -6,6 +6,7 @@
 
 use stratomicon_library::identifier;
 use stratomicon_library::nom_base::model::ArgumentToken;
+use stratomicon_library::uri;
 
 use crate::model::MAX_URL_BYTES;
 
@@ -40,27 +41,7 @@ pub(crate) fn is_valid_namespace(raw: &str) -> bool {
 /// Returns true when `raw` is a safe `http://` or `https://` URL per `STRAT-RULESET-008`.
 #[must_use]
 pub(crate) fn is_valid_url(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > MAX_URL_BYTES {
-        return false;
-    }
-    let after_scheme = if let Some(rest) = raw.strip_prefix("http://") {
-        rest
-    } else if let Some(rest) = raw.strip_prefix("https://") {
-        rest
-    } else {
-        return false;
-    };
-    if raw
-        .bytes()
-        .any(|byte| byte <= 0x20 || byte == 0x7F || byte == b'\\')
-    {
-        return false;
-    }
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
-    is_valid_url_authority(authority)
+    raw.len() <= MAX_URL_BYTES && uri::is_valid_http_url(raw)
 }
 
 /// Returns true when `directive` is validly prefixed `<namespace>::[a-z][a-z0-9_-]*` (`<= 64` bytes).
@@ -157,46 +138,6 @@ fn is_valid_float_lexical(raw: &str) -> bool {
     };
 
     after_exp.is_empty()
-}
-
-/// Validates URL authority (`host[:port]` with zero `@` userinfo) per `STRAT-RULESET-008`.
-fn is_valid_url_authority(authority: &str) -> bool {
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((interior, trailing)) = after_open.split_once(']') else {
-            return false;
-        };
-        if interior.is_empty() || interior.contains('[') || interior.contains(']') {
-            return false;
-        }
-        if trailing.is_empty() {
-            return true;
-        }
-        let Some(port) = trailing.strip_prefix(':') else {
-            return false;
-        };
-        return is_valid_url_port(port);
-    }
-    if authority.contains('[') || authority.contains(']') {
-        return false;
-    }
-    match authority.split_once(':') {
-        Some((host, port)) => !host.is_empty() && is_valid_url_port(port),
-        None => true,
-    }
-}
-
-/// Validates an optional URL port (`1..=5` ASCII digits without leading zero representing `1..=65535`).
-fn is_valid_url_port(port: &str) -> bool {
-    let Some((&first, rest)) = port.as_bytes().split_first() else {
-        return false;
-    };
-    if port.len() > 5 || !(b'1'..=b'9').contains(&first) || !rest.iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-    port.parse::<u16>().is_ok_and(|value| value >= 1)
 }
 
 /// Strips leading contiguous ASCII decimal digits from `bytes`.

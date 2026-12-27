@@ -202,7 +202,7 @@ export function buildInputMenuItems(inputElement, context) {
 /**
  * Builds read-only copy and navigation context menu items for a building block in Display mode.
  * @param {string} blockId Target block ID.
- * @param {HTMLElement | null} linkElement Clicked `.nom-link` ancestor, if any.
+ * @param {HTMLElement | null} linkElement Clicked `.nom-link` or `.nom-external-link` ancestor, if any.
  * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
@@ -235,25 +235,57 @@ export function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
     }
     if (linkElement !== null) {
         const linkDisplayText = linkElement.textContent ?? "";
-        const targetId = linkElement.dataset.linkTargetId ?? "";
-        const targetBlockId = linkElement.dataset.linkBlockId ?? null;
-        if (linkDisplayText.length > 0) {
-            items.push({
-                label: "Copy link text",
-                onSelect: () => actions.copyText(linkDisplayText, "link text"),
-            });
-        }
-        if (targetId.length > 0) {
+        const externalKind = linkElement.dataset.externalLinkKind ?? "";
+        const externalTarget = linkElement.dataset.externalLinkTarget ?? "";
+        if (
+            (externalKind === "url" || externalKind === "local_path") &&
+            externalTarget.length > 0
+        ) {
+            const isLocalPath = externalKind === "local_path";
             items.push(
                 {
-                    label: "Open link",
-                    onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId, false),
+                    label: isLocalPath ? "Reveal in file manager" : "Open link",
+                    onSelect: () =>
+                        actions.openExternalLink?.(
+                            externalKind,
+                            externalTarget,
+                            linkDisplayText.length > 0 && linkDisplayText !== externalTarget
+                                ? linkDisplayText
+                                : null
+                        ),
                 },
                 {
-                    label: "Open link in new window",
-                    onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId, true),
+                    label: isLocalPath ? "Copy path" : "Copy URL",
+                    onSelect: () => actions.copyText(externalTarget, isLocalPath ? "path" : "URL"),
                 }
             );
+            if (linkDisplayText.length > 0 && linkDisplayText !== externalTarget) {
+                items.push({
+                    label: "Copy link text",
+                    onSelect: () => actions.copyText(linkDisplayText, "link text"),
+                });
+            }
+        } else {
+            const targetId = linkElement.dataset.linkTargetId ?? "";
+            const targetBlockId = linkElement.dataset.linkBlockId ?? null;
+            if (linkDisplayText.length > 0) {
+                items.push({
+                    label: "Copy link text",
+                    onSelect: () => actions.copyText(linkDisplayText, "link text"),
+                });
+            }
+            if (targetId.length > 0) {
+                items.push(
+                    {
+                        label: "Open link",
+                        onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId, false),
+                    },
+                    {
+                        label: "Open link in new window",
+                        onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId, true),
+                    }
+                );
+            }
         }
     }
     if (blockDisplayText.length > 0) {

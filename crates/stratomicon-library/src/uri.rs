@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Pure, `std`-only URI percent-decoding, single-line label sanitization, UTF-8 boundary
-//! truncation, and boolean env flag helpers.
+//! Pure, `std`-only URI percent-decoding, safe `http://`/`https://` URL and local-path validation,
+//! single-line label sanitization, UTF-8 boundary truncation, and boolean env flag helpers.
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::path::is_forbidden_control_or_bidi;
+
+/// Maximum permitted UTF-8 byte length for a validated `http://` or `https://` URL (`STRAT-RULESET-008`).
+pub const MAX_HTTP_URL_BYTES: usize = 2_048;
+
+/// Maximum permitted UTF-8 byte length for a validated inline local path target.
+pub const MAX_INLINE_LOCAL_PATH_BYTES: usize = 2_048;
 
 /// Error raised when percent-decoding a URI segment or relative path fails safety validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +49,90 @@ pub fn is_truthy_env_flag(raw_value: Option<&str>) -> bool {
         || trimmed.eq_ignore_ascii_case("true")
         || trimmed.eq_ignore_ascii_case("yes")
         || trimmed.eq_ignore_ascii_case("on")
+}
+
+/// Returns true when `raw` is a safe `http://` or `https://` URL (`1..=2_048` bytes, non-empty
+/// authority without `@` userinfo, valid optional port, zero whitespace/backslash/control/`BiDi`).
+#[must_use]
+pub fn is_valid_http_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_HTTP_URL_BYTES {
+        return false;
+    }
+    let after_scheme = if let Some(rest) = raw.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = raw.strip_prefix("https://") {
+        rest
+    } else {
+        return false;
+    };
+    if raw
+        .bytes()
+        .any(|byte| byte <= 0x20 || byte == 0x7F || byte == b'\\')
+    {
+        return false;
+    }
+    if !raw.is_ascii() && raw.chars().any(is_forbidden_control_or_bidi) {
+        return false;
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    is_valid_url_authority(authority)
+}
+
+/// Returns true when `raw` is a safe inline local-path link target (`file:///...`, Unix `/...`,
+/// home `~/...`, or Windows `C:/...` / `C:\...`), rejecting traversal (`..`), UNC/network hosts,
+/// and forbidden control/`BiDi` characters.
+#[must_use]
+pub fn is_valid_inline_local_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_INLINE_LOCAL_PATH_BYTES || raw.trim() != raw {
+        return false;
+    }
+    if has_forbidden_local_path_scalar(raw) {
+        return false;
+    }
+    if raw.starts_with("file:///") {
+        if raw.contains(' ') {
+            return false;
+        }
+        return normalize_file_uri_to_local_path(raw).is_some();
+    }
+    if raw.starts_with("file://") {
+        return false;
+    }
+    if !has_supported_local_path_prefix(raw) {
+        return false;
+    }
+    !has_parent_traversal_segment(raw)
+}
+
+/// Decodes a `file:///...` URI into a validated local OS path string, rejecting non-empty hosts,
+/// UNC double-slash prefixes, malformed escapes, traversal (`..`), and control/`BiDi` scalars.
+#[must_use]
+pub fn normalize_file_uri_to_local_path(raw: &str) -> Option<String> {
+    if raw.len() > MAX_INLINE_LOCAL_PATH_BYTES || !raw.starts_with("file:///") {
+        return None;
+    }
+    let encoded_path = raw.strip_prefix("file://")?;
+    if encoded_path.is_empty() || has_forbidden_local_path_scalar(encoded_path) {
+        return None;
+    }
+    let decoded = percent_decode_utf8(encoded_path).ok()?;
+    if decoded.is_empty()
+        || decoded.len() > MAX_INLINE_LOCAL_PATH_BYTES
+        || has_forbidden_local_path_scalar(&decoded)
+    {
+        return None;
+    }
+    let normalized = strip_leading_slash_from_windows_drive(&decoded);
+    if normalized.starts_with("//") || normalized.starts_with("\\\\") {
+        return None;
+    }
+    if has_parent_traversal_segment(normalized) {
+        return None;
+    }
+    Some(normalized.to_owned())
 }
 
 /// Percent-decodes raw URI bytes into UTF-8 while rejecting malformed escapes and NUL bytes.
@@ -136,6 +226,40 @@ fn decode_percent_escape(bytes: &[u8], percent_index: usize) -> Result<u8, Perce
     Ok(decoded_byte)
 }
 
+/// Returns true when `text` contains any `..` path segment across `/` or `\` separators.
+fn has_parent_traversal_segment(text: &str) -> bool {
+    text.split(['/', '\\']).any(|segment| segment == "..")
+}
+
+/// Returns true when `text` contains control characters, line breaks, tabs, or `BiDi` overrides.
+fn has_forbidden_local_path_scalar(text: &str) -> bool {
+    text.chars().any(|character| {
+        matches!(character, '\r' | '\n' | '\t') || is_forbidden_control_or_bidi(character)
+    })
+}
+
+/// Returns true when `raw` begins with a supported local-path root (`/`, `~`, `~/`, `~\`, or `X:/` / `X:\`)
+/// without allowing home-relative suffixes to reset to a root, UNC share, or drive prefix.
+fn has_supported_local_path_prefix(raw: &str) -> bool {
+    if raw.starts_with('/') {
+        return !raw.starts_with("//");
+    }
+    if raw == "~" {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let rest_bytes = rest.as_bytes();
+        let starts_with_drive =
+            rest_bytes.len() >= 2 && rest_bytes[0].is_ascii_alphabetic() && rest_bytes[1] == b':';
+        return !rest.starts_with('/') && !rest.starts_with('\\') && !starts_with_drive;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
 /// Converts a single ASCII hexadecimal digit byte to its `0..=15` nibble value.
 const fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
@@ -143,6 +267,61 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Validates URL authority (`host[:port]` with zero `@` userinfo) per `STRAT-RULESET-008`.
+fn is_valid_url_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((interior, trailing)) = after_open.split_once(']') else {
+            return false;
+        };
+        if interior.is_empty() || interior.contains('[') || interior.contains(']') {
+            return false;
+        }
+        if trailing.is_empty() {
+            return true;
+        }
+        let Some(port) = trailing.strip_prefix(':') else {
+            return false;
+        };
+        return is_valid_url_port(port);
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return false;
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => !host.is_empty() && is_valid_url_port(port),
+        None => true,
+    }
+}
+
+/// Validates an optional URL port (`1..=5` ASCII digits without leading zero representing `1..=65535`).
+fn is_valid_url_port(port: &str) -> bool {
+    let Some((&first, rest)) = port.as_bytes().split_first() else {
+        return false;
+    };
+    if port.len() > 5 || !(b'1'..=b'9').contains(&first) || !rest.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    port.parse::<u16>().is_ok_and(|value| value >= 1)
+}
+
+/// Strips the leading `/` from a decoded Windows drive `file:///C:/...` path (leaving Unix paths intact).
+fn strip_leading_slash_from_windows_drive(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || matches!(bytes[3], b'/' | b'\\'))
+    {
+        &path[1..]
+    } else {
+        path
     }
 }
 
@@ -245,5 +424,126 @@ mod tests {
         let clamped_even = sanitize_single_line_label(&multibyte, 6);
         assert_eq!(clamped_even, "ééé");
         assert_eq!(clamped_even.len(), 6);
+    }
+
+    #[test]
+    fn http_url_validator_enforces_schemes_authority_ports_controls_and_bounds() {
+        for valid in [
+            "http://example.com",
+            "https://example.com/spec?a=1#top",
+            "http://[::1]:8080/api",
+            "http://[::1]",
+            "https://example.com:65535/a@b",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+        ] {
+            assert!(is_valid_http_url(valid), "expected valid url `{valid}`");
+        }
+        let max_url = format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_HTTP_URL_BYTES - 20)
+        );
+        assert_eq!(max_url.len(), MAX_HTTP_URL_BYTES);
+        assert!(is_valid_http_url(&max_url));
+        assert!(!is_valid_http_url(&format!("{max_url}a")));
+
+        for invalid in [
+            "",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "HTTPS://example.com",
+            "http://",
+            "http://user@example.com",
+            "http://user:pass@example.com/path",
+            "http://example.com:/",
+            "http://example.com:0/",
+            "http://example.com:080/",
+            "http://example.com:65536/",
+            "http://[]/",
+            "http://[::1]extra/",
+            "http://[::1]:/",
+            "http://a:b:c/",
+            "http://example.com/a b",
+            "http://example.com/a\\b",
+            "http://example.com/\x01",
+            "http://example.com/\x7F",
+            "https://example.com/\u{202E}evil",
+        ] {
+            assert!(
+                !is_valid_http_url(invalid),
+                "expected invalid url `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_local_path_validator_and_file_uri_decoder_enforce_safety_rules() {
+        for valid in [
+            "/home/stefan/docs",
+            "/home/stefan/My Project/notes",
+            "/",
+            "~",
+            "~/Documents/Stratomicon",
+            "C:/Users/Stefan/Docs",
+            "C:\\Users\\Stefan\\Docs",
+            "file:///home/stefan/My%20Docs",
+            "file:///C:/Users/Stefan/Docs",
+        ] {
+            assert!(
+                is_valid_inline_local_path(valid),
+                "expected valid inline local path `{valid}`"
+            );
+        }
+
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///home/stefan/My%20Docs"),
+            Some("/home/stefan/My Docs".to_owned())
+        );
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///C:/Users/Stefan/My%20Docs"),
+            Some("C:/Users/Stefan/My Docs".to_owned())
+        );
+        assert_eq!(
+            normalize_file_uri_to_local_path("file://evil.example/share/doc"),
+            None
+        );
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:////server/share"),
+            None
+        );
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///home/%2e%2e/etc"),
+            None
+        );
+
+        for invalid in [
+            "",
+            "relative/path",
+            " /leading/space",
+            "/trailing/space ",
+            "//server/share",
+            "\\\\server\\share",
+            "~//etc/passwd",
+            "~\\\\\\server\\share",
+            "~/C:/Windows",
+            "~\\C:\\Windows",
+            "file://host/share",
+            "file:////server/share",
+            "file:///home/has space",
+            "/home/../etc/passwd",
+            "~/docs/../secret",
+            "C:/Users/../Windows",
+            "/home/\0null",
+            "/home/\u{202E}bidi",
+            "https://example.com",
+            "javascript:alert(1)",
+            &format!("/{}", "a".repeat(MAX_INLINE_LOCAL_PATH_BYTES)),
+        ] {
+            assert!(
+                !is_valid_inline_local_path(invalid),
+                "expected invalid inline local path `{invalid}`"
+            );
+        }
     }
 }

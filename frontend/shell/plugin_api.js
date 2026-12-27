@@ -61,6 +61,7 @@ export function createShellApiForPlugin(
         notify,
         on,
         openEntity,
+        openExternalLink,
         openFileHandlerWindow,
         openVaultFile,
         openVaultPath,
@@ -249,6 +250,24 @@ export function createShellApiForPlugin(
                 return false;
             }
             return openEntity(entityId.trim(), blockId ?? null, openOptions);
+        },
+        openExternalLink(kind, target, openOptions = {}) {
+            if (
+                !isAlive() ||
+                typeof openExternalLink !== "function" ||
+                (kind !== "url" && kind !== "local_path") ||
+                typeof target !== "string" ||
+                target.trim().length === 0
+            ) {
+                return Promise.resolve(false);
+            }
+            if (!isCore) {
+                const userActivation = globalObject?.navigator?.userActivation;
+                if (!isAuthorizedInteractive() || (userActivation && !userActivation.isActive)) {
+                    return Promise.resolve(false);
+                }
+            }
+            return Promise.resolve(openExternalLink(kind, target.trim(), openOptions));
         },
         openFileHandlerWindow(openedFile, openOptions = {}) {
             if (!isAlive() || !isCore || typeof openFileHandlerWindow !== "function") {

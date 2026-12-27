@@ -23,9 +23,16 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+#[cfg(desktop)]
+use std::env;
+#[cfg(desktop)]
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use stratomicon_library::is_forbidden_control_or_bidi;
+use stratomicon_library::{
+    is_forbidden_control_or_bidi, is_valid_http_url, is_valid_inline_local_path,
+    normalize_file_uri_to_local_path,
+};
 use tauri::AppHandle;
 #[cfg(desktop)]
 use tauri::Manager;
@@ -135,6 +142,40 @@ pub fn normalize_dialog_file_path(file_path: FilePath) -> Option<String> {
     }
 }
 
+/// Reveals a validated inline local path (`file:///...`, `/...`, `~/...`, `C:/...`) in the
+/// desktop OS file manager without ever executing files.
+///
+/// Opens existing directories in the file manager and reveals existing files inside their parent
+/// directory.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ExternalOpenUnsupported`] on mobile platforms or
+/// [`IpcError::ExternalOpenFailed`] when the path is invalid, missing, or OS handoff fails.
+pub fn open_local_path_in_file_manager(
+    app_handle: &AppHandle,
+    raw_path: &str,
+) -> Result<(), IpcError> {
+    #[cfg(desktop)]
+    {
+        let resolved = resolve_inline_local_path_for_reveal(raw_path)?;
+        let metadata = fs::metadata(&resolved).map_err(|_| IpcError::ExternalOpenFailed)?;
+        if metadata.is_dir() {
+            reveal_directory_in_explorer(app_handle, &resolved)
+        } else if metadata.is_file() {
+            reveal_file_in_explorer(app_handle, &resolved)
+        } else {
+            Err(IpcError::ExternalOpenFailed)
+        }
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (app_handle, raw_path);
+        Err(IpcError::ExternalOpenUnsupported)
+    }
+}
+
 /// Opens a verified local file path with the operating system's default external application.
 ///
 /// # Errors
@@ -150,6 +191,23 @@ pub fn open_path_externally(app_handle: &AppHandle, absolute_path: &Path) -> Res
     app_handle
         .opener()
         .open_path(open_target.into_owned(), None::<&str>)
+        .map_err(|_| IpcError::ExternalOpenFailed)
+}
+
+/// Opens a validated `http://` or `https://` web URL in the operating system's default browser.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ExternalOpenUnsupported`] on unsupported targets or
+/// [`IpcError::ExternalOpenFailed`] when the URL fails safety validation or OS handoff fails.
+pub fn open_url_externally(app_handle: &AppHandle, raw_url: &str) -> Result<(), IpcError> {
+    if !current_platform_capabilities().external_open_supported() {
+        return Err(IpcError::ExternalOpenUnsupported);
+    }
+    let validated_url = validate_external_http_url(raw_url)?;
+    app_handle
+        .opener()
+        .open_url(validated_url, None::<&str>)
         .map_err(|_| IpcError::ExternalOpenFailed)
 }
 
@@ -419,6 +477,20 @@ pub fn validate_clipboard_text(text: &str) -> Result<&str, IpcError> {
     Ok(text)
 }
 
+/// Validates an external `http://` or `https://` URL before handing it to the OS browser.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ExternalOpenFailed`] when the URL uses a disallowed scheme, carries
+/// `@` userinfo, exceeds byte bounds, or contains control/`BiDi` characters.
+pub fn validate_external_http_url(raw_url: &str) -> Result<&str, IpcError> {
+    if is_valid_http_url(raw_url) {
+        Ok(raw_url)
+    } else {
+        Err(IpcError::ExternalOpenFailed)
+    }
+}
+
 /// Writes pre-validated UTF-8 text to the native OS clipboard via `tauri-plugin-clipboard-manager`
 /// without re-scanning for size or NUL bytes.
 ///
@@ -513,6 +585,66 @@ fn normalize_local_path(path: &Path) -> Option<String> {
         return None;
     }
     Some(raw.to_owned())
+}
+
+/// Resolves the current user's home directory from `HOME` / `USERPROFILE` for `~/` expansion.
+#[cfg(desktop)]
+fn current_user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let raw = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
+    #[cfg(not(windows))]
+    let raw = env::var_os("HOME")?;
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+/// Resolves and validates an inline local path (`file:///...`, `/...`, `~/...`, or `C:/...`)
+/// against the active user's home directory before desktop file-manager reveal.
+#[cfg(desktop)]
+fn resolve_inline_local_path_for_reveal(raw_path: &str) -> Result<PathBuf, IpcError> {
+    let home_dir = current_user_home_dir();
+    resolve_inline_local_path_with_home(raw_path, home_dir.as_deref())
+}
+
+/// Resolves and validates an inline local path using an explicit optional `home_dir`.
+#[cfg(any(desktop, test))]
+fn resolve_inline_local_path_with_home(
+    raw_path: &str,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, IpcError> {
+    if !is_valid_inline_local_path(raw_path) {
+        return Err(IpcError::ExternalOpenFailed);
+    }
+    let candidate = if raw_path.starts_with("file:///") {
+        let decoded =
+            normalize_file_uri_to_local_path(raw_path).ok_or(IpcError::ExternalOpenFailed)?;
+        PathBuf::from(decoded)
+    } else if raw_path == "~" || raw_path.starts_with("~/") || raw_path.starts_with("~\\") {
+        let home = home_dir.ok_or(IpcError::ExternalOpenFailed)?;
+        let _ = validate_local_open_path(home)?;
+        if raw_path == "~" {
+            home.to_path_buf()
+        } else {
+            let relative_suffix = &raw_path[2..];
+            if relative_suffix.is_empty() {
+                home.to_path_buf()
+            } else {
+                let suffix_path = Path::new(relative_suffix);
+                if suffix_path.components().any(|component| {
+                    matches!(
+                        component,
+                        Component::Prefix(_) | Component::RootDir | Component::ParentDir
+                    )
+                }) {
+                    return Err(IpcError::ExternalOpenFailed);
+                }
+                home.join(suffix_path)
+            }
+        }
+    } else {
+        PathBuf::from(raw_path)
+    };
+    let _ = validate_local_open_path(&candidate)?;
+    Ok(candidate)
 }
 
 /// Strips C0/C1/DEL controls and Unicode `BiDi` overrides, trims edge spaces, and clamps to `max_bytes`.

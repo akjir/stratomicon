@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `156` |
-| Tauri IPC commands (`tauri.enabled`) | `156` |
-| HTTP RPC commands (`http.enabled`) | `120` |
+| Total public RPC commands | `160` |
+| Tauri IPC commands (`tauri.enabled`) | `160` |
+| HTTP RPC commands (`http.enabled`) | `122` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `42` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `190` |
+| Registered wire error codes | `192` |
 
 ## 2. Auxiliary Endpoints
 
@@ -75,6 +75,7 @@
 | `list_entities_page` | `entities` | `read` | `none` | `list_entities_page` | `POST /api/entities/page` | off | `listEntitiesPage` | `EntityPageDto` | `core_read` |
 | `list_file_handlers` | `files` | `read` | `none` | `list_file_handlers` | `GET /api/file-handlers` | off | `listFileHandlers` | `Vec<FileHandlerPreferenceDto>` | `core_read` |
 | `list_folders` | `folders` | `read` | `none` | `list_folders` | `GET /api/folders` | `list_folders` | `listFolders` | `Vec<String>` | `core_read` |
+| `list_link_handlers` | `files` | `read` | `none` | `list_link_handlers` | `GET /api/link-handlers` | off | `listLinkHandlers` | `Vec<LinkHandlerPreferenceDto>` | `core_read` |
 | `list_plugins` | `plugins` | `read` | `none` | `list_plugins` | `GET /api/plugins` | `list_plugins` | `listPlugins` | `Vec<PluginDescriptorDto>` | `core_read` |
 | `list_sync_conflicts` | `sync` | `read` | `none` | `list_sync_conflicts` | `GET /api/sync/conflicts` | `list_sync_conflicts` | `listSyncConflicts` | `Vec<SyncConflictReportDto>` | `core_read` |
 | `list_vault_files` | `files` | `read` | `none` | `list_vault_files` | `GET /api/files` | `list_vault_files` | `listVaultFiles` | `Vec<VaultFileEntryDto>` | `core_read` |
@@ -86,7 +87,9 @@
 | `move_folder` | `folders` | `write` | `none` | `move_folder` | `POST /api/folders/move` | off | `moveFolder` | `RenamedFolderDto` | `core_write` |
 | `move_vault` | `vault` | `write` | `none` | `move_vault` | `POST /api/vaults/move` | off | `moveVault` | `VaultMutationResultDto` | `vault_lifecycle` |
 | `move_vault_file` | `files` | `write` | `optional` | `move_vault_file` | `POST /api/files/move` | `move_vault_file` | `moveVaultFile` | `MovedVaultFileDto` | `core_write` |
+| `open_external_url` | `platform` | `read` | `none` | `open_external_url` | off | off | `openExternalUrl` | `null` | `native_platform_ui` |
 | `open_file_externally` | `platform` | `read` | `none` | `open_file_externally` | `POST /api/files/open-externally` | off | `openFileExternally` | `null` | `native_platform_ui` |
+| `open_local_path_in_file_manager` | `platform` | `read` | `none` | `open_local_path_in_file_manager` | off | off | `openLocalPathInFileManager` | `null` | `native_platform_ui` |
 | `open_vault` | `vault` | `write` | `none` | `open_vault` | `POST /api/vault/open` | `open_vault` | `openVault` | `VaultSnapshotDto` | `vault_lifecycle` |
 | `open_vault_file` | `files` | `read` | `none` | `open_vault_file` | `POST /api/files/open` | `open_vault_file` | `openVaultFile` | `OpenedVaultFileDto` | `core_read` |
 | `pick_file` | `platform` | `read` | `none` | `pick_file` | off | off | `pickFile` | `Option<String>` | `native_platform_ui` |
@@ -173,6 +176,7 @@
 | `set_entity_field` | `entities` | `write` | `required` | `set_entity_field` | `POST /api/entities/fields/set` | `set_entity_field` | `setEntityField` | `EntityMutationResultDto` | `core_write` |
 | `set_file_handler` | `files` | `write` | `none` | `set_file_handler` | `POST /api/file-handlers/set` | off | `setFileHandler` | `Vec<FileHandlerPreferenceDto>` | `privileged_config_mutation` |
 | `set_global_wasm_enabled` | `plugins` | `write` | `none` | `set_global_wasm_enabled` | `POST /api/plugins/wasm-enabled` | off | `setGlobalWasmEnabled` | `Vec<PluginDescriptorDto>` | `privileged_trust_mutation` |
+| `set_link_handler` | `files` | `write` | `none` | `set_link_handler` | `POST /api/link-handlers/set` | off | `setLinkHandler` | `Vec<LinkHandlerPreferenceDto>` | `privileged_config_mutation` |
 | `set_plugin_enabled` | `plugins` | `write` | `none` | `set_plugin_enabled` | `POST /api/plugins/enabled` | off | `setPluginEnabled` | `PluginDescriptorDto` | `privileged_trust_mutation` |
 | `set_plugin_host_permissions` | `plugins` | `write` | `none` | `set_plugin_host_permissions` | `POST /api/plugins/host-permissions` | off | `setPluginHostPermissions` | `PluginDescriptorDto` | `privileged_trust_mutation` |
 | `set_plugin_wasm_approval` | `plugins` | `write` | `none` | `set_plugin_wasm_approval` | `POST /api/plugins/wasm-approval` | off | `setPluginWasmApproval` | `PluginDescriptorDto` | `privileged_trust_mutation` |

@@ -469,6 +469,34 @@ interface FileHandlerPreference {
     isBinary: boolean;
 }
 
+/** Supported external link target categories routed through Shell link handlers. */
+type LinkTargetKind = "local_path" | "url";
+
+/** Declarative external link handler entry declared by a plugin manifest. */
+interface LinkHandlerSpec {
+    priority: number;
+    targets: LinkTargetKind[];
+    windowSlot: string;
+}
+
+/** Active plugin link handler choice for a link target (`url` or `local_path`). */
+interface LinkHandlerPluginOption {
+    handlerId: string;
+    origin: string;
+    pluginId: string;
+    pluginName: string;
+    windowSlot: string;
+}
+
+/** Local per-device external link handling preference row DTO. */
+interface LinkHandlerPreference {
+    availablePlugins: LinkHandlerPluginOption[];
+    configuredHandler: string | null;
+    defaultPluginId: string | null;
+    effectiveHandler: string;
+    target: LinkTargetKind;
+}
+
 /** Outcome DTO returned after moving or renaming any `.nom` or non-`.nom` vault file. */
 interface MovedVaultFile {
     entity: EntityDetail | null;

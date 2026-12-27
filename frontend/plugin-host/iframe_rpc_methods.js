@@ -307,7 +307,8 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         modalState,
         activeModalReleasers,
         onCustomShellEvent,
-        dispatchCommandRun
+        dispatchCommandRun,
+        requireExternalLaunchActivation
     );
     attachWindowShellRpcMethods(table, windowShellCallbacks, isInteractiveAuthorized, isModalOpen);
     attachSurfaceRpcMethods(table, nomCallbacks, fileCallbacks, plugin, requireExternalLaunchActivation);
@@ -392,7 +393,8 @@ function attachShellRpcMethods(
     modalState,
     activeModalReleasers,
     onCustomShellEvent,
-    dispatchCommandRun
+    dispatchCommandRun,
+    requireExternalLaunchActivation
 ) {
     if (shellApi === null) {
         return;
@@ -477,6 +479,18 @@ function attachShellRpcMethods(
             isPlainObject(params.options) ? params.options : {}
         )
     );
+    table.set("shell.openExternalLink", (params) => {
+        if (!isCore) {
+            requireExternalLaunchActivation("shell.openExternalLink");
+        }
+        return typeof shellApi.openExternalLink === "function"
+            ? shellApi.openExternalLink(
+                  /** @type {LinkTargetKind} */ (String(params.kind ?? "")),
+                  String(params.target ?? ""),
+                  isPlainObject(params.options) ? params.options : {}
+              )
+            : false;
+    });
     table.set("shell.openSettings", (params) => {
         shellApi.openSettings(
             isCore ? params.tabId : normalizeExternalSettingsTabId(pluginId, params.tabId)
@@ -583,6 +597,7 @@ function attachSurfaceRpcMethods(
     plugin,
     requireExternalLaunchActivation
 ) {
+    const isCore = plugin?.origin === "core";
     if (nomCallbacks !== null) {
         const setNom = (method, handler) =>
             table.set(method, (params) => {
@@ -633,6 +648,18 @@ function attachSurfaceRpcMethods(
         setNom("nom.navigateEntity", (params) =>
             nomCallbacks.onNavigateEntity?.(String(params.entityId ?? ""), params.blockPath ?? null)
         );
+        setNomResult("nom.openExternalLink", (params) => {
+            if (!isCore) {
+                requireExternalLaunchActivation("nom.openExternalLink");
+            }
+            return typeof nomCallbacks.onOpenExternalLink === "function"
+                ? nomCallbacks.onOpenExternalLink(
+                      /** @type {LinkTargetKind} */ (String(params.kind ?? "")),
+                      String(params.target ?? ""),
+                      isPlainObject(params.options) ? params.options : {}
+                  )
+                : false;
+        });
         setNom("nom.registerCardChrome", (params) =>
             nomCallbacks.onRegisterCardChrome?.(params.chrome === "framed" ? "framed" : "default")
         );
@@ -653,7 +680,6 @@ function attachSurfaceRpcMethods(
         const approvedHost = new Set(
             Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
         );
-        const isCore = plugin?.origin === "core";
         table.set("file.openExternally", () => {
             if (!permissions.has("file:read")) {
                 throw bridgeError("permission_denied", `Plugin ${String(plugin?.id ?? "")} lacks required permission file:read.`);

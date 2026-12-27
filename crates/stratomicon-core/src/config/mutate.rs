@@ -25,10 +25,10 @@ use super::types::{
 };
 use super::validation::{
     ensure_tier_allows_directive, ensure_tier_allows_option, is_tier_allowed_for_option,
-    is_valid_file_handling_key, is_valid_option_key_for_directive, is_valid_plugin_namespace,
-    parse_field_to_config_value, scope_to_directive, split_file_handler_value,
-    validate_config_bounds, validate_core_option_value, validate_option_entry,
-    MAX_BLOCKS_PER_PLUGIN,
+    is_valid_file_handling_key, is_valid_link_handling_key, is_valid_option_key_for_directive,
+    is_valid_plugin_namespace, parse_field_to_config_value, scope_to_directive,
+    split_file_handler_value, validate_config_bounds, validate_core_option_value,
+    validate_option_entry, MAX_BLOCKS_PER_PLUGIN,
 };
 
 /// Targeted revocation applied to an active `tier vault_local` `plugins` override so explicit
@@ -99,7 +99,7 @@ impl StoredConfigFile {
             return Ok(false);
         };
         let previous_len = self.file_node.entity.blocks[index].children.len();
-        if directive == "file-handling" {
+        if matches!(directive.as_str(), "file-handling" | "link-handling") {
             self.file_node.entity.blocks[index]
                 .children
                 .retain(|member| {
@@ -149,8 +149,8 @@ impl StoredConfigFile {
         }
         self.consolidate_duplicate_scope(&directive, now)?;
 
-        if directive == "file-handling" {
-            return self.replace_file_handling_section(options, now);
+        if matches!(directive.as_str(), "file-handling" | "link-handling") {
+            return self.replace_handler_section(&directive, options, now);
         }
 
         let mut new_children = Vec::with_capacity(options.len());
@@ -246,37 +246,25 @@ impl StoredConfigFile {
         if !is_valid_file_handling_key(extension_key) {
             return Err(CoreError::ConfigInvalidKey);
         }
-        self.consolidate_duplicate_scope("file-handling", now)?;
+        self.set_handler_entry("file-handling", extension_key, override_spec, now)
+    }
 
-        let Some((action, plugin_id)) = override_spec else {
-            let Some(index) = self.find_block_index("file-handling") else {
-                return Ok(());
-            };
-            let block = &mut self.file_node.entity.blocks[index];
-            let previous_len = block.children.len();
-            block.children.retain(|member| {
-                !matches!(
-                    member,
-                    BlockMember::SubBlock(sub_block)
-                        if sub_block.directive == "handler" && sub_block.id == extension_key
-                )
-            });
-            if block.children.len() == previous_len {
-                validate_config_bounds(&self.file_node)?;
-                return Ok(());
-            }
-            if block.children.is_empty() {
-                let _ = self.file_node.entity.blocks.remove(index);
-                self.advance_entity_modified(now)?;
-            } else {
-                advance_block_modified(block, now)?;
-            }
-            return validate_config_bounds(&self.file_node);
-        };
-
-        let sub_block = build_handler_sub_block(extension_key, action, plugin_id);
-        self.upsert_sub_block_in_scope("file-handling", sub_block, now)?;
-        validate_config_bounds(&self.file_node)
+    /// Sets or clears one `handler <target>` Nested Sub-Block inside `link-handling`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when bounds or validation fail.
+    pub(crate) fn set_link_handler(
+        &mut self,
+        target_key: &str,
+        override_spec: Option<(&str, Option<&str>)>,
+        now: NomUtcTimestamp,
+    ) -> Result<(), CoreError> {
+        ensure_tier_allows_directive(self.tier, "link-handling")?;
+        if !is_valid_link_handling_key(target_key) {
+            return Err(CoreError::ConfigInvalidKey);
+        }
+        self.set_handler_entry("link-handling", target_key, override_spec, now)
     }
 
     /// Sets one typed option in `scope`, enforcing Core constraints and optional External byte quota.
@@ -297,8 +285,8 @@ impl StoredConfigFile {
         validate_option_entry(scope, key, &value)?;
         self.consolidate_duplicate_scope(&directive, now)?;
 
-        if directive == "file-handling" {
-            return self.set_file_handling_from_string_option(key, &value, now);
+        if matches!(directive.as_str(), "file-handling" | "link-handling") {
+            return self.set_handler_from_string_option(&directive, key, &value, now);
         }
 
         let Some(field) = option_into_field(scope, key, value) else {
@@ -568,32 +556,73 @@ impl StoredConfigFile {
         self.insert_scope_block_sorted(block, now)
     }
 
-    /// Replaces `file-handling` `handler` sub-blocks from a flat `"<ext>" -> "<override>"` map.
-    fn replace_file_handling_section(
+    /// Replaces `file-handling` or `link-handling` `handler` sub-blocks from a flat map.
+    fn replace_handler_section(
         &mut self,
+        directive: &str,
         options: &BTreeMap<String, ConfigValue>,
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
         let mut children = Vec::with_capacity(options.len());
-        for (extension_key, value) in options {
+        for (entry_key, value) in options {
             let ConfigValue::String(raw_handler) = value else {
                 return Err(CoreError::ConfigInvalidValue { line: 1 });
             };
             let (action, plugin_id) = split_file_handler_value(raw_handler)?;
             children.push(BlockMember::SubBlock(build_handler_sub_block(
-                extension_key,
-                action,
-                plugin_id,
+                entry_key, action, plugin_id,
             )));
         }
-        self.replace_block_children_exact("file-handling", children, now)?;
+        self.replace_block_children_exact(directive, children, now)?;
         validate_config_bounds(&self.file_node)
     }
 
-    /// Updates one `file-handling` extension entry from a flat string value (`"external"`, `"none"`, `"plugin:<id>"`).
-    fn set_file_handling_from_string_option(
+    /// Sets or clears one `handler <entry_key>` Nested Sub-Block inside `file-handling` or `link-handling`.
+    fn set_handler_entry(
         &mut self,
-        extension_key: &str,
+        directive: &str,
+        entry_key: &str,
+        override_spec: Option<(&str, Option<&str>)>,
+        now: NomUtcTimestamp,
+    ) -> Result<(), CoreError> {
+        self.consolidate_duplicate_scope(directive, now)?;
+
+        let Some((action, plugin_id)) = override_spec else {
+            let Some(index) = self.find_block_index(directive) else {
+                return Ok(());
+            };
+            let block = &mut self.file_node.entity.blocks[index];
+            let previous_len = block.children.len();
+            block.children.retain(|member| {
+                !matches!(
+                    member,
+                    BlockMember::SubBlock(sub_block)
+                        if sub_block.directive == "handler" && sub_block.id == entry_key
+                )
+            });
+            if block.children.len() == previous_len {
+                validate_config_bounds(&self.file_node)?;
+                return Ok(());
+            }
+            if block.children.is_empty() {
+                let _ = self.file_node.entity.blocks.remove(index);
+                self.advance_entity_modified(now)?;
+            } else {
+                advance_block_modified(block, now)?;
+            }
+            return validate_config_bounds(&self.file_node);
+        };
+
+        let sub_block = build_handler_sub_block(entry_key, action, plugin_id);
+        self.upsert_sub_block_in_scope(directive, sub_block, now)?;
+        validate_config_bounds(&self.file_node)
+    }
+
+    /// Updates one `file-handling` or `link-handling` entry from a flat string value.
+    fn set_handler_from_string_option(
+        &mut self,
+        directive: &str,
+        entry_key: &str,
         value: &ConfigValue,
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
@@ -601,7 +630,11 @@ impl StoredConfigFile {
             return Err(CoreError::ConfigInvalidValue { line: 1 });
         };
         let (action, plugin_id) = split_file_handler_value(raw_handler)?;
-        self.set_file_handler(extension_key, Some((action, plugin_id)), now)
+        if directive == "link-handling" {
+            self.set_link_handler(entry_key, Some((action, plugin_id)), now)
+        } else {
+            self.set_file_handler(entry_key, Some((action, plugin_id)), now)
+        }
     }
 
     /// Inserts or replaces a Nested Sub-Block inside Top-Level Block `directive`.
@@ -685,7 +718,9 @@ fn apply_overlay_member(
                 );
                 return;
             }
-            if parent_directive == "file-handling" && sub_block.directive == "handler" {
+            if matches!(parent_directive, "file-handling" | "link-handling")
+                && sub_block.directive == "handler"
+            {
                 overlay_file_handler_sub_block(
                     sub_block,
                     tier,
@@ -830,7 +865,7 @@ fn is_valid_core_overlay_field(
     field: &FieldNode,
 ) -> bool {
     match parent_directive {
-        "file-handling" => false,
+        "file-handling" | "link-handling" => false,
         "handler" => true,
         "plugin" => {
             is_valid_option_key_for_directive("plugin", &field.name)

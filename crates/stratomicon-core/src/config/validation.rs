@@ -119,7 +119,9 @@ pub(super) fn ensure_tier_allows_option(
 /// Evaluates the `STRAT-CONFIG-007` tier policy matrix for one `<scope_directive>`.
 pub(super) fn is_tier_allowed_for_directive(tier: ConfigTier, directive: &str) -> bool {
     match directive {
-        "file-handling" | "logging" | "server" | "vaults" => tier == ConfigTier::Device,
+        "file-handling" | "link-handling" | "logging" | "server" | "vaults" => {
+            tier == ConfigTier::Device
+        }
         "app" | "history" | "plugins" => {
             matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal)
         }
@@ -200,12 +202,20 @@ pub(super) fn is_valid_file_handling_key(key: &str) -> bool {
     })
 }
 
-/// Validates an option key under `directive`, allowing numeric-leading extensions in `file-handling`
-/// and forbidding credential keys inside `sync`.
+/// Validates a `link-handling` target key (`url` or `local_path`).
+#[must_use]
+pub(super) fn is_valid_link_handling_key(key: &str) -> bool {
+    matches!(key, "local_path" | "url")
+}
+
+/// Validates an option key under `directive`, allowing numeric-leading extensions in `file-handling`,
+/// target kinds in `link-handling`, and forbidding credential keys inside `sync`.
 #[must_use]
 pub(super) fn is_valid_option_key_for_directive(directive: &str, key: &str) -> bool {
     if directive == "file-handling" {
         is_valid_file_handling_key(key)
+    } else if directive == "link-handling" {
+        is_valid_link_handling_key(key)
     } else if !is_valid_config_key(key) {
         false
     } else {
@@ -467,7 +477,7 @@ pub(super) fn validate_core_option_value(
             ConfigValue::Integer(width) if (min_tab..=max_tab).contains(width) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
-        ("file-handling", _) => match value {
+        ("file-handling" | "link-handling", _) => match value {
             ConfigValue::String(raw) => {
                 let _ = split_file_handler_value(raw)?;
                 Ok(())

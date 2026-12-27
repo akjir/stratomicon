@@ -26,7 +26,7 @@ import { createSettingsServerPaneController } from "./settings_server_pane.js";
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
  * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void, setUiDensity: (density: string) => void }}
  */
 export function createShellSettingsController(options) {
@@ -37,6 +37,8 @@ export function createShellSettingsController(options) {
         isOverlayModalOpen = null,
         onConfirmAction = null,
         onFileHandlersChanged,
+        onLinkHandlersChanged,
+        onLinkHandlersSync,
         onModalStateChange = null,
         onNotify,
         onPluginsChanged,
@@ -75,6 +77,8 @@ export function createShellSettingsController(options) {
         fileHandlingSearchQuery: "",
         globalWasmEnabled: true,
         hasActiveVault: false,
+        /** @type {Array<LinkHandlerPreference>} */
+        linkHandlers: [],
         /** @type {Map<string, string>} */
         pluginRuntimeErrors: new Map(),
         /** @type {Array<import("./settings_nav.js").PluginSettingsSectionEntry>} */
@@ -121,6 +125,8 @@ export function createShellSettingsController(options) {
         elements,
         formatError: formatSettingsError,
         onFileHandlersChanged,
+        onLinkHandlersChanged,
+        onLinkHandlersSync,
         onNotify,
         state,
     });
@@ -327,6 +333,7 @@ export function createShellSettingsController(options) {
         },
         openSettings,
         refreshFileHandlers: fileHandlingPane.refreshFileHandlers,
+        refreshLinkHandlers: fileHandlingPane.refreshLinkHandlers,
         refreshPluginsList: pluginsActions.refreshPluginsList,
         refreshServerStatus: serverPane.refreshServerStatus,
         registerPluginSection,
@@ -345,6 +352,12 @@ export function createShellSettingsController(options) {
         setFileHandlers(entries) {
             if (!state.disposed) {
                 state.fileHandlers = Array.isArray(entries) ? entries : [];
+                fileHandlingPane.renderFileHandlers();
+            }
+        },
+        setLinkHandlers(entries) {
+            if (!state.disposed) {
+                state.linkHandlers = Array.isArray(entries) ? entries : [];
                 fileHandlingPane.renderFileHandlers();
             }
         },

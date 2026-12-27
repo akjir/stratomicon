@@ -1136,6 +1136,8 @@ async function reconcileExternalConfigChanged(context, envelope) {
     } else if (
         scopeName === "file-handling" ||
         scopeName === "file_handling" ||
+        scopeName === "link-handling" ||
+        scopeName === "link_handling" ||
         keys.length === 0
     ) {
         await settingsController.refreshFileHandlers();

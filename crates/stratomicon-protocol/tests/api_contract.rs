@@ -100,6 +100,7 @@ mod tests {
             CoreError::InvalidFileHandlerSelection,
             CoreError::InvalidFolderName,
             CoreError::InvalidIdentifier,
+            CoreError::InvalidLinkHandlerSelection,
             CoreError::InvalidLogLevel,
             CoreError::InvalidLogSubsystem,
             CoreError::InvalidQuery {
@@ -153,6 +154,7 @@ mod tests {
             CoreError::TargetPathExists,
             CoreError::TargetPathIsFile,
             CoreError::UnsupportedFileHandlerExtension,
+            CoreError::UnsupportedLinkHandlerTarget,
             CoreError::VaultFileLimitExceeded { max_files: 1 },
             CoreError::VaultLimitExceeded { max_vaults: 1 },
             CoreError::VaultMoveIntoSelf,

@@ -374,9 +374,9 @@ fn apply_folded_blocks_to_document(
     blocks: &[&BlockNode],
 ) {
     match directive {
-        "file-handling" => {
+        "file-handling" | "link-handling" => {
             for block in blocks {
-                project_file_handling_block(document, scope, block);
+                project_handler_scope_block(document, scope, directive, block);
             }
         }
         "plugins" => project_plugins_blocks(document, tier, scope, blocks),
@@ -577,16 +577,20 @@ fn parse_single_quoted_sha256(arguments: &[ArgumentToken]) -> Option<String> {
     parse_quoted_sha256(first)
 }
 
-/// Projects `file-handling` `handler <ext>` sub-blocks into flat `ConfigDocument` override strings.
-fn project_file_handling_block(
+/// Projects `file-handling` or `link-handling` `handler <id>` sub-blocks into flat `ConfigDocument` overrides.
+fn project_handler_scope_block(
     document: &mut ConfigDocument,
     scope: &ConfigScope,
+    directive: &str,
     block: &BlockNode,
 ) {
     for member in &block.children {
         let BlockMember::SubBlock(sub_block) = member else {
             continue;
         };
+        if !is_valid_option_key_for_directive(directive, &sub_block.id) {
+            continue;
+        }
         if let Some(value) = project_handler_sub_block(sub_block) {
             let _ = document.upsert_resolved_option(
                 scope.clone(),

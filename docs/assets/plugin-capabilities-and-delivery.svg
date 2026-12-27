@@ -87,7 +87,7 @@
     <text x="14" y="45" class="mono-green">ruleset_file { path } (STRAT-RULESET 0.5.0)</text>
     <text x="14" y="61" class="mono-green">view_file { path } (table | list | board)</text>
     <text x="14" y="76" class="mono-purple">entity/block_handler (&lt;id&gt;::&lt;noun&gt; Opt Core + Ext)</text>
-    <text x="14" y="91" class="mono-purple">file_handler { extensions, mime_types, window_slot }</text>
+    <text x="14" y="91" class="mono-purple">file_handler / link_handler { window_slot }</text>
   </g>
 
   <g transform="translate(796, 108)">
@@ -202,7 +202,7 @@
     <text x="12" y="124" class="label-md">Windows &amp; Entity-Blind Routing:</text>
     <text x="12" y="139" class="mono">spawnWindow / focusWindow / closeWindow</text>
     <text x="12" y="154" class="mono">getFocusedWindowId / getOpenWindows</text>
-    <text x="12" y="169" class="mono">openEntity(id) / openVaultFile(p, opts)</text>
+    <text x="12" y="169" class="mono">openEntity / openVaultFile / openExternalLink</text>
     <text x="12" y="188" class="label-md">UX, Icons, State &amp; Bus:</text>
     <text x="12" y="203" class="mono">notify / showConfirm / showPrompt</text>
     <text x="12" y="218" class="mono">copyText / openSettings / closeSettings</text>

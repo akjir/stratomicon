@@ -63,6 +63,7 @@ import {
     normalizeDeletedFolder,
     normalizeFileHandlerList,
     normalizeFolderList,
+    normalizeLinkHandlerList,
     normalizeMovedVaultFile,
     normalizeOpenedVaultFile,
     normalizeRawTextFileDetail,
@@ -213,6 +214,7 @@ const SHARED_RPC_SPECS = Object.freeze({
     },
     listFileHandlers: { normalize: normalizeFileHandlerList },
     listFolders: { normalize: normalizeFolderList },
+    listLinkHandlers: { normalize: normalizeLinkHandlerList },
     listPlugins: { normalize: normalizePluginList },
     listSyncConflicts: { normalize: normalizeSyncConflictList },
     listVaultFiles: { normalize: normalizeVaultFileList },
@@ -566,6 +568,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     setGlobalWasmEnabled: {
         buildArgs: (enabled) => ({ enabled: Boolean(enabled) }),
         normalize: normalizePluginList,
+    },
+    setLinkHandler: {
+        buildArgs: (target, handler) => ({ handler, target }),
+        normalize: normalizeLinkHandlerList,
     },
     setPluginEnabled: {
         buildArgs: (pluginId, enabled) => ({ enabled: Boolean(enabled), pluginId }),

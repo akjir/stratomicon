@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use stratomicon_plugin::{
-    FileClassifier, FileDispatchResult, PluginPermission, PluginRegistry, KNOWN_HANDLED_EXTENSIONS,
+    FileClassifier, FileDispatchResult, LinkTargetKind, PluginPermission, PluginRegistry,
+    KNOWN_HANDLED_EXTENSIONS, KNOWN_LINK_TARGETS,
 };
 
 use crate::config::{
@@ -20,7 +21,10 @@ use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::history::HistoryRetentionPolicy;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
-use crate::storage::files::{FileHandlerPluginOption, FileHandlerPreferenceEntry};
+use crate::storage::files::{
+    FileHandlerPluginOption, FileHandlerPreferenceEntry, LinkHandlerPluginOption,
+    LinkHandlerPreferenceEntry,
+};
 use crate::sync::webdav_config::WebDavConfig;
 
 use super::telemetry::EventLogSink;
@@ -39,6 +43,9 @@ const FILE_HANDLER_PLUGIN_PREFIX: &str = "plugin:";
 
 /// `config.nom` module section storing local non-synced file handling overrides per extension (`STRAT-CONFIG 0.8.0`).
 const FILE_HANDLING_CONFIG_SECTION: &str = "file-handling";
+
+/// `config.nom` module section storing local non-synced external link handling overrides (`STRAT-CONFIG 0.10.0`).
+const LINK_HANDLING_CONFIG_SECTION: &str = "link-handling";
 
 /// Ordered `sync` module configuration keys persisted for vault-local `WebDAV` sync settings.
 const WEBDAV_SYNC_CONFIG_KEYS: &[&str] = &[
@@ -259,6 +266,28 @@ impl ConfigService {
                 plugins,
                 configured_section,
                 &extension,
+            ));
+        }
+        entries
+    }
+
+    /// Lists all supported external link targets (`url`, `local_path`) with active plugin options
+    /// and persisted local overrides.
+    #[must_use]
+    pub(crate) fn list_link_handlers(
+        &self,
+        plugins: &PluginRegistry,
+    ) -> Vec<LinkHandlerPreferenceEntry> {
+        let configured_section = self
+            .store
+            .document()
+            .get_module_section(LINK_HANDLING_CONFIG_SECTION);
+        let mut entries = Vec::with_capacity(KNOWN_LINK_TARGETS.len());
+        for &target in KNOWN_LINK_TARGETS {
+            entries.push(build_link_handler_entry(
+                plugins,
+                configured_section,
+                target,
             ));
         }
         entries
@@ -541,6 +570,59 @@ impl ConfigService {
         Ok(self.list_file_handlers(plugins))
     }
 
+    /// Sets or clears a local link-handling override for a supported external link target (`url` or `local_path`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the target or handler is invalid or persistence fails.
+    pub(crate) fn set_link_handler(
+        &mut self,
+        plugins: &PluginRegistry,
+        target: &str,
+        handler: &str,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<Vec<LinkHandlerPreferenceEntry>, CoreError> {
+        let normalized_target = LinkTargetKind::from_str_name(target.trim())
+            .ok_or(CoreError::UnsupportedLinkHandlerTarget)?;
+        let config_key = normalized_target.as_str();
+        let validated_override =
+            validate_link_handler_selection(plugins, normalized_target, handler)?;
+        let scope = ConfigScope::Module(LINK_HANDLING_CONFIG_SECTION.to_owned());
+        let logged_handler = if let Some(handler_value) = validated_override {
+            let parsed_spec = if handler_value == FILE_HANDLER_EXTERNAL {
+                (FILE_HANDLER_EXTERNAL, None)
+            } else if handler_value == FILE_HANDLER_NONE {
+                (FILE_HANDLER_NONE, None)
+            } else {
+                let target_plugin = handler_value
+                    .strip_prefix(FILE_HANDLER_PLUGIN_PREFIX)
+                    .ok_or(CoreError::InvalidLinkHandlerSelection)?;
+                ("plugin", Some(target_plugin))
+            };
+            let _ = self.store.set_link_handler(config_key, Some(parsed_spec))?;
+            handler_value
+        } else {
+            let _ = self.store.set_link_handler(config_key, None)?;
+            FILE_HANDLER_AUTO.to_owned()
+        };
+
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "link_handling.set",
+            None,
+            |fields| {
+                fields.insert("handler".to_owned(), logged_handler);
+                fields.insert("target".to_owned(), config_key.to_owned());
+            },
+        );
+        sink.emit(CoreEvent::ConfigChanged {
+            keys: vec![config_key.to_owned()],
+            scope,
+        });
+        Ok(self.list_link_handlers(plugins))
+    }
+
     /// Sets one typed configuration option inside `scope` and persists `config.nom`.
     ///
     /// # Errors
@@ -652,6 +734,49 @@ fn build_file_handler_entry(
     }
 }
 
+/// Builds one [`LinkHandlerPreferenceEntry`] combining active plugin matches and local overrides.
+fn build_link_handler_entry(
+    plugins: &PluginRegistry,
+    configured_section: Option<&BTreeMap<String, ConfigValue>>,
+    target: LinkTargetKind,
+) -> LinkHandlerPreferenceEntry {
+    let candidates = plugins.matching_link_handlers_for_target(target);
+    let available_plugins: Vec<LinkHandlerPluginOption> = candidates
+        .into_iter()
+        .map(|candidate| LinkHandlerPluginOption {
+            handler_id: format!("{FILE_HANDLER_PLUGIN_PREFIX}{}", candidate.plugin_id),
+            origin: candidate.origin,
+            plugin_id: candidate.plugin_id,
+            plugin_name: candidate.plugin_name,
+            window_slot: candidate.handler.window_slot,
+        })
+        .collect();
+    let default_plugin_id = available_plugins
+        .first()
+        .map(|option| option.plugin_id.clone());
+    let target_key = target.as_str();
+    let configured_handler = configured_section
+        .and_then(|section| section.get(target_key))
+        .and_then(|value| match value {
+            ConfigValue::String(text) => parse_configured_file_handler(Some(text.as_str())),
+            ConfigValue::Bool(_) | ConfigValue::Integer(_) | ConfigValue::StringList(_) => None,
+        })
+        .map(str::to_owned);
+    let effective_handler = resolve_effective_link_handler(
+        configured_handler.as_deref(),
+        &available_plugins,
+        default_plugin_id.as_deref(),
+    );
+
+    LinkHandlerPreferenceEntry {
+        available_plugins,
+        configured_handler,
+        default_plugin_id,
+        effective_handler,
+        target: target_key.to_owned(),
+    }
+}
+
 /// Verifies that a plugin config read complies with least-privilege rules (`STRAT-CONFIG-010`).
 fn ensure_readable_plugin_config_scope(
     plugins: &PluginRegistry,
@@ -724,6 +849,31 @@ fn resolve_effective_file_handler(
     )
 }
 
+/// Computes the effective link handler token, defaulting to `"external"` when no plugin is active.
+fn resolve_effective_link_handler(
+    configured_handler: Option<&str>,
+    available_plugins: &[LinkHandlerPluginOption],
+    default_plugin_id: Option<&str>,
+) -> String {
+    if let Some(configured) = configured_handler {
+        if configured == FILE_HANDLER_EXTERNAL || configured == FILE_HANDLER_NONE {
+            return configured.to_owned();
+        }
+        if let Some(plugin_id) = configured.strip_prefix(FILE_HANDLER_PLUGIN_PREFIX) {
+            if available_plugins
+                .iter()
+                .any(|option| option.plugin_id == plugin_id)
+            {
+                return configured.to_owned();
+            }
+        }
+    }
+    default_plugin_id.map_or_else(
+        || FILE_HANDLER_EXTERNAL.to_owned(),
+        |plugin_id| format!("{FILE_HANDLER_PLUGIN_PREFIX}{plugin_id}"),
+    )
+}
+
 /// Validates a requested handler selection (`"external"`, `"none"`, `"auto"`/`""`, or `"plugin:<id>"`).
 fn validate_file_handler_selection(
     plugins: &PluginRegistry,
@@ -751,6 +901,36 @@ fn validate_file_handler_selection(
         Ok(Some(format!("{FILE_HANDLER_PLUGIN_PREFIX}{plugin_id}")))
     } else {
         Err(CoreError::InvalidFileHandlerSelection)
+    }
+}
+
+/// Validates a requested link handler selection (`"external"`, `"none"`, `"auto"`/`""`, or `"plugin:<id>"`).
+fn validate_link_handler_selection(
+    plugins: &PluginRegistry,
+    target: LinkTargetKind,
+    raw_handler: &str,
+) -> Result<Option<String>, CoreError> {
+    let trimmed = raw_handler.trim();
+    if trimmed.is_empty() || trimmed == FILE_HANDLER_AUTO {
+        return Ok(None);
+    }
+    if trimmed == FILE_HANDLER_EXTERNAL || trimmed == FILE_HANDLER_NONE {
+        return Ok(Some(trimmed.to_owned()));
+    }
+    let Some(plugin_id) = trimmed.strip_prefix(FILE_HANDLER_PLUGIN_PREFIX) else {
+        return Err(CoreError::InvalidLinkHandlerSelection);
+    };
+    if plugin_id.is_empty() {
+        return Err(CoreError::InvalidLinkHandlerSelection);
+    }
+    let matches_target = plugins
+        .matching_link_handlers_for_target(target)
+        .into_iter()
+        .any(|candidate| candidate.plugin_id == plugin_id);
+    if matches_target {
+        Ok(Some(format!("{FILE_HANDLER_PLUGIN_PREFIX}{plugin_id}")))
+    } else {
+        Err(CoreError::InvalidLinkHandlerSelection)
     }
 }
 
@@ -788,6 +968,100 @@ mod tests {
         assert!(matches!(
             service.get_option(&global_scope, "8pQr2mK4nV"),
             Err(CoreError::ConfigInvalidKey)
+        ));
+    }
+
+    #[test]
+    fn list_and_set_link_handlers_default_to_external_and_persist_plugin_or_none_overrides() {
+        use stratomicon_plugin::{parse_plugin_manifest, PluginOrigin, PluginTrustPolicy};
+
+        let mut policy = PluginTrustPolicy::new();
+        policy.set_allow_external_plugins(true);
+        let mut registry = PluginRegistry::new(policy);
+        let mut service = ConfigService::new();
+
+        // Unconfigured defaults with no active link_handler plugins resolve to external.
+        let initial = service.list_link_handlers(&registry);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].target, "url");
+        assert_eq!(initial[0].effective_handler, "external");
+        assert!(initial[0].configured_handler.is_none());
+        assert_eq!(initial[1].target, "local_path");
+        assert_eq!(initial[1].effective_handler, "external");
+
+        let manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 6lNkSvC001 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id web-preview
+    name "Web preview"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/preview.js"
+    }
+
+    ui_slot slot-viewer 2026-12-27T00:00:00Z {
+        id viewer
+        region window
+        title "Web preview"
+    }
+
+    link_handler lh-url 2026-12-27T00:00:00Z {
+        targets url
+        window_slot viewer
+        priority 150
+    }
+}
+"#,
+        )
+        .expect("parse link handler manifest");
+        registry
+            .register_plugin(manifest, PluginOrigin::External, None, None)
+            .expect("register plugin");
+
+        let with_plugin = service.list_link_handlers(&registry);
+        assert_eq!(with_plugin[0].effective_handler, "plugin:web-preview");
+        assert_eq!(
+            with_plugin[0].default_plugin_id.as_deref(),
+            Some("web-preview")
+        );
+        assert_eq!(with_plugin[0].available_plugins[0].window_slot, "viewer");
+        assert_eq!(with_plugin[1].effective_handler, "external");
+
+        let mut events = crate::events::EventBus::new();
+        let mut log_store = crate::logging::LogStore::new();
+        let mut sink = EventLogSink::new(&mut events, &mut log_store, 1, crate::MutationSource::Ui);
+
+        let after_none = service
+            .set_link_handler(&registry, "url", "none", &mut sink)
+            .expect("set url handler to none");
+        assert_eq!(after_none[0].configured_handler.as_deref(), Some("none"));
+        assert_eq!(after_none[0].effective_handler, "none");
+
+        let after_external = service
+            .set_link_handler(&registry, "url", "external", &mut sink)
+            .expect("set url handler to external");
+        assert_eq!(
+            after_external[0].configured_handler.as_deref(),
+            Some("external")
+        );
+        assert_eq!(after_external[0].effective_handler, "external");
+
+        let after_plugin = service
+            .set_link_handler(&registry, "url", "plugin:web-preview", &mut sink)
+            .expect("set url handler to active plugin");
+        assert_eq!(after_plugin[0].effective_handler, "plugin:web-preview");
+
+        assert!(matches!(
+            service.set_link_handler(&registry, "local_path", "plugin:web-preview", &mut sink),
+            Err(CoreError::InvalidLinkHandlerSelection)
+        ));
+        assert!(matches!(
+            service.set_link_handler(&registry, "ftp", "external", &mut sink),
+            Err(CoreError::UnsupportedLinkHandlerTarget)
         ));
     }
 }

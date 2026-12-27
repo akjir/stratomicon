@@ -68,6 +68,7 @@ pub use crate::time::{
     NOM_UTC_TIMESTAMP_LEN, SECONDS_PER_DAY,
 };
 pub use crate::uri::{
-    is_truthy_env_flag, percent_decode_utf8, sanitize_single_line_label, truncate_utf8,
-    PercentDecodeError,
+    is_truthy_env_flag, is_valid_http_url, is_valid_inline_local_path,
+    normalize_file_uri_to_local_path, percent_decode_utf8, sanitize_single_line_label,
+    truncate_utf8, PercentDecodeError, MAX_HTTP_URL_BYTES, MAX_INLINE_LOCAL_PATH_BYTES,
 };

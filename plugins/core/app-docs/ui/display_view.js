@@ -168,6 +168,7 @@ export function renderDisplayWorkspace(
         onInputFile: callbacks.onInputFile,
         onMutateFile: callbacks.onMutateFile,
         onNavigateEntity: callbacks.onNavigateLink,
+        onOpenExternalLink: callbacks.onOpenExternalLink,
         onQuickRemoveTag: callbacks.onQuickRemoveTag,
         onRegisterFocusTarget: registerFocusTarget,
         onRerender: callbacks.onRerender,

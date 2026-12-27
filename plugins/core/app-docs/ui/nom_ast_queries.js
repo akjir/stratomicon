@@ -7,7 +7,7 @@
 
 const BASE62_ENTITY_ID_PATTERN = /^[0-9A-Za-z]{10}$/;
 const BLOCK_ID_PATTERN = /^[0-9A-Za-z][0-9A-Za-z_-]{0,63}$/;
-const DIRECTIVE_SEGMENT_PATTERN = /^[a-z][a-z0-9_-]*$/;
+const DIRECTIVE_SEGMENT_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
 const MAX_ADDRESS_BLOCK_DEPTH = 7;
 const MAX_DIRECTIVE_LENGTH = 64;
 
@@ -262,8 +262,8 @@ export function isValidBlockId(candidate) {
 }
 
 /**
- * Returns true when `candidate` is a valid `NOM Base 1.0.0` lowercase `<directive_name>` or `<field_name>`
- * (`<seg>` or `<seg>::<seg>`, `1..=64` ASCII bytes, `<seg> = [a-z][a-z0-9_-]*`).
+ * Returns true when `candidate` is a valid `NOM Base 1.0.0` (`NOM-LEX-003`) `<directive_name>` or
+ * `<field_name>` (`<seg>` or `<seg>::<seg>`, `1..=64` ASCII bytes, `<seg> = [a-zA-Z_][a-zA-Z0-9_-]*`).
  * @param {unknown} candidate Candidate directive string.
  * @returns {boolean}
  */

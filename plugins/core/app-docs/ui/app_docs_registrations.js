@@ -183,6 +183,11 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.navigation.openEntityById(entityId, null, { paneId }),
         openEntityInNewWindow: (entityId, placement = "auto", sourcePaneId, blockId = null) =>
             controllers.navigation.openEntityInNewWindow(entityId, placement, sourcePaneId, blockId),
+        openExternalLink: (kind, target, label = null) => {
+            if (typeof runtime.shell.openExternalLink === "function") {
+                void runtime.shell.openExternalLink(kind, target, { label });
+            }
+        },
         openFolderDrawer: (folderPath, paneId) =>
             controllers.explorer.openFolderDrawer(folderPath, paneId),
         openQuickSwitcher: () => controllers.explorer.openQuickSwitcher(),

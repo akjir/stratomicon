@@ -164,7 +164,10 @@ function buildChecklistBlockEditor(documentObject, block, nom) {
 function buildChecklistBlockResting(documentObject, block, nom, hostState, renderGeneration) {
     const readOnly = Boolean(nom.readOnly);
     const lookup = resolveEntityLookup(nom);
-    const renderOptions = { globalObject: nom.globalObject ?? null };
+    const renderOptions = {
+        globalObject: nom.globalObject ?? null,
+        onOpenExternalLink: nom.onOpenExternalLink ?? null,
+    };
     const container = documentObject.createElement("div");
     container.className = "checklist-container";
 
@@ -345,7 +348,10 @@ function buildPropertiesBlockEditor(documentObject, block, nom) {
 function buildPropertiesBlockResting(documentObject, block, nom) {
     const readOnly = Boolean(nom.readOnly);
     const lookup = resolveEntityLookup(nom);
-    const renderOptions = { globalObject: nom.globalObject ?? null };
+    const renderOptions = {
+        globalObject: nom.globalObject ?? null,
+        onOpenExternalLink: nom.onOpenExternalLink ?? null,
+    };
     const container = documentObject.createElement("div");
     container.className = "properties-container";
 
@@ -430,7 +436,7 @@ function buildPropertyEditorRow(documentObject, block, entryField, entryIndex, n
     keyInput.type = "text";
     keyInput.className = "text-input prop-key-input";
     keyInput.placeholder = "property_key";
-    keyInput.title = "Lowercase letters, digits, hyphens, or underscores";
+    keyInput.title = "ASCII letters, digits, hyphens, or underscores (starting with a letter or underscore)";
     keyInput.setAttribute("aria-label", "Property key");
     keyInput.value = entryField.name ?? "";
     keyInput.classList.toggle("input-invalid", !isValidDirectiveName(keyInput.value.trim()));
@@ -493,7 +499,7 @@ function buildPropertyEditorRow(documentObject, block, entryField, entryIndex, n
  * @param {number} itemIndex Zero-based item index.
  * @param {boolean} readOnly Whether Display mode is active.
  * @param {Map<string, EntitySummary>} lookup Indexed entity lookup map.
- * @param {{ globalObject: StratomiconGlobalObject | null }} renderOptions Inline render options.
+ * @param {{ globalObject: StratomiconGlobalObject | null, onOpenExternalLink?: NomHandlerViewContext["onOpenExternalLink"] | null }} renderOptions Inline render options.
  * @param {NomHandlerViewContext} nom Block view context.
  * @param {ChecklistHostState} hostState Live per-host toggle state.
  * @param {number} renderGeneration Monotonic render generation token.

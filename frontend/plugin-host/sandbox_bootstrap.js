@@ -216,6 +216,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const slotActivateHandlers = [];
     const slotActionHandlers = [];
     const windowOpenEntityHandlers = [];
+    const windowOpenLinkHandlers = [];
     const windowOpenVaultFileHandlers = [];
     const mountedCleanups = [];
     const stateProviders = [];
@@ -525,6 +526,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             slotActionHandlers,
             slotActivateHandlers,
             windowOpenEntityHandlers,
+            windowOpenLinkHandlers,
             windowOpenVaultFileHandlers,
             stateProviders,
         ]) {
@@ -675,6 +677,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "shell:open-entity": (payload) => {
             invokeHandlerList(windowOpenEntityHandlers, payload);
             emitLocalEvent("shell:open-entity", payload);
+        },
+        "shell:open-link": (payload) => {
+            invokeHandlerList(windowOpenLinkHandlers, payload);
+            emitLocalEvent("shell:open-link", payload);
         },
         "shell:open-vault-file": (payload) => {
             invokeHandlerList(windowOpenVaultFileHandlers, payload);
@@ -1036,6 +1042,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             stateSaveDebounceMs: STATE_SAVE_DEBOUNCE_MS,
             windowObject,
             windowOpenEntityHandlers,
+            windowOpenLinkHandlers,
             windowOpenVaultFileHandlers,
         });
         const rootElement = documentObject?.getElementById?.("plugin-root") ?? documentObject?.body;

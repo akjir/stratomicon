@@ -7,6 +7,8 @@
 
 import {
     TransportError,
+    assertValidExternalHttpUrl,
+    assertValidLocalPathInput,
     buildPluginProtocolOrigin,
     dispatchTransportCall,
     normalizeOptionalTrimmedString,
@@ -81,6 +83,16 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         kind: "tauri",
         async minimizeWindow() {
             await invoke("window_minimize");
+            return null;
+        },
+        async openExternalUrl(url) {
+            const safeUrl = assertValidExternalHttpUrl(url, "tauri");
+            await invoke("open_external_url", { url: safeUrl });
+            return null;
+        },
+        async openLocalPathInFileManager(path) {
+            const safePath = assertValidLocalPathInput(path, "tauri");
+            await invoke("open_local_path_in_file_manager", { path: safePath });
             return null;
         },
         async pickFile(options = {}) {
@@ -222,6 +234,7 @@ function createTauriCoreExecutors(invoke) {
         listEntitiesPage: (args) => invoke("list_entities_page", args),
         listFileHandlers: () => invoke("list_file_handlers"),
         listFolders: () => invoke("list_folders"),
+        listLinkHandlers: () => invoke("list_link_handlers"),
         listPlugins: () => invoke("list_plugins"),
         listSyncConflicts: () => invoke("list_sync_conflicts"),
         listVaultFiles: () => invoke("list_vault_files"),
@@ -291,6 +304,7 @@ function createTauriCoreExecutors(invoke) {
         setEntityField: (args) => invoke("set_entity_field", args),
         setFileHandler: (args) => invoke("set_file_handler", args),
         setGlobalWasmEnabled: (args) => invoke("set_global_wasm_enabled", args),
+        setLinkHandler: (args) => invoke("set_link_handler", args),
         setPluginEnabled: (args) => invoke("set_plugin_enabled", args),
         setPluginHostPermissions: (args) => invoke("set_plugin_host_permissions", args),
         setPluginWasmApproval: (args) => invoke("set_plugin_wasm_approval", args),

@@ -213,7 +213,10 @@ function buildCalloutBlockEditor(documentObject, block, nom) {
 function buildCalloutBlockResting(documentObject, block, nom) {
     const readOnly = Boolean(nom.readOnly);
     const lookup = resolveEntityLookup(nom);
-    const renderOptions = { globalObject: nom.globalObject ?? null };
+    const renderOptions = {
+        globalObject: nom.globalObject ?? null,
+        onOpenExternalLink: nom.onOpenExternalLink ?? null,
+    };
     const box = documentObject.createElement("div");
     box.className = readOnly
         ? "callout-resting-body"
@@ -401,7 +404,10 @@ function buildHeadingBlockResting(documentObject, block, nom) {
                 headingText,
                 resolveEntityLookup(nom),
                 (targetId, blockPath) => nom.onNavigateEntity?.(targetId, blockPath),
-                { globalObject: nom.globalObject ?? null }
+                {
+                    globalObject: nom.globalObject ?? null,
+                    onOpenExternalLink: nom.onOpenExternalLink ?? null,
+                }
             )
         );
     }
@@ -586,7 +592,10 @@ function buildTextBlockResting(documentObject, block, nom) {
                 bodyText,
                 resolveEntityLookup(nom),
                 (targetId, blockPath) => nom.onNavigateEntity?.(targetId, blockPath),
-                { globalObject: nom.globalObject ?? null }
+                {
+                    globalObject: nom.globalObject ?? null,
+                    onOpenExternalLink: nom.onOpenExternalLink ?? null,
+                }
             )
         );
     }

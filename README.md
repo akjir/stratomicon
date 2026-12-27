@@ -3,7 +3,7 @@
 Stratomicon is a local-first knowledge management system built around plain-text `.nom` files. It combines local file speed with structured building blocks, a modular plugin runtime, and native Model Context Protocol (MCP) support.
 
 > [!NOTE]
-> Stratomicon is in early development (`0.10.0`). The `NOM Base 1.0.0`, `NOM Sync 1.0.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.9.0`, `STRAT-PLUGIN 0.4.0`, `STRAT-DOCUMENT 0.2.0`, `STRAT-UI-KIT 0.1.0`, and `STRAT-SERVER-MCP 0.3.0` specifications define the current architecture, including hardened WebDAV synchronization and conflict resolution in `stratomicon-core`.
+> Stratomicon is in early development (`0.11.0`). The `NOM Base 1.0.0`, `NOM Sync 1.0.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.9.0`, `STRAT-PLUGIN 0.4.0`, `STRAT-DOCUMENT 0.2.0`, `STRAT-UI-KIT 0.1.0`, and `STRAT-SERVER-MCP 0.3.0` specifications define the current architecture, including hardened WebDAV synchronization and conflict resolution in `stratomicon-core`.
 
 ## Core Features
 

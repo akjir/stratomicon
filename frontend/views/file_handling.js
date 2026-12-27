@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM File handling settings view mapping known non-`.nom` extensions to active plugins,
- * external OS launch, or built-in fallback while preserving search focus across re-renders.
+ * Safe-DOM File handling settings view mapping external links/local paths and known non-`.nom`
+ * vault extensions to active plugins, OS handlers, or None while preserving search focus across
+ * re-renders.
  */
 
 import { createShellIcon } from "../shared/icons.js";
@@ -11,45 +12,101 @@ import { createShellIcon } from "../shared/icons.js";
 const HANDLER_EXTERNAL = "external";
 const HANDLER_NONE = "none";
 const HANDLER_SELECT_SELECTOR = '[data-action="select-file-handler"]';
+const LINK_HANDLER_SELECT_SELECTOR = '[data-action="select-link-handler"]';
+const LINK_TARGET_ORDER = Object.freeze(["url", "local_path"]);
 const MOUNT_STATE_BY_CONTAINER = new WeakMap();
 
 /**
  * Creates the Settings File handling pane controller with transport mutations and disposal guards.
- * @param {{ elements: Record<string, any>, formatError: (error: unknown) => string, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, state: Record<string, any> }} context Pane dependencies.
- * @returns {{ refreshFileHandlers: () => Promise<Array<FileHandlerPreference>>, renderFileHandlers: () => void }}
+ * @param {{
+ *   elements: Record<string, any>,
+ *   formatError: (error: unknown) => string,
+ *   onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void,
+ *   onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void,
+ *   onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void,
+ *   onNotify: (message: string, tone?: string) => void,
+ *   state: Record<string, any>,
+ * }} context Pane dependencies.
+ * @returns {{ refreshFileHandlers: () => Promise<Array<FileHandlerPreference>>, refreshLinkHandlers: () => Promise<Array<LinkHandlerPreference>>, renderFileHandlers: () => void }}
  */
 export function createSettingsFileHandlingController(context) {
-    const { elements, formatError, onFileHandlersChanged, onNotify, state } = context;
+    const {
+        elements,
+        formatError,
+        onFileHandlersChanged,
+        onLinkHandlersChanged,
+        onLinkHandlersSync,
+        onNotify,
+        state,
+    } = context;
 
     const renderFileHandlers = () => {
         if (state.disposed || !elements.fileHandlingListContainer) {
             return;
         }
         renderFileHandlingOverview(elements.fileHandlingListContainer, state.fileHandlers, {
+            linkHandlers: state.linkHandlers,
             onSearchChange: (query) => {
                 state.fileHandlingSearchQuery = query;
             },
             onSelectHandler: (extension, nextHandler) => {
                 void handleSelectFileHandler(extension, nextHandler);
             },
+            onSelectLinkHandler: (target, nextHandler) => {
+                void handleSelectLinkHandler(target, nextHandler);
+            },
             searchQuery: state.fileHandlingSearchQuery,
         });
     };
 
-    const refreshFileHandlers = async () => {
+    const refreshLinkHandlers = async () => {
         if (
             state.disposed ||
             !state.transport ||
-            typeof state.transport.listFileHandlers !== "function"
+            typeof state.transport.listLinkHandlers !== "function"
         ) {
+            return state.linkHandlers;
+        }
+        try {
+            const nextLinkHandlers = await state.transport.listLinkHandlers();
+            if (state.disposed) {
+                return state.linkHandlers;
+            }
+            state.linkHandlers = Array.isArray(nextLinkHandlers) ? nextLinkHandlers : [];
+            onLinkHandlersSync?.(state.linkHandlers);
+            renderFileHandlers();
+        } catch (error) {
+            if (!state.disposed) {
+                onNotify(formatError(error), "error");
+            }
+        }
+        return state.linkHandlers;
+    };
+
+    const refreshFileHandlers = async () => {
+        if (state.disposed || !state.transport) {
+            return state.fileHandlers;
+        }
+        const canListFiles = typeof state.transport.listFileHandlers === "function";
+        const canListLinks = typeof state.transport.listLinkHandlers === "function";
+        if (!canListFiles && !canListLinks) {
             return state.fileHandlers;
         }
         try {
-            const nextHandlers = await state.transport.listFileHandlers();
+            const [nextHandlers, nextLinkHandlers] = await Promise.all([
+                canListFiles ? state.transport.listFileHandlers() : Promise.resolve(null),
+                canListLinks ? state.transport.listLinkHandlers() : Promise.resolve(null),
+            ]);
             if (state.disposed) {
                 return state.fileHandlers;
             }
-            state.fileHandlers = nextHandlers;
+            if (Array.isArray(nextHandlers)) {
+                state.fileHandlers = nextHandlers;
+            }
+            if (Array.isArray(nextLinkHandlers)) {
+                state.linkHandlers = nextLinkHandlers;
+                onLinkHandlersSync?.(state.linkHandlers);
+            }
             renderFileHandlers();
         } catch (error) {
             if (!state.disposed) {
@@ -88,22 +145,63 @@ export function createSettingsFileHandlingController(context) {
         }
     };
 
-    return { refreshFileHandlers, renderFileHandlers };
+    const handleSelectLinkHandler = async (target, nextHandler) => {
+        if (
+            state.disposed ||
+            !state.transport ||
+            typeof state.transport.setLinkHandler !== "function"
+        ) {
+            return;
+        }
+        try {
+            const nextLinkHandlers = await state.transport.setLinkHandler(target, nextHandler);
+            if (state.disposed) {
+                return;
+            }
+            state.linkHandlers = Array.isArray(nextLinkHandlers) ? nextLinkHandlers : [];
+            renderFileHandlers();
+            onLinkHandlersSync?.(state.linkHandlers);
+            onLinkHandlersChanged?.(state.linkHandlers);
+            onNotify(
+                formatLinkHandlerSelectionNotice(target, nextHandler, state.linkHandlers),
+                "info"
+            );
+        } catch (error) {
+            if (state.disposed) {
+                return;
+            }
+            onNotify(formatError(error), "error");
+            await refreshLinkHandlers();
+        }
+    };
+
+    return { refreshFileHandlers, refreshLinkHandlers, renderFileHandlers };
 }
 
 /**
- * Renders the local File handling settings view with extension search and per-extension dropdowns.
+ * Renders the local File handling settings view with optional external link handlers above
+ * searchable vault file extension dropdowns.
  * @param {HTMLElement} container Target pane container.
  * @param {Array<FileHandlerPreference>} entries File handler preference DTOs returned by `listFileHandlers`.
- * @param {{ onSearchChange?: (query: string) => void, onSelectHandler?: (extension: string, handler: string) => void, searchQuery?: string }} [options] Interaction callbacks and query state.
+ * @param {{
+ *   linkHandlers?: Array<LinkHandlerPreference>,
+ *   onSearchChange?: (query: string) => void,
+ *   onSelectHandler?: (extension: string, handler: string) => void,
+ *   onSelectLinkHandler?: (target: LinkTargetKind, handler: string) => void,
+ *   searchQuery?: string,
+ * }} [options] Interaction callbacks, link preferences, and query state.
  */
 export function renderFileHandlingOverview(container, entries, options = {}) {
     const documentObject = container.ownerDocument;
     const sortedEntries = sortFileHandlingEntries(Array.isArray(entries) ? entries : []);
+    const sortedLinkEntries = sortLinkHandlingEntries(
+        Array.isArray(options.linkHandlers) ? options.linkHandlers : []
+    );
     const existing = MOUNT_STATE_BY_CONTAINER.get(container) ?? null;
 
-    if (existing !== null && existing.panel.parentNode === container) {
+    if (existing !== null && existing.fileSection.parentNode === container) {
         existing.currentEntries = sortedEntries;
+        existing.currentLinkEntries = sortedLinkEntries;
         existing.currentOptions = options;
         if (documentObject.activeElement === existing.searchInput) {
             existing.currentQuery = String(existing.searchInput.value ?? "");
@@ -111,6 +209,11 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
             existing.currentQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
             existing.searchInput.value = existing.currentQuery;
         }
+        syncLinkHandlingSection(
+            existing.linkSection,
+            existing.linkRowList,
+            existing.currentLinkEntries
+        );
         renderFileHandlingRows(existing.rowList, existing.currentEntries, existing.currentQuery);
         return;
     }
@@ -118,11 +221,43 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     const fragment = documentObject.createDocumentFragment();
     const initialQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
 
+    const linkSection = documentObject.createElement("section");
+    linkSection.className = "file-handling-section link-handling-section";
+    linkSection.setAttribute("data-section", "link-handling");
+
+    const linkHeading = documentObject.createElement("h4");
+    linkHeading.className = "file-handling-section-title";
+    linkHeading.textContent = "External links and local paths";
+    linkSection.appendChild(linkHeading);
+
+    const linkIntro = documentObject.createElement("p");
+    linkIntro.className = "muted-note file-handling-intro";
+    linkIntro.textContent =
+        "Choose how Stratomicon opens web URLs and local paths clicked in documents. Local paths reveal items in your OS file manager without executing files.";
+    linkSection.appendChild(linkIntro);
+
+    const linkPanel = documentObject.createElement("div");
+    linkPanel.className = "file-handling-panel";
+    const linkRowList = documentObject.createElement("div");
+    linkRowList.className = "file-handling-row-list";
+    linkPanel.appendChild(linkRowList);
+    linkSection.appendChild(linkPanel);
+    fragment.appendChild(linkSection);
+
+    const fileSection = documentObject.createElement("section");
+    fileSection.className = "file-handling-section";
+    fileSection.setAttribute("data-section", "file-handling");
+
+    const fileHeading = documentObject.createElement("h4");
+    fileHeading.className = "file-handling-section-title";
+    fileHeading.textContent = "Vault file extensions";
+    fileSection.appendChild(fileHeading);
+
     const intro = documentObject.createElement("p");
     intro.className = "muted-note file-handling-intro";
     intro.textContent =
         "Choose how Stratomicon opens known non-.nom file types locally. Registered plugins are selected automatically unless set to Open externally or None.";
-    fragment.appendChild(intro);
+    fileSection.appendChild(intro);
 
     const panel = documentObject.createElement("div");
     panel.className = "file-handling-panel";
@@ -146,15 +281,39 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     const rowList = documentObject.createElement("div");
     rowList.className = "file-handling-row-list";
     panel.appendChild(rowList);
+    fileSection.appendChild(panel);
+    fragment.appendChild(fileSection);
 
     const mountState = {
         currentEntries: sortedEntries,
+        currentLinkEntries: sortedLinkEntries,
         currentOptions: options,
         currentQuery: initialQuery,
+        fileSection,
+        linkRowList,
+        linkSection,
         panel,
         rowList,
         searchInput,
     };
+
+    linkRowList.addEventListener("change", (event) => {
+        const targetElement = /** @type {HTMLElement | null} */ (event.target);
+        const selectElement = /** @type {HTMLSelectElement | null} */ (
+            targetElement?.closest?.(LINK_HANDLER_SELECT_SELECTOR) ?? null
+        );
+        if (selectElement === null || selectElement.tagName !== "SELECT") {
+            return;
+        }
+        const targetKind = selectElement.getAttribute("data-target");
+        const onSelectLinkHandler = mountState.currentOptions?.onSelectLinkHandler;
+        if (
+            (targetKind === "url" || targetKind === "local_path") &&
+            typeof onSelectLinkHandler === "function"
+        ) {
+            onSelectLinkHandler(targetKind, String(selectElement.value ?? HANDLER_EXTERNAL));
+        }
+    });
 
     rowList.addEventListener("change", (event) => {
         const targetElement = /** @type {HTMLElement | null} */ (event.target);
@@ -184,8 +343,8 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
     });
 
+    syncLinkHandlingSection(linkSection, linkRowList, mountState.currentLinkEntries);
     renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
-    fragment.appendChild(panel);
     container.replaceChildren(fragment);
     MOUNT_STATE_BY_CONTAINER.set(container, mountState);
 }
@@ -230,7 +389,7 @@ function buildFileHandlingRow(documentObject, entry) {
     selectElement.setAttribute("data-extension", entry.extension);
     selectElement.setAttribute("aria-label", `Handler for ${entry.extension} files`);
 
-    const effectiveValue = resolveEffectiveOptionValue(entry);
+    const effectiveValue = resolveEffectiveOptionValue(entry, HANDLER_NONE);
     const availablePlugins = Array.isArray(entry.availablePlugins) ? entry.availablePlugins : [];
     for (const pluginOption of availablePlugins) {
         const pluginLabel = pluginOption.pluginName || pluginOption.pluginId;
@@ -247,6 +406,64 @@ function buildFileHandlingRow(documentObject, entry) {
         selectElement,
         HANDLER_EXTERNAL,
         "Open externally",
+        effectiveValue === HANDLER_EXTERNAL
+    );
+    appendSelectOption(
+        documentObject,
+        selectElement,
+        HANDLER_NONE,
+        "None",
+        effectiveValue === HANDLER_NONE
+    );
+    selectElement.value = effectiveValue;
+
+    row.appendChild(selectElement);
+    return row;
+}
+
+/**
+ * Builds one link target row (`url` or `local_path`) with its themed handler dropdown.
+ * @param {Document} documentObject DOM document factory.
+ * @param {LinkHandlerPreference} entry Normalized `LinkHandlerPreferenceDto`.
+ * @returns {HTMLElement}
+ */
+function buildLinkHandlingRow(documentObject, entry) {
+    const row = documentObject.createElement("div");
+    row.className = "link-handling-row";
+    row.setAttribute("data-target", entry.target);
+
+    const isUrl = entry.target === "url";
+    const targetLabel = documentObject.createElement("span");
+    targetLabel.className = "link-handling-target";
+    targetLabel.textContent = isUrl ? "Web URLs (http, https)" : "Local paths";
+    row.appendChild(targetLabel);
+
+    const selectElement = documentObject.createElement("select");
+    selectElement.className = "select-input file-handling-select link-handling-select";
+    selectElement.setAttribute("data-action", "select-link-handler");
+    selectElement.setAttribute("data-target", entry.target);
+    selectElement.setAttribute(
+        "aria-label",
+        isUrl ? "Handler for web URLs" : "Handler for local paths"
+    );
+
+    const effectiveValue = resolveEffectiveOptionValue(entry, HANDLER_EXTERNAL);
+    const availablePlugins = Array.isArray(entry.availablePlugins) ? entry.availablePlugins : [];
+    for (const pluginOption of availablePlugins) {
+        const pluginLabel = pluginOption.pluginName || pluginOption.pluginId;
+        appendSelectOption(
+            documentObject,
+            selectElement,
+            pluginOption.handlerId,
+            pluginLabel,
+            effectiveValue === pluginOption.handlerId
+        );
+    }
+    appendSelectOption(
+        documentObject,
+        selectElement,
+        HANDLER_EXTERNAL,
+        isUrl ? "OS browser" : "OS file manager",
         effectiveValue === HANDLER_EXTERNAL
     );
     appendSelectOption(
@@ -283,6 +500,33 @@ function formatFileHandlerSelectionNotice(extension, nextHandler, entries) {
         return `Set ${extension} files to open with ${pluginOption.pluginName || pluginOption.pluginId}.`;
     }
     return `Updated file handler for ${extension}.`;
+}
+
+/**
+ * Formats a concise Sentence-case notice after updating an external link handler.
+ * @param {LinkTargetKind} target Link target identifier (`"url"` or `"local_path"`).
+ * @param {string} nextHandler Selected handler value.
+ * @param {Array<LinkHandlerPreference>} entries Refreshed link preference entries.
+ * @returns {string}
+ */
+function formatLinkHandlerSelectionNotice(target, nextHandler, entries) {
+    const isUrl = target === "url";
+    const subject = isUrl ? "web URLs" : "local paths";
+    if (nextHandler === HANDLER_EXTERNAL) {
+        return isUrl
+            ? "Set web URLs to open in the OS browser."
+            : "Set local paths to reveal in the OS file manager.";
+    }
+    if (nextHandler === HANDLER_NONE) {
+        return `Disabled opening ${subject}.`;
+    }
+    const matchingEntry = entries.find((entry) => entry.target === target) ?? null;
+    const pluginOption =
+        matchingEntry?.availablePlugins?.find((option) => option.handlerId === nextHandler) ?? null;
+    if (pluginOption) {
+        return `Set ${subject} to open with ${pluginOption.pluginName || pluginOption.pluginId}.`;
+    }
+    return `Updated handler for ${subject}.`;
 }
 
 /**
@@ -345,11 +589,12 @@ function renderFileHandlingRows(rowList, entries, query) {
 
 /**
  * Resolves the active `<select>` value matching an entry's effective handler.
- * @param {FileHandlerPreference} entry Normalized `FileHandlerPreferenceDto`.
+ * @param {{ availablePlugins?: Array<{ handlerId: string }>, effectiveHandler?: string }} entry Normalized handler preference entry.
+ * @param {string} fallbackHandler Default handler token when no plugin matches.
  * @returns {string}
  */
-function resolveEffectiveOptionValue(entry) {
-    const candidate = String(entry.effectiveHandler ?? HANDLER_NONE);
+function resolveEffectiveOptionValue(entry, fallbackHandler) {
+    const candidate = String(entry.effectiveHandler ?? fallbackHandler);
     if (candidate === HANDLER_EXTERNAL || candidate === HANDLER_NONE) {
         return candidate;
     }
@@ -359,7 +604,7 @@ function resolveEffectiveOptionValue(entry) {
             return candidate;
         }
     }
-    return HANDLER_NONE;
+    return fallbackHandler;
 }
 
 /**
@@ -373,4 +618,40 @@ function sortFileHandlingEntries(entries) {
             sensitivity: "base",
         })
     );
+}
+
+/**
+ * Sorts link handler preference entries in canonical UI order (`url`, then `local_path`).
+ * @param {Array<LinkHandlerPreference>} entries Raw link preference list.
+ * @returns {Array<LinkHandlerPreference>}
+ */
+function sortLinkHandlingEntries(entries) {
+    return [...entries]
+        .filter((entry) => entry && (entry.target === "url" || entry.target === "local_path"))
+        .sort((left, right) => {
+            const leftIndex = LINK_TARGET_ORDER.indexOf(left.target);
+            const rightIndex = LINK_TARGET_ORDER.indexOf(right.target);
+            return leftIndex - rightIndex;
+        });
+}
+
+/**
+ * Shows or hides the external link handling section and renders its rows.
+ * @param {HTMLElement} linkSection Outer link-handling section container.
+ * @param {HTMLElement} linkRowList Row list element inside `linkSection`.
+ * @param {Array<LinkHandlerPreference>} linkEntries Sorted link preference entries.
+ */
+function syncLinkHandlingSection(linkSection, linkRowList, linkEntries) {
+    if (linkEntries.length === 0) {
+        linkSection.hidden = true;
+        linkRowList.replaceChildren();
+        return;
+    }
+    linkSection.hidden = false;
+    const documentObject = linkRowList.ownerDocument;
+    const fragment = documentObject.createDocumentFragment();
+    for (const entry of linkEntries) {
+        fragment.appendChild(buildLinkHandlingRow(documentObject, entry));
+    }
+    linkRowList.replaceChildren(fragment);
 }

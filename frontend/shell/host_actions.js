@@ -21,6 +21,7 @@ import {
     isStaleVaultTransition,
 } from "./dom.js";
 import { createShellFileRouter, resolveOrSpawnHostWindow } from "./file_routing.js";
+import { createShellLinkRouter } from "./link_routing.js";
 
 /**
  * Creates the Tile App Shell action, routing, appearance, command, shortcut, and config handlers.
@@ -213,6 +214,15 @@ export function createShellHostActions(context) {
     });
     const openFileHandlerWindow = fileRouter.openFileHandlerWindow;
     const openVaultFile = fileRouter.openVaultFile;
+    const linkRouter = createShellLinkRouter({
+        emit,
+        getSettingsController,
+        notify,
+        spawnWindowByType,
+        state,
+        workspaceStore,
+    });
+    const openExternalLink = linkRouter.openExternalLink;
 
     const duplicateWindowById = (windowId, placement = "auto") => {
         if (typeof windowId !== "string" || windowId.length === 0) {
@@ -613,6 +623,7 @@ export function createShellHostActions(context) {
         moveWindowToNextWorkspace,
         openCommandPalette,
         openEntity,
+        openExternalLink,
         openFileHandlerWindow,
         openVaultFile,
         pruneClosingWindowIds,

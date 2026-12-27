@@ -19,9 +19,9 @@ use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    FileHandlerPreferenceDto, IndexStatsDto, MovedVaultFileDto, OpenedVaultFileDto,
-    RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto,
-    VaultFilePageDto,
+    FileHandlerPreferenceDto, IndexStatsDto, LinkHandlerPreferenceDto, MovedVaultFileDto,
+    OpenedVaultFileDto, RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto,
+    VaultFileFilterDto, VaultFilePageDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -174,6 +174,20 @@ pub(crate) async fn list_file_handlers(
         "core",
         "Handled list_file_handlers IPC request.",
         |app_state| app_state.core().list_file_handlers(),
+    )
+    .await
+}
+
+/// Handles the `list_link_handlers` IPC command.
+#[tauri::command]
+pub(crate) async fn list_link_handlers(
+    state: State<'_, AppState>,
+) -> Result<Vec<LinkHandlerPreferenceDto>, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled list_link_handlers IPC request.",
+        |app_state| app_state.core().list_link_handlers(),
     )
     .await
 }
@@ -515,6 +529,22 @@ pub(crate) async fn set_file_handler(
         "core",
         "Handled set_file_handler IPC request.",
         move |app_state| app_state.core().set_file_handler(&extension, &handler),
+    )
+    .await
+}
+
+/// Handles the `set_link_handler` IPC command.
+#[tauri::command]
+pub(crate) async fn set_link_handler(
+    target: String,
+    handler: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<LinkHandlerPreferenceDto>, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled set_link_handler IPC request.",
+        move |app_state| app_state.core().set_link_handler(&target, &handler),
     )
     .await
 }

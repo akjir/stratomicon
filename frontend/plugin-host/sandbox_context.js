@@ -50,6 +50,7 @@
  *   stateSaveDebounceMs: number,
  *   windowObject: any,
  *   windowOpenEntityHandlers: Array<Function>,
+ *   windowOpenLinkHandlers?: Array<Function>,
  *   windowOpenVaultFileHandlers: Array<Function>,
  * }} runtimeDeps Bound sandbox bootstrap state, RPC sender, and UI factory modules.
  */
@@ -75,6 +76,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         stateSaveDebounceMs,
         windowObject,
         windowOpenEntityHandlers,
+        windowOpenLinkHandlers = [],
         windowOpenVaultFileHandlers,
     } = runtimeDeps;
 
@@ -589,6 +591,8 @@ export function createSandboxPluginContext(runtimeDeps) {
         on: onLocal,
         openEntity: (entityId, blockId = null, options = {}) =>
             sendRpcRequest("shell.openEntity", { blockId, entityId, options }),
+        openExternalLink: (kind, target, options = {}) =>
+            sendRpcRequest("shell.openExternalLink", { kind, options, target }),
         openSettings: (tabId) => sendRpcRequest("shell.openSettings", { tabId }),
         openVaultFile: (relativePath, options = {}) =>
             sendRpcRequest("shell.openVaultFile", { options, relativePath }),
@@ -723,6 +727,11 @@ export function createSandboxPluginContext(runtimeDeps) {
             if (openEntityHandler !== null) {
                 windowOpenEntityHandlers.push(openEntityHandler);
             }
+            const openLinkHandler =
+                typeof spec?.onOpenLink === "function" ? spec.onOpenLink : null;
+            if (openLinkHandler !== null) {
+                windowOpenLinkHandlers.push(openLinkHandler);
+            }
             const openVaultFileHandler =
                 typeof spec?.onOpenVaultFile === "function" ? spec.onOpenVaultFile : null;
             if (openVaultFileHandler !== null) {
@@ -749,6 +758,12 @@ export function createSandboxPluginContext(runtimeDeps) {
                     const idx = windowOpenEntityHandlers.indexOf(openEntityHandler);
                     if (idx >= 0) {
                         windowOpenEntityHandlers.splice(idx, 1);
+                    }
+                }
+                if (openLinkHandler !== null) {
+                    const idx = windowOpenLinkHandlers.indexOf(openLinkHandler);
+                    if (idx >= 0) {
+                        windowOpenLinkHandlers.splice(idx, 1);
                     }
                 }
                 if (openVaultFileHandler !== null) {
@@ -865,6 +880,8 @@ export function createSandboxPluginContext(runtimeDeps) {
             onMutateFile: (file) => sendRpcRequest("nom.mutateFile", { file }),
             onNavigateEntity: (entityId, blockPath = null) =>
                 sendRpcRequest("nom.navigateEntity", { blockPath, entityId }),
+            onOpenExternalLink: (kind, target, options = {}) =>
+                sendRpcRequest("nom.openExternalLink", { kind, options, target }),
             onRegisterCardChrome: (chrome) => sendRpcRequest("nom.registerCardChrome", { chrome }),
             onRegisterCommitMode: (mode) => sendRpcRequest("nom.registerCommitMode", { mode }),
             onRegisterFocusTarget: (element) => {

@@ -76,6 +76,7 @@ export function createInitialShellState(documentObject) {
         externalPluginSessionGeneration: 0,
         language: "en",
         lastCoreEventSeq: 0,
+        linkHandlers: [],
         loadedPlugins: new Map(),
         loadingPlugins: new Set(),
         openingVaultPath: null,

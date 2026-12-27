@@ -13,9 +13,9 @@ use stratomicon_core::{
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::IndexStatsDto;
 use crate::files::{
-    ConditionalBinaryResponse, FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto,
-    RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto,
-    VaultFilePageDto,
+    ConditionalBinaryResponse, FileHandlerPreferenceDto, LinkHandlerPreferenceDto,
+    MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto, VaultBinaryFileDto,
+    VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto,
 };
 
 impl CoreBridge {
@@ -163,6 +163,19 @@ impl CoreBridge {
         Ok(entries
             .into_iter()
             .map(FileHandlerPreferenceDto::from)
+            .collect())
+    }
+
+    /// Lists local link handling preferences for all supported external link targets (`url`, `local_path`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn list_link_handlers(&self) -> Result<Vec<LinkHandlerPreferenceDto>, CoreBridgeError> {
+        let entries = self.read_core("list_link_handlers", |core| Ok(core.list_link_handlers()))?;
+        Ok(entries
+            .into_iter()
+            .map(LinkHandlerPreferenceDto::from)
             .collect())
     }
 
@@ -580,6 +593,25 @@ impl CoreBridge {
         Ok(entries
             .into_iter()
             .map(FileHandlerPreferenceDto::from)
+            .collect())
+    }
+
+    /// Persists a local link handling override (`"external"`, `"none"`, `"plugin:<id>"`, or `"auto"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when validation, persistence, or state locking fails.
+    pub fn set_link_handler(
+        &self,
+        target: &str,
+        handler: &str,
+    ) -> Result<Vec<LinkHandlerPreferenceDto>, CoreBridgeError> {
+        let entries = self.mutate_core("set_link_handler", |api| {
+            api.set_link_handler(target, handler)
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(LinkHandlerPreferenceDto::from)
             .collect())
     }
 }

@@ -572,6 +572,7 @@ export function registerTypeInternal(map, registration) {
                 : null,
         mount: typeof registration.mount === "function" ? registration.mount : null,
         onOpenEntity: typeof registration.onOpenEntity === "function" ? registration.onOpenEntity : null,
+        onOpenLink: typeof registration.onOpenLink === "function" ? registration.onOpenLink : null,
         onOpenVaultFile:
             typeof registration.onOpenVaultFile === "function" ? registration.onOpenVaultFile : null,
         order: Number.isFinite(registration.order) ? registration.order : 100,

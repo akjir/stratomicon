@@ -44,6 +44,9 @@ const MSG_EVENT_SUBSCRIBER_LIMIT: &str =
 /// Sanitized message for invalid file handler target selections.
 const MSG_INVALID_FILE_HANDLER: &str =
     "File handler must be external, none, auto, or an active plugin handling this extension.";
+/// Sanitized message for invalid link handler target selections.
+const MSG_INVALID_LINK_HANDLER: &str =
+    "Link handler must be external, none, auto, or an active plugin handling this target.";
 /// Sanitized message for invalid Stratomicon identifiers.
 const MSG_INVALID_IDENTIFIER: &str =
     "Identifier must use valid lowercase ASCII letters, digits, hyphens, or underscores.";
@@ -61,6 +64,9 @@ const MSG_REVISION_CONFLICT: &str = "Target file changed since it was last read.
 /// Sanitized message for unsupported or `.nom` file handling extension overrides.
 const MSG_UNSUPPORTED_FILE_HANDLER_EXT: &str =
     "File handling preferences apply only to known non-.nom file extensions.";
+/// Sanitized message for unsupported external link handling target kinds.
+const MSG_UNSUPPORTED_LINK_HANDLER_TARGET: &str =
+    "Link handling preferences apply only to supported external link targets.";
 /// Sanitized message for vaults exceeding the file cap.
 const MSG_VAULT_FILE_LIMIT: &str = "Vault exceeds the maximum supported file count.";
 /// Sanitized message for registered vault lists exceeding the cap.
@@ -195,6 +201,8 @@ pub enum CoreError {
     InvalidFolderName,
     /// Entity, block, or directive identifier failed syntax or length validation.
     InvalidIdentifier,
+    /// Selected link handler value was invalid or targeted an inactive or non-matching plugin.
+    InvalidLinkHandlerSelection,
     /// Diagnostic log filename failed strict canonical filename validation.
     InvalidLogFileName,
     /// Diagnostic log level token was not one of `debug`, `info`, `warn`, `error`, or `crash`.
@@ -294,6 +302,8 @@ pub enum CoreError {
     TargetPathIsFile,
     /// File handling override targeted `.nom`, an unknown extension, or an invalid extension token.
     UnsupportedFileHandlerExtension,
+    /// Link handling override targeted an unknown or invalid external link target identifier.
+    UnsupportedLinkHandlerTarget,
     /// Vault exceeded the maximum supported number of `.nom` files.
     VaultFileLimitExceeded {
         /// Maximum permitted `.nom` files in a vault.
@@ -598,6 +608,9 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::InvalidIdentifier => {
             ErrorPresentation::new("invalid_identifier", MSG_INVALID_IDENTIFIER)
         }
+        CoreError::InvalidLinkHandlerSelection => {
+            ErrorPresentation::new("invalid_link_handler_selection", MSG_INVALID_LINK_HANDLER)
+        }
         CoreError::InvalidLogFileName => ErrorPresentation::new(
             "invalid_log_file_name",
             "Diagnostic log filename is invalid.",
@@ -689,6 +702,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::UnsupportedFileHandlerExtension => ErrorPresentation::new(
             "unsupported_file_handler_extension",
             MSG_UNSUPPORTED_FILE_HANDLER_EXT,
+        ),
+        CoreError::UnsupportedLinkHandlerTarget => ErrorPresentation::new(
+            "unsupported_link_handler_target",
+            MSG_UNSUPPORTED_LINK_HANDLER_TARGET,
         ),
         CoreError::WorkspaceStateInvalidPayload => ErrorPresentation::new(
             "workspace_state_invalid_payload",
@@ -919,6 +936,7 @@ mod tests {
             CoreError::InvalidFileHandlerSelection => "invalid_file_handler_selection",
             CoreError::InvalidFolderName => "invalid_folder_name",
             CoreError::InvalidIdentifier => "invalid_identifier",
+            CoreError::InvalidLinkHandlerSelection => "invalid_link_handler_selection",
             CoreError::InvalidLogFileName => "invalid_log_file_name",
             CoreError::InvalidLogLevel => "invalid_log_level",
             CoreError::InvalidLogSubsystem => "invalid_log_subsystem",
@@ -954,6 +972,7 @@ mod tests {
             CoreError::TargetPathExists => "target_path_exists",
             CoreError::TargetPathIsFile => "target_path_is_file",
             CoreError::UnsupportedFileHandlerExtension => "unsupported_file_handler_extension",
+            CoreError::UnsupportedLinkHandlerTarget => "unsupported_link_handler_target",
             CoreError::VaultFileLimitExceeded { .. } => "vault_file_limit_exceeded",
             CoreError::VaultLimitExceeded { .. } => "vault_limit_exceeded",
             CoreError::VaultMoveIntoSelf => "vault_move_into_self",
@@ -1031,6 +1050,7 @@ mod tests {
             CoreError::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
             CoreError::InvalidFolderName => "Folder name must be a single valid folder name.",
             CoreError::InvalidIdentifier => MSG_INVALID_IDENTIFIER,
+            CoreError::InvalidLinkHandlerSelection => MSG_INVALID_LINK_HANDLER,
             CoreError::InvalidLogFileName => "Diagnostic log filename is invalid.",
             CoreError::InvalidLogLevel => {
                 "Log level must be one of debug, info, warn, error, or crash."
@@ -1096,6 +1116,7 @@ mod tests {
             CoreError::TargetPathExists => "Target file path already exists in the vault.",
             CoreError::TargetPathIsFile => "A file with that name already exists in this location.",
             CoreError::UnsupportedFileHandlerExtension => MSG_UNSUPPORTED_FILE_HANDLER_EXT,
+            CoreError::UnsupportedLinkHandlerTarget => MSG_UNSUPPORTED_LINK_HANDLER_TARGET,
             CoreError::VaultFileLimitExceeded { .. } => MSG_VAULT_FILE_LIMIT,
             CoreError::VaultLimitExceeded { .. } => MSG_VAULT_LIMIT,
             CoreError::VaultMoveIntoSelf => "Vault cannot be moved inside itself.",
@@ -1167,6 +1188,7 @@ mod tests {
             CoreError::InvalidFileHandlerSelection,
             CoreError::InvalidFolderName,
             CoreError::InvalidIdentifier,
+            CoreError::InvalidLinkHandlerSelection,
             CoreError::InvalidLogFileName,
             CoreError::InvalidLogLevel,
             CoreError::InvalidLogSubsystem,
@@ -1229,6 +1251,7 @@ mod tests {
             CoreError::TargetPathExists,
             CoreError::TargetPathIsFile,
             CoreError::UnsupportedFileHandlerExtension,
+            CoreError::UnsupportedLinkHandlerTarget,
             CoreError::VaultFileLimitExceeded { max_files: 10_000 },
             CoreError::VaultLimitExceeded { max_vaults: 64 },
             CoreError::VaultMoveIntoSelf,
@@ -1287,6 +1310,11 @@ mod tests {
                 "identifier",
             ),
             (
+                CoreError::InvalidLinkHandlerSelection,
+                "invalid_link_handler_selection",
+                "handler",
+            ),
+            (
                 CoreError::Io(IoError::new(ErrorKind::NotFound, "/secret/path")),
                 "io_error",
                 "file",
@@ -1319,6 +1347,11 @@ mod tests {
                 CoreError::UnsupportedFileHandlerExtension,
                 "unsupported_file_handler_extension",
                 "extension",
+            ),
+            (
+                CoreError::UnsupportedLinkHandlerTarget,
+                "unsupported_link_handler_target",
+                "target",
             ),
         ]);
 

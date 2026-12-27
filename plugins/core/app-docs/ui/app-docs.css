@@ -1826,6 +1826,34 @@ body.is-dragging-block {
     color: var(--danger);
 }
 
+.nom-external-link {
+    display: inline;
+    color: var(--accent);
+    font: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--accent);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    user-select: text;
+    -webkit-user-select: text;
+    word-break: break-word;
+}
+
+.nom-external-link:hover {
+    filter: brightness(1.12);
+}
+
+.nom-external-link:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 2px;
+}
+
+.nom-local-path-link {
+    text-decoration-style: dotted;
+}
+
 .field-row .text-input {
     flex: 1 1 160px;
 }

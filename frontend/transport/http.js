@@ -7,6 +7,8 @@
 
 import {
     TransportError,
+    assertValidExternalHttpUrl,
+    assertValidLocalPathInput,
     dispatchTransportCall,
     normalizeBaseUrl,
     normalizeTimeoutMs,
@@ -54,12 +56,13 @@ const UTF8_ENCODER = new TextEncoder();
 
 /**
  * Creates an HTTP transport adapter compatible with the core runtime, vault, and plugin contract.
- * @param {{ baseUrl: string, fetchImpl?: typeof fetch, timeoutMs?: number }} configuration Adapter configuration.
+ * @param {{ baseUrl: string, fetchImpl?: typeof fetch, globalObject?: StratomiconGlobalObject, timeoutMs?: number }} configuration Adapter configuration.
  * @returns {StratomiconTransport}
  */
 export function createHttpTransport(configuration) {
     const normalizedBaseUrl = normalizeBaseUrl(configuration?.baseUrl);
     const timeoutMs = normalizeTimeoutMs(configuration?.timeoutMs);
+    const globalObject = configuration?.globalObject ?? globalThis;
     const rawFetchFunction = configuration?.fetchImpl ?? globalThis.fetch;
     if (typeof rawFetchFunction !== "function") {
         throw new TransportError(
@@ -114,6 +117,27 @@ export function createHttpTransport(configuration) {
         kind: "http",
         async minimizeWindow() {
             return null;
+        },
+        async openExternalUrl(url) {
+            const safeUrl = assertValidExternalHttpUrl(url, "http");
+            const openWindow = globalObject?.open;
+            if (typeof openWindow !== "function") {
+                throw new TransportError(
+                    "external_open_unsupported",
+                    "Opening web URLs externally is unavailable in this environment.",
+                    "http"
+                );
+            }
+            openWindow.call(globalObject, safeUrl, "_blank", "noopener,noreferrer");
+            return null;
+        },
+        async openLocalPathInFileManager(path) {
+            assertValidLocalPathInput(path, "http");
+            throw new TransportError(
+                "external_open_unsupported",
+                "Revealing local paths in the OS file manager is not supported in browser mode.",
+                "http"
+            );
         },
         async pickFile() {
             return null;
@@ -236,6 +260,7 @@ function createHttpCoreExecutors(sendJson) {
         listEntitiesPage: (args) => sendJson("POST", "/api/entities/page", args),
         listFileHandlers: () => sendJson("GET", "/api/file-handlers"),
         listFolders: () => sendJson("GET", "/api/folders"),
+        listLinkHandlers: () => sendJson("GET", "/api/link-handlers"),
         listPlugins: () => sendJson("GET", "/api/plugins"),
         listSyncConflicts: () => sendJson("GET", "/api/sync/conflicts"),
         listVaultFiles: () => sendJson("GET", "/api/files"),
@@ -318,6 +343,7 @@ function createHttpCoreExecutors(sendJson) {
         setEntityField: (args) => sendJson("POST", "/api/entities/fields/set", args),
         setFileHandler: (args) => sendJson("POST", "/api/file-handlers/set", args),
         setGlobalWasmEnabled: (args) => sendJson("POST", "/api/plugins/wasm-enabled", args),
+        setLinkHandler: (args) => sendJson("POST", "/api/link-handlers/set", args),
         setPluginEnabled: (args) => sendJson("POST", "/api/plugins/enabled", args),
         setPluginHostPermissions: (args) => sendJson("POST", "/api/plugins/host-permissions", args),
         setPluginWasmApproval: (args) => sendJson("POST", "/api/plugins/wasm-approval", args),

@@ -13,9 +13,9 @@ use stratomicon_library::{constant_time_eq_bytes, sha256_bytes, SHA256_DIGEST_BY
 
 use crate::error::PluginError;
 use crate::manifest::types::{
-    BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
-    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
-    ViewDeclSpec, WasmMode,
+    BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
+    PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec,
+    VaultSeedSpec, ViewDeclSpec, WasmMode,
 };
 use crate::package::directory::{
     ConditionalAssetRequest, ConditionalPluginAssetRead, PluginPackageFormat, PluginPackageSource,
@@ -121,6 +121,9 @@ pub struct PluginDescriptor {
     pub id: String,
     /// Technical runtime isolation boundary actually enforced for this plugin.
     pub isolation_level: PluginIsolationLevel,
+    /// Declared external URL and local path link handlers.
+    #[serde(default)]
+    pub link_handlers: Vec<LinkHandlerSpec>,
     /// Declared `requires` plugin identifiers that are currently missing or inactive.
     #[serde(default)]
     pub missing_dependencies: Vec<String>,

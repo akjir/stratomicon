@@ -61,6 +61,7 @@ const PLUGIN_ERROR_RATE_WINDOW_MS = 1_000;
 const QUEUEABLE_PRE_MOUNT_EVENTS = new Set([
     "plugin:custom-event",
     "shell:open-entity",
+    "shell:open-link",
     "shell:open-vault-file",
     "slot:action",
     "slot:activate",

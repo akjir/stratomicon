@@ -49,7 +49,7 @@ Base lexical syntax, four-level structural framing, identifier generation, canon
 `STRAT-CONFIG 0.10.0-draft` specifies how Stratomicon stores, validates, resolves, mediates, and synchronizes application, vault, and plugin configuration using standard `NOM 1.0.0` files rather than a bespoke syntax.
 
 > [!NOTE]
-> **`0.10.0-draft` Scope and Ongoing Roadmap:** `stratomicon-core` implements the `device` and `vault_local` tiers (including `global.theme = system`, `device_only` `app.ui_density`, `device_only` `app.reduced_motion`, per-vault `app.restore_workspace_state`, `app.window_header_mode`, `history.*`, `sync.webdav_*`, and `vault_local` `plugins` policy overrides), Core module option and raw-save validation (`editor.tab_width`, `global.language`, `global.theme`, `app.ui_density`, `app.reduced_motion`, loopback `server.bind_address` port `1..=65535`, `file-handling` numeric-leading extensions and removals, hash-pinned `plugin <id>` invariants), manifest-declared Core `config_modules` write authorization (`app-docs` -> `editor` and `history`, `app-log` -> `logging`, `app-sync` -> `sync`), and primary `<plugin_id>::config` reads/writes. `vault_shared` tier loading/resolution, multi-section `<plugin_id>::<section>` sub-block APIs, `STRAT-RULESET` write validation on config blocks, fine-grained Appendix A.1 error variant splits, and key-wise `STRAT-CONFIG-015` merge remain forward-compatible `0.10.0` roadmap extensions.
+> **`0.10.0-draft` Scope and Ongoing Roadmap:** `stratomicon-core` implements the `device` and `vault_local` tiers (including `global.theme = system`, `device_only` `app.ui_density`, `device_only` `app.reduced_motion`, per-vault `app.restore_workspace_state`, `app.window_header_mode`, `device_only` `link-handling`, `history.*`, `sync.webdav_*`, and `vault_local` `plugins` policy overrides), Core module option and raw-save validation (`editor.tab_width`, `global.language`, `global.theme`, `app.ui_density`, `app.reduced_motion`, loopback `server.bind_address` port `1..=65535`, `file-handling` numeric-leading extensions and removals, `link-handling` `url`/`local_path` targets, hash-pinned `plugin <id>` invariants), manifest-declared Core `config_modules` write authorization (`app-docs` -> `editor` and `history`, `app-log` -> `logging`, `app-sync` -> `sync`), and primary `<plugin_id>::config` reads/writes. `vault_shared` tier loading/resolution, multi-section `<plugin_id>::<section>` sub-block APIs, `STRAT-RULESET` write validation on config blocks, fine-grained Appendix A.1 error variant splits, and key-wise `STRAT-CONFIG-015` merge remain forward-compatible `0.10.0` roadmap extensions.
 
 ### 1.1 Design Principles
 
@@ -204,6 +204,8 @@ Every Core module scope (and, where specified, individual security-critical fiel
 | `core` | `portable` | None (host Core only) | Forbidden | All platforms |
 | `editor` | `portable` | `app-docs` (via `config_modules`) | **Allowed (public)** | All platforms |
 | `file-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
+| `link-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
+| `link-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
 | `history` | `local_only` | `app-docs` (via `config_modules`) | Forbidden | All platforms |
 | `logging` | `device_only` | `app-log` (via `config_modules`) | Forbidden | All platforms |
 | `plugins` | `local_only` *(except `wasm_enabled`: `device_only`)* | None (host Shell/Core only) | Forbidden | All platforms |
@@ -251,6 +253,34 @@ Local per-device non-`.nom` file open overrides, strictly separate from vault We
     - `plugin`: Route matching files to the plugin named by `plugin_id` (falling back to automatic routing at runtime if that plugin is later disabled or uninstalled).
   - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`ConfigValidationFailed`).
   - Removing `handler <extension_key>` restores automatic precedence routing (highest-priority active plugin handler, or built-in fallback).
+
+#### 5a. `link-handling` (`device_only`)
+
+Local per-device overrides for inline external web URLs (`url`) and local OS paths (`local_path`), strictly separate from vault sync rules and excluded from MCP mutations and untrusted plugins:
+
+- Direct Fields: None.
+- Nested Sub-Block `handler <target_kind> { ... }` (`0..=2`):
+  - `<target_kind>` (`<block_id>`): Strictly `url` or `local_path`. Any other target key MUST fail writes with `UnsupportedLinkHandlerTarget`.
+  - `action` (`enum`: `external` | `none` | `plugin`, Required):
+    - `external`: Route `url` targets to the OS default browser, or reveal `local_path` targets in the OS file manager (reveal-only; never executing arbitrary files).
+    - `none`: Disable activation so clicking the link performs no action.
+    - `plugin`: Route matching links to the active plugin named by `plugin_id` that declares a matching `link_handler` block (`STRAT-PLUGIN 0.5.0-draft`), falling back to automatic routing at runtime if that plugin is later disabled or uninstalled.
+  - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`InvalidLinkHandlerSelection` / `ConfigValidationFailed`).
+  - Removing `handler <target_kind>` restores automatic precedence routing (highest-priority active plugin `link_handler` for `<target_kind>`, defaulting to `external` when no active plugin matches).
+
+#### 5b. `link-handling` (`device_only`)
+
+Local per-device overrides for inline external web URLs (`url`) and local filesystem paths (`local_path`), strictly separate from synced vault data and excluded from MCP mutations and untrusted plugins:
+
+- Direct Fields: None.
+- Nested Sub-Block `handler <target_kind> { ... }` (`0..=8`):
+  - `<target_kind>` (`<block_id>`): Closed allowlist `url` or `local_path`. Any other target fails writes with `UnsupportedLinkHandlerTarget` (`unsupported_link_handler_target`).
+  - `action` (`enum`: `external` | `none` | `plugin`, Required):
+    - `external`: Route `url` targets to the OS default browser and `local_path` targets to reveal-only inspection in the OS file manager (never executing files). When unconfigured and no active `link_handler` plugin matches, both `url` and `local_path` default to `external`.
+    - `none`: Disable activation for that link target category without invoking OS apps or plugins.
+    - `plugin`: Route matching links to the active plugin named by `plugin_id` (falling back to automatic precedence routing if that plugin is later disabled or uninstalled).
+  - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`InvalidLinkHandlerSelection` / `ConfigValidationFailed`).
+  - Removing `handler <target_kind>` restores automatic precedence routing (highest-priority active `link_handler` plugin, or default `external`).
 
 #### 6. `history` (`local_only`; writable by Core plugin `app-docs` via `config_modules`)
 
@@ -523,6 +553,10 @@ Layer 1 parsing/serialization failures reuse [NOM Base Appendix A.1 (`NOM-ERR-00
 | `NoActiveVault` | Write Error | Attempt to write to `vault_shared` or `vault_local` while no vault is open. | `STRAT-CONFIG-009` |
 | `ConfigValidationFailed` | Write Error | Candidate config mutation failed active `STRAT-RULESET` validation or Core domain invariants (carries structured `ValidationDiagnostic` list). | `STRAT-CONFIG-008`, `STRAT-CONFIG-009`, `STRAT-CONFIG-014` |
 | `UnsupportedFileHandlerExtension` | Write Error | Attempt to configure a `file-handling` override for `nom`, an unknown arbitrary extension, or an extensionless target. | `STRAT-CONFIG-008` |
+| `InvalidLinkHandlerSelection` | Write Error | Attempt to configure `link-handling` with an invalid selection string or a plugin lacking a matching active `link_handler`. | `STRAT-CONFIG-008` |
+| `UnsupportedLinkHandlerTarget` | Write Error | Attempt to configure a `link-handling` override for any target other than `url` or `local_path`. | `STRAT-CONFIG-008` |
+| `UnsupportedLinkHandlerTarget` | Write Error | Attempt to configure a `link-handling` override for a target outside `url` and `local_path`. | `STRAT-CONFIG-008` |
+| `InvalidLinkHandlerSelection` | Write Error | Attempt to configure an invalid `link-handling` selection string or an inactive/non-matching `plugin:<id>`. | `STRAT-CONFIG-008` |
 | `RequiredPluginCannotBeDisabled` | Write Error | Attempt to set `enabled false` on a `required` Core plugin inside `plugins`. | `STRAT-CONFIG-008` |
 | `OriginMismatch` | Security Error | Attempt to set `wasm_approved` on a `Core` plugin rather than an `External` plugin. | `STRAT-CONFIG-008` |
 | `PluginConfigQuotaExceeded` | Bound Error | External plugin write would exceed `MAX_PLUGIN_CONFIG_BYTES` (`16_384` bytes) in the target tier file. | `STRAT-CONFIG-012` |
@@ -731,6 +765,7 @@ ruleset 2cFgHjKlMn 2026-12-05T12:00:00Z {
         allow_block editor 0 1
         allow_block file-handling 0 1
         allow_block global 0 1
+        allow_block link-handling 0 1
         allow_block logging 0 1
         allow_block plugins 0 1
         allow_block server 0 1
@@ -885,6 +920,37 @@ ruleset 2cFgHjKlMn 2026-12-05T12:00:00Z {
     sub_block_rule sub-handler 2026-12-05T12:00:00Z {
         directive handler
         parent file-handling
+        unknown_fields reject
+        field action {
+            name action
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values external none plugin
+            }
+        }
+        field plugin_id {
+            name plugin_id
+            cardinality 0 1
+            arg 1 {
+                type ident
+                length 1 32
+            }
+        }
+    }
+
+    block_rule blk-link-handling 2026-12-27T00:00:00Z {
+        directive link-handling
+        applies_to config
+        sub_blocks closed
+        sub_block handler 0 2
+        max_stmts 2
+        unknown_fields reject
+    }
+
+    sub_block_rule sub-link-handler 2026-12-27T00:00:00Z {
+        directive handler
+        parent link-handling
         unknown_fields reject
         field action {
             name action

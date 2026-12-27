@@ -864,4 +864,53 @@ acme::board 4bOaRd0001 2026-12-06T12:00:00Z {
             "relational blocks.plain_text stays bounded at MAX_INDEXED_VALUE_BYTES"
         );
     }
+
+    #[test]
+    fn prepare_entity_rows_indexes_nested_links_inside_bold_and_italic_and_projects_external_labels(
+    ) {
+        let source = concat!(
+            "NOM 1.0.0\n\n",
+            "document 4nEsTeD001 2026-12-27T12:00:00Z {\n",
+            "    text t1 2026-12-27T12:00:00Z {\n",
+            "        content \"**See [[5cOrEdEs1g|Core]]** and *[[6tSkMv01aB:b1]]* plus [Guide](https://example.com) and `[[7tPlN0tE1a]]`\"\n",
+            "    }\n",
+            "}\n",
+        );
+        let parsed = parse_nom_base_str(source).expect("parse nested inline doc");
+        let path = RelativeNomPath::parse("notes/Nested.nom").expect("path");
+        let prepared = prepare_entity_rows(
+            &path,
+            &parsed,
+            &CompiledRegistry::empty(),
+            FileStatSignature::default(),
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        assert_eq!(
+            prepared.links,
+            vec![
+                EntityLink {
+                    label: Some("Core".to_owned()),
+                    link_kind: LinkKind::Inline,
+                    source_block_path: Some("t1".to_owned()),
+                    source_field: "content".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "5cOrEdEs1g".to_owned(),
+                },
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::Inline,
+                    source_block_path: Some("t1".to_owned()),
+                    source_field: "content".to_owned(),
+                    target_block_path: Some("b1".to_owned()),
+                    target_entity_id: "6tSkMv01aB".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            prepared.blocks[0].plain_text,
+            "See Core and 6tSkMv01aB plus Guide and [[7tPlN0tE1a]]"
+        );
+        assert!(prepared.fts_body_lower.contains("see core"));
+        assert!(prepared.fts_body_lower.contains("guide"));
+    }
 }

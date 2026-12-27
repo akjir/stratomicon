@@ -73,7 +73,9 @@ export function resolveContextMenuItems(targetNode, context) {
         const linkElement = findClosestAncestor(
             startNode,
             (node) =>
-                node.classList?.contains("nom-link") && Boolean(node.dataset?.linkTargetId)
+                (node.classList?.contains("nom-link") && Boolean(node.dataset?.linkTargetId)) ||
+                (node.classList?.contains("nom-external-link") &&
+                    Boolean(node.dataset?.externalLinkTarget))
         );
         if (!context.pane.editMode) {
             return buildReadOnlyBlockMenuItems(

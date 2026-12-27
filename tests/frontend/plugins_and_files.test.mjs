@@ -1835,3 +1835,86 @@ test("StratomiconPdfViewer restores trimmed preview on visibilitychange, cleans 
         globalThis.URL.revokeObjectURL = originalRevokeObjectURL;
     }
 });
+
+test("renderFileHandlingOverview renders External links and local paths above extensions and dispatches link handler changes", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const linkChanges = [];
+
+    const linkHandlers = [
+        {
+            availablePlugins: [
+                {
+                    handlerId: "plugin:web-viewer",
+                    origin: "external",
+                    pluginId: "web-viewer",
+                    pluginName: "Web viewer",
+                    windowSlot: "browser",
+                },
+            ],
+            configuredHandler: null,
+            defaultPluginId: null,
+            effectiveHandler: "external",
+            target: "url",
+        },
+        {
+            availablePlugins: [],
+            configuredHandler: "none",
+            defaultPluginId: null,
+            effectiveHandler: "none",
+            target: "local_path",
+        },
+    ];
+    const fileHandlers = [
+        {
+            availablePlugins: [
+                {
+                    handlerId: "plugin:app-pdf",
+                    origin: "core",
+                    pluginId: "app-pdf",
+                    pluginName: "PDF viewer",
+                },
+            ],
+            configuredHandler: null,
+            defaultPluginId: "app-pdf",
+            effectiveHandler: "plugin:app-pdf",
+            extension: ".pdf",
+            isBinary: true,
+        },
+    ];
+
+    renderFileHandlingOverview(container, fileHandlers, {
+        linkHandlers,
+        onSearchChange() {},
+        onSelectHandler() {},
+        onSelectLinkHandler(targetKind, selection) {
+            linkChanges.push({ selection, targetKind });
+        },
+        searchQuery: "nonexistent-ext",
+    });
+
+    const linkSection = container.querySelector(".link-handling-section");
+    assert.ok(linkSection, "External links and local paths section must render");
+    assert.equal(container.children[0], linkSection, "Link handling section must render above vault extensions");
+
+    const linkRows = container.querySelectorAll(".link-handling-row");
+    assert.equal(linkRows.length, 2, "Link rows must remain visible regardless of extension search filter");
+    assert.equal(container.querySelectorAll(".file-handling-row").length, 0);
+
+    const urlSelect = container.querySelector('[data-action="select-link-handler"][data-target="url"]');
+    const localSelect = container.querySelector('[data-action="select-link-handler"][data-target="local_path"]');
+    assert.ok(urlSelect);
+    assert.ok(localSelect);
+    assert.equal(urlSelect.value, "external");
+    assert.equal(localSelect.value, "none");
+
+    urlSelect.value = "plugin:web-viewer";
+    urlSelect.dispatchEvent({ bubbles: true, target: urlSelect, type: "change" });
+    localSelect.value = "external";
+    localSelect.dispatchEvent({ bubbles: true, target: localSelect, type: "change" });
+    assert.deepEqual(linkChanges, [
+        { selection: "plugin:web-viewer", targetKind: "url" },
+        { selection: "external", targetKind: "local_path" },
+    ]);
+});

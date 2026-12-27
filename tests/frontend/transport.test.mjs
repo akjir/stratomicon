@@ -19,8 +19,13 @@ import { normalizeIndexStats } from "../../frontend/transport/normalizers.js";
 import {
     MAX_IDENTIFIER_BYTES,
     MAX_INLINE_SPANS,
+    inlineToDisplayText,
+    inlineToPlainText,
+    isValidHttpUrl,
     isValidIdentifier,
+    isValidInlineLocalPath,
     parseInline,
+    resolveLinkDisplayText,
 } from "../../plugins/core/app-docs/ui/inline.js";
 import {
     WELCOME_ENTITY_ID,
@@ -1412,7 +1417,7 @@ test("transport selection and security validation reject unsafe URLs and invalid
     }
 });
 
-test("inline parser handles minimal formatting, all interlink forms, and adversarial delimiters in O(N)", () => {
+test("inline parser handles minimal formatting, nested links, external URLs/paths, and adversarial delimiters in O(N)", () => {
     assert.equal(isValidIdentifier("doc-welcome_01"), true);
     assert.equal(isValidIdentifier("a".repeat(MAX_IDENTIFIER_BYTES)), true);
     assert.equal(isValidIdentifier("a".repeat(MAX_IDENTIFIER_BYTES + 1)), false);
@@ -1423,9 +1428,9 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
     const spans = parseInline(sample);
     assert.deepEqual(spans, [
         { text: "Use ", type: "text" },
-        { text: "bold", type: "bold" },
+        { children: [{ text: "bold", type: "text" }], type: "bold" },
         { text: ", ", type: "text" },
-        { text: "italic", type: "italic" },
+        { children: [{ text: "italic", type: "text" }], type: "italic" },
         { text: ", ", type: "text" },
         { text: "code", type: "code" },
         { text: ", ", type: "text" },
@@ -1439,8 +1444,121 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
         { text: ".", type: "text" },
     ]);
 
-    const bounded = parseInline("[[1eNtItYa01]] ".repeat(MAX_INLINE_SPANS + 20));
-    assert.ok(bounded.length <= MAX_INLINE_SPANS);
+    // Nested interlinks and external links inside bold and italic; code stays strictly verbatim.
+    const nested =
+        "See **[[1eNtItYa01:b1|Docs]] and [Site](https://example.com/a)** plus *visit https://example.org/b and [Home](~/notes)* and `[[1eNtItYa01]] https://ignored.example`.";
+    assert.deepEqual(parseInline(nested), [
+        { text: "See ", type: "text" },
+        {
+            children: [
+                { blockId: "b1", label: "Docs", targetId: "1eNtItYa01", type: "link" },
+                { text: " and ", type: "text" },
+                { kind: "url", label: "Site", target: "https://example.com/a", type: "external_link" },
+            ],
+            type: "bold",
+        },
+        { text: " plus ", type: "text" },
+        {
+            children: [
+                { text: "visit ", type: "text" },
+                { kind: "url", label: null, target: "https://example.org/b", type: "external_link" },
+                { text: " and ", type: "text" },
+                { kind: "local_path", label: "Home", target: "~/notes", type: "external_link" },
+            ],
+            type: "italic",
+        },
+        { text: " and ", type: "text" },
+        { text: "[[1eNtItYa01]] https://ignored.example", type: "code" },
+        { text: ".", type: "text" },
+    ]);
+    assert.equal(
+        inlineToPlainText(nested),
+        "See Docs and Site plus visit https://example.org/b and Home and [[1eNtItYa01]] https://ignored.example."
+    );
+    assert.equal(
+        inlineToDisplayText("**[[1eNtItYa01:b1|Custom]]** and *[[1eNtItYa01:b1]]*", new Map([
+            ["1eNtItYa01", { id: "1eNtItYa01", titlePlain: "Guide" }],
+        ])),
+        "Custom and Guide :b1"
+    );
+    assert.equal(
+        resolveLinkDisplayText({ blockId: "b1", label: "Custom", targetId: "1eNtItYa01" }, null),
+        "Custom"
+    );
+
+    // Unclosed `**` consumes literal `**` (matching Rust `consume_bold`) rather than turning into italic.
+    assert.deepEqual(parseInline("**open and *italic*"), [
+        { text: "**open and ", type: "text" },
+        { children: [{ text: "italic", type: "text" }], type: "italic" },
+    ]);
+
+    // Balanced URL parens, trailing bare punctuation trimming, UTF-8 boundary, and file:/// + local paths.
+    assert.deepEqual(
+        parseInline("(https://en.wikipedia.org/wiki/Rust_(programming_language)). 🚀https://example.com/utf8"),
+        [
+            { text: "(", type: "text" },
+            {
+                kind: "url",
+                label: null,
+                target: "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                type: "external_link",
+            },
+            { text: "). 🚀", type: "text" },
+            { kind: "url", label: null, target: "https://example.com/utf8", type: "external_link" },
+        ]
+    );
+    assert.deepEqual(
+        parseInline("Open file:///home/user/My%20Docs, [Win](C:\\Users\\Docs), not /bare/prose."),
+        [
+            { text: "Open ", type: "text" },
+            { kind: "local_path", label: null, target: "file:///home/user/My%20Docs", type: "external_link" },
+            { text: ", ", type: "text" },
+            { kind: "local_path", label: "Win", target: "C:\\Users\\Docs", type: "external_link" },
+            { text: ", not /bare/prose.", type: "text" },
+        ]
+    );
+
+    // Unsafe schemes, userinfo, UNC, traversal, and BiDi stay plain text and fail validators.
+    for (const unsafeUrl of [
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "https://user:pass@example.com",
+        "https://example.com/\u202Eevil",
+    ]) {
+        assert.equal(isValidHttpUrl(unsafeUrl), false, `must reject URL ${unsafeUrl}`);
+    }
+    for (const unsafePath of [
+        "//server/share",
+        "\\\\server\\share",
+        "file://evil.example/share",
+        "file:///home/%2e%2e/etc",
+        "/home/../etc/passwd",
+        "~//etc/passwd",
+        "~\\\\server\\share",
+        "~/C:/Windows",
+        "/home/\u202Ebidi",
+        "relative/path",
+    ]) {
+        assert.equal(isValidInlineLocalPath(unsafePath), false, `must reject local path ${unsafePath}`);
+    }
+    assert.deepEqual(
+        parseInline("[XSS](javascript:alert(1)) [UNC](//srv/share) [Dot](/a/../b) [HomeEsc](~//etc/passwd)"),
+        [
+            {
+                text: "[XSS](javascript:alert(1)) [UNC](//srv/share) [Dot](/a/../b) [HomeEsc](~//etc/passwd)",
+                type: "text",
+            },
+        ]
+    );
+
+    // Total span budget (outer + nested children) never exceeds MAX_INLINE_SPANS.
+    const countTotalSpans = (list) =>
+        list.reduce(
+            (sum, span) => sum + 1 + (Array.isArray(span.children) ? countTotalSpans(span.children) : 0),
+            0
+        );
+    const bounded = parseInline("**[[1eNtItYa01]]** ".repeat(MAX_INLINE_SPANS));
+    assert.ok(countTotalSpans(bounded) <= MAX_INLINE_SPANS);
 
     const adversarial = `${"*".repeat(20_000)}${"`".repeat(20_000)}${"[[".repeat(20_000)}`;
     assert.deepEqual(parseInline(adversarial), [{ text: adversarial, type: "text" }]);
@@ -4588,4 +4706,150 @@ test("transport parity: Tauri IPC and HTTP adapters normalize plugin requires, m
         assert.equal(opened.kind, "plugin_handled");
         assert.equal(opened.handler.windowSlot, "viewer");
     }
+});
+
+test("transport parity: link handlers list/set, plugin linkHandlers, and safe external URL/local-path open", async () => {
+    const rawLinkHandlers = [
+        {
+            availablePlugins: [
+                {
+                    handlerId: "plugin:web-viewer",
+                    origin: "external",
+                    pluginId: "web-viewer",
+                    pluginName: "Web viewer",
+                    windowSlot: "browser",
+                },
+            ],
+            configuredHandler: "plugin:web-viewer",
+            defaultPluginId: "web-viewer",
+            effectiveHandler: "plugin:web-viewer",
+            target: "url",
+        },
+        {
+            availablePlugins: [],
+            configuredHandler: null,
+            defaultPluginId: null,
+            effectiveHandler: "external",
+            target: "local_path",
+        },
+    ];
+    const rawPlugins = [
+        {
+            active: true,
+            enabled: true,
+            id: "web-viewer",
+            linkHandlers: [{ priority: 120, targets: ["url"], windowSlot: "browser" }],
+            name: "Web viewer",
+            origin: "external",
+            required: false,
+            riskLevel: "medium",
+            status: "active",
+            uiSlots: [],
+            wasmMode: "none",
+        },
+    ];
+    /** @type {Array<{ args: unknown, command: string }>} */
+    const tauriInvocations = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriInvocations.push({ args, command });
+                if (command === "list_link_handlers" || command === "set_link_handler") {
+                    return structuredClone(rawLinkHandlers);
+                }
+                if (command === "list_plugins") {
+                    return structuredClone(rawPlugins);
+                }
+                if (
+                    command === "open_external_url" ||
+                    command === "open_local_path_in_file_manager"
+                ) {
+                    return null;
+                }
+                return null;
+            },
+        },
+    });
+    const httpCalls = [];
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init) {
+            httpCalls.push({ body: init?.body ?? null, method: init?.method ?? "GET", url: String(url) });
+            const textUrl = String(url);
+            const payload =
+                textUrl.includes("/api/link-handlers/set") || textUrl.includes("/api/link-handlers")
+                    ? rawLinkHandlers
+                    : rawPlugins;
+            return {
+                async json() {
+                    return structuredClone(payload);
+                },
+                ok: true,
+                status: 200,
+            };
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        const listed = await adapter.listLinkHandlers();
+        assert.equal(listed.length, 2);
+        assert.equal(listed[0].target, "url");
+        assert.equal(listed[0].effectiveHandler, "plugin:web-viewer");
+        assert.equal(listed[1].target, "local_path");
+        assert.equal(listed[1].effectiveHandler, "external");
+
+        const updated = await adapter.setLinkHandler("url", "plugin:web-viewer");
+        assert.equal(updated.length, 2);
+        assert.equal(updated[0].target, "url");
+        assert.equal(updated[0].configuredHandler, "plugin:web-viewer");
+
+        const plugins = await adapter.listPlugins();
+        assert.deepEqual(plugins[0].linkHandlers, [
+            { priority: 120, targets: ["url"], windowSlot: "browser" },
+        ]);
+
+        // Unsafe URLs and traversal local paths must fail client-side validation before transport dispatch.
+        await assert.rejects(() => adapter.openExternalUrl("javascript:alert(1)"), TransportError);
+        await assert.rejects(() => adapter.openExternalUrl("https://user@example.com"), TransportError);
+        await assert.rejects(() => adapter.openLocalPathInFileManager("/home/../etc"), TransportError);
+        await assert.rejects(() => adapter.openLocalPathInFileManager("//server/share"), TransportError);
+        await assert.rejects(() => adapter.openLocalPathInFileManager("~//etc/passwd"), TransportError);
+        await assert.rejects(() => adapter.openLocalPathInFileManager("~\\\\\\server\\share"), TransportError);
+        await assert.rejects(() => adapter.openLocalPathInFileManager("~/C:/Windows"), TransportError);
+        assert.equal(isValidInlineLocalPath("~//etc/passwd"), false);
+        assert.equal(isValidInlineLocalPath("~\\\\\\server\\share"), false);
+        assert.equal(isValidInlineLocalPath("~/C:/Windows"), false);
+        assert.equal(isValidInlineLocalPath("~/"), true);
+
+        // Host-only link-handler mutations must remain blocked from generic plugin call().
+        await assert.rejects(() => adapter.call("set_link_handler", {}), TransportError);
+        await assert.rejects(() => adapter.call("open_external_url", { url: "https://example.com" }), TransportError);
+        await assert.rejects(
+            () => adapter.call("open_local_path_in_file_manager", { path: "/tmp" }),
+            TransportError
+        );
+    }
+
+    await tauriAdapter.openExternalUrl("https://example.com/docs");
+    await tauriAdapter.openLocalPathInFileManager("/home/user/docs");
+    assert.ok(
+        tauriInvocations.some(
+            (entry) =>
+                entry.command === "open_external_url" &&
+                entry.args?.url === "https://example.com/docs"
+        )
+    );
+    assert.ok(
+        tauriInvocations.some(
+            (entry) =>
+                entry.command === "open_local_path_in_file_manager" &&
+                entry.args?.path === "/home/user/docs"
+        )
+    );
+    assert.ok(httpCalls.some((call) => call.url.endsWith("/api/link-handlers") && call.method === "GET"));
+    assert.ok(httpCalls.some((call) => call.url.endsWith("/api/link-handlers/set") && call.method === "POST"));
+    await assert.rejects(
+        () => httpAdapter.openLocalPathInFileManager("/home/user/docs"),
+        (error) => error instanceof TransportError && error.code === "external_open_unsupported"
+    );
 });

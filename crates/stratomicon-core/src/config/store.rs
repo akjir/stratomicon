@@ -415,6 +415,21 @@ impl ConfigStore {
         self.commit_stored(candidate)
     }
 
+    /// Persists one `link-handling` `handler <target>` Nested Sub-Block atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation, bounds, or disk persistence fails.
+    pub(crate) fn set_link_handler(
+        &mut self,
+        target_key: &str,
+        override_spec: Option<(&str, Option<&str>)>,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let mut candidate = self.stored.clone();
+        candidate.set_link_handler(target_key, override_spec, NomUtcTimestamp::now())?;
+        self.commit_stored(candidate)
+    }
+
     /// Sets one option in `scope` and atomically persists canonical `NOM 1.0.0` `config.nom`.
     ///
     /// # Errors

@@ -336,13 +336,13 @@ test("validateDraftNomFile enforces Layer 1 identifiers, duplicate sibling IDs, 
                 makeBlock("text", "dUp1", [
                     { arguments: [], kind: "field", name: "body" },
                 ]),
-                makeBlock("INVALID_BLOCK", "dUp1", [
+                makeBlock("9invalid_block", "dUp1", [
                     { arguments: [{ kind: "quoted", value: "ok" }], kind: "field", name: "body" },
                 ]),
                 makeBlock("callout", "-bad", []),
             ],
             created: "2026-12-06T00:00:00Z",
-            directive: "BadEntity",
+            directive: "Bad Entity",
             fields: [],
             id: WELCOME_ENTITY_ID,
         },

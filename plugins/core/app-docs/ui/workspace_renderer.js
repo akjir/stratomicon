@@ -111,6 +111,13 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onNavigateLink: (targetId, blockId) => {
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId);
         },
+        onOpenExternalLink: (kind, target, openOptions = {}) =>
+            typeof runtime.shell.openExternalLink === "function"
+                ? runtime.shell.openExternalLink(kind, target, {
+                      ...openOptions,
+                      targetWindowId: paneId,
+                  })
+                : false,
         onQuickDuplicateBlock: (blockIndex) => {
             void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId);
         },

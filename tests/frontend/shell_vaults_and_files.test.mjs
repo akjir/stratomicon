@@ -2245,3 +2245,252 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
         app.dispose();
     }
 });
+
+test("shell.openExternalLink routes URLs and local paths across OS external, none, and registered link_handler plugin windows", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const openedUrls = [];
+    const revealedPaths = [];
+    const pluginLinkPayloads = [];
+    let callerShellApi = null;
+    let urlHandlerAction = "external";
+    let localHandlerAction = "external";
+    let emitCoreEvent = null;
+
+    const buildLinkHandlers = () => [
+        {
+            availablePlugins: [
+                {
+                    handlerId: "plugin:link-viewer",
+                    origin: "core",
+                    pluginId: "link-viewer",
+                    pluginName: "Link viewer",
+                    windowSlot: "viewer",
+                },
+            ],
+            configuredHandler: urlHandlerAction,
+            defaultPluginId: "link-viewer",
+            effectiveHandler: urlHandlerAction,
+            target: "url",
+        },
+        {
+            availablePlugins: [
+                {
+                    handlerId: "plugin:link-viewer",
+                    origin: "core",
+                    pluginId: "link-viewer",
+                    pluginName: "Link viewer",
+                    windowSlot: "viewer",
+                },
+            ],
+            configuredHandler: localHandlerAction,
+            defaultPluginId: "link-viewer",
+            effectiveHandler: localHandlerAction,
+            target: "local_path",
+        },
+    ];
+
+    const plugins = [
+        {
+            active: true,
+            enabled: true,
+            id: "app-docs",
+            name: "Documents",
+            origin: "core",
+            required: true,
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host", "vault_file_host"],
+                    default: true,
+                    icon: "documents",
+                    id: "documents",
+                    minHeight: 180,
+                    minWidth: 280,
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    tagName: null,
+                    title: "Documents",
+                    windowMode: "multi",
+                },
+            ],
+            wasmMode: "none",
+        },
+        {
+            active: true,
+            enabled: true,
+            id: "link-viewer",
+            linkHandlers: [{ priority: 150, targets: ["url", "local_path"], windowSlot: "viewer" }],
+            name: "Link viewer",
+            origin: "core",
+            required: false,
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/link-viewer.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    capabilities: [],
+                    default: false,
+                    icon: "globe",
+                    id: "viewer",
+                    minHeight: 180,
+                    minWidth: 280,
+                    order: 20,
+                    placement: "none",
+                    region: "window",
+                    tagName: null,
+                    title: "Link viewer",
+                    windowMode: "multi",
+                },
+            ],
+            wasmMode: "none",
+        },
+    ];
+
+    const transport = createSkeletonTransport({
+        async listLinkHandlers() {
+            return buildLinkHandlers();
+        },
+        async listPlugins() {
+            return structuredClone(plugins);
+        },
+        async openExternalUrl(url) {
+            openedUrls.push(url);
+        },
+        async openLocalPathInFileManager(targetPath) {
+            revealedPaths.push(targetPath);
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+        async setLinkHandler(target, handler) {
+            if (target === "url") {
+                urlHandlerAction = handler;
+            } else if (target === "local_path") {
+                localHandlerAction = handler;
+            }
+            return buildLinkHandlers();
+        },
+        async subscribeEvents(handler) {
+            emitCoreEvent = handler;
+            return () => {
+                emitCoreEvent = null;
+            };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        async importPluginModule(url) {
+            if (url === "mock-plugin://app-docs/ui/app-docs.js") {
+                return {
+                    activate(ctx) {
+                        callerShellApi = ctx.shell;
+                        ctx.shell.registerWindowType({
+                            capabilities: ["nom_entity_host", "vault_file_host"],
+                            default: true,
+                            id: "app-docs:documents",
+                            mount() {
+                                return () => {};
+                            },
+                            placement: "top",
+                            title: "Documents",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://link-viewer/ui/link-viewer.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            id: "link-viewer:viewer",
+                            mount() {
+                                return () => {};
+                            },
+                            onOpenLink(payload) {
+                                pluginLinkPayloads.push(payload);
+                            },
+                            placement: "none",
+                            title: "Link viewer",
+                            windowMode: "multi",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            throw new Error(`Unexpected module import: ${url}`);
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // 1. Default "external" routes URLs to OS browser and local paths to reveal-only file manager.
+        assert.equal(await callerShellApi.openExternalLink("url", "https://example.com/guide", { label: "Guide" }), true);
+        assert.equal(await callerShellApi.openExternalLink("local_path", "/home/user/docs", { label: "Docs" }), true);
+        assert.deepEqual(openedUrls, ["https://example.com/guide"]);
+        assert.deepEqual(revealedPaths, ["/home/user/docs"]);
+        assert.equal(pluginLinkPayloads.length, 0);
+
+        // 2. "none" (synced via CoreEvent config_changed link-handling) suppresses opening without invoking OS or plugins.
+        urlHandlerAction = "none";
+        localHandlerAction = "none";
+        emitCoreEvent?.({
+            event: { scope: { kind: "module", name: "link-handling" }, type: "config_changed" },
+            seq: 10,
+            source: "core",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(await callerShellApi.openExternalLink("url", "https://example.com/blocked"), false);
+        assert.equal(await callerShellApi.openExternalLink("local_path", "/home/user/blocked"), false);
+        assert.equal(openedUrls.length, 1);
+        assert.equal(revealedPaths.length, 1);
+
+        // 3. "plugin:link-viewer" spawns the plugin's window_slot and delivers payload to onOpenLink.
+        urlHandlerAction = "plugin:link-viewer";
+        localHandlerAction = "plugin:link-viewer";
+        emitCoreEvent?.({
+            event: { scope: { kind: "module", name: "link-handling" }, type: "config_changed" },
+            seq: 11,
+            source: "core",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(
+            await callerShellApi.openExternalLink("url", "https://example.com/in-plugin", { label: "Spec" }),
+            true
+        );
+        assert.equal(
+            await callerShellApi.openExternalLink("local_path", "~/notes/readme.txt", { label: "Readme" }),
+            true
+        );
+        assert.equal(openedUrls.length, 1, "plugin link_handler must bypass OS browser");
+        assert.equal(revealedPaths.length, 1, "plugin link_handler must bypass OS file manager");
+        assert.equal(pluginLinkPayloads.length, 2);
+        assert.equal(pluginLinkPayloads[0].kind, "url");
+        assert.equal(pluginLinkPayloads[0].target, "https://example.com/in-plugin");
+        assert.equal(pluginLinkPayloads[0].label, "Spec");
+        assert.equal(pluginLinkPayloads[1].kind, "local_path");
+        assert.equal(pluginLinkPayloads[1].target, "~/notes/readme.txt");
+
+        // 4. Unsafe URLs and traversal paths fail closed without calling OS or plugins.
+        assert.equal(await callerShellApi.openExternalLink("url", "javascript:alert(1)"), false);
+        assert.equal(await callerShellApi.openExternalLink("local_path", "/home/../etc/passwd"), false);
+        assert.equal(pluginLinkPayloads.length, 2);
+    } finally {
+        app.dispose();
+    }
+});

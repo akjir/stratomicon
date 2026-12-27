@@ -11,7 +11,9 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::error::PluginError;
-use crate::manifest::types::{ConfigTierPolicy, PluginManifest, PluginOrigin, PluginPermission};
+use crate::manifest::types::{
+    ConfigTierPolicy, LinkTargetKind, PluginManifest, PluginOrigin, PluginPermission,
+};
 use crate::package::whitelist::{CorePluginLoadReport, CorePluginWhitelist};
 use crate::registry::assets;
 use crate::registry::discovery;
@@ -22,6 +24,7 @@ use crate::registry::types::{
     MAX_REGISTERED_PLUGINS,
 };
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
+use crate::routing::link::{LinkHandlerCandidate, ResolvedLinkHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 use crate::security::PluginTrustPolicy;
 use crate::sync_contract::{
@@ -356,6 +359,16 @@ impl PluginRegistry {
         extension: &str,
     ) -> Vec<FileHandlerCandidate> {
         dispatch::matching_file_handlers_for_extension(&self.plugins, &self.policy, extension)
+    }
+
+    /// Returns all currently active plugins declaring a link handler for `target`, sorted in
+    /// deterministic precedence order (`priority` descending, `Core` before `External`, `plugin_id` ascending).
+    #[must_use]
+    pub fn matching_link_handlers_for_target(
+        &self,
+        target: LinkTargetKind,
+    ) -> Vec<LinkHandlerCandidate> {
+        dispatch::matching_link_handlers_for_target(&self.plugins, &self.policy, target)
     }
 
     /// Returns true when the active verified Core plugin `plugin_id` declares write ownership over
@@ -720,6 +733,22 @@ impl PluginRegistry {
             relative_path,
             mime_type,
         )
+    }
+
+    /// Resolves the highest-precedence active registered link handler matching `target`.
+    #[must_use]
+    pub fn resolve_link_handler(&self, target: LinkTargetKind) -> Option<ResolvedLinkHandler> {
+        dispatch::resolve_link_handler(&self.plugins, &self.policy, target)
+    }
+
+    /// Resolves a matching active link handler belonging strictly to `plugin_id`.
+    #[must_use]
+    pub fn resolve_link_handler_for_plugin(
+        &self,
+        plugin_id: &str,
+        target: LinkTargetKind,
+    ) -> Option<ResolvedLinkHandler> {
+        dispatch::resolve_link_handler_for_plugin(&self.plugins, &self.policy, plugin_id, target)
     }
 
     /// Resolves a validated active plugin asset handle for off-lock `ETag` checks and reading.

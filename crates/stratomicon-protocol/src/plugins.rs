@@ -6,8 +6,8 @@
 use serde::Serialize;
 use stratomicon_core::{
     BlockHandlerSpec, ConfigSectionSpec, DeclarativeViewDiagnostic, DeclarativeViewSpec,
-    EntityHandlerSpec, FileHandlerSpec, PluginDescriptor, PluginPermission, RulesetDeclSpec,
-    SyncRuleSpec, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec,
+    EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec, PluginDescriptor, PluginPermission,
+    RulesetDeclSpec, SyncRuleSpec, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec,
 };
 
 /// Serializable plugin metadata DTO returned by `list_plugins` and policy mutations.
@@ -46,6 +46,8 @@ pub struct PluginDescriptorDto {
     pub id: String,
     /// Technical runtime isolation (`data_model_only`, `iframe_sandbox`, `none`, `wasm_sandbox`).
     pub isolation_level: &'static str,
+    /// Declared external URL and local path link handlers.
+    pub link_handlers: Vec<LinkHandlerSpec>,
     /// Declared `requires` plugin identifiers that are currently missing or inactive.
     pub missing_dependencies: Vec<String>,
     /// Human-readable display name.
@@ -127,6 +129,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .collect(),
             id: descriptor.id,
             isolation_level: descriptor.isolation_level.as_str(),
+            link_handlers: descriptor.link_handlers,
             missing_dependencies: descriptor.missing_dependencies,
             name: descriptor.name,
             origin: descriptor.origin.as_str(),

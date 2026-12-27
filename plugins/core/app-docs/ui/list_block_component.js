@@ -217,7 +217,10 @@ function buildListBlockEditor(documentObject, block, nom) {
 function buildListBlockResting(documentObject, block, nom) {
     const readOnly = Boolean(nom.readOnly);
     const lookup = resolveEntityLookup(nom);
-    const renderOptions = { globalObject: nom.globalObject ?? null };
+    const renderOptions = {
+        globalObject: nom.globalObject ?? null,
+        onOpenExternalLink: nom.onOpenExternalLink ?? null,
+    };
     const container = documentObject.createElement("div");
     container.className = "list-block-container";
 
@@ -439,7 +442,7 @@ function buildListEditorRow(
  * @param {number} itemIndex Zero-based item index.
  * @param {boolean} readOnly True in Display mode.
  * @param {Map<string, EntitySummary>} lookup Indexed entity lookup map.
- * @param {{ globalObject: StratomiconGlobalObject | null }} renderOptions Inline render options.
+ * @param {{ globalObject: StratomiconGlobalObject | null, onOpenExternalLink?: NomHandlerViewContext["onOpenExternalLink"] | null }} renderOptions Inline render options.
  * @param {NomHandlerViewContext} nom Block view context.
  * @returns {HTMLLIElement}
  */

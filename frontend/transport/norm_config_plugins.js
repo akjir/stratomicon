@@ -128,6 +128,9 @@ export function normalizePluginDescriptor(payload, transportKind) {
             : [],
         id: String(record.id),
         isolationLevel: trustProfile.isolationLevel,
+        linkHandlers: Array.isArray(record.linkHandlers)
+            ? record.linkHandlers.map((handler) => normalizeLinkHandlerSpec(handler)).filter(Boolean)
+            : [],
         missingDependencies: Array.isArray(record.missingDependencies)
             ? record.missingDependencies.filter((entry) => typeof entry === "string")
             : [],
@@ -249,6 +252,33 @@ export function normalizeWorkspaceStateSnapshot(payload, transportKind) {
 }
 
 /**
+ * Normalizes one declarative `link_handler` descriptor from a plugin manifest.
+ * @param {unknown} rawHandler Raw link handler payload.
+ * @returns {LinkHandlerSpec | null}
+ */
+function normalizeLinkHandlerSpec(rawHandler) {
+    if (!rawHandler || typeof rawHandler !== "object" || Array.isArray(rawHandler)) {
+        return null;
+    }
+    const handler = /** @type {Record<string, unknown>} */ (rawHandler);
+    const windowSlot = typeof handler.windowSlot === "string" ? handler.windowSlot.trim() : "";
+    const targets = Array.isArray(handler.targets)
+        ? handler.targets.filter((entry) => entry === "url" || entry === "local_path")
+        : [];
+    if (windowSlot.length === 0 || targets.length === 0) {
+        return null;
+    }
+    return {
+        priority:
+            typeof handler.priority === "number" && Number.isFinite(handler.priority)
+                ? handler.priority
+                : 100,
+        targets: /** @type {Array<LinkTargetKind>} */ (targets),
+        windowSlot,
+    };
+}
+
+/**
  * Normalizes one `STRAT-PLUGIN 0.4.0` declarative `ui_slot` descriptor.
  * @param {unknown} rawSlot Raw slot payload.
  * @returns {(Omit<UiSlotSpec, "placement" | "windowMode"> & { placement: "bottom" | "none" | "top" | null, windowMode: TileWindowMode | null }) | null}
@@ -330,7 +360,8 @@ function resolveNormalizedPluginTrustProfile(record, wasmMode) {
         record.ui ||
             (Array.isArray(record.uiSlots) && record.uiSlots.length > 0) ||
             (Array.isArray(record.entityHandlers) && record.entityHandlers.length > 0) ||
-            (Array.isArray(record.blockHandlers) && record.blockHandlers.length > 0)
+            (Array.isArray(record.blockHandlers) && record.blockHandlers.length > 0) ||
+            (Array.isArray(record.linkHandlers) && record.linkHandlers.length > 0)
     );
     const hasWasm = Boolean(record.wasmDeclared) || wasmMode !== "none";
     const hasHostAccess =

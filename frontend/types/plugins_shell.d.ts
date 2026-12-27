@@ -212,6 +212,7 @@ interface PluginDescriptor {
     hostPermissionsDeclared?: ReadonlyArray<string>;
     id: string;
     isolationLevel?: PluginIsolationLevel | string;
+    linkHandlers?: LinkHandlerSpec[];
     missingDependencies?: string[];
     name: string;
     origin: string;
@@ -765,6 +766,23 @@ interface ShellOpenVaultFileOptions {
     targetWindowId?: string;
 }
 
+/** Routing options accepted by `shell.openExternalLink`. */
+interface ShellOpenExternalLinkOptions {
+    label?: string | null;
+    newWindow?: boolean;
+    placement?: string;
+    targetWindowId?: string;
+}
+
+/** Event and callback payload delivered to a link handler window when opening a URL or local path. */
+interface ShellOpenLinkPayload {
+    kind: LinkTargetKind;
+    label: string | null;
+    newWindow: boolean;
+    target: string;
+    windowId: string;
+}
+
 /** Registered plugin window type specification stored in `TileWorkspaceStore`. */
 interface TileWindowTypeRegistration {
     canRestore: (() => boolean) | null;
@@ -785,6 +803,7 @@ interface TileWindowTypeRegistration {
               windowId: string;
           }) => void)
         | null;
+    onOpenLink?: ((payload: ShellOpenLinkPayload) => void) | null;
     onOpenVaultFile:
         | ((payload: {
               newWindow: boolean;
@@ -972,6 +991,11 @@ interface NomHandlerViewContext {
     onMutateBlock?: (updatedBlock: NomBlock) => void;
     onMutateFile?: (updatedFile: NomFile) => void;
     onNavigateEntity?: (entityId: string, blockPath?: string | null) => void;
+    onOpenExternalLink?: (
+        kind: LinkTargetKind,
+        target: string,
+        options?: ShellOpenExternalLinkOptions
+    ) => Promise<boolean> | boolean;
     onOpenPluginSettings?: (() => void) | null;
     onQuickRemoveTag?: (tagToRemove: string) => void;
     onRegisterCardChrome?: (chrome: "default" | "framed") => void;
@@ -1471,6 +1495,11 @@ interface ShellPluginApi {
         blockId?: string | null,
         openOptions?: { newWindow?: boolean; placement?: string }
     ) => boolean;
+    openExternalLink?: (
+        kind: LinkTargetKind,
+        target: string,
+        openOptions?: ShellOpenExternalLinkOptions
+    ) => Promise<boolean>;
     openFileHandlerWindow?: (
         openedFile: OpenedPluginHandledFile,
         openOptions?: ShellOpenVaultFileOptions
@@ -1532,6 +1561,7 @@ interface ShellPluginApi {
             newWindow: boolean;
             windowId: string;
         }) => void;
+        onOpenLink?: (payload: ShellOpenLinkPayload) => void;
         onOpenVaultFile?: (payload: {
             newWindow: boolean;
             opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null;
@@ -1633,6 +1663,7 @@ interface ShellHostState {
     externalPluginSessionGeneration: number;
     language: "de" | "en" | "en-GB";
     lastCoreEventSeq: number;
+    linkHandlers: LinkHandlerPreference[];
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
     loadingPlugins: Set<string>;
     openingVaultPath: string | null;
@@ -1665,6 +1696,7 @@ interface ShellSettingsController {
     getActiveSectionPluginId: () => string | null;
     openSettings: (tabId?: string) => void;
     refreshFileHandlers: () => Promise<FileHandlerPreference[]>;
+    refreshLinkHandlers?: () => Promise<LinkHandlerPreference[]>;
     refreshPluginsList: () => Promise<PluginDescriptor[]>;
     refreshServerStatus: () => Promise<void>;
     registerPluginSection: (
@@ -1682,6 +1714,7 @@ interface ShellSettingsController {
     ) => () => void;
     setExternalPluginsPath: (nextPath: string | null) => void;
     setFileHandlers: (entries: FileHandlerPreference[]) => void;
+    setLinkHandlers?: (entries: LinkHandlerPreference[]) => void;
     setPluginPolicy: (policy: {
         allowExternalPlugins?: boolean;
         globalWasmEnabled?: boolean;
@@ -1765,6 +1798,11 @@ interface ShellPluginManagerContext {
         blockId?: string | null,
         openOptions?: { newWindow?: boolean; placement?: string }
     ) => boolean;
+    openExternalLink?: (
+        kind: LinkTargetKind,
+        target: string,
+        openOptions?: ShellOpenExternalLinkOptions
+    ) => Promise<boolean>;
     openFileHandlerWindow?: (
         openedFile: OpenedPluginHandledFile,
         openOptions?: ShellOpenVaultFileOptions

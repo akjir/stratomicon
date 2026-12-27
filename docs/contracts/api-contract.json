@@ -1775,6 +1775,42 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_link_handlers"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "listLinkHandlers",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_link_handlers",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "Vec<LinkHandlerPreferenceDto>",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/link-handlers"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "list_link_handlers",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "plugins",
       "coreBridge": {
         "exposed": true,
@@ -2254,6 +2290,43 @@
     {
       "category": "platform",
       "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "external_open_failed",
+        "external_open_unsupported"
+      ],
+      "frontend": {
+        "method": "openExternalUrl",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "open_external_url",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ url: string }",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "open_external_url",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
         "exposed": true,
         "method": "resolve_vault_file_path"
       },
@@ -2288,6 +2361,43 @@
         },
         "tauri": {
           "command": "open_file_externally",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "external_open_failed",
+        "external_open_unsupported"
+      ],
+      "frontend": {
+        "method": "openLocalPathInFileManager",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "open_local_path_in_file_manager",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ path: string }",
+      "responseType": "null",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "open_local_path_in_file_manager",
           "enabled": true
         }
       }
@@ -6048,6 +6158,45 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_link_handler"
+      },
+      "errorCodes": [
+        "invalid_link_handler_selection",
+        "io_error",
+        "state_unavailable",
+        "unsupported_link_handler_target"
+      ],
+      "frontend": {
+        "method": "setLinkHandler",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_link_handler",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ target: string, handler: string }",
+      "responseType": "Vec<LinkHandlerPreferenceDto>",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/link-handlers/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "set_link_handler",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "plugins",
       "coreBridge": {
         "exposed": true,
@@ -7061,6 +7210,12 @@
       "source": "server"
     },
     {
+      "code": "invalid_link_handler_selection",
+      "description": "Link handler must be external, none, auto, or an active plugin handling this link target.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
       "code": "invalid_log_file_name",
       "description": "Log file name did not match canonical daily diagnostic log format.",
       "httpStatus": 400,
@@ -7681,6 +7836,12 @@
     {
       "code": "unsupported_file_handler_extension",
       "description": "File handling override targeted .nom or an unknown extension.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "unsupported_link_handler_target",
+      "description": "Link handling override targeted an unknown or unsupported link target.",
       "httpStatus": 400,
       "source": "core"
     },

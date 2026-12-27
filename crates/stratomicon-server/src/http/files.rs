@@ -167,6 +167,14 @@ struct SetFileHandlerBody {
     handler: String,
 }
 
+/// Request wrapper for `POST /api/link-handlers/set`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetLinkHandlerBody {
+    handler: String,
+    target: String,
+}
+
 /// Request wrapper for `POST /api/plugins/sync-rules`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +190,8 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/files/page", post(handle_list_vault_files_page))
         .route("/api/file-handlers", get(handle_list_file_handlers))
         .route("/api/file-handlers/set", post(handle_set_file_handler))
+        .route("/api/link-handlers", get(handle_list_link_handlers))
+        .route("/api/link-handlers/set", post(handle_set_link_handler))
         .route("/api/files/copy", post(handle_copy_vault_file))
         .route(
             "/api/files/create-binary",
@@ -318,6 +328,15 @@ async fn handle_list_file_handlers(
 ) -> Result<Response, ServerError> {
     let handlers = run_blocking(move || Ok(state.core().list_file_handlers()?)).await?;
     middleware::log_debug("transport", "Handled GET /api/file-handlers.");
+    Ok(Json(handlers).into_response())
+}
+
+/// Handles `GET /api/link-handlers`.
+async fn handle_list_link_handlers(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let handlers = run_blocking(move || Ok(state.core().list_link_handlers()?)).await?;
+    middleware::log_debug("transport", "Handled GET /api/link-handlers.");
     Ok(Json(handlers).into_response())
 }
 
@@ -615,5 +634,20 @@ async fn handle_set_file_handler(
     })
     .await?;
     middleware::log_debug("transport", "Handled POST /api/file-handlers/set.");
+    Ok(Json(handlers).into_response())
+}
+
+/// Handles `POST /api/link-handlers/set`.
+async fn handle_set_link_handler(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<SetLinkHandlerBody>,
+) -> Result<Response, ServerError> {
+    let handlers = run_blocking(move || {
+        Ok(state
+            .core()
+            .set_link_handler(&payload.target, &payload.handler)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/link-handlers/set.");
     Ok(Json(handlers).into_response())
 }

@@ -749,6 +749,9 @@ function registerManifestSlotsInSandbox(args) {
                 onOpenEntity(payload) {
                     windowHandlesById.get(payload.windowId)?.sendEvent("shell:open-entity", payload);
                 },
+                onOpenLink(payload) {
+                    windowHandlesById.get(payload.windowId)?.sendEvent("shell:open-link", payload);
+                },
                 onOpenVaultFile(payload) {
                     windowHandlesById
                         .get(payload.windowId)

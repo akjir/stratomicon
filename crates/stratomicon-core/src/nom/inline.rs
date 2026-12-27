@@ -1,15 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Single-pass inline syntax parser and `NOM-ADDR-001` interlink extractor.
+//! Single-pass inline syntax parser, external link detector, and `NOM-ADDR-001` interlink extractor.
 
-use stratomicon_library::parse_node_address;
+use stratomicon_library::{
+    is_valid_http_url, is_valid_inline_local_path, parse_node_address, MAX_HTTP_URL_BYTES,
+    MAX_INLINE_LOCAL_PATH_BYTES,
+};
 
-/// Maximum permitted inline spans produced from a single field string.
+/// Maximum permitted inline spans (outer plus nested child spans) produced from a single field string.
 pub const MAX_INLINE_SPANS: usize = 512;
 
 /// Initial bounded capacity for plain-text staging inside [`InlineScanner`].
 const INITIAL_TEXT_BUFFER_CAPACITY: usize = 64;
+
+/// Maximum UTF-8 bytes scanned for an external URL or local path target.
+const MAX_EXTERNAL_TARGET_BYTES: usize = MAX_HTTP_URL_BYTES;
+
+const _: () = assert!(MAX_EXTERNAL_TARGET_BYTES == MAX_INLINE_LOCAL_PATH_BYTES);
+
+/// Parsed external web URL or local OS path link inside an inline field string.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExternalLink {
+    /// Classification distinguishing web URLs (`http://`/`https://`) from local paths.
+    pub kind: ExternalLinkKind,
+    /// Optional explicit display label supplied in `[label](target)`.
+    pub label: Option<String>,
+    /// Validated external URL or local path string exactly as written.
+    pub target: String,
+}
+
+/// Target category of a parsed [`ExternalLink`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExternalLinkKind {
+    /// Local OS path (`file:///...`, `/...`, `~/...`, or `C:/...` / `C:\...`).
+    LocalPath,
+    /// External `http://` or `https://` web URL.
+    Url,
+}
 
 /// Parsed canonical `NOM-ADDR-001` interlink targeting a 10-char Base62 Entity ID and optional block path.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,16 +53,66 @@ pub struct InlineLink {
 /// Typed span produced by the single-pass inline parser.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InlineSpan {
-    /// Bold formatted span (`**text**`).
-    Bold(String),
-    /// Inline literal code span (`` `text` ``).
+    /// Bold formatted span (`**...**`) containing bounded non-formatting child spans.
+    Bold(Vec<InlineSpan>),
+    /// Inline literal code span (`` `text` ``) suppressing all formatting and link syntax.
     Code(String),
-    /// Italic formatted span (`*text*`).
-    Italic(String),
+    /// Validated external web URL or local path (`[label](target)` or bare `http(s)://`/`file:///`).
+    ExternalLink(ExternalLink),
+    /// Italic formatted span (`*...*`) containing bounded non-formatting child spans.
+    Italic(Vec<InlineSpan>),
     /// Path-independent canonical interlink (`[[<entity_id>[:<block_id>]*[|<label>]]]`).
     Link(InlineLink),
     /// Unformatted plain text run.
     Text(String),
+}
+
+/// Memoized cursor locating the next bare `http://`, `https://`, or `file:///` scheme start in `O(N)` total time.
+#[derive(Clone, Copy, Debug)]
+struct BareLinkCache {
+    exhausted: bool,
+    next_start: Option<usize>,
+}
+
+impl BareLinkCache {
+    /// Creates an empty unsearched bare-link scheme cursor.
+    const fn new() -> Self {
+        Self {
+            exhausted: false,
+            next_start: None,
+        }
+    }
+
+    /// Returns the first byte offset at or after `from` where `http://`, `https://`, or `file:///` begins.
+    fn find_at_or_after(&mut self, input: &str, from: usize) -> Option<usize> {
+        if self.exhausted {
+            return None;
+        }
+        if let Some(cached) = self.next_start {
+            if cached >= from {
+                return Some(cached);
+            }
+        }
+        let mut cursor = from;
+        while let Some(remainder) = input.get(cursor..) {
+            let Some(relative) = remainder.find("://") else {
+                self.exhausted = true;
+                self.next_start = None;
+                return None;
+            };
+            let separator = cursor + relative;
+            if let Some(start) = bare_scheme_start_before(input, separator) {
+                if start >= from {
+                    self.next_start = Some(start);
+                    return Some(start);
+                }
+            }
+            cursor = separator + 3;
+        }
+        self.exhausted = true;
+        self.next_start = None;
+        None
+    }
 }
 
 /// Memoized search cursor guaranteeing amortized `O(1)` delimiter lookups per byte.
@@ -76,56 +154,99 @@ impl DelimiterCache {
     }
 }
 
+/// Shared span counter enforcing [`MAX_INLINE_SPANS`] across outer spans and nested bold/italic children.
+#[derive(Clone, Copy, Debug)]
+struct SpanBudget {
+    used: usize,
+}
+
+impl SpanBudget {
+    /// Creates a fresh zero-used span budget.
+    const fn new() -> Self {
+        Self { used: 0 }
+    }
+}
+
 /// Internal single-pass inline scanner state.
 struct InlineScanner<'a> {
+    allow_formatting: bool,
+    bare_link_cache: BareLinkCache,
     bold_cache: DelimiterCache,
+    close_bracket_cache: DelimiterCache,
+    close_paren_cache: DelimiterCache,
     code_cache: DelimiterCache,
+    cr_cache: DelimiterCache,
     input: &'a str,
     italic_cache: DelimiterCache,
     link_close_cache: DelimiterCache,
     link_open_cache: DelimiterCache,
+    md_link_mid_cache: DelimiterCache,
+    newline_cache: DelimiterCache,
     offset: usize,
+    open_bracket_cache: DelimiterCache,
+    span_limit: usize,
     spans: Vec<InlineSpan>,
     text_buffer: String,
 }
 
 impl<'a> InlineScanner<'a> {
-    /// Initializes a scanner over `input`.
-    fn new(input: &'a str) -> Self {
+    /// Initializes a scanner over `input` with configurable formatting allowance and cumulative span cap.
+    fn new(input: &'a str, allow_formatting: bool, span_limit: usize) -> Self {
         Self {
+            allow_formatting,
+            bare_link_cache: BareLinkCache::new(),
             bold_cache: DelimiterCache::new(),
+            close_bracket_cache: DelimiterCache::new(),
+            close_paren_cache: DelimiterCache::new(),
             code_cache: DelimiterCache::new(),
+            cr_cache: DelimiterCache::new(),
             input,
             italic_cache: DelimiterCache::new(),
             link_close_cache: DelimiterCache::new(),
             link_open_cache: DelimiterCache::new(),
+            md_link_mid_cache: DelimiterCache::new(),
+            newline_cache: DelimiterCache::new(),
             offset: 0,
+            open_bracket_cache: DelimiterCache::new(),
+            span_limit,
             spans: Vec::new(),
             text_buffer: String::with_capacity(input.len().min(INITIAL_TEXT_BUFFER_CAPACITY)),
         }
     }
 
-    /// Advances past the current byte and any following non-delimiter bytes in one slice push.
+    /// Advances past the current UTF-8 scalar and any following non-delimiter bytes in one slice push.
     fn advance_plain_run(&mut self) {
-        let search_start = self.offset + 1;
-        let run_end = self
+        let step = self.input[self.offset..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        let search_start = self.offset + step;
+        let next_bare = self
+            .bare_link_cache
+            .find_at_or_after(self.input, search_start);
+        let scan_end = next_bare.unwrap_or(self.input.len());
+        let next_delimiter = self
             .input
             .as_bytes()
-            .get(search_start..)
+            .get(search_start..scan_end)
             .and_then(|tail| {
-                tail.iter()
-                    .position(|byte| matches!(byte, b'[' | b'`' | b'*'))
+                if self.allow_formatting {
+                    tail.iter()
+                        .position(|byte| matches!(byte, b'[' | b'`' | b'*'))
+                } else {
+                    tail.iter().position(|byte| *byte == b'[')
+                }
             })
-            .map_or(self.input.len(), |relative| search_start + relative);
-        if let Some(slice) = self.input.get(self.offset..run_end) {
+            .map_or(scan_end, |relative| search_start + relative);
+        if let Some(slice) = self.input.get(self.offset..next_delimiter) {
             self.text_buffer.push_str(slice);
         }
-        self.offset = run_end;
+        self.offset = next_delimiter;
     }
 
-    /// Consumes a non-empty `**bold**` span at the current offset, or consumes `**` as literal
-    /// plain text when unclosed or empty (`****`) so the second `*` cannot open an italic span.
-    fn consume_bold(&mut self) {
+    /// Consumes a non-empty `**bold**` span at the current offset (parsing nested links inside),
+    /// or consumes `**` as literal plain text when unclosed or empty (`****`).
+    fn consume_bold(&mut self, budget: &mut SpanBudget) {
         let content_start = self.offset + 2;
         let Some(close_position) =
             self.bold_cache
@@ -140,69 +261,128 @@ impl<'a> InlineScanner<'a> {
             self.offset = content_start;
             return;
         }
+        let pending_text = usize::from(!self.text_buffer.is_empty());
+        if budget.used + pending_text + 2 >= self.span_limit {
+            self.finish_remaining_as_text(budget);
+            return;
+        }
         let content = &self.input[content_start..close_position];
-        self.push_structured_span(InlineSpan::Bold(content.to_owned()));
+        self.flush_text(budget);
+        budget.used += 1;
+        let children = parse_inline_children(content, budget, self.span_limit - 1);
+        self.spans.push(InlineSpan::Bold(children));
         self.offset = close_position + 2;
     }
 
     /// Consumes the remainder of the input as a single plain-text span once span limits are reached.
-    fn finish_remaining_as_text(&mut self) {
+    fn finish_remaining_as_text(&mut self, budget: &mut SpanBudget) {
         if let Some(tail) = self.input.get(self.offset..) {
             self.text_buffer.push_str(tail);
         }
         self.offset = self.input.len();
-        self.flush_text();
+        self.flush_text(budget);
     }
 
-    /// Flushes accumulated plain text into `spans` if non-empty.
-    fn flush_text(&mut self) {
+    /// Flushes accumulated plain text into `spans` if non-empty and accounts for the emitted span.
+    fn flush_text(&mut self, budget: &mut SpanBudget) {
         if !self.text_buffer.is_empty() {
             let chunk = std::mem::take(&mut self.text_buffer);
             self.spans.push(InlineSpan::Text(chunk));
+            budget.used += 1;
         }
     }
 
     /// Pushes a structured non-text span, flushing any pending plain text first.
-    fn push_structured_span(&mut self, span: InlineSpan) {
-        self.flush_text();
+    fn push_structured_span(&mut self, span: InlineSpan, budget: &mut SpanBudget) {
+        self.flush_text(budget);
         self.spans.push(span);
+        budget.used += 1;
     }
 
-    /// Runs the scanner to completion and returns the bounded span list.
-    fn scan(mut self) -> Vec<InlineSpan> {
+    /// Runs the scanner to completion within `budget` and returns the bounded span list.
+    fn scan(mut self, budget: &mut SpanBudget) -> Vec<InlineSpan> {
         while self.offset < self.input.len() {
-            let projected_count = self.spans.len() + usize::from(!self.text_buffer.is_empty());
-            if projected_count + 1 >= MAX_INLINE_SPANS {
-                self.finish_remaining_as_text();
+            let projected_count = budget.used + usize::from(!self.text_buffer.is_empty());
+            if projected_count + 1 >= self.span_limit {
+                self.finish_remaining_as_text(budget);
                 break;
             }
-            self.step();
+            self.step(budget);
         }
-        self.flush_text();
+        self.flush_text(budget);
         self.spans
     }
 
-    /// Inspects the current byte offset and consumes one formatted span or one plain-text run.
-    fn step(&mut self) {
+    /// Inspects the current byte offset and consumes one formatted/link span or one plain-text run.
+    fn step(&mut self, budget: &mut SpanBudget) {
         let remaining = &self.input[self.offset..];
-        if remaining.starts_with("[[") && self.try_parse_link() {
+        if remaining.starts_with("[[") && self.try_parse_link(budget) {
             return;
         }
-        if remaining.starts_with('`') && self.try_parse_code() {
+        if remaining.starts_with('[') && self.try_parse_markdown_external_link(budget) {
             return;
         }
-        if remaining.starts_with("**") {
-            self.consume_bold();
-            return;
+        if self.allow_formatting {
+            if remaining.starts_with('`') && self.try_parse_code(budget) {
+                return;
+            }
+            if remaining.starts_with("**") {
+                self.consume_bold(budget);
+                return;
+            }
+            if remaining.starts_with('*') && self.try_parse_italic(budget) {
+                return;
+            }
         }
-        if remaining.starts_with('*') && self.try_parse_italic() {
+        if (remaining.starts_with("https://")
+            || remaining.starts_with("http://")
+            || remaining.starts_with("file:///"))
+            && self.try_parse_bare_external_link(budget)
+        {
             return;
         }
         self.advance_plain_run();
     }
 
-    /// Attempts to consume a non-empty `` `code` `` span at the current offset.
-    fn try_parse_code(&mut self) -> bool {
+    /// Attempts to consume a bare `http://`, `https://`, or `file:///` autolink at the current offset.
+    fn try_parse_bare_external_link(&mut self, budget: &mut SpanBudget) -> bool {
+        if !is_bare_link_boundary_before(self.input, self.offset) {
+            return false;
+        }
+        let remaining = &self.input[self.offset..];
+        let kind = if remaining.starts_with("https://") || remaining.starts_with("http://") {
+            ExternalLinkKind::Url
+        } else if remaining.starts_with("file:///") {
+            ExternalLinkKind::LocalPath
+        } else {
+            return false;
+        };
+
+        let raw_len = scan_bare_link_raw_length(remaining);
+        let raw_candidate = &remaining[..raw_len];
+        let trimmed = trim_trailing_bare_link_punctuation(raw_candidate);
+        let is_valid = match kind {
+            ExternalLinkKind::Url => is_valid_http_url(trimmed),
+            ExternalLinkKind::LocalPath => is_valid_inline_local_path(trimmed),
+        };
+        if !is_valid {
+            return false;
+        }
+
+        self.push_structured_span(
+            InlineSpan::ExternalLink(ExternalLink {
+                kind,
+                label: None,
+                target: trimmed.to_owned(),
+            }),
+            budget,
+        );
+        self.offset += trimmed.len();
+        true
+    }
+
+    /// Attempts to consume a non-empty verbatim `` `code` `` span at the current offset.
+    fn try_parse_code(&mut self, budget: &mut SpanBudget) -> bool {
         let content_start = self.offset + 1;
         let Some(close_position) = self
             .code_cache
@@ -216,13 +396,13 @@ impl<'a> InlineScanner<'a> {
             return true;
         }
         let content = &self.input[content_start..close_position];
-        self.push_structured_span(InlineSpan::Code(content.to_owned()));
+        self.push_structured_span(InlineSpan::Code(content.to_owned()), budget);
         self.offset = close_position + 1;
         true
     }
 
-    /// Attempts to consume a non-empty `*italic*` span at the current offset.
-    fn try_parse_italic(&mut self) -> bool {
+    /// Attempts to consume a non-empty `*italic*` span at the current offset (parsing nested links inside).
+    fn try_parse_italic(&mut self, budget: &mut SpanBudget) -> bool {
         let content_start = self.offset + 1;
         let Some(close_position) =
             self.italic_cache
@@ -233,14 +413,22 @@ impl<'a> InlineScanner<'a> {
         if close_position == content_start {
             return false;
         }
+        let pending_text = usize::from(!self.text_buffer.is_empty());
+        if budget.used + pending_text + 2 >= self.span_limit {
+            self.finish_remaining_as_text(budget);
+            return true;
+        }
         let content = &self.input[content_start..close_position];
-        self.push_structured_span(InlineSpan::Italic(content.to_owned()));
+        self.flush_text(budget);
+        budget.used += 1;
+        let children = parse_inline_children(content, budget, self.span_limit - 1);
+        self.spans.push(InlineSpan::Italic(children));
         self.offset = close_position + 1;
         true
     }
 
     /// Attempts to consume a validated `[[<entity_id>[:<block_id>]*[|<label>]]]` interlink.
-    fn try_parse_link(&mut self) -> bool {
+    fn try_parse_link(&mut self, budget: &mut SpanBudget) -> bool {
         let content_start = self.offset + 2;
         let Some(close_position) =
             self.link_close_cache
@@ -263,9 +451,86 @@ impl<'a> InlineScanner<'a> {
             return false;
         };
 
-        self.push_structured_span(InlineSpan::Link(parsed_link));
+        self.push_structured_span(InlineSpan::Link(parsed_link), budget);
         self.offset = close_position + 2;
         true
+    }
+
+    /// Attempts to consume a validated Markdown-style `[label](url_or_local_path)` external link.
+    fn try_parse_markdown_external_link(&mut self, budget: &mut SpanBudget) -> bool {
+        let label_start = self.offset + 1;
+        let Some(mid_position) =
+            self.md_link_mid_cache
+                .find_at_or_after(self.input, "](", label_start)
+        else {
+            return false;
+        };
+        if self.has_forbidden_label_delimiter(label_start, mid_position) {
+            return false;
+        }
+        let trimmed_label = self.input[label_start..mid_position].trim();
+        if trimmed_label.is_empty() {
+            return false;
+        }
+
+        let target_start = mid_position + 2;
+        if self
+            .close_paren_cache
+            .find_at_or_after(self.input, ")", target_start)
+            .is_none()
+        {
+            return false;
+        }
+        let Some(target_end) = find_balanced_link_target_end(self.input, target_start) else {
+            return false;
+        };
+        let target = &self.input[target_start..target_end];
+        let kind = if is_valid_http_url(target) {
+            ExternalLinkKind::Url
+        } else if is_valid_inline_local_path(target) {
+            ExternalLinkKind::LocalPath
+        } else {
+            return false;
+        };
+
+        self.push_structured_span(
+            InlineSpan::ExternalLink(ExternalLink {
+                kind,
+                label: Some(trimmed_label.to_owned()),
+                target: target.to_owned(),
+            }),
+            budget,
+        );
+        self.offset = target_end + 1;
+        true
+    }
+
+    /// Returns true in amortized `O(1)` time when `[label_start..mid_position)` contains `[`, `]`, `\n`, or `\r`.
+    fn has_forbidden_label_delimiter(&mut self, label_start: usize, mid_position: usize) -> bool {
+        if self
+            .open_bracket_cache
+            .find_at_or_after(self.input, "[", label_start)
+            .is_some_and(|position| position < mid_position)
+        {
+            return true;
+        }
+        if self
+            .close_bracket_cache
+            .find_at_or_after(self.input, "]", label_start)
+            .is_some_and(|position| position < mid_position)
+        {
+            return true;
+        }
+        if self
+            .newline_cache
+            .find_at_or_after(self.input, "\n", label_start)
+            .is_some_and(|position| position < mid_position)
+        {
+            return true;
+        }
+        self.cr_cache
+            .find_at_or_after(self.input, "\r", label_start)
+            .is_some_and(|position| position < mid_position)
     }
 }
 
@@ -275,16 +540,17 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
     if input.is_empty() {
         return Vec::new();
     }
-    if !has_inline_syntax_byte(input) {
+    if !has_inline_syntax(input) {
         return vec![InlineSpan::Text(input.to_owned())];
     }
-    InlineScanner::new(input).scan()
+    let mut budget = SpanBudget::new();
+    InlineScanner::new(input, true, MAX_INLINE_SPANS).scan(&mut budget)
 }
 
 /// Projects readable plain text and extracts all valid `NOM-ADDR-001` interlinks in one pass.
 #[must_use]
 pub(crate) fn extract_plain_text_and_links(input: &str) -> (String, Vec<InlineLink>) {
-    if !has_inline_syntax_byte(input) {
+    if !has_inline_syntax(input) {
         return (input.to_owned(), Vec::new());
     }
     let mut output = String::with_capacity(input.len());
@@ -295,17 +561,26 @@ pub(crate) fn extract_plain_text_and_links(input: &str) -> (String, Vec<InlineLi
     (output, links)
 }
 
-/// Appends the plain-text projection of `span` into `output` and collects link spans into `links`.
+/// Appends the plain-text projection of `span` into `output` and collects internal links into `links`.
 fn append_span_plain_text_and_link(
     output: &mut String,
     links: &mut Vec<InlineLink>,
     span: InlineSpan,
 ) {
     match span {
-        InlineSpan::Bold(text)
-        | InlineSpan::Code(text)
-        | InlineSpan::Italic(text)
-        | InlineSpan::Text(text) => output.push_str(&text),
+        InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+            for child in children {
+                append_span_plain_text_and_link(output, links, child);
+            }
+        }
+        InlineSpan::Code(text) | InlineSpan::Text(text) => output.push_str(&text),
+        InlineSpan::ExternalLink(link) => {
+            if let Some(label) = &link.label {
+                output.push_str(label);
+            } else {
+                output.push_str(&link.target);
+            }
+        }
         InlineSpan::Link(link) => {
             if let Some(label) = &link.label {
                 output.push_str(label);
@@ -317,12 +592,82 @@ fn append_span_plain_text_and_link(
     }
 }
 
-/// Returns true when `input` contains any inline formatting or link delimiter byte.
-fn has_inline_syntax_byte(input: &str) -> bool {
+/// Returns the byte start of `http://`, `https://`, or `file:///` immediately preceding `separator`.
+fn bare_scheme_start_before(input: &str, separator: usize) -> Option<usize> {
+    let prefix = &input[..separator];
+    if separator >= 5 && prefix.ends_with("https") {
+        return Some(separator - 5);
+    }
+    if separator >= 4 && prefix.ends_with("http") {
+        return Some(separator - 4);
+    }
+    if separator >= 4
+        && prefix.ends_with("file")
+        && input.as_bytes().get(separator + 3) == Some(&b'/')
+    {
+        return Some(separator - 4);
+    }
+    None
+}
+
+/// Scans forward from `target_start` for a balanced closing `)` within [`MAX_EXTERNAL_TARGET_BYTES`].
+fn find_balanced_link_target_end(input: &str, target_start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let max_end = target_start
+        .saturating_add(MAX_EXTERNAL_TARGET_BYTES + 1)
+        .min(bytes.len());
+    let mut paren_depth: usize = 0;
+    let mut cursor = target_start;
+    while cursor < max_end {
+        match bytes[cursor] {
+            b'\n' | b'\r' => return None,
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => {
+                if paren_depth == 0 {
+                    return Some(cursor);
+                }
+                paren_depth -= 1;
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
+}
+
+/// Returns true when `input` may contain inline formatting, canonical links, or external links.
+fn has_inline_syntax(input: &str) -> bool {
     input
         .as_bytes()
         .iter()
         .any(|byte| matches!(byte, b'[' | b'`' | b'*'))
+        || input.contains("://")
+}
+
+/// Returns true when `input` may contain canonical interlinks or external links (without formatting).
+fn has_link_syntax(input: &str) -> bool {
+    input.as_bytes().contains(&b'[') || input.contains("://")
+}
+
+/// Returns true when `offset` sits at a valid boundary for starting a bare autolink.
+fn is_bare_link_boundary_before(input: &str, offset: usize) -> bool {
+    let Some(previous) = input[..offset].chars().next_back() else {
+        return true;
+    };
+    !(previous.is_alphanumeric() || matches!(previous, '_' | '-' | '.' | '/' | ':'))
+}
+
+/// Parses bounded link-only child spans inside a `**bold**` or `*italic*` container.
+fn parse_inline_children(
+    content: &str,
+    budget: &mut SpanBudget,
+    child_span_limit: usize,
+) -> Vec<InlineSpan> {
+    if !has_link_syntax(content) || budget.used + 1 >= child_span_limit {
+        budget.used += 1;
+        return vec![InlineSpan::Text(content.to_owned())];
+    }
+    InlineScanner::new(content, false, child_span_limit).scan(budget)
 }
 
 /// Parses the interior of `[[...]]` into a validated `NOM-ADDR-001` [`InlineLink`].
@@ -357,18 +702,97 @@ fn parse_link_inner(inner: &str) -> Option<InlineLink> {
     })
 }
 
+/// Scans the maximum contiguous raw byte length of a bare autolink candidate up to the byte cap.
+fn scan_bare_link_raw_length(remaining: &str) -> usize {
+    let bytes = remaining.as_bytes();
+    let limit = bytes.len().min(MAX_EXTERNAL_TARGET_BYTES + 16);
+    let mut index: usize = 0;
+    while index < limit {
+        let byte = bytes[index];
+        if byte <= 0x20 || byte == 0x7F || matches!(byte, b'<' | b'>' | b'"' | b'\'' | b'`') {
+            break;
+        }
+        index += 1;
+    }
+    while index > 0 && !remaining.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Trims trailing sentence punctuation and unmatched closing brackets from a bare autolink slice.
+fn trim_trailing_bare_link_punctuation(raw: &str) -> &str {
+    let mut end = raw.len();
+    while end > 0 {
+        let current = &raw[..end];
+        let last = current.as_bytes()[end - 1];
+        if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?') {
+            end -= 1;
+            continue;
+        }
+        let unbalanced_close = match last {
+            b')' => has_excess_closing_byte(current, b'(', b')'),
+            b']' => has_excess_closing_byte(current, b'[', b']'),
+            b'}' => has_excess_closing_byte(current, b'{', b'}'),
+            _ => false,
+        };
+        if unbalanced_close {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    &raw[..end]
+}
+
+/// Returns true when `slice` contains strictly more `close` bytes than `open` bytes.
+fn has_excess_closing_byte(slice: &str, open: u8, close: u8) -> bool {
+    let mut open_count: usize = 0;
+    let mut close_count: usize = 0;
+    for &byte in slice.as_bytes() {
+        if byte == open {
+            open_count += 1;
+        } else if byte == close {
+            close_count += 1;
+        }
+    }
+    close_count > open_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_total_spans(spans: &[InlineSpan]) -> usize {
+        spans
+            .iter()
+            .map(|span| match span {
+                InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+                    1 + count_total_spans(children)
+                }
+                InlineSpan::Code(_)
+                | InlineSpan::ExternalLink(_)
+                | InlineSpan::Link(_)
+                | InlineSpan::Text(_) => 1,
+            })
+            .sum()
+    }
 
     fn reference_plain_text_from_spans(spans: &[InlineSpan]) -> String {
         let mut output = String::new();
         for span in spans {
             match span {
-                InlineSpan::Bold(text)
-                | InlineSpan::Code(text)
-                | InlineSpan::Italic(text)
-                | InlineSpan::Text(text) => output.push_str(text),
+                InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+                    output.push_str(&reference_plain_text_from_spans(children));
+                }
+                InlineSpan::Code(text) | InlineSpan::Text(text) => output.push_str(text),
+                InlineSpan::ExternalLink(link) => {
+                    if let Some(label) = &link.label {
+                        output.push_str(label);
+                    } else {
+                        output.push_str(&link.target);
+                    }
+                }
                 InlineSpan::Link(link) => {
                     if let Some(label) = &link.label {
                         output.push_str(label);
@@ -384,8 +808,12 @@ mod tests {
     fn reference_links_from_spans(spans: &[InlineSpan]) -> Vec<InlineLink> {
         let mut links = Vec::new();
         for span in spans {
-            if let InlineSpan::Link(link) = span {
-                links.push(link.clone());
+            match span {
+                InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+                    links.extend(reference_links_from_spans(children));
+                }
+                InlineSpan::Link(link) => links.push(link.clone()),
+                InlineSpan::Code(_) | InlineSpan::ExternalLink(_) | InlineSpan::Text(_) => {}
             }
         }
         links
@@ -400,9 +828,9 @@ mod tests {
             spans,
             vec![
                 InlineSpan::Text("See ".into()),
-                InlineSpan::Bold("bold".into()),
+                InlineSpan::Bold(vec![InlineSpan::Text("bold".into())]),
                 InlineSpan::Text(", ".into()),
-                InlineSpan::Italic("italic".into()),
+                InlineSpan::Italic(vec![InlineSpan::Text("italic".into())]),
                 InlineSpan::Text(", ".into()),
                 InlineSpan::Code("code".into()),
                 InlineSpan::Text(", ".into()),
@@ -442,6 +870,139 @@ mod tests {
     }
 
     #[test]
+    fn parse_inline_supports_nested_internal_and_external_links_inside_bold_and_italic() {
+        let input = "**See [[4wElC0mE1a|Home]] and [Docs](https://example.com/spec)**, *also [[5cOrEdEs1g:b1]] and https://rust-lang.org*, and `[[6tSkMv01aB]] https://ignored.example`.";
+        let spans = parse_inline(input);
+
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Bold(vec![
+                    InlineSpan::Text("See ".into()),
+                    InlineSpan::Link(InlineLink {
+                        label: Some("Home".into()),
+                        target_block_path: None,
+                        target_entity_id: "4wElC0mE1a".into(),
+                    }),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::ExternalLink(ExternalLink {
+                        kind: ExternalLinkKind::Url,
+                        label: Some("Docs".into()),
+                        target: "https://example.com/spec".into(),
+                    }),
+                ]),
+                InlineSpan::Text(", ".into()),
+                InlineSpan::Italic(vec![
+                    InlineSpan::Text("also ".into()),
+                    InlineSpan::Link(InlineLink {
+                        label: None,
+                        target_block_path: Some("b1".into()),
+                        target_entity_id: "5cOrEdEs1g".into(),
+                    }),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::ExternalLink(ExternalLink {
+                        kind: ExternalLinkKind::Url,
+                        label: None,
+                        target: "https://rust-lang.org".into(),
+                    }),
+                ]),
+                InlineSpan::Text(", and ".into()),
+                InlineSpan::Code("[[6tSkMv01aB]] https://ignored.example".into()),
+                InlineSpan::Text(".".into()),
+            ]
+        );
+
+        let (plain_text, links) = extract_plain_text_and_links(input);
+        assert_eq!(
+            plain_text,
+            "See Home and Docs, also 5cOrEdEs1g and https://rust-lang.org, and [[6tSkMv01aB]] https://ignored.example."
+        );
+        assert_eq!(
+            links,
+            vec![
+                InlineLink {
+                    label: Some("Home".into()),
+                    target_block_path: None,
+                    target_entity_id: "4wElC0mE1a".into(),
+                },
+                InlineLink {
+                    label: None,
+                    target_block_path: Some("b1".into()),
+                    target_entity_id: "5cOrEdEs1g".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_inline_handles_external_urls_local_paths_punctuation_and_rejects_unsafe_schemes() {
+        let input = "Visit [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)), (https://example.com/a?x=1). Open [Folder](/home/stefan/My Docs), [Home](~/Notes), [Win](C:/Users/Stefan/Docs), and file:///home/stefan/My%20Docs.";
+        let spans = parse_inline(input);
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Text("Visit ".into()),
+                InlineSpan::ExternalLink(ExternalLink {
+                    kind: ExternalLinkKind::Url,
+                    label: Some("Wiki".into()),
+                    target: "https://en.wikipedia.org/wiki/Rust_(programming_language)".into(),
+                }),
+                InlineSpan::Text(", (".into()),
+                InlineSpan::ExternalLink(ExternalLink {
+                    kind: ExternalLinkKind::Url,
+                    label: None,
+                    target: "https://example.com/a?x=1".into(),
+                }),
+                InlineSpan::Text("). Open ".into()),
+                InlineSpan::ExternalLink(ExternalLink {
+                    kind: ExternalLinkKind::LocalPath,
+                    label: Some("Folder".into()),
+                    target: "/home/stefan/My Docs".into(),
+                }),
+                InlineSpan::Text(", ".into()),
+                InlineSpan::ExternalLink(ExternalLink {
+                    kind: ExternalLinkKind::LocalPath,
+                    label: Some("Home".into()),
+                    target: "~/Notes".into(),
+                }),
+                InlineSpan::Text(", ".into()),
+                InlineSpan::ExternalLink(ExternalLink {
+                    kind: ExternalLinkKind::LocalPath,
+                    label: Some("Win".into()),
+                    target: "C:/Users/Stefan/Docs".into(),
+                }),
+                InlineSpan::Text(", and ".into()),
+                InlineSpan::ExternalLink(ExternalLink {
+                    kind: ExternalLinkKind::LocalPath,
+                    label: None,
+                    target: "file:///home/stefan/My%20Docs".into(),
+                }),
+                InlineSpan::Text(".".into()),
+            ]
+        );
+
+        let unsafe_cases = [
+            "[xss](javascript:alert(1))",
+            "[data](data:text/html,hi)",
+            "[auth](https://user:pass@example.com)",
+            "[trav](/home/../etc/passwd)",
+            "[unc](//server/share)",
+            "[remote](file://evil.example/share)",
+            "[rel](notes/local.md)",
+            "Plain /usr/local/bin path is not autolinked",
+            "Prefix foohttps://example.com is not autolinked",
+        ];
+        for unsafe_input in unsafe_cases {
+            let parsed = parse_inline(unsafe_input);
+            assert_eq!(
+                parsed,
+                vec![InlineSpan::Text(unsafe_input.into())],
+                "unsafe or non-link input must stay literal text: `{unsafe_input}`"
+            );
+        }
+    }
+
+    #[test]
     fn parse_inline_rejects_legacy_hash_links_and_non_base62_entity_ids() {
         let cases = [
             "unclosed **bold and *italic and `code",
@@ -470,20 +1031,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_inline_enforces_span_bound_and_linear_time_on_adversarial_delimiters() {
+    fn parse_inline_enforces_total_span_bound_and_linear_time_on_adversarial_delimiters() {
         let many_links = "[[4wElC0mE1a]] ".repeat(MAX_INLINE_SPANS + 20);
         let spans = parse_inline(&many_links);
         assert!(
-            spans.len() <= MAX_INLINE_SPANS,
-            "span count {} exceeded MAX_INLINE_SPANS",
-            spans.len()
+            count_total_spans(&spans) <= MAX_INLINE_SPANS,
+            "total span count {} exceeded MAX_INLINE_SPANS",
+            count_total_spans(&spans)
+        );
+
+        let many_bold_links = "**[[4wElC0mE1a]]** ".repeat(MAX_INLINE_SPANS + 20);
+        let bold_spans = parse_inline(&many_bold_links);
+        assert!(
+            count_total_spans(&bold_spans) <= MAX_INLINE_SPANS,
+            "nested total span count {} exceeded MAX_INLINE_SPANS",
+            count_total_spans(&bold_spans)
         );
 
         let adversarial = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             "*".repeat(20_000),
             "`".repeat(20_000),
-            "[[".repeat(20_000)
+            "[[".repeat(20_000),
+            "[a]((".repeat(5_000),
         );
         let adversarial_spans = parse_inline(&adversarial);
         assert_eq!(adversarial_spans, vec![InlineSpan::Text(adversarial)]);
@@ -504,7 +1074,9 @@ mod tests {
             "Plain UTF-8 without syntax: äöü ß 日本語 🚀 café.",
             "See **bold**, *italic*, `code`, [[4wElC0mE1a]], [[5cOrEdEs1g:b1pR0p|Übersicht 🚀]].",
             "UTF-8 adjacent to delimiters: ä**ö**ü*ß*`漢`[[4wElC0mE1a|日本語]]🚀",
-            "Code suppresses links: `[[4wElC0mE1a]]` and **[[4wElC0mE1a]]** vs [[5cOrEdEs1g]].",
+            "Code suppresses links: `[[4wElC0mE1a]]` while **[[4wElC0mE1a]]** and *[[5cOrEdEs1g|Ref]]* extract.",
+            "External links: **[Spec](https://example.com)** and *file:///tmp/demo* and [Dir](/tmp/a).",
+            "🚀https://example.com/utf8-adjacent",
             "Unclosed **bold and *italic and `code and [single] bracket",
             "Empty delimiters **** and *** and ** and `` and [[]]",
             "Nested [[outer [[4wElC0mE1a]]]] and trailing [[5cOrEdEs1g:b1|Label]]",
@@ -543,7 +1115,7 @@ mod tests {
                     target_entity_id: "4wElC0mE1a".into(),
                 }),
                 InlineSpan::Text(" ".into()),
-                InlineSpan::Italic("urgent".into()),
+                InlineSpan::Italic(vec![InlineSpan::Text("urgent".into())]),
             ]
         );
 
@@ -568,8 +1140,27 @@ mod tests {
             parse_inline("***italic*"),
             vec![
                 InlineSpan::Text("**".into()),
-                InlineSpan::Italic("italic".into()),
+                InlineSpan::Italic(vec![InlineSpan::Text("italic".into())]),
             ]
+        );
+    }
+
+    #[test]
+    fn bare_url_adjacent_to_multibyte_utf8_scalar_parses_cleanly() {
+        assert_eq!(
+            parse_inline("🚀https://example.com/utf8-adjacent"),
+            vec![
+                InlineSpan::Text("🚀".into()),
+                InlineSpan::ExternalLink(ExternalLink {
+                    kind: ExternalLinkKind::Url,
+                    label: None,
+                    target: "https://example.com/utf8-adjacent".into(),
+                }),
+            ]
+        );
+        assert_eq!(
+            parse_inline("ühttps://example.com/no-boundary"),
+            vec![InlineSpan::Text("ühttps://example.com/no-boundary".into())]
         );
     }
 }

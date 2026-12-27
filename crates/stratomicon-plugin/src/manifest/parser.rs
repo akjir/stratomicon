@@ -11,13 +11,14 @@ use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNod
 use crate::error::PluginError;
 use crate::manifest::blocks;
 use crate::manifest::types::{
-    BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
-    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
-    ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
+    BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
+    PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec,
+    VaultSeedSpec, ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
     MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES,
     MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
-    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
-    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
+    PLUGIN_SPEC_VERSION,
 };
 use crate::manifest::validate;
 use crate::sync_contract::SyncRuleSpec;
@@ -46,6 +47,7 @@ struct ManifestBuilder {
     entity_id: String,
     file_handlers: Vec<FileHandlerSpec>,
     id: Option<String>,
+    link_handlers: Vec<LinkHandlerSpec>,
     name: Option<String>,
     origin: Option<PluginOrigin>,
     parsed_version: Option<SemVer>,
@@ -76,6 +78,7 @@ impl ManifestBuilder {
             entity_id,
             file_handlers: Vec::new(),
             id: None,
+            link_handlers: Vec::new(),
             name: None,
             origin: None,
             parsed_version: None,
@@ -228,6 +231,11 @@ impl ManifestBuilder {
                     blocks::parse_file_handler_block(block)
                 })
             }
+            "link_handler" => {
+                push_bounded_block(&mut self.link_handlers, MAX_MANIFEST_LINK_HANDLERS, || {
+                    blocks::parse_link_handler_block(block)
+                })
+            }
             "entity_handler" => push_bounded_block(
                 &mut self.entity_handlers,
                 MAX_MANIFEST_ENTITY_HANDLERS,
@@ -291,6 +299,7 @@ impl ManifestBuilder {
             entity_id: self.entity_id,
             file_handlers: self.file_handlers,
             id,
+            link_handlers: self.link_handlers,
             name,
             origin,
             permissions: self.permissions,
@@ -1156,5 +1165,67 @@ plugin 6gAlTeSt06 2026-12-27T00:00:00Z {
             parse_plugin_manifest(missing_slot),
             Err(PluginError::ManifestInvalidValue { .. })
         ));
+    }
+
+    #[test]
+    fn parser_validates_link_handler_blocks_targets_and_window_slot() {
+        let valid = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 6lNkTeSt01 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id web-preview
+    name "Web preview"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-27T00:00:00Z {
+        entry "ui/preview.js"
+    }
+
+    ui_slot slot-viewer 2026-12-27T00:00:00Z {
+        id viewer
+        region window
+        title "Web preview"
+        window_mode multi
+        placement none
+    }
+
+    link_handler lh-main 2026-12-27T00:00:00Z {
+        targets url local_path
+        window_slot viewer
+        priority 150
+    }
+}
+"#,
+        )
+        .expect("valid link_handler manifest must parse");
+        assert_eq!(valid.link_handlers.len(), 1);
+        assert_eq!(
+            valid.link_handlers[0].targets,
+            vec![
+                crate::manifest::types::LinkTargetKind::Url,
+                crate::manifest::types::LinkTargetKind::LocalPath,
+            ]
+        );
+        assert_eq!(valid.link_handlers[0].window_slot, "viewer");
+        assert_eq!(valid.link_handlers[0].priority, 150);
+
+        // Missing window_slot, unknown target, duplicate target, or non-window slot must fail.
+        for bad_block in [
+            "targets url",
+            "window_slot viewer",
+            "targets ftp\n        window_slot viewer",
+            "targets url url\n        window_slot viewer",
+            "targets url\n        window_slot missing",
+        ] {
+            let source = format!(
+                "NOM 1.0.0\n\nplugin 6lNkTeSt02 2026-12-27T00:00:00Z {{\n    plugin_spec 0.4.0\n    id web-bad\n    name \"Web bad\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-27T00:00:00Z {{\n        entry \"ui/preview.js\"\n    }}\n    ui_slot slot-viewer 2026-12-27T00:00:00Z {{\n        id viewer\n        region window\n        title \"Viewer\"\n    }}\n    link_handler lh-bad 2026-12-27T00:00:00Z {{\n        {bad_block}\n    }}\n}}\n"
+            );
+            assert!(
+                parse_plugin_manifest(&source).is_err(),
+                "invalid link_handler must fail: {bad_block}"
+            );
+        }
     }
 }

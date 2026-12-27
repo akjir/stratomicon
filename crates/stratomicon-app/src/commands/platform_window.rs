@@ -86,6 +86,25 @@ pub(crate) fn get_platform_capabilities() -> PlatformCapabilitiesDto {
     capabilities
 }
 
+/// Handles the `open_external_url` IPC command opening a validated `http://`/`https://` URL in the OS browser.
+#[tauri::command]
+pub(crate) async fn open_external_url(
+    url: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), IpcError> {
+    let core = state.inner().core().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = platform_os::open_url_externally(&app_handle, &url);
+        record_external_open_log(&core, "transport.open_external_url", &outcome);
+        outcome
+    })
+    .await
+    .map_err(|_| IpcError::ExternalOpenFailed)??;
+    commands::log_debug("transport", "Handled open_external_url IPC request.");
+    Ok(())
+}
+
 /// Handles the `open_file_externally` IPC command for validated files inside the active vault.
 #[tauri::command]
 pub(crate) async fn open_file_externally(
@@ -103,6 +122,28 @@ pub(crate) async fn open_file_externally(
     .await
     .map_err(|_| IpcError::ExternalOpenFailed)??;
     commands::log_debug("transport", "Handled open_file_externally IPC request.");
+    Ok(())
+}
+
+/// Handles the `open_local_path_in_file_manager` IPC command revealing a validated local path in the OS file manager.
+#[tauri::command]
+pub(crate) async fn open_local_path_in_file_manager(
+    path: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), IpcError> {
+    let core = state.inner().core().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = platform_os::open_local_path_in_file_manager(&app_handle, &path);
+        record_external_open_log(&core, "transport.open_local_path_in_file_manager", &outcome);
+        outcome
+    })
+    .await
+    .map_err(|_| IpcError::ExternalOpenFailed)??;
+    commands::log_debug(
+        "transport",
+        "Handled open_local_path_in_file_manager IPC request.",
+    );
     Ok(())
 }
 

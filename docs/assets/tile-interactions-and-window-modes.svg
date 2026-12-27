@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
   <title id="title">Tile Interactions: 6-Zone Drag-and-Drop, Window Cardinality, and Entity-Blind Routing</title>
-  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity plus authoritative shell.openVaultFile routing through nom_entity_host and file_handler.window_slot without hardcoding app-docs.</desc>
+  <desc id="desc">Visual explanation of Stratomicon's six-zone tile drag-and-drop and 16px outer root perimeter docking, side-by-side comparison of plugin window_mode multi versus window_mode single behavior, and entity-blind shell.openEntity, shell.openVaultFile, and shell.openExternalLink routing through nom_entity_host, file_handler.window_slot, and link_handler.window_slot without hardcoding app-docs.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -173,9 +173,9 @@
   <!-- Step B -->
   <rect x="812" y="512" width="160" height="106" rx="6" class="card-route" />
   <text x="824" y="534" class="title-sm">Shell Resolver</text>
-  <text x="824" y="552" class="mono-green">file_routing.js</text>
+  <text x="824" y="552" class="mono-green">file / link_routing.js</text>
   <text x="824" y="574" class="label-muted">Matches capability or</text>
-  <text x="824" y="590" class="label-muted">file_handler + slot:</text>
+  <text x="824" y="590" class="label-muted">file/link_handler + slot:</text>
   <text x="824" y="606" class="mono-green">host / window_slot</text>
 
   <line x1="972" y1="565" x2="998" y2="565" class="pipe-blue" marker-end="url(#arrow-blue)" />

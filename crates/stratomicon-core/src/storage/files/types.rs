@@ -68,6 +68,36 @@ pub struct FileHandlerPreferenceEntry {
     pub is_binary: bool,
 }
 
+/// Active plugin option selectable as the handler for an external link target kind.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkHandlerPluginOption {
+    /// Canonical handler token persisted in `config.nom` (`plugin:<plugin_id>`).
+    pub handler_id: String,
+    /// Provenance of the owning plugin (`core` or `external`).
+    pub origin: PluginOrigin,
+    /// Stable lowercase identifier of the owning plugin.
+    pub plugin_id: String,
+    /// Human-readable display name from `plugin.nom`.
+    pub plugin_name: String,
+    /// Target `region window` slot declared by this plugin's winning `link_handler`.
+    pub window_slot: String,
+}
+
+/// Resolved local link-handling configuration and active plugin options for one external link target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkHandlerPreferenceEntry {
+    /// Active plugins declaring a link handler for this target in deterministic precedence order.
+    pub available_plugins: Vec<LinkHandlerPluginOption>,
+    /// Explicit user override stored in `config.nom` (`"external"`, `"none"`, or `"plugin:<id>"`), when set.
+    pub configured_handler: Option<String>,
+    /// Highest-precedence active plugin ID selected automatically when no override is configured.
+    pub default_plugin_id: Option<String>,
+    /// Effective active handler applied when opening links (`"external"`, `"none"`, or `"plugin:<id>"`).
+    pub effective_handler: String,
+    /// Canonical external link target identifier (`"url"` or `"local_path"`).
+    pub target: String,
+}
+
 /// Outcome returned after moving or renaming any `.nom` or non-`.nom` file inside the open vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MovedVaultFile {

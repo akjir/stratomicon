@@ -560,6 +560,8 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         onMutateFile: (updatedFile) => currentNomContext?.onMutateFile?.(updatedFile),
         onNavigateEntity: (entityId, blockPath) =>
             currentNomContext?.onNavigateEntity?.(entityId, blockPath),
+        onOpenExternalLink: (kind, target, openOptions) =>
+            currentNomContext?.onOpenExternalLink?.(kind, target, openOptions),
         onRegisterCardChrome: (chrome) => currentNomContext?.onRegisterCardChrome?.(chrome),
         onRegisterCommitMode: (mode) => currentNomContext?.onRegisterCommitMode?.(mode),
         onStartEdit: (focusHint) =>
