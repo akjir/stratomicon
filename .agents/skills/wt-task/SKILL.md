@@ -11,7 +11,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 - Never commit on `main` or any non-`wt/` branch.
 - Never run `git push` on `wt/<slug>` and never set an upstream tracking branch.
 - Never apply architectural minor version bumps (`0.X.0` -> `0.(X+1).0`) or update `docs/codebase-map.md` Section 1.2 version numbers during `/wt-task`; version bumps happen strictly when landing into `main` via `/wt-merge` (or `/commit`).
-- Run all builds and tests inside the worktree with `CARGO_TARGET_DIR="<cargo_target_dir>"` (`../stratomicon-wt/.target`), an OS `timeout`, and `NotificationTimeoutSeconds` (`P-ANTI-HANG`).
+- Run builds and tests inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds` (`P-ANTI-HANG`). Use `CARGO_TARGET_DIR="<cargo_target_dir>"` (`../stratomicon-wt/.target`) for sequential single-worktree runs, or `unset CARGO_TARGET_DIR` (isolated gitignored `build/cargo` from `.cargo/config.toml`) whenever concurrent Rust worktrees are active and modifying workspace crates (`crates/*`).
 
 ## 1. Create Branch and Worktree (from Clean `main` HEAD)
 - **Question / clarification guard:** If the prompt only asks a question or describes no actionable repository change, answer or clarify first without creating a branch or worktree.
@@ -33,7 +33,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
    cd "<worktree>" && CARGO_TARGET_DIR="<cargo_target_dir>" timeout 300 scripts/verify.sh --changed --since main
    ```
    Add targeted unit/integration test commands if needed. Fix all failures until green.
-   - **Shared target-cache fingerprint guard:** Because sibling worktrees share `CARGO_TARGET_DIR` (`../stratomicon-wt/.target`), Cargo may reuse a binary baked with another worktree's `env!("CARGO_MANIFEST_DIR")`. If `cargo test` prints `Finished` without recompiling edited files or fails with `NotFound` referencing another worktree path, run `touch` on the tested crate's `src/lib.rs` and/or `tests/integration.rs` to force clean recompilation against `<worktree>` without dirtying `git status`.
+   - **Shared target-cache collision and fingerprint guard:** Because sibling worktrees share identical crate names, versions, and features, `CARGO_TARGET_DIR="../stratomicon-wt/.target"` can both (a) reuse a binary baked with another worktree's `env!("CARGO_MANIFEST_DIR")` (`NotFound` referencing another worktree or `Finished` without recompiling) and (b) suffer concurrent workspace `.rmeta`/`.rlib` clobbering (`error[E0432]: unresolved import` for symbols just added in an upstream crate such as `stratomicon-library`) when another active worktree compiles simultaneously. For a one-shot stale timestamp, `touch` the edited/tested crate's `src/lib.rs` (and `tests/integration.rs`); if other Rust worktrees are active concurrently or `touch` fails/recurs, drop the shared cache via `unset CARGO_TARGET_DIR` so Cargo builds into the worktree-local gitignored `build/cargo` directory without dirtying `git status`.
    - **Bundled Core plugin manifest/ruleset/seed/view changes:** `scripts/verify.sh --changed` automatically includes `stratomicon-plugin`, `stratomicon-core`, and `stratomicon-server` whenever `plugins/core/*/plugin.nom`, `rulesets/*`, `assets/starter/*`, or `views/*` change; if invoking `--plugin <id>` manually without `--changed`, also pass `--crate plugin --crate core --crate server` so MCP schema/seed byte-budget and conformance regressions fail inside the worktree before `/wt-merge`.
 
 ## 4. Auto-Commit 1 (Implementation)
