@@ -91,8 +91,8 @@ impl ConfigStore {
 
     /// Attaches the active vault's optional `tier vault_local` `config.nom` overlay fault-tolerantly.
     ///
-    /// Returns a static diagnostic reason string only when an existing file on disk was corrupt or
-    /// unreadable and ignored in favor of defaults.
+    /// Clears a corrupt or oversized regular `vault_local` file from disk (sparse empty state) and
+    /// returns a static diagnostic reason string when recovery occurred or reading failed.
     pub(crate) fn attach_vault_local(
         &mut self,
         vault_id: &str,
@@ -108,13 +108,19 @@ impl ConfigStore {
             }
             Some(disk_path) => match read_config_bytes(disk_path) {
                 Ok(bytes) => {
-                    match StoredConfigFile::parse_strict_bytes_for_vault_local(&bytes, vault_id) {
-                        Ok(parsed) => {
-                            self.vault_local_stored = Some(parsed);
-                            None
-                        }
-                        Err(_) => Some("invalid_vault_local_config"),
+                    if let Ok(parsed) =
+                        StoredConfigFile::parse_strict_bytes_for_vault_local(&bytes, vault_id)
+                    {
+                        self.vault_local_stored = Some(parsed);
+                        None
+                    } else {
+                        let _ = delete_regular_config_file(disk_path);
+                        Some("invalid_vault_local_config")
                     }
+                }
+                Err(CoreError::ConfigFileTooLarge { .. }) => {
+                    let _ = delete_regular_config_file(disk_path);
+                    Some("invalid_vault_local_config")
                 }
                 Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => None,
                 Err(_) => Some("vault_local_read_failed"),
@@ -2213,5 +2219,97 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_directory);
+    }
+
+    #[test]
+    fn attach_vault_local_removes_corrupt_or_oversized_regular_file_and_preserves_symlinks() {
+        let root = unique_temp_dir("corrupt-vault-local-reset");
+        let vault_id = "2vAuLtId01";
+        let vault_dir = root.join("vaults").join(vault_id);
+        fs::create_dir_all(&vault_dir).expect("create vault_local dir");
+        let local_path = vault_dir.join(CONFIG_FILE_NAME);
+
+        // Case 1: corrupt regular vault_local file (invalid scope) is removed and fresh writes work.
+        let legacy_corrupt = format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    legacy-plugin_config 3xN9rT 2026-12-06T12:00:00Z {{\n",
+                "        flag true\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id
+        );
+        fs::write(&local_path, legacy_corrupt).expect("write corrupt vault_local");
+
+        let mut store = ConfigStore::new();
+        assert_eq!(
+            store.attach_vault_local(vault_id, Some(local_path.clone())),
+            Some("invalid_vault_local_config")
+        );
+        assert!(
+            !local_path.exists(),
+            "corrupt vault_local config.nom must be cleared from disk"
+        );
+        let _ = store
+            .set_vault_local_option(
+                &ConfigScope::module("app").expect("app scope"),
+                "restore_workspace_state",
+                ConfigValue::Bool(false),
+            )
+            .expect("writing fresh vault_local option after reset must succeed");
+        assert!(local_path.is_file());
+        let mut reloaded = ConfigStore::new();
+        assert!(
+            reloaded
+                .attach_vault_local(vault_id, Some(local_path.clone()))
+                .is_none(),
+            "freshly saved vault_local config.nom must load cleanly"
+        );
+
+        // Case 2: oversized (> MAX_CONFIG_FILE_BYTES) regular vault_local file is removed.
+        fs::write(&local_path, vec![b'a'; MAX_CONFIG_FILE_BYTES + 1])
+            .expect("write oversized vault_local");
+        let mut oversized_store = ConfigStore::new();
+        assert_eq!(
+            oversized_store.attach_vault_local(vault_id, Some(local_path.clone())),
+            Some("invalid_vault_local_config")
+        );
+        assert!(
+            !local_path.exists(),
+            "oversized vault_local config.nom must be cleared from disk"
+        );
+
+        // Case 3: symlinked vault_local file must never be removed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside_target = root.join("outside.nom");
+            fs::write(&outside_target, "corrupt outside").expect("write outside target");
+            symlink(&outside_target, &local_path).expect("create symlinked vault_local");
+            let mut symlink_store = ConfigStore::new();
+            assert_eq!(
+                symlink_store.attach_vault_local(vault_id, Some(local_path.clone())),
+                Some("vault_local_read_failed")
+            );
+            assert!(
+                fs::symlink_metadata(&local_path)
+                    .expect("symlink metadata")
+                    .file_type()
+                    .is_symlink(),
+                "symlinked vault_local file must remain untouched"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_target).expect("read outside target"),
+                "corrupt outside"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

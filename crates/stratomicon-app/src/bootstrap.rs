@@ -6,18 +6,22 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
+use std::fs::{self, Metadata};
+use std::io::{Error as IoError, ErrorKind};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use stratomicon_core::{
-    CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, CONFIG_FILE_NAME,
+    CoreError, CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, CONFIG_FILE_NAME,
     EXCLUDE_REQUIRED_CORE_PLUGINS,
 };
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{LogLevel, LogSubsystem};
 use stratomicon_library::{is_forbidden_control_or_bidi, is_truthy_env_flag};
-use stratomicon_protocol::CoreEventDto;
+use stratomicon_protocol::{CoreBridgeError, CoreEventDto};
 use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "android"))]
@@ -61,6 +65,10 @@ const RELEASE_STORAGE_DIRECTORY_NAME: &str = "stratomicon";
 
 /// Synthetic resync reason emitted when the bounded Tauri IPC event bridge drops events on bursts.
 const STREAM_LAGGED_RESYNC_REASON: &str = "stream_lagged";
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Origin of the on-disk directory used to load and verify bundled Core plugins.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -255,9 +263,7 @@ pub(crate) fn build_runtime_context() -> tauri::Context {
 pub(crate) fn initialize_config(app_handle: &AppHandle) {
     let config_path = resolve_config_path(app_handle);
     let state = app_handle.state::<AppState>();
-    if let Err(error) = state.core().configure_config_path(&config_path) {
-        let sanitized_error = sanitize_stderr_text(&error.to_string());
-        eprintln!("[warn][core] Failed to initialize config.nom: {sanitized_error}");
+    if !initialize_config_at_path(state.inner(), &config_path) {
         return;
     }
 
@@ -498,6 +504,81 @@ fn enqueue_bridge_event(sender: &EventBridgeSender, envelope: &CoreEventEnvelope
     sender.enqueue(envelope);
 }
 
+/// Attaches `config_path` to `state`, replacing a corrupt regular `config.nom` with a fresh
+/// empty canonical file on disk so global settings and vault registry persistence stay active.
+fn initialize_config_at_path(state: &AppState, config_path: &Path) -> bool {
+    match state.core().configure_config_path(config_path) {
+        Ok(_) => true,
+        Err(error) if is_corrupt_config_content_error(&error) => {
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            if let Err(remove_error) = remove_corrupt_regular_config_file(config_path) {
+                let sanitized_remove = sanitize_stderr_text(&remove_error.to_string());
+                eprintln!(
+                    "[warn][core] Failed to replace corrupt config.nom ({sanitized_error}): {sanitized_remove}"
+                );
+                return false;
+            }
+            match state.core().configure_config_path(config_path) {
+                Ok(_) => {
+                    eprintln!(
+                        "[warn][core] Replaced corrupt config.nom with an empty file: {sanitized_error}"
+                    );
+                    true
+                }
+                Err(retry_error) => {
+                    let sanitized_retry = sanitize_stderr_text(&retry_error.to_string());
+                    eprintln!(
+                        "[warn][core] Failed to initialize fresh config.nom after reset: {sanitized_retry}"
+                    );
+                    false
+                }
+            }
+        }
+        Err(error) => {
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!("[warn][core] Failed to initialize config.nom: {sanitized_error}");
+            false
+        }
+    }
+}
+
+/// Returns true when `configure_config_path` failed because the file contents were corrupt or
+/// incompatible (never for path/symlink security errors, I/O failures, or lock poisoning).
+const fn is_corrupt_config_content_error(error: &CoreBridgeError) -> bool {
+    matches!(
+        error,
+        CoreBridgeError::Core(
+            CoreError::ConfigControlCharacter { .. }
+                | CoreError::ConfigFileTooLarge { .. }
+                | CoreError::ConfigInvalidEscape { .. }
+                | CoreError::ConfigInvalidKey
+                | CoreError::ConfigInvalidScope
+                | CoreError::ConfigInvalidValue { .. }
+                | CoreError::ConfigMaxOptionsExceeded { .. }
+                | CoreError::ConfigMaxScopesExceeded { .. }
+                | CoreError::ConfigScopeForbidden
+                | CoreError::ConfigUnexpectedToken { .. }
+                | CoreError::ConfigUnterminatedString { .. }
+                | CoreError::ConfigValueTooLarge { .. }
+                | CoreError::NomBase(_)
+                | CoreError::VaultLimitExceeded { .. }
+        )
+    )
+}
+
+/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
+fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 /// Loads Core plugins from `source`, force-rematerializing once when a cached bundle was corrupted
 /// or is missing any allowlisted Core plugin directory or `plugin.nom` manifest.
 fn load_verified_core_plugins(
@@ -536,6 +617,22 @@ fn load_verified_core_plugins(
         whitelist,
         excluded_plugins,
     )?)
+}
+
+/// Removes a verified non-symlink regular `config.nom` file so a fresh empty file can be written.
+fn remove_corrupt_regular_config_file(path: &Path) -> Result<(), IoError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            "Refusing to remove non-regular or symlinked config.nom.",
+        ));
+    }
+    fs::remove_file(path)
 }
 
 /// Resolves the platform local application storage root with a temp-directory fallback.
@@ -1363,5 +1460,187 @@ mod tests {
             "release desktop build must apply isolated storage directories"
         );
         assert_eq!(release_config.app.windows[0].title, "Stratomicon");
+    }
+
+    #[test]
+    fn initialize_config_at_path_replaces_corrupt_or_legacy_config_and_persists_subsequent_writes()
+    {
+        let root = unique_temp_dir("corrupt-config-reset");
+        let vault_dir = root.join("vault");
+        std::fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+
+        let oversized = vec![b'x'; stratomicon_core::MAX_CONFIG_FILE_BYTES + 1];
+        let legacy_underscore_scope = concat!(
+            "NOM 1.0.0\n\n",
+            "config acYf4gwl1i 2026-12-25T17:26:56Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    vaults Nt6mss 2026-12-06T09:22:52Z {\n",
+            "        active_id GwvfMQ2mdJ\n",
+            "        vault GwvfMQ2mdJ {\n",
+            "            path \"/tmp/old-vault\"\n",
+            "        }\n",
+            "    }\n\n",
+            "    stratomicon-files_config vdtkGT 2026-12-21T23:02:02Z {\n",
+            "        show_hidden false\n",
+            "    }\n",
+            "}\n",
+        );
+        let wrong_tier = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier vault_shared\n",
+            "}\n",
+        );
+        let corrupt_cases: [(&str, &[u8]); 6] = [
+            (
+                "legacy_underscore_scope",
+                legacy_underscore_scope.as_bytes(),
+            ),
+            ("empty_file", b""),
+            ("invalid_syntax", b"NOM 1.0.0\nconfig broken {"),
+            ("invalid_utf8", &[0xff, 0xfe, 0x00]),
+            ("wrong_tier", wrong_tier.as_bytes()),
+            ("oversized", &oversized),
+        ];
+
+        for (label, bytes) in corrupt_cases {
+            let case_dir = root.join(label);
+            std::fs::create_dir_all(&case_dir).expect("create case dir");
+            let config_path = case_dir.join(CONFIG_FILE_NAME);
+            std::fs::write(&config_path, bytes).expect("seed corrupt config.nom");
+
+            let state = AppState::new(RuntimeMode::LocalVault);
+            assert!(
+                initialize_config_at_path(&state, &config_path),
+                "corrupt case `{label}` must be replaced with a fresh empty config.nom"
+            );
+
+            let disk_after_reset =
+                std::fs::read_to_string(&config_path).expect("read reset config.nom from disk");
+            assert!(
+                disk_after_reset.starts_with("NOM 1.0.0\n\nconfig "),
+                "reset config.nom for `{label}` must be canonical NOM 1.0.0"
+            );
+            assert!(
+                disk_after_reset.contains("    config_spec 0.8.0\n    tier device\n"),
+                "reset config.nom for `{label}` must declare tier device"
+            );
+            assert!(
+                !disk_after_reset.contains("stratomicon-files_config"),
+                "reset config.nom for `{label}` must not retain legacy blocks"
+            );
+            let snapshot = state.core().get_config().expect("get reset config");
+            assert_eq!(
+                snapshot.config_path.as_deref(),
+                Some(config_path.to_string_lossy().as_ref()),
+                "config_path must stay attached after reset for `{label}`"
+            );
+
+            // Global settings and vault selection must now persist to disk across reloads.
+            let _ = state
+                .core()
+                .set_config_option(
+                    ConfigScopeDto {
+                        kind: "module".to_owned(),
+                        name: "global".to_owned(),
+                        tier: None,
+                    },
+                    "theme",
+                    &Value::String("light".to_owned()),
+                )
+                .expect("persist global.theme after reset");
+            let vault_str = vault_dir.to_string_lossy().into_owned();
+            let _ = state
+                .core()
+                .open_vault(&vault_str, false)
+                .expect("open vault after reset");
+
+            let reloaded = AppState::new(RuntimeMode::LocalVault);
+            assert!(
+                initialize_config_at_path(&reloaded, &config_path),
+                "reloading persisted config.nom after reset must succeed for `{label}`"
+            );
+            let reloaded_config = reloaded.core().get_config().expect("get reloaded config");
+            assert_eq!(
+                reloaded_config.modules["global"]["theme"],
+                Value::String("light".to_owned()),
+                "global.theme must survive restart after reset for `{label}`"
+            );
+            let registry = reloaded
+                .core()
+                .list_vaults()
+                .expect("list persisted vaults");
+            assert_eq!(
+                registry.vaults.len(),
+                1,
+                "opened vault must survive restart after reset for `{label}`"
+            );
+            assert!(
+                registry.active_vault_id.is_some(),
+                "active vault must survive restart after reset for `{label}`"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn initialize_config_at_path_refuses_to_remove_directory_or_symlink() {
+        let root = unique_temp_dir("corrupt-config-symlink-guard");
+        let blocking_dir = root.join("dir-as-config");
+        std::fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        assert!(
+            !initialize_config_at_path(&state, &blocking_dir),
+            "directory at config_path must fail without deleting directory"
+        );
+        assert!(blocking_dir.is_dir(), "directory must remain untouched");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target_file = root.join("target.nom");
+            std::fs::write(&target_file, "corrupt target content").expect("write target");
+            let live_link = root.join("live-link.nom");
+            symlink(&target_file, &live_link).expect("create live symlink");
+
+            let link_state = AppState::new(RuntimeMode::LocalVault);
+            assert!(
+                !initialize_config_at_path(&link_state, &live_link),
+                "live symlink at config_path must fail without replacing symlink or target"
+            );
+            assert!(
+                std::fs::symlink_metadata(&live_link)
+                    .expect("symlink metadata")
+                    .file_type()
+                    .is_symlink(),
+                "live symlink must remain untouched"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target_file).expect("read untouched target"),
+                "corrupt target content"
+            );
+
+            let dangling_link = root.join("dangling-link.nom");
+            symlink(root.join("missing.nom"), &dangling_link).expect("create dangling symlink");
+            let dangling_state = AppState::new(RuntimeMode::LocalVault);
+            assert!(
+                !initialize_config_at_path(&dangling_state, &dangling_link),
+                "dangling symlink at config_path must fail without deleting symlink"
+            );
+            assert!(
+                std::fs::symlink_metadata(&dangling_link)
+                    .expect("dangling metadata")
+                    .file_type()
+                    .is_symlink(),
+                "dangling symlink must remain untouched"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
