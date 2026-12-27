@@ -29,12 +29,15 @@ import {
     SERIALIZED_STATE_VERSION,
     clampFiniteNumber,
     createDefaultDrawerState,
+    createDrawerOpenState,
     isSafeObjectKey,
     sanitizeLabel,
 } from "./types.js";
 
 export const MAX_LAYOUT_PRESET_NAME_LENGTH = 32;
 export const MAX_LAYOUT_PRESETS = 8;
+export const MAX_TRACKED_DRAWER_TYPES = 128;
+export const MAX_WINDOW_TYPE_ID_LENGTH = 160;
 
 const MAX_ICON_NAME_LENGTH = 64;
 const MAX_PRESET_ID_LENGTH = 64;
@@ -109,7 +112,7 @@ export function buildMinSizeMap(windows, windowTypes) {
 
 /**
  * Serializes the live multi-workspace tiling state into a flat JSON-safe `version: 2` snapshot.
- * @param {{ activeWorkspaceId: number, headerVisibility: "auto" | "pinned", nextWindowSequence: number, presets?: Array<Record<string, any>>, visibleWorkspaceCount: number, windows: Map<string, TileWindowRecord>, workspaces: Map<number, TileWorkspaceRecord> }} state Live store state.
+ * @param {{ activeWorkspaceId: number, headerVisibility: "auto" | "pinned", lastDrawerOpenStateByType?: Map<string, WindowDrawerOpenState>, nextWindowSequence: number, presets?: Array<Record<string, any>>, visibleWorkspaceCount: number, windows: Map<string, TileWindowRecord>, workspaces: Map<number, TileWorkspaceRecord> }} state Live store state.
  * @returns {Record<string, unknown>}
  */
 export function captureSerializedState(state) {
@@ -143,6 +146,7 @@ export function captureSerializedState(state) {
     return {
         activeWorkspaceId: state.activeWorkspaceId,
         headerVisibility: state.headerVisibility,
+        lastDrawerOpenStateByType: serializeLastDrawerOpenStateByType(state.lastDrawerOpenStateByType),
         nextWindowSequence: state.nextWindowSequence,
         presets: serializeLayoutPresets(state.presets),
         version: SERIALIZED_STATE_VERSION,
@@ -230,7 +234,7 @@ export function findLayoutPresetIndex(presets, presetIdOrName) {
  * @param {any} rawSnapshot Candidate serialized snapshot.
  * @param {{ currentHeaderVisibility: "auto" | "pinned", windowTypes: Map<string, TileWindowTypeRegistration>, windows: Map<string, TileWindowRecord> }} context Current store context.
  * @param {{ isWindowEligible?: (item: Record<string, any>, typeSpec: TileWindowTypeRegistration) => boolean, preserveHeaderVisibility?: boolean, preserveLiveWindowMeta?: boolean }} [hydrateOptions] Optional hydration flags.
- * @returns {{ activeWorkspaceId: number, headerVisibility: "auto" | "pinned", nextWindowSequence: number, presets: Array<Record<string, any>>, visibleWorkspaceCount: number, windows: Map<string, TileWindowRecord>, workspaces: Map<number, TileWorkspaceRecord> } | null}
+ * @returns {{ activeWorkspaceId: number, headerVisibility: "auto" | "pinned", lastDrawerOpenStateByType: Map<string, WindowDrawerOpenState>, nextWindowSequence: number, presets: Array<Record<string, any>>, visibleWorkspaceCount: number, windows: Map<string, TileWindowRecord>, workspaces: Map<number, TileWorkspaceRecord> } | null}
  */
 export function hydrateWorkspaceStoreState(rawSnapshot, context, hydrateOptions = {}) {
     if (
@@ -399,6 +403,9 @@ export function hydrateWorkspaceStoreState(rawSnapshot, context, hydrateOptions 
     return {
         activeWorkspaceId,
         headerVisibility,
+        lastDrawerOpenStateByType: hydrateLastDrawerOpenStateByType(
+            rawSnapshot.lastDrawerOpenStateByType
+        ),
         nextWindowSequence,
         presets: hydrateLayoutPresets(rawSnapshot.presets),
         visibleWorkspaceCount,
@@ -862,6 +869,30 @@ function findShallowestLeafWindowId(root) {
     return bestWindowId;
 }
 
+function hydrateLastDrawerOpenStateByType(rawMap) {
+    /** @type {Map<string, WindowDrawerOpenState>} */
+    const restored = new Map();
+    if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+        return restored;
+    }
+    for (const [typeId, rawEntry] of Object.entries(rawMap)) {
+        if (restored.size >= MAX_TRACKED_DRAWER_TYPES) {
+            break;
+        }
+        if (
+            !isSafeObjectKey(typeId) ||
+            typeId.length > MAX_WINDOW_TYPE_ID_LENGTH ||
+            !rawEntry ||
+            typeof rawEntry !== "object" ||
+            Array.isArray(rawEntry)
+        ) {
+            continue;
+        }
+        restored.set(typeId, createDrawerOpenState(rawEntry));
+    }
+    return restored;
+}
+
 function hydrateLayoutPresets(rawPresets) {
     if (!Array.isArray(rawPresets)) {
         return [];
@@ -951,4 +982,24 @@ function sanitizePresetWindows(rawWindows) {
         });
     }
     return { allowedWindowIds, validWindows };
+}
+
+function serializeLastDrawerOpenStateByType(stateByType) {
+    /** @type {Record<string, WindowDrawerOpenState>} */
+    const serialized = {};
+    if (!(stateByType instanceof Map)) {
+        return serialized;
+    }
+    let count = 0;
+    for (const [typeId, drawerOpenState] of stateByType.entries()) {
+        if (count >= MAX_TRACKED_DRAWER_TYPES) {
+            break;
+        }
+        if (!isSafeObjectKey(typeId) || typeId.length > MAX_WINDOW_TYPE_ID_LENGTH) {
+            continue;
+        }
+        serialized[typeId] = createDrawerOpenState(drawerOpenState);
+        count += 1;
+    }
+    return serialized;
 }

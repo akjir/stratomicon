@@ -2382,3 +2382,224 @@ test("shell host caches stageRect from ResizeObserver contentRect and caches isC
         host.dispose();
     }
 });
+
+test("Shell windows inherit latest Shell drawer toggle state per window type across opens, closes, duplicates, and restarts", async () => {
+    const descriptors = [
+        {
+            capabilities: ["nom_entity_host"],
+            description: "Docs mock",
+            id: "mock-docs",
+            name: "Mock Docs",
+            origin: "core",
+            required: true,
+            riskLevel: "medium",
+            status: "active",
+            ui: { entry: "ui/mock-docs.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    default: true,
+                    icon: "folder",
+                    id: "docs",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Docs",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.1.0",
+        },
+        {
+            capabilities: [],
+            description: "Notes mock",
+            id: "mock-notes",
+            name: "Mock Notes",
+            origin: "core",
+            required: false,
+            riskLevel: "medium",
+            status: "active",
+            ui: { entry: "ui/mock-notes.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    default: false,
+                    icon: "folder",
+                    id: "notes",
+                    order: 20,
+                    placement: "top",
+                    region: "window",
+                    title: "Notes",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.1.0",
+        },
+    ];
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(descriptors);
+        },
+    });
+
+    /** @type {Array<Readonly<WindowShellApi>>} */
+    const mountedDocsShells = [];
+    const makeDrawerPlugin = (typeId, title, isDefault, captureShells = null) => ({
+        activate(context) {
+            const disposeWin = context.shell.registerWindowType({
+                default: isDefault,
+                icon: "folder",
+                id: typeId,
+                mount({ container, windowShell }) {
+                    captureShells?.push(windowShell);
+                    container.textContent = title;
+                    const disposeLeft = windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "left-view",
+                        mount(el) {
+                            el.textContent = "Left";
+                        },
+                        order: 10,
+                        title: "Left",
+                    });
+                    const disposeRight = windowShell.registerDrawerView("right", {
+                        default: true,
+                        icon: "outline",
+                        id: "right-view",
+                        mount(el) {
+                            el.textContent = "Right";
+                        },
+                        order: 10,
+                        title: "Right",
+                    });
+                    return () => {
+                        disposeLeft();
+                        disposeRight();
+                    };
+                },
+                order: isDefault ? 10 : 20,
+                placement: "top",
+                title,
+                windowMode: "multi",
+            });
+            return { dispose: disposeWin };
+        },
+    });
+    const docsModule = makeDrawerPlugin("mock-docs:docs", "Docs", true, mountedDocsShells);
+    const notesModule = makeDrawerPlugin("mock-notes:notes", "Notes", false);
+    const importPluginModule = async (url) =>
+        String(url).includes("mock-notes") ? notesModule : docsModule;
+
+    const docOne = createMockDocumentFromIndexHtml();
+    const appOne = mountApp({
+        documentObject: docOne,
+        globalObject: createInteractiveGlobal(1800, 900),
+        importPluginModule,
+        sessionStateDebounceMs: 0,
+        transport,
+    });
+    try {
+        await appOne.ready;
+        await flushMicrotasks();
+
+        const docsRibbon = docOne.querySelector('.tile-ribbon-btn[data-type-id="mock-docs:docs"]');
+        const notesRibbon = docOne.querySelector('.tile-ribbon-btn[data-type-id="mock-notes:notes"]');
+        const docsWin1 = docOne.querySelector('.tile-window[data-type-id="mock-docs:docs"]');
+        assert.equal(docsWin1.querySelector(".tile-drawer-left").hidden, true);
+        assert.equal(docsWin1.querySelector(".tile-drawer-right").hidden, true);
+
+        // Open Left drawer in Docs Window 1 via header toggle -> Docs Window 2 opens with Left open; Notes opens with Left closed.
+        docsWin1.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(docsWin1.querySelector(".tile-drawer-left").hidden, false);
+
+        docsRibbon.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const docsWindows2 = docOne.querySelectorAll('.tile-window[data-type-id="mock-docs:docs"]');
+        assert.equal(docsWindows2.length, 2);
+        const docsWin2 = docsWindows2[1];
+        assert.equal(docsWin2.querySelector(".tile-drawer-left").hidden, false, "Docs Window 2 must inherit open Left drawer");
+        assert.equal(docsWin2.querySelector(".tile-drawer-right").hidden, true);
+
+        notesRibbon.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const notesWin1 = docOne.querySelector('.tile-window[data-type-id="mock-notes:notes"]');
+        assert.equal(notesWin1.querySelector(".tile-drawer-left").hidden, true, "Notes must stay independent of Docs drawer toggle");
+
+        // Close Left drawer in Docs Window 2, open Right drawer in Docs Window 1, then close Docs Window 2!
+        docsWin2.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        docsWin1.querySelector(".tile-window-right-toggle").dispatchEvent({ type: "click" });
+        docsWin2.querySelector(".tile-window-close-btn").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Focus docsWin1 (which still has Left open), yet last click on Left was CLOSE and last click on Right was OPEN.
+        docsWin1.dispatchEvent({ button: 0, type: "pointerdown" });
+        await flushMicrotasks();
+        assert.equal(docsWin1.querySelector(".tile-drawer-left").hidden, false);
+
+        // Programmatic plugin setDrawerOpen on docsWin1 must NOT override latest Shell toggles.
+        mountedDocsShells[0].setDrawerOpen("left", false);
+        mountedDocsShells[0].setDrawerOpen("left", true);
+        await flushMicrotasks();
+
+        // Duplicate (Alt+D) on docsWin1 (which has Left open) must still inherit last Shell clicks (Left closed, Right open).
+        docOne.dispatchEvent({ altKey: true, code: "KeyD", key: "d", preventDefault() {}, type: "keydown" });
+        await flushMicrotasks();
+        const docsWindowsAfter = docOne.querySelectorAll('.tile-window[data-type-id="mock-docs:docs"]');
+        assert.equal(docsWindowsAfter.length, 2, "Alt+D on focused docsWin1 must duplicate a new Docs window");
+        const docsWin3 = docsWindowsAfter[docsWindowsAfter.length - 1];
+        assert.equal(docsWin3.querySelector(".tile-drawer-left").hidden, true, "Duplicate Docs Window 3 must have Left closed from last click");
+        assert.equal(docsWin3.querySelector(".tile-drawer-right").hidden, false, "Duplicate Docs Window 3 must have Right open from last click");
+
+        // Shell keyboard shortcut Alt+[ toggles Left open on focused docsWin3, then window action menu hides Left again.
+        docOne.dispatchEvent({ altKey: true, code: "BracketLeft", key: "[", preventDefault() {}, type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(docsWin3.querySelector(".tile-drawer-left").hidden, false);
+        docsWin3.querySelector(".tile-window-menu-btn").dispatchEvent({ stopPropagation() {}, type: "click" });
+        const hideLeftMenuItem = docOne
+            .querySelectorAll(".tile-action-menu .tile-action-item")
+            .find((button) => button.textContent === "Hide left drawer");
+        assert.ok(hideLeftMenuItem, "window action menu must offer Hide left drawer");
+        hideLeftMenuItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(docsWin3.querySelector(".tile-drawer-left").hidden, true);
+    } finally {
+        appOne.dispose();
+        await flushMicrotasks();
+    }
+
+    // Session 2: remount fresh App Shell -> persisted lastDrawerOpenStateByType applies to newly spawned windows!
+    const docTwo = createMockDocumentFromIndexHtml();
+    const appTwo = mountApp({
+        documentObject: docTwo,
+        globalObject: createInteractiveGlobal(1800, 900),
+        importPluginModule,
+        sessionStateDebounceMs: 0,
+        transport,
+    });
+    try {
+        await appTwo.ready;
+        await flushMicrotasks();
+
+        docTwo.querySelector('.tile-ribbon-btn[data-type-id="mock-docs:docs"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const restoredDocs = docTwo.querySelectorAll('.tile-window[data-type-id="mock-docs:docs"]');
+        const freshlySpawnedDocs = restoredDocs[restoredDocs.length - 1];
+        assert.equal(freshlySpawnedDocs.querySelector(".tile-drawer-left").hidden, true);
+        assert.equal(
+            freshlySpawnedDocs.querySelector(".tile-drawer-right").hidden,
+            false,
+            "persisted lastDrawerOpenStateByType must apply after restart"
+        );
+
+        // Reset workspace state clears persisted per-type drawer state back to closed defaults.
+        docTwo.getElementById("settings-reset-workspace-state-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        docTwo.querySelector('.tile-ribbon-btn[data-type-id="mock-docs:docs"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const postResetDocs = docTwo.querySelectorAll('.tile-window[data-type-id="mock-docs:docs"]');
+        const postResetNewWin = postResetDocs[postResetDocs.length - 1];
+        assert.equal(postResetNewWin.querySelector(".tile-drawer-right").hidden, true);
+    } finally {
+        appTwo.dispose();
+    }
+});

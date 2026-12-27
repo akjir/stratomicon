@@ -330,7 +330,8 @@ export function createTilingStage(options) {
         const shell = createWindowShell({
             callbacks: {
                 onClose: (id) => onWindowAction("close", id),
-                onDrawerStateChange: (id, patch) => store.updateWindowDrawerState(id, patch),
+                onDrawerStateChange: (id, patch, changeOptions) =>
+                    store.updateWindowDrawerState(id, patch, changeOptions),
                 onFocus: (id) => onFocusWindow(id),
                 onOpenActionMenu: openActionMenuForWindow,
                 onStartDrawerResize,

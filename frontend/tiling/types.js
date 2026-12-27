@@ -18,6 +18,9 @@ export const DRAWER_MAX_HEIGHT_PX = 340;
 export const DRAWER_MAX_WIDTH_PX = 360;
 export const DRAWER_MIN_HEIGHT_PX = 100;
 export const DRAWER_MIN_WIDTH_PX = 160;
+export const DRAWER_OPEN_STATE_KEYS = Object.freeze(
+    /** @type {const} */ (["bottomOpen", "leftOpen", "rightOpen"])
+);
 export const DROP_CENTER_MAX_RATIO = 0.76;
 export const DROP_CENTER_MIN_RATIO = 0.24;
 export const DROP_ROOT_PERIMETER_PX = 16;
@@ -123,6 +126,20 @@ export function createDefaultDrawerState(overrides = {}) {
             DRAWER_MAX_WIDTH_PX,
             DEFAULT_RIGHT_DRAWER_WIDTH_PX
         ),
+    };
+}
+
+/**
+ * Creates a normalized per-window-type drawer open/closed state snapshot.
+ * @param {Partial<WindowDrawerOpenState> | null} [overrides] Optional open flags.
+ * @returns {WindowDrawerOpenState}
+ */
+export function createDrawerOpenState(overrides = null) {
+    const safeOverrides = overrides && typeof overrides === "object" ? overrides : {};
+    return {
+        bottomOpen: Boolean(safeOverrides.bottomOpen),
+        leftOpen: Boolean(safeOverrides.leftOpen),
+        rightOpen: Boolean(safeOverrides.rightOpen),
     };
 }
 

@@ -26,6 +26,7 @@ import {
 import { computeStageLayout, findSpatialNeighbor } from "./layout_solver.js";
 import {
     DEFAULT_VISIBLE_WORKSPACES,
+    DRAWER_OPEN_STATE_KEYS,
     MAX_SPLIT_DEPTH,
     MAX_TITLE_LENGTH,
     MAX_TOTAL_WINDOWS,
@@ -35,11 +36,15 @@ import {
     MAX_WORKSPACES,
     areDrawerStatesEqual,
     createDefaultDrawerState,
+    createDrawerOpenState,
+    isSafeObjectKey,
     sanitizeLabel,
 } from "./types.js";
 import {
     MAX_LAYOUT_PRESET_NAME_LENGTH,
     MAX_LAYOUT_PRESETS,
+    MAX_TRACKED_DRAWER_TYPES,
+    MAX_WINDOW_TYPE_ID_LENGTH,
     areBadgesEqual,
     buildLayoutPresetFromWorkspace,
     buildMinSizeMap,
@@ -82,6 +87,8 @@ export function createWorkspaceStore(options = {}) {
 
     /** @type {Map<string, TileWindowRecord>} */
     const windows = new Map();
+    /** @type {Map<string, WindowDrawerOpenState>} */
+    const lastDrawerOpenStateByType = new Map();
     /** @type {Set<(change: { reason: string, workspaceId: number }) => void>} */
     const listeners = new Set();
     /** @type {Array<Record<string, unknown>>} */
@@ -108,6 +115,7 @@ export function createWorkspaceStore(options = {}) {
         captureSerializedState({
             activeWorkspaceId,
             headerVisibility,
+            lastDrawerOpenStateByType,
             nextWindowSequence,
             presets: layoutPresets,
             visibleWorkspaceCount,
@@ -168,6 +176,12 @@ export function createWorkspaceStore(options = {}) {
         if (!hydrateOptions.preservePresets) {
             layoutPresets = hydrated.presets;
         }
+        if (!hydrateOptions.preserveLastDrawerOpenState) {
+            lastDrawerOpenStateByType.clear();
+            for (const [typeId, drawerOpenState] of hydrated.lastDrawerOpenStateByType.entries()) {
+                lastDrawerOpenStateByType.set(typeId, drawerOpenState);
+            }
+        }
         emit(recordEmitReason, activeWorkspaceId);
         return true;
     };
@@ -191,6 +205,7 @@ export function createWorkspaceStore(options = {}) {
         targetStack.push(reverseSnapshot);
         const applied = applySerializedState(snapshot, reason, {
             preserveHeaderVisibility: true,
+            preserveLastDrawerOpenState: true,
             preserveLiveWindowMeta: true,
             preservePresets: true,
         });
@@ -300,6 +315,38 @@ export function createWorkspaceStore(options = {}) {
         store.getWorkspaceWindows(activeWorkspaceId).find((record) => record.typeId === typeId) ??
         [...windows.values()].find((record) => record.typeId === typeId) ??
         null;
+
+    const recordLastDrawerOpenTransition = (typeId, previousDrawerState, nextDrawerState) => {
+        if (!isSafeObjectKey(typeId) || typeId.length > MAX_WINDOW_TYPE_ID_LENGTH) {
+            return;
+        }
+        let changedAnyOpenFlag = false;
+        for (const openKey of DRAWER_OPEN_STATE_KEYS) {
+            if (nextDrawerState[openKey] !== previousDrawerState[openKey]) {
+                changedAnyOpenFlag = true;
+                break;
+            }
+        }
+        if (!changedAnyOpenFlag) {
+            return;
+        }
+        const currentEntry = lastDrawerOpenStateByType.get(typeId);
+        const nextEntry = createDrawerOpenState(currentEntry ?? null);
+        for (const openKey of DRAWER_OPEN_STATE_KEYS) {
+            if (nextDrawerState[openKey] !== previousDrawerState[openKey]) {
+                nextEntry[openKey] = nextDrawerState[openKey];
+            }
+        }
+        if (currentEntry !== undefined) {
+            lastDrawerOpenStateByType.delete(typeId);
+        } else if (lastDrawerOpenStateByType.size >= MAX_TRACKED_DRAWER_TYPES) {
+            const oldestKey = lastDrawerOpenStateByType.keys().next().value;
+            if (typeof oldestKey === "string") {
+                lastDrawerOpenStateByType.delete(oldestKey);
+            }
+        }
+        lastDrawerOpenStateByType.set(typeId, nextEntry);
+    };
 
     const store = {
         applyLayoutPreset(presetIdOrName, workspaceId = activeWorkspaceId) {
@@ -437,6 +484,10 @@ export function createWorkspaceStore(options = {}) {
         getAllWindows: () => [...windows.values()],
         getDefaultWindowType: () => findPreferredWindowType((typeSpec) => typeSpec.default),
         getHeaderVisibility: () => headerVisibility,
+        getLastDrawerOpenState: (typeId) =>
+            createDrawerOpenState(
+                typeof typeId === "string" ? (lastDrawerOpenStateByType.get(typeId) ?? null) : null
+            ),
         getLayoutPresets: () => serializeLayoutPresets(layoutPresets),
         getMinSizeMap,
         getVisibleWorkspaceCount: () => visibleWorkspaceCount,
@@ -587,6 +638,7 @@ export function createWorkspaceStore(options = {}) {
             undoStack.length = 0;
             redoStack.length = 0;
             layoutPresets = [];
+            lastDrawerOpenStateByType.clear();
             windows.clear();
             for (let id = 1; id <= MAX_WORKSPACES; id += 1) {
                 workspaces.set(id, createEmptyWorkspace(id));
@@ -734,10 +786,19 @@ export function createWorkspaceStore(options = {}) {
             const existingSameTypeCount = this.getWindowCountByType(typeId);
             const defaultTitle =
                 existingSameTypeCount > 0 ? `${typeSpec.title} ${existingSameTypeCount + 1}` : typeSpec.title;
+            const inheritedDrawerOpenState = lastDrawerOpenStateByType.get(typeSpec.typeId) ?? null;
+            const explicitDrawerOverrides =
+                spawnOptions.drawerState && typeof spawnOptions.drawerState === "object"
+                    ? spawnOptions.drawerState
+                    : null;
+            const initialDrawerOverrides =
+                inheritedDrawerOpenState !== null && explicitDrawerOverrides !== null
+                    ? { ...inheritedDrawerOpenState, ...explicitDrawerOverrides }
+                    : (explicitDrawerOverrides ?? inheritedDrawerOpenState ?? undefined);
             const record = {
                 badge: null,
                 dirty: false,
-                drawerState: createDefaultDrawerState(spawnOptions.drawerState),
+                drawerState: createDefaultDrawerState(initialDrawerOverrides),
                 icon: typeSpec.icon,
                 launchParams: spawnOptions.launchParams !== undefined ? spawnOptions.launchParams : null,
                 pluginId: typeSpec.pluginId,
@@ -890,16 +951,20 @@ export function createWorkspaceStore(options = {}) {
             emit(removedWindowIds.length > 0 ? "plugin-unloaded" : "types", activeWorkspaceId);
             return true;
         },
-        updateWindowDrawerState(windowId, patch) {
+        updateWindowDrawerState(windowId, patch, updateOptions = {}) {
             const record = windows.get(windowId);
             if (!record || !patch || typeof patch !== "object") {
                 return false;
             }
-            const nextDrawerState = createDefaultDrawerState({ ...record.drawerState, ...patch });
-            if (areDrawerStatesEqual(record.drawerState, nextDrawerState)) {
+            const previousDrawerState = record.drawerState;
+            const nextDrawerState = createDefaultDrawerState({ ...previousDrawerState, ...patch });
+            if (areDrawerStatesEqual(previousDrawerState, nextDrawerState)) {
                 return false;
             }
             record.drawerState = nextDrawerState;
+            if (updateOptions?.recordLastDrawerOpenState === true) {
+                recordLastDrawerOpenTransition(record.typeId, previousDrawerState, nextDrawerState);
+            }
             emit("window-meta", record.workspaceId);
             return true;
         },

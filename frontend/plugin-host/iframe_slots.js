@@ -22,6 +22,12 @@ const DRAWER_MAX_HEIGHT_PX = 340;
 const DRAWER_MAX_WIDTH_PX = 360;
 const DRAWER_MIN_HEIGHT_PX = 100;
 const DRAWER_MIN_WIDTH_PX = 160;
+/** @type {ReadonlyArray<readonly ["left" | "right" | "bottom", "leftOpen" | "rightOpen" | "bottomOpen"]>} */
+const DRAWER_PERSISTED_OPEN_KEYS = Object.freeze([
+    ["left", "leftOpen"],
+    ["right", "rightOpen"],
+    ["bottom", "bottomOpen"],
+]);
 /** @type {ReadonlyArray<readonly ["leftWidthPx" | "rightWidthPx" | "bottomHeightPx", number, number]>} */
 const DRAWER_PERSISTED_SIZE_BOUNDS = Object.freeze([
     ["leftWidthPx", DRAWER_MIN_WIDTH_PX, DRAWER_MAX_WIDTH_PX],
@@ -563,9 +569,16 @@ function extractPersistedDrawerStatePatch(payload) {
     if (!rawState || typeof rawState !== "object") {
         return null;
     }
+    const availability =
+        payload?.availability && typeof payload.availability === "object"
+            ? payload.availability
+            : null;
     /** @type {Record<string, unknown>} */
     const patch = {};
-    for (const boolKey of ["leftOpen", "rightOpen", "bottomOpen"]) {
+    for (const [side, boolKey] of DRAWER_PERSISTED_OPEN_KEYS) {
+        if (availability && !availability[side]) {
+            continue;
+        }
         if (typeof rawState[boolKey] === "boolean") {
             patch[boolKey] = rawState[boolKey];
         }
@@ -719,7 +732,10 @@ function registerManifestSlotsInSandbox(args) {
                                 if (persistedPatch !== null) {
                                     context.workspaceStore?.updateWindowDrawerState?.(
                                         windowId,
-                                        persistedPatch
+                                        persistedPatch,
+                                        payload.shellToggle === true
+                                            ? { recordLastDrawerOpenState: true }
+                                            : undefined
                                     );
                                 }
                             },

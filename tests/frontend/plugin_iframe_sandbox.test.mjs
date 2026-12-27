@@ -7195,3 +7195,189 @@ test("sandbox drawer tabs expose title/aria-label/roving tabindex, preserve DOM 
     const bodyAfter = rootElement.querySelector(".tile-sandbox-window-body");
     assert.equal(bodyAfter.listenerCount(), 0, "teardown must detach sandbox drawer keyboard listener");
 });
+
+test("sandboxed external plugin tracks only Shell drawer toggles per window type and preserves unavailable sides", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const syncPayloads = [];
+    const workspaceStore = createWorkspaceStore();
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-drawer-mem": {
+                activate(ctx) {
+                    ctx.shell.registerWindowType({
+                        id: "main",
+                        mount(windowContext) {
+                            windowContext.windowShell.registerDrawerView("left", {
+                                default: true,
+                                id: "nav",
+                                mount(drawerEl) {
+                                    drawerEl.textContent = "Nav";
+                                },
+                                title: "Nav",
+                            });
+                            // Programmatic open on first mount must NOT count as a Shell drawer toggle.
+                            windowContext.windowShell.setDrawerOpen("left", true);
+                        },
+                    });
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const stage = createTilingStage({
+        container: doc.getElementById("tile-stage"),
+        documentObject: doc,
+        globalObject: harness.globalObject,
+        onFocusWindow: (id) => workspaceStore.focusWindow(id),
+        onKeyboardResizeSplit() {},
+        onResetSplitRatio() {},
+        onSpawnType: (typeId) => workspaceStore.spawnWindow(typeId),
+        onStartDrawerResize() {},
+        onStartGutterResize() {},
+        onStartWindowDrag() {},
+        onWindowAction() {},
+        store: workspaceStore,
+    });
+    t.after(() => stage.dispose());
+
+    const registrationDisposers = new Set();
+    const abortController = new AbortController();
+    const state = {
+        activeVaultEpoch: 1,
+        disposed: false,
+        pluginDescriptors: new Map([
+            [
+                "ext-drawer-mem",
+                {
+                    enabled: true,
+                    id: "ext-drawer-mem",
+                    name: "External Drawer Memory",
+                    origin: "external",
+                    permissions: [],
+                    status: "active",
+                    ui: { entry: "ui/main.js" },
+                    uiSlots: [{ id: "main", order: 10, region: "window", title: "External", windowMode: "multi" }],
+                },
+            ],
+        ]),
+        transport: {
+            kind: "tauri",
+            resolvePluginAssetUrl: (id, assetPath) => `mock-plugin://${id}/${assetPath}`,
+        },
+        vaultSnapshot: { vaultId: "v1" },
+    };
+    const plugin = state.pluginDescriptors.get("ext-drawer-mem");
+    const activated = activateSandboxedExternalPlugin(
+        {
+            documentObject: doc,
+            fetchPluginAssetText: harness.fetchPluginAssetText,
+            focusWindowFromSandbox: (id) => workspaceStore.focusWindow(id),
+            getFocusedPluginId: () => "ext-drawer-mem",
+            getWindowShell: (id) => stage.getWindowShell(id),
+            globalObject: harness.globalObject,
+            isModalOpen: () => false,
+            on: () => () => {},
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            registerWindowIframe: (id, el) => stage.registerWindowIframe(id, el),
+            state,
+            workspaceStore,
+        },
+        plugin,
+        () => ({
+            registerWindowType(spec) {
+                workspaceStore.registerWindowType({
+                    ...spec,
+                    origin: "external",
+                    pluginId: plugin.id,
+                    typeId: spec.id,
+                });
+                return () => workspaceStore.unregisterWindowType(spec.id);
+            },
+        }),
+        registrationDisposers,
+        abortController,
+        () => !abortController.signal.aborted
+    );
+    t.after(() => {
+        abortController.abort();
+        activated.dispose();
+    });
+
+    const reconcile = () =>
+        stage.reconcile(
+            { height: 600, width: 1200, x: 0, y: 0 },
+            { effectiveMode: "tiled", gapPx: 6, gutterHitPx: 10, headerMode: "pinned", outerGapPx: 6 }
+        );
+
+    // Spawn Window 1 with pre-existing rightOpen=true on store; external plugin registers only Left and calls programmatic setDrawerOpen("left", true).
+    const win1 = workspaceStore.spawnWindow("ext-drawer-mem:main", { drawerState: { rightOpen: true } });
+    reconcile();
+    await settleSandboxMessages();
+    assert.equal(
+        workspaceStore.getWindow(win1.windowId).drawerState.leftOpen,
+        true,
+        "external plugin programmatic setDrawerOpen must open Left drawer on Window 1"
+    );
+    assert.equal(
+        workspaceStore.getWindow(win1.windowId).drawerState.rightOpen,
+        true,
+        "initial syncDrawers from a left-only external plugin must not clobber unavailable rightOpen"
+    );
+    assert.deepEqual(
+        workspaceStore.getLastDrawerOpenState("ext-drawer-mem:main"),
+        { bottomOpen: false, leftOpen: false, rightOpen: false },
+        "programmatic setDrawerOpen inside sandbox must not update lastDrawerOpenStateByType"
+    );
+
+    // Click host header Left toggle (true -> false) -> records leftOpen=false; click again (false -> true) -> records leftOpen=true.
+    const shell1 = stage.getWindowShell(win1.windowId);
+    shell1.root.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+    await settleSandboxMessages();
+    assert.equal(workspaceStore.getWindow(win1.windowId).drawerState.leftOpen, false);
+    assert.equal(workspaceStore.getLastDrawerOpenState("ext-drawer-mem:main").leftOpen, false);
+
+    shell1.root.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+    await settleSandboxMessages();
+    assert.equal(workspaceStore.getWindow(win1.windowId).drawerState.leftOpen, true);
+    assert.equal(workspaceStore.getLastDrawerOpenState("ext-drawer-mem:main").leftOpen, true);
+
+    // Close Window 1 and spawn Window 2 -> inherits leftOpen=true for ext-drawer-mem:main.
+    workspaceStore.closeWindow(win1.windowId);
+    reconcile();
+    const win2 = workspaceStore.spawnWindow("ext-drawer-mem:main");
+    assert.equal(win2.drawerState.leftOpen, true, "new external plugin window must inherit last Shell drawer toggle");
+    reconcile();
+    await settleSandboxMessages();
+
+    // Direct sandbox controller check: scrim click emits shellToggle=true while programmatic setDrawerOpen emits shellToggle=false.
+    const directRoot = doc.createElement("div");
+    doc.body.appendChild(directRoot);
+    const directAbort = new AbortController();
+    const directCleanups = [];
+    const directCtrl = createSandboxWindowController({
+        documentObject: doc,
+        getDimensions: () => ({ height: 500, width: 400 }),
+        initialDrawerState: { leftOpen: false, rightOpen: true },
+        lifecycleSignal: directAbort.signal,
+        mountedCleanups: directCleanups,
+        reportPluginError() {},
+        rootElement: directRoot,
+        sendRpcRequest: async (method, params) => {
+            if (method === "windowShell.syncDrawers") {
+                syncPayloads.push(params);
+            }
+            return { ok: true };
+        },
+    });
+    t.after(() => {
+        for (const fn of [...directCleanups]) {
+            fn();
+        }
+    });
+    directCtrl.windowShellApi.registerDrawerView("left", { id: "l1", mount() {}, title: "L1" });
+    directCtrl.windowShellApi.setDrawerOpen("left", true);
+    assert.equal(syncPayloads.at(-1)?.shellToggle, false, "programmatic setDrawerOpen must emit shellToggle=false");
+    directRoot.querySelector(".tile-sandbox-scrim").dispatchEvent({ type: "click" });
+    assert.equal(syncPayloads.at(-1)?.shellToggle, true, "overlay scrim click must emit shellToggle=true");
+});

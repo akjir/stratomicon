@@ -4604,3 +4604,351 @@ test("drawer tab bar adapts between full and compact icon modes, supports roving
     }
     assert.equal(disconnectCalls, 1, "window shell dispose must disconnect ResizeObserver");
 });
+
+test("workspace store tracks per-window-type last Shell drawer toggle open state across window lifecycle, undo/redo, presets, and persistence", () => {
+    const store = createWorkspaceStore({
+        windowTypes: [
+            { default: true, icon: "documents", id: "plugin-a:docs", order: 10, pluginId: "plugin-a", title: "Docs", windowMode: "multi" },
+            { icon: "folder", id: "plugin-b:notes", order: 20, pluginId: "plugin-b", title: "Notes", windowMode: "multi" },
+        ],
+    });
+
+    const docsWin1 = store.spawnWindow("plugin-a:docs");
+    assert.equal(docsWin1.drawerState.leftOpen, false);
+    assert.equal(docsWin1.drawerState.rightOpen, false);
+    assert.equal(docsWin1.drawerState.bottomOpen, false);
+
+    // Programmatic/non-Shell drawer updates (no recordLastDrawerOpenState flag) must NOT change future spawns.
+    assert.equal(
+        store.updateWindowDrawerState(docsWin1.windowId, {
+            activeLeftViewId: "search",
+            leftOpen: true,
+            leftWidthPx: 320,
+        }),
+        true
+    );
+    assert.deepEqual(store.getLastDrawerOpenState("plugin-a:docs"), {
+        bottomOpen: false,
+        leftOpen: false,
+        rightOpen: false,
+    });
+    const docsAfterProgrammatic = store.spawnWindow("plugin-a:docs");
+    assert.equal(
+        docsAfterProgrammatic.drawerState.leftOpen,
+        false,
+        "programmatic setDrawerOpen must not alter future window drawer defaults"
+    );
+
+    // Shell drawer toggle on docsWin2 opens Left and records it strictly for plugin-a:docs.
+    assert.equal(
+        store.updateWindowDrawerState(
+            docsAfterProgrammatic.windowId,
+            { leftOpen: true, leftWidthPx: 310, activeLeftViewId: "search" },
+            { recordLastDrawerOpenState: true }
+        ),
+        true
+    );
+    assert.deepEqual(store.getLastDrawerOpenState("plugin-a:docs"), {
+        bottomOpen: false,
+        leftOpen: true,
+        rightOpen: false,
+    });
+    assert.deepEqual(
+        store.getLastDrawerOpenState("plugin-b:notes"),
+        { bottomOpen: false, leftOpen: false, rightOpen: false },
+        "per-window-type scope must keep other window types isolated"
+    );
+
+    // Opening a new plugin-a:docs inherits leftOpen=true but keeps default width and active tab; plugin-b:notes stays closed.
+    const docsWin3 = store.spawnWindow("plugin-a:docs");
+    assert.equal(docsWin3.drawerState.leftOpen, true);
+    assert.equal(docsWin3.drawerState.rightOpen, false);
+    assert.equal(docsWin3.drawerState.bottomOpen, false);
+    assert.equal(docsWin3.drawerState.leftWidthPx, 228, "drawer width must stay default");
+    assert.equal(docsWin3.drawerState.activeLeftViewId, null, "active drawer tab must stay default");
+
+    const notesWin1 = store.spawnWindow("plugin-b:notes");
+    assert.equal(notesWin1.drawerState.leftOpen, false, "other window type must not inherit plugin-a state");
+
+    // Per-side independence: Shell toggle opens Right on docsWin1 while closing Left on docsWin3.
+    store.updateWindowDrawerState(docsWin1.windowId, { rightOpen: true }, { recordLastDrawerOpenState: true });
+    store.updateWindowDrawerState(docsWin3.windowId, { leftOpen: false }, { recordLastDrawerOpenState: true });
+    assert.deepEqual(store.getLastDrawerOpenState("plugin-a:docs"), {
+        bottomOpen: false,
+        leftOpen: false,
+        rightOpen: true,
+    });
+
+    // Focusing docsWin1 (which still has leftOpen=true) and closing docsWin3 must NOT overwrite last activity state.
+    store.focusWindow(docsWin1.windowId);
+    store.closeWindow(docsWin3.windowId);
+    const docsWin4 = store.spawnWindow("plugin-a:docs", { workspaceId: 2 });
+    assert.equal(docsWin4.drawerState.leftOpen, false, "last Shell toggle on Left (closed) must win over focused window");
+    assert.equal(docsWin4.drawerState.rightOpen, true, "last Shell toggle on Right (open) must persist independently");
+
+    // Closing ALL windows of plugin-a:docs still preserves its last Shell toggle state.
+    for (const record of [...store.getAllWindows()]) {
+        if (record.typeId === "plugin-a:docs") {
+            store.closeWindow(record.windowId);
+        }
+    }
+    assert.equal(store.getWindowCountByType("plugin-a:docs"), 0);
+    const docsWinAfterEmpty = store.spawnWindow("plugin-a:docs");
+    assert.equal(docsWinAfterEmpty.drawerState.leftOpen, false);
+    assert.equal(docsWinAfterEmpty.drawerState.rightOpen, true);
+
+    // Explicit spawnOptions.drawerState overrides only specified fields without mutating tracked state.
+    const docsWithExplicit = store.spawnWindow("plugin-a:docs", { drawerState: { leftOpen: true } });
+    assert.equal(docsWithExplicit.drawerState.leftOpen, true);
+    assert.equal(docsWithExplicit.drawerState.rightOpen, true);
+    assert.equal(store.getLastDrawerOpenState("plugin-a:docs").leftOpen, false);
+
+    // Undo / Redo layout transitions preserve latest Shell drawer activity state.
+    store.updateWindowDrawerState(
+        docsWinAfterEmpty.windowId,
+        { bottomOpen: true },
+        { recordLastDrawerOpenState: true }
+    );
+    store.closeWindow(docsWithExplicit.windowId);
+    store.updateWindowDrawerState(
+        docsWinAfterEmpty.windowId,
+        { bottomOpen: false },
+        { recordLastDrawerOpenState: true }
+    );
+    assert.equal(store.undoLastLayoutAction(), true);
+    assert.equal(
+        store.getLastDrawerOpenState("plugin-a:docs").bottomOpen,
+        false,
+        "Undo must preserve latest Shell drawer click"
+    );
+    assert.equal(store.redoLastLayoutAction(), true);
+    assert.equal(
+        store.getLastDrawerOpenState("plugin-a:docs").bottomOpen,
+        false,
+        "Redo must preserve latest Shell drawer click"
+    );
+
+    // Layout preset application preserves latest Shell drawer activity state.
+    store.saveLayoutPreset("Saved", 1);
+    store.updateWindowDrawerState(
+        docsWinAfterEmpty.windowId,
+        { rightOpen: false },
+        { recordLastDrawerOpenState: true }
+    );
+    assert.equal(store.applyLayoutPreset("Saved", 2), true);
+    assert.equal(
+        store.getLastDrawerOpenState("plugin-a:docs").rightOpen,
+        false,
+        "applying a layout preset must not revert latest Shell drawer click"
+    );
+
+    // Serialization + hydration round-trip (including prototype pollution guard, legacy fallback, and resetToEmpty).
+    store.updateWindowDrawerState(notesWin1.windowId, { leftOpen: true }, { recordLastDrawerOpenState: true });
+    const serialized = store.serializeState();
+    assert.deepEqual(serialized.lastDrawerOpenStateByType, {
+        "plugin-a:docs": { bottomOpen: false, leftOpen: false, rightOpen: false },
+        "plugin-b:notes": { bottomOpen: false, leftOpen: true, rightOpen: false },
+    });
+
+    const restoredStore = createWorkspaceStore({
+        windowTypes: [
+            { default: true, icon: "documents", id: "plugin-a:docs", order: 10, pluginId: "plugin-a", title: "Docs", windowMode: "multi" },
+            { icon: "folder", id: "plugin-b:notes", order: 20, pluginId: "plugin-b", title: "Notes", windowMode: "multi" },
+        ],
+    });
+    const pollutedPayload = JSON.parse(
+        JSON.stringify({
+            ...serialized,
+            lastDrawerOpenStateByType: {
+                ...serialized.lastDrawerOpenStateByType,
+                constructor: { leftOpen: true },
+                prototype: { leftOpen: true },
+            },
+        }).replace('"constructor"', '"__proto__":{"leftOpen":true},"constructor"')
+    );
+    assert.equal(restoredStore.hydrateState(pollutedPayload), true);
+    assert.equal(Object.prototype.leftOpen, undefined, "hydration must never pollute Object.prototype");
+    assert.equal(restoredStore.getLastDrawerOpenState("plugin-b:notes").leftOpen, true);
+    assert.equal(restoredStore.spawnWindow("plugin-b:notes").drawerState.leftOpen, true);
+
+    // Legacy version:2 snapshot omitting lastDrawerOpenStateByType starts with default closed flags.
+    const legacySnapshot = { ...serialized };
+    delete legacySnapshot.lastDrawerOpenStateByType;
+    assert.equal(restoredStore.hydrateState(legacySnapshot), true);
+    assert.deepEqual(restoredStore.getLastDrawerOpenState("plugin-b:notes"), {
+        bottomOpen: false,
+        leftOpen: false,
+        rightOpen: false,
+    });
+
+    // resetToEmpty clears tracked per-type drawer states.
+    restoredStore.updateWindowDrawerState(
+        restoredStore.getWorkspaceWindows(1)[0].windowId,
+        { leftOpen: true },
+        { recordLastDrawerOpenState: true }
+    );
+    restoredStore.resetToEmpty();
+    assert.deepEqual(restoredStore.getLastDrawerOpenState("plugin-a:docs"), {
+        bottomOpen: false,
+        leftOpen: false,
+        rightOpen: false,
+    });
+
+    // Bounded LRU cap (MAX_TRACKED_DRAWER_TYPES = 128): refreshing an older type preserves it while evicting the oldest unrefreshed type.
+    const capStore = createWorkspaceStore();
+    for (let i = 0; i < 130; i += 1) {
+        const typeId = `cap-plugin:view-${i}`;
+        capStore.registerWindowType({
+            icon: "plug",
+            id: typeId,
+            pluginId: "cap-plugin",
+            title: `View ${i}`,
+            windowMode: "multi",
+        });
+        const win = capStore.spawnWindow(typeId);
+        capStore.updateWindowDrawerState(
+            win.windowId,
+            { leftOpen: true },
+            { recordLastDrawerOpenState: true }
+        );
+        if (i === 127) {
+            // Refresh view-0 so view-1 becomes the oldest entry before inserting view-128 and view-129.
+            const refreshed = capStore.spawnWindow("cap-plugin:view-0");
+            capStore.updateWindowDrawerState(
+                refreshed.windowId,
+                { rightOpen: true },
+                { recordLastDrawerOpenState: true }
+            );
+            capStore.closeWindow(refreshed.windowId);
+        }
+        capStore.closeWindow(win.windowId);
+    }
+    const capSerialized = capStore.serializeState();
+    assert.equal(
+        Object.keys(capSerialized.lastDrawerOpenStateByType).length,
+        128,
+        "lastDrawerOpenStateByType must cap tracked window types at 128"
+    );
+    assert.equal(
+        capStore.getLastDrawerOpenState("cap-plugin:view-0").leftOpen,
+        true,
+        "recently refreshed type must survive LRU eviction"
+    );
+    assert.equal(
+        capStore.getLastDrawerOpenState("cap-plugin:view-1").leftOpen,
+        false,
+        "oldest unrefreshed type must be evicted at cap"
+    );
+});
+
+test("WindowShell distinguishes Shell drawer toggles from plugin setDrawerOpen and never clears unavailable opposite drawer sides", () => {
+    const documentObject = createMockDocument();
+    /** @type {Array<{ options: Record<string, unknown> | undefined, patch: Record<string, unknown> }>} */
+    const drawerChanges = [];
+    const record = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({ leftOpen: false, rightOpen: true }),
+        icon: "documents",
+        pluginId: "plugin-a",
+        title: "Docs",
+        typeId: "plugin-a:docs",
+        windowId: "win-shell-toggle-source",
+        workspaceId: 1,
+    };
+
+    const shell = createWindowShell({
+        callbacks: {
+            onClose() {},
+            onDrawerStateChange(_windowId, patch, changeOptions) {
+                drawerChanges.push({ options: changeOptions, patch });
+            },
+            onFocus() {},
+            onOpenActionMenu() {},
+            onStartDrawerResize() {},
+            onStartWindowDrag() {},
+            onToggleMaximize() {},
+            onUpdateMeta() {},
+        },
+        documentObject,
+        record,
+    });
+    documentObject.body.appendChild(shell.root);
+
+    try {
+        // Register ONLY a Left drawer (zero Right views registered), with narrow 420px tile geometry.
+        shell.mountPlugin(
+            {
+                mount({ windowShell }) {
+                    windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "files",
+                        mount(container) {
+                            container.textContent = "Files";
+                        },
+                        order: 10,
+                        title: "Files",
+                    });
+                },
+            },
+            1
+        );
+        shell.applyGeometry({ height: 500, width: 420, x: 0, y: 0 }, { headerMode: "pinned", isMaximized: false });
+
+        // Plugin programmatic setDrawerOpen must NOT mark recordLastDrawerOpenState.
+        shell.windowShellApi.setDrawerOpen("left", true);
+        assert.equal(drawerChanges.length, 1);
+        assert.deepEqual(drawerChanges[0].patch, { leftOpen: true });
+        assert.equal(
+            Boolean(drawerChanges[0].options?.recordLastDrawerOpenState),
+            false,
+            "programmatic setDrawerOpen must not set recordLastDrawerOpenState"
+        );
+        assert.equal(
+            shell.getDrawerState().rightOpen,
+            true,
+            "unavailable right drawer flag must never be cleared during narrow overlay exclusion"
+        );
+
+        // Header button click IS a Shell toggle -> sets recordLastDrawerOpenState=true.
+        shell.root.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        assert.equal(drawerChanges.length, 2);
+        assert.deepEqual(drawerChanges[1].patch, { leftOpen: false });
+        assert.equal(
+            drawerChanges[1].options?.recordLastDrawerOpenState,
+            true,
+            "header toggle click must mark recordLastDrawerOpenState=true"
+        );
+
+        // Direct shell.toggleDrawer (used by Alt+[, action menu) -> sets recordLastDrawerOpenState=true and preserves unavailable rightOpen.
+        shell.toggleDrawer("left");
+        assert.equal(drawerChanges.length, 3);
+        assert.deepEqual(drawerChanges[2].patch, { leftOpen: true });
+        assert.equal(drawerChanges[2].options?.recordLastDrawerOpenState, true);
+        assert.equal(shell.getDrawerState().rightOpen, true);
+
+        // Overlay scrim close -> closes only available Left drawer with recordLastDrawerOpenState=true.
+        shell.closeOverlayDrawers();
+        assert.equal(drawerChanges.length, 4);
+        assert.deepEqual(drawerChanges[3].patch, { leftOpen: false });
+        assert.equal(drawerChanges[3].options?.recordLastDrawerOpenState, true);
+
+        // External drawer mirror preserves shellToggle=false for setDrawerOpen and shellToggle=true for toggleDrawer.
+        const mirrorCommands = [];
+        shell.setExternalDrawerMirror({
+            availability: { bottom: false, left: true, right: false },
+            onCommand: (command) => mirrorCommands.push(command),
+            state: { bottomOpen: false, leftOpen: false, rightOpen: false },
+        });
+        shell.windowShellApi.setDrawerOpen("left", true);
+        shell.toggleDrawer("left");
+        assert.deepEqual(mirrorCommands, [
+            { open: true, shellToggle: false, side: "left", type: "set-open" },
+            { shellToggle: true, side: "left", type: "toggle" },
+        ]);
+        shell.setExternalDrawerMirror(null);
+    } finally {
+        shell.dispose();
+    }
+});

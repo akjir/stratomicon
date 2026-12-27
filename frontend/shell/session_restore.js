@@ -13,6 +13,7 @@ import {
     formatSessionStateError,
     isPlainRecord,
     isPluginLoadedAndActive,
+    isUnsafeObjectKey,
     isValidWorkspaceStateEntry,
     loadWorkspaceSnapshotFromTransport,
     SHELL_WORKSPACE_STATE_VERSION,
@@ -79,33 +80,69 @@ const LEGACY_WINDOW_TYPE_ALIASES = Object.freeze(
  * @returns {Record<string, any>}
  */
 function migrateLegacyShellLayoutAliases(rawShellData) {
-    if (!Array.isArray(rawShellData?.windows)) {
+    if (!isPlainRecord(rawShellData)) {
         return rawShellData;
     }
     let changed = false;
-    const migratedWindows = rawShellData.windows.map((entry) => {
-        if (!isPlainRecord(entry)) {
-            return entry;
+    let migratedWindows = rawShellData.windows;
+    if (Array.isArray(rawShellData.windows)) {
+        migratedWindows = rawShellData.windows.map((entry) => {
+            if (!isPlainRecord(entry)) {
+                return entry;
+            }
+            const nextTypeId =
+                typeof entry.typeId === "string"
+                    ? (LEGACY_WINDOW_TYPE_ALIASES.get(entry.typeId) ?? entry.typeId)
+                    : entry.typeId;
+            const nextPluginId =
+                typeof entry.pluginId === "string"
+                    ? (LEGACY_WINDOW_PLUGIN_ALIASES.get(entry.pluginId) ?? entry.pluginId)
+                    : entry.pluginId;
+            if (nextTypeId === entry.typeId && nextPluginId === entry.pluginId) {
+                return entry;
+            }
+            changed = true;
+            return {
+                ...entry,
+                pluginId: nextPluginId,
+                typeId: nextTypeId,
+            };
+        });
+    }
+    let migratedDrawerByType = rawShellData.lastDrawerOpenStateByType;
+    let drawerMapChanged = false;
+    if (isPlainRecord(rawShellData.lastDrawerOpenStateByType)) {
+        const nextDrawerByType = Object.create(null);
+        for (const [typeId, value] of Object.entries(rawShellData.lastDrawerOpenStateByType)) {
+            if (isUnsafeObjectKey(typeId)) {
+                drawerMapChanged = true;
+                continue;
+            }
+            const canonicalTypeId = LEGACY_WINDOW_TYPE_ALIASES.get(typeId) ?? typeId;
+            if (canonicalTypeId !== typeId) {
+                drawerMapChanged = true;
+                if (!Object.hasOwn(rawShellData.lastDrawerOpenStateByType, canonicalTypeId)) {
+                    nextDrawerByType[canonicalTypeId] = value;
+                }
+            } else {
+                nextDrawerByType[typeId] = value;
+            }
         }
-        const nextTypeId =
-            typeof entry.typeId === "string"
-                ? (LEGACY_WINDOW_TYPE_ALIASES.get(entry.typeId) ?? entry.typeId)
-                : entry.typeId;
-        const nextPluginId =
-            typeof entry.pluginId === "string"
-                ? (LEGACY_WINDOW_PLUGIN_ALIASES.get(entry.pluginId) ?? entry.pluginId)
-                : entry.pluginId;
-        if (nextTypeId === entry.typeId && nextPluginId === entry.pluginId) {
-            return entry;
+        if (drawerMapChanged) {
+            migratedDrawerByType = nextDrawerByType;
+            changed = true;
         }
-        changed = true;
-        return {
-            ...entry,
-            pluginId: nextPluginId,
-            typeId: nextTypeId,
-        };
-    });
-    return changed ? { ...rawShellData, windows: migratedWindows } : rawShellData;
+    }
+    if (!changed) {
+        return rawShellData;
+    }
+    return drawerMapChanged
+        ? {
+              ...rawShellData,
+              lastDrawerOpenStateByType: migratedDrawerByType,
+              windows: migratedWindows,
+          }
+        : { ...rawShellData, windows: migratedWindows };
 }
 
 /**

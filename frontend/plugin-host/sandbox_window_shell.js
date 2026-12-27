@@ -150,10 +150,12 @@ export function createSandboxWindowController(runtimeDeps) {
         return width < 520 || (leftOpen && rightOpen && width < 760);
     };
 
-    const syncToHost = () => {
+    /** @param {{ shellToggle?: boolean } | null} [syncOptions] */
+    const syncToHost = (syncOptions = null) => {
         if (isDisposed()) {
             return;
         }
+        const shellToggle = Boolean(syncOptions?.shellToggle);
         const availability = {
             bottom: drawerViews.bottom.length > 0,
             left: drawerViews.left.length > 0,
@@ -172,13 +174,14 @@ export function createSandboxWindowController(runtimeDeps) {
         };
         const drawerMode = body.dataset.drawerMode === "overlay" ? "overlay" : "docked";
         const signature = JSON.stringify({ availability, drawerMode, stateSnapshot });
-        if (signature === lastSyncedSignature) {
+        if (signature === lastSyncedSignature && !shellToggle) {
             return;
         }
         lastSyncedSignature = signature;
         void sendRpcRequest("windowShell.syncDrawers", {
             availability,
             drawerMode,
+            shellToggle,
             state: stateSnapshot,
         }).catch(() => {});
     };
@@ -342,7 +345,8 @@ export function createSandboxWindowController(runtimeDeps) {
         }
     };
 
-    const syncDrawersLayout = () => {
+    /** @param {{ shellToggle?: boolean } | null} [syncOptions] */
+    const syncDrawersLayout = (syncOptions = null) => {
         if (isDisposed()) {
             return;
         }
@@ -362,7 +366,7 @@ export function createSandboxWindowController(runtimeDeps) {
         renderSide("left", leftOpen);
         renderSide("right", rightOpen);
         renderSide("bottom", bottomOpen);
-        syncToHost();
+        syncToHost(syncOptions);
     };
 
     for (const side of drawerSides) {
@@ -609,8 +613,9 @@ export function createSandboxWindowController(runtimeDeps) {
     /**
      * @param {string} side
      * @param {boolean | null} [explicitOpen]
+     * @param {{ shellToggle?: boolean } | null} [toggleOptions]
      */
-    const toggleSide = (side, explicitOpen = null) => {
+    const toggleSide = (side, explicitOpen = null, toggleOptions = null) => {
         if (isDisposed() || !isValidSide(side) || drawerViews[side].length === 0) {
             return;
         }
@@ -624,22 +629,26 @@ export function createSandboxWindowController(runtimeDeps) {
         const postToggleOverlay = computeOverlayMode(nextLeft, nextRight);
         drawerState[openKey] = nextOpen;
         if (nextOpen && postToggleOverlay) {
-            if (side === "left") {
+            if (side === "left" && drawerViews.right.length > 0) {
                 drawerState.rightOpen = false;
-            } else if (side === "right") {
+            } else if (side === "right" && drawerViews.left.length > 0) {
                 drawerState.leftOpen = false;
             }
         }
-        syncDrawersLayout();
+        syncDrawersLayout({ shellToggle: Boolean(toggleOptions?.shellToggle) });
     };
 
     const onScrimClick = () => {
         if (isDisposed()) {
             return;
         }
-        drawerState.leftOpen = false;
-        drawerState.rightOpen = false;
-        syncDrawersLayout();
+        if (drawerViews.left.length > 0) {
+            drawerState.leftOpen = false;
+        }
+        if (drawerViews.right.length > 0) {
+            drawerState.rightOpen = false;
+        }
+        syncDrawersLayout({ shellToggle: true });
     };
     scrim.addEventListener("click", onScrimClick);
 
@@ -755,7 +764,7 @@ export function createSandboxWindowController(runtimeDeps) {
             };
         },
         setDirty: (dirty) => sendRpcRequest("windowShell.setDirty", { dirty: Boolean(dirty) }),
-        setDrawerOpen: (side, open) => toggleSide(side, Boolean(open)),
+        setDrawerOpen: (side, open) => toggleSide(side, Boolean(open), { shellToggle: false }),
         setHeaderActions(actions) {
             headerActionHandlers.clear();
             const descriptors = [];
@@ -880,9 +889,11 @@ export function createSandboxWindowController(runtimeDeps) {
                 return;
             }
             if (command.type === "toggle") {
-                toggleSide(command.side);
+                toggleSide(command.side, null, { shellToggle: command.shellToggle !== false });
             } else if (command.type === "set-open") {
-                toggleSide(command.side, Boolean(command.open));
+                toggleSide(command.side, Boolean(command.open), {
+                    shellToggle: command.shellToggle !== false,
+                });
             } else if (command.type === "activate-view" && typeof command.viewId === "string") {
                 windowShellApi.activateDrawerView(command.side, command.viewId);
             }

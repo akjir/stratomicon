@@ -1003,9 +1003,6 @@ function isTargetInsideContainers(containers, targetNode) {
  */
 async function openDefaultViewInPane(runtime, controllers, pane) {
     const { state } = runtime;
-    if (pane.windowShell?.getMetrics?.()?.sizeClass !== "compact") {
-        pane.windowShell?.setDrawerOpen("left", true);
-    }
     const preferred =
         state.allEntities.find((entry) => entry.id === PREFERRED_STARTER_ENTITY_ID) ??
         state.allEntities[0] ??

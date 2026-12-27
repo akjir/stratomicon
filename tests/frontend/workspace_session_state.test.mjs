@@ -727,14 +727,17 @@ test("workspace session state restores multi-window BSP tiling, split ratio, mod
             "Window 2 Right drawer outline filter must restore"
         );
 
-        // Open app-log window and confirm its filter state restored independently.
+        // Open app-log window and confirm its filter state and last Shell-toggled Left drawer state restored independently.
         doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]').dispatchEvent({
             type: "click",
         });
         await flushMicrotasks();
         const restoredLogWin = doc.querySelector('.tile-window[data-type-id="app-log:log-viewer"]');
-        restoredLogWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
-        await flushMicrotasks();
+        assert.equal(
+            restoredLogWin.querySelector(".tile-drawer-left").hidden,
+            false,
+            "reopening app-log after restart must inherit its last Shell-toggled Left drawer open state"
+        );
         assert.equal(doc.getElementById("log-viewer-level-select").value, "warn");
         assert.equal(doc.getElementById("log-viewer-search-input").value, "sync");
     } finally {
@@ -3029,4 +3032,79 @@ test("session state gates dirty/deferred writes during vault activation, uses nu
     );
 
     controller.dispose();
+});
+
+test("deferred app-docs launch honors migrated legacy lastDrawerOpenStateByType without forcing Left drawer open", async () => {
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
+    transport.vaults.get("/tmp/vault-a").state = {
+        plugins: {},
+        shell: {
+            data: {
+                activeWorkspaceId: 1,
+                headerVisibility: "pinned",
+                lastDrawerOpenStateByType: {
+                    "app-base:nom-workspace": { bottomOpen: false, leftOpen: false, rightOpen: true },
+                },
+                nextWindowSequence: 2,
+                version: SHELL_WORKSPACE_STATE_VERSION,
+                visibleWorkspaceCount: 5,
+                windows: [
+                    {
+                        drawerState: createDefaultDrawerState({ leftOpen: false }),
+                        icon: "logs",
+                        pluginId: "app-log",
+                        subtitle: "",
+                        title: "Diagnostic logs",
+                        typeId: "app-log:log-viewer",
+                        windowId: "win-1",
+                        workspaceId: 1,
+                    },
+                ],
+                workspaces: [
+                    {
+                        focusedWindowId: "win-1",
+                        id: 1,
+                        label: null,
+                        layoutMode: "tiled",
+                        mruWindowIds: ["win-1"],
+                        nodes: [{ id: "leaf:win-1", type: "leaf", windowId: "win-1" }],
+                        rootNodeId: "leaf:win-1",
+                    },
+                ],
+            },
+            updatedUtc: "2026-12-27T17:00:00Z",
+            version: SHELL_WORKSPACE_STATE_VERSION,
+        },
+    };
+
+    const session = mountFullSession(transport);
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+        const doc = session.doc;
+        assert.equal(
+            doc.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]').length,
+            0,
+            "restored layout starts with only app-log mounted"
+        );
+
+        doc.querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]').dispatchEvent({
+            type: "click",
+        });
+        await flushMicrotasks();
+        const docsWin = doc.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+        assert.ok(docsWin, "deferred app-docs window must spawn");
+        assert.equal(
+            docsWin.querySelector(".tile-drawer-left").hidden,
+            true,
+            "deferred app-docs mount must keep Left closed per migrated lastDrawerOpenStateByType"
+        );
+        assert.equal(
+            docsWin.querySelector(".tile-drawer-right").hidden,
+            false,
+            "deferred app-docs mount must inherit Right open per migrated lastDrawerOpenStateByType"
+        );
+    } finally {
+        session.app.dispose();
+    }
 });

@@ -601,6 +601,18 @@ interface TilePresentationPolicy {
 /** Per-window opt-in drawer side identifier. */
 type WindowDrawerSide = "bottom" | "left" | "right";
 
+/** Per-window-type latest Shell drawer open/closed flags. */
+interface WindowDrawerOpenState {
+    bottomOpen: boolean;
+    leftOpen: boolean;
+    rightOpen: boolean;
+}
+
+/** Optional update flags passed to `TileWorkspaceStore.updateWindowDrawerState`. */
+interface WindowDrawerStateUpdateOptions {
+    recordLastDrawerOpenState?: boolean;
+}
+
 /** Persisted per-window drawer open/width/active-tab state. */
 interface WindowDrawerState {
     activeBottomViewId: string | null;
@@ -714,6 +726,7 @@ interface MountedWindowShell {
             drawerMode?: "docked" | "overlay";
             onCommand: (command: {
                 open?: boolean;
+                shellToggle?: boolean;
                 side: WindowDrawerSide;
                 type: "activate-view" | "set-open" | "toggle";
                 viewId?: string;
@@ -855,6 +868,7 @@ interface TileWorkspaceStore {
     getAllWindows: () => TileWindowRecord[];
     getDefaultWindowType: () => TileWindowTypeRegistration | null;
     getHeaderVisibility: () => "auto" | "pinned";
+    getLastDrawerOpenState?: (typeId: string) => WindowDrawerOpenState;
     getLayoutPresets?: () => Array<Record<string, any>>;
     getMinSizeMap: () => Map<string, { height: number; width: number }>;
     getVisibleWorkspaceCount: () => number;
@@ -873,6 +887,7 @@ interface TileWorkspaceStore {
                 typeSpec: TileWindowTypeRegistration
             ) => boolean;
             preserveHeaderVisibility?: boolean;
+            preserveLastDrawerOpenState?: boolean;
         }
     ) => boolean;
     launchFromRibbon: (
@@ -913,7 +928,11 @@ interface TileWorkspaceStore {
     undoLastLayoutAction: () => boolean;
     unloadPluginWindows: (pluginId: string) => number;
     unregisterWindowType: (typeId: string) => boolean;
-    updateWindowDrawerState: (windowId: string, patch: Partial<WindowDrawerState>) => boolean;
+    updateWindowDrawerState: (
+        windowId: string,
+        patch: Partial<WindowDrawerState>,
+        updateOptions?: WindowDrawerStateUpdateOptions
+    ) => boolean;
     updateWindowMeta: (
         windowId: string,
         patch: { badge?: { text: string; tone: string } | null; dirty?: boolean; icon?: string; title?: string }

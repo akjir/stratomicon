@@ -47,7 +47,7 @@ const SIDE_DRAWERS = Object.freeze(/** @type {const} */ (["left", "right"]));
 /**
  * Creates the per-window drawer subsystem, attaching left/right/bottom drawer containers, resize
  * handles, and the overlay scrim into `body` and `centerColumn`.
- * @param {{ body: HTMLElement, callbacks: { onDrawerStateChange: (patch: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, side: WindowDrawerSide) => void }, centerColumn: HTMLElement, documentObject: Document, getGeometry: () => { height: number, width: number }, isDisposed: () => boolean, isHidden: () => boolean, isMountingPlugin: () => boolean, normalizeCleanup: (handle: unknown) => (() => unknown) | null, onFocusTile: () => void, onSyncDrawerToggles: (availability: { bottom: boolean, left: boolean, right: boolean }, openState: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean }) => void, record: TileWindowRecord, renderMountErrorFallback: (documentObject: Document, container: HTMLElement, headingText: string, error: unknown) => void, root: HTMLElement, signal: AbortSignal, surface: HTMLElement }} options Drawer controller dependencies.
+ * @param {{ body: HTMLElement, callbacks: { onDrawerStateChange: (patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onStartDrawerResize: (event: PointerEvent, side: WindowDrawerSide) => void }, centerColumn: HTMLElement, documentObject: Document, getGeometry: () => { height: number, width: number }, isDisposed: () => boolean, isHidden: () => boolean, isMountingPlugin: () => boolean, normalizeCleanup: (handle: unknown) => (() => unknown) | null, onFocusTile: () => void, onSyncDrawerToggles: (availability: { bottom: boolean, left: boolean, right: boolean }, openState: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean }) => void, record: TileWindowRecord, renderMountErrorFallback: (documentObject: Document, container: HTMLElement, headingText: string, error: unknown) => void, root: HTMLElement, signal: AbortSignal, surface: HTMLElement }} options Drawer controller dependencies.
  */
 export function createWindowDrawers(options) {
     const { callbacks, centerColumn, documentObject, getGeometry, root, signal } = options;
@@ -63,7 +63,7 @@ export function createWindowDrawers(options) {
     const activeDrawerViewIds = { bottom: null, left: null, right: null };
     const lastMountedSyncSignature = { bottom: "", left: "", right: "" };
 
-    /** @type {{ availability: { bottom: boolean, left: boolean, right: boolean }, drawerMode?: "docked" | "overlay", onCommand: (command: { open?: boolean, side: WindowDrawerSide, type: "activate-view" | "set-open" | "toggle", viewId?: string }) => void, state: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean } } | null} */
+    /** @type {{ availability: { bottom: boolean, left: boolean, right: boolean }, drawerMode?: "docked" | "overlay", onCommand: (command: { open?: boolean, shellToggle?: boolean, side: WindowDrawerSide, type: "activate-view" | "set-open" | "toggle", viewId?: string }) => void, state: { bottomOpen: boolean, leftOpen: boolean, rightOpen: boolean } } | null} */
     let externalDrawerMirror = null;
     let drawerState = { ...options.record.drawerState };
     let lastSyncedRecordDrawerState = { ...options.record.drawerState };
@@ -593,10 +593,11 @@ export function createWindowDrawers(options) {
 
     /**
      * @param {WindowDrawerSide} side
-     * @param {boolean | null} [explicitOpen]
+     * @param {boolean | null} explicitOpen
+     * @param {boolean} recordLastDrawerOpenState
      * @returns {boolean}
      */
-    const toggleDrawer = (side, explicitOpen = null) => {
+    const applyDrawerToggle = (side, explicitOpen, recordLastDrawerOpenState) => {
         if (isDisposed() || !isValidDrawerSide(side)) {
             return false;
         }
@@ -606,8 +607,13 @@ export function createWindowDrawers(options) {
             }
             const command =
                 explicitOpen === null
-                    ? { side, type: /** @type {const} */ ("toggle") }
-                    : { open: Boolean(explicitOpen), side, type: /** @type {const} */ ("set-open") };
+                    ? { shellToggle: recordLastDrawerOpenState, side, type: /** @type {const} */ ("toggle") }
+                    : {
+                          open: Boolean(explicitOpen),
+                          shellToggle: recordLastDrawerOpenState,
+                          side,
+                          type: /** @type {const} */ ("set-open"),
+                      };
             externalDrawerMirror.onCommand(command);
             return true;
         }
@@ -623,14 +629,18 @@ export function createWindowDrawers(options) {
             const nextRightOpen = side === "right" ? true : drawerViews.right.length > 0 && drawerState.rightOpen;
             const { leftWidth, rightWidth } = computeClampedDrawerWidths(drawerState);
             if (shouldUseOverlaySideDrawers(nextLeftOpen, nextRightOpen, leftWidth, rightWidth)) {
-                const oppositeKey = DRAWER_SIDE_CONFIG[side === "left" ? "right" : "left"].openKey;
-                if (drawerState[oppositeKey]) {
+                const oppositeSide = side === "left" ? "right" : "left";
+                const oppositeKey = DRAWER_SIDE_CONFIG[oppositeSide].openKey;
+                if (drawerViews[oppositeSide].length > 0 && drawerState[oppositeKey]) {
                     patch[oppositeKey] = false;
                 }
             }
         }
         drawerState = { ...drawerState, ...patch };
-        callbacks.onDrawerStateChange(patch);
+        callbacks.onDrawerStateChange(
+            patch,
+            recordLastDrawerOpenState ? { recordLastDrawerOpenState: true } : undefined
+        );
         if (!isMountingPlugin()) {
             const wasOverlayActive = lastOverlayScrimActive;
             syncDrawerLayoutMode();
@@ -640,6 +650,14 @@ export function createWindowDrawers(options) {
         }
         return true;
     };
+
+    /**
+     * @param {WindowDrawerSide} side
+     * @param {boolean | null} [explicitOpen]
+     * @returns {boolean}
+     */
+    const toggleDrawer = (side, explicitOpen = null) =>
+        applyDrawerToggle(side, explicitOpen, true);
 
     const closeOverlayDrawers = () => {
         if (isDisposed() || root.dataset.drawerMode !== "overlay") {
@@ -852,7 +870,7 @@ export function createWindowDrawers(options) {
         },
         setDrawerOpen(side, open) {
             if (!isDisposed() && isValidDrawerSide(side)) {
-                toggleDrawer(side, open);
+                applyDrawerToggle(side, Boolean(open), false);
             }
         },
         setDrawerWidthLive(side, nextWidthPx) {
