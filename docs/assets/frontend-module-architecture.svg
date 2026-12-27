@@ -300,11 +300,11 @@
 
   <!-- Bottom Right: Static Types & Automated Guardrails -->
   <rect x="608" y="628" width="548" height="152" rx="7" class="sub-card" />
-  <text x="622" y="649" class="title-sm">2. Ambient Type Contracts (types/) and Automated CI Guardrails</text>
+  <text x="622" y="649" class="title-sm">2. Ambient Type Contracts (types/frontend/) and CI Guardrails</text>
 
   <rect x="622" y="661" width="254" height="56" rx="5" class="card-shared" />
-  <text x="634" y="679" class="label-md">types/*.d.ts + jsconfig.strict.json</text>
-  <text x="634" y="695" class="mono">5 .d.ts + strictNullChecks: true</text>
+  <text x="634" y="679" class="label-md">types/frontend/*.d.ts</text>
+  <text x="634" y="695" class="mono">5 .d.ts + jsconfig.strict.json</text>
   <text x="634" y="709" class="mono-muted">tsc --noEmit (0 build step)</text>
 
   <rect x="888" y="661" width="254" height="56" rx="5" class="card-rank0" />

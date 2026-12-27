@@ -14,6 +14,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${ROOT_DIR}/crates/stratomicon-app"
 ICONS_SRC_DIR="${APP_DIR}/icons"
 CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT_DIR}/build/cargo}"
+BUILD_PROFILE="release"
 RELEASE_BIN_DIR="${CARGO_TARGET_ROOT}/release"
 
 INSTALL_SCOPE="user"
@@ -49,7 +50,8 @@ Options:
   --prefix <dir>      Install or update into a custom prefix (<dir>/bin, <dir>/share/...).
   --with-server       Also build and install the standalone stratomicon-server binary.
   --with-wasm         Rebuild the optional Core PDF plugin WASM module before building.
-  --no-build          Skip cargo build and install existing release binaries from build/cargo/release/.
+  --dist              Build using the fat-LTO dist Cargo profile (smaller binary, slower build).
+  --no-build          Skip cargo build and install existing binaries from build/cargo/<profile>/.
   --uninstall         Remove installed Stratomicon binaries, desktop entry, and icons (keeps user data and vaults).
   -h, --help          Show this help message.
 
@@ -299,17 +301,22 @@ build_release_binaries() {
         "${ROOT_DIR}/scripts/build-plugin-wasm.sh"
     fi
 
-    echo "[build] Compiling release Stratomicon desktop application..."
+    local cargo_profile_args=(--release)
+    if [[ "$BUILD_PROFILE" == "dist" ]]; then
+        cargo_profile_args=(--profile dist)
+    fi
+
+    echo "[build] Compiling ${BUILD_PROFILE} Stratomicon desktop application..."
     (
         cd "$ROOT_DIR"
-        cargo build --release -p stratomicon-app
+        cargo build "${cargo_profile_args[@]}" -p stratomicon-app --bin stratomicon
     )
 
     if [[ "$WITH_SERVER" == "true" ]]; then
-        echo "[build] Compiling release stratomicon-server binary..."
+        echo "[build] Compiling ${BUILD_PROFILE} stratomicon-server binary..."
         (
             cd "$ROOT_DIR"
-            cargo build --release -p stratomicon-server
+            cargo build "${cargo_profile_args[@]}" -p stratomicon-server --bin stratomicon-server
         )
     fi
 }
@@ -440,6 +447,11 @@ parse_args() {
                 ;;
             --with-wasm)
                 WITH_WASM=true
+                shift
+                ;;
+            --dist)
+                BUILD_PROFILE="dist"
+                RELEASE_BIN_DIR="${CARGO_TARGET_ROOT}/dist"
                 shift
                 ;;
             --no-build)

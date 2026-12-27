@@ -1604,7 +1604,7 @@ mod tests {
             .plugin_info(&key, &mut || Ok(wasm_bytes.clone()), &limits)
             .expect("plugin_info must succeed");
         assert_eq!(info.plugin_id, "app-pdf");
-        assert_eq!(info.version, "0.10.0");
+        assert_eq!(info.version, "0.11.0");
         assert_eq!(
             info.commands,
             vec!["inspect_pdf".to_owned(), "plan_pdf_transform".to_owned()]

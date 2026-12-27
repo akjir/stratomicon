@@ -361,7 +361,9 @@
                 "args": [
                     "build",
                     "-p",
-                    "stratomicon-app"
+                    "stratomicon-app",
+                    "--bin",
+                    "stratomicon"
                 ],
                 "options": {
                     "cwd": "${workspaceFolder}"
@@ -385,6 +387,8 @@
                 "args": [
                     "build",
                     "-p",
+                    "stratomicon-server",
+                    "--bin",
                     "stratomicon-server"
                 ],
                 "options": {

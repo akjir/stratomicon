@@ -7,33 +7,21 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 pub use stratomicon_protocol::{
-    ActiveSchemaDto, AppendBlockRequestDto, BeginChangeGroupRequestDto, ChangeGroupSummaryDto,
-    ConfigScopeDto, ConfigSnapshotDto, ConfigureWebDavSyncRequestDto, CoreEventEnvelopeDto,
-    CreateEntityRequestDto, DeleteBlockRequestDto, DeletedFolderDto, DocumentHistoryListDto,
-    EntityDetailDto, EntityFilterDto, EntityMutationResultDto, EntityPageDto, EntitySummaryDto,
-    FileHandlerPreferenceDto, HistorySnapshotDto, IndexHealthSnapshotDto, IndexRepairReportDto,
-    IndexStatsDto, InsertBlockAfterRequestDto, LinkGraphDto, LinkGraphRequestDto,
-    LinkHandlerPreferenceDto, ListDocumentHistoryRequestDto, LockTelemetrySnapshotDto,
-    LogBatchRecordResponseDto, LogDeltaSnapshotDto, LogFileContentDto, LogFileSummaryDto,
-    LogRecordResponseDto, LogSnapshotDto, MemoryTrimReportDto, MoveBlockRequestDto,
-    MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto, PluginLogBatchEntryDto,
-    PurgeDocumentHistoryRequestDto, PurgeHistoryResultDto, QueryResultDto, RawNomSaveResultDto,
-    RawNomValidationDto, RawTextFileDetailDto, RemoveEntityFieldRequestDto, RenamedFolderDto,
-    ResolveSyncConflictRequestDto, ResolveSyncConflictResultDto, RestoreDocumentVersionRequestDto,
-    RestoreDocumentVersionResultDto, RuntimeStatusDto, ServerStatusDto, SetEntityFieldRequestDto,
-    SyncConflictDetailDto, SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto,
-    TestWebDavConnectionRequestDto, UpdateBlockRequestDto, VaultBinaryFileDto, VaultFileEntryDto,
-    VaultFileFilterDto, VaultFilePageDto, VaultMutationResultDto, VaultQueryDto,
-    VaultRegistrySnapshotDto, VaultSnapshotDto, WebDavConnectionTestResultDto, WebDavSyncConfigDto,
-    WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,
-    WorkspaceStateSnapshotDto,
+    AppendBlockRequestDto, BeginChangeGroupRequestDto, ConfigScopeDto,
+    ConfigureWebDavSyncRequestDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
+    DeleteBlockRequestDto, EntityFilterDto, InsertBlockAfterRequestDto, LinkGraphRequestDto,
+    ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto, PluginDescriptorDto,
+    PluginLogBatchEntryDto, PurgeDocumentHistoryRequestDto, RemoveEntityFieldRequestDto,
+    ResolveSyncConflictRequestDto, RestoreDocumentVersionRequestDto, RuntimeStatusDto,
+    ServerStatusDto, SetEntityFieldRequestDto, TestWebDavConnectionRequestDto,
+    UpdateBlockRequestDto, VaultFileFilterDto, VaultQueryDto, VaultSnapshotDto,
+    WorkspaceStateBatchUpdateDto,
 };
 
 pub use crate::system_fs::dto::{
-    ResolvedSystemFileOpenDto, SystemAppInfoDto, SystemDirListingDto, SystemFileBinaryDto,
-    SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto, SystemFsCompressOptionsDto,
-    SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto, SystemFsRecentsOptionsDto,
-    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
+    ResolvedSystemFileOpenDto, SystemFileBinaryDto, SystemFsCapabilitiesDto,
+    SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsListOptionsDto,
+    SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
 };
 
 /// Capability bit indicating support for opening verified vault files in external system apps.

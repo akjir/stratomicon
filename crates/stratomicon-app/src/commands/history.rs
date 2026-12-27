@@ -5,13 +5,12 @@
 //! `get_history_snapshot`, `restore_document_version`, `purge_document_history`,
 //! `purge_vault_history`).
 
+use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    DocumentHistoryListDto, HistorySnapshotDto, ListDocumentHistoryRequestDto,
-    PurgeDocumentHistoryRequestDto, PurgeHistoryResultDto, RestoreDocumentVersionRequestDto,
-    RestoreDocumentVersionResultDto,
+    ListDocumentHistoryRequestDto, PurgeDocumentHistoryRequestDto, RestoreDocumentVersionRequestDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -20,7 +19,7 @@ use crate::ipc::{AppState, IpcError};
 pub(crate) async fn get_history_snapshot(
     entry_id: String,
     state: State<'_, AppState>,
-) -> Result<HistorySnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -35,7 +34,7 @@ pub(crate) async fn get_history_snapshot(
 pub(crate) async fn list_document_history(
     request: Option<ListDocumentHistoryRequestDto>,
     state: State<'_, AppState>,
-) -> Result<DocumentHistoryListDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -54,7 +53,7 @@ pub(crate) async fn list_document_history(
 pub(crate) async fn purge_document_history(
     request: PurgeDocumentHistoryRequestDto,
     state: State<'_, AppState>,
-) -> Result<PurgeHistoryResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -66,9 +65,7 @@ pub(crate) async fn purge_document_history(
 
 /// Handles the `purge_vault_history` IPC command.
 #[tauri::command]
-pub(crate) async fn purge_vault_history(
-    state: State<'_, AppState>,
-) -> Result<PurgeHistoryResultDto, IpcError> {
+pub(crate) async fn purge_vault_history(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -83,7 +80,7 @@ pub(crate) async fn purge_vault_history(
 pub(crate) async fn restore_document_version(
     request: RestoreDocumentVersionRequestDto,
     state: State<'_, AppState>,
-) -> Result<RestoreDocumentVersionResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",

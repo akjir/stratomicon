@@ -163,6 +163,29 @@ class VerifySinceScopedTests(unittest.TestCase):
             self.assertIn("plugins:  app-docs", res.stdout)
             target.unlink()
 
+    def test_changed_maps_relocated_frontend_types_and_strict_jsconfig(self) -> None:
+        """Changes under types/frontend/ and root jsconfig.strict.json map to scoped frontend checks."""
+        dts_file = self.repo_dir / "types" / "frontend" / "runtime_transport.d.ts"
+        dts_file.parent.mkdir(parents=True, exist_ok=True)
+        dts_file.write_text("interface StratomiconTransport {}\n", encoding="utf-8", newline="\n")
+        dts_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertIn("frontend: shell transport", dts_res.stdout)
+        dts_file.unlink()
+
+        strict_cfg = self.repo_dir / "jsconfig.strict.json"
+        strict_cfg.write_text('{"extends": "./jsconfig.json"}\n', encoding="utf-8", newline="\n")
+        strict_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertIn("frontend: root", strict_res.stdout)
+        strict_cfg.unlink()
+
 
 class ResolveBashExecutableTests(unittest.TestCase):
     """Verifies Windows Bash lookup skips System32/WindowsApps WSL stubs in favor of Git Bash."""

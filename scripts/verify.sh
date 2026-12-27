@@ -43,6 +43,7 @@ RULES_TIMEOUT_SECS="${STRATOMICON_RULES_TIMEOUT_SECS:-$DEFAULT_RULES_TIMEOUT_SEC
 FRONTEND_SUITE_TIMEOUT_SECS="${STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS:-$DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS}"
 E2E_TIMEOUT_SECS="${STRATOMICON_E2E_TIMEOUT_SECS:-90}"
 VERIFY_STAMP_FILE="build/.verify-stamp"
+WASM_TARGET_DIR="${STRATOMICON_WASM_TARGET_DIR:-${CARGO_TARGET_DIR:-build/wasm}}"
 
 print_usage() {
     cat <<'EOF'
@@ -369,9 +370,9 @@ run_clippy_checks() {
 
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
         if [[ "$has_wasm32" == "true" ]]; then
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target wasm32-unknown-unknown -- -D warnings
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
         fi
     done
 }
@@ -475,7 +476,7 @@ run_rustdoc_checks() {
     RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --workspace --no-deps
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
-        RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --manifest-path "$manifest" --no-deps
+        RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-deps
     done
 }
 
@@ -486,7 +487,7 @@ run_rust_tests() {
     fi
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path "$manifest" --no-fail-fast
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-fail-fast
     done
 }
 
@@ -541,8 +542,8 @@ run_js_typecheck() {
         return 0
     fi
     run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.json
-    if [[ -f frontend/jsconfig.strict.json ]]; then
-        run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p frontend/jsconfig.strict.json
+    if [[ -f jsconfig.strict.json ]]; then
+        run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.strict.json
     fi
 }
 
@@ -916,17 +917,16 @@ run_scoped_verification() {
                     extra_js_tests+=(tests/frontend/plugin_iframe_sandbox.test.mjs tests/frontend/declarative_views.test.mjs)
                     rule_paths+=("$file_path")
                     ;;
-                frontend/app.js|frontend/index.html|frontend/jsconfig.strict.json|jsconfig.json)
+                frontend/app.js|frontend/index.html|jsconfig.strict.json|jsconfig.json)
                     frontends+=(root)
+                    ;;
+                types/frontend/*)
+                    frontends+=(transport shell)
                     ;;
                 frontend/*/*)
                     local fe_layer="${file_path#frontend/}"
                     fe_layer="${fe_layer%%/*}"
-                    if [[ "$fe_layer" == "types" ]]; then
-                        frontends+=(transport shell)
-                    else
-                        frontends+=("$fe_layer")
-                    fi
+                    frontends+=("$fe_layer")
                     ;;
                 tests/frontend/helpers/*)
                     frontends+=(all)
@@ -1045,11 +1045,11 @@ run_scoped_verification() {
         if [[ "$run_wasm" == "true" && -f plugins/core/app-pdf/wasm/Cargo.toml ]]; then
             echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
             run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/app-pdf/wasm/Cargo.toml -- --check
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --all-targets -- -D warnings
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
             if has_rust_target "wasm32-unknown-unknown"; then
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
             fi
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --no-fail-fast
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --no-fail-fast
         fi
     fi
 
@@ -1067,11 +1067,11 @@ run_scoped_verification() {
         if [[ "$item" == "app-pdf" && -f plugins/core/app-pdf/wasm/Cargo.toml ]] && ! printf '%s\n' "${unique_crates[@]:-}" | grep -Fxq "pdf-wasm"; then
             echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
             run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/app-pdf/wasm/Cargo.toml -- --check
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --all-targets -- -D warnings
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
             if has_rust_target "wasm32-unknown-unknown"; then
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
             fi
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --no-fail-fast
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --no-fail-fast
         fi
     done
     for item in "${extra_js_tests[@]}"; do

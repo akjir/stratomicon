@@ -86,10 +86,15 @@ pub fn try_run() -> Result<(), tauri::Error> {
     let app_state = AppState::new(RuntimeMode::LocalVault);
     install_crash_panic_hook(&app_state);
 
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_opener::init());
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.manage(platform_os::DesktopClipboardState::new());
+
+    let builder = builder
         .manage(app_state)
         .on_window_event(handle_window_event)
         .setup(|app| {
@@ -128,7 +133,18 @@ pub fn try_run() -> Result<(), tauri::Error> {
                 });
             },
         );
-    commands::register_ipc_handlers(builder).run(context)
+    let app = commands::register_ipc_handlers(builder).build(context)?;
+    app.run(|app_handle, event| {
+        #[cfg(not(target_os = "android"))]
+        if matches!(event, tauri::RunEvent::Exit) {
+            app_handle
+                .state::<platform_os::DesktopClipboardState>()
+                .cleanup();
+        }
+        #[cfg(target_os = "android")]
+        let _ = (app_handle, event);
+    });
+    Ok(())
 }
 
 /// Tracks desktop window geometry/state transitions and intercepts native close requests so

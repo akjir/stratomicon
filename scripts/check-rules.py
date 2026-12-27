@@ -2564,7 +2564,7 @@ def check_contract_frontend_and_overview_parity(
             errors,
         )
 
-    dts_path = root / "frontend" / "types" / "runtime_transport.d.ts"
+    dts_path = root / "types" / "frontend" / "runtime_transport.d.ts"
     if dts_path.is_file():
         iface_block = extract_brace_block(
             dts_path.read_text(encoding="utf-8"), "interface StratomiconTransport"
@@ -2577,7 +2577,7 @@ def check_contract_frontend_and_overview_parity(
                 expected_ts_methods.add(fe_method)
         for missing_method in sorted(expected_ts_methods - declared_ts_methods):
             errors.append(
-                f"api-contract: frontend/types/runtime_transport.d.ts StratomiconTransport "
+                f"api-contract: types/frontend/runtime_transport.d.ts StratomiconTransport "
                 f"missing method '{missing_method}'"
             )
 
@@ -2878,7 +2878,7 @@ def validate_task_arguments(
         is_tracked_file = (
             raw_argument.startswith("scripts/")
             or raw_argument.endswith(".toml")
-            or raw_argument == "jsconfig.json"
+            or raw_argument in {"jsconfig.json", "jsconfig.strict.json"}
         )
         if is_tracked_file and not (root / raw_argument).is_file():
             errors.append(
@@ -4118,8 +4118,13 @@ def main() -> int:
         files = [
             path
             for path in files
-            if path.relative_to(ROOT).as_posix().startswith(("frontend/", "tests/frontend/", "scripts/"))
-            and (path.suffix in {".js", ".mjs", ".css", ".html", ".ts", ".json"} or path.name == "jsconfig.json")
+            if (
+                path.relative_to(ROOT)
+                .as_posix()
+                .startswith(("frontend/", "types/", "tests/frontend/", "scripts/"))
+                and path.suffix in {".js", ".mjs", ".css", ".html", ".ts", ".json"}
+            )
+            or path.name in {"jsconfig.json", "jsconfig.strict.json"}
         ]
     elif args.scope == "plugins":
         files = [

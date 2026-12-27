@@ -62,7 +62,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
    - `NomPluginContext` (`frontend/plugin-host/nom_views.js`), and
    - `PluginFileHostContext` (`frontend/plugin-host/file_views.js`).
 4. **Runtime Version:** `context.ui.version` (`STRATOMICON_UI_VERSION`) MUST report a SemVer string. During the `0.2.0-draft` working cycle, `STRATOMICON_UI_VERSION` remains `"1.0.0"` and bumps to `"1.1.0"` upon explicit finalization of `STRAT-UIKIT 0.2.0`.
-5. **Static Contract Parity:** Every exported symbol, option shape, and return payload MUST match ambient `Ui*` and `StratomiconUi*` declarations in `frontend/types/stratomicon_ui.d.ts` (loaded via `frontend/types/*.d.ts` in `jsconfig.json`) with zero `tsc --noEmit -p jsconfig.json` errors and zero global name collisions with Core plugin typedefs.
+5. **Static Contract Parity:** Every exported symbol, option shape, and return payload MUST match ambient `Ui*` and `StratomiconUi*` declarations in `types/frontend/stratomicon_ui.d.ts` (loaded via `types/frontend/*.d.ts` in `jsconfig.json`) with zero `tsc --noEmit -p jsconfig.json` errors and zero global name collisions with Core plugin typedefs.
 
 ## 2. Security, DOM Safety, and Visual Conformance
 
@@ -221,7 +221,7 @@ Built-in host surfaces, including the zero-code declarative `.nom` view renderer
 | Rule ID | Section | Summary |
 | :--- | :--- | :--- |
 | `STRAT-UIKIT-001` | [1.2](#12-normative-conventions-and-dependencies-strat-uikit-001) | Normative keywords, companion dependencies, and Rule ID immutability. |
-| `STRAT-UIKIT-002` | [1.3](#13-frozen-namespace-injection-and-module-isolation-strat-uikit-002) | Subtree isolation, deep immutability, universal `context.ui` injection (7 namespaces), version, and `frontend/types/stratomicon_ui.d.ts` parity. |
+| `STRAT-UIKIT-002` | [1.3](#13-frozen-namespace-injection-and-module-isolation-strat-uikit-002) | Subtree isolation, deep immutability, universal `context.ui` injection (7 namespaces), version, and `types/frontend/stratomicon_ui.d.ts` parity. |
 | `STRAT-UIKIT-003` | [2.1](#21-safe-dom-construction-and-prototype-hardening-strat-uikit-003) | Forbidden sinks, blocked tags, attribute trimming/filtering, SVG shape allowlist, text-safe children, and finite bounds. |
 | `STRAT-UIKIT-004` | [2.2](#22-stylesheet-ownership-token-compliance-and-extensibility-strat-uikit-004) | `.skit-*` stylesheet load order, Tier 2 token exclusivity, `<= 1200` z-index ceiling, `STRAT-UI` metrics, `html[data-motion="reduce"]` parity, and non-destructive extension. |
 | `STRAT-UIKIT-005` | [3.1](#31-safe-dom-and-geometry-contextuidom-strat-uikit-005) | Safe DOM construction, class composition, SVG icons, keycaps, editable-target checks, and geometry helpers. |

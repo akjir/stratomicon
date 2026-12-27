@@ -4,18 +4,16 @@
 //! Vault lifecycle, registry, runtime status, and embedded server IPC commands.
 
 use stratomicon_core::CoreError;
+use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
-use crate::dto::{
-    MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultMutationResultDto,
-    VaultRegistrySnapshotDto, VaultSnapshotDto,
-};
+use crate::dto::VaultSnapshotDto;
 use crate::ipc::{AppState, IpcError};
 
 /// Handles the `close_vault` IPC command, cleanly unloading the active vault and external plugins.
 #[tauri::command]
-pub(crate) async fn close_vault(state: State<'_, AppState>) -> Result<RuntimeStatusDto, IpcError> {
+pub(crate) async fn close_vault(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -32,7 +30,7 @@ pub(crate) async fn create_vault(
     vault_name: String,
     seed_if_empty: Option<bool>,
     state: State<'_, AppState>,
-) -> Result<VaultMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -48,9 +46,7 @@ pub(crate) async fn create_vault(
 
 /// Handles the `get_runtime_status` IPC command.
 #[tauri::command]
-pub(crate) async fn get_runtime_status(
-    state: State<'_, AppState>,
-) -> Result<RuntimeStatusDto, IpcError> {
+pub(crate) async fn get_runtime_status(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "transport",
@@ -62,9 +58,7 @@ pub(crate) async fn get_runtime_status(
 
 /// Handles the `get_server_status` IPC command.
 #[tauri::command]
-pub(crate) async fn get_server_status(
-    state: State<'_, AppState>,
-) -> Result<ServerStatusDto, IpcError> {
+pub(crate) async fn get_server_status(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "transport",
@@ -76,9 +70,7 @@ pub(crate) async fn get_server_status(
 
 /// Handles the `list_vaults` IPC command.
 #[tauri::command]
-pub(crate) async fn list_vaults(
-    state: State<'_, AppState>,
-) -> Result<VaultRegistrySnapshotDto, IpcError> {
+pub(crate) async fn list_vaults(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -94,7 +86,7 @@ pub(crate) async fn move_vault(
     vault_id: String,
     new_parent_path: String,
     state: State<'_, AppState>,
-) -> Result<VaultMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -111,7 +103,7 @@ pub(crate) async fn open_vault(
     seed_if_empty: Option<bool>,
     must_exist: Option<bool>,
     state: State<'_, AppState>,
-) -> Result<VaultSnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     let require_existing = must_exist.unwrap_or(false);
     let debug_message = if require_existing {
         "Handled open_vault (existing) IPC request."
@@ -134,7 +126,7 @@ pub(crate) async fn open_vault(
 pub(crate) async fn remove_vault_from_list(
     vault_id: String,
     state: State<'_, AppState>,
-) -> Result<VaultRegistrySnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -150,7 +142,7 @@ pub(crate) async fn rename_vault(
     vault_id: String,
     new_name: String,
     state: State<'_, AppState>,
-) -> Result<VaultMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -165,7 +157,7 @@ pub(crate) async fn rename_vault(
 pub(crate) async fn set_vault_path(
     raw_path: String,
     state: State<'_, AppState>,
-) -> Result<RuntimeStatusDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "transport",
@@ -177,7 +169,7 @@ pub(crate) async fn set_vault_path(
 
 /// Handles the `start_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
-pub(crate) async fn start_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
+pub(crate) async fn start_server(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "transport",
@@ -189,7 +181,7 @@ pub(crate) async fn start_server(state: State<'_, AppState>) -> Result<ServerSta
 
 /// Handles the `stop_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
-pub(crate) async fn stop_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
+pub(crate) async fn stop_server(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "transport",
@@ -201,9 +193,7 @@ pub(crate) async fn stop_server(state: State<'_, AppState>) -> Result<ServerStat
 
 /// Handles the `trim_memory` IPC command, evicting cached WASM modules and shrinking `SQLite` cache.
 #[tauri::command]
-pub(crate) async fn trim_memory(
-    state: State<'_, AppState>,
-) -> Result<MemoryTrimReportDto, IpcError> {
+pub(crate) async fn trim_memory(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "transport",

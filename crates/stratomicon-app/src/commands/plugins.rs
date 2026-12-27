@@ -4,10 +4,10 @@
 //! Plugin lifecycle, trust policy, WASM approval, and command invocation IPC commands.
 
 use serde_json::Value as JsonValue;
+use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
-use crate::dto::PluginDescriptorDto;
 use crate::ipc::{AppState, IpcError};
 
 /// Handles the `invoke_plugin_command` IPC command.
@@ -17,7 +17,7 @@ pub(crate) async fn invoke_plugin_command(
     command: String,
     payload: Option<JsonValue>,
     state: State<'_, AppState>,
-) -> Result<JsonValue, IpcError> {
+) -> Result<Response, IpcError> {
     let request_payload = payload.unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
     commands::run_blocking_ipc(
         state.inner(),
@@ -34,9 +34,7 @@ pub(crate) async fn invoke_plugin_command(
 
 /// Handles the `list_plugins` IPC command.
 #[tauri::command]
-pub(crate) async fn list_plugins(
-    state: State<'_, AppState>,
-) -> Result<Vec<PluginDescriptorDto>, IpcError> {
+pub(crate) async fn list_plugins(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -51,7 +49,7 @@ pub(crate) async fn list_plugins(
 pub(crate) async fn set_allow_external_plugins(
     allowed: bool,
     state: State<'_, AppState>,
-) -> Result<Vec<PluginDescriptorDto>, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -66,7 +64,7 @@ pub(crate) async fn set_allow_external_plugins(
 pub(crate) async fn set_global_wasm_enabled(
     enabled: bool,
     state: State<'_, AppState>,
-) -> Result<Vec<PluginDescriptorDto>, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -82,7 +80,7 @@ pub(crate) async fn set_plugin_enabled(
     plugin_id: String,
     enabled: bool,
     state: State<'_, AppState>,
-) -> Result<PluginDescriptorDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -98,7 +96,7 @@ pub(crate) async fn set_plugin_host_permissions(
     plugin_id: String,
     permissions: Vec<String>,
     state: State<'_, AppState>,
-) -> Result<PluginDescriptorDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -114,7 +112,7 @@ pub(crate) async fn set_plugin_wasm_approval(
     plugin_id: String,
     approved: bool,
     state: State<'_, AppState>,
-) -> Result<PluginDescriptorDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",

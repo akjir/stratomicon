@@ -44,6 +44,7 @@ IGNORED_TOP_PREFIXES = (
     "docs/",
     "scripts/",
     "tests/",
+    "types/",
     ".agents/",
     ".github/",
 )
@@ -54,6 +55,7 @@ IGNORED_ROOT_FILES = frozenset(
         "Cargo.toml",
         "README.md",
         "jsconfig.json",
+        "jsconfig.strict.json",
         "rust-toolchain.toml",
         "stratomicon.code-workspace",
     }
@@ -369,8 +371,6 @@ def classify_changed_paths(
             continue
 
         if rel_path.startswith("frontend/"):
-            if rel_path.startswith("frontend/types/") or rel_path.endswith("jsconfig.strict.json"):
-                continue
             if pathlib.PurePosixPath(rel_path).suffix.lower() in FRONTEND_PROD_EXTENSIONS:
                 if "stratomicon-app" in crates_by_name and file_exists_in_head(
                     root, crates_by_name["stratomicon-app"].manifest_rel
@@ -786,24 +786,19 @@ def compute_planned_edits(
                         read_rel(abi_rel), PDF_WASM_ABI_VERSION_RE, new_ver, abi_rel
                     ),
                 )
-            plugin_tests_rel = "crates/stratomicon-plugin/tests/plugin_system.rs"
-            if (root / plugin_tests_rel).is_file():
-                info_re = re.compile(r'(assert_eq!\(info\.version,\s*")(\d+\.\d+\.\d+)("\);)')
-                text = read_rel(plugin_tests_rel)
-                if info_re.search(text):
-                    write_rel(
-                        plugin_tests_rel,
-                        replace_single_pattern(text, info_re, new_ver, plugin_tests_rel),
-                    )
-            packaging_tests_rel = "crates/stratomicon-plugin/tests/plugin_packaging.rs"
-            if (root / packaging_tests_rel).is_file():
-                info_re = re.compile(r'(assert_eq!\(info\.version,\s*")(\d+\.\d+\.\d+)("\);)')
-                text = read_rel(packaging_tests_rel)
-                if info_re.search(text):
-                    write_rel(
-                        packaging_tests_rel,
-                        replace_single_pattern(text, info_re, new_ver, packaging_tests_rel),
-                    )
+            info_re = re.compile(r'(assert_eq!\(info\.version,\s*")(\d+\.\d+\.\d+)("\);)')
+            for mirror_rel in (
+                "crates/stratomicon-plugin/tests/plugin_system.rs",
+                "crates/stratomicon-plugin/tests/plugin_packaging.rs",
+                "crates/stratomicon-plugin/src/wasm_runtime/wasmi_engine.rs",
+            ):
+                if (root / mirror_rel).is_file():
+                    text = read_rel(mirror_rel)
+                    if info_re.search(text):
+                        write_rel(
+                            mirror_rel,
+                            replace_single_pattern(text, info_re, new_ver, mirror_rel),
+                        )
             notes.append(
                 "Note: Run scripts/build-plugin-wasm.sh to rebuild plugins/core/app-pdf/pdf_toolkit.wasm."
             )

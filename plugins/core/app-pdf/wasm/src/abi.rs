@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 2;
 pub const MAX_GUEST_JSON_BYTES: usize = 1024 * 1024;
 
 /// Static JSON payload returned by `stratomicon_plugin_info` (`ABI v2`).
-const PLUGIN_INFO_JSON: &str = r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.10.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;
+const PLUGIN_INFO_JSON: &str = r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.11.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "stratomicon_host")]
@@ -334,10 +334,14 @@ mod tests {
     }
 
     #[test]
-    fn plugin_info_declares_app_pdf_0_10_0_and_both_commands() {
+    fn plugin_info_declares_app_pdf_package_version_and_both_commands() {
         assert!(PLUGIN_INFO_JSON.contains("\"abiVersion\":2"));
         assert!(PLUGIN_INFO_JSON.contains("\"pluginId\":\"app-pdf\""));
-        assert!(PLUGIN_INFO_JSON.contains("\"version\":\"0.10.0\""));
+        assert!(PLUGIN_INFO_JSON.contains(concat!(
+            "\"version\":\"",
+            env!("CARGO_PKG_VERSION"),
+            "\""
+        )));
         assert!(PLUGIN_INFO_JSON.contains("\"inspect_pdf\""));
         assert!(PLUGIN_INFO_JSON.contains("\"plan_pdf_transform\""));
         assert_eq!(ABI_VERSION, 2);

@@ -236,7 +236,7 @@ pub struct CoreBridgeContract {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendTransportContract {
-    /// Exact `camelCase` method name on `StratomiconTransport` (`frontend/types/runtime_transport.d.ts`).
+    /// Exact `camelCase` method name on `StratomiconTransport` (`types/frontend/runtime_transport.d.ts`).
     pub method: String,
     /// True when registered in `SHARED_RPC_SPECS` (`frontend/transport/shared.js`).
     pub shared_rpc: bool,

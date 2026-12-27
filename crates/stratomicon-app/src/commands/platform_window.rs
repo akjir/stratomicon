@@ -12,6 +12,7 @@ use serde_json::Value as JsonValue;
 use stratomicon_core::{ConfigScope, ConfigValue};
 use stratomicon_core::{LogLevel, LogSubsystem};
 use stratomicon_protocol::CoreBridge;
+use tauri::ipc::Response;
 #[cfg(not(target_os = "android"))]
 use tauri::Manager;
 use tauri::{AppHandle, State, WebviewWindow};
@@ -92,17 +93,19 @@ pub(crate) async fn open_external_url(
     url: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let outcome = platform_os::open_url_externally(&app_handle, &url);
-        record_external_open_log(&core, "transport.open_external_url", &outcome);
-        outcome
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::ExternalOpenFailed,
+        "transport",
+        "Handled open_external_url IPC request.",
+        move || {
+            let outcome = platform_os::open_url_externally(&app_handle, &url);
+            record_external_open_log(&core, "transport.open_external_url", &outcome);
+            outcome
+        },
+    )
     .await
-    .map_err(|_| IpcError::ExternalOpenFailed)??;
-    commands::log_debug("transport", "Handled open_external_url IPC request.");
-    Ok(())
 }
 
 /// Handles the `open_file_externally` IPC command for validated files inside the active vault.
@@ -111,18 +114,20 @@ pub(crate) async fn open_file_externally(
     relative_path: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let absolute_path = core.resolve_vault_file_path(&relative_path)?;
-        let outcome = platform_os::open_path_externally(&app_handle, &absolute_path);
-        record_external_open_log(&core, "transport.open_file_externally", &outcome);
-        outcome
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::ExternalOpenFailed,
+        "transport",
+        "Handled open_file_externally IPC request.",
+        move || {
+            let absolute_path = core.resolve_vault_file_path(&relative_path)?;
+            let outcome = platform_os::open_path_externally(&app_handle, &absolute_path);
+            record_external_open_log(&core, "transport.open_file_externally", &outcome);
+            outcome
+        },
+    )
     .await
-    .map_err(|_| IpcError::ExternalOpenFailed)??;
-    commands::log_debug("transport", "Handled open_file_externally IPC request.");
-    Ok(())
 }
 
 /// Handles the `open_local_path_in_file_manager` IPC command revealing a validated local path in the OS file manager.
@@ -131,20 +136,19 @@ pub(crate) async fn open_local_path_in_file_manager(
     path: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let outcome = platform_os::open_local_path_in_file_manager(&app_handle, &path);
-        record_external_open_log(&core, "transport.open_local_path_in_file_manager", &outcome);
-        outcome
-    })
-    .await
-    .map_err(|_| IpcError::ExternalOpenFailed)??;
-    commands::log_debug(
+    commands::run_blocking_ipc_with_error(
+        IpcError::ExternalOpenFailed,
         "transport",
         "Handled open_local_path_in_file_manager IPC request.",
-    );
-    Ok(())
+        move || {
+            let outcome = platform_os::open_local_path_in_file_manager(&app_handle, &path);
+            record_external_open_log(&core, "transport.open_local_path_in_file_manager", &outcome);
+            outcome
+        },
+    )
+    .await
 }
 
 /// Handles the `pick_file` IPC command without blocking the `WebView` event loop.
@@ -152,15 +156,15 @@ pub(crate) async fn open_local_path_in_file_manager(
 pub(crate) async fn pick_file(
     options: Option<FilePickerOptionsDto>,
     app_handle: AppHandle,
-) -> Result<Option<String>, IpcError> {
+) -> Result<Response, IpcError> {
     let picker_options = options.unwrap_or_default();
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        platform_os::pick_file(&app_handle, &picker_options)
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::FilePickerUnavailable,
+        "transport",
+        "Handled pick_file IPC request.",
+        move || platform_os::pick_file(&app_handle, &picker_options),
+    )
     .await
-    .map_err(|_| IpcError::FilePickerUnavailable)??;
-    commands::log_debug("transport", "Handled pick_file IPC request.");
-    Ok(selected)
 }
 
 /// Handles the `pick_files` IPC command without blocking the `WebView` event loop.
@@ -168,15 +172,15 @@ pub(crate) async fn pick_file(
 pub(crate) async fn pick_files(
     options: Option<FilePickerOptionsDto>,
     app_handle: AppHandle,
-) -> Result<Vec<String>, IpcError> {
+) -> Result<Response, IpcError> {
     let picker_options = options.unwrap_or_default();
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        platform_os::pick_files(&app_handle, &picker_options)
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::FilePickerUnavailable,
+        "transport",
+        "Handled pick_files IPC request.",
+        move || platform_os::pick_files(&app_handle, &picker_options),
+    )
     .await
-    .map_err(|_| IpcError::FilePickerUnavailable)??;
-    commands::log_debug("transport", "Handled pick_files IPC request.");
-    Ok(selected)
 }
 
 /// Handles the `pick_folder` IPC command without blocking the `WebView` event loop.
@@ -185,14 +189,14 @@ pub(crate) async fn pick_folder(
     initial_path: Option<String>,
     title: Option<String>,
     app_handle: AppHandle,
-) -> Result<Option<String>, IpcError> {
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        platform_os::pick_folder(&app_handle, initial_path.as_deref(), title.as_deref())
-    })
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc_with_error(
+        IpcError::FolderPickerUnavailable,
+        "transport",
+        "Handled pick_folder IPC request.",
+        move || platform_os::pick_folder(&app_handle, initial_path.as_deref(), title.as_deref()),
+    )
     .await
-    .map_err(|_| IpcError::FolderPickerUnavailable)??;
-    commands::log_debug("transport", "Handled pick_folder IPC request.");
-    Ok(selected)
 }
 
 /// Resolves the canonical desktop window frame mode (`"custom"` or `"native"`) from module config.
@@ -218,18 +222,20 @@ pub(crate) async fn reveal_file_in_explorer(
     relative_path: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let absolute_path = core.resolve_vault_file_path(&relative_path)?;
-        let outcome = platform_os::reveal_file_in_explorer(&app_handle, &absolute_path);
-        record_external_open_log(&core, "transport.reveal_file_in_explorer", &outcome);
-        outcome
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::ExternalOpenFailed,
+        "transport",
+        "Handled reveal_file_in_explorer IPC request.",
+        move || {
+            let absolute_path = core.resolve_vault_file_path(&relative_path)?;
+            let outcome = platform_os::reveal_file_in_explorer(&app_handle, &absolute_path);
+            record_external_open_log(&core, "transport.reveal_file_in_explorer", &outcome);
+            outcome
+        },
+    )
     .await
-    .map_err(|_| IpcError::ExternalOpenFailed)??;
-    commands::log_debug("transport", "Handled reveal_file_in_explorer IPC request.");
-    Ok(())
 }
 
 /// Handles the `reveal_vault_in_explorer` IPC command.
@@ -238,18 +244,20 @@ pub(crate) async fn reveal_vault_in_explorer(
     vault_id: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     let core = state.inner().core().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let directory = core.resolve_vault_directory_path(&vault_id)?;
-        let outcome = platform_os::reveal_directory_in_explorer(&app_handle, &directory);
-        record_external_open_log(&core, "transport.reveal_vault_in_explorer", &outcome);
-        outcome
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::ExternalOpenFailed,
+        "transport",
+        "Handled reveal_vault_in_explorer IPC request.",
+        move || {
+            let directory = core.resolve_vault_directory_path(&vault_id)?;
+            let outcome = platform_os::reveal_directory_in_explorer(&app_handle, &directory);
+            record_external_open_log(&core, "transport.reveal_vault_in_explorer", &outcome);
+            outcome
+        },
+    )
     .await
-    .map_err(|_| IpcError::ExternalOpenFailed)??;
-    commands::log_debug("transport", "Handled reveal_vault_in_explorer IPC request.");
-    Ok(())
 }
 
 /// Handles the `save_file` IPC command without blocking the `WebView` event loop.
@@ -257,15 +265,15 @@ pub(crate) async fn reveal_vault_in_explorer(
 pub(crate) async fn save_file(
     options: Option<FilePickerOptionsDto>,
     app_handle: AppHandle,
-) -> Result<Option<String>, IpcError> {
+) -> Result<Response, IpcError> {
     let picker_options = options.unwrap_or_default();
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        platform_os::save_file(&app_handle, &picker_options)
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::FilePickerUnavailable,
+        "transport",
+        "Handled save_file IPC request.",
+        move || platform_os::save_file(&app_handle, &picker_options),
+    )
     .await
-    .map_err(|_| IpcError::FilePickerUnavailable)??;
-    commands::log_debug("transport", "Handled save_file IPC request.");
-    Ok(selected)
 }
 
 /// Closes the main desktop window cleanly after flushing window state and allowing close (no-op on Android).
@@ -312,9 +320,9 @@ pub(crate) fn window_minimize(window: WebviewWindow, state: State<'_, AppState>)
                 .record_explicit_mode(WindowStartupState::Minimized)
                 .is_some()
         {
-            tauri::async_runtime::spawn_blocking(move || {
+            commands::spawn_blocking_detached(Box::new(move || {
                 let _ = tracker.flush_now();
-            });
+            }));
         }
     }
     #[cfg(target_os = "android")]
@@ -364,9 +372,9 @@ pub(crate) fn window_toggle_maximize(
             toggle_succeeded,
             dto.maximized,
         ) {
-            tauri::async_runtime::spawn_blocking(move || {
+            commands::spawn_blocking_detached(Box::new(move || {
                 let _ = tracker.flush_now();
-            });
+            }));
         }
         dto
     }
@@ -382,23 +390,25 @@ pub(crate) async fn write_clipboard_text(
     text: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     let byte_length = text.len();
     let core = state.inner().core().clone();
     if let Err(error) = platform_os::validate_clipboard_text(&text) {
         let outcome = Err(error);
         record_clipboard_write_log(&core, byte_length, &outcome);
-        return outcome;
+        return Err(outcome.err().unwrap_or(IpcError::InvalidClipboardText));
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        let outcome = platform_os::write_validated_clipboard_text(&app_handle, text);
-        record_clipboard_write_log(&core, byte_length, &outcome);
-        outcome
-    })
+    commands::run_blocking_ipc_with_error(
+        IpcError::ClipboardWriteFailed,
+        "transport",
+        "Handled write_clipboard_text IPC request.",
+        move || {
+            let outcome = platform_os::write_validated_clipboard_text(&app_handle, text);
+            record_clipboard_write_log(&core, byte_length, &outcome);
+            outcome
+        },
+    )
     .await
-    .map_err(|_| IpcError::ClipboardWriteFailed)??;
-    commands::log_debug("transport", "Handled write_clipboard_text IPC request.");
-    Ok(())
 }
 
 /// Builds a [`WindowStateDto`] from a raw desktop [`tauri::Window`] handle without locking `CoreApi`.

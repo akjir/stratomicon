@@ -38,7 +38,7 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
         ```bash
         cd "<worktree>" && CARGO_TARGET_DIR="../stratomicon-wt/.target" timeout 300 scripts/verify.sh --changed --since main
         ```
-        Add direct `tsc --noEmit -p jsconfig.json && tsc --noEmit -p frontend/jsconfig.strict.json` (never `npx tsc`) if JS/TS/plugin files conflicted.
+        Add direct `tsc --noEmit -p jsconfig.json && tsc --noEmit -p jsconfig.strict.json` (never `npx tsc`) if JS/TS/plugin files conflicted.
      6. **Bounded rebase-fallout repair (max 2 passes, strictly inside `<worktree>`):** If Step 2.5 fails due to unambiguous rebase-integration fallout (missing import, merged union type mismatch, missing callback forwarding in a newly landed file), fix it minimally inside `<worktree>`, commit the fix on `wt/<slug>` (preserving the Step 4 staging guard), and re-run Step 2.5. If it still fails after 2 passes or requires design choices, stop without mutating `main` and report the failure with `wt/<slug>` intact.
      7. Once Step 2.5 passes with clean `<worktree>`, re-run `scripts/wt.sh merge-squash <slug>` on `main` and proceed directly to Step 3 (if `wt/<slug>` is now 0 commits ahead of `main` because `main` already includes all changes, stop without mutating `main` and ask whether to run `/wt-merge discard <slug>`).
    - **If the squashed diff is empty (`git diff --cached --quiet`):** Stop without creating an empty commit on `main`; inform the user and ask whether to run `/wt-merge discard <slug>`.

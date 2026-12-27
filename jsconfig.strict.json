@@ -1,0 +1,10 @@
+{
+    "extends": "./jsconfig.json",
+    "compilerOptions": {
+        "strictNullChecks": true
+    },
+    "include": [
+        "types/frontend/*.d.ts",
+        "frontend/**/*.js"
+    ]
+}

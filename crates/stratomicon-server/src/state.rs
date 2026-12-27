@@ -3,6 +3,7 @@
 
 //! Thread-safe server state composing [`CoreBridge`] with HTTP/MCP host policies and SSE fan-out.
 
+use std::any::Any;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::fs;
 use std::net::SocketAddr;
@@ -702,6 +703,19 @@ where
     F: FnOnce() -> Result<T, ServerError> + Send + 'static,
     T: Send + 'static,
 {
+    let boxed: Box<dyn FnOnce() -> Result<Box<dyn Any + Send>, ServerError> + Send + 'static> =
+        Box::new(move || operation().map(|value| Box::new(value) as Box<dyn Any + Send>));
+    let value = spawn_blocking_boxed(boxed).await?;
+    value
+        .downcast::<T>()
+        .map(|unboxed| *unboxed)
+        .map_err(|_| ServerError::StateUnavailable)
+}
+
+/// Executes a type-erased blocking closure through one shared Tokio blocking task vtable.
+async fn spawn_blocking_boxed(
+    operation: Box<dyn FnOnce() -> Result<Box<dyn Any + Send>, ServerError> + Send + 'static>,
+) -> Result<Box<dyn Any + Send>, ServerError> {
     tokio::task::spawn_blocking(operation)
         .await
         .map_err(|_| ServerError::StateUnavailable)?
@@ -930,5 +944,29 @@ mod tests {
             explicit_outcome.is_ok(),
             "explicit valid UTF-8 raw_path must still open: {explicit_outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_blocking_returns_typed_values_and_propagates_server_errors() {
+        let computed = run_blocking(|| Ok::<usize, ServerError>(42))
+            .await
+            .expect("blocking ok result");
+        assert_eq!(computed, 42);
+
+        let err = run_blocking(|| {
+            Err::<usize, ServerError>(ServerError::BadRequest {
+                code: "test_bad_request",
+                message: "invalid input",
+            })
+        })
+        .await
+        .expect_err("blocking error must propagate");
+        assert!(matches!(
+            err,
+            ServerError::BadRequest {
+                code: "test_bad_request",
+                ..
+            }
+        ));
     }
 }

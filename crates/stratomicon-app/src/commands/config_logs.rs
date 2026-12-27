@@ -7,20 +7,17 @@ use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
 use stratomicon_protocol::normalize_json_log_fields;
+use tauri::ipc::Response;
 use tauri::{AppHandle, State};
 
 use crate::commands::{self, platform_window};
-use crate::dto::{
-    ConfigScopeDto, ConfigSnapshotDto, LockTelemetrySnapshotDto, LogBatchRecordResponseDto,
-    LogDeltaSnapshotDto, LogFileContentDto, LogFileSummaryDto, LogRecordResponseDto,
-    LogSnapshotDto, PluginLogBatchEntryDto,
-};
+use crate::dto::{ConfigScopeDto, PluginLogBatchEntryDto};
 use crate::ipc::{AppState, IpcError};
 use crate::platform_os;
 
 /// Handles the `clear_logs` IPC command.
 #[tauri::command]
-pub(crate) async fn clear_logs(state: State<'_, AppState>) -> Result<LogSnapshotDto, IpcError> {
+pub(crate) async fn clear_logs(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "core",
@@ -32,7 +29,7 @@ pub(crate) async fn clear_logs(state: State<'_, AppState>) -> Result<LogSnapshot
 
 /// Handles the `get_config` IPC command.
 #[tauri::command]
-pub(crate) async fn get_config(state: State<'_, AppState>) -> Result<ConfigSnapshotDto, IpcError> {
+pub(crate) async fn get_config(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "core",
@@ -44,15 +41,13 @@ pub(crate) async fn get_config(state: State<'_, AppState>) -> Result<ConfigSnaps
 
 /// Handles the `get_lock_telemetry` IPC command without locking `CoreApi`.
 #[tauri::command]
-pub(crate) async fn get_lock_telemetry(
-    state: State<'_, AppState>,
-) -> Result<LockTelemetrySnapshotDto, IpcError> {
-    Ok(state.inner().core().lock_telemetry_snapshot())
+pub(crate) async fn get_lock_telemetry(state: State<'_, AppState>) -> Result<Response, IpcError> {
+    commands::encode_ipc_json(&state.inner().core().lock_telemetry_snapshot())
 }
 
 /// Handles the `get_logs` IPC command.
 #[tauri::command]
-pub(crate) async fn get_logs(state: State<'_, AppState>) -> Result<LogSnapshotDto, IpcError> {
+pub(crate) async fn get_logs(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "core",
@@ -64,10 +59,8 @@ pub(crate) async fn get_logs(state: State<'_, AppState>) -> Result<LogSnapshotDt
 
 /// Handles the `reset_lock_telemetry` IPC command without locking `CoreApi`.
 #[tauri::command]
-pub(crate) async fn reset_lock_telemetry(
-    state: State<'_, AppState>,
-) -> Result<LockTelemetrySnapshotDto, IpcError> {
-    Ok(state.inner().core().reset_lock_telemetry())
+pub(crate) async fn reset_lock_telemetry(state: State<'_, AppState>) -> Result<Response, IpcError> {
+    commands::encode_ipc_json(&state.inner().core().reset_lock_telemetry())
 }
 
 /// Handles the `log_event` IPC command for shell and UI diagnostic events.
@@ -79,7 +72,7 @@ pub(crate) async fn log_event(
     fields: Option<BTreeMap<String, JsonValue>>,
     message: Option<String>,
     state: State<'_, AppState>,
-) -> Result<LogRecordResponseDto, IpcError> {
+) -> Result<Response, IpcError> {
     let resolved_fields = normalize_json_log_fields(fields.as_ref());
     commands::run_blocking_ipc(state.inner(), "core", "", move |app_state| {
         app_state.core().log_event(
@@ -98,7 +91,7 @@ pub(crate) async fn log_event(
 pub(crate) async fn plugin_clear_logs(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<LogSnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_clear_logs(&plugin_id)
     })
@@ -112,7 +105,7 @@ pub(crate) async fn plugin_get_config(
     scope: ConfigScopeDto,
     key: Option<String>,
     state: State<'_, AppState>,
-) -> Result<JsonValue, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -131,7 +124,7 @@ pub(crate) async fn plugin_get_config(
 pub(crate) async fn plugin_get_lock_telemetry(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<LockTelemetrySnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_get_lock_telemetry(&plugin_id)
     })
@@ -143,7 +136,7 @@ pub(crate) async fn plugin_get_lock_telemetry(
 pub(crate) async fn plugin_get_logs(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<LogSnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_get_logs(&plugin_id)
     })
@@ -156,7 +149,7 @@ pub(crate) async fn plugin_get_logs_since(
     plugin_id: String,
     after_seq: u64,
     state: State<'_, AppState>,
-) -> Result<LogDeltaSnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state
             .core()
@@ -170,7 +163,7 @@ pub(crate) async fn plugin_get_logs_since(
 pub(crate) async fn plugin_list_log_files(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<Vec<LogFileSummaryDto>, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_list_log_files(&plugin_id)
     })
@@ -183,7 +176,7 @@ pub(crate) async fn plugin_log_batch(
     plugin_id: String,
     entries: Vec<PluginLogBatchEntryDto>,
     state: State<'_, AppState>,
-) -> Result<LogBatchRecordResponseDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_log_batch(&plugin_id, &entries)
     })
@@ -199,7 +192,7 @@ pub(crate) async fn plugin_log_event(
     fields: Option<BTreeMap<String, JsonValue>>,
     message: Option<String>,
     state: State<'_, AppState>,
-) -> Result<LogRecordResponseDto, IpcError> {
+) -> Result<Response, IpcError> {
     let resolved_fields = normalize_json_log_fields(fields.as_ref());
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_log_event(
@@ -219,7 +212,7 @@ pub(crate) async fn plugin_read_log_file(
     plugin_id: String,
     file_name: String,
     state: State<'_, AppState>,
-) -> Result<LogFileContentDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state
             .core()
@@ -233,7 +226,7 @@ pub(crate) async fn plugin_read_log_file(
 pub(crate) async fn plugin_reset_lock_telemetry(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<LockTelemetrySnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_reset_lock_telemetry(&plugin_id)
     })
@@ -246,7 +239,7 @@ pub(crate) async fn plugin_reveal_logs_directory(
     plugin_id: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         let directory = app_state.core().plugin_resolve_log_directory(&plugin_id)?;
         platform_os::reveal_directory_in_explorer(&app_handle, &directory)
@@ -261,7 +254,7 @@ pub(crate) async fn plugin_remove_config_option(
     scope: Option<ConfigScopeDto>,
     key: String,
     state: State<'_, AppState>,
-) -> Result<JsonValue, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -283,7 +276,7 @@ pub(crate) async fn plugin_set_config_option(
     key: String,
     value: JsonValue,
     state: State<'_, AppState>,
-) -> Result<JsonValue, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
@@ -304,7 +297,7 @@ pub(crate) async fn remove_config_option(
     key: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<ConfigSnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     let is_window_frame = is_window_frame_config_target(&scope, &key);
     let response = commands::run_blocking_ipc(
         state.inner(),
@@ -334,7 +327,7 @@ pub(crate) async fn save_raw_config_nom(
     raw_source: String,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<ConfigSnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     let response = commands::run_blocking_ipc(
         state.inner(),
         "core",
@@ -358,7 +351,7 @@ pub(crate) async fn set_config_option(
     value: JsonValue,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<ConfigSnapshotDto, IpcError> {
+) -> Result<Response, IpcError> {
     let is_window_frame = is_window_frame_config_target(&scope, &key);
     let response = commands::run_blocking_ipc(
         state.inner(),

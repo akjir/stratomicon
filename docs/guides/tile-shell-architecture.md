@@ -134,7 +134,7 @@ If you launch Stratomicon with `STRATOMICON_DISABLE_APP_PLUGINS=1`, mandatory Co
 
 ## 8. Frontend Module Structure and Enforced Layer DAG
 
-The `frontend/` directory contains 110 vanilla ES-module JS files organized into five strict unidirectional dependency ranks (0 circular ES-module SCCs, verified automatically by `scripts/check-rules.py` via `FRONTEND_LAYER_ALLOWED_DEPS`), paired with an eight-file CSS cascade (`frontend/styles/*.css` + `frontend/stratomicon-ui/stratomicon-ui.css`), five ambient static type contracts (`frontend/types/*.d.ts` + `jsconfig.json` + `frontend/jsconfig.strict.json` with `strictNullChecks: true`), 55 Node test suites (614 tests), and a zero-dependency headless Chromium CDP smoke suite (`scripts/run-frontend-e2e.mjs`):
+The `frontend/` directory contains 110 vanilla ES-module JS files organized into five strict unidirectional dependency ranks (0 circular ES-module SCCs, verified automatically by `scripts/check-rules.py` via `FRONTEND_LAYER_ALLOWED_DEPS`), paired with an eight-file CSS cascade (`frontend/styles/*.css` + `frontend/stratomicon-ui/stratomicon-ui.css`), five ambient static type contracts (`types/frontend/*.d.ts` + `jsconfig.json` + `jsconfig.strict.json` with `strictNullChecks: true`), 55 Node test suites (614 tests), and a zero-dependency headless Chromium CDP smoke suite (`scripts/run-frontend-e2e.mjs`):
 
 ![Stratomicon frontend layered architecture and enforced module DAG](../assets/frontend-module-architecture.svg)
 

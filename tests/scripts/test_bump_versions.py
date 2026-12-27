@@ -338,6 +338,16 @@ class BumpVersionsScriptTests(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
+        wasmi_engine_path = self.root / "crates/stratomicon-plugin/src/wasm_runtime/wasmi_engine.rs"
+        wasmi_engine_path.parent.mkdir(parents=True, exist_ok=True)
+        wasmi_engine_path.write_text(
+            'fn wasmi_sample() {\n'
+            '    assert_eq!(info.plugin_id, "app-pdf");\n'
+            '    assert_eq!(info.version, "0.10.0");\n'
+            '}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
         pdf_manifest = self.root / "plugins/core/app-pdf/plugin.nom"
         pdf_manifest.write_text(
             pdf_manifest.read_text(encoding="utf-8").replace(
@@ -375,6 +385,10 @@ class BumpVersionsScriptTests(unittest.TestCase):
         self.assertIn("app-pdf-0.11.0.NOMP", updated_packaging)
         self.assertIn('assert_eq!(list[0].version, "0.11.0");', updated_packaging)
         self.assertIn('assert_eq!(info.version, "0.11.0");', updated_packaging)
+        self.assertIn(
+            'assert_eq!(info.version, "0.11.0");',
+            wasmi_engine_path.read_text(encoding="utf-8"),
+        )
         self.assert_matrix_valid()
 
     def test_last_inherited_crate_migrates_workspace_version_to_metadata_and_all_workspace_works(self) -> None:
@@ -397,6 +411,16 @@ class BumpVersionsScriptTests(unittest.TestCase):
         self.assertIn('coreVersion: "0.11.0"', (self.root / "frontend/views/vault.js").read_text(encoding="utf-8"))
         self.assertIn("(`0.11.0`)", (self.root / "README.md").read_text(encoding="utf-8"))
         self.assert_matrix_valid()
+
+    def test_type_declarations_and_strict_jsconfig_do_not_trigger_bumps(self) -> None:
+        """Changes under types/frontend/ or jsconfig.strict.json must not bump stratomicon-app."""
+        types_file = self.root / "types/frontend/runtime_transport.d.ts"
+        types_file.parent.mkdir(parents=True, exist_ok=True)
+        types_file.write_text("interface StratomiconTransport {}\n", encoding="utf-8", newline="\n")
+        (self.root / "jsconfig.strict.json").write_text('{"extends": "./jsconfig.json"}\n', encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=self.root)
+        preview = self.run_bump("--staged")
+        self.assertNotIn("stratomicon-app", preview.stdout)
 
 
 if __name__ == "__main__":

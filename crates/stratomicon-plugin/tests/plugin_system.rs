@@ -410,7 +410,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         .expect("stratomicon_plugin_info must execute inside wasmi sandbox");
     assert_eq!(info.abi_version, WASM_ABI_VERSION);
     assert_eq!(info.plugin_id, "app-pdf");
-    assert_eq!(info.version, "0.10.0");
+    assert_eq!(info.version, "0.11.0");
     assert_eq!(info.commands, vec!["inspect_pdf", "plan_pdf_transform"]);
 
     let minimal_pdf = concat!(
@@ -928,7 +928,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.12.0");
+    assert_eq!(app_pdf.version, "0.13.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);

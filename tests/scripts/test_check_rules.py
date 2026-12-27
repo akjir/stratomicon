@@ -575,6 +575,32 @@ run_frontend_tests() {
             f"Cargo.toml [profile.dev.build-override] opt-level={opt_level!r} slows cold CI builds",
         )
 
+    def test_workspace_release_dist_profiles_and_frontend_types_layout(self) -> None:
+        cargo_path = REPO_ROOT / "Cargo.toml"
+        manifest = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+        profiles = manifest.get("profile", {})
+        release_profile = profiles.get("release", {})
+        dist_profile = profiles.get("dist", {})
+
+        self.assertEqual(release_profile.get("lto"), "thin")
+        self.assertEqual(release_profile.get("opt-level"), "s")
+        self.assertEqual(release_profile.get("panic"), "abort")
+        self.assertEqual(release_profile.get("strip"), "symbols")
+        self.assertEqual(dist_profile.get("inherits"), "release")
+        self.assertEqual(dist_profile.get("lto"), "fat")
+        self.assertEqual(dist_profile.get("codegen-units"), 1)
+
+        self.assertFalse(
+            (REPO_ROOT / "frontend" / "types").exists(),
+            "frontend/types must stay outside frontend/ so Tauri frontendDist excludes .d.ts files",
+        )
+        self.assertFalse(
+            (REPO_ROOT / "frontend" / "jsconfig.strict.json").exists(),
+            "jsconfig.strict.json must stay at repository root outside frontend/",
+        )
+        self.assertTrue((REPO_ROOT / "types" / "frontend" / "runtime_transport.d.ts").is_file())
+        self.assertTrue((REPO_ROOT / "jsconfig.strict.json").is_file())
+
     def test_verify_script_and_ci_use_cold_build_safe_step_timeout(self) -> None:
         verify_text = (REPO_ROOT / "scripts" / "verify.sh").read_text(encoding="utf-8")
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

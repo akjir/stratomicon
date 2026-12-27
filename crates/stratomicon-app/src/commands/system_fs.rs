@@ -7,17 +7,18 @@
 //! under a short [`AppState`] lock before releasing the lock and executing OS filesystem, Trash,
 //! watcher, or process operations on Tauri's blocking worker pool.
 
+use std::future::Future;
 use std::sync::atomic::AtomicBool;
 
+use serde::Serialize;
 use stratomicon_core::PluginPermission;
+use tauri::ipc::Response;
 use tauri::{AppHandle, State};
 
 use crate::commands;
 use crate::dto::{
-    ResolvedSystemFileOpenDto, SystemAppInfoDto, SystemDirListingDto, SystemFileBinaryDto,
-    SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto, SystemFsCompressOptionsDto,
-    SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto, SystemFsRecentsOptionsDto,
-    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
+    SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsListOptionsDto,
+    SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
 };
 use crate::ipc::{AppState, IpcError};
 use crate::system_fs;
@@ -29,7 +30,7 @@ pub(crate) async fn plugin_resolve_system_file_open(
     path: String,
     mime_type: Option<String>,
     state: State<'_, AppState>,
-) -> Result<ResolvedSystemFileOpenDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled plugin_resolve_system_file_open IPC request.",
@@ -45,7 +46,7 @@ pub(crate) async fn plugin_resolve_system_file_open(
 pub(crate) async fn read_system_file_grant_base64(
     token: String,
     state: State<'_, AppState>,
-) -> Result<SystemFileBinaryDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled read_system_file_grant_base64 IPC request.",
@@ -59,7 +60,7 @@ pub(crate) async fn read_system_file_grant_base64(
 pub(crate) async fn revoke_system_file_grant(
     token: String,
     state: State<'_, AppState>,
-) -> Result<bool, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled revoke_system_file_grant IPC request.",
@@ -74,7 +75,7 @@ pub(crate) async fn plugin_system_fs_cancel_job(
     plugin_id: String,
     job_id: String,
     state: State<'_, AppState>,
-) -> Result<bool, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled plugin_system_fs_cancel_job IPC request.",
@@ -91,7 +92,7 @@ pub(crate) async fn plugin_system_fs_compress_entries(
     target_archive_path: String,
     options: Option<SystemFsCompressOptionsDto>,
     state: State<'_, AppState>,
-) -> Result<SystemFsEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     let compress_options = options.unwrap_or_default();
     let job_id = compress_options.job_id.clone();
     run_system_fs_job(
@@ -120,7 +121,7 @@ pub(crate) async fn plugin_system_fs_copy_entries(
     target_dir: String,
     options: Option<SystemFsTransferOptionsDto>,
     state: State<'_, AppState>,
-) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
+) -> Result<Response, IpcError> {
     let transfer_options = options.unwrap_or_default();
     let job_id = transfer_options.job_id.clone();
     run_system_fs_job(
@@ -143,7 +144,7 @@ pub(crate) async fn plugin_system_fs_create_directory(
     parent_path: String,
     name: String,
     state: State<'_, AppState>,
-) -> Result<SystemFsEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -161,7 +162,7 @@ pub(crate) async fn plugin_system_fs_create_file(
     parent_path: String,
     name: String,
     state: State<'_, AppState>,
-) -> Result<SystemFsEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -179,7 +180,7 @@ pub(crate) async fn plugin_system_fs_delete_permanently(
     paths: Vec<String>,
     options: Option<SystemFsDeleteOptionsDto>,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     let job_id = options.and_then(|delete_options| delete_options.job_id);
     run_system_fs_job(
         state.inner(),
@@ -197,7 +198,7 @@ pub(crate) async fn plugin_system_fs_delete_permanently(
 pub(crate) async fn plugin_system_fs_empty_trash(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -213,7 +214,7 @@ pub(crate) async fn plugin_system_fs_empty_trash(
 pub(crate) async fn plugin_system_fs_get_capabilities(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<SystemFsCapabilitiesDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled plugin_system_fs_get_capabilities IPC request.",
@@ -229,7 +230,7 @@ pub(crate) async fn plugin_system_fs_list_directory(
     path: String,
     options: Option<SystemFsListOptionsDto>,
     state: State<'_, AppState>,
-) -> Result<SystemDirListingDto, IpcError> {
+) -> Result<Response, IpcError> {
     let include_hidden = options.is_some_and(|list_options| list_options.include_hidden);
     run_system_fs(
         state.inner(),
@@ -247,7 +248,7 @@ pub(crate) async fn plugin_system_fs_list_open_with_apps(
     plugin_id: String,
     path: String,
     state: State<'_, AppState>,
-) -> Result<Vec<SystemAppInfoDto>, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -263,7 +264,7 @@ pub(crate) async fn plugin_system_fs_list_open_with_apps(
 pub(crate) async fn plugin_system_fs_list_places(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<Vec<SystemPlaceEntryDto>, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -289,7 +290,7 @@ pub(crate) async fn plugin_system_fs_list_recents(
     plugin_id: String,
     options: Option<SystemFsRecentsOptionsDto>,
     state: State<'_, AppState>,
-) -> Result<Vec<SystemFsEntryDto>, IpcError> {
+) -> Result<Response, IpcError> {
     let limit = options.and_then(|recents_options| recents_options.limit);
     run_system_fs(
         state.inner(),
@@ -315,7 +316,7 @@ pub(crate) async fn plugin_system_fs_list_recents(
 pub(crate) async fn plugin_system_fs_list_trash(
     plugin_id: String,
     state: State<'_, AppState>,
-) -> Result<Vec<SystemTrashEntryDto>, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -334,7 +335,7 @@ pub(crate) async fn plugin_system_fs_move_entries(
     target_dir: String,
     options: Option<SystemFsTransferOptionsDto>,
     state: State<'_, AppState>,
-) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
+) -> Result<Response, IpcError> {
     let transfer_options = options.unwrap_or_default();
     let job_id = transfer_options.job_id.clone();
     run_system_fs_job(
@@ -356,7 +357,7 @@ pub(crate) async fn plugin_system_fs_open_terminal(
     plugin_id: String,
     directory_path: String,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -375,7 +376,7 @@ pub(crate) async fn plugin_system_fs_open_with_app(
     app_id: Option<String>,
     app_handle: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -393,7 +394,7 @@ pub(crate) async fn plugin_system_fs_rename_entry(
     path: String,
     new_name: String,
     state: State<'_, AppState>,
-) -> Result<SystemFsEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -410,7 +411,7 @@ pub(crate) async fn plugin_system_fs_restore_trash_entries(
     plugin_id: String,
     ids: Vec<String>,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -428,7 +429,7 @@ pub(crate) async fn plugin_system_fs_search_directory(
     root_path: String,
     options: Option<SystemFsSearchOptionsDto>,
     state: State<'_, AppState>,
-) -> Result<Vec<SystemFsEntryDto>, IpcError> {
+) -> Result<Response, IpcError> {
     let search_options = options.unwrap_or_default();
     let job_id = search_options.job_id.clone();
     run_system_fs_job(
@@ -449,7 +450,7 @@ pub(crate) async fn plugin_system_fs_set_executable(
     path: String,
     executable: bool,
     state: State<'_, AppState>,
-) -> Result<SystemFsEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -466,7 +467,7 @@ pub(crate) async fn plugin_system_fs_stat_path(
     plugin_id: String,
     path: String,
     state: State<'_, AppState>,
-) -> Result<SystemFsEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -483,7 +484,7 @@ pub(crate) async fn plugin_system_fs_trash_entries(
     plugin_id: String,
     paths: Vec<String>,
     state: State<'_, AppState>,
-) -> Result<(), IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs(
         state.inner(),
         plugin_id,
@@ -500,7 +501,7 @@ pub(crate) async fn plugin_system_fs_unwatch_directory(
     plugin_id: String,
     watch_id: String,
     state: State<'_, AppState>,
-) -> Result<bool, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled plugin_system_fs_unwatch_directory IPC request.",
@@ -515,7 +516,7 @@ pub(crate) async fn plugin_system_fs_watch_directory(
     plugin_id: String,
     path: String,
     state: State<'_, AppState>,
-) -> Result<String, IpcError> {
+) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled plugin_system_fs_watch_directory IPC request.",
@@ -525,69 +526,75 @@ pub(crate) async fn plugin_system_fs_watch_directory(
 }
 
 /// Verifies `permission` for `plugin_id` and executes a non-cancelable `system_fs` closure off-lock.
-async fn run_system_fs<T, F>(
+fn run_system_fs<T, F>(
     state: &AppState,
     plugin_id: String,
     permission: PluginPermission,
     debug_message: &'static str,
     operation: F,
-) -> Result<T, IpcError>
+) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
 where
-    T: Send + 'static,
+    T: Serialize,
     F: FnOnce() -> Result<T, IpcError> + Send + 'static,
 {
     let app_state = state.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, permission)?;
-        operation()
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug("system_fs", debug_message);
-    Ok(result)
+    commands::run_blocking_ipc_with_error(
+        IpcError::SystemFsOperationFailed,
+        "system_fs",
+        debug_message,
+        move || {
+            app_state
+                .core()
+                .require_plugin_host_permission(&plugin_id, permission)?;
+            operation()
+        },
+    )
 }
 
 /// Verifies `permission`, registers a plugin-owned cancelable job lease, and executes `operation`.
-async fn run_system_fs_job<T, F>(
+fn run_system_fs_job<T, F>(
     state: &AppState,
     plugin_id: String,
     permission: PluginPermission,
     job_id: Option<String>,
     debug_message: &'static str,
     operation: F,
-) -> Result<T, IpcError>
+) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
 where
-    T: Send + 'static,
+    T: Serialize,
     F: FnOnce(&AtomicBool) -> Result<T, IpcError> + Send + 'static,
 {
     let app_state = state.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let lease =
-            app_state.register_verified_system_fs_job(&plugin_id, permission, job_id.as_deref())?;
-        operation(lease.cancel_flag())
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug("system_fs", debug_message);
-    Ok(result)
+    commands::run_blocking_ipc_with_error(
+        IpcError::SystemFsOperationFailed,
+        "system_fs",
+        debug_message,
+        move || {
+            let lease = app_state.register_verified_system_fs_job(
+                &plugin_id,
+                permission,
+                job_id.as_deref(),
+            )?;
+            operation(lease.cancel_flag())
+        },
+    )
 }
 
 /// Executes an `AppState`-level `system_fs` closure on Tauri's blocking pool.
-async fn run_system_fs_state<T, F>(
+fn run_system_fs_state<T, F>(
     state: &AppState,
     debug_message: &'static str,
     operation: F,
-) -> Result<T, IpcError>
+) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
 where
-    T: Send + 'static,
+    T: Serialize,
     F: FnOnce(AppState) -> Result<T, IpcError> + Send + 'static,
 {
     let app_state = state.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || operation(app_state))
-        .await
-        .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug("system_fs", debug_message);
-    Ok(result)
+    commands::run_blocking_ipc_with_error(
+        IpcError::SystemFsOperationFailed,
+        "system_fs",
+        debug_message,
+        move || operation(app_state),
+    )
 }

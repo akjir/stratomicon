@@ -4,13 +4,12 @@
 //! Synchronization status, `WebDAV` configuration, connection testing, cycle trigger, and
 //! persistent conflict inspection/resolution IPC commands.
 
+use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    ConfigureWebDavSyncRequestDto, ResolveSyncConflictRequestDto, ResolveSyncConflictResultDto,
-    SyncConflictDetailDto, SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto,
-    TestWebDavConnectionRequestDto, WebDavConnectionTestResultDto, WebDavSyncConfigDto,
+    ConfigureWebDavSyncRequestDto, ResolveSyncConflictRequestDto, TestWebDavConnectionRequestDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -19,7 +18,7 @@ use crate::ipc::{AppState, IpcError};
 pub(crate) async fn configure_webdav_sync(
     request: ConfigureWebDavSyncRequestDto,
     state: State<'_, AppState>,
-) -> Result<WebDavSyncConfigDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -34,7 +33,7 @@ pub(crate) async fn configure_webdav_sync(
 pub(crate) async fn get_sync_conflict(
     conflict_id: String,
     state: State<'_, AppState>,
-) -> Result<SyncConflictDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -46,7 +45,7 @@ pub(crate) async fn get_sync_conflict(
 
 /// Handles the `get_sync_status` IPC command.
 #[tauri::command]
-pub(crate) async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusDto, IpcError> {
+pub(crate) async fn get_sync_status(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -60,7 +59,7 @@ pub(crate) async fn get_sync_status(state: State<'_, AppState>) -> Result<SyncSt
 #[tauri::command]
 pub(crate) async fn get_webdav_sync_config(
     state: State<'_, AppState>,
-) -> Result<WebDavSyncConfigDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -72,9 +71,7 @@ pub(crate) async fn get_webdav_sync_config(
 
 /// Handles the `list_sync_conflicts` IPC command.
 #[tauri::command]
-pub(crate) async fn list_sync_conflicts(
-    state: State<'_, AppState>,
-) -> Result<Vec<SyncConflictReportDto>, IpcError> {
+pub(crate) async fn list_sync_conflicts(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -89,7 +86,7 @@ pub(crate) async fn list_sync_conflicts(
 pub(crate) async fn resolve_sync_conflict(
     request: ResolveSyncConflictRequestDto,
     state: State<'_, AppState>,
-) -> Result<ResolveSyncConflictResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -104,7 +101,7 @@ pub(crate) async fn resolve_sync_conflict(
 pub(crate) async fn test_webdav_connection(
     request: Option<TestWebDavConnectionRequestDto>,
     state: State<'_, AppState>,
-) -> Result<WebDavConnectionTestResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     let resolved = request.unwrap_or_default();
     commands::run_blocking_ipc(
         state.inner(),
@@ -117,9 +114,7 @@ pub(crate) async fn test_webdav_connection(
 
 /// Handles the `trigger_sync` IPC command.
 #[tauri::command]
-pub(crate) async fn trigger_sync(
-    state: State<'_, AppState>,
-) -> Result<SyncCycleSummaryDto, IpcError> {
+pub(crate) async fn trigger_sync(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",

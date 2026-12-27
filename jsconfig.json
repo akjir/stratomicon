@@ -22,7 +22,7 @@
         "target": "ES2022"
     },
     "include": [
-        "frontend/types/*.d.ts",
+        "types/frontend/*.d.ts",
         "frontend/**/*.js",
         "plugins/core/**/*.js"
     ],

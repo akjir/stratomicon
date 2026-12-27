@@ -13,16 +13,13 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Prefix;
 use std::path::{Component, Path};
 
-use stratomicon_core::{CoreError, ResolvedSyncRules, MAX_VAULT_BINARY_BYTES};
+use stratomicon_core::{CoreError, MAX_VAULT_BINARY_BYTES};
 use stratomicon_library::is_forbidden_control_or_bidi;
+use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
-use crate::dto::{
-    FileHandlerPreferenceDto, IndexStatsDto, LinkHandlerPreferenceDto, MovedVaultFileDto,
-    OpenedVaultFileDto, RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto,
-    VaultFileFilterDto, VaultFilePageDto,
-};
+use crate::dto::VaultFileFilterDto;
 use crate::ipc::{AppState, IpcError};
 
 /// Maximum permitted byte length for a host OS source path passed to `plugin_import_vault_file`.
@@ -75,7 +72,7 @@ pub(crate) async fn copy_vault_file(
     source_relative_path: String,
     target_relative_path: String,
     state: State<'_, AppState>,
-) -> Result<VaultFileEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -95,7 +92,7 @@ pub(crate) async fn create_binary_vault_file(
     relative_path: String,
     bytes_base64: String,
     state: State<'_, AppState>,
-) -> Result<VaultFileEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -115,7 +112,7 @@ pub(crate) async fn create_raw_text_file(
     relative_path: String,
     content: String,
     state: State<'_, AppState>,
-) -> Result<RawTextFileDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -135,7 +132,7 @@ pub(crate) async fn delete_vault_file(
     relative_path: String,
     expected_revision: Option<String>,
     state: State<'_, AppState>,
-) -> Result<IndexStatsDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -154,7 +151,7 @@ pub(crate) async fn delete_vault_file(
 pub(crate) async fn get_sync_rules_for(
     relative_path: String,
     state: State<'_, AppState>,
-) -> Result<ResolvedSyncRules, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -166,9 +163,7 @@ pub(crate) async fn get_sync_rules_for(
 
 /// Handles the `list_file_handlers` IPC command.
 #[tauri::command]
-pub(crate) async fn list_file_handlers(
-    state: State<'_, AppState>,
-) -> Result<Vec<FileHandlerPreferenceDto>, IpcError> {
+pub(crate) async fn list_file_handlers(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "core",
@@ -180,9 +175,7 @@ pub(crate) async fn list_file_handlers(
 
 /// Handles the `list_link_handlers` IPC command.
 #[tauri::command]
-pub(crate) async fn list_link_handlers(
-    state: State<'_, AppState>,
-) -> Result<Vec<LinkHandlerPreferenceDto>, IpcError> {
+pub(crate) async fn list_link_handlers(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "core",
@@ -194,9 +187,7 @@ pub(crate) async fn list_link_handlers(
 
 /// Handles the `list_vault_files` IPC command.
 #[tauri::command]
-pub(crate) async fn list_vault_files(
-    state: State<'_, AppState>,
-) -> Result<Vec<VaultFileEntryDto>, IpcError> {
+pub(crate) async fn list_vault_files(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -211,7 +202,7 @@ pub(crate) async fn list_vault_files(
 pub(crate) async fn list_vault_files_page(
     filter: Option<VaultFileFilterDto>,
     state: State<'_, AppState>,
-) -> Result<VaultFilePageDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -232,7 +223,7 @@ pub(crate) async fn move_vault_file(
     new_relative_path: String,
     expected_revision: Option<String>,
     state: State<'_, AppState>,
-) -> Result<MovedVaultFileDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -254,7 +245,7 @@ pub(crate) async fn open_vault_file(
     relative_path: String,
     mime_type: Option<String>,
     state: State<'_, AppState>,
-) -> Result<OpenedVaultFileDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -275,7 +266,7 @@ pub(crate) async fn plugin_copy_vault_file(
     source_relative_path: String,
     target_relative_path: String,
     state: State<'_, AppState>,
-) -> Result<VaultFileEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -298,7 +289,7 @@ pub(crate) async fn plugin_create_binary_vault_file(
     relative_path: String,
     bytes_base64: String,
     state: State<'_, AppState>,
-) -> Result<VaultFileEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -321,7 +312,7 @@ pub(crate) async fn plugin_create_raw_text_file(
     relative_path: String,
     content: String,
     state: State<'_, AppState>,
-) -> Result<RawTextFileDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -342,7 +333,7 @@ pub(crate) async fn plugin_delete_vault_file(
     relative_path: String,
     expected_revision: Option<String>,
     state: State<'_, AppState>,
-) -> Result<IndexStatsDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -364,7 +355,7 @@ pub(crate) async fn plugin_get_sync_rules_for(
     plugin_id: String,
     relative_path: String,
     state: State<'_, AppState>,
-) -> Result<ResolvedSyncRules, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "sync",
@@ -386,7 +377,7 @@ pub(crate) async fn plugin_import_vault_file(
     source_path: String,
     target_relative_path: String,
     state: State<'_, AppState>,
-) -> Result<VaultFileEntryDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -419,7 +410,7 @@ pub(crate) async fn plugin_move_vault_file(
     new_relative_path: String,
     expected_revision: Option<String>,
     state: State<'_, AppState>,
-) -> Result<MovedVaultFileDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -442,7 +433,7 @@ pub(crate) async fn plugin_read_vault_file_base64(
     plugin_id: String,
     relative_path: String,
     state: State<'_, AppState>,
-) -> Result<VaultBinaryFileDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -464,7 +455,7 @@ pub(crate) async fn plugin_save_raw_text_file(
     content: String,
     expected_revision: String,
     state: State<'_, AppState>,
-) -> Result<RawTextFileDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -486,7 +477,7 @@ pub(crate) async fn plugin_save_raw_text_file(
 pub(crate) async fn read_vault_file_base64(
     relative_path: String,
     state: State<'_, AppState>,
-) -> Result<VaultBinaryFileDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -503,7 +494,7 @@ pub(crate) async fn save_raw_text_file(
     content: String,
     expected_revision: String,
     state: State<'_, AppState>,
-) -> Result<RawTextFileDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -523,7 +514,7 @@ pub(crate) async fn set_file_handler(
     extension: String,
     handler: String,
     state: State<'_, AppState>,
-) -> Result<Vec<FileHandlerPreferenceDto>, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "core",
@@ -539,7 +530,7 @@ pub(crate) async fn set_link_handler(
     target: String,
     handler: String,
     state: State<'_, AppState>,
-) -> Result<Vec<LinkHandlerPreferenceDto>, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "core",

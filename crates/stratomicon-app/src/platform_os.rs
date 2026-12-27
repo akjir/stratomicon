@@ -1,43 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Native OS file/folder choosers, clipboard writes, and external application handoff backed by Tauri v2 plugins.
+//! Native OS file/folder choosers, clipboard writes, and external application handoff.
 //!
 //! # Platform Support
 //!
-//! - **Windows, Linux, and Android:** Directly supported via `tauri-plugin-clipboard-manager`
-//!   (Windows Win32 clipboard, Linux X11/Wayland clipboard, Android `ClipboardManager`),
-//!   `tauri-plugin-dialog` (Win32 `IFileDialog`, Linux XDG Desktop Portal / GTK, Android Storage
-//!   Access Framework), and `tauri-plugin-opener` (Windows `ShellExecute`, Linux XDG Desktop
-//!   Portal / `xdg-open`, Android `Intent.ACTION_VIEW` via `FileProvider`). Upstream
+//! - **Windows, Linux, and Android:** Native clipboard writes use `arboard` (text-only, without
+//!   image codecs) on desktop and `tauri-plugin-clipboard-manager` (`ClipboardManager`) on Android;
+//!   native dialogs use `tauri-plugin-dialog` (Win32 `IFileDialog`, Linux GTK, Android Storage
+//!   Access Framework); external opening uses `open` plus `org.freedesktop.FileManager1` over
+//!   `dbus` on Linux and `tauri-plugin-opener` (Windows `ShellExecute`/`SHOpenFolderAndSelectItems`,
+//!   Android `Intent.ACTION_VIEW` via `FileProvider`) on non-Linux targets. Upstream
 //!   `tauri-plugin-dialog` 2.x gates native folder selection (`blocking_pick_folder`) behind
 //!   `#[cfg(desktop)]`; on Android, single-file, multi-file, and save choosers, clipboard writes,
 //!   and external opening compile and run natively while [`pick_folder`] returns
 //!   [`IpcError::FolderPickerUnavailable`].
 //! - **iOS:** Architecturally considered through Tauri v2's cross-platform
-//!   `tauri-plugin-clipboard-manager`, `tauri-plugin-dialog`, and `tauri-plugin-opener`
-//!   abstraction (`UIPasteboard`, `UIDocumentPickerViewController`, and
-//!   `UIDocumentInteractionController`, avoiding desktop-only `std::process::Command` shell-outs).
-//!   Not directly supported or tested because no iOS device or toolchain is available for
-//!   verification.
+//!   `tauri-plugin-dialog` and `tauri-plugin-opener` abstraction (`UIDocumentPickerViewController`
+//!   and `UIDocumentInteractionController`, avoiding desktop-only `std::process::Command`
+//!   shell-outs). Not directly supported or tested because no iOS device or toolchain is available
+//!   for verification.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 #[cfg(desktop)]
 use std::env;
+#[cfg(any(target_os = "linux", test))]
+use std::fmt::Write as _;
 #[cfg(desktop)]
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(target_os = "android"))]
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use stratomicon_library::{
     is_forbidden_control_or_bidi, is_valid_http_url, is_valid_inline_local_path,
     normalize_file_uri_to_local_path,
 };
 use tauri::AppHandle;
-#[cfg(desktop)]
+#[cfg(not(target_os = "android"))]
 use tauri::Manager;
+#[cfg(target_os = "android")]
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
+#[cfg(not(target_os = "linux"))]
 use tauri_plugin_opener::OpenerExt;
 
 use crate::dto::{
@@ -81,6 +91,68 @@ const MAX_PICKED_PATH_BYTES: usize = 4096;
 
 /// Standard Win32 `MAX_PATH` limit below which `\\?\` drive prefixes are stripped for shell openers.
 const WINDOWS_MAX_PATH_BYTES: usize = 260;
+
+/// Timeout for Linux `org.freedesktop.FileManager1.ShowItems` D-Bus reveal calls.
+#[cfg(target_os = "linux")]
+const LINUX_FILE_MANAGER_DBUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lazily initialized desktop clipboard handle retaining X11/Wayland ownership until app exit.
+#[cfg(not(target_os = "android"))]
+pub(crate) struct DesktopClipboardState {
+    clipboard: Mutex<Option<arboard::Clipboard>>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl DesktopClipboardState {
+    /// Creates an empty desktop clipboard holder without opening an OS clipboard connection yet.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            clipboard: Mutex::new(None),
+        }
+    }
+
+    /// Drops any active OS clipboard handle before process exit.
+    pub(crate) fn cleanup(&self) {
+        if let Ok(mut guard) = self.clipboard.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    /// Writes validated UTF-8 text to the desktop OS clipboard, recreating a stale handle once on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::ClipboardWriteFailed`] when the clipboard cannot be opened or written.
+    pub(crate) fn write_text<'a>(&self, text: impl Into<Cow<'a, str>>) -> Result<(), IpcError> {
+        let text = text.into();
+        let mut guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| IpcError::ClipboardWriteFailed)?;
+        let reused_existing = guard.is_some();
+        if !reused_existing {
+            let instance = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardWriteFailed)?;
+            *guard = Some(instance);
+        }
+        if let Some(clipboard) = guard.as_mut() {
+            if clipboard.set_text(text.as_ref()).is_ok() {
+                return Ok(());
+            }
+        }
+        // Drop broken or disconnected clipboard handle so subsequent writes do not get stuck.
+        *guard = None;
+        if !reused_existing {
+            return Err(IpcError::ClipboardWriteFailed);
+        }
+        let mut fresh = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardWriteFailed)?;
+        if fresh.set_text(text.as_ref()).is_err() {
+            return Err(IpcError::ClipboardWriteFailed);
+        }
+        *guard = Some(fresh);
+        Ok(())
+    }
+}
 
 /// Sanitized and bounded file-extension filter ready for `tauri-plugin-dialog`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -188,10 +260,32 @@ pub fn open_path_externally(app_handle: &AppHandle, absolute_path: &Path) -> Res
     }
     let path_text = validate_local_open_path(absolute_path)?;
     let open_target = simplify_windows_verbatim_path_str(path_text);
-    app_handle
-        .opener()
-        .open_path(open_target.into_owned(), None::<&str>)
-        .map_err(|_| IpcError::ExternalOpenFailed)
+    open_path_via_os(app_handle, open_target.as_ref())
+}
+
+/// Opens a pre-validated desktop system file with the operating system's default application.
+///
+/// # Errors
+///
+/// Returns [`IpcError::OsLaunchFailed`] when the OS default handler rejects or fails to launch.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn open_system_path_with_default_app(
+    app_handle: &AppHandle,
+    path: &Path,
+) -> Result<(), IpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app_handle;
+        open::that_detached(path).map_err(|_| IpcError::OsLaunchFailed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let path_text = path.to_string_lossy().into_owned();
+        app_handle
+            .opener()
+            .open_path(path_text, None::<&str>)
+            .map_err(|_| IpcError::OsLaunchFailed)
+    }
 }
 
 /// Opens a validated `http://` or `https://` web URL in the operating system's default browser.
@@ -205,10 +299,7 @@ pub fn open_url_externally(app_handle: &AppHandle, raw_url: &str) -> Result<(), 
         return Err(IpcError::ExternalOpenUnsupported);
     }
     let validated_url = validate_external_http_url(raw_url)?;
-    app_handle
-        .opener()
-        .open_url(validated_url, None::<&str>)
-        .map_err(|_| IpcError::ExternalOpenFailed)
+    open_url_via_os(app_handle, validated_url)
 }
 
 /// Opens a native OS single-file chooser dialog and returns the normalized path or URI, if selected.
@@ -315,10 +406,7 @@ pub fn reveal_directory_in_explorer(
         }
         let path_text = validate_local_open_path(directory)?;
         let open_target = simplify_windows_verbatim_path_str(path_text);
-        app_handle
-            .opener()
-            .open_path(open_target.into_owned(), None::<&str>)
-            .map_err(|_| IpcError::ExternalOpenFailed)
+        open_path_via_os(app_handle, open_target.as_ref())
     }
 
     #[cfg(not(desktop))]
@@ -349,11 +437,7 @@ pub fn reveal_file_in_explorer(
         let path_text = validate_local_open_path(absolute_path)?;
         let reveal_target = simplify_windows_verbatim_path_str(path_text);
         let reveal_text: &str = reveal_target.as_ref();
-        if app_handle
-            .opener()
-            .reveal_item_in_dir(Path::new(reveal_text))
-            .is_ok()
-        {
+        if reveal_file_via_os(app_handle, Path::new(reveal_text)).is_ok() {
             return Ok(());
         }
         let parent_directory = absolute_path.parent().ok_or(IpcError::ExternalOpenFailed)?;
@@ -491,8 +575,8 @@ pub fn validate_external_http_url(raw_url: &str) -> Result<&str, IpcError> {
     }
 }
 
-/// Writes pre-validated UTF-8 text to the native OS clipboard via `tauri-plugin-clipboard-manager`
-/// without re-scanning for size or NUL bytes.
+/// Writes pre-validated UTF-8 text to the native OS clipboard (`arboard` on desktop,
+/// `tauri-plugin-clipboard-manager` on Android) without re-scanning for size or NUL bytes.
 ///
 /// Callers MUST validate `text` with [`validate_clipboard_text`] beforehand and invoke this helper
 /// off the main UI thread (for example inside `tauri::async_runtime::spawn_blocking`) because
@@ -506,10 +590,107 @@ pub(crate) fn write_validated_clipboard_text<'a>(
     app_handle: &AppHandle,
     text: impl Into<Cow<'a, str>>,
 ) -> Result<(), IpcError> {
-    app_handle
-        .clipboard()
-        .write_text(text)
-        .map_err(|_| IpcError::ClipboardWriteFailed)
+    #[cfg(target_os = "android")]
+    {
+        app_handle
+            .clipboard()
+            .write_text(text)
+            .map_err(|_| IpcError::ClipboardWriteFailed)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        app_handle.state::<DesktopClipboardState>().write_text(text)
+    }
+}
+
+/// Encodes an absolute POSIX path byte slice as an RFC 8089 `file://` URI for `FileManager1`.
+#[cfg(any(target_os = "linux", test))]
+fn encode_posix_file_uri_bytes(path_bytes: &[u8]) -> Option<String> {
+    if !path_bytes.starts_with(b"/") || path_bytes.contains(&0) {
+        return None;
+    }
+    let mut uri = String::with_capacity("file://".len() + path_bytes.len());
+    uri.push_str("file://");
+    for &byte in path_bytes {
+        let is_unreserved_or_slash =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~');
+        if is_unreserved_or_slash {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    Some(uri)
+}
+
+/// Dispatches an OS local-path open request via `open` on Linux or `tauri-plugin-opener` elsewhere.
+fn open_path_via_os(app_handle: &AppHandle, target_path: &str) -> Result<(), IpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app_handle;
+        let path = Path::new(target_path);
+        let _ = fs::metadata(path).map_err(|_| IpcError::ExternalOpenFailed)?;
+        open::that_detached(path).map_err(|_| IpcError::ExternalOpenFailed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        app_handle
+            .opener()
+            .open_path(target_path, None::<&str>)
+            .map_err(|_| IpcError::ExternalOpenFailed)
+    }
+}
+
+/// Dispatches an OS browser open request via `open` on Linux or `tauri-plugin-opener` elsewhere.
+fn open_url_via_os(app_handle: &AppHandle, validated_url: &str) -> Result<(), IpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app_handle;
+        open::that_detached(validated_url).map_err(|_| IpcError::ExternalOpenFailed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        app_handle
+            .opener()
+            .open_url(validated_url, None::<&str>)
+            .map_err(|_| IpcError::ExternalOpenFailed)
+    }
+}
+
+/// Selects a file inside its desktop file manager using `org.freedesktop.FileManager1` on Linux
+/// or `tauri-plugin-opener` on other desktop targets.
+#[cfg(desktop)]
+fn reveal_file_via_os(app_handle: &AppHandle, reveal_path: &Path) -> Result<(), IpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app_handle;
+        let canonical = fs::canonicalize(reveal_path).map_err(|_| IpcError::ExternalOpenFailed)?;
+        let file_uri = encode_posix_file_uri_bytes(canonical.as_os_str().as_bytes())
+            .ok_or(IpcError::ExternalOpenFailed)?;
+        let connection =
+            dbus::blocking::Connection::new_session().map_err(|_| IpcError::ExternalOpenFailed)?;
+        let proxy = connection.with_proxy(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            LINUX_FILE_MANAGER_DBUS_TIMEOUT,
+        );
+        let uris = [file_uri.as_str()];
+        let (): () = proxy
+            .method_call(
+                "org.freedesktop.FileManager1",
+                "ShowItems",
+                (uris.as_slice(), ""),
+            )
+            .map_err(|_| IpcError::ExternalOpenFailed)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        app_handle
+            .opener()
+            .reveal_item_in_dir(reveal_path)
+            .map_err(|_| IpcError::ExternalOpenFailed)
+    }
 }
 
 /// Constructs a sanitized [`FileDialogBuilder`] from frontend options for open and save dialogs.

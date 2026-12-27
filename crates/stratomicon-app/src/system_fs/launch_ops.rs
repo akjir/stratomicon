@@ -19,9 +19,9 @@ use std::thread;
 use stratomicon_library::is_forbidden_control_or_bidi;
 use stratomicon_library::{mime_type_for_path, split_file_name_stem_extension};
 use tauri::AppHandle;
-use tauri_plugin_opener::OpenerExt;
 
 use crate::error::IpcError;
+use crate::platform_os;
 
 use super::dto::SystemAppInfoDto;
 #[cfg(target_os = "linux")]
@@ -137,11 +137,7 @@ pub(super) fn open_with_app(
     }
     let cleaned_app_id = app_id.map(str::trim).filter(|value| !value.is_empty());
     let Some(target_app_id) = cleaned_app_id else {
-        let path_text = path.to_string_lossy().into_owned();
-        return app_handle
-            .opener()
-            .open_path(path_text, None::<&str>)
-            .map_err(|_| IpcError::OsLaunchFailed);
+        return platform_os::open_system_path_with_default_app(app_handle, &path);
     };
     launch_explicit_app(&path, target_app_id)
 }

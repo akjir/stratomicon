@@ -713,3 +713,34 @@ fn validate_external_http_url_and_inline_local_path_resolution_enforce_safety() 
         );
     }
 }
+
+#[test]
+fn encode_posix_file_uri_bytes_percent_encodes_reserved_and_utf8_bytes_and_rejects_invalid() {
+    assert_eq!(
+        encode_posix_file_uri_bytes(b"/home/alice/notes/Report.nom").as_deref(),
+        Some("file:///home/alice/notes/Report.nom")
+    );
+    assert_eq!(
+        encode_posix_file_uri_bytes("/home/alice/My Notes/100% #1?a&Ü.nom".as_bytes()).as_deref(),
+        Some("file:///home/alice/My%20Notes/100%25%20%231%3Fa%26%C3%9C.nom")
+    );
+    for invalid in [
+        b"".as_slice(),
+        b"relative/path.nom".as_slice(),
+        b"/bad\0path.nom".as_slice(),
+    ] {
+        assert_eq!(
+            encode_posix_file_uri_bytes(invalid),
+            None,
+            "invalid POSIX path `{invalid:?}` must not produce a file:// URI"
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn desktop_clipboard_state_starts_empty_and_cleanup_is_idempotent() {
+    let state = DesktopClipboardState::new();
+    state.cleanup();
+    state.cleanup();
+}

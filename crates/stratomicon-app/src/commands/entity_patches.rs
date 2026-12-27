@@ -3,13 +3,13 @@
 
 //! Fine-grained block- and field-oriented `.nom` entity patch IPC commands.
 
+use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    AppendBlockRequestDto, DeleteBlockRequestDto, EntityMutationResultDto,
-    InsertBlockAfterRequestDto, MoveBlockRequestDto, RemoveEntityFieldRequestDto,
-    SetEntityFieldRequestDto, UpdateBlockRequestDto,
+    AppendBlockRequestDto, DeleteBlockRequestDto, InsertBlockAfterRequestDto, MoveBlockRequestDto,
+    RemoveEntityFieldRequestDto, SetEntityFieldRequestDto, UpdateBlockRequestDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -18,7 +18,7 @@ use crate::ipc::{AppState, IpcError};
 pub(crate) async fn append_block(
     request: AppendBlockRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -33,7 +33,7 @@ pub(crate) async fn append_block(
 pub(crate) async fn delete_block(
     request: DeleteBlockRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -48,7 +48,7 @@ pub(crate) async fn delete_block(
 pub(crate) async fn insert_block_after(
     request: InsertBlockAfterRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -63,7 +63,7 @@ pub(crate) async fn insert_block_after(
 pub(crate) async fn move_block(
     request: MoveBlockRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -78,7 +78,7 @@ pub(crate) async fn move_block(
 pub(crate) async fn remove_entity_field(
     request: RemoveEntityFieldRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -93,7 +93,7 @@ pub(crate) async fn remove_entity_field(
 pub(crate) async fn set_entity_field(
     request: SetEntityFieldRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -108,7 +108,7 @@ pub(crate) async fn set_entity_field(
 pub(crate) async fn update_block(
     request: UpdateBlockRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityMutationResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",

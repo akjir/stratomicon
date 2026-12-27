@@ -17,7 +17,11 @@ pub(crate) mod vault;
 pub(crate) mod workspace_state;
 
 use std::env;
+use std::future::Future;
 use std::sync::OnceLock;
+
+use serde::Serialize;
+use tauri::ipc::{InvokeResponseBody, Response};
 
 use crate::error::IpcError;
 use crate::ipc::AppState;
@@ -227,30 +231,147 @@ pub(crate) fn register_ipc_handlers(
     builder.invoke_handler(build_tauri_invoke_handler!())
 }
 
-/// Runs a blocking IPC closure on Tauri's worker pool, mapping join failures to
-/// [`IpcError::StateUnavailable`] and logging `debug_message` when non-empty.
+/// Serializes `value` into a pre-encoded Tauri JSON IPC [`Response`].
+///
+/// Running `serde_json::to_string` inside the blocking worker keeps serialization off the async
+/// executor and lets all commands share one concrete [`Response`] return type.
 ///
 /// # Errors
 ///
-/// Returns [`IpcError::StateUnavailable`] on worker join failure or the converted closure error.
-pub(crate) async fn run_blocking_ipc<T, E, F>(
+/// Returns [`IpcError::StateUnavailable`] if serialization fails.
+pub(crate) fn encode_ipc_json<T: Serialize>(value: &T) -> Result<Response, IpcError> {
+    let json = serde_json::to_string(value).map_err(|_| IpcError::StateUnavailable)?;
+    Ok(Response::new(InvokeResponseBody::Json(json)))
+}
+
+/// Runs a blocking IPC closure on Tauri's worker pool, serializing its result to JSON and sharing
+/// one non-generic Tokio blocking task vtable across all commands.
+pub(crate) fn run_blocking_ipc<T, E, F>(
     state: &AppState,
     subsystem: &'static str,
     debug_message: &'static str,
     operation: F,
-) -> Result<T, IpcError>
+) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
 where
-    T: Send + 'static,
-    E: Into<IpcError> + Send + 'static,
+    T: Serialize,
+    E: Into<IpcError>,
     F: FnOnce(AppState) -> Result<T, E> + Send + 'static,
 {
     let app_state = state.clone();
-    let response =
-        tauri::async_runtime::spawn_blocking(move || operation(app_state).map_err(Into::into))
-            .await
-            .map_err(|_| IpcError::StateUnavailable)??;
+    run_blocking_ipc_with_error(
+        IpcError::StateUnavailable,
+        subsystem,
+        debug_message,
+        move || operation(app_state).map_err(Into::into),
+    )
+}
+
+/// Runs a blocking IPC closure on Tauri's worker pool with a custom worker-join [`IpcError`],
+/// sharing one non-generic Tokio blocking task vtable across all commands.
+pub(crate) fn run_blocking_ipc_with_error<T, E, F>(
+    join_error: IpcError,
+    subsystem: &'static str,
+    debug_message: &'static str,
+    operation: F,
+) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
+where
+    T: Serialize,
+    E: Into<IpcError>,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+{
+    let task: Box<dyn FnOnce() -> Result<Response, IpcError> + Send + 'static> =
+        Box::new(move || {
+            let value = operation().map_err(Into::into)?;
+            encode_ipc_json(&value)
+        });
+    spawn_blocking_ipc(task, join_error, subsystem, debug_message)
+}
+
+/// Spawns a fire-and-forget blocking task through one shared non-generic Tokio blocking vtable.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn spawn_blocking_detached(task: Box<dyn FnOnce() + Send + 'static>) {
+    drop(tauri::async_runtime::spawn_blocking(task));
+}
+
+/// Executes a type-erased blocking IPC closure on Tauri's worker pool.
+async fn spawn_blocking_ipc(
+    task: Box<dyn FnOnce() -> Result<Response, IpcError> + Send + 'static>,
+    join_error: IpcError,
+    subsystem: &'static str,
+    debug_message: &'static str,
+) -> Result<Response, IpcError> {
+    let response = tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|_| join_error)??;
     if !debug_message.is_empty() {
         log_debug(subsystem, debug_message);
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+    use stratomicon_core::RuntimeMode;
+    use tauri::ipc::{InvokeResponseBody, IpcResponse};
+
+    use super::*;
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SamplePayload {
+        entity_count: usize,
+        ready: bool,
+    }
+
+    #[test]
+    fn encode_ipc_json_preserves_unit_null_and_camel_case_struct_wire_format() {
+        let unit_response = encode_ipc_json(&()).expect("unit must serialize");
+        match unit_response.body().expect("unit body") {
+            InvokeResponseBody::Json(json) => assert_eq!(json, "null"),
+            InvokeResponseBody::Raw(_) => assert_eq!("raw", "json"),
+        }
+
+        let payload = SamplePayload {
+            entity_count: 42,
+            ready: true,
+        };
+        let dto_response = encode_ipc_json(&payload).expect("dto must serialize");
+        match dto_response.body().expect("dto body") {
+            InvokeResponseBody::Json(json) => {
+                assert_eq!(json, r#"{"entityCount":42,"ready":true}"#);
+            }
+            InvokeResponseBody::Raw(_) => assert_eq!("raw", "json"),
+        }
+    }
+
+    #[test]
+    fn run_blocking_ipc_returns_json_response_and_propagates_errors() {
+        tauri::async_runtime::block_on(async {
+            let state = AppState::new(RuntimeMode::LocalVault);
+            let ok_response = run_blocking_ipc(&state, "core", "", |_app_state| {
+                Ok::<_, IpcError>(SamplePayload {
+                    entity_count: 7,
+                    ready: true,
+                })
+            })
+            .await
+            .expect("ok blocking ipc");
+            match ok_response.body().expect("ok body") {
+                InvokeResponseBody::Json(json) => {
+                    assert_eq!(json, r#"{"entityCount":7,"ready":true}"#);
+                }
+                InvokeResponseBody::Raw(_) => assert_eq!("raw", "json"),
+            }
+
+            let err =
+                run_blocking_ipc_with_error(IpcError::ExternalOpenFailed, "transport", "", || {
+                    Err::<(), IpcError>(IpcError::ClipboardWriteFailed)
+                })
+                .await
+                .err()
+                .expect("error must propagate");
+            assert!(matches!(err, IpcError::ClipboardWriteFailed));
+        });
+    }
 }

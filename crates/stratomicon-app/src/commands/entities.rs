@@ -3,14 +3,12 @@
 
 //! Entity-blind `.nom` entity, active schema introspection, folder, and index management IPC commands.
 
+use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    ActiveSchemaDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
-    EntityPageDto, EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
-    LinkGraphDto, LinkGraphRequestDto, NomFileDto, QueryResultDto, RawNomSaveResultDto,
-    RawNomValidationDto, RenamedFolderDto, VaultQueryDto,
+    CreateEntityRequestDto, EntityFilterDto, LinkGraphRequestDto, NomFileDto, VaultQueryDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -19,7 +17,7 @@ use crate::ipc::{AppState, IpcError};
 pub(crate) async fn create_entity(
     request: CreateEntityRequestDto,
     state: State<'_, AppState>,
-) -> Result<EntityDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -34,7 +32,7 @@ pub(crate) async fn create_entity(
 pub(crate) async fn create_folder(
     relative_path: String,
     state: State<'_, AppState>,
-) -> Result<Vec<String>, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -50,7 +48,7 @@ pub(crate) async fn delete_entity(
     entity_id: String,
     expected_revision: Option<String>,
     state: State<'_, AppState>,
-) -> Result<IndexStatsDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -70,7 +68,7 @@ pub(crate) async fn delete_folder(
     relative_path: String,
     recursive: bool,
     state: State<'_, AppState>,
-) -> Result<DeletedFolderDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -82,9 +80,7 @@ pub(crate) async fn delete_folder(
 
 /// Handles the `get_active_schema` IPC command.
 #[tauri::command]
-pub(crate) async fn get_active_schema(
-    state: State<'_, AppState>,
-) -> Result<ActiveSchemaDto, IpcError> {
+pub(crate) async fn get_active_schema(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -99,7 +95,7 @@ pub(crate) async fn get_active_schema(
 pub(crate) async fn get_entity(
     entity_id: String,
     state: State<'_, AppState>,
-) -> Result<EntityDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -111,9 +107,7 @@ pub(crate) async fn get_entity(
 
 /// Handles the `get_index_health` IPC command.
 #[tauri::command]
-pub(crate) async fn get_index_health(
-    state: State<'_, AppState>,
-) -> Result<IndexHealthSnapshotDto, IpcError> {
+pub(crate) async fn get_index_health(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "index",
@@ -128,7 +122,7 @@ pub(crate) async fn get_index_health(
 pub(crate) async fn get_link_graph(
     request: Option<LinkGraphRequestDto>,
     state: State<'_, AppState>,
-) -> Result<LinkGraphDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "index",
@@ -143,7 +137,7 @@ pub(crate) async fn get_link_graph(
 pub(crate) async fn list_entities(
     filter: Option<EntityFilterDto>,
     state: State<'_, AppState>,
-) -> Result<Vec<EntitySummaryDto>, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "index",
@@ -158,7 +152,7 @@ pub(crate) async fn list_entities(
 pub(crate) async fn list_entities_page(
     filter: Option<EntityFilterDto>,
     state: State<'_, AppState>,
-) -> Result<EntityPageDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "index",
@@ -174,7 +168,7 @@ pub(crate) async fn list_entities_page(
 
 /// Handles the `list_folders` IPC command.
 #[tauri::command]
-pub(crate) async fn list_folders(state: State<'_, AppState>) -> Result<Vec<String>, IpcError> {
+pub(crate) async fn list_folders(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -191,7 +185,7 @@ pub(crate) async fn move_entity(
     new_relative_path: String,
     expected_revision: Option<String>,
     state: State<'_, AppState>,
-) -> Result<EntityDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -213,7 +207,7 @@ pub(crate) async fn move_folder(
     old_relative_path: String,
     new_relative_path: String,
     state: State<'_, AppState>,
-) -> Result<RenamedFolderDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -234,7 +228,7 @@ pub(crate) async fn plugin_delete_folder(
     relative_path: String,
     recursive: bool,
     state: State<'_, AppState>,
-) -> Result<DeletedFolderDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -255,7 +249,7 @@ pub(crate) async fn plugin_move_folder(
     old_relative_path: String,
     new_relative_path: String,
     state: State<'_, AppState>,
-) -> Result<RenamedFolderDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -276,7 +270,7 @@ pub(crate) async fn plugin_rename_folder(
     old_relative_path: String,
     new_name: String,
     state: State<'_, AppState>,
-) -> Result<RenamedFolderDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -295,7 +289,7 @@ pub(crate) async fn plugin_rename_folder(
 pub(crate) async fn query_vault(
     query: Option<VaultQueryDto>,
     state: State<'_, AppState>,
-) -> Result<QueryResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "index",
@@ -307,7 +301,7 @@ pub(crate) async fn query_vault(
 
 /// Handles the `rebuild_index` IPC command.
 #[tauri::command]
-pub(crate) async fn rebuild_index(state: State<'_, AppState>) -> Result<IndexStatsDto, IpcError> {
+pub(crate) async fn rebuild_index(state: State<'_, AppState>) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "index",
@@ -323,7 +317,7 @@ pub(crate) async fn rename_folder(
     old_relative_path: String,
     new_name: String,
     state: State<'_, AppState>,
-) -> Result<RenamedFolderDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -342,7 +336,7 @@ pub(crate) async fn rename_folder(
 pub(crate) async fn repair_index(
     force_rebuild: Option<bool>,
     state: State<'_, AppState>,
-) -> Result<IndexRepairReportDto, IpcError> {
+) -> Result<Response, IpcError> {
     let force = force_rebuild.unwrap_or(false);
     commands::run_blocking_ipc(
         state.inner(),
@@ -360,7 +354,7 @@ pub(crate) async fn save_entity(
     expected_revision: String,
     change_group_id: Option<String>,
     state: State<'_, AppState>,
-) -> Result<EntityDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
@@ -383,7 +377,7 @@ pub(crate) async fn save_raw_nom(
     raw_source: String,
     expected_revision: String,
     state: State<'_, AppState>,
-) -> Result<EntityDetailDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -404,7 +398,7 @@ pub(crate) async fn save_raw_nom_file(
     raw_source: String,
     expected_revision: String,
     state: State<'_, AppState>,
-) -> Result<RawNomSaveResultDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
@@ -424,7 +418,7 @@ pub(crate) async fn validate_raw_nom(
     relative_path: Option<String>,
     raw_source: String,
     state: State<'_, AppState>,
-) -> Result<RawNomValidationDto, IpcError> {
+) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "nom",
