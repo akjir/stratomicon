@@ -433,6 +433,39 @@ export function createImageViewerWorkspaceController(options) {
             const singlePath =
                 typeof payload?.relativePath === "string" ? payload.relativePath : null;
 
+            if (eventType === "folder_renamed" && oldPath !== null && newPath !== null) {
+                let anyStateChanged = false;
+                for (const pane of openWindows.values()) {
+                    if (pane.relativePath !== null) {
+                        const rewritten = rewriteFolderPathPrefix(
+                            pane.relativePath,
+                            oldPath,
+                            newPath
+                        );
+                        if (rewritten !== null && rewritten !== pane.relativePath) {
+                            pane.relativePath = rewritten;
+                            pane.fileName = extractFileName(rewritten);
+                            pendingReloadPaths.add(rewritten);
+                            anyStateChanged = true;
+                        }
+                    }
+                    if (Array.isArray(pane.explicitSiblingPaths)) {
+                        pane.explicitSiblingPaths = pane.explicitSiblingPaths.map(
+                            (entry) => rewriteFolderPathPrefix(entry, oldPath, newPath) ?? entry
+                        );
+                    }
+                }
+                if (anyStateChanged) {
+                    onStateChanged();
+                }
+                scheduleVaultRefresh();
+                return;
+            }
+            if (eventType === "folder_deleted" && singlePath !== null) {
+                scheduleVaultRefresh();
+                return;
+            }
+
             const relevantPaths = [singlePath, oldPath, newPath].filter(
                 (path) =>
                     typeof path === "string" &&
@@ -445,16 +478,21 @@ export function createImageViewerWorkspaceController(options) {
             }
 
             if (eventType === "vault_file_moved" && oldPath !== null && newPath !== null) {
+                let anyStateChanged = false;
                 for (const pane of openWindows.values()) {
                     if (pane.relativePath === oldPath) {
                         pane.relativePath = newPath;
                         pane.fileName = extractFileName(newPath);
+                        anyStateChanged = true;
                     }
                     if (Array.isArray(pane.explicitSiblingPaths)) {
                         pane.explicitSiblingPaths = pane.explicitSiblingPaths.map((entry) =>
                             entry === oldPath ? newPath : entry
                         );
                     }
+                }
+                if (anyStateChanged) {
+                    onStateChanged();
                 }
                 pendingReloadPaths.add(newPath);
             } else {
@@ -574,6 +612,24 @@ function normalizeSiblingPathList(rawList) {
         result.push(trimmed);
     }
     return result.length > 0 ? result : null;
+}
+
+/**
+ * Rewrites `candidatePath` when it matches `oldFolder` or resides inside `oldFolder/`.
+ * @param {string} candidatePath Vault-relative path.
+ * @param {string} oldFolder Previous folder path.
+ * @param {string} newFolder Updated folder path.
+ * @returns {string | null}
+ */
+function rewriteFolderPathPrefix(candidatePath, oldFolder, newFolder) {
+    if (candidatePath === oldFolder) {
+        return newFolder;
+    }
+    const prefix = `${oldFolder}/`;
+    if (candidatePath.startsWith(prefix)) {
+        return `${newFolder}${candidatePath.slice(oldFolder.length)}`;
+    }
+    return null;
 }
 
 /**

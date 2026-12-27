@@ -108,10 +108,15 @@ pub fn is_valid_inline_local_path(raw: &str) -> bool {
 }
 
 /// Decodes a `file:///...` URI into a validated local OS path string, rejecting non-empty hosts,
-/// UNC double-slash prefixes, malformed escapes, traversal (`..`), and control/`BiDi` scalars.
+/// UNC or mixed-separator prefixes, drive-relative Windows targets, raw spaces, malformed escapes,
+/// traversal (`..`), and control/`BiDi` scalars.
 #[must_use]
 pub fn normalize_file_uri_to_local_path(raw: &str) -> Option<String> {
-    if raw.len() > MAX_INLINE_LOCAL_PATH_BYTES || !raw.starts_with("file:///") {
+    if raw.len() > MAX_INLINE_LOCAL_PATH_BYTES
+        || raw.trim() != raw
+        || raw.contains(' ')
+        || !raw.starts_with("file:///")
+    {
         return None;
     }
     let encoded_path = raw.strip_prefix("file://")?;
@@ -121,12 +126,14 @@ pub fn normalize_file_uri_to_local_path(raw: &str) -> Option<String> {
     let decoded = percent_decode_utf8(encoded_path).ok()?;
     if decoded.is_empty()
         || decoded.len() > MAX_INLINE_LOCAL_PATH_BYTES
+        || decoded.trim() != decoded
         || has_forbidden_local_path_scalar(&decoded)
+        || is_bare_windows_drive_uri_path(&decoded)
     {
         return None;
     }
     let normalized = strip_leading_slash_from_windows_drive(&decoded);
-    if normalized.starts_with("//") || normalized.starts_with("\\\\") {
+    if starts_with_double_path_separator(normalized) {
         return None;
     }
     if has_parent_traversal_segment(normalized) {
@@ -239,10 +246,10 @@ fn has_forbidden_local_path_scalar(text: &str) -> bool {
 }
 
 /// Returns true when `raw` begins with a supported local-path root (`/`, `~`, `~/`, `~\`, or `X:/` / `X:\`)
-/// without allowing home-relative suffixes to reset to a root, UNC share, or drive prefix.
+/// without allowing UNC/mixed-separator prefixes or home-relative suffixes resetting to a root or drive.
 fn has_supported_local_path_prefix(raw: &str) -> bool {
     if raw.starts_with('/') {
-        return !raw.starts_with("//");
+        return !starts_with_double_path_separator(raw);
     }
     if raw == "~" {
         return true;
@@ -258,6 +265,18 @@ fn has_supported_local_path_prefix(raw: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Returns true when a decoded `file:///` path represents a bare drive-relative Windows path (`/C:`).
+fn is_bare_windows_drive_uri_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+}
+
+/// Returns true when `path` begins with two consecutive `/` or `\` separators in any combination
+/// (blocking UNC and mixed-separator network paths such as `//host`, `\\host`, `/\host`, or `\/host`).
+fn starts_with_double_path_separator(path: &str) -> bool {
+    matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
 }
 
 /// Converts a single ASCII hexadecimal digit byte to its `0..=15` nibble value.
@@ -313,11 +332,11 @@ fn is_valid_url_port(port: &str) -> bool {
 /// Strips the leading `/` from a decoded Windows drive `file:///C:/...` path (leaving Unix paths intact).
 fn strip_leading_slash_from_windows_drive(path: &str) -> &str {
     let bytes = path.as_bytes();
-    if bytes.len() >= 3
+    if bytes.len() >= 4
         && bytes[0] == b'/'
         && bytes[1].is_ascii_alphabetic()
         && bytes[2] == b':'
-        && (bytes.len() == 3 || matches!(bytes[3], b'/' | b'\\'))
+        && matches!(bytes[3], b'/' | b'\\')
     {
         &path[1..]
     } else {
@@ -513,6 +532,23 @@ mod tests {
             None
         );
         assert_eq!(
+            normalize_file_uri_to_local_path("file:///%5C%5Cserver%5Cshare"),
+            None
+        );
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///\\server\\share"),
+            None
+        );
+        assert_eq!(normalize_file_uri_to_local_path("file:///C:"), None);
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///home/has space"),
+            None
+        );
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///home/trailing%20"),
+            None
+        );
+        assert_eq!(
             normalize_file_uri_to_local_path("file:///home/%2e%2e/etc"),
             None
         );
@@ -524,12 +560,19 @@ mod tests {
             "/trailing/space ",
             "//server/share",
             "\\\\server\\share",
+            "/\\server\\share",
+            "/\\\\server\\share",
+            "\\/server/share",
             "~//etc/passwd",
             "~\\\\\\server\\share",
             "~/C:/Windows",
             "~\\C:\\Windows",
+            "C:",
+            "file:///C:",
             "file://host/share",
             "file:////server/share",
+            "file:///%5C%5Cserver%5Cshare",
+            "file:///\\server\\share",
             "file:///home/has space",
             "/home/../etc/passwd",
             "~/docs/../secret",

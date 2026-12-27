@@ -85,10 +85,14 @@ export function createGalleryWorkspaceController(options) {
     const savedWindowStates = new Map();
     /** @type {Map<string, { naturalHeight: number, naturalWidth: number }>} */
     const dimensionsByPath = new Map();
+    /** @type {Map<string, number>} */
+    const cacheBustByPath = new Map();
     /** @type {Array<VaultFileEntry>} */
     let allImages = [];
     let allVaultPaths = new Set();
+    let cacheBustSequence = 0;
     let disposed = false;
+    let globalCacheBustToken = 0;
     let loadGeneration = 0;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let eventRefreshTimerId = null;
@@ -141,9 +145,20 @@ export function createGalleryWorkspaceController(options) {
         });
     };
 
-    const refreshVaultImages = async () => {
+    const resolveCacheBustToken = (relativePath) => {
+        const perPath = cacheBustByPath.get(relativePath) ?? 0;
+        const effective = Math.max(perPath, globalCacheBustToken);
+        return effective > 0 ? effective : null;
+    };
+
+    const refreshVaultImages = async (refreshOptions = {}) => {
         if (disposed || typeof transport?.listVaultFiles !== "function") {
             return;
+        }
+        if (refreshOptions?.bustCache) {
+            cacheBustSequence += 1;
+            globalCacheBustToken = cacheBustSequence;
+            dimensionsByPath.clear();
         }
         loadGeneration += 1;
         const currentGeneration = loadGeneration;
@@ -377,7 +392,9 @@ export function createGalleryWorkspaceController(options) {
         refreshButton.className = "btn btn-xs";
         refreshButton.setAttribute("data-action", "refresh-gallery");
         refreshButton.textContent = "Refresh";
-        refreshButton.addEventListener("click", () => void refreshVaultImages());
+        refreshButton.addEventListener("click", () =>
+            void refreshVaultImages({ bustCache: true })
+        );
 
         const countLabel = documentObject.createElement("span");
         countLabel.className = "app-gallery-meta app-gallery-bar-count";
@@ -444,34 +461,47 @@ export function createGalleryWorkspaceController(options) {
                 const built = buildGalleryCardElement({
                     documentObject,
                     entry,
-                    globalObject,
                     isSelected,
-                    onDimensionsLoaded: ({ naturalHeight, naturalWidth }) => {
-                        if (naturalWidth > 0 && naturalHeight > 0) {
-                            dimensionsByPath.set(entry.relativePath, {
-                                naturalHeight,
-                                naturalWidth,
-                            });
-                            if (pane.selectedPath === entry.relativePath) {
-                                syncDetailsDrawer(pane);
-                            }
-                        }
-                    },
-                    transport,
                 });
-                pane.thumbnailLoaders.push(built.loader);
+                /** @type {ReturnType<typeof createManagedGalleryLoader> | null} */
+                let cardLoader = null;
+                const ensureCardLoader = () => {
+                    if (cardLoader !== null) {
+                        return cardLoader;
+                    }
+                    cardLoader = createManagedGalleryLoader({
+                        globalObject,
+                        imageElement: built.image,
+                        onLoaded: ({ naturalHeight, naturalWidth }) => {
+                            if (naturalWidth > 0 && naturalHeight > 0) {
+                                dimensionsByPath.set(entry.relativePath, {
+                                    naturalHeight,
+                                    naturalWidth,
+                                });
+                                if (pane.selectedPath === entry.relativePath) {
+                                    syncDetailsDrawer(pane);
+                                }
+                            }
+                        },
+                        transport,
+                    });
+                    pane.thumbnailLoaders.push(cardLoader);
+                    return cardLoader;
+                };
                 if (isSelected) {
                     pane.activeCardElement = built.card;
                 }
+                const cacheBustToken = resolveCacheBustToken(entry.relativePath);
                 if (observer !== null) {
                     cardLoaderBindings.set(built.card, {
-                        load: () => built.loader.load(entry.relativePath),
+                        load: () =>
+                            ensureCardLoader().load(entry.relativePath, { cacheBustToken }),
                         loaded: false,
-                        trim: () => built.loader.unload(),
+                        trim: () => cardLoader?.unload(),
                     });
                     observer.observe(built.card);
                 } else if (eagerLoadedCount < EAGER_THUMBNAIL_FALLBACK_CAP) {
-                    built.loader.load(entry.relativePath);
+                    ensureCardLoader().load(entry.relativePath, { cacheBustToken });
                     eagerLoadedCount += 1;
                 }
                 fragment.appendChild(built.card);
@@ -814,6 +844,85 @@ export function createGalleryWorkspaceController(options) {
             const singlePath =
                 typeof payload?.relativePath === "string" ? payload.relativePath : null;
 
+            if (eventType === "folder_renamed" && oldPath !== null && newPath !== null) {
+                let anyStateChanged = false;
+                for (const [trackedPath, dims] of [...dimensionsByPath.entries()]) {
+                    const rewritten = rewriteFolderPathPrefix(trackedPath, oldPath, newPath);
+                    if (rewritten !== null && rewritten !== trackedPath) {
+                        dimensionsByPath.delete(trackedPath);
+                        dimensionsByPath.set(rewritten, dims);
+                    }
+                }
+                for (const [trackedPath, token] of [...cacheBustByPath.entries()]) {
+                    const rewritten = rewriteFolderPathPrefix(trackedPath, oldPath, newPath);
+                    if (rewritten !== null && rewritten !== trackedPath) {
+                        cacheBustByPath.delete(trackedPath);
+                        cacheBustByPath.set(rewritten, token);
+                    }
+                }
+                for (const pane of openWindows.values()) {
+                    if (pane.activeFolder !== null) {
+                        const rewrittenFolder = rewriteFolderPathPrefix(
+                            pane.activeFolder,
+                            oldPath,
+                            newPath
+                        );
+                        if (rewrittenFolder !== null && rewrittenFolder !== pane.activeFolder) {
+                            pane.activeFolder = rewrittenFolder;
+                            anyStateChanged = true;
+                        }
+                    }
+                    if (pane.selectedPath !== null) {
+                        const rewrittenSelected = rewriteFolderPathPrefix(
+                            pane.selectedPath,
+                            oldPath,
+                            newPath
+                        );
+                        if (rewrittenSelected !== null && rewrittenSelected !== pane.selectedPath) {
+                            pane.selectedPath = rewrittenSelected;
+                            anyStateChanged = true;
+                        }
+                    }
+                }
+                if (anyStateChanged) {
+                    onStateChanged();
+                }
+                scheduleVaultRefresh();
+                return;
+            }
+            if (eventType === "folder_deleted" && singlePath !== null) {
+                let anyStateChanged = false;
+                const folderPrefix = `${singlePath}/`;
+                for (const trackedPath of [...dimensionsByPath.keys()]) {
+                    if (trackedPath === singlePath || trackedPath.startsWith(folderPrefix)) {
+                        dimensionsByPath.delete(trackedPath);
+                    }
+                }
+                for (const pane of openWindows.values()) {
+                    if (
+                        pane.activeFolder !== null &&
+                        (pane.activeFolder === singlePath ||
+                            pane.activeFolder.startsWith(folderPrefix))
+                    ) {
+                        pane.activeFolder = null;
+                        anyStateChanged = true;
+                    }
+                    if (
+                        pane.selectedPath !== null &&
+                        (pane.selectedPath === singlePath ||
+                            pane.selectedPath.startsWith(folderPrefix))
+                    ) {
+                        pane.selectedPath = null;
+                        anyStateChanged = true;
+                    }
+                }
+                if (anyStateChanged) {
+                    onStateChanged();
+                }
+                scheduleVaultRefresh();
+                return;
+            }
+
             const relevantPaths = [singlePath, oldPath, newPath].filter(
                 (path) =>
                     typeof path === "string" &&
@@ -831,14 +940,26 @@ export function createGalleryWorkspaceController(options) {
                 if (previousDims) {
                     dimensionsByPath.set(newPath, previousDims);
                 }
+                const previousToken = cacheBustByPath.get(oldPath);
+                cacheBustByPath.delete(oldPath);
+                if (previousToken !== undefined) {
+                    cacheBustByPath.set(newPath, previousToken);
+                }
+                let anyStateChanged = false;
                 for (const pane of openWindows.values()) {
                     if (pane.selectedPath === oldPath) {
                         pane.selectedPath = newPath;
+                        anyStateChanged = true;
                     }
                 }
+                if (anyStateChanged) {
+                    onStateChanged();
+                }
             } else {
+                cacheBustSequence += 1;
                 for (const path of relevantPaths) {
                     dimensionsByPath.delete(path);
+                    cacheBustByPath.set(path, cacheBustSequence);
                 }
             }
             scheduleVaultRefresh();
@@ -864,20 +985,17 @@ export function createGalleryWorkspaceController(options) {
 }
 
 /**
- * Builds one lightweight gallery card DOM node and its lazy `ManagedGalleryLoader`.
+ * Builds one lightweight gallery card DOM node and its `<img>` element; the managed thumbnail
+ * loader is instantiated lazily on first intersection to avoid O(N) eager loader overhead.
  * @param {{
  *   documentObject: Document,
  *   entry: VaultFileEntry,
- *   globalObject: StratomiconGlobalObject,
  *   isSelected: boolean,
- *   onDimensionsLoaded: (metrics: { naturalHeight: number, naturalWidth: number }) => void,
- *   transport: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Card options.
- * @returns {{ card: HTMLDivElement, loader: ReturnType<typeof createManagedGalleryLoader> }}
+ * @returns {{ card: HTMLDivElement, image: HTMLImageElement }}
  */
 function buildGalleryCardElement(options) {
-    const { documentObject, entry, globalObject, isSelected, onDimensionsLoaded, transport } =
-        options;
+    const { documentObject, entry, isSelected } = options;
 
     const card = documentObject.createElement("div");
     card.className = isSelected ? "app-gallery-card is-selected" : "app-gallery-card";
@@ -895,13 +1013,6 @@ function buildGalleryCardElement(options) {
     image.decoding = "async";
     image.draggable = false;
     thumbBox.appendChild(image);
-
-    const loader = createManagedGalleryLoader({
-        globalObject,
-        imageElement: image,
-        onLoaded: onDimensionsLoaded,
-        transport,
-    });
 
     const footer = documentObject.createElement("div");
     footer.className = "app-gallery-card-footer";
@@ -921,7 +1032,7 @@ function buildGalleryCardElement(options) {
     footer.append(nameLabel, metaRow);
     card.append(thumbBox, footer);
 
-    return { card, loader };
+    return { card, image };
 }
 
 /**
@@ -938,6 +1049,24 @@ function findAncestorCard(target, grid) {
             return current;
         }
         current = /** @type {HTMLElement | null} */ (current.parentNode ?? null);
+    }
+    return null;
+}
+
+/**
+ * Rewrites `candidatePath` when it matches `oldFolder` or resides inside `oldFolder/`.
+ * @param {string} candidatePath Vault-relative path.
+ * @param {string} oldFolder Previous folder path.
+ * @param {string} newFolder Updated folder path.
+ * @returns {string | null}
+ */
+function rewriteFolderPathPrefix(candidatePath, oldFolder, newFolder) {
+    if (candidatePath === oldFolder) {
+        return newFolder;
+    }
+    const prefix = `${oldFolder}/`;
+    if (candidatePath.startsWith(prefix)) {
+        return `${newFolder}${candidatePath.slice(oldFolder.length)}`;
     }
     return null;
 }

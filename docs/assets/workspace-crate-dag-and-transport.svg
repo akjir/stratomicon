@@ -168,7 +168,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 146 commands / 186 errs</text>
+  <text x="732" y="254" class="label-muted">• 160 commands / 192 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>

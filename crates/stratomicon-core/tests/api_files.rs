@@ -1278,7 +1278,7 @@ fn copy_vault_file_rejects_oversized_binary_with_binary_file_too_large() {
 #[cfg(windows)]
 #[test]
 fn case_mismatched_delete_rename_and_move_folder_keep_sqlite_index_consistent() {
-    use stratomicon_core::{CreateEntityRequest, IndexHealthStatus};
+    use stratomicon_core::{ArgumentToken, CreateEntityRequest, FieldNode, IndexHealthStatus};
 
     let vault_directory = common::unique_temp_vault("case-folder-ops");
     let mut core = common::core_with_app_plugins();
@@ -1286,11 +1286,18 @@ fn case_mismatched_delete_rename_and_move_folder_keep_sqlite_index_consistent() 
         .open_vault(vault_directory.to_str().expect("utf8 path"), false)
         .expect("open vault");
 
+    let doc_spec_field = || FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+        name: "doc_spec".to_owned(),
+        span: None,
+    };
+
     let first = core
         .create_entity(&CreateEntityRequest {
             blocks: Vec::new(),
             directive: "document".to_owned(),
-            fields: Vec::new(),
+            fields: vec![doc_spec_field()],
             relative_path: Some("Notes/Alpha.nom".to_owned()),
             title: "Alpha".to_owned(),
         })
@@ -1328,7 +1335,7 @@ fn case_mismatched_delete_rename_and_move_folder_keep_sqlite_index_consistent() 
         .create_entity(&CreateEntityRequest {
             blocks: Vec::new(),
             directive: "document".to_owned(),
-            fields: Vec::new(),
+            fields: vec![doc_spec_field()],
             relative_path: Some("Projects/Beta.nom".to_owned()),
             title: "Beta".to_owned(),
         })

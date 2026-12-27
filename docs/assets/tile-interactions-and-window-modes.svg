@@ -115,7 +115,7 @@
   <!-- Multi Card -->
   <rect x="628" y="116" width="258" height="302" rx="7" class="card-multi" />
   <text x="642" y="140" class="title-sm">window_mode multi (Default)</text>
-  <text x="642" y="158" class="mono">app-docs, app-images (viewer), tasks</text>
+  <text x="642" y="158" class="mono">app-docs, app-images/pdf (viewer)</text>
   <line x1="642" y1="168" x2="872" y2="168" stroke="#2c4461" />
 
   <rect x="642" y="180" width="230" height="34" rx="5" class="sub-card" />
@@ -157,16 +157,16 @@
   <text x="924" y="395" class="mono-amber">• Zero duplicate logs or galleries</text>
   <!-- ================= RIGHT BOTTOM: ENTITY-BLIND & FILE ROUTING ================= -->
   <rect x="612" y="450" width="560" height="242" rx="8" class="panel" />
-  <text x="628" y="476" class="title-md">3. Entity-Blind &amp; Authoritative File Routing (Zero Hardcodes)</text>
-  <text x="628" y="494" class="label-muted">Plugins open .nom notes via nom_entity_host and vault files via CoreApi::open_vault_file + window_slot.</text>
+  <text x="628" y="476" class="title-md">3. Entity-Blind, File &amp; External Link Routing (Zero Hardcodes)</text>
+  <text x="628" y="494" class="label-muted">Plugins open .nom notes via nom_entity_host, vault files via file_handler, and links via link_handler.</text>
 
   <!-- Step A -->
   <rect x="628" y="512" width="154" height="106" rx="6" class="sub-card" />
   <text x="640" y="534" class="title-sm">Caller Plugin</text>
   <text x="640" y="552" class="mono-green">e.g. Board / Gallery</text>
-  <text x="640" y="574" class="label-muted">Calls:</text>
-  <text x="640" y="592" class="mono">openEntity(id, blk)</text>
-  <text x="640" y="606" class="mono">openVaultFile(path)</text>
+  <text x="640" y="570" class="mono">openEntity(id, blk)</text>
+  <text x="640" y="588" class="mono">openVaultFile(path)</text>
+  <text x="640" y="606" class="mono">openExternalLink()</text>
 
   <line x1="782" y1="565" x2="808" y2="565" class="pipe-green" marker-end="url(#arrow-green)" />
 
@@ -186,7 +186,7 @@
   <text x="1014" y="552" class="mono">app-docs / images / pdf</text>
   <text x="1014" y="574" class="label-muted">Focus matching tile,</text>
   <text x="1014" y="590" class="label-muted">spawn, or OS open -&gt;</text>
-  <text x="1014" y="606" class="mono">onOpenEntity / File</text>
+  <text x="1014" y="606" class="mono">onOpenEntity/File/Link</text>
 
   <!-- Bare shell guarantee -->
   <rect x="628" y="632" width="528" height="44" rx="6" class="sub-card" />

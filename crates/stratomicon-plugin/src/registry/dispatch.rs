@@ -17,6 +17,7 @@ use crate::manifest::types::{
 };
 use crate::registry::types::{
     load_wasm_bytes_for_plan, PluginDescriptor, PreparedWasmInvocation, RegisteredPlugin,
+    MAX_REGISTERED_PLUGINS,
 };
 use crate::routing::file::{self, FileHandlerCandidate, HandlerMatchRef, ResolvedFileHandler};
 use crate::routing::link::{self, LinkHandlerCandidate, LinkHandlerMatchRef, ResolvedLinkHandler};
@@ -230,12 +231,9 @@ pub(crate) fn has_active_file_handler_for_extension(
     let Some(normalized) = file::normalize_handled_extension(extension) else {
         return false;
     };
-    let active_ids = evaluate_effective_active_set(plugins, policy);
     for entry in plugins.values() {
-        if !active_ids.contains(entry.manifest.id.as_str()) {
-            continue;
-        }
         if file::find_best_handler(&entry.manifest.file_handlers, Some(&normalized), None).is_some()
+            && is_entry_active(plugins, policy, entry)
         {
             return true;
         }
@@ -356,20 +354,16 @@ pub(crate) fn invoke_sync_hook(
     engine.invoke_sync_hook(&cache_key, &mut loader, context, limits)
 }
 
-/// Returns true when `entry` is effectively active under trust policy and all declared dependencies.
+/// Returns true when `entry` is effectively active under trust policy and all declared dependencies
+/// using a zero-allocation, cycle-safe depth-first traversal equivalent to the least fixed point.
 #[must_use]
 pub(crate) fn is_entry_active(
     plugins: &BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
 ) -> bool {
-    if !evaluate_plugin_lifecycle(policy, entry).active {
-        return false;
-    }
-    if entry.manifest.requires.is_empty() {
-        return true;
-    }
-    evaluate_effective_active_set(plugins, policy).contains(entry.manifest.id.as_str())
+    let mut visiting = [""; MAX_REGISTERED_PLUGINS];
+    is_entry_active_dfs(plugins, policy, entry, &mut visiting, 0)
 }
 
 /// Returns deterministic dependency-aware descriptors for all registered plugins.
@@ -396,21 +390,19 @@ pub(crate) fn matching_file_handlers_for_extension(
     let Some(normalized) = file::normalize_handled_extension(extension) else {
         return Vec::new();
     };
-    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut matches = Vec::new();
     for entry in plugins.values() {
-        if !active_ids.contains(entry.manifest.id.as_str()) {
-            continue;
-        }
         if let Some(handler) =
             file::find_best_handler(&entry.manifest.file_handlers, Some(&normalized), None)
         {
-            matches.push(FileHandlerCandidate {
-                handler: handler.clone(),
-                origin: entry.origin,
-                plugin_id: entry.manifest.id.clone(),
-                plugin_name: entry.manifest.name.clone(),
-            });
+            if is_entry_active(plugins, policy, entry) {
+                matches.push(FileHandlerCandidate {
+                    handler: handler.clone(),
+                    origin: entry.origin,
+                    plugin_id: entry.manifest.id.clone(),
+                    plugin_name: entry.manifest.name.clone(),
+                });
+            }
         }
     }
     matches.sort_unstable_by(file::compare_candidate_precedence);
@@ -425,19 +417,17 @@ pub(crate) fn matching_link_handlers_for_target(
     policy: &PluginTrustPolicy,
     target: LinkTargetKind,
 ) -> Vec<LinkHandlerCandidate> {
-    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut matches = Vec::new();
     for entry in plugins.values() {
-        if !active_ids.contains(entry.manifest.id.as_str()) {
-            continue;
-        }
         if let Some(handler) = link::find_best_link_handler(&entry.manifest.link_handlers, target) {
-            matches.push(LinkHandlerCandidate {
-                handler: handler.clone(),
-                origin: entry.origin,
-                plugin_id: entry.manifest.id.clone(),
-                plugin_name: entry.manifest.name.clone(),
-            });
+            if is_entry_active(plugins, policy, entry) {
+                matches.push(LinkHandlerCandidate {
+                    handler: handler.clone(),
+                    origin: entry.origin,
+                    plugin_id: entry.manifest.id.clone(),
+                    plugin_name: entry.manifest.name.clone(),
+                });
+            }
         }
     }
     matches.sort_unstable_by(link::compare_candidate_precedence);
@@ -499,10 +489,9 @@ pub(crate) fn resolve_block_handler(
     entity_directive: &str,
     block_directive: &str,
 ) -> Option<ResolvedBlockHandler> {
-    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut best: Option<(&RegisteredPlugin, &BlockHandlerSpec, bool)> = None;
     for entry in plugins.values() {
-        if !active_ids.contains(entry.manifest.id.as_str()) || entry.manifest.ui.is_none() {
+        if entry.manifest.ui.is_none() || entry.manifest.block_handlers.is_empty() {
             continue;
         }
         if let Some((handler, explicit_match)) = nom::find_best_block_handler(
@@ -510,10 +499,12 @@ pub(crate) fn resolve_block_handler(
             entity_directive,
             block_directive,
         ) {
-            best = Some(select_higher_block_handler(
-                best,
-                (entry, handler, explicit_match),
-            ));
+            if is_entry_active(plugins, policy, entry) {
+                best = Some(select_higher_block_handler(
+                    best,
+                    (entry, handler, explicit_match),
+                ));
+            }
         }
     }
     let (winner, handler, explicit_match) = best?;
@@ -527,16 +518,17 @@ pub(crate) fn resolve_entity_handler(
     policy: &PluginTrustPolicy,
     entity_directive: &str,
 ) -> Option<ResolvedEntityHandler> {
-    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut best: Option<(&RegisteredPlugin, &EntityHandlerSpec)> = None;
     for entry in plugins.values() {
-        if !active_ids.contains(entry.manifest.id.as_str()) || entry.manifest.ui.is_none() {
+        if entry.manifest.ui.is_none() || entry.manifest.entity_handlers.is_empty() {
             continue;
         }
         if let Some(handler) =
             nom::find_matching_entity_handler(&entry.manifest.entity_handlers, entity_directive)
         {
-            best = Some(select_higher_entity_handler(best, (entry, handler)));
+            if is_entry_active(plugins, policy, entry) {
+                best = Some(select_higher_entity_handler(best, (entry, handler)));
+            }
         }
     }
     let (winner, handler) = best?;
@@ -588,14 +580,12 @@ pub(crate) fn resolve_link_handler(
     policy: &PluginTrustPolicy,
     target: LinkTargetKind,
 ) -> Option<ResolvedLinkHandler> {
-    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut best_match: Option<(&RegisteredPlugin, &LinkHandlerSpec)> = None;
     for entry in plugins.values() {
-        if !active_ids.contains(entry.manifest.id.as_str()) {
-            continue;
-        }
         if let Some(handler) = link::find_best_link_handler(&entry.manifest.link_handlers, target) {
-            best_match = Some(select_higher_link_handler(best_match, (entry, handler)));
+            if is_entry_active(plugins, policy, entry) {
+                best_match = Some(select_higher_link_handler(best_match, (entry, handler)));
+            }
         }
     }
     let (winner, handler) = best_match?;
@@ -756,21 +746,49 @@ fn find_winning_file_handler<'a>(
     let extension = file::extract_lowercase_extension(relative_path);
     let normalized_mime = file::normalize_mime_type(mime_type);
 
-    let active_ids = evaluate_effective_active_set(plugins, policy);
     let mut best_match: Option<(&RegisteredPlugin, &FileHandlerSpec)> = None;
     for entry in plugins.values() {
-        if !active_ids.contains(entry.manifest.id.as_str()) {
-            continue;
-        }
         if let Some(handler) = file::find_best_handler(
             &entry.manifest.file_handlers,
             extension.as_deref(),
             normalized_mime.as_deref(),
         ) {
-            best_match = Some(select_higher_precedence_match(best_match, (entry, handler)));
+            if is_entry_active(plugins, policy, entry) {
+                best_match = Some(select_higher_precedence_match(best_match, (entry, handler)));
+            }
         }
     }
     best_match
+}
+
+/// Evaluates effective activity for `entry` with a fixed-capacity cycle guard (`0` heap allocations).
+fn is_entry_active_dfs<'a>(
+    plugins: &'a BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    entry: &'a RegisteredPlugin,
+    visiting: &mut [&'a str; MAX_REGISTERED_PLUGINS],
+    depth: usize,
+) -> bool {
+    if !evaluate_plugin_lifecycle(policy, entry).active {
+        return false;
+    }
+    if entry.manifest.requires.is_empty() {
+        return true;
+    }
+    let plugin_id = entry.manifest.id.as_str();
+    if depth >= visiting.len() || visiting[..depth].contains(&plugin_id) {
+        return false;
+    }
+    visiting[depth] = plugin_id;
+    for dependency_id in &entry.manifest.requires {
+        let Some(dependency) = plugins.get(dependency_id.as_str()) else {
+            return false;
+        };
+        if !is_entry_active_dfs(plugins, policy, dependency, visiting, depth + 1) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Verifies that `entry` is currently permitted to execute WebAssembly under `policy`.

@@ -3213,29 +3213,35 @@ def check_doc_svg_assets(
 
 
 def count_braces_outside_strings(line: str) -> tuple[int, int]:
-    """Counts unquoted `{` and `}` characters on a `.nom` line, ignoring comments and strings."""
+    """Counts unquoted `{` and `}` characters on a `.nom` line, ignoring `//` comments and strings."""
     open_count = 0
     close_count = 0
     in_string = False
     escaped = False
-    for character in line:
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
         if escaped:
             escaped = False
+            index += 1
             continue
         if in_string:
             if character == "\\":
                 escaped = True
             elif character == '"':
                 in_string = False
+            index += 1
             continue
         if character == '"':
             in_string = True
-        elif character == "#":
+        elif character == "/" and index + 1 < length and line[index + 1] == "/":
             break
         elif character == "{":
             open_count += 1
         elif character == "}":
             close_count += 1
+        index += 1
     return open_count, close_count
 
 

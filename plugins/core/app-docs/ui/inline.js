@@ -26,7 +26,8 @@ const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
 const UTF8_ENCODER = new TextEncoder();
 const WINDOWS_DRIVE_COLON_PATTERN = /^[A-Za-z]:/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:[/\\]/;
-const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:(?:$|[/\\])/;
+const WINDOWS_FILE_URI_BARE_DRIVE_PATTERN = /^\/[A-Za-z]:$/;
+const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:[/\\]/;
 
 /**
  * @typedef {{ exhausted: boolean, nextStart: number }} BareLinkCache
@@ -971,6 +972,19 @@ function hasLinkSyntax(input) {
 }
 
 /**
+ * Returns true when `text` starts with two leading slash/backslash separators (`//`, `\\`, `/\`, `\/`).
+ * @param {string} text Candidate path text.
+ * @returns {boolean}
+ */
+function hasLeadingUncOrMixedSlashPrefix(text) {
+    return (
+        text.length >= 2 &&
+        (text[0] === "/" || text[0] === "\\") &&
+        (text[1] === "/" || text[1] === "\\")
+    );
+}
+
+/**
  * Returns true when `text` contains any `..` path segment across `/` or `\` separators.
  * @param {string} text Candidate path text.
  * @returns {boolean}
@@ -985,13 +999,49 @@ function hasParentTraversalSegment(text) {
 }
 
 /**
+ * Returns true in O(1) when `input` at `offset` begins with a supported external link prefix
+ * (`http://`, `https://`, `file:///`, `/`, `~`, or Windows drive `C:/` / `C:\`).
+ * @param {string} input Source inline string.
+ * @param {number} offset Target start offset.
+ * @returns {boolean}
+ */
+function hasPotentialExternalLinkPrefix(input, offset) {
+    const first = input[offset];
+    if (first === undefined) {
+        return false;
+    }
+    if (first === "/") {
+        const second = input[offset + 1];
+        return second !== "/" && second !== "\\";
+    }
+    if (first === "~") {
+        const second = input[offset + 1];
+        return second === ")" || second === "/" || second === "\\";
+    }
+    if (
+        input.startsWith("https://", offset) ||
+        input.startsWith("http://", offset) ||
+        input.startsWith("file:///", offset)
+    ) {
+        return true;
+    }
+    const code = first.charCodeAt(0);
+    const isAsciiAlpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+    if (!isAsciiAlpha || input[offset + 1] !== ":") {
+        return false;
+    }
+    const third = input[offset + 2];
+    return third === "/" || third === "\\";
+}
+
+/**
  * Returns true when `raw` starts with `/`, `~`, `~/`, `~\`, or a Windows drive root (`C:/` / `C:\`).
  * @param {string} raw Candidate local path string.
  * @returns {boolean}
  */
 function hasSupportedLocalPathPrefix(raw) {
     if (raw.startsWith("/")) {
-        return !raw.startsWith("//");
+        return !hasLeadingUncOrMixedSlashPrefix(raw);
     }
     if (raw === "~") {
         return true;
@@ -1128,11 +1178,16 @@ function isValidUrlPort(port) {
  * @returns {string | null}
  */
 function normalizeFileUriToLocalPath(raw) {
-    if (!raw.startsWith("file:///")) {
+    if (raw.trim() !== raw || !raw.startsWith("file:///")) {
         return null;
     }
     const encodedPath = raw.slice("file://".length);
-    if (encodedPath.length === 0 || BIDI_OR_CONTROL_PATTERN.test(encodedPath)) {
+    if (
+        encodedPath.length === 0 ||
+        encodedPath.includes(" ") ||
+        BIDI_OR_CONTROL_PATTERN.test(encodedPath) ||
+        hasLeadingUncOrMixedSlashPrefix(encodedPath)
+    ) {
         return null;
     }
     const decoded = decodePercentUtf8Strict(encodedPath);
@@ -1140,12 +1195,13 @@ function normalizeFileUriToLocalPath(raw) {
         decoded === null ||
         decoded.length === 0 ||
         computeUtf8ByteLength(decoded) > MAX_EXTERNAL_TARGET_BYTES ||
-        BIDI_OR_CONTROL_PATTERN.test(decoded)
+        BIDI_OR_CONTROL_PATTERN.test(decoded) ||
+        WINDOWS_FILE_URI_BARE_DRIVE_PATTERN.test(decoded)
     ) {
         return null;
     }
     const normalized = WINDOWS_FILE_URI_DRIVE_PATTERN.test(decoded) ? decoded.slice(1) : decoded;
-    if (normalized.startsWith("//") || normalized.startsWith("\\\\")) {
+    if (hasLeadingUncOrMixedSlashPrefix(normalized)) {
         return null;
     }
     return hasParentTraversalSegment(normalized) ? null : normalized;
@@ -1565,7 +1621,16 @@ function tryParseMarkdownExternalLink(state, budget) {
     }
 
     const targetStart = midIndex + 2;
-    if (findDelimiterAtOrAfter(state.closeParenCache, state.input, ")", targetStart) === -1) {
+    if (!hasPotentialExternalLinkPrefix(state.input, targetStart)) {
+        return false;
+    }
+    const nextCloseParen = findDelimiterAtOrAfter(
+        state.closeParenCache,
+        state.input,
+        ")",
+        targetStart
+    );
+    if (nextCloseParen === -1 || nextCloseParen - targetStart > MAX_EXTERNAL_TARGET_BYTES) {
         return false;
     }
     const targetEnd = findBalancedLinkTargetEnd(state.input, targetStart);

@@ -59,6 +59,10 @@ init_repo_context() {
     repo_name="$(basename "$PRIMARY_ROOT")"
     parent_dir="$(dirname "$PRIMARY_ROOT")"
     WT_BASE_DIR="${STRATOMICON_WT_DIR:-${parent_dir}/${repo_name}-wt}"
+    if [[ "$WT_BASE_DIR" != /* && ! "$WT_BASE_DIR" =~ ^[A-Za-z]:[/\\] ]]; then
+        WT_BASE_DIR="$(pwd -P)/${WT_BASE_DIR#./}"
+    fi
+    WT_BASE_DIR="${WT_BASE_DIR%/}"
     CARGO_CACHE_DIR="${WT_BASE_DIR}/.target"
 }
 
@@ -98,14 +102,80 @@ branch_has_upstream() {
     [[ -n "$remote_cfg" || -n "$merge_cfg" ]]
 }
 
+worktree_rebase_branch_ref() {
+    local wt_path="$1"
+    if [[ ! -d "$wt_path" ]]; then
+        return 1
+    fi
+    local git_dir
+    git_dir="$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)"
+    git_dir="${git_dir%$'\r'}"
+    if [[ -z "$git_dir" ]]; then
+        return 1
+    fi
+    if [[ "$git_dir" != /* && ! "$git_dir" =~ ^[A-Za-z]:[/\\] ]]; then
+        git_dir="${wt_path}/${git_dir}"
+    fi
+    local head_name_file=""
+    if [[ -f "${git_dir}/rebase-merge/head-name" ]]; then
+        head_name_file="${git_dir}/rebase-merge/head-name"
+    elif [[ -f "${git_dir}/rebase-apply/head-name" ]]; then
+        head_name_file="${git_dir}/rebase-apply/head-name"
+    fi
+    if [[ -n "$head_name_file" ]]; then
+        tr -d '\r\n' < "$head_name_file"
+        printf '\n'
+        return 0
+    fi
+    return 1
+}
+
+guard_not_inside_worktree() {
+    local wt_path="$1"
+    local current_cwd
+    current_cwd="$(pwd -P)"
+    local normalized_wt="${wt_path%/}"
+    if [[ -d "$wt_path" ]]; then
+        normalized_wt="$(cd "$wt_path" && pwd -P)"
+    fi
+    if [[ "$current_cwd" == "$normalized_wt" || "$current_cwd" == "${normalized_wt}/"* ]]; then
+        die "Current working directory '$current_cwd' is inside worktree '$normalized_wt'. Change to '$PRIMARY_ROOT' first."
+    fi
+}
+
 find_worktree_for_branch() {
-    local target_ref="refs/heads/$1"
+    local branch="$1"
+    local target_ref="refs/heads/${branch}"
+    local expected_path=""
+    if [[ "$branch" == wt/* ]]; then
+        expected_path="${WT_BASE_DIR}/${branch#wt/}"
+    fi
     local current_path=""
+    local current_branch=""
+    local fallback_match=""
     local line
     while IFS= read -r line; do
         line="${line%$'\r'}"
         if [[ -z "$line" ]]; then
+            if [[ -n "$current_path" ]]; then
+                if [[ "$current_branch" == "$target_ref" ]]; then
+                    printf '%s\n' "$current_path"
+                    return 0
+                fi
+                if [[ -z "$current_branch" && "$current_path" != "$PRIMARY_ROOT" ]]; then
+                    local rebase_ref=""
+                    rebase_ref="$(worktree_rebase_branch_ref "$current_path" || true)"
+                    if [[ "$rebase_ref" == "$target_ref" ]]; then
+                        printf '%s\n' "$current_path"
+                        return 0
+                    fi
+                    if [[ -n "$expected_path" && "$current_path" == "$expected_path" ]]; then
+                        fallback_match="$current_path"
+                    fi
+                fi
+            fi
             current_path=""
+            current_branch=""
             continue
         fi
         case "$line" in
@@ -113,13 +183,14 @@ find_worktree_for_branch() {
                 current_path="${line#worktree }"
                 ;;
             branch\ *)
-                if [[ "${line#branch }" == "$target_ref" ]]; then
-                    printf '%s\n' "$current_path"
-                    return 0
-                fi
+                current_branch="${line#branch }"
                 ;;
         esac
-    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain)
+    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain; printf '\n')
+    if [[ -n "$fallback_match" ]]; then
+        printf '%s\n' "$fallback_match"
+        return 0
+    fi
     return 1
 }
 
@@ -233,13 +304,24 @@ cmd_list() {
     while IFS= read -r line; do
         line="${line%$'\r'}"
         if [[ -z "$line" ]]; then
+            local is_rebasing=false
+            if [[ -z "$current_branch" && -n "$current_path" && "$current_path" != "$PRIMARY_ROOT" ]]; then
+                local rebase_ref=""
+                rebase_ref="$(worktree_rebase_branch_ref "$current_path" || true)"
+                if [[ "$rebase_ref" == refs/heads/wt/* ]]; then
+                    current_branch="$rebase_ref"
+                    is_rebasing=true
+                fi
+            fi
             if [[ "$current_branch" == refs/heads/wt/* && -n "$current_path" ]]; then
                 local branch="${current_branch#refs/heads/}"
                 local slug="${branch#wt/}"
                 local ahead behind dirty_state head_info
                 ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
                 behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
-                if [[ -d "$current_path" ]] && is_dir_dirty "$current_path"; then
+                if [[ "$is_rebasing" == "true" ]]; then
+                    dirty_state="rebasing"
+                elif [[ -d "$current_path" ]] && is_dir_dirty "$current_path"; then
                     dirty_state="dirty"
                 elif [[ ! -d "$current_path" ]]; then
                     dirty_state="missing"
@@ -572,6 +654,7 @@ cmd_cleanup() {
             die "Refusing to remove primary checkout root."
         fi
         if [[ -d "$wt_path" ]]; then
+            guard_not_inside_worktree "$wt_path"
             if is_dir_dirty "$wt_path"; then
                 die "Worktree '$wt_path' has uncommitted files. Use 'discard --force' if intentional."
             fi
@@ -620,6 +703,7 @@ cmd_discard() {
             die "Refusing to discard primary checkout root."
         fi
         if [[ -d "$wt_path" ]]; then
+            guard_not_inside_worktree "$wt_path"
             if is_dir_dirty "$wt_path" && [[ "$force" != "true" ]]; then
                 echo "Worktree '$wt_path' has uncommitted changes:" >&2
                 git -C "$wt_path" status --short >&2

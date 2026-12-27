@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directive:** `config`
 
-This specification defines the **Stratomicon Configuration (`STRAT-CONFIG 0.10.0-draft`)** Layer 2 entity format, three-tier storage and precedence model (`device`, `vault_shared`, `vault_local`), Core module sections (including `global.theme` values `dark`, `light`, and `system`; per-vault `local_only` `app.restore_workspace_state`; and `device_only` `app.reduced_motion`, `app.ui_density`, `app.window_frame`, and `app.window_header_mode`), plugin configuration ownership and `STRAT-RULESET` schema integration, manifest-declared Core module writers (`config_modules`), least-privilege capability-gated plugin access control, resource bounds and anti-DoS quotas, secret hygiene, atomic sparse persistence, and a deterministic `NOM Sync 1.0.0` block-internal merge extension. This revision is purely additive over `STRAT-CONFIG 0.9.0`: on-disk files remain backward-compatible with `config_spec 0.8.0` and default omitted `global.theme` to `dark`, `app.reduced_motion` to `system`, `app.restore_workspace_state` to `true`, `app.ui_density` to `comfortable`, and `app.window_header_mode` to `pinned`.
+This specification defines the **Stratomicon Configuration (`STRAT-CONFIG 0.10.0-draft`)** Layer 2 entity format, three-tier storage and precedence model (`device`, `vault_shared`, `vault_local`), Core module sections (including `global.theme` values `dark`, `light`, and `system`; per-vault `local_only` `app.restore_workspace_state`; `device_only` `app.reduced_motion`, `app.ui_density`, `app.window_frame`, `app.window_header_mode`, and `link-handling`), plugin configuration ownership (including optional explicit `vault_local` plugin config tier targeting subject to manifest `tier_policy`) and `STRAT-RULESET` schema integration, manifest-declared Core module writers (`config_modules`), least-privilege capability-gated plugin access control, resource bounds and anti-DoS quotas, secret hygiene, atomic sparse persistence, and a deterministic `NOM Sync 1.0.0` block-internal merge extension. This revision is purely additive over `STRAT-CONFIG 0.9.0`: on-disk files remain backward-compatible with `config_spec 0.8.0` and default omitted `global.theme` to `dark`, `app.reduced_motion` to `system`, `app.restore_workspace_state` to `true`, `app.ui_density` to `comfortable`, and `app.window_header_mode` to `pinned`.
 
 Base lexical syntax, four-level structural framing, identifier generation, canonical addressing, base bounds, and canonical byte serialization are defined in [NOM Base 1.0.0](nom-base-spec-1.0.0.md). Synchronization revision rules and six-step reconciliation are defined in [NOM Sync 1.0.0](nom-sync-spec-1.0.0.md). Declarative schema compilation and read-only validation are defined in [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md). Plugin packaging, manifest delivery, OS keychain credential storage, WebDAV transport engine options beyond `NOM Sync` tombstone retention, and UI widget layouts are outside this specification and belong to companion specifications.
 
@@ -146,8 +146,8 @@ Unscoped options at `depth == 1` are never resolved as configuration keys. Every
    - When a **Config Writer** creates a new Top-Level Scope Block, it MUST generate a fresh random `6`-character Base62 `<block_id>` using a cryptographically secure random number generator, avoiding collisions with existing live sibling `<block_id>`s and active `deleted` tombstones (obeying `NOM-ID-001` and `NOM-SYNC-008` active tombstone protection without reusing tombstoned IDs).
    - Existing `<block_id>` values MUST be preserved verbatim across edits, reloads, and sync (`NOM-ID-001`). Hand-authored config files MAY use any valid `[0-9A-Za-z_-]{1,64}` `<block_id>`.
 2. **Disjoint Directive Namespace Partition:**
-   Every Top-Level Block is identified by its `<scope_directive>`, which MUST match `[a-z][a-z0-9_-]{0,63}` (`InvalidConfigScope` otherwise) and falls into one of exactly two mutually exclusive ownership classes determined solely by presence of `_` (`U+005F`):
-   - **Core Module Scope (Zero `::` or `_`):** Matches `[a-z][a-z0-9-]{0,31}` (`1..=32` lowercase ASCII bytes; digits and hyphens `-` allowed; underscores `_` and colons `:` forbidden). Examples: `app`, `global`, `core`, `editor`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`.
+   Every Top-Level Block is identified by its `<scope_directive>`, which MUST be `1..=64` lowercase ASCII bytes (`InvalidConfigScope` otherwise) and falls into one of exactly two mutually exclusive ownership classes determined solely by presence of `::` (underscores `_` are forbidden in both classes):
+   - **Core Module Scope (Zero `::` or `_`):** Matches `[a-z][a-z0-9-]{0,31}` (`1..=32` lowercase ASCII bytes; digits and hyphens `-` allowed; underscores `_` and colons `:` forbidden). Examples: `app`, `global`, `core`, `editor`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`.
    - **Plugin Scope (Contains `::`):** Matches `<plugin_id>::<section>` where:
      - `<plugin_id>` (prefix before `::`) matches `[a-z][a-z0-9-]{0,31}` (`1..=32` bytes, zero `_` or `:`) and MUST NOT equal `"core"` (`InvalidConfigScope`);
      - `<section>` (suffix after `::`) matches `[a-z][a-z0-9-]{0,29}` (`1..=30` bytes, zero `_` or `:`; total `<scope_directive>` length `<= 64` bytes).
@@ -181,7 +181,7 @@ Inside any Top-Level Scope Block (`depth == 2`) or Nested Sub-Block (`depth` `3.
 3. **Typed Lists and Empty-Omission Rule (`NOM-GRAM-001`):**
    - Multi-element lists are encoded as multi-argument Field statements (`1..=64` arguments per `MAX_CONFIG_LIST_ITEMS`, for example `recent_tags "core" "guide"`).
    - Because `NOM Base 1.0.0` forbids zero-argument Field statements (`MissingDirectiveArgument`), an empty list (`0` elements) MUST be represented by **omitting the Field**. Setting a list option to empty via a write API removes the Field from the target tier file.
-   - Where cross-tier explicit disablement or override to a negative/empty state is required (such as per-vault plugin enablement or file-handler overrides), schemas MUST model per-item state with explicit Nested Sub-Blocks carrying boolean/enum fields (for example `plugin pdf { enabled true }` or `handler zip { action none }`) rather than relying on empty list omission.
+   - Where cross-tier explicit disablement or override to a negative/empty state is required (such as per-vault plugin enablement or file-handler overrides), schemas MUST model per-item state with explicit Nested Sub-Blocks carrying boolean/enum fields (for example `plugin app-pdf { enabled true }` or `handler zip { action none }`) rather than relying on empty list omission.
 4. **Structured Nested Sub-Blocks (`depth` `3..=6`):**
    - Scope blocks MAY contain Nested Sub-Blocks `<sub_directive> <sub_block_id> { ... }` (without base timestamps, per `NOM-MODEL-002`) up to `MAX_CONFIG_DEPTH` (`6`).
    - `<sub_directive>` MUST match lowercase `[a-z][a-z0-9_-]{0,63}`; `<sub_block_id>` follows `NOM-ID-001` (`[0-9A-Za-z_-]{1,64}`, permitting leading digits such as file extensions `7z` or `3gp`) and is automatically unique among direct sibling sub-blocks (`NOM-ID-002`).
@@ -204,7 +204,6 @@ Every Core module scope (and, where specified, individual security-critical fiel
 | `core` | `portable` | None (host Core only) | Forbidden | All platforms |
 | `editor` | `portable` | `app-docs` (via `config_modules`) | **Allowed (public)** | All platforms |
 | `file-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
-| `link-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
 | `link-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
 | `history` | `local_only` | `app-docs` (via `config_modules`) | Forbidden | All platforms |
 | `logging` | `device_only` | `app-log` (via `config_modules`) | Forbidden | All platforms |
@@ -256,31 +255,17 @@ Local per-device non-`.nom` file open overrides, strictly separate from vault We
 
 #### 5a. `link-handling` (`device_only`)
 
-Local per-device overrides for inline external web URLs (`url`) and local OS paths (`local_path`), strictly separate from vault sync rules and excluded from MCP mutations and untrusted plugins:
+Local per-device overrides for inline external web URLs (`url`) and local OS paths (`local_path`), strictly separate from synced vault data and excluded from MCP mutations and untrusted plugins:
 
 - Direct Fields: None.
 - Nested Sub-Block `handler <target_kind> { ... }` (`0..=2`):
-  - `<target_kind>` (`<block_id>`): Strictly `url` or `local_path`. Any other target key MUST fail writes with `UnsupportedLinkHandlerTarget`.
+  - `<target_kind>` (`<block_id>`): Closed allowlist `url` or `local_path`. Any other target key MUST fail writes with `UnsupportedLinkHandlerTarget` (`unsupported_link_handler_target`).
   - `action` (`enum`: `external` | `none` | `plugin`, Required):
-    - `external`: Route `url` targets to the OS default browser, or reveal `local_path` targets in the OS file manager (reveal-only; never executing arbitrary files).
-    - `none`: Disable activation so clicking the link performs no action.
-    - `plugin`: Route matching links to the active plugin named by `plugin_id` that declares a matching `link_handler` block (`STRAT-PLUGIN 0.5.0-draft`), falling back to automatic routing at runtime if that plugin is later disabled or uninstalled.
+    - `external`: Route `url` targets to the OS default browser, or reveal `local_path` targets in the OS file manager (reveal-only; never executing arbitrary files). When unconfigured and no active `link_handler` plugin matches, both `url` and `local_path` default to `external`.
+    - `none`: Disable activation for that link target category without invoking OS apps or plugins.
+    - `plugin`: Route matching links to the active plugin named by `plugin_id` that declares a matching `link_handler` block (`STRAT-PLUGIN 0.5.0-draft`), falling back to automatic precedence routing at runtime if that plugin is later disabled or uninstalled.
   - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`InvalidLinkHandlerSelection` / `ConfigValidationFailed`).
   - Removing `handler <target_kind>` restores automatic precedence routing (highest-priority active plugin `link_handler` for `<target_kind>`, defaulting to `external` when no active plugin matches).
-
-#### 5b. `link-handling` (`device_only`)
-
-Local per-device overrides for inline external web URLs (`url`) and local filesystem paths (`local_path`), strictly separate from synced vault data and excluded from MCP mutations and untrusted plugins:
-
-- Direct Fields: None.
-- Nested Sub-Block `handler <target_kind> { ... }` (`0..=8`):
-  - `<target_kind>` (`<block_id>`): Closed allowlist `url` or `local_path`. Any other target fails writes with `UnsupportedLinkHandlerTarget` (`unsupported_link_handler_target`).
-  - `action` (`enum`: `external` | `none` | `plugin`, Required):
-    - `external`: Route `url` targets to the OS default browser and `local_path` targets to reveal-only inspection in the OS file manager (never executing files). When unconfigured and no active `link_handler` plugin matches, both `url` and `local_path` default to `external`.
-    - `none`: Disable activation for that link target category without invoking OS apps or plugins.
-    - `plugin`: Route matching links to the active plugin named by `plugin_id` (falling back to automatic precedence routing if that plugin is later disabled or uninstalled).
-  - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`InvalidLinkHandlerSelection` / `ConfigValidationFailed`).
-  - Removing `handler <target_kind>` restores automatic precedence routing (highest-priority active `link_handler` plugin, or default `external`).
 
 #### 6. `history` (`local_only`; writable by Core plugin `app-docs` via `config_modules`)
 
@@ -379,9 +364,9 @@ Plugins MUST NEVER access `config.nom` files directly on disk. Every configurati
    - **Least-Privilege External Read Scope:** An **External** plugin holding `config:read` MUST ONLY be permitted to read:
      1. Its own `<plugin_id>::*` block(s) (resolved `EffectiveConfig` or explicit tier view);
      2. The safe public host sections: `global` (`language`, `theme`) and `editor` (`auto_format`, `auto_indent`, `tab_width`).
-   - Attempts by an **External** plugin to read `app`, `core`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`, or any other plugin's `<other_id>_*` scope MUST fail with `ConfigScopeForbidden`.
+   - Attempts by an **External** plugin to read `app`, `core`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`, or any other plugin's `<other_id>::*` scope MUST fail with `ConfigScopeForbidden`.
    - WASM guest payload injection (`"config"`) for External plugins MUST include ONLY that plugin's own resolved `<plugin_id>::*` scopes plus the read-only `global` and `editor` slices.
-   - **Verified Core Plugin Read Scope:** Verified first-party **Core** plugins (`origin == Core`, verified against the host Core SHA-256 whitelist) holding `config:read` MAY read Core module sections required by first-party UI surfaces (`app`, `global`, `core`, `editor`, `file-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`) and their own `<plugin_id>::*` scopes.
+   - **Verified Core Plugin Read Scope:** Verified first-party **Core** plugins (`origin == Core`, verified against the host Core SHA-256 whitelist) holding `config:read` MAY read Core module sections required by first-party UI surfaces (`app`, `global`, `core`, `editor`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`) and their own `<plugin_id>::*` scopes.
 3. **Write Permission (`config:write`, `PluginPermission::ConfigWrite`):**
    - Required for any plugin to mutate configuration via `plugin_set_config_option`, `plugin_remove_config_option`, `plugin_upsert_config_sub_block`, `plugin_remove_config_sub_block`, `plugin_replace_config_block`, `plugin_reset_config_block`, or WASM guest-emitted `"configMutations"`.
    - **External Plugins:** MAY mutate ONLY their own `<plugin_id>::*` scope(s), subject to tier policy (`STRAT-CONFIG-009`), active `STRAT-RULESET` validation, and per-plugin byte quotas (`STRAT-CONFIG-012`).
@@ -441,7 +426,7 @@ Given optional loaded tier trees `(device?, vault_shared?, vault_local?)`, activ
 4. **Recursive Scope Merge (`device` -> `vault_shared` -> `vault_local`):**
    - For each surviving Top-Level Scope Block, overlay higher-tier blocks onto lower-tier blocks matching the same `<scope_directive>`:
      - **Direct Fields:** A Field in a higher tier overrides the same `<field_name>` from lower tiers (if a field is schema-declared repeatable `max > 1`, the higher tier's sequence replaces the lower tier's sequence as a unit). If a field value in a schema-governed tier has an `Error`-severity type/constraint diagnostic (for example a hand-edited out-of-range integer), skip that invalid field entry during effective resolution so the next valid lower tier or schema/built-in default applies safely.
-     - **Nested Sub-Blocks:** Merge recursively by `<block_id>`: when a lower and higher tier share `<block_id>` and `<sub_directive>`, recursively overlay the higher sub-block's fields and children onto the lower sub-block (so `vault_local` overriding `plugin pdf { enabled true }` preserves sibling `plugin` sub-blocks and untouched fields from `device`). When `<sub_directive>` differs, the higher tier replaces the sub-block wholesale.
+     - **Nested Sub-Blocks:** Merge recursively by `<block_id>`: when a lower and higher tier share `<block_id>` and `<sub_directive>`, recursively overlay the higher sub-block's fields and children onto the lower sub-block (so `vault_local` overriding `plugin app-pdf { enabled true }` preserves sibling `plugin` sub-blocks and untouched fields from `device`). When `<sub_directive>` differs, the higher tier replaces the sub-block wholesale.
 5. **Defaults and Process Overrides:** Fill absent optional fields from active `CompiledRegistry` / built-in defaults (read-only), then apply environment variables and CLI flags on top.
 
 #### 2. Sparse Persistence Policy
@@ -553,10 +538,8 @@ Layer 1 parsing/serialization failures reuse [NOM Base Appendix A.1 (`NOM-ERR-00
 | `NoActiveVault` | Write Error | Attempt to write to `vault_shared` or `vault_local` while no vault is open. | `STRAT-CONFIG-009` |
 | `ConfigValidationFailed` | Write Error | Candidate config mutation failed active `STRAT-RULESET` validation or Core domain invariants (carries structured `ValidationDiagnostic` list). | `STRAT-CONFIG-008`, `STRAT-CONFIG-009`, `STRAT-CONFIG-014` |
 | `UnsupportedFileHandlerExtension` | Write Error | Attempt to configure a `file-handling` override for `nom`, an unknown arbitrary extension, or an extensionless target. | `STRAT-CONFIG-008` |
-| `InvalidLinkHandlerSelection` | Write Error | Attempt to configure `link-handling` with an invalid selection string or a plugin lacking a matching active `link_handler`. | `STRAT-CONFIG-008` |
-| `UnsupportedLinkHandlerTarget` | Write Error | Attempt to configure a `link-handling` override for any target other than `url` or `local_path`. | `STRAT-CONFIG-008` |
-| `UnsupportedLinkHandlerTarget` | Write Error | Attempt to configure a `link-handling` override for a target outside `url` and `local_path`. | `STRAT-CONFIG-008` |
-| `InvalidLinkHandlerSelection` | Write Error | Attempt to configure an invalid `link-handling` selection string or an inactive/non-matching `plugin:<id>`. | `STRAT-CONFIG-008` |
+| `InvalidLinkHandlerSelection` | Write Error | Attempt to configure `link-handling` with an invalid selection string or an inactive/non-matching `plugin:<id>`. | `STRAT-CONFIG-008` |
+| `UnsupportedLinkHandlerTarget` | Write Error | Attempt to configure a `link-handling` override for any target outside `url` and `local_path`. | `STRAT-CONFIG-008` |
 | `RequiredPluginCannotBeDisabled` | Write Error | Attempt to set `enabled false` on a `required` Core plugin inside `plugins`. | `STRAT-CONFIG-008` |
 | `OriginMismatch` | Security Error | Attempt to set `wasm_approved` on a `Core` plugin rather than an `External` plugin. | `STRAT-CONFIG-008` |
 | `PluginConfigQuotaExceeded` | Bound Error | External plugin write would exceed `MAX_PLUGIN_CONFIG_BYTES` (`16_384` bytes) in the target tier file. | `STRAT-CONFIG-012` |
@@ -618,7 +601,7 @@ config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
         }
         handler pdf {
             action plugin
-            plugin_id pdf
+            plugin_id app-pdf
         }
         handler zip {
             action external
@@ -658,7 +641,7 @@ config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
         }
     }
 
-    pdf::config 7rP2xQ 2026-12-05T12:00:00Z {
+    app-pdf::config 7rP2xQ 2026-12-05T12:00:00Z {
         default_zoom 100
         recent_tags "core" "guide"
     }
@@ -730,7 +713,7 @@ config 9bR5mVx1Lc 2026-12-05T12:15:00Z {
 
     plugins 8tU2vW 2026-12-05T12:15:00Z {
         allow_external true
-        plugin pdf {
+        plugin app-pdf {
             enabled false
         }
         plugin sample {
@@ -765,6 +748,7 @@ ruleset 2cFgHjKlMn 2026-12-05T12:00:00Z {
         allow_block editor 0 1
         allow_block file-handling 0 1
         allow_block global 0 1
+        allow_block history 0 1
         allow_block link-handling 0 1
         allow_block logging 0 1
         allow_block plugins 0 1
@@ -1178,11 +1162,13 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
 Upgrading from `STRAT-CONFIG 0.9.0` to `STRAT-CONFIG 0.10.0` is purely additive and requires zero automatic file rewrite:
 
 1. **Unchanged On-Disk Schema Header:** Config files across all tiers retain `config_spec 0.8.0`. Existing `config.nom` files authored under `0.8.0` or `0.9.0` load cleanly without errors or file mutation.
-2. **Additive Defaults and Values:**
+2. **Additive Defaults, Sections, and Plugin Tier Targeting:**
    - `global.theme` adds enum member `system` alongside `dark` and `light`; omitted `global.theme` continues to resolve to `dark`.
    - `app.ui_density` (`device_only`, enum `comfortable` | `compact`) defaults to `comfortable` when omitted.
    - `app.reduced_motion` (`device_only`, enum `system` | `reduce` | `no-preference`) defaults to `system` when omitted.
-3. **Canonical Token Form and Validation:** All three options serialize as canonical unquoted `BareWord` tokens (`theme system`, `ui_density compact`, `reduced_motion no-preference`). Invalid enum strings or non-string values fail write and raw-save validation (`ConfigValidationFailed` / `CoreError::ConfigInvalidValue`), and writing `app.ui_density` or `app.reduced_motion` to `vault_local` or `vault_shared` fails tier enforcement (`ConfigTierForbidden` / `CoreError::ConfigScopeForbidden`).
+   - `link-handling` (`device_only`) adds per-device overrides for inline external `url` and `local_path` links (`external` | `none` | `plugin`, defaulting to automatic active `link_handler` precedence or `external`).
+   - `plugin_get_config`, `plugin_set_config_option`, and `plugin_remove_config_option` add optional explicit `tier: "device" | "vault_local"` targeting so plugins (such as `app-docs` bookmarks) can isolate per-vault local preferences in `<app_local_data_dir>/vaults/<vault_id>/config.nom` while honoring manifest `tier_policy device_only` restrictions.
+3. **Canonical Token Form and Validation:** All new enum options serialize as canonical unquoted `BareWord` tokens (`theme system`, `ui_density compact`, `reduced_motion no-preference`). Invalid enum strings or non-string values fail write and raw-save validation (`ConfigValidationFailed` / `CoreError::ConfigInvalidValue`), and writing `device_only` modules or `device_only` plugin config sections to `vault_local` or `vault_shared` fails tier enforcement (`ConfigTierForbidden` / `CoreError::ConfigScopeForbidden`).
 4. **Downgrade Considerations:** If a `0.10.0` config file containing `global.theme system` is opened by an older `0.9.0` client, strict validation rejects `system` until changed to `dark` or `light`. Unknown `app.ui_density` and `app.reduced_motion` fields are ignored harmlessly during `0.9.0` read-only load.
 
 ### C.2 Migration Mapping From Pre-1.0 `config.nom`

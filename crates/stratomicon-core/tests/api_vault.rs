@@ -1665,7 +1665,26 @@ fn open_vault_and_set_vault_path_reject_whitespace_trailing_slash_escape() {
         "trailing-space parent traversal segment must be rejected: {smuggle_result:?}"
     );
     assert_eq!(core.vault_phase(), CoreVaultPhase::Open);
-    assert!(!parent_directory.join(".. ").exists());
+    let mut parent_entries: Vec<String> = fs::read_dir(&parent_directory)
+        .expect("read parent directory")
+        .map(|entry| {
+            entry
+                .expect("parent dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    parent_entries.sort();
+    assert_eq!(
+        parent_entries,
+        vec![
+            "app-config.nom".to_owned(),
+            "parent-secret.txt".to_owned(),
+            "real-vault".to_owned(),
+        ],
+        "rejected open_vault must not create any entry inside parent_directory"
+    );
 
     let _ = fs::remove_dir_all(&parent_directory);
 }

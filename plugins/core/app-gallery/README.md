@@ -1,6 +1,6 @@
 # Core Gallery Plugin (`app-gallery`)
 
-First-party optional Core plugin (`origin core`, `required false`, `requires app-images`, version `0.1.0`) providing Stratomicon's single-window vault image gallery, filter and metadata drawers, image file management, and image import without WASM or external dependencies.
+First-party optional Core plugin (`origin core`, `required false`, `requires app-images`; version tracked in `plugin.nom` and `docs/codebase-map.md` Sec 1.2) providing Stratomicon's single-window vault image gallery, filter and metadata drawers, image file management, and image import without WASM or external dependencies.
 
 ## Capabilities
 

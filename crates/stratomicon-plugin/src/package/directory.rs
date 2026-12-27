@@ -10,7 +10,6 @@ use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -35,7 +34,7 @@ const INITIAL_FILE_RESERVE_BYTES: usize = 64 * 1024;
 
 /// Maximum bounded retries when a concurrent atomic rename swaps a regular directory asset inode
 /// between containment walking and no-follow opening.
-const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 16;
+const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 64;
 
 /// Maximum total directory entries scanned (including skipped hidden/symlink entries) while
 /// traversing an unpacked plugin directory to bound filesystem traversal work.
@@ -677,7 +676,7 @@ fn open_contained_directory_file(
         let Some(target) = resolve_contained_directory_file_once(canonical_root, normalized)?
         else {
             if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
-                thread::yield_now();
+                safe_fs::pause_between_concurrent_rename_retries(attempt);
             }
             continue;
         };
@@ -690,6 +689,9 @@ fn open_contained_directory_file(
             OpenRegularFileOutcome::Opened(file, open_metadata, open_identity) => {
                 verify_opened_fd_contained(&file, canonical_root, normalized)?;
                 verify_directory_ancestors_still_contained(canonical_root, normalized)?;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let _ = open_identity;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 if !verify_post_open_target_identity(
                     canonical_root,
                     &target.path,
@@ -697,7 +699,7 @@ fn open_contained_directory_file(
                     open_identity,
                 )? {
                     if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
-                        thread::yield_now();
+                        safe_fs::pause_between_concurrent_rename_retries(attempt);
                     }
                     continue;
                 }
@@ -705,7 +707,7 @@ fn open_contained_directory_file(
             }
             OpenRegularFileOutcome::IdentityChanged => {
                 if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
-                    thread::yield_now();
+                    safe_fs::pause_between_concurrent_rename_retries(attempt);
                 }
             }
         }
@@ -1084,8 +1086,15 @@ fn resolve_contained_directory_file(
     raw_relative_path: &str,
 ) -> Result<ResolvedDirectoryFile, PluginError> {
     let normalized = paths::validate_runtime_asset_path_str(raw_relative_path)?;
-    resolve_contained_directory_file_once(canonical_root, normalized)?
-        .ok_or(PluginError::InvalidRelativePath)
+    for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+        if let Some(resolved) = resolve_contained_directory_file_once(canonical_root, normalized)? {
+            return Ok(resolved);
+        }
+        if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+            safe_fs::pause_between_concurrent_rename_retries(attempt);
+        }
+    }
+    Err(PluginError::InvalidRelativePath)
 }
 
 /// Suppresses `range_header` when `if_range` is present and fails RFC 9110 Section 13.1.5 strong comparison.
@@ -1129,7 +1138,8 @@ fn resolve_contained_directory_file_once(
     if let (Some(parent), Some((expected_parent, _))) =
         (parent_path, normalized_relative_path.rsplit_once('/'))
     {
-        let canonical_parent = fs::canonicalize(&parent).map_err(map_directory_lookup_io_error)?;
+        let canonical_parent = safe_fs::retry_windows_transient_io(|| fs::canonicalize(&parent))
+            .map_err(map_directory_lookup_io_error)?;
         verify_canonical_runtime_relative_path(
             canonical_root,
             &canonical_parent,
@@ -1137,13 +1147,15 @@ fn resolve_contained_directory_file_once(
             true,
         )?;
         let parent_metadata =
-            fs::symlink_metadata(&canonical_parent).map_err(map_directory_lookup_io_error)?;
+            safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&canonical_parent))
+                .map_err(map_directory_lookup_io_error)?;
         if safe_fs::is_symlink_or_reparse_point(&parent_metadata) || !parent_metadata.is_dir() {
             return Err(PluginError::InvalidRelativePath);
         }
     }
 
-    let canonical_target = fs::canonicalize(&current).map_err(map_directory_lookup_io_error)?;
+    let canonical_target = safe_fs::retry_windows_transient_io(|| fs::canonicalize(&current))
+        .map_err(map_directory_lookup_io_error)?;
     verify_canonical_runtime_relative_path(
         canonical_root,
         &canonical_target,
@@ -1151,7 +1163,8 @@ fn resolve_contained_directory_file_once(
         false,
     )?;
     let target_metadata =
-        fs::symlink_metadata(&canonical_target).map_err(map_directory_lookup_io_error)?;
+        safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&canonical_target))
+            .map_err(map_directory_lookup_io_error)?;
     if safe_fs::is_symlink_or_reparse_point(&target_metadata) || !target_metadata.is_file() {
         return Err(PluginError::InvalidRelativePath);
     }
@@ -1277,7 +1290,8 @@ fn verify_directory_ancestors_still_contained(
         let _ = verify_directory_path_segment(&current, false)?;
     }
     if let Some((expected_parent, _)) = normalized_relative_path.rsplit_once('/') {
-        let canonical_parent = fs::canonicalize(&current).map_err(map_directory_lookup_io_error)?;
+        let canonical_parent = safe_fs::retry_windows_transient_io(|| fs::canonicalize(&current))
+            .map_err(map_directory_lookup_io_error)?;
         verify_canonical_runtime_relative_path(
             canonical_root,
             &canonical_parent,
@@ -1285,7 +1299,8 @@ fn verify_directory_ancestors_still_contained(
             true,
         )?;
         let parent_metadata =
-            fs::symlink_metadata(&canonical_parent).map_err(map_directory_lookup_io_error)?;
+            safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&canonical_parent))
+                .map_err(map_directory_lookup_io_error)?;
         if safe_fs::is_symlink_or_reparse_point(&parent_metadata) || !parent_metadata.is_dir() {
             return Err(PluginError::InvalidRelativePath);
         }
@@ -1298,7 +1313,8 @@ fn verify_directory_path_segment(
     path: &Path,
     is_final_segment: bool,
 ) -> Result<Metadata, PluginError> {
-    let metadata = fs::symlink_metadata(path).map_err(map_directory_lookup_io_error)?;
+    let metadata = safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(path))
+        .map_err(map_directory_lookup_io_error)?;
     if safe_fs::is_symlink_or_reparse_point(&metadata) {
         return Err(PluginError::InvalidRelativePath);
     }
@@ -1315,13 +1331,15 @@ fn verify_directory_path_segment(
 
 /// Re-canonicalizes `target_path` after open and verifies it still resides strictly inside
 /// `canonical_root` with the same non-symlink regular-file [`FileIdentity`] as `open_identity`.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn verify_post_open_target_identity(
     canonical_root: &Path,
     target_path: &Path,
     normalized_relative_path: &str,
     open_identity: FileIdentity,
 ) -> Result<bool, PluginError> {
-    let post_canonical = fs::canonicalize(target_path).map_err(map_directory_lookup_io_error)?;
+    let post_canonical = safe_fs::retry_windows_transient_io(|| fs::canonicalize(target_path))
+        .map_err(map_directory_lookup_io_error)?;
     verify_canonical_runtime_relative_path(
         canonical_root,
         &post_canonical,
@@ -1329,7 +1347,8 @@ fn verify_post_open_target_identity(
         false,
     )?;
     let post_metadata =
-        fs::symlink_metadata(&post_canonical).map_err(map_directory_lookup_io_error)?;
+        safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&post_canonical))
+            .map_err(map_directory_lookup_io_error)?;
     if safe_fs::is_symlink_or_reparse_point(&post_metadata) || !post_metadata.is_file() {
         return Err(PluginError::InvalidRelativePath);
     }

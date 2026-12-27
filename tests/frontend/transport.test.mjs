@@ -4931,6 +4931,12 @@ test("transport parity: link handlers list/set, plugin linkHandlers, and safe ex
         assert.equal(isValidInlineLocalPath("~//etc/passwd"), false);
         assert.equal(isValidInlineLocalPath("~\\\\\\server\\share"), false);
         assert.equal(isValidInlineLocalPath("~/C:/Windows"), false);
+        assert.equal(isValidInlineLocalPath("/\\server\\share"), false);
+        assert.equal(isValidInlineLocalPath("/\\\\server\\share"), false);
+        assert.equal(isValidInlineLocalPath("file:///%5C%5Cserver%5Cshare"), false);
+        assert.equal(isValidInlineLocalPath("file:///\\server\\share"), false);
+        assert.equal(isValidInlineLocalPath("file:///C:"), false);
+        assert.equal(isValidInlineLocalPath("file:///C:/Users/Alice"), true);
         assert.equal(isValidInlineLocalPath("~/"), true);
 
         // Host-only link-handler mutations must remain blocked from generic plugin call().

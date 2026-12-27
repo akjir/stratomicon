@@ -446,19 +446,35 @@ mod tests {
 
     #[test]
     fn remove_entry_no_follow_enforces_max_tree_operations_for_leaf_files() {
+        assert_eq!(MAX_TREE_OPERATIONS, 100_000);
         let root = unique_write_temp_dir("del-cap");
-        let seed = root.join("f-0");
-        fs::write(&seed, b"").expect("write seed");
-        for index in 1..=MAX_TREE_OPERATIONS {
-            fs::hard_link(&seed, root.join(format!("f-{index}"))).expect("hard link leaf");
-        }
-
+        let leaf_limit = 22_usize;
         let cancel = AtomicBool::new(false);
-        let result = remove_entry_no_follow(&root, &cancel);
+
+        let exact_directory = root.join("exact");
+        fs::create_dir_all(&exact_directory).expect("create exact dir");
+        // Expand (1) + 20 regular leaf files (20) + remove_dir (1) = 22 operations.
+        for index in 0..20_usize {
+            fs::write(exact_directory.join(format!("f-{index}")), b"").expect("write exact leaf");
+        }
+        assert!(
+            remove_entry_no_follow_with_limit(&exact_directory, &cancel, leaf_limit).is_ok(),
+            "deleting exact operation budget of leaf files must succeed"
+        );
+        assert!(!path_exists_no_follow(&exact_directory));
+
+        let overflow_directory = root.join("overflow");
+        fs::create_dir_all(&overflow_directory).expect("create overflow dir");
+        // Expand (1) + 21 regular leaf files (21) + remove_dir (1) = 23 > 22 operations.
+        for index in 0..21_usize {
+            fs::write(overflow_directory.join(format!("f-{index}")), b"")
+                .expect("write overflow leaf");
+        }
+        let result = remove_entry_no_follow_with_limit(&overflow_directory, &cancel, leaf_limit);
         let _ = fs::remove_dir_all(&root);
         assert!(
             matches!(result, Err(IpcError::SystemFsOperationFailed)),
-            "deleting > MAX_TREE_OPERATIONS leaf files must stop at cap, got: {result:?}"
+            "deleting > limit leaf files must stop at cap, got: {result:?}"
         );
     }
 

@@ -25,7 +25,8 @@ const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
 const UTF8_ENCODER = new TextEncoder();
 const WINDOWS_DRIVE_COLON_PATTERN = /^[A-Za-z]:/;
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:[/\\]/;
-const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:(?:$|[/\\])/;
+const WINDOWS_FILE_URI_BARE_DRIVE_PATTERN = /^\/[A-Za-z]:$/;
+const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:[/\\]/;
 
 /** @type {Map<string, (adapter: StratomiconTransport, parameters: Record<string, any>) => Promise<unknown>>} */
 const TRANSPORT_CALL_HANDLERS = new Map([
@@ -1019,6 +1020,14 @@ function decodeHexNibble(byteValue) {
     return null;
 }
 
+function hasLeadingUncOrMixedSlashPrefix(text) {
+    return (
+        text.length >= 2 &&
+        (text[0] === "/" || text[0] === "\\") &&
+        (text[1] === "/" || text[1] === "\\")
+    );
+}
+
 function hasParentTraversalSegment(text) {
     for (const segment of text.split(/[/\\]/)) {
         if (segment === "..") {
@@ -1030,7 +1039,7 @@ function hasParentTraversalSegment(text) {
 
 function hasSupportedLocalPathPrefix(raw) {
     if (raw.startsWith("/")) {
-        return !raw.startsWith("//");
+        return !hasLeadingUncOrMixedSlashPrefix(raw);
     }
     if (raw === "~") {
         return true;
@@ -1088,11 +1097,16 @@ function isValidUrlPort(port) {
 }
 
 function normalizeFileUriToLocalPath(raw) {
-    if (!raw.startsWith("file:///")) {
+    if (raw.trim() !== raw || !raw.startsWith("file:///")) {
         return null;
     }
     const encodedPath = raw.slice("file://".length);
-    if (encodedPath.length === 0 || BIDI_OR_CONTROL_PATTERN.test(encodedPath)) {
+    if (
+        encodedPath.length === 0 ||
+        encodedPath.includes(" ") ||
+        BIDI_OR_CONTROL_PATTERN.test(encodedPath) ||
+        hasLeadingUncOrMixedSlashPrefix(encodedPath)
+    ) {
         return null;
     }
     const decoded = decodePercentUtf8Strict(encodedPath);
@@ -1100,12 +1114,13 @@ function normalizeFileUriToLocalPath(raw) {
         decoded === null ||
         decoded.length === 0 ||
         computeUtf8ByteLength(decoded) > MAX_LOCAL_PATH_BYTES ||
-        BIDI_OR_CONTROL_PATTERN.test(decoded)
+        BIDI_OR_CONTROL_PATTERN.test(decoded) ||
+        WINDOWS_FILE_URI_BARE_DRIVE_PATTERN.test(decoded)
     ) {
         return null;
     }
     const normalized = WINDOWS_FILE_URI_DRIVE_PATTERN.test(decoded) ? decoded.slice(1) : decoded;
-    if (normalized.startsWith("//") || normalized.startsWith("\\\\")) {
+    if (hasLeadingUncOrMixedSlashPrefix(normalized)) {
         return null;
     }
     return hasParentTraversalSegment(normalized) ? null : normalized;

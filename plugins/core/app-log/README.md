@@ -1,6 +1,6 @@
 # Core Diagnostic Logs Plugin (`app-log`)
 
-First-party mandatory Core plugin (`origin core`, `required true`, version `0.10.0`) providing Stratomicon's single-window diagnostic log console, Top Bar error/crash status pill, retained log file browser, structured event inspector, and core lock/index diagnostics drawer without WASM or external dependencies.
+First-party mandatory Core plugin (`origin core`, `required true`; version tracked in `plugin.nom` and `docs/codebase-map.md` Sec 1.2) providing Stratomicon's single-window diagnostic log console, Top Bar error/crash status pill, retained log file browser, structured event inspector, and core lock/index diagnostics drawer without WASM or external dependencies.
 
 ## Capabilities
 
@@ -24,7 +24,7 @@ First-party mandatory Core plugin (`origin core`, `required true`, version `0.10
 | `term` | Match lines containing `term` |
 | `"quoted phrase"` | Match lines containing the exact phrase |
 | `event:sync` | Match entries whose event token contains `sync` |
-| `source:pdf` | Match entries whose source label contains `pdf` |
+| `source:app-pdf` | Match entries whose source label contains `app-pdf` |
 | `level:warn` | Match entries with severity `warn` |
 | `-debug` or `-source:UI` | Exclude matching entries |
 

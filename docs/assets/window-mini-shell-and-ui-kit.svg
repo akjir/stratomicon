@@ -69,8 +69,8 @@
   <text x="66" y="284" class="label-muted">160..360px</text>
   <text x="66" y="300" class="label-muted">resizable</text>
   <text x="66" y="326" class="label-muted">e.g. Files,</text>
-  <text x="66" y="342" class="label-muted">Search, or</text>
-  <text x="66" y="358" class="label-muted">Log Filter</text>
+  <text x="66" y="342" class="label-muted">Bookmarks, Tags,</text>
+  <text x="66" y="358" class="label-muted">Search, Log Filter</text>
   <rect x="64" y="454" width="102" height="32" rx="4" class="sub-card" />
   <text x="115" y="474" text-anchor="middle" class="mono">registerDrawer</text>
 

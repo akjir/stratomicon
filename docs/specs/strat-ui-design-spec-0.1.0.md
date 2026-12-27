@@ -60,7 +60,7 @@ This specification depends normatively on:
 
 - **[UI Framework 0.2.0](strat-ui-framework-spec-0.2.0.md):** Three-region Tile App Shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
 - **[UI Kit 0.1.0](strat-ui-kit-spec-0.1.0.md):** Built-in `stratomicon-ui` (`context.ui`) safe-DOM components, `.skit-*` shared stylesheet ownership, Tier 2 token readers, and plugin style scoping.
-- **[STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `checklist`, `callout` tones, verbatim `code`) and minimal inline markup.
+- **[STRAT-DOC 0.2.0](strat-document-spec-0.2.0.md) / [STRAT-DOC 0.3.0-draft](strat-document-spec-0.3.0-draft.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `checklist`, `callout` tones, verbatim `code`, `list`, `divider`) and minimal inline markup (`bold`, `italic`, `strikethrough`, `highlight`, `code`, internal and external `links`).
 - **[STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md):** Plugin stylesheet scoping, `block_handler`/`entity_handler` lifecycle, and inactive-plugin fallback states.
 
 Cohesive normative rules carry chapter-independent identifiers of the form `STRAT-UI-*`, indexed in [Appendix A](#appendix-a-normative-rule-id-index-strat-ui-trace-001). Moving or renumbering sections MUST NOT alter locked Rule IDs, and Rule IDs MUST NOT be reassigned to unrelated semantics.
@@ -91,7 +91,7 @@ flowchart LR
 1. **Tier 1 (Reference Palette):** Concrete color, shadow, and native font values for Dark and Light polarities. Tier 1 literals MUST be declared ONLY inside `:root` and `html[data-theme="light"]` in the Theme Host token stylesheet (`frontend/styles/tokens.css`), with platform startup chrome matching the Dark recessed plane value (`#0f1318`) where a pre-WebView launch background is required. Replacing a Tier 1 palette changes appearance globally without modifying any Tier 2 role name or Tier 3 component selector.
 2. **Tier 2 (Semantic Role Tokens):** The stable public CSS custom property API exposed to the entire App Shell and all plugins. Components and plugins MUST express surfaces, borders, foreground ink, semantic signals, corner radii, elevation shadows, and font families strictly through Tier 2 tokens.
 3. **Tier 3 (Scoped Surface Bindings):** Component-specific rules and local variables scoped to their owning stylesheet. Plugins MUST NOT override or redefine Tier 2 tokens on `:root`, `html`, or `html[data-theme="light"]`.
-4. **Polarity Selection Contract:** Dark polarity is the default root token set (`:root`, `color-scheme: dark`). Light polarity activates exclusively via `html[data-theme="light"]` (`color-scheme: light`). Persisted theme polarity (`global.theme` = `dark` | `light` in `STRAT-CONFIG 0.9.0`) toggles the `data-theme="light"` attribute on `<html>` without loading duplicate stylesheets.
+4. **Polarity Selection Contract:** Dark polarity is the default root token set (`:root`, `color-scheme: dark`). Light polarity activates exclusively via `html[data-theme="light"]` (`color-scheme: light`). Persisted theme preference (`global.theme` = `dark` | `light` | `system` in `STRAT-CONFIG 0.10.0-draft`) resolves `system` against OS `prefers-color-scheme` and toggles the `data-theme="light"` attribute on `<html>` without loading duplicate stylesheets.
 
 ## 3. Color System, Surface Planes, and Optical Contrast
 
@@ -257,7 +257,7 @@ Every interactive control MUST express distinct, predictable state transitions s
    - **Micro (`90ms ease`):** Context menu row hover and active highlight transitions.
    - **Interactive (`100ms` to `120ms ease`):** Buttons, icon buttons, tabs, filter pills, drag-handle reveals, inline-editable targets, and quiet add-block triggers.
    - **Container / State (`140ms ease`):** Block card border/background transitions, toggle-switch thumb travel, and stale live-preview dimming (`opacity: 0.45`).
-   - Routine interactive transitions SHOULD NOT exceed `160ms`. Both Theme Host stylesheets (`frontend/styles/tokens.css`) and built-in UI kit components (`.skit-*`), as well as any non-essential animated transitions introduced in new views, MUST respect `@media (prefers-reduced-motion: reduce)`.
+   - Routine interactive transitions SHOULD NOT exceed `160ms`. Both Theme Host stylesheets (`frontend/styles/tokens.css`) and built-in UI kit components (`.skit-*`), as well as any non-essential animated transitions introduced in new views, MUST respect both `@media (prefers-reduced-motion: reduce)` and explicit `html[data-motion="reduce"]` (`app.reduced_motion` in `STRAT-CONFIG 0.10.0-draft`).
 2. **Monochrome Stroke Iconography:** All UI icons MUST be created via `shell.createIcon(name, extraClass)` (defined in `frontend/shared/icons.js`), `context.ui.dom.createSvgIcon`, or match their exact stroke geometry:
    - `viewBox="0 0 24 24"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.8"`, `stroke-linecap="round"`, `stroke-linejoin="round"` (dotted reorder grips MAY use `fill="currentColor"` with `stroke="none"`).
    - Standard optical sizes: `16px x 16px` (`.ui-icon` default toolbar, ribbon, and menu size), `14px x 14px` (`.ui-icon-xs` compact metadata and drag grips), and `13px x 13px` (framed block header action icons).
@@ -285,7 +285,7 @@ Every Top-Level `.nom` building block rendered inside a document workspace MUST 
 
 | # | Archetype | Applicable Block Category | Outer `.block-card` State | Resting Visual Role |
 | :-: | :--- | :--- | :--- | :--- |
-| 1 | **Borderless Prose** | Flowing narrative text and interactive checklist blocks | `background: transparent; border-color: transparent; padding: 2px 0;` | Calm flowing document text with zero card chrome at rest. |
+| 1 | **Borderless Prose** | Flowing narrative text, unordered/ordered lists, interactive checklist blocks, and horizontal dividers | `background: transparent; border-color: transparent; padding: 2px 0;` | Calm flowing document text, lists, and hairline dividers with zero card chrome at rest. |
 | 2 | **Borderless Heading** | Hierarchical section headings (H1 to H6) | `background: transparent; border-color: transparent; padding: 0 2px;` + level margins (`H1: 20px 0 4px` to `H6: 6px 0 1px`) | Typographic hierarchy with tabular H1 to H3 numbering and zero box chrome. |
 | 3 | **Standard Contained Card** | Key-value properties, generic `ActiveSchema` forms, and all active inline editors (`.block-card-editing`) | Resting: `1px solid var(--border-subtle)`, `padding: 12px 16px`, `--surface-alt`. Editing: `1px solid var(--accent)`, `--surface`, `0 0 0 2px var(--accent-soft)`. | Structured property blocks, schema-generated forms, and every block while actively edited. |
 | 4 | **Accent-Rail Callout** | Semantic callouts (`info`, `warn`, `note`) | Standard card + `border-left-width: 3px` (`info`: `--accent`/`--accent-soft`; `warn`: `--warn`/`--warn-soft`; `note`: `--text-muted`/`--surface`). | Semantic highlight containers differentiated by left accent rail and soft fill. |

@@ -14,7 +14,7 @@ export const MAX_SPLIT_OUTPUT_FILES = 32;
 export const MAX_VAULT_BINARY_BYTES = 32 * 1024 * 1024;
 export const PDF_MIME_TYPE = "application/pdf";
 
-const BASE64_ENCODE_CHUNK_BYTES = 8192;
+const BASE64_ENCODE_CHUNK_BYTES = 12288;
 const PAPER_SIZE_TOLERANCE_PT = 3.5;
 const POINTS_PER_MILLIMETER = 72 / 25.4;
 
@@ -219,13 +219,9 @@ export function encodeBytesToBase64(bytes, globalObject = globalThis) {
             offset,
             Math.min(offset + BASE64_ENCODE_CHUNK_BYTES, bytes.byteLength)
         );
-        let segment = "";
-        for (let byteIndex = 0; byteIndex < slice.byteLength; byteIndex += 1) {
-            segment += String.fromCharCode(slice[byteIndex]);
-        }
-        chunks.push(segment);
+        chunks.push(btoaFn(String.fromCharCode.apply(null, /** @type {any} */ (slice))));
     }
-    return btoaFn(chunks.join(""));
+    return chunks.join("");
 }
 
 /**

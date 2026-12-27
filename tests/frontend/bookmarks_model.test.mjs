@@ -7,6 +7,7 @@ import test from "node:test";
 import {
     MAX_CONFIG_CHUNK_UTF8_BYTES,
     buildBookmarkTree,
+    canSerializeBookmarksStore,
     collectBookmarkGroupPaths,
     collectBookmarkTreeGroupPaths,
     createBookmarkGroup,
@@ -213,4 +214,36 @@ test("config.nom codec handles empty, single-string, multi-chunk UTF-8 payloads,
     assert.deepEqual(deserializeBookmarksConfigValue("{not-json"), createEmptyBookmarksStore());
     assert.deepEqual(deserializeBookmarksConfigValue('{"v":99,"g":[],"i":[]}'), createEmptyBookmarksStore());
     assert.deepEqual(deserializeBookmarksConfigValue([123, null]), createEmptyBookmarksStore());
+});
+
+test("renameBookmarkGroup aborts atomically on descendant depth or length overflow and serializer rejects over-budget payloads without corrupting JSON", () => {
+    let store = createEmptyBookmarksStore();
+    store = createBookmarkGroup(store, "A/B/C/D").store;
+    store = upsertBookmarkItem(store, {
+        group: "A/B/C/D",
+        kind: "entity",
+        target: "4wElC0mE1a",
+    }).store;
+
+    // Moving 4-deep subtree "A" under 4-deep target "X/Y/Z/W" would yield 7-deep "X/Y/Z/W/B/C/D" (> MAX_GROUP_DEPTH = 6).
+    const overflowRename = renameBookmarkGroup(store, "A", "X/Y/Z/W");
+    assert.equal(overflowRename.changed, false);
+    assert.ok(typeof overflowRename.error === "string" && overflowRename.error.length > 0);
+    assert.deepEqual(overflowRename.store, store);
+
+    // Build an oversized store that exceeds MAX_CONFIG_CHUNKS * MAX_CONFIG_CHUNK_UTF8_BYTES.
+    let hugeStore = createEmptyBookmarksStore();
+    const longTargetPrefix = "deep-folder/".repeat(25);
+    const longLabel = "Ü".repeat(120);
+    for (let index = 0; index < 500; index += 1) {
+        const suffix = String(index).padStart(4, "0");
+        hugeStore = upsertBookmarkItem(hugeStore, {
+            group: `Grp${index % 20}/Sub${index % 10}`,
+            kind: "file",
+            label: longLabel,
+            target: `${longTargetPrefix}document-${suffix}.md`,
+        }).store;
+    }
+    assert.equal(canSerializeBookmarksStore(hugeStore), false);
+    assert.throws(() => serializeBookmarksConfigValue(hugeStore), RangeError);
 });

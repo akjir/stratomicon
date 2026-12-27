@@ -13,16 +13,23 @@ use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(windows)]
 use std::thread;
-#[cfg(any(test, windows))]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::Sha256;
 
 use crate::error::CoreError;
 use crate::revision::Revision;
+
+/// Maximum bounded retries when a concurrent atomic vault save swaps one regular file for another
+/// between `symlink_metadata` and no-follow opening.
+pub(crate) const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 64;
+
+/// Sleep duration in milliseconds after early yield-only retries during sustained rename contention.
+const CONCURRENT_RENAME_SLEEP_MS: u64 = 1;
+
+/// Initial yield-only retry count before switching to 1 ms sleep under concurrent rename contention.
+const CONCURRENT_RENAME_YIELD_ATTEMPTS: usize = 8;
 
 /// Stack buffer size used for streaming SHA-256 hashing of regular files.
 const HASH_READ_BUFFER_BYTES: usize = 8 * 1024;
@@ -111,6 +118,14 @@ const WINDOWS_RENAME_BASE_BACKOFF_MS: u64 = 10;
 /// Maximum atomic rename attempts on Windows to survive brief Defender or indexer sharing locks.
 #[cfg(any(test, windows))]
 const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
+
+/// Maximum attempts for transient Windows sharing or access violations during metadata/open reads.
+#[cfg(any(test, windows))]
+const WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS: usize = 24;
+
+/// Sleep duration in milliseconds after early yields on transient Windows sharing errors.
+#[cfg(windows)]
+const WINDOWS_TRANSIENT_IO_SLEEP_MS: u64 = 1;
 
 /// Compact filesystem change-detection signature `(mtime_ns, size_bytes)` shared across storage layers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -276,19 +291,10 @@ pub(crate) fn hash_regular_file_bounded_revision<F>(
 where
     F: FnOnce(usize, usize) -> CoreError,
 {
-    let link_metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CoreError::Io(error)),
-    };
-    verify_link_metadata_is_regular_file(&link_metadata)?;
-    let pre_open_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
-    if pre_open_length > max_bytes {
-        return Err(too_large_error(pre_open_length, max_bytes));
-    }
     let (mut file, open_metadata) =
-        match open_regular_file_nofollow_with_metadata(path, &link_metadata) {
-            Ok(opened) => opened,
+        match open_regular_file_nofollow_retrying_within_limit(path, max_bytes) {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(oversized)) => return Err(too_large_error(oversized, max_bytes)),
             Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
@@ -396,9 +402,10 @@ pub(crate) fn open_regular_file_append_nofollow(path: &Path) -> Result<File, Cor
 /// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] when `path` is a symlink, reparse
 /// point, directory, FIFO/special file, or changed identity across open, or the underlying I/O error.
 pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<(File, Metadata), CoreError> {
-    let link_metadata = fs::symlink_metadata(path)?;
-    verify_link_metadata_is_regular_file(&link_metadata)?;
-    open_regular_file_nofollow_with_metadata(path, &link_metadata)
+    match open_regular_file_nofollow_retrying_within_limit(path, usize::MAX)? {
+        Ok(opened) => Ok(opened),
+        Err(_) => Err(invalid_regular_file_error()),
+    }
 }
 
 /// Opens `path` read-only with platform no-follow/non-blocking flags, rejecting symlinks,
@@ -418,7 +425,8 @@ pub(crate) fn open_regular_file_nofollow_checked(
     options.read(true);
     apply_nofollow_open_flags(&mut options);
 
-    let file = options.open(path).map_err(map_nofollow_open_error)?;
+    let file =
+        retry_windows_transient_io(|| options.open(path)).map_err(map_nofollow_open_error)?;
     let open_metadata = file.metadata()?;
     if is_symlink_or_reparse_point(&open_metadata) || !open_metadata.is_file() {
         return Err(invalid_regular_file_error());
@@ -439,6 +447,16 @@ pub(crate) fn open_regular_file_nofollow_checked(
     #[cfg(not(any(unix, windows)))]
     let _ = expected_metadata;
     Ok(OpenRegularFileOutcome::Opened(file, open_metadata))
+}
+
+/// Yields briefly for early concurrent-rename retries and sleeps 1 ms under sustained contention
+/// so writers complete atomic renames without exhausting the bounded retry budget.
+pub(crate) fn pause_between_concurrent_rename_retries(attempt: usize) {
+    if attempt < CONCURRENT_RENAME_YIELD_ATTEMPTS {
+        thread::yield_now();
+    } else {
+        thread::sleep(Duration::from_millis(CONCURRENT_RENAME_SLEEP_MS));
+    }
 }
 
 /// Reads at most `max_bytes` from an already-opened regular file enforcing post-open size and
@@ -504,14 +522,11 @@ pub(crate) fn read_regular_file_bounded_bytes<F>(
 where
     F: FnOnce(usize, usize) -> CoreError,
 {
-    let link_metadata = fs::symlink_metadata(path)?;
-    verify_link_metadata_is_regular_file(&link_metadata)?;
-    let pre_open_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
-    if pre_open_length > max_bytes {
-        return Err(too_large_error(pre_open_length, max_bytes));
-    }
-
-    let (file, open_metadata) = open_regular_file_nofollow_with_metadata(path, &link_metadata)?;
+    let (file, open_metadata) =
+        match open_regular_file_nofollow_retrying_within_limit(path, max_bytes)? {
+            Ok(opened) => opened,
+            Err(oversized) => return Err(too_large_error(oversized, max_bytes)),
+        };
     read_opened_regular_file_bounded(file, &open_metadata, max_bytes, too_large_error)
 }
 
@@ -566,6 +581,35 @@ pub(crate) fn rename_with_retry(source: &Path, target: &Path) -> Result<(), IoEr
     #[cfg(not(windows))]
     {
         fs::rename(source, target)
+    }
+}
+
+/// Executes `op`, retrying brief Windows sharing or access violations (`ERROR_ACCESS_DENIED`,
+/// `ERROR_SHARING_VIOLATION`) caused by concurrent atomic renames or antivirus scanners.
+///
+/// On non-Windows platforms this executes `op` once with zero overhead.
+///
+/// # Errors
+///
+/// Returns the underlying [`IoError`] when `op` fails with a non-retryable error or exhausts retries.
+pub(crate) fn retry_windows_transient_io<T, F>(op: F) -> Result<T, IoError>
+where
+    F: FnMut() -> Result<T, IoError>,
+{
+    #[cfg(windows)]
+    {
+        retry_windows_transient_io_impl(WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS, op, |attempt| {
+            if attempt < CONCURRENT_RENAME_YIELD_ATTEMPTS {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(WINDOWS_TRANSIENT_IO_SLEEP_MS));
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut op = op;
+        op()
     }
 }
 
@@ -969,20 +1013,32 @@ fn normalize_directory_inspection_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// Opens `path` read-only with platform no-follow/non-blocking flags and verifies regular-file
-/// status plus Unix `(dev, ino)` equality against the pre-open `link_metadata`.
-fn open_regular_file_nofollow_with_metadata(
+/// Opens `path` read-only with platform no-follow/non-blocking flags, enforcing `max_bytes`
+/// before open and retrying boundedly only when a concurrent atomic save replaces one regular
+/// file with another.
+fn open_regular_file_nofollow_retrying_within_limit(
     path: &Path,
-    link_metadata: &Metadata,
-) -> Result<(File, Metadata), CoreError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    apply_nofollow_open_flags(&mut options);
-
-    let file = options.open(path).map_err(map_nofollow_open_error)?;
-    let open_metadata = file.metadata()?;
-    verify_opened_regular_file(link_metadata, &open_metadata)?;
-    Ok((file, open_metadata))
+    max_bytes: usize,
+) -> Result<Result<(File, Metadata), usize>, CoreError> {
+    for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+        let link_metadata = retry_windows_transient_io(|| fs::symlink_metadata(path))?;
+        verify_link_metadata_is_regular_file(&link_metadata)?;
+        let pre_open_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
+        if pre_open_length > max_bytes {
+            return Ok(Err(pre_open_length));
+        }
+        match open_regular_file_nofollow_checked(path, &link_metadata)? {
+            OpenRegularFileOutcome::Opened(file, open_metadata) => {
+                return Ok(Ok((file, open_metadata)));
+            }
+            OpenRegularFileOutcome::IdentityChanged => {
+                if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                    pause_between_concurrent_rename_retries(attempt);
+                }
+            }
+        }
+    }
+    Err(invalid_regular_file_error())
 }
 
 /// Executes `rename_fn` with bounded exponential backoff on retryable Windows sharing errors.
@@ -1012,6 +1068,35 @@ where
             }
         }
     }
+}
+
+/// Executes `op` with bounded retries on retryable Windows sharing or access violations.
+#[cfg(any(test, windows))]
+fn retry_windows_transient_io_impl<T, F, B>(
+    max_attempts: usize,
+    mut op: F,
+    mut backoff: B,
+) -> Result<T, IoError>
+where
+    F: FnMut() -> Result<T, IoError>,
+    B: FnMut(usize),
+{
+    let total_attempts = max_attempts.max(1);
+    for attempt in 0..total_attempts {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if attempt + 1 < total_attempts && is_retryable_windows_rename_error(&error) =>
+            {
+                backoff(attempt);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(IoError::new(
+        ErrorKind::PermissionDenied,
+        "Transient Windows I/O retries exhausted.",
+    ))
 }
 
 /// Splits `raw` into its root classification and normalized non-empty path segments.
@@ -2174,6 +2259,42 @@ mod tests {
         assert!(!non_windows_target.exists());
 
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn retry_windows_transient_io_retries_sharing_locks_and_stops_on_not_found() {
+        let mut attempts = 0_usize;
+        let mut backoffs = Vec::new();
+        let value = retry_windows_transient_io_impl(
+            WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS,
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(IoError::new(ErrorKind::PermissionDenied, "access denied")),
+                    2 => Err(IoError::from_raw_os_error(32)),
+                    _ => Ok(42_u32),
+                }
+            },
+            |attempt| backoffs.push(attempt),
+        )
+        .expect("transient sharing errors must recover");
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+        assert_eq!(backoffs, vec![0, 1]);
+
+        let mut not_found_attempts = 0_usize;
+        let mut not_found_backoffs = 0_usize;
+        let missing = retry_windows_transient_io_impl(
+            WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS,
+            || -> Result<(), IoError> {
+                not_found_attempts += 1;
+                Err(IoError::new(ErrorKind::NotFound, "missing"))
+            },
+            |_| not_found_backoffs += 1,
+        );
+        assert_eq!(not_found_attempts, 1);
+        assert_eq!(not_found_backoffs, 0);
+        assert_eq!(missing.expect_err("NotFound").kind(), ErrorKind::NotFound);
     }
 
     #[cfg(windows)]

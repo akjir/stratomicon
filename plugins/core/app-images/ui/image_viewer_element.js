@@ -194,8 +194,14 @@ function mountViewerIntoHost(host, pluginContext) {
             );
         },
         onOpenInWindow:
-            activeShellHandle && typeof activeShellHandle.spawnWindow === "function"
+            activeShellHandle &&
+            (typeof activeShellHandle.openVaultFile === "function" ||
+                typeof activeShellHandle.spawnWindow === "function")
                 ? (relativePath) => {
+                      if (typeof activeShellHandle?.openVaultFile === "function") {
+                          void activeShellHandle.openVaultFile(relativePath, { newWindow: true });
+                          return;
+                      }
                       activeShellHandle?.spawnWindow(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, {
                           launchParams: { relativePath },
                       });

@@ -548,7 +548,7 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         assert.equal(winShell.meta.title, "beta-renamed.webp");
         assert.equal(windowSpec.findWindowForVaultFile("assets/beta-renamed.webp"), "win-viewer-1");
 
-        // Embedded <stratomicon-image-viewer> offers "Open in window" spawning app-images:viewer.
+        // Embedded <stratomicon-image-viewer> routes "Open in window" through authoritative shell.openVaultFile.
         const { hostEl: embeddedHost, viewer: embeddedViewer } = mountMockViewer(harness.doc);
         embeddedViewer.setPluginContext({
             file: { fileName: "alpha.png", relativePath: "assets/alpha.png", sizeBytes: 8192 },
@@ -562,9 +562,9 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         const openInWinBtn = embeddedHost.querySelector('[data-action="open-in-window"]');
         assert.ok(openInWinBtn, "embedded viewer must render Open in window button");
         openInWinBtn.click();
-        assert.deepEqual(harness.spawnedWindows.at(-1), {
-            options: { launchParams: { relativePath: "assets/alpha.png" } },
-            typeId: APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
+        assert.deepEqual(harness.openedVaultFiles.at(-1), {
+            options: { newWindow: true },
+            relativePath: "assets/alpha.png",
         });
         embeddedViewer.disconnectedCallback();
 

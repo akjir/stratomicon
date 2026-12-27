@@ -208,6 +208,14 @@ export async function activate(context) {
                 workspaceController.handleVaultFileEvent(event)
             ),
             shell.on("core:file:moved", (event) => workspaceController.handleVaultFileEvent(event)),
+            shell.on("core:folder:renamed", (event) =>
+                workspaceController.handleVaultFileEvent(event)
+            ),
+            shell.on("core:folder:deleted", (event) =>
+                workspaceController.handleVaultFileEvent(event)
+            ),
+            shell.on("core:sync:completed", () => void workspaceController.refreshVaultImages()),
+            shell.on("core:resync", () => void workspaceController.refreshVaultImages()),
             shell.on("core:vault:opened", () => void workspaceController.refreshVaultImages()),
             shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()),
             shell.on("core:config:changed", (envelope) => {

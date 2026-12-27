@@ -16,7 +16,7 @@ Stratomicon's App Shell (`frontend/`) provides a domain-neutral three-region win
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
 
-Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, and optional Core `app-images` and `app-gallery`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
+Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, and optional Core `app-images`, `app-gallery`, and `app-pdf`) interacts with Stratomicon strictly through frozen abstractions and libraries, never touching Shell DOM, `fetch()`, or Tauri IPC directly:
 
 ![Plugin isolation architecture and uniform abstraction layers](../assets/plugin-isolation-architecture.svg)
 
@@ -62,7 +62,7 @@ sequenceDiagram
 2. **Use Per-Window Drawers Instead of Global Sidebars:** Register side or bottom panels dynamically on each window instance with `windowContext.windowShell.registerDrawerView("left" | "right" | "bottom", spec)`. The Shell automatically renders toggle buttons only for sides you use and switches between inline docked panes (`>= 520px`) and window-scoped slide-over overlays (`< 520px`).
 3. **Zero Direct I/O & Strict Capability Proxies:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen injected namespaces: `context.shell`, `windowContext.windowShell`, `context.ui` (all 7 safe-DOM namespaces in both Core and External iframes), `context.transport`, `context.config`, `context.files`, `context.state`, `context.log` (rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval; `cancelJob` enabled for any `system_fs:*`), and `context.signal`. Interactive host actions (`notify`, `openEntity`, `openVaultFile`, `openSettings`, `showConfirm`, `showPrompt`, `copyText`, non-Core `focusWindow`/`spawnWindow`) require active focus without modal occlusion, and external `openFileExternally` requires declared+approved `os:launch` plus user activation.
 4. **Safe DOM & Tier 2 Design Tokens Only:** Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Build UI with `context.ui` or `createElement`/`textContent`/`replaceChildren`, style strictly with `STRAT-UI` Tier 2 CSS custom properties (no hardcoded UI colors), prefix plugin selectors with `<plugin_id>-*`, and request icons via `shell.createIcon(name, extraClass)` or `context.ui.dom.createSvgIcon`.
-5. **Entity-Blind Collaboration & Authoritative File Routing:** To open a `.nom` document or vault file from any plugin or declarative view, call `shell.openEntity(entityId, blockId)` or `await shell.openVaultFile(relativePath, { newWindow?, siblings? })`. Never assume `"app-docs"` or hardcode another plugin's ID; `openVaultFile` follows `CoreApi::open_vault_file` (`Settings -> File handling`, `file_handler.window_slot`, `external_open`, and `vault_file_host` fallback).
+5. **Entity-Blind Collaboration & Authoritative File/Link Routing:** To open a `.nom` document, vault file, or external link from any plugin or declarative view, call `shell.openEntity(entityId, blockId)`, `await shell.openVaultFile(relativePath, { newWindow?, siblings? })`, or `await shell.openExternalLink(kind, target, options?)`. Never assume `"app-docs"` or hardcode another plugin's ID; `openVaultFile` follows `CoreApi::open_vault_file` (`Settings -> File handling`, `file_handler.window_slot`, `external_open`, and `vault_file_host` fallback), and `openExternalLink` honors `link-handling` overrides and `link_handler.window_slot` targets.
 6. **Deterministic Per-Window & Plugin Teardown:** Pass `windowContext.signal` to per-window listeners and `context.signal` to plugin-wide listeners, guard post-`await` resumes against `signal.aborted`, and return cleanup disposers from both `mount()` and `activate()`.
 
 ## 3. Step-by-Step: Building a Tile Window Plugin
@@ -246,7 +246,7 @@ export async function activate(context) {
             mount(container) {
                 const info = documentObject.createElement("p");
                 info.className = "muted-note";
-                info.textContent = "Options persist in board-view_config inside config.nom.";
+                info.textContent = "Options persist in board-view::config inside config.nom.";
                 container.replaceChildren(info);
                 return () => container.replaceChildren();
             },

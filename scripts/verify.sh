@@ -513,15 +513,7 @@ run_js_typecheck() {
 
 run_frontend_e2e() {
     require_node
-    local server_bin="build/cargo/debug/stratomicon-server"
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            server_bin="build/cargo/debug/stratomicon-server.exe"
-            ;;
-    esac
-    if [[ ! -x "$server_bin" ]]; then
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo build -p stratomicon-server --bin stratomicon-server
-    fi
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo build -p stratomicon-server --bin stratomicon-server
     run_with_timeout "$E2E_TIMEOUT_SECS" node scripts/run-frontend-e2e.mjs
 }
 
@@ -693,7 +685,7 @@ h = hashlib.sha256()
 h.update(b"head:")
 h.update(git_out("rev-parse", "HEAD"))
 h.update(b"\nstatus:")
-status = git_out("status", "--porcelain=v1", "-uall")
+status = git_out("-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall")
 h.update(status)
 h.update(b"\ndiff:")
 h.update(git_out("diff", "HEAD"))
@@ -717,10 +709,17 @@ check_verify_stamp() {
     if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         return 1
     fi
-    local saved_line saved_mode saved_hash current_hash
+    local saved_line saved_mode saved_rest saved_tsc saved_hash current_hash
     saved_line="$(tr -d '\r' < "$VERIFY_STAMP_FILE" | head -n 1)"
     saved_mode="${saved_line%%:*}"
-    saved_hash="${saved_line#*:}"
+    saved_rest="${saved_line#*:}"
+    if [[ "$saved_rest" == *:* ]]; then
+        saved_tsc="${saved_rest%%:*}"
+        saved_hash="${saved_rest#*:}"
+    else
+        saved_tsc="tsc_opt"
+        saved_hash="$saved_rest"
+    fi
     if [[ -z "$saved_hash" ]]; then
         return 1
     fi
@@ -730,9 +729,12 @@ check_verify_stamp() {
     if [[ "$CROSS_MODE" == "true" && "$saved_mode" != "full" && "$saved_mode" != "cross" ]]; then
         return 1
     fi
+    if [[ "$REQUIRE_TSC" == "true" && "$saved_tsc" != "tsc_req" ]]; then
+        return 1
+    fi
     current_hash="$(compute_workspace_stamp)"
     if [[ "$saved_hash" == "$current_hash" ]]; then
-        echo "Skipping full verify: working tree matches last verified stamp (${saved_mode}:${current_hash:0:12})."
+        echo "Skipping full verify: working tree matches last verified stamp (${saved_mode}:${saved_tsc}:${current_hash:0:12})."
         return 0
     fi
     return 1
@@ -748,10 +750,14 @@ write_verify_stamp() {
     elif [[ "$CROSS_MODE" == "true" ]]; then
         mode="cross"
     fi
+    local tsc_tag="tsc_opt"
+    if [[ "$REQUIRE_TSC" == "true" ]] || resolve_tsc_binary >/dev/null 2>&1; then
+        tsc_tag="tsc_req"
+    fi
     local current_hash
     current_hash="$(compute_workspace_stamp)"
     mkdir -p "$(dirname "$VERIFY_STAMP_FILE")"
-    printf '%s:%s\n' "$mode" "$current_hash" > "$VERIFY_STAMP_FILE"
+    printf '%s:%s:%s\n' "$mode" "$tsc_tag" "$current_hash" > "$VERIFY_STAMP_FILE"
 }
 
 run_scoped_verification() {
@@ -802,7 +808,7 @@ run_scoped_verification() {
             file_path="${file_path%\"}"
             file_path="${file_path#\"}"
             changed_files+=("$file_path")
-        done < <(git status --porcelain=v1 -uall 2>/dev/null)
+        done < <(git -c core.quotepath=false status --porcelain=v1 -uall 2>/dev/null)
 
         if ((${#changed_files[@]} > 0)); then
             local deduped_changed=()
@@ -829,6 +835,10 @@ run_scoped_verification() {
                     crate_dir="${crate_dir%%/*}"
                     crates+=("$crate_dir")
                     ;;
+                platforms/android/*)
+                    crates+=(stratomicon-app)
+                    rule_paths+=("$file_path")
+                    ;;
                 plugins/core/app-pdf/wasm/*)
                     crates+=(pdf-wasm)
                     plugins+=(app-pdf)
@@ -837,6 +847,10 @@ run_scoped_verification() {
                     local plugin_id="${file_path#plugins/core/}"
                     plugin_id="${plugin_id%%/*}"
                     plugins+=("$plugin_id")
+                    ;;
+                plugins/examples/*/*)
+                    extra_js_tests+=(tests/frontend/plugin_iframe_sandbox.test.mjs tests/frontend/declarative_views.test.mjs)
+                    rule_paths+=("$file_path")
                     ;;
                 frontend/app.js|frontend/index.html|frontend/jsconfig.strict.json|jsconfig.json)
                     frontends+=(root)
@@ -991,6 +1005,9 @@ run_scoped_verification() {
             echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
             run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/app-pdf/wasm/Cargo.toml -- --check
             run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --all-targets -- -D warnings
+            if has_rust_target "wasm32-unknown-unknown"; then
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+            fi
             run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --no-fail-fast
         fi
     done
@@ -1093,7 +1110,18 @@ fi
 
 # Parallel final verification: run JS/Rules track concurrently with Rust track.
 LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-verify-XXXXXX")"
-trap 'rm -rf "$LOG_DIR"' EXIT
+JS_PID=""
+RUST_PID=""
+cleanup_parallel_verify() {
+    if [[ -n "$JS_PID" ]] && kill -0 "$JS_PID" 2>/dev/null; then
+        kill "$JS_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$RUST_PID" ]] && kill -0 "$RUST_PID" 2>/dev/null; then
+        kill "$RUST_PID" 2>/dev/null || true
+    fi
+    rm -rf "$LOG_DIR"
+}
+trap cleanup_parallel_verify EXIT INT TERM
 JS_LOG="${LOG_DIR}/js_rules.log"
 RUST_LOG="${LOG_DIR}/rust.log"
 

@@ -395,7 +395,16 @@ test("gallery_model hardens filename sanitization, strict Base64, chunked encodi
     assert.equal(pasted, "pasted-20261225-090503.webp");
 
     const snippet = buildNomImageBlockSnippet("assets/hero.png", "Hero");
-    assert.ok(snippet.startsWith(`${APP_IMAGES_BLOCK_DIRECTIVE} img001 `));
+    const secondSnippet = buildNomImageBlockSnippet("assets/hero.png", "Hero");
+    assert.match(
+        snippet,
+        new RegExp(`^${APP_IMAGES_BLOCK_DIRECTIVE} [0-9A-Za-z]{10} \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z \\{`)
+    );
+    assert.notEqual(
+        snippet.split(" ")[1],
+        secondSnippet.split(" ")[1],
+        "consecutive snippets must generate distinct Base62 block IDs"
+    );
     assert.ok(snippet.includes('src "assets/hero.png"'));
     assert.ok(snippet.includes('alt "Hero"'));
     assert.equal(snippet.includes("align center"), false);

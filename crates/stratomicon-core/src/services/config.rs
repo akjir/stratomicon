@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use stratomicon_plugin::{
-    FileClassifier, FileDispatchResult, LinkTargetKind, PluginPermission, PluginRegistry,
-    KNOWN_HANDLED_EXTENSIONS, KNOWN_LINK_TARGETS,
+    ConfigTierPolicy, FileClassifier, FileDispatchResult, LinkTargetKind, PluginPermission,
+    PluginRegistry, KNOWN_HANDLED_EXTENSIONS, KNOWN_LINK_TARGETS,
 };
 
 use crate::config::{
@@ -449,7 +449,7 @@ impl ConfigService {
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
-        if self.resolve_write_target_vault_local(scope, tier, key)? {
+        if self.resolve_write_target_vault_local(plugins, scope, tier, key)? {
             let _ = self.store.remove_vault_local_option(scope, key)?;
         } else {
             let _ = self.store.remove_option(scope, key)?;
@@ -478,7 +478,7 @@ impl ConfigService {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
         let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
-        if self.resolve_write_target_vault_local(scope, tier, key)? {
+        if self.resolve_write_target_vault_local(plugins, scope, tier, key)? {
             let _ = self.store.set_vault_local_option_with_quota(
                 scope,
                 key,
@@ -709,19 +709,31 @@ impl ConfigService {
         self.store.document().webdav_sync_config()
     }
 
-    /// Resolves whether a write/remove with optional explicit `tier` targets `vault_local`.
+    /// Resolves whether a write/remove with optional explicit `tier` targets `vault_local`,
+    /// enforcing manifest `tier_policy device_only` boundaries for plugin config sections.
     fn resolve_write_target_vault_local(
         &self,
+        plugins: &PluginRegistry,
         scope: &ConfigScope,
         tier: Option<ConfigTier>,
         key: &str,
     ) -> Result<bool, CoreError> {
-        match tier {
-            None => Ok(self.targets_vault_local(scope, key)),
-            Some(ConfigTier::Device) => Ok(false),
-            Some(ConfigTier::VaultLocal) => Ok(true),
-            Some(ConfigTier::VaultShared) => Err(CoreError::ConfigScopeForbidden),
+        let targets_vault_local = match tier {
+            None => self.targets_vault_local(scope, key),
+            Some(ConfigTier::Device) => false,
+            Some(ConfigTier::VaultLocal) => true,
+            Some(ConfigTier::VaultShared) => return Err(CoreError::ConfigScopeForbidden),
+        };
+        if targets_vault_local {
+            if let ConfigScope::Plugin(target_plugin_id) = scope {
+                if plugins.plugin_config_tier_policy(target_plugin_id, "config")
+                    == ConfigTierPolicy::DeviceOnly
+                {
+                    return Err(CoreError::ConfigScopeForbidden);
+                }
+            }
         }
+        Ok(targets_vault_local)
     }
 
     /// Returns true when `(scope, key)` targets per-vault `vault_local` `config.nom` storage.

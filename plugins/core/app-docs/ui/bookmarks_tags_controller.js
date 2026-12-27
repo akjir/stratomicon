@@ -10,6 +10,7 @@
 import {
     BOOKMARKS_CONFIG_KEY,
     buildBookmarkTree,
+    canSerializeBookmarksStore,
     collectBookmarkGroupPaths,
     collectBookmarkTreeGroupPaths,
     createBookmarkGroup,
@@ -119,6 +120,13 @@ export function createBookmarksTagsController(runtime, controllers) {
     };
 
     const commitBookmarksStore = (nextStore, persist = true) => {
+        if (!canSerializeBookmarksStore(nextStore)) {
+            controllers.save?.setNotice?.(
+                "Bookmarks storage limit reached. Remove older bookmarks or shorten labels before saving.",
+                "error"
+            );
+            return false;
+        }
         runtime.state.bookmarks = nextStore;
         bookmarkMutationSeq += 1;
         renderBookmarksDrawers();
@@ -126,6 +134,7 @@ export function createBookmarksTagsController(runtime, controllers) {
         if (persist) {
             void persistBookmarks();
         }
+        return true;
     };
 
     const loadBookmarksFromConfig = async (options = {}) => {
@@ -609,6 +618,12 @@ export function createBookmarksTagsController(runtime, controllers) {
         }
         const outcome = renameBookmarkGroup(runtime.state.bookmarks, normalized, nextNormalized);
         if (!outcome.changed) {
+            if (typeof outcome.error === "string" && outcome.error.length > 0) {
+                controllers.save?.setNotice?.(outcome.error, "error");
+            }
+            return;
+        }
+        if (!commitBookmarksStore(outcome.store, true)) {
             return;
         }
         remapCollapsedBookmarkGroups(
@@ -616,7 +631,7 @@ export function createBookmarksTagsController(runtime, controllers) {
             normalized,
             nextNormalized
         );
-        commitBookmarksStore(outcome.store, true);
+        renderBookmarksDrawers();
         controllers.save?.setNotice?.(
             `Renamed bookmark group to ${outcome.groupPath}.`,
             "success"

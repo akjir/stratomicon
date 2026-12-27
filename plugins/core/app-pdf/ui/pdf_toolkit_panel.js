@@ -426,7 +426,9 @@ export function createPdfToolkitController(options) {
         fragment.appendChild(quickRow);
 
         const parsed = parsePageRanges(extractRangeText, totalPages, { allowDuplicates: false });
-        const selectedSet = new Set(parsed.ok ? parsed.pages : []);
+        const initialSelectedSet = new Set(parsed.ok ? parsed.pages : []);
+        /** @type {Array<{ button: HTMLButtonElement, page: number }>} */
+        const pageChips = [];
 
         if (totalPages <= MAX_INTERACTIVE_PAGE_CHIPS) {
             const chipGrid = documentObject.createElement("div");
@@ -435,15 +437,18 @@ export function createPdfToolkitController(options) {
             for (let page = 1; page <= totalPages; page += 1) {
                 const chip = documentObject.createElement("button");
                 chip.type = "button";
-                chip.className = selectedSet.has(page)
+                chip.className = initialSelectedSet.has(page)
                     ? "app-pdf-page-chip is-selected"
                     : "app-pdf-page-chip";
-                chip.setAttribute("aria-pressed", selectedSet.has(page) ? "true" : "false");
+                chip.setAttribute("aria-pressed", initialSelectedSet.has(page) ? "true" : "false");
                 chip.setAttribute("data-page", String(page));
                 chip.disabled = busy;
                 chip.textContent = String(page);
                 bindListener(chip, "click", () => {
-                    const nextSet = new Set(selectedSet);
+                    const current = parsePageRanges(extractRangeText, totalPages, {
+                        allowDuplicates: false,
+                    });
+                    const nextSet = new Set(current.ok ? current.pages : []);
                     if (nextSet.has(page)) {
                         nextSet.delete(page);
                     } else {
@@ -452,10 +457,28 @@ export function createPdfToolkitController(options) {
                     extractRangeText = formatPageRangeSummary([...nextSet]);
                     renderPanel();
                 });
+                pageChips.push({ button: chip, page });
                 chipGrid.appendChild(chip);
             }
             fragment.appendChild(chipGrid);
         }
+
+        const syncChipSelection = () => {
+            if (pageChips.length === 0) {
+                return;
+            }
+            const current = parsePageRanges(extractRangeText, totalPages, {
+                allowDuplicates: false,
+            });
+            const activeSet = new Set(current.ok ? current.pages : []);
+            for (const entry of pageChips) {
+                const isSelected = activeSet.has(entry.page);
+                entry.button.className = isSelected
+                    ? "app-pdf-page-chip is-selected"
+                    : "app-pdf-page-chip";
+                entry.button.setAttribute("aria-pressed", isSelected ? "true" : "false");
+            }
+        };
 
         const previewNote = documentObject.createElement("p");
         previewNote.className = "app-pdf-muted";
@@ -509,6 +532,7 @@ export function createPdfToolkitController(options) {
         bindListener(rangeInput, "input", () => {
             extractRangeText = rangeInput.value;
             updatePreviewText();
+            syncChipSelection();
         });
 
         bindListener(extractButton, "click", () => {

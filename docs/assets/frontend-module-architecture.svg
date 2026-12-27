@@ -310,7 +310,7 @@
   <rect x="888" y="661" width="254" height="56" rx="5" class="card-rank0" />
   <text x="900" y="679" class="label-md">scripts/check-rules.py + Tests</text>
   <text x="900" y="695" class="mono-green">FRONTEND_LAYER_ALLOWED_DEPS</text>
-  <text x="900" y="709" class="mono-muted">50 suites + Chromium E2E checks</text>
+  <text x="900" y="709" class="mono-muted">55 suites + Chromium E2E checks</text>
 
   <text x="622" y="738" class="label-muted">• Zero cross-peer imports inside Rank 2 (declarative/tiling/views/plugin-host).</text>
   <text x="622" y="755" class="label-muted">• Blocks innerHTML/eval/export * from and isolates __TAURI__/fetch in transport/.</text>

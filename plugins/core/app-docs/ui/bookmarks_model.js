@@ -514,12 +514,27 @@ export function removeBookmarkItem(store, kind, rawTarget) {
 }
 
 /**
+ * Returns true when `store` serializes cleanly within `MAX_CONFIG_CHUNKS` without truncation.
+ * @param {BookmarksStore | null | undefined} store Candidate bookmarks store.
+ * @returns {boolean}
+ */
+export function canSerializeBookmarksStore(store) {
+    try {
+        serializeBookmarksConfigValue(store);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Renames or moves a bookmark group path (`oldGroupPath` -> `nextGroupPath`), updating all
- * nested subgroups and contained bookmark items cleanly.
+ * nested subgroups and contained bookmark items atomically after validating depth, length,
+ * and capacity limits across every descendant.
  * @param {BookmarksStore} store Existing bookmarks store.
  * @param {string} rawOldGroupPath Source group path.
  * @param {string} rawNextGroupPath Destination group path.
- * @returns {{ changed: boolean, groupPath: string, store: BookmarksStore }}
+ * @returns {{ changed: boolean, error?: string, groupPath: string, store: BookmarksStore }}
  */
 export function renameBookmarkGroup(store, rawOldGroupPath, rawNextGroupPath) {
     const oldGroup = normalizeBookmarkGroupPath(rawOldGroupPath);
@@ -533,45 +548,75 @@ export function renameBookmarkGroup(store, rawOldGroupPath, rawNextGroupPath) {
         return { changed: false, groupPath: oldGroup, store };
     }
 
-    const remap = (groupPath) => {
+    const tryRemap = (groupPath) => {
         if (groupPath === oldGroup) {
-            return nextGroup;
+            return { ok: true, value: nextGroup };
         }
         if (groupPath.startsWith(`${oldGroup}/`)) {
             const candidate = `${nextGroup}${groupPath.slice(oldGroup.length)}`;
-            return normalizeBookmarkGroupPath(candidate) || groupPath;
+            const normalizedCandidate = normalizeBookmarkGroupPath(candidate);
+            if (normalizedCandidate.length === 0) {
+                return { ok: false, value: "" };
+            }
+            return { ok: true, value: normalizedCandidate };
         }
-        return groupPath;
+        return { ok: true, value: groupPath };
     };
 
     /** @type {Set<string>} */
     const nextGroupSet = new Set();
     let changed = false;
     for (const existingGroup of store.groups) {
-        const mapped = remap(existingGroup);
-        if (mapped !== existingGroup) {
+        const mapped = tryRemap(existingGroup);
+        if (!mapped.ok) {
+            return {
+                changed: false,
+                error: "Destination path exceeds bookmark group depth or length limits for nested subgroups.",
+                groupPath: oldGroup,
+                store,
+            };
+        }
+        if (mapped.value !== existingGroup) {
             changed = true;
         }
-        for (const ancestor of expandGroupAncestors(mapped)) {
-            if (nextGroupSet.size < MAX_BOOKMARK_GROUPS) {
-                nextGroupSet.add(ancestor);
-            }
+        for (const ancestor of expandGroupAncestors(mapped.value)) {
+            nextGroupSet.add(ancestor);
         }
     }
-    const nextItems = store.items.map((item) => {
-        const mappedGroup = item.group.length > 0 ? remap(item.group) : "";
-        if (mappedGroup !== item.group) {
+
+    /** @type {Array<BookmarkItem>} */
+    const nextItems = [];
+    for (const item of store.items) {
+        if (item.group.length === 0) {
+            nextItems.push(item);
+            continue;
+        }
+        const mapped = tryRemap(item.group);
+        if (!mapped.ok) {
+            return {
+                changed: false,
+                error: "Destination path exceeds bookmark group depth or length limits for nested subgroups.",
+                groupPath: oldGroup,
+                store,
+            };
+        }
+        if (mapped.value !== item.group) {
             changed = true;
         }
-        if (mappedGroup.length > 0) {
-            for (const ancestor of expandGroupAncestors(mappedGroup)) {
-                if (nextGroupSet.size < MAX_BOOKMARK_GROUPS) {
-                    nextGroupSet.add(ancestor);
-                }
-            }
+        for (const ancestor of expandGroupAncestors(mapped.value)) {
+            nextGroupSet.add(ancestor);
         }
-        return mappedGroup === item.group ? item : { ...item, group: mappedGroup };
-    });
+        nextItems.push(mapped.value === item.group ? item : { ...item, group: mapped.value });
+    }
+
+    if (nextGroupSet.size > MAX_BOOKMARK_GROUPS) {
+        return {
+            changed: false,
+            error: "Bookmark group limit reached.",
+            groupPath: oldGroup,
+            store,
+        };
+    }
 
     if (!changed) {
         return { changed: false, groupPath: oldGroup, store };
@@ -691,7 +736,9 @@ export function serializeBookmarksConfigValue(store) {
     });
     const chunks = splitStringIntoUtf8Chunks(encoded, MAX_CONFIG_CHUNK_UTF8_BYTES);
     if (chunks.length > MAX_CONFIG_CHUNKS) {
-        return chunks.slice(0, MAX_CONFIG_CHUNKS);
+        throw new RangeError(
+            "Bookmarks storage limit reached. Remove older bookmarks or shorten labels before saving."
+        );
     }
     return chunks.length === 1 ? chunks[0] : chunks;
 }

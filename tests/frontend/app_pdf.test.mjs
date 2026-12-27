@@ -615,3 +615,56 @@ test("<stratomicon-pdf-viewer> renders once per context, supports inline tools/i
     abortController.abort();
     assert.equal(viewer.childNodes.length, 0);
 });
+
+test("app-pdf toolkit keeps range input and page chips synchronized in both directions and encodes multi-chunk Base64 cleanly", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const { createPdfToolkitController } = await import(
+        "../../plugins/core/app-pdf/ui/pdf_toolkit_panel.js"
+    );
+    const { decodeBase64ToBytes, encodeBytesToBase64 } = await import(
+        "../../plugins/core/app-pdf/ui/pdf_model.js"
+    );
+
+    const largeBytes = new Uint8Array(40_961);
+    for (let i = 0; i < largeBytes.length; i += 1) {
+        largeBytes[i] = (i * 29) & 0xff;
+    }
+    const encoded = encodeBytesToBase64(largeBytes);
+    assert.deepEqual(decodeBase64ToBytes(encoded), largeBytes);
+
+    const controller = createPdfToolkitController({
+        container,
+        documentObject: doc,
+        globalObject: /** @type {any} */ (globalThis),
+        onOpenCreatedFile() {},
+        onToast() {},
+        transport: /** @type {any} */ ({}),
+    });
+    t.after(() => controller.dispose());
+    controller.update({
+        error: null,
+        file: { fileName: "guide.pdf", relativePath: "docs/guide.pdf", sizeBytes: 1024 },
+        loading: false,
+        report: createSampleInspection(),
+        wasmEnabled: true,
+    });
+
+    const rangeInput = container.querySelector('[data-field="extract-ranges"]');
+    assert.ok(rangeInput);
+    rangeInput.value = "1, 3";
+    rangeInput.dispatchEvent({ type: "input" });
+
+    const chip1 = container.querySelector('[data-page="1"]');
+    const chip2 = container.querySelector('[data-page="2"]');
+    const chip3 = container.querySelector('[data-page="3"]');
+    assert.equal(chip1.getAttribute("aria-pressed"), "true");
+    assert.equal(chip2.getAttribute("aria-pressed"), "false");
+    assert.equal(chip3.getAttribute("aria-pressed"), "true");
+
+    // Clicking chip 2 after typing "1, 3" must add page 2 to "1, 3" -> "1-3" rather than reverting to initial render state.
+    chip2.click();
+    const updatedInput = container.querySelector('[data-field="extract-ranges"]');
+    assert.equal(updatedInput.value, "1-3");
+});

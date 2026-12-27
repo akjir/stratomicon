@@ -198,7 +198,11 @@ export function createShellFileRouter(context) {
             return false;
         }
         if (opened.kind === "nom_entity") {
-            return openEntity(opened.detail.file.entity.id, null, openOptions);
+            const entityId =
+                typeof opened.detail?.file?.entity?.id === "string"
+                    ? opened.detail.file.entity.id
+                    : "";
+            return entityId.length > 0 ? openEntity(entityId, null, openOptions) : false;
         }
         if (opened.kind === "external_open") {
             return launchExternalVaultFile(opened, openOptions, initialEpoch);
@@ -263,38 +267,27 @@ export function createShellFileRouter(context) {
  * Resolves an existing window matching `hostType` (focusing it when found) or spawns a new one.
  * @param {TileWorkspaceStore} workspaceStore Active workspace store.
  * @param {{ typeId: string }} hostType Target host window type specification.
- * @param {{ newWindow?: boolean, placement?: string, targetWindowId?: string } | null | undefined} openOptions Routing options.
+ * @param {{ launchParams?: Record<string, unknown>, newWindow?: boolean, placement?: string, targetWindowId?: string } | null | undefined} openOptions Routing options.
  * @param {(typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null} spawnWindowByType Window spawner callback.
  * @returns {TileWindowRecord | null}
  */
 export function resolveOrSpawnHostWindow(workspaceStore, hostType, openOptions, spawnWindowByType) {
-    const openInNewWindow = Boolean(openOptions?.newWindow);
-    /** @type {TileWindowRecord | null} */
-    let targetRecord = null;
-    if (!openInNewWindow) {
-        const activeWorkspace = workspaceStore.getActiveWorkspace();
-        const focused = activeWorkspace?.focusedWindowId
-            ? workspaceStore.getWindow(activeWorkspace.focusedWindowId)
-            : null;
-        if (focused?.typeId === hostType.typeId) {
-            targetRecord = focused;
-        } else {
-            targetRecord =
-                workspaceStore
-                    .getWorkspaceWindows(workspaceStore.getActiveWorkspaceId())
-                    .find((entry) => entry.typeId === hostType.typeId) ??
-                workspaceStore.getAllWindows().find((entry) => entry.typeId === hostType.typeId) ??
-                null;
+    if (!openOptions?.newWindow) {
+        const targetRecord = resolveExistingWindowForType(workspaceStore, hostType.typeId);
+        if (targetRecord) {
+            workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
+            return targetRecord;
         }
     }
-    if (targetRecord) {
-        workspaceStore.focusWindow(targetRecord.windowId, { switchWorkspace: true });
-        return targetRecord;
-    }
-    return spawnWindowByType(hostType.typeId, {
+    /** @type {Record<string, unknown>} */
+    const spawnOptions = {
         placement: openOptions?.placement ?? "auto",
         targetWindowId: openOptions?.targetWindowId,
-    });
+    };
+    if (openOptions && "launchParams" in openOptions && openOptions.launchParams !== undefined) {
+        spawnOptions.launchParams = openOptions.launchParams;
+    }
+    return spawnWindowByType(hostType.typeId, spawnOptions);
 }
 
 /**

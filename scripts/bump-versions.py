@@ -179,6 +179,39 @@ def discover_crates(root: pathlib.Path) -> tuple[str | None, list[CrateInfo]]:
     return workspace_version, crates
 
 
+def count_nom_braces(line: str) -> tuple[int, int]:
+    """Counts unquoted `{` and `}` characters on a `.nom` line, ignoring `//` comments and strings."""
+    open_count = 0
+    close_count = 0
+    in_string = False
+    escaped = False
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if in_string:
+            if character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            index += 1
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "/" and index + 1 < length and line[index + 1] == "/":
+            break
+        elif character == "{":
+            open_count += 1
+        elif character == "}":
+            close_count += 1
+        index += 1
+    return open_count, close_count
+
+
 def parse_plugin_manifest_header(manifest_path: pathlib.Path) -> tuple[str, str]:
     """Extracts top-level (depth 1) `id` and `version` from a `plugin.nom` manifest."""
     lines = manifest_path.read_text(encoding="utf-8").splitlines()
@@ -191,10 +224,11 @@ def parse_plugin_manifest_header(manifest_path: pathlib.Path) -> tuple[str, str]
         stripped = line.strip()
         if not stripped or stripped.startswith("//"):
             continue
+        open_count, close_count = count_nom_braces(line)
         if not in_plugin:
-            if stripped.startswith("plugin ") and stripped.endswith("{"):
+            if stripped.startswith("plugin ") and open_count > 0:
                 in_plugin = True
-                depth = 1
+                depth = open_count - close_count
             continue
         if depth == 1:
             field_match = PLUGIN_NOM_FIELD_RE.match(line)
@@ -204,7 +238,7 @@ def parse_plugin_manifest_header(manifest_path: pathlib.Path) -> tuple[str, str]
                     plugin_id = value
                 elif key == "version" and version is None:
                     version = value
-        depth += stripped.count("{") - stripped.count("}")
+        depth += open_count - close_count
         if depth <= 0:
             break
 
@@ -247,14 +281,16 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
         verify_ref = run_git(root, "rev-parse", "--verify", f"{args.since}^{{commit}}")
         if verify_ref.returncode != 0:
             raise ValueError(f"Invalid --since ref: {args.since}")
-        diff_res = run_git(root, "diff", "--name-only", f"{args.since}...HEAD")
+        diff_res = run_git(root, "-c", "core.quotepath=false", "diff", "--name-only", f"{args.since}...HEAD")
+        if diff_res.returncode != 0:
+            raise RuntimeError(f"git diff --name-only failed: {diff_res.stderr.strip()}")
         for line in diff_res.stdout.splitlines():
             cleaned = line.strip().replace("\\", "/")
             if cleaned:
                 paths.add(cleaned)
 
     if args.staged:
-        staged_res = run_git(root, "diff", "--cached", "--name-only")
+        staged_res = run_git(root, "-c", "core.quotepath=false", "diff", "--cached", "--name-only")
         if staged_res.returncode != 0:
             raise RuntimeError(f"git diff --cached failed: {staged_res.stderr.strip()}")
         for line in staged_res.stdout.splitlines():
@@ -264,7 +300,7 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
         return sorted(paths)
 
     # Default auto mode combines staged, unstaged, and untracked changes.
-    status_res = run_git(root, "status", "--porcelain=v1", "-uall")
+    status_res = run_git(root, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall")
     if status_res.returncode != 0:
         raise RuntimeError(f"git status failed: {status_res.stderr.strip()}")
     for line in status_res.stdout.splitlines():
@@ -272,7 +308,12 @@ def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[
             continue
         rel = line[3:].strip()
         if " -> " in rel:
-            rel = rel.split(" -> ", 1)[1].strip()
+            old_rel, new_rel = rel.split(" -> ", 1)
+            for endpoint in (old_rel, new_rel):
+                cleaned = endpoint.strip().strip('"').replace("\\", "/")
+                if cleaned:
+                    paths.add(cleaned)
+            continue
         rel = rel.strip('"').replace("\\", "/")
         if rel:
             paths.add(rel)
@@ -325,6 +366,13 @@ def classify_changed_paths(
                     root, crates_by_name["stratomicon-app"].manifest_rel
                 ):
                     bumped_crates.add("stratomicon-app")
+            continue
+
+        if rel_path.startswith("platforms/android/"):
+            if "stratomicon-app" in crates_by_name and file_exists_in_head(
+                root, crates_by_name["stratomicon-app"].manifest_rel
+            ):
+                bumped_crates.add("stratomicon-app")
             continue
 
         if rel_path.startswith("plugins/core/app-pdf/wasm/"):
@@ -421,10 +469,11 @@ def update_plugin_nom_version(content: str, new_version: str) -> str:
     for line in lines:
         stripped = line.strip()
         line_ending = "\n" if line.endswith("\n") else ""
+        open_count, close_count = count_nom_braces(line)
         if not in_plugin:
-            if stripped.startswith("plugin ") and stripped.endswith("{"):
+            if stripped.startswith("plugin ") and open_count > 0:
                 in_plugin = True
-                depth = 1
+                depth = open_count - close_count
             updated_lines.append(line)
             continue
 
@@ -436,11 +485,11 @@ def update_plugin_nom_version(content: str, new_version: str) -> str:
                     f"{field_match.group(1)}version {new_version}{field_match.group(4)}{line_ending}"
                 )
                 replaced = True
-                depth += stripped.count("{") - stripped.count("}")
+                depth += open_count - close_count
                 continue
 
         updated_lines.append(line)
-        depth += stripped.count("{") - stripped.count("}")
+        depth += open_count - close_count
         if depth <= 0:
             in_plugin = False
 
@@ -617,12 +666,23 @@ def compute_planned_edits(
                         plugin_tests_rel,
                         replace_single_pattern(text, info_re, new_ver, plugin_tests_rel),
                     )
+            packaging_tests_rel = "crates/stratomicon-plugin/tests/plugin_packaging.rs"
+            if (root / packaging_tests_rel).is_file():
+                info_re = re.compile(r'(assert_eq!\(info\.version,\s*")(\d+\.\d+\.\d+)("\);)')
+                text = read_rel(packaging_tests_rel)
+                if info_re.search(text):
+                    write_rel(
+                        packaging_tests_rel,
+                        replace_single_pattern(text, info_re, new_ver, packaging_tests_rel),
+                    )
             notes.append(
                 "Note: Run scripts/build-plugin-wasm.sh to rebuild plugins/core/app-pdf/pdf_toolkit.wasm."
             )
 
     plugin_tests_rel = "crates/stratomicon-plugin/tests/plugin_system.rs"
     has_plugin_tests = (root / plugin_tests_rel).is_file()
+    packaging_tests_rel = "crates/stratomicon-plugin/tests/plugin_packaging.rs"
+    has_packaging_tests = (root / packaging_tests_rel).is_file()
     for plugin in plugins:
         if plugin.plugin_id not in selected_plugins:
             continue
@@ -643,6 +703,21 @@ def compute_planned_edits(
                     plugin_tests_rel,
                     replace_single_pattern(test_text, test_re, new_ver, plugin_tests_rel),
                 )
+        if plugin.plugin_id == "app-pdf" and has_packaging_tests:
+            packaging_text = read_rel(packaging_tests_rel)
+            nomp_re = re.compile(r'(app-pdf-)(\d+\.\d+\.\d+)(\.NOMP)')
+            if nomp_re.search(packaging_text):
+                packaging_text = replace_single_pattern(
+                    packaging_text, nomp_re, new_ver, packaging_tests_rel
+                )
+            list_ver_re = re.compile(
+                r'(assert_eq!\(list\[0\]\.id,\s*"app-pdf"\);\s*\n\s*assert_eq!\(list\[0\]\.version,\s*")(\d+\.\d+\.\d+)("\);)'
+            )
+            if list_ver_re.search(packaging_text):
+                packaging_text = replace_single_pattern(
+                    packaging_text, list_ver_re, new_ver, packaging_tests_rel
+                )
+            write_rel(packaging_tests_rel, packaging_text)
 
     map_rel = "docs/codebase-map.md"
     if (crate_updates or plugin_updates) and (root / map_rel).is_file():

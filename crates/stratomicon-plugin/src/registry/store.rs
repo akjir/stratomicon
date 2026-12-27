@@ -109,6 +109,7 @@ impl PluginRegistry {
         for plugin_id in removed_ids {
             self.engine.evict_plugin(&plugin_id);
         }
+        self.evict_inactive_wasm_plugins();
     }
 
     /// Drops all compiled WASM modules from the backing [`WasmEngine`] cache.

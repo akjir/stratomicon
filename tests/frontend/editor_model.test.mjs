@@ -1119,3 +1119,32 @@ test("extractLinkTrigger, filterLinkCandidates, and insertLinkSuggestion support
         { cursorOffset: 18, text: "The [[2aStArT002]]" }
     );
 });
+
+test("parseInline rejects mixed-separator UNC / bare Windows drive file URIs and stays linear on repeated [a]( inputs", async () => {
+    const { isValidInlineLocalPath } = await import("../../plugins/core/app-docs/ui/inline.js");
+
+    for (const unsafePath of [
+        "/\\server\\share",
+        "/\\\\server\\share",
+        "file:///%5C%5Cserver%5Cshare",
+        "file:///\\server\\share",
+        "file:///C:",
+    ]) {
+        assert.equal(isValidInlineLocalPath(unsafePath), false, `must reject ${unsafePath}`);
+        const parsed = parseInline(`[bad](${unsafePath})`);
+        assert.equal(
+            parsed.some((span) => span.type === "external_link" && span.label === "bad"),
+            false,
+            `markdown link with unsafe target ${unsafePath} must not parse as external_link`
+        );
+    }
+    assert.equal(isValidInlineLocalPath("file:///C:/Users/Alice"), true);
+
+    const adversarial = `${"[a](".repeat(15_000)})`;
+    const startedAt = Date.now();
+    const spans = parseInline(adversarial);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].type, "text");
+    assert.ok(elapsedMs < 1500, `adversarial [a]( scan must stay linear, took ${elapsedMs}ms`);
+});

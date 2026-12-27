@@ -1649,7 +1649,8 @@ fn plugin_config_vault_local_tier_isolates_per_vault_survives_workspace_reset_an
         "vault_shared write must be rejected until vault_shared write contract is enabled"
     );
 
-    // 3. Writing a device_only Core module (logging) to vault_local must fail with ConfigScopeForbidden.
+    // 3. Writing a device_only Core module (logging) or device_only plugin scope (app-log) to
+    // vault_local must fail with ConfigScopeForbidden.
     assert!(
         matches!(
             core.plugin_set_config_option_in_tier(
@@ -1662,6 +1663,32 @@ fn plugin_config_vault_local_tier_isolates_per_vault_survives_workspace_reset_an
             Err(CoreError::ConfigScopeForbidden)
         ),
         "device_only logging module must not be writable in vault_local"
+    );
+    let app_log_scope = ConfigScope::plugin("app-log").expect("app-log scope");
+    assert!(
+        matches!(
+            core.plugin_set_config_option_in_tier(
+                "app-log",
+                &app_log_scope,
+                Some(ConfigTier::VaultLocal),
+                "show_timestamps",
+                ConfigValue::Bool(true),
+            ),
+            Err(CoreError::ConfigScopeForbidden)
+        ),
+        "device_only plugin config section (app-log) must not be writable in vault_local"
+    );
+    assert!(
+        matches!(
+            core.plugin_remove_config_option_in_tier(
+                "app-log",
+                &app_log_scope,
+                Some(ConfigTier::VaultLocal),
+                "show_timestamps",
+            ),
+            Err(CoreError::ConfigScopeForbidden)
+        ),
+        "device_only plugin config section (app-log) must not allow vault_local removals"
     );
 
     // 4. Write a plugin option strictly into Vault A's vault_local config.nom and verify disk isolation.

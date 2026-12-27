@@ -1041,7 +1041,7 @@ fn case_mismatched_delete_move_and_sync_write_keep_sqlite_synced_on_windows(
     let move_id = created_move.file.entity.id.clone();
     let _ = core.move_vault_file("notes/beta.nom", "notes/gamma.nom", None)?;
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);
-    assert_eq!(core.get_entity(&move_id)?.relative_path, "notes/gamma.nom");
+    assert_eq!(core.get_entity(&move_id)?.relative_path, "Notes/gamma.nom");
 
     let _ = fs::remove_dir_all(&vault_dir);
     Ok(())

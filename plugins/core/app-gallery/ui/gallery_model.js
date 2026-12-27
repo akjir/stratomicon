@@ -67,6 +67,8 @@ const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 const BTOA_CHUNK_BYTES = 12_288;
 const FORBIDDEN_FILENAME_CHARS_REPLACE_PATTERN =
     /[<>:"/\\|?*\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const BLOCK_ID_LENGTH = 10;
 const FORBIDDEN_FILENAME_CHARS_TEST_PATTERN =
     /[<>:"/\\|?*\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff]/;
 const FORBIDDEN_NOM_SCALAR_STRIP_PATTERN =
@@ -82,16 +84,24 @@ const WINDOWS_RESERVED_NAME_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
  * }} GalleryPreferences
  */
 
+let fallbackBlockIdCounter = 0;
+
 /**
  * Builds a minimal canonical `NOM Base 1.0.0` `app-images::image` block snippet omitting default enum fields.
+ * Generates a fresh 10-character Base62 block ID by default so pasting multiple snippets never creates duplicates.
  * @param {string} relativePath Vault-relative image path.
  * @param {string} [altText] Optional alt description.
+ * @param {string} [blockId] Optional explicit 10-character Base62 block ID override.
  * @returns {string}
  */
-export function buildNomImageBlockSnippet(relativePath, altText = "") {
+export function buildNomImageBlockSnippet(relativePath, altText = "", blockId = "") {
     const escapedSource = escapeNomQuotedString(relativePath);
+    const resolvedBlockId =
+        typeof blockId === "string" && /^[0-9A-Za-z]{1,64}$/.test(blockId)
+            ? blockId
+            : generateBase62BlockId();
     const lines = [
-        `${APP_IMAGES_BLOCK_DIRECTIVE} img001 ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")} {`,
+        `${APP_IMAGES_BLOCK_DIRECTIVE} ${resolvedBlockId} ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")} {`,
         `    src "${escapedSource}"`,
     ];
     const trimmedAlt = typeof altText === "string" ? altText.trim() : "";
@@ -743,6 +753,31 @@ function encodeBase64Pure(bytes) {
         chars[out + 2] = hasSecond ? BASE64_ALPHABET[(triple >> 6) & 0x3f] : "=";
         chars[out + 3] = hasThird ? BASE64_ALPHABET[triple & 0x3f] : "=";
         out += 4;
+    }
+    return chars.join("");
+}
+
+/**
+ * Generates a unique 10-character Base62 block ID suitable for `NOM Base 1.0.0` blocks.
+ * @returns {string}
+ */
+function generateBase62BlockId() {
+    const cryptoApi = globalThis.crypto;
+    /** @type {Array<string>} */
+    const chars = new Array(BLOCK_ID_LENGTH);
+    if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
+        const bytes = new Uint8Array(BLOCK_ID_LENGTH);
+        cryptoApi.getRandomValues(bytes);
+        for (let index = 0; index < BLOCK_ID_LENGTH; index += 1) {
+            chars[index] = BASE62_ALPHABET[bytes[index] % BASE62_ALPHABET.length];
+        }
+        return chars.join("");
+    }
+    fallbackBlockIdCounter += 1;
+    let seed = Date.now() * 1000 + fallbackBlockIdCounter;
+    for (let index = BLOCK_ID_LENGTH - 1; index >= 0; index -= 1) {
+        chars[index] = BASE62_ALPHABET[Math.abs(seed) % BASE62_ALPHABET.length];
+        seed = Math.floor(seed / BASE62_ALPHABET.length);
     }
     return chars.join("");
 }

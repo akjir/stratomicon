@@ -8,7 +8,6 @@
 use std::fs::{self, File, Metadata};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::thread;
 
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::{
@@ -25,8 +24,9 @@ use crate::error::CoreError;
 use crate::events::{EventBus, ExternalFileReconcileOutcome};
 use crate::fs_util::{
     format_weak_etag_from_metadata, hash_opened_regular_file_bounded, is_symlink_or_reparse_point,
-    open_regular_file_nofollow_checked, read_opened_regular_file_bounded,
-    read_opened_regular_file_range, OpenRegularFileOutcome,
+    open_regular_file_nofollow_checked, pause_between_concurrent_rename_retries,
+    read_opened_regular_file_bounded, read_opened_regular_file_range, retry_windows_transient_io,
+    OpenRegularFileOutcome, MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
 };
 use crate::history::{HistoryRestoreRequest, HistoryRestoreResult};
 use crate::logging::LogStore;
@@ -48,10 +48,6 @@ use crate::storage::files::{
 use crate::storage::vault::OpenVault;
 
 use super::config::{ConfigService, FILE_HANDLER_EXTERNAL};
-
-/// Maximum bounded retries when a concurrent atomic vault save swaps a regular file inode between
-/// containment walking and no-follow opening.
-const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 16;
 
 /// Result of a single-fd conditional vault file read (`304`, `416`, `206`, or `200`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -303,13 +299,14 @@ impl ResolvedVaultFileHandle {
     fn open_contained_regular_file(&self) -> Result<(File, Metadata), CoreError> {
         let target_path = self.verify_parent_and_build_leaf_path()?;
         for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
-            let link_metadata = match fs::symlink_metadata(&target_path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Err(CoreError::FileNotFound);
-                }
-                Err(error) => return Err(CoreError::Io(error)),
-            };
+            let link_metadata =
+                match retry_windows_transient_io(|| fs::symlink_metadata(&target_path)) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        return Err(CoreError::FileNotFound);
+                    }
+                    Err(error) => return Err(CoreError::Io(error)),
+                };
             if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.file_type().is_file() {
                 return Err(CoreError::InvalidRelativeVaultPath);
             }
@@ -320,7 +317,7 @@ impl ResolvedVaultFileHandle {
                 }
                 Ok(OpenRegularFileOutcome::IdentityChanged) => {
                     if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
-                        thread::yield_now();
+                        pause_between_concurrent_rename_retries(attempt);
                     }
                 }
                 Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
@@ -345,7 +342,7 @@ impl ResolvedVaultFileHandle {
                 break;
             }
             current.push(segment);
-            let metadata = match fs::symlink_metadata(&current) {
+            let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Err(CoreError::InvalidRelativeVaultPath);
@@ -357,7 +354,7 @@ impl ResolvedVaultFileHandle {
             }
         }
         if current != self.canonical_root {
-            let canonical_parent = fs::canonicalize(&current)?;
+            let canonical_parent = retry_windows_transient_io(|| fs::canonicalize(&current))?;
             if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_parent)
                 || !canonical_parent.is_dir()
             {
@@ -372,12 +369,12 @@ impl ResolvedVaultFileHandle {
     fn verify_contained_path_with_metadata(&self) -> Result<(PathBuf, Metadata), CoreError> {
         let mut current = self.canonical_root.clone();
         let mut segments = self.relative_path.split('/').peekable();
-        let mut leaf_metadata: Option<Metadata> = None;
+        let mut leaf_seen = false;
 
         while let Some(segment) = segments.next() {
             current.push(segment);
             let is_leaf = segments.peek().is_none();
-            let metadata = match fs::symlink_metadata(&current) {
+            let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Err(CoreError::FileNotFound);
@@ -391,28 +388,39 @@ impl ResolvedVaultFileHandle {
                 if !metadata.file_type().is_file() {
                     return Err(CoreError::InvalidRelativeVaultPath);
                 }
-                leaf_metadata = Some(metadata);
+                leaf_seen = true;
             } else if !metadata.is_dir() {
                 return Err(CoreError::InvalidRelativeVaultPath);
             }
         }
 
-        let Some(metadata) = leaf_metadata else {
+        if !leaf_seen {
             return Err(CoreError::InvalidRelativeVaultPath);
-        };
-        let canonical_target = match fs::canonicalize(&current) {
+        }
+        let canonical_target = match retry_windows_transient_io(|| fs::canonicalize(&current)) {
             Ok(path) => path,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Err(CoreError::FileNotFound);
             }
             Err(error) => return Err(CoreError::Io(error)),
         };
-        if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_target)
-            || !canonical_target.is_file()
+        if !is_strictly_contained_non_hidden_path(&self.canonical_root, &canonical_target) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        let canonical_metadata =
+            match retry_windows_transient_io(|| fs::symlink_metadata(&canonical_target)) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FileNotFound);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+        if is_symlink_or_reparse_point(&canonical_metadata)
+            || !canonical_metadata.file_type().is_file()
         {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
-        Ok((canonical_target, metadata))
+        Ok((canonical_target, canonical_metadata))
     }
 
     /// Walks and canonicalizes parent directories beneath `canonical_root` and returns the
@@ -427,7 +435,7 @@ impl ResolvedVaultFileHandle {
                 break;
             }
             current.push(segment);
-            let metadata = match fs::symlink_metadata(&current) {
+            let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Err(CoreError::FileNotFound);
@@ -444,7 +452,7 @@ impl ResolvedVaultFileHandle {
         let canonical_parent = if current == self.canonical_root {
             self.canonical_root.clone()
         } else {
-            let resolved_parent = match fs::canonicalize(&current) {
+            let resolved_parent = match retry_windows_transient_io(|| fs::canonicalize(&current)) {
                 Ok(path) => path,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Err(CoreError::FileNotFound);
@@ -1060,6 +1068,7 @@ mod tests {
     use std::process;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;

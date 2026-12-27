@@ -628,11 +628,16 @@ impl<'a> InlineScanner<'a> {
         }
 
         let target_start = mid_position + 2;
-        if self
-            .close_paren_cache
-            .find_at_or_after(self.input, ")", target_start)
-            .is_none()
-        {
+        if !has_potential_external_link_prefix(&self.input[target_start..]) {
+            return false;
+        }
+        let Some(next_close_paren) =
+            self.close_paren_cache
+                .find_at_or_after(self.input, ")", target_start)
+        else {
+            return false;
+        };
+        if next_close_paren > target_start.saturating_add(MAX_EXTERNAL_TARGET_BYTES) {
             return false;
         }
         let Some(target_end) = find_balanced_link_target_end(self.input, target_start) else {
@@ -790,6 +795,20 @@ fn find_balanced_link_target_end(input: &str, target_start: usize) -> Option<usi
         cursor += 1;
     }
     None
+}
+
+/// Returns true in `O(1)` when `candidate` begins with any valid Markdown external link prefix
+/// (`http://`, `https://`, `file:///`, `/`, `~`, or `X:/` / `X:\`).
+fn has_potential_external_link_prefix(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    matches!(bytes.first(), Some(b'/' | b'~'))
+        || candidate.starts_with("http://")
+        || candidate.starts_with("https://")
+        || candidate.starts_with("file:///")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
 }
 
 /// Returns true when `input` may contain inline formatting, canonical links, or external links
@@ -1493,10 +1512,11 @@ mod tests {
         assert!(count_total_spans(&parse_inline(&many_highlighted)) <= MAX_INLINE_SPANS);
 
         let adversarial = format!(
-            "{}{}{}",
+            "{}{}{}{})",
             "~".repeat(20_000),
             "=".repeat(20_000),
             "==x ".repeat(10_000),
+            "[a](".repeat(15_000),
         );
         assert_eq!(
             parse_inline(&adversarial),

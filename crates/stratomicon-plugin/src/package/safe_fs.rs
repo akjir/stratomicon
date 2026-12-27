@@ -12,11 +12,19 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use stratomicon_library::{constant_time_eq_bytes, sha256_bytes, SHA256_DIGEST_BYTES};
 
 use crate::error::PluginError;
 use crate::manifest::types::PluginOrigin;
+
+/// Sleep duration in milliseconds after early yields during sustained concurrent rename contention.
+const CONCURRENT_RENAME_SLEEP_MS: u64 = 1;
+
+/// Initial yield-only retry count before switching to 1 ms sleep under concurrent rename contention.
+const CONCURRENT_RENAME_YIELD_ATTEMPTS: usize = 8;
 
 /// Linux/Android `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -58,6 +66,14 @@ const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 /// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
 #[cfg(windows)]
 const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Maximum attempts for transient Windows sharing or access violations during metadata/open reads.
+#[cfg(any(test, windows))]
+const WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS: usize = 24;
+
+/// Sleep duration in milliseconds after early yields on transient Windows sharing errors.
+#[cfg(windows)]
+const WINDOWS_TRANSIENT_IO_SLEEP_MS: u64 = 1;
 
 /// Integrity verification policy applied when reading a plugin asset or declared package file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -280,8 +296,8 @@ pub(crate) fn open_verified_regular_file_checked(
     expected_identity: Option<FileIdentity>,
     policy: RegularFileOpenPolicy,
 ) -> Result<OpenRegularFileOutcome, PluginError> {
-    let link_metadata =
-        fs::symlink_metadata(path).map_err(|error| map_open_io_error(error, policy))?;
+    let link_metadata = retry_windows_transient_io(|| fs::symlink_metadata(path))
+        .map_err(|error| map_open_io_error(error, policy))?;
     if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.is_file() {
         return Err(policy.rejection_error());
     }
@@ -299,8 +315,7 @@ pub(crate) fn open_verified_regular_file_checked(
     #[cfg(windows)]
     options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
 
-    let file = options
-        .open(path)
+    let file = retry_windows_transient_io(|| options.open(path))
         .map_err(|error| map_open_io_error(error, policy))?;
     let open_metadata = file
         .metadata()
@@ -319,6 +334,41 @@ pub(crate) fn open_verified_regular_file_checked(
         open_metadata,
         open_identity,
     ))
+}
+
+/// Yields briefly for early concurrent-rename retries and sleeps 1 ms under sustained contention
+/// so writers complete atomic renames without exhausting the bounded retry budget.
+pub(crate) fn pause_between_concurrent_rename_retries(attempt: usize) {
+    if attempt < CONCURRENT_RENAME_YIELD_ATTEMPTS {
+        thread::yield_now();
+    } else {
+        thread::sleep(Duration::from_millis(CONCURRENT_RENAME_SLEEP_MS));
+    }
+}
+
+/// Executes `op`, retrying brief Windows sharing or access violations (`ERROR_ACCESS_DENIED`,
+/// `ERROR_SHARING_VIOLATION`) caused by concurrent atomic renames or antivirus scanners.
+///
+/// On non-Windows platforms this executes `op` once with zero overhead.
+pub(crate) fn retry_windows_transient_io<T, F>(op: F) -> Result<T, IoError>
+where
+    F: FnMut() -> Result<T, IoError>,
+{
+    #[cfg(windows)]
+    {
+        retry_windows_transient_io_impl(WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS, op, |attempt| {
+            if attempt < CONCURRENT_RENAME_YIELD_ATTEMPTS {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(WINDOWS_TRANSIENT_IO_SLEEP_MS));
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut op = op;
+        op()
+    }
 }
 
 /// Verifies `bytes` against `integrity` in constant time when pinning is enforced.
@@ -380,6 +430,12 @@ pub(crate) fn verify_pinned_size_for_read(
     }
 }
 
+/// Returns true when an I/O error reflects a transient Windows sharing or access lock.
+#[cfg(any(test, windows))]
+fn is_retryable_windows_io_error(error: &IoError) -> bool {
+    error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
 /// Returns true when `error` indicates `open` rejected a symbolic link via `O_NOFOLLOW`.
 fn is_symlink_open_error(error: &IoError) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -402,6 +458,33 @@ fn map_open_io_error(error: IoError, policy: RegularFileOpenPolicy) -> PluginErr
         return policy.rejection_error();
     }
     PluginError::Io(error)
+}
+
+/// Executes `op` with bounded retries on retryable Windows sharing or access violations.
+#[cfg(any(test, windows))]
+fn retry_windows_transient_io_impl<T, F, B>(
+    max_attempts: usize,
+    mut op: F,
+    mut backoff: B,
+) -> Result<T, IoError>
+where
+    F: FnMut() -> Result<T, IoError>,
+    B: FnMut(usize),
+{
+    let total_attempts = max_attempts.max(1);
+    for attempt in 0..total_attempts {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt + 1 < total_attempts && is_retryable_windows_io_error(&error) => {
+                backoff(attempt);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(IoError::new(
+        ErrorKind::PermissionDenied,
+        "Transient Windows I/O retries exhausted.",
+    ))
 }
 
 #[cfg(test)]
@@ -455,5 +538,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_windows_transient_io_retries_sharing_locks_and_stops_on_not_found() {
+        let mut attempts = 0_usize;
+        let mut backoffs = Vec::new();
+        let value = retry_windows_transient_io_impl(
+            WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS,
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(IoError::new(ErrorKind::PermissionDenied, "access denied")),
+                    2 => Err(IoError::from_raw_os_error(32)),
+                    _ => Ok(99_u32),
+                }
+            },
+            |attempt| backoffs.push(attempt),
+        )
+        .expect("transient sharing errors must recover");
+        assert_eq!(value, 99);
+        assert_eq!(attempts, 3);
+        assert_eq!(backoffs, vec![0, 1]);
+
+        let mut not_found_attempts = 0_usize;
+        let mut not_found_backoffs = 0_usize;
+        let missing = retry_windows_transient_io_impl(
+            WINDOWS_TRANSIENT_IO_MAX_ATTEMPTS,
+            || -> Result<(), IoError> {
+                not_found_attempts += 1;
+                Err(IoError::new(ErrorKind::NotFound, "missing"))
+            },
+            |_| not_found_backoffs += 1,
+        );
+        assert_eq!(not_found_attempts, 1);
+        assert_eq!(not_found_backoffs, 0);
+        assert_eq!(missing.expect_err("NotFound").kind(), ErrorKind::NotFound);
     }
 }

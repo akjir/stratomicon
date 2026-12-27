@@ -450,6 +450,38 @@ class WorktreeScriptTests(unittest.TestCase):
         wt_status = run_cmd(["git", "status", "--porcelain"], cwd=wt_path).stdout
         self.assertEqual(wt_status.strip(), "")
 
+    def test_mid_rebase_detached_worktree_stays_visible_and_discardable_and_guards_cwd(self) -> None:
+        """Detached mid-rebase wt/* worktrees remain visible in list, refuse self-cwd delete, and discard cleanly."""
+        created = parse_kv(self.run_wt("create", "rebase-case").stdout)
+        wt_path = pathlib.Path(created["worktree"])
+
+        (wt_path / "shared.txt").write_text("branch edit\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=wt_path)
+        run_cmd(["git", "commit", "-m", "Branch change"], cwd=wt_path)
+
+        (self.repo_dir / "shared.txt").write_text("main edit\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
+        run_cmd(["git", "commit", "-m", "Main conflict change"], cwd=self.repo_dir)
+
+        # Trigger a real conflicted rebase inside the worktree (leaving detached HEAD + rebase-merge/).
+        rebase_proc = run_cmd(["git", "rebase", "main"], cwd=wt_path, check=False)
+        self.assertNotEqual(rebase_proc.returncode, 0)
+
+        listed = self.run_wt("list", "--porcelain")
+        self.assertIn("rebase-case\twt/rebase-case", listed.stdout)
+        self.assertIn("\trebasing\t", listed.stdout)
+
+        # Running discard from inside the worktree itself must fail closed with a clear message.
+        inside_discard = self.run_wt("discard", "rebase-case", "--force", cwd=wt_path, check=False)
+        self.assertNotEqual(inside_discard.returncode, 0)
+        self.assertTrue(wt_path.is_dir())
+
+        # Running discard --force from primary root removes the mid-rebase worktree and branch cleanly.
+        discarded = self.run_wt("discard", "rebase-case", "--force")
+        self.assertEqual(discarded.returncode, 0)
+        self.assertFalse(wt_path.exists())
+        self.assertIn("No active wt/* worktrees.", self.run_wt("list").stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

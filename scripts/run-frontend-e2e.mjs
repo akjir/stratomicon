@@ -8,13 +8,17 @@
  * Verifies:
  * 1. Real ES-module bootstrap, splash dismissal, and zero uncaught page/console errors.
  * 2. Flat zero-reparent BSP projection across split, swap, maximize, workspace switch, undo/redo.
- * 3. Real CSS Container Queries (`@container tile-window-frame`) and docked vs overlay drawers.
+ * 3. Real CSS Container Queries (`@container tile-window-frame`), docked vs overlay drawers, and
+ *    auto-compact 4-tab Left (`Files`, `Bookmarks`, `Tags`, `Search`) and Right drawer tab bars.
  * 4. Real `<iframe sandbox="allow-scripts">` external plugin (`mock-external`) strict CSP +
- *    `MessageChannel` `plugin-bridge/1` handshake, live theme/density/motion sync, and zero reload.
- * 5. Command Palette (`Alt+Shift+P`), live i18n (`en` -> `de` -> `en`), Settings/Vault focus
- *    trapping, and Android hardware Back stack (`window.__stratomiconHandleBack`).
+ *    `MessageChannel` `plugin-bridge/1` handshake, mirrored drawer, and zero reload.
+ * 4b. Real zero-code declarative `task-tracker` view mount and live rendering.
+ * 4c. Real multi-module + dynamic `import()` external `.nom` block handler (`multi-block-e2e`).
+ * 5. Command Palette (`Alt+Shift+P`), density/motion, live i18n (`en` -> `de` -> `en`), inert
+ *    Settings/Vault focus trapping, and Android hardware Back stack (`window.__stratomiconHandleBack`).
  * 6. Real `360x800` mobile layout (`data-breakpoint="mobile"`, bottom ribbon with reachable
- *    Vault/Settings controls, Settings/Vault modals without horizontal overflow).
+ *    Vault/Settings controls, auto-max, scrollable Settings, zero-overflow modals).
+ * 7. Optional external `stratomicon-mermaid` `.nomp` smoke check when a compatible archive is available.
  */
 
 import assert from "node:assert/strict";
@@ -34,12 +38,18 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateRawSync } from "node:zlib";
 
 const CHROMIUM_CANDIDATES = [
     process.env.STRATOMICON_CHROMIUM_BIN,
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
+    ...(process.platform === "win32"
+        ? [
+              "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+              "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+              "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+              "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+          ]
+        : ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"]),
 ].filter((candidate) => typeof candidate === "string" && candidate.length > 0);
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -52,10 +62,12 @@ const PROCESS_KILL_TIMEOUT_MS = 1_000;
 const PROCESS_STOP_TIMEOUT_MS = 3_000;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
+const CARGO_TARGET_DIR =
+    typeof process.env.CARGO_TARGET_DIR === "string" && process.env.CARGO_TARGET_DIR.trim().length > 0
+        ? path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR.trim())
+        : path.join(REPO_ROOT, "build", "cargo");
 const SERVER_BINARY = path.join(
-    REPO_ROOT,
-    "build",
-    "cargo",
+    CARGO_TARGET_DIR,
     "debug",
     process.platform === "win32" ? "stratomicon-server.exe" : "stratomicon-server"
 );
@@ -750,6 +762,18 @@ async function main() {
             if (leftToggle && !leftToggle.hidden && leftToggle.getAttribute("aria-pressed") !== "true") {
                 leftToggle.click();
             }
+            const leftVisible = !tile.querySelector(".tile-drawer-left")?.hidden;
+            const leftTabs = tile.querySelector(".tile-drawer-left .tile-drawer-tabs");
+            const leftTabsRect = leftTabs?.getBoundingClientRect();
+            const leftTabButtons = Array.from(leftTabs?.querySelectorAll(".tile-drawer-tab") ?? []);
+            const allLeftTabsInsideDefault =
+                Boolean(leftTabsRect) &&
+                leftTabButtons.length >= 4 &&
+                leftTabButtons.every((button) => {
+                    const box = button.getBoundingClientRect();
+                    return box.width > 0 && box.left >= leftTabsRect.left - 1 && box.right <= leftTabsRect.right + 1;
+                });
+            const leftTabModeDefault = leftTabs?.dataset?.tabMode ?? "";
             const rightToggle = tile.querySelector(".tile-window-right-toggle");
             if (rightToggle && !rightToggle.hidden && rightToggle.getAttribute("aria-pressed") !== "true") {
                 rightToggle.click();
@@ -766,17 +790,17 @@ async function main() {
                     return box.width > 0 && box.left >= rightTabsRect.left - 1 && box.right <= rightTabsRect.right + 1;
                 });
             const rightTabModeDefault = rightTabs?.dataset?.tabMode ?? "";
-            const leftTabs = tile.querySelector(".tile-drawer-left .tile-drawer-tabs");
-            const leftTabModeDefault = leftTabs?.dataset?.tabMode ?? "";
             if (rightToggle && !rightToggle.hidden && rightToggle.getAttribute("aria-pressed") === "true") {
                 rightToggle.click();
             }
             return {
+                allLeftTabsInsideDefault,
                 allRightTabsInsideDefault,
                 drawerMode: tile.dataset.drawerMode ?? "",
                 gripDisplayWide: getComputedStyle(tile.querySelector(".tile-window-grip")).display,
+                leftTabCount: leftTabButtons.length,
                 leftTabModeDefault,
-                leftVisible: !tile.querySelector(".tile-drawer-left")?.hidden,
+                leftVisible,
                 rightTabCount: rightTabButtons.length,
                 rightTabModeDefault,
                 sizeClass: tile.dataset.sizeClass ?? "",
@@ -787,8 +811,13 @@ async function main() {
         assert.equal(drawerCheck.drawerMode, "docked", `expected docked drawerMode at wide tile, got ${drawerCheck.drawerMode}`);
         assert.equal(
             drawerCheck.leftTabModeDefault,
-            "full",
-            `left drawer with two short tabs must render in full mode, got ${drawerCheck.leftTabModeDefault}`
+            "compact",
+            `left drawer with four tabs (Files, Bookmarks, Tags, Search) at default width must render in compact icon mode, got ${drawerCheck.leftTabModeDefault}`
+        );
+        assert.equal(
+            drawerCheck.allLeftTabsInsideDefault,
+            true,
+            `all ${drawerCheck.leftTabCount} left-drawer tabs must stay fully inside the tab bar without clipping`
         );
         assert.equal(
             drawerCheck.rightTabModeDefault,
@@ -1217,7 +1246,78 @@ function listVaultNomFiles(dirPath) {
 }
 
 /**
+ * Reads a UTF-8 text entry from a standard ZIP/NOMP archive without external dependencies.
+ * @param {string} archivePath Path to the `.nomp` ZIP archive.
+ * @param {string} targetEntryName Archive-relative entry path (e.g., `"plugin.nom"`).
+ * @returns {string | null}
+ */
+function readZipEntryUtf8(archivePath, targetEntryName) {
+    try {
+        const archiveBuffer = readFileSync(archivePath);
+        const minEocdOffset = Math.max(0, archiveBuffer.length - 65_557);
+        let eocdOffset = -1;
+        for (let cursor = archiveBuffer.length - 22; cursor >= minEocdOffset; cursor -= 1) {
+            if (archiveBuffer.readUInt32LE(cursor) === 0x06054b50) {
+                eocdOffset = cursor;
+                break;
+            }
+        }
+        if (eocdOffset < 0) {
+            return null;
+        }
+        const entryCount = archiveBuffer.readUInt16LE(eocdOffset + 10);
+        let centralOffset = archiveBuffer.readUInt32LE(eocdOffset + 16);
+        for (let entryIndex = 0; entryIndex < entryCount; entryIndex += 1) {
+            if (
+                centralOffset + 46 > archiveBuffer.length ||
+                archiveBuffer.readUInt32LE(centralOffset) !== 0x02014b50
+            ) {
+                return null;
+            }
+            const compressionMethod = archiveBuffer.readUInt16LE(centralOffset + 10);
+            const compressedSize = archiveBuffer.readUInt32LE(centralOffset + 20);
+            const nameLength = archiveBuffer.readUInt16LE(centralOffset + 28);
+            const extraLength = archiveBuffer.readUInt16LE(centralOffset + 30);
+            const commentLength = archiveBuffer.readUInt16LE(centralOffset + 32);
+            const localHeaderOffset = archiveBuffer.readUInt32LE(centralOffset + 42);
+            const nameStart = centralOffset + 46;
+            const entryName = archiveBuffer.toString("utf8", nameStart, nameStart + nameLength);
+            centralOffset = nameStart + nameLength + extraLength + commentLength;
+            if (entryName !== targetEntryName) {
+                continue;
+            }
+            if (
+                localHeaderOffset + 30 > archiveBuffer.length ||
+                archiveBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50
+            ) {
+                return null;
+            }
+            const localNameLength = archiveBuffer.readUInt16LE(localHeaderOffset + 26);
+            const localExtraLength = archiveBuffer.readUInt16LE(localHeaderOffset + 28);
+            const dataStart = localHeaderOffset + 30 + localNameLength + localExtraLength;
+            const dataEnd = dataStart + compressedSize;
+            if (dataEnd > archiveBuffer.length) {
+                return null;
+            }
+            const rawSlice = archiveBuffer.subarray(dataStart, dataEnd);
+            if (compressionMethod === 0) {
+                return rawSlice.toString("utf8");
+            }
+            if (compressionMethod === 8) {
+                return inflateRawSync(rawSlice).toString("utf8");
+            }
+            return null;
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Resolves the built `stratomicon-mermaid` `.nomp` archive when present beside this workspace.
+ * Auto-discovered sibling archives predating `::` directive syntax are skipped cleanly unless
+ * explicitly requested via `STRATOMICON_MERMAID_NOMP`.
  * @returns {string | null}
  */
 function resolveSiblingMermaidNompPath() {
@@ -1239,7 +1339,17 @@ function resolveSiblingMermaidNompPath() {
         "plugins",
         "stratomicon-mermaid-0.1.0.nomp"
     );
-    return existsSync(siblingCandidate) ? siblingCandidate : null;
+    if (!existsSync(siblingCandidate)) {
+        return null;
+    }
+    const manifestText = readZipEntryUtf8(siblingCandidate, "plugin.nom");
+    if (manifestText !== null && !manifestText.includes("stratomicon-mermaid::diagram")) {
+        logLine(
+            `[e2e] skipping incompatible auto-discovered sibling archive ${siblingCandidate} (predates :: directive syntax).`
+        );
+        return null;
+    }
+    return siblingCandidate;
 }
 
 /**

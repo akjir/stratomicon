@@ -89,7 +89,7 @@
   <text x="364" y="346" class="mono">checklist, callout, code,</text>
   <text x="364" y="362" class="mono">list, divider</text>
   <text x="364" y="382" class="label-muted">Fixed minimal inline set:</text>
-  <text x="364" y="398" class="mono-green">bold, italic, code, links</text>
+  <text x="364" y="398" class="mono-green">bold, italic, strike, mark, code, links</text>
 
   <!-- Plugin Block -->
   <rect x="40" y="422" width="548" height="72" rx="5" class="band-purple" />

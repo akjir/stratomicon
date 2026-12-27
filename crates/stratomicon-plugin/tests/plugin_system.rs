@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.19.0");
+    assert_eq!(app_docs.version, "0.20.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -848,7 +848,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.12.0");
+    assert_eq!(app_images.version, "0.13.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
@@ -898,7 +898,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.2.0");
+    assert_eq!(app_gallery.version, "0.3.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
@@ -928,7 +928,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.10.0");
+    assert_eq!(app_pdf.version, "0.11.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);
@@ -3331,4 +3331,127 @@ fn disabling_app_images_automatically_deactivates_app_gallery_and_handles_chains
         .expect("dep-c");
     assert_eq!(dep_c.status, PluginStatus::DisabledByDependency);
     assert_eq!(dep_c.missing_dependencies, vec!["dep-b".to_owned()]);
+}
+
+#[test]
+fn clear_origin_evicts_cached_wasm_modules_for_dependents_deactivated_by_missing_requires() {
+    use std::sync::Mutex;
+
+    struct RecordingEvictionWasmEngine {
+        evicted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl WasmEngine for RecordingEvictionWasmEngine {
+        fn evict_plugin(&self, plugin_id: &str) {
+            if let Ok(mut list) = self.evicted.lock() {
+                list.push(plugin_id.to_owned());
+            }
+        }
+
+        fn invoke_command(
+            &self,
+            _cache_key: &WasmModuleCacheKey,
+            _load_module_bytes: WasmModuleLoader<'_>,
+            command: &str,
+            _payload: &JsonValue,
+            _file_input: &WasmFileInput,
+            _limits: &WasmSandboxLimits,
+        ) -> Result<JsonValue, PluginError> {
+            Ok(json!({ "command": command }))
+        }
+
+        fn invoke_sync_hook(
+            &self,
+            _cache_key: &WasmModuleCacheKey,
+            _load_module_bytes: WasmModuleLoader<'_>,
+            _context: &SyncHookContext,
+            _limits: &WasmSandboxLimits,
+        ) -> Result<SyncDecision, PluginError> {
+            Ok(SyncDecision::MergedContent(Vec::new()))
+        }
+
+        fn plugin_info(
+            &self,
+            _cache_key: &WasmModuleCacheKey,
+            _load_module_bytes: WasmModuleLoader<'_>,
+            _limits: &WasmSandboxLimits,
+        ) -> Result<WasmPluginInfo, PluginError> {
+            Ok(WasmPluginInfo {
+                abi_version: WASM_ABI_VERSION,
+                commands: vec!["run".into()],
+                hooks: Vec::new(),
+                plugin_id: "ext-dep-wasm".into(),
+                version: "0.1.0".into(),
+            })
+        }
+    }
+
+    let core_provider = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 7cOrEpRv01 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id core-provider
+    name "Core provider"
+    version 0.1.0
+    origin core
+}
+"#,
+    )
+    .expect("core provider manifest must parse");
+
+    let dependent_external = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 7eXtDpWm01 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id ext-dep-wasm
+    name "External dependent wasm"
+    version 0.1.0
+    origin external
+    requires core-provider
+
+    wasm 7wAsMdEp01 2026-12-27T00:00:00Z {
+        path "dep.wasm"
+        mode optional
+        commands run
+    }
+}
+"#,
+    )
+    .expect("dependent external manifest must parse");
+
+    let evicted = Arc::new(Mutex::new(Vec::new()));
+    let mut policy = PluginTrustPolicy::new();
+    policy.set_allow_external_plugins(true);
+    let mut registry = PluginRegistry::with_engine(
+        policy,
+        Arc::new(RecordingEvictionWasmEngine {
+            evicted: Arc::clone(&evicted),
+        }),
+    );
+    registry
+        .register_plugin(core_provider, PluginOrigin::Core, None, None)
+        .expect("register core provider");
+    registry
+        .register_plugin(
+            dependent_external,
+            PluginOrigin::External,
+            None,
+            Some(vec![0x00, 0x61, 0x73, 0x6D]),
+        )
+        .expect("register dependent external");
+    assert!(registry.is_plugin_active("ext-dep-wasm"));
+
+    registry.clear_origin(PluginOrigin::Core);
+    assert!(!registry.is_plugin_active("ext-dep-wasm"));
+    let recorded = evicted.lock().expect("lock evicted list");
+    assert!(
+        recorded.iter().any(|id| id == "core-provider"),
+        "removed core plugin must be evicted: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|id| id == "ext-dep-wasm"),
+        "surviving dependent deactivated by clear_origin must have its WASM module evicted: {recorded:?}"
+    );
 }

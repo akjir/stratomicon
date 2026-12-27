@@ -83,6 +83,10 @@ export function registerImageBlockElement(globalObject = globalThis) {
          * @param {NomPluginContext} pluginContext Scoped `.nom` block context.
          */
         setPluginContext(pluginContext) {
+            if (!pluginContext || pluginContext.signal?.aborted) {
+                disposeBlockHost(this);
+                return;
+            }
             const state = getOrCreateBlockState(this);
             state.disposed = false;
             state.pluginContext = pluginContext;

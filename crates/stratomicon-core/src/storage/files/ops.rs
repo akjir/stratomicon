@@ -21,7 +21,8 @@ use stratomicon_plugin::{has_nom_extension, TEXT_SNIFF_BYTES};
 use crate::error::CoreError;
 use crate::fs_util::{
     is_symlink_file_type, is_symlink_or_reparse_point, open_regular_file_nofollow,
-    read_regular_file_bounded_bytes, segments_eq_case_insensitive, strip_path_prefix_with_case,
+    read_regular_file_bounded_bytes, retry_windows_transient_io, segments_eq_case_insensitive,
+    strip_path_prefix_with_case,
 };
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 
@@ -535,7 +536,7 @@ pub(crate) fn resolve_contained_vault_file_with_root(
     while let Some(segment) = segments.next() {
         current.push(segment);
         let is_leaf = segments.peek().is_none();
-        let metadata = match fs::symlink_metadata(&current) {
+        let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Err(CoreError::FileNotFound);
@@ -554,9 +555,25 @@ pub(crate) fn resolve_contained_vault_file_with_root(
         }
     }
 
-    let canonical_target = fs::canonicalize(&current)?;
-    if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_target)
-        || !canonical_target.is_file()
+    let canonical_target = match retry_windows_transient_io(|| fs::canonicalize(&current)) {
+        Ok(path) => path,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(CoreError::FileNotFound);
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_target) {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+    let canonical_metadata =
+        match retry_windows_transient_io(|| fs::symlink_metadata(&canonical_target)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(CoreError::FileNotFound);
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+    if is_symlink_or_reparse_point(&canonical_metadata) || !canonical_metadata.file_type().is_file()
     {
         return Err(CoreError::InvalidRelativeVaultPath);
     }

@@ -324,6 +324,59 @@ class BumpVersionsScriptTests(unittest.TestCase):
         self.assertEqual(bad_plugin.returncode, 2)
         self.assertIn("unknown-plugin", bad_plugin.stderr)
 
+    def test_android_changes_packaging_tests_and_comment_braces_sync_cleanly(self) -> None:
+        """platforms/android/ bumps stratomicon-app, app-pdf syncs plugin_packaging.rs, and // braces stay ignored."""
+        # Add plugin_packaging.rs mirror assertions and // comment with unmatched brace in plugin.nom.
+        packaging_path = self.root / "crates/stratomicon-plugin/tests/plugin_packaging.rs"
+        packaging_path.write_text(
+            'fn sample() {\n'
+            '    let _ = temp.join("app-pdf-0.10.0.NOMP");\n'
+            '    assert_eq!(list[0].id, "app-pdf");\n'
+            '    assert_eq!(list[0].version, "0.10.0");\n'
+            '    assert_eq!(info.version, "0.10.0");\n'
+            '}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        pdf_manifest = self.root / "plugins/core/app-pdf/plugin.nom"
+        pdf_manifest.write_text(
+            pdf_manifest.read_text(encoding="utf-8").replace(
+                "    origin core\n",
+                '    // trailing comment with unmatched } brace\n    description "Handles {braces}"\n    origin core\n',
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        android_file = self.root / "platforms/android/MainActivity.kt"
+        android_file.parent.mkdir(parents=True, exist_ok=True)
+        android_file.write_text("class MainActivity\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=self.root)
+        run_cmd(["git", "commit", "-m", "Seed android and packaging fixture"], cwd=self.root)
+
+        android_file.write_text("class MainActivity { /* updated */ }\n", encoding="utf-8", newline="\n")
+        (self.root / "plugins/core/app-pdf/wasm/src/abi.rs").write_text(
+            "const PLUGIN_INFO_JSON: &str =\n"
+            '    r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.10.0","commands":["inspect_pdf"],"hooks":[]}"#;\n'
+            "// updated2\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.root / "plugins/core/app-pdf/ui/app-pdf.js").parent.mkdir(parents=True, exist_ok=True)
+        (self.root / "plugins/core/app-pdf/ui/app-pdf.js").write_text(
+            "export const pdf = true;\n", encoding="utf-8", newline="\n"
+        )
+        run_cmd(["git", "add", "-A"], cwd=self.root)
+
+        applied = self.run_bump("--staged", "--apply")
+        self.assertIn("stratomicon-app 0.13.0", applied.stdout)
+        self.assertIn("stratomicon-pdf-toolkit 0.11.0", applied.stdout)
+        self.assertIn("app-pdf 0.11.0", applied.stdout)
+        updated_packaging = packaging_path.read_text(encoding="utf-8")
+        self.assertIn("app-pdf-0.11.0.NOMP", updated_packaging)
+        self.assertIn('assert_eq!(list[0].version, "0.11.0");', updated_packaging)
+        self.assertIn('assert_eq!(info.version, "0.11.0");', updated_packaging)
+        self.assert_matrix_valid()
+
 
 if __name__ == "__main__":
     unittest.main()

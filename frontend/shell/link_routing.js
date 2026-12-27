@@ -15,6 +15,7 @@ import {
 } from "../plugin-host/helpers.js";
 import { logShellListenerError } from "./chrome_bindings.js";
 import { formatShellError } from "./dom.js";
+import { resolveOrSpawnHostWindow } from "./file_routing.js";
 
 const HANDLER_EXTERNAL = "external";
 const HANDLER_NONE = "none";
@@ -201,7 +202,7 @@ function dispatchLinkToPluginWindow(kind, target, pluginId, openOptions, context
             ? openOptions.label.trim()
             : null;
     const openInNewWindow = Boolean(openOptions?.newWindow);
-    const targetRecord = resolveOrSpawnLinkHandlerWindow(
+    const targetRecord = resolveOrSpawnHostWindow(
         workspaceStore,
         targetType,
         {
@@ -339,39 +340,4 @@ function resolveMatchingLinkHandlerSpec(descriptor, kind) {
         }
     }
     return best;
-}
-
-/**
- * Resolves an existing tiled window of `targetType` (focusing it) or spawns a new one pre-seeded
- * with link `launchParams`.
- * @param {TileWorkspaceStore} workspaceStore Active workspace store.
- * @param {TileWindowTypeRegistration} targetType Target link-handler window type.
- * @param {{ launchParams: Record<string, unknown>, newWindow: boolean, placement: string, targetWindowId?: string }} options Spawn options.
- * @param {(typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null} spawnWindowByType Window spawner callback.
- * @returns {TileWindowRecord | null}
- */
-function resolveOrSpawnLinkHandlerWindow(workspaceStore, targetType, options, spawnWindowByType) {
-    if (!options.newWindow) {
-        const activeWorkspace = workspaceStore.getActiveWorkspace();
-        const focused = activeWorkspace?.focusedWindowId
-            ? workspaceStore.getWindow(activeWorkspace.focusedWindowId)
-            : null;
-        const existing =
-            focused?.typeId === targetType.typeId
-                ? focused
-                : (workspaceStore
-                      .getWorkspaceWindows(workspaceStore.getActiveWorkspaceId())
-                      .find((entry) => entry.typeId === targetType.typeId) ??
-                  workspaceStore.getAllWindows().find((entry) => entry.typeId === targetType.typeId) ??
-                  null);
-        if (existing) {
-            workspaceStore.focusWindow(existing.windowId, { switchWorkspace: true });
-            return existing;
-        }
-    }
-    return spawnWindowByType(targetType.typeId, {
-        launchParams: options.launchParams,
-        placement: options.placement,
-        targetWindowId: options.targetWindowId,
-    });
 }
