@@ -94,13 +94,13 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
         'id="tile-ws-add-btn"',
         'id="tile-active-window-pill"',
         'id="tile-mode-toggle-btn"',
+        'id="tile-balance-btn"',
         'id="tile-header-mode-btn"',
         'id="topbar-status-slot"',
         'id="tile-ribbon"',
         'id="tile-ribbon-actions"',
         'id="tile-ribbon-bottom"',
         'id="tile-ribbon-bottom-plugins"',
-        'id="tile-ribbon-balance-btn"',
         'id="tile-ribbon-switcher-btn"',
         'id="ribbon-vault-button"',
         'id="ribbon-settings-button"',
@@ -148,6 +148,7 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
         'id="settings-logging-enabled"',
         'id="vault-drawer"',
         'id="transport-badge"',
+        'id="tile-ribbon-balance-btn"',
     ]) {
         assert.equal(
             html.includes(removedId),
@@ -167,6 +168,38 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
             `index.html shell tooltip must advertise ${altHint}`
         );
     }
+
+    const doc = createMockDocumentFromIndexHtml();
+    const topBarCenter = doc.querySelector(".tile-topbar-center");
+    const topBarRight = doc.querySelector(".tile-topbar-right");
+    assert.ok(topBarCenter && topBarRight, "index.html must declare center and right top bar clusters");
+    assert.equal(
+        topBarCenter.querySelector("#tile-mode-toggle-btn"),
+        null,
+        "layout mode toggle must move out of .tile-topbar-center"
+    );
+    assert.equal(
+        topBarCenter.querySelector("#tile-header-mode-btn"),
+        null,
+        "header mode toggle must move out of .tile-topbar-center"
+    );
+    const rightIconButtons = topBarRight.querySelectorAll("button.tile-topbar-icon-btn");
+    assert.deepEqual(
+        rightIconButtons.map((btn) => btn.id),
+        [
+            "tile-mode-toggle-btn",
+            "tile-balance-btn",
+            "tile-header-mode-btn",
+            "tile-shortcuts-btn",
+            "tile-theme-btn",
+        ],
+        "top bar right icon buttons must follow logical workspace-layout then utility order"
+    );
+    assert.equal(
+        doc.getElementById("tile-header-mode-btn").getAttribute("aria-pressed"),
+        "false",
+        "pinned window headers are default and must start unpressed in index.html"
+    );
 });
 
 test("bare 3-region Tile Shell skeleton operates cleanly with zero plugins, empty launchpad, no plugin settings, and desktop window controls", async () => {
@@ -183,7 +216,26 @@ test("bare 3-region Tile Shell skeleton operates cleanly with zero plugins, empt
         const appShell = doc.getElementById("app-shell");
         assert.equal(appShell.dataset.breakpoint, "desktop");
         assert.equal(appShell.dataset.ribbonPlacement, "left");
-        assert.equal(doc.getElementById("tile-header-mode-btn").getAttribute("aria-pressed"), "true");
+        const headerModeBtn = doc.getElementById("tile-header-mode-btn");
+        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "false");
+        assert.equal(headerModeBtn.dataset.headerMode, "pinned");
+        for (const iconButtonId of [
+            "tile-mode-toggle-btn",
+            "tile-balance-btn",
+            "tile-header-mode-btn",
+            "tile-shortcuts-btn",
+            "tile-theme-btn",
+        ]) {
+            const btn = doc.getElementById(iconButtonId);
+            assert.ok(btn, `expected top bar icon button #${iconButtonId}`);
+            assert.equal(btn.children.length, 1, `#${iconButtonId} must render icon-only`);
+            assert.equal(
+                btn.children[0].tagName.toLowerCase(),
+                "svg",
+                `#${iconButtonId} child must be an SVG icon`
+            );
+            assert.equal(btn.textContent, "", `#${iconButtonId} must not render text labels`);
+        }
         assert.equal(doc.getElementById("window-controls").hidden, false);
         assert.equal(doc.getElementById("topbar-status-slot").hidden, true);
         assert.equal(doc.getElementById("tile-ribbon-bottom-plugins").hidden, true);
@@ -573,6 +625,26 @@ test("Tile Shell tiles multi-window and single-window plugins side-by-side with 
         assert.equal(doc.querySelectorAll(".tile-split-gutter").length, 1);
         assert.ok(doc.getElementById("tile-stage").textContent.includes("Tabbed window body"));
         assert.ok(doc.getElementById("tile-stage").textContent.includes("Custom Kanban board window"));
+
+        // Clicking Top Bar #tile-balance-btn resets unbalanced splits to 0.5 and shows feedback toast.
+        const gutter = doc.querySelector(".tile-split-gutter");
+        assert.equal(gutter.getAttribute("aria-valuenow"), "50");
+        gutter.dispatchEvent({ key: "ArrowRight", shiftKey: true, type: "keydown" });
+        assert.equal(
+            gutter.getAttribute("aria-valuenow"),
+            "60",
+            "Shift+ArrowRight on split gutter must unbalance split to 60/40"
+        );
+        doc.getElementById("tile-balance-btn").dispatchEvent({ type: "click" });
+        assert.equal(
+            gutter.getAttribute("aria-valuenow"),
+            "50",
+            "clicking Top Bar #tile-balance-btn must rebalance splits to 50/50"
+        );
+        assert.ok(
+            doc.getElementById("tile-toast-host").textContent.includes("50/50"),
+            "balancing splits via Top Bar must show 50/50 confirmation toast"
+        );
 
         // Clicking single-window Kanban launcher again focuses existing window without duplicating it.
         kanbanBtn.dispatchEvent({ type: "click" });
@@ -1150,12 +1222,14 @@ test("window header mode toggle awaits pending config write before window close,
     try {
         await app.ready;
         const headerModeBtn = doc.getElementById("tile-header-mode-btn");
-        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "true");
+        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "false");
+        assert.equal(headerModeBtn.dataset.headerMode, "pinned");
         assert.equal(doc.getElementById("settings-window-header-mode-select").value, "pinned");
 
         // Toggle header visibility Pinned -> Auto (starts pending config write).
         headerModeBtn.dispatchEvent({ type: "click" });
-        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "false");
+        assert.equal(headerModeBtn.getAttribute("aria-pressed"), "true");
+        assert.equal(headerModeBtn.dataset.headerMode, "auto");
 
         // Stale config_changed arriving before write commits must not revert local toggle.
         assert.equal(typeof coreEventListener, "function");
@@ -1168,9 +1242,10 @@ test("window header mode toggle awaits pending config write before window close,
         await flushMicrotasks();
         assert.equal(
             headerModeBtn.getAttribute("aria-pressed"),
-            "false",
+            "true",
             "stale config_changed must not revert an in-flight window_header_mode toggle"
         );
+        assert.equal(headerModeBtn.dataset.headerMode, "auto");
 
         // Trigger window close while window_header_mode write is still pending.
         doc.getElementById("window-close-button").dispatchEvent({ type: "click" });
@@ -1415,9 +1490,10 @@ test("shell host preserves top_bar containers across reconciles, coalesces resiz
         assert.equal(statusSlot.contains(statusChild), true);
         const replaceCallsAfterMount = removeChildCallsOnStatusSlot;
 
-        // Regular reconciles (maximize toggle, spawn second window, theme toggle) must never detach top_bar items.
+        // Regular reconciles (maximize toggle, balance splits, spawn second window, theme toggle) must never detach top_bar items.
         doc.getElementById("tile-mode-toggle-btn").dispatchEvent({ type: "click" });
         doc.getElementById("tile-mode-toggle-btn").dispatchEvent({ type: "click" });
+        doc.getElementById("tile-balance-btn").dispatchEvent({ type: "click" });
         doc.querySelector('.tile-ribbon-btn[data-type-id="status-host:main"]').dispatchEvent({
             type: "click",
         });

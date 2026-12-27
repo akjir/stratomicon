@@ -7,8 +7,9 @@
  * Regions:
  * A. Ribbon       - Compact 44px left icon launcher rail (bottom navigation bar below 640px).
  * B. Top Bar      - Fixed-expandable Hyprland workspace strip (1..5 -> 9), Fast Switcher pill,
- *                   layout mode & window header mode toggles, plugin status pills, theme/shortcuts,
- *                   frameless OS drag surface, and pinned desktop OS window controls.
+ *                   frameless OS drag surface, plugin status pills, icon-only layout controls
+ *                   (tiled/maximum, balance splits, window headers), shortcuts/theme, and pinned
+ *                   desktop OS window controls.
  * C. Tiling Stage - Flat zero-reparent BSP stage projecting per-window mini-shells
  *                   ("Window as a Shell") with opt-in Left/Right/Bottom drawers.
  */
@@ -228,6 +229,7 @@ export function createShellHost(options) {
     topBar = createTopBar({
         container: elements.topBar,
         documentObject,
+        onBalanceSplits: actions.balanceSplits,
         onCycleWindow: actions.cycleActiveWorkspaceWindow,
         onExpandWorkspaces: () => workspaceStore.expandWorkspaces(),
         onOpenFastSwitcher: () => fastSwitcher?.open({ initialScope: "workspace" }),
@@ -245,7 +247,6 @@ export function createShellHost(options) {
         container: elements.ribbon,
         documentObject,
         globalObject,
-        onBalanceSplits: actions.balanceSplits,
         onLaunchPlugin: actions.launchWindowFromRibbon,
         onOpenFastSwitcher: () => fastSwitcher?.open({ initialScope: "workspace" }),
         onReorderItems: (nextOrder) => actions.setRibbonOrder(nextOrder, { persist: true }),

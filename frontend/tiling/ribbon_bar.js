@@ -4,7 +4,7 @@
 /**
  * Region A (Left Ribbon / Mobile Bottom Navigation Bar) controller listing plugin window
  * launchers with per-plugin open-window indicators, plugin ribbon actions, Core bottom utility
- * slots, balance/switcher controls, and anchored Vault/Settings buttons.
+ * slots, mobile switcher trigger, and anchored Vault/Settings buttons.
  */
 
 import { reconcileElementChildren } from "../shared/dom.js";
@@ -21,14 +21,13 @@ import {
 
 /**
  * Creates the Region A Ribbon launcher bar controller bound to static skeleton containers.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onBalanceSplits: () => void, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: () => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: () => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
  */
 export function createRibbonBar(options) {
     const {
         container,
         documentObject,
         globalObject = /** @type {StratomiconGlobalObject} */ (globalThis),
-        onBalanceSplits,
         onLaunchPlugin,
         onOpenFastSwitcher,
         onReorderItems = null,
@@ -41,7 +40,6 @@ export function createRibbonBar(options) {
     const bottomPluginsHost =
         container.querySelector("#tile-ribbon-bottom-plugins") ??
         createContainer(documentObject, "div", "tile-ribbon-bottom-plugins");
-    const balanceBtn = container.querySelector("#tile-ribbon-balance-btn");
     const mobileSwitcherBtn = container.querySelector("#tile-ribbon-switcher-btn");
 
     const abortController = new AbortController();
@@ -111,14 +109,10 @@ export function createRibbonBar(options) {
     });
     disposers.push(() => topDragController.dispose(), () => bottomDragController.dispose());
 
-    if (balanceBtn && balanceBtn.childNodes.length === 0) {
-        balanceBtn.appendChild(createShellIcon(documentObject, "balance"));
-    }
     if (mobileSwitcherBtn && mobileSwitcherBtn.childNodes.length === 0) {
         mobileSwitcherBtn.appendChild(createShellIcon(documentObject, "grid"));
     }
 
-    bind(balanceBtn, "click", onBalanceSplits);
     bind(mobileSwitcherBtn, "click", onOpenFastSwitcher);
 
     const getOrCreateButtonEntry = (key, kind, spec) => {

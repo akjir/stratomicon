@@ -936,11 +936,13 @@ test("top bar reconciles status items without detaching surviving containers, re
     switcherPill.id = "tile-active-window-pill";
     const modeBtn = documentObject.createElement("button");
     modeBtn.id = "tile-mode-toggle-btn";
+    const balanceBtn = documentObject.createElement("button");
+    balanceBtn.id = "tile-balance-btn";
     const headerBtn = documentObject.createElement("button");
     headerBtn.id = "tile-header-mode-btn";
     const themeBtn = documentObject.createElement("button");
     themeBtn.id = "tile-theme-btn";
-    topBarContainer.append(wsStrip, switcherPill, modeBtn, headerBtn, statusSlot, themeBtn);
+    topBarContainer.append(wsStrip, switcherPill, statusSlot, modeBtn, balanceBtn, headerBtn, themeBtn);
     documentObject.body.appendChild(topBarContainer);
 
     // Provide real insertBefore semantics on statusSlot so we can assert zero detaches of surviving containers.
@@ -971,9 +973,13 @@ test("top bar reconciles status items without detaching surviving containers, re
     const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
     store.spawnWindow("mock-notes:doc");
     const renamedCalls = [];
+    let balanceCalls = 0;
     const topBar = createTopBar({
         container: topBarContainer,
         documentObject,
+        onBalanceSplits: () => {
+            balanceCalls += 1;
+        },
         onExpandWorkspaces: () => {},
         onOpenFastSwitcher: () => {},
         onOpenShortcuts: () => {},
@@ -989,6 +995,30 @@ test("top bar reconciles status items without detaching surviving containers, re
     topBar.render({ policy, theme: "dark", topBarItems: [itemB] });
     const pill1Before = wsStrip.querySelector('.tile-ws-pill[data-workspace-id="1"]');
     const modeIconBefore = modeBtn.firstChild ?? modeBtn.childNodes[0];
+    assert.equal(modeBtn.children.length, 1, "modeToggleBtn must render icon-only");
+    assert.equal(modeBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(balanceBtn.children.length, 1, "balanceBtn must render icon-only");
+    assert.equal(headerBtn.children.length, 1, "headerModeBtn must render icon-only");
+    assert.equal(headerBtn.getAttribute("aria-pressed"), "false", "pinned headers default must be unpressed");
+    assert.equal(headerBtn.dataset.headerMode, "pinned");
+    balanceBtn.click();
+    assert.equal(balanceCalls, 1, "clicking #tile-balance-btn must invoke onBalanceSplits");
+
+    store.setHeaderVisibility("auto");
+    topBar.render({
+        policy: { autoMaximizeReason: null, effectiveMode: "maximized-user" },
+        theme: "dark",
+        topBarItems: [itemB],
+    });
+    assert.equal(modeBtn.children.length, 1, "maximized modeToggleBtn must stay icon-only");
+    assert.equal(modeBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(headerBtn.children.length, 1, "auto headerModeBtn must stay icon-only");
+    assert.equal(headerBtn.getAttribute("aria-pressed"), "true", "auto headers must set aria-pressed=true");
+    assert.equal(headerBtn.dataset.headerMode, "auto");
+
+    store.setHeaderVisibility("pinned");
+    topBar.render({ policy, theme: "dark", topBarItems: [itemB] });
+    const modeIconRestored = modeBtn.firstChild ?? modeBtn.childNodes[0];
 
     // Prepending itemA before itemB must NOT detach itemB.container!
     topBar.render({ policy, theme: "dark", topBarItems: [itemA, itemB] });
@@ -1005,7 +1035,7 @@ test("top bar reconciles status items without detaching surviving containers, re
     const pill1After = wsStrip.querySelector('.tile-ws-pill[data-workspace-id="1"]');
     assert.ok(pill1After === pill1Before, "workspace pill <button> must be reused across renders");
     assert.ok(
-        modeBtn.childNodes[0] === modeIconBefore,
+        modeBtn.childNodes[0] === modeIconRestored,
         "unchanged modeToggleBtn must not rebuild children"
     );
     pill1After.dispatchEvent({ type: "dblclick" });
@@ -1037,7 +1067,6 @@ test("ribbon bar reuses persistent buttons keyed by kind:id, isolates throwing a
     const ribbon = createRibbonBar({
         container: ribbonContainer,
         documentObject,
-        onBalanceSplits: () => {},
         onLaunchPlugin: () => {},
         onOpenFastSwitcher: () => {},
         store,
@@ -1508,7 +1537,6 @@ test("overlays, settings, context menu, toasts, and ribbon isolate plugin throws
     const ribbon = createRibbonBar({
         container: documentObject.getElementById("tile-ribbon"),
         documentObject,
-        onBalanceSplits: () => {},
         onLaunchPlugin: () => {},
         onOpenFastSwitcher: () => {},
         store,
@@ -2691,6 +2719,13 @@ test("Phase 2 shortcuts, top bar context menu + mobile cycle + connection pill, 
 
     const connectionPill = topBarContainer.querySelector(".tile-connection-pill");
     assert.ok(connectionPill);
+    const topBarRight = topBarContainer.querySelector(".tile-topbar-right");
+    const layoutGroup = topBarRight.querySelector(".tile-topbar-icon-group");
+    assert.ok(layoutGroup, "top bar right cluster must group layout icon buttons");
+    assert.ok(
+        topBarRight.children.indexOf(connectionPill) < topBarRight.children.indexOf(layoutGroup),
+        "connection pill must anchor before the top bar layout icon group"
+    );
     assert.equal(connectionPill.hidden, true);
     topBar.setConnectionState("reconnecting", () => {
         retryClicks += 1;
@@ -5091,10 +5126,10 @@ test("ribbon bar supports vertical and horizontal pointer drag-and-drop reorder,
     actionsHost.id = "tile-ribbon-actions";
     const bottomHost = documentObject.createElement("div");
     bottomHost.id = "tile-ribbon-bottom-plugins";
-    const balanceBtn = documentObject.createElement("button");
-    balanceBtn.id = "tile-ribbon-balance-btn";
-    balanceBtn.className = "tile-ribbon-btn";
-    ribbonContainer.append(actionsHost, bottomHost, balanceBtn);
+    const settingsBtn = documentObject.createElement("button");
+    settingsBtn.id = "ribbon-settings-button";
+    settingsBtn.className = "tile-ribbon-btn";
+    ribbonContainer.append(actionsHost, bottomHost, settingsBtn);
     appShell.appendChild(ribbonContainer);
     documentObject.body.appendChild(appShell);
 
@@ -5154,7 +5189,6 @@ test("ribbon bar supports vertical and horizontal pointer drag-and-drop reorder,
         container: ribbonContainer,
         documentObject,
         globalObject,
-        onBalanceSplits: () => {},
         onLaunchPlugin: (typeId) => launched.push(typeId),
         onOpenFastSwitcher: () => {},
         onReorderItems: (nextOrder) => reorderedOrders.push(nextOrder),
@@ -5165,7 +5199,7 @@ test("ribbon bar supports vertical and horizontal pointer drag-and-drop reorder,
         ribbon.render({ ribbonActions: [], ribbonBottomActions: [], ribbonOrder: [] });
 
         // Static shell button has no ribbonOrderKey and cannot start a drag.
-        assert.equal(balanceBtn.dataset.ribbonOrderKey, undefined);
+        assert.equal(settingsBtn.dataset.ribbonOrderKey, undefined);
 
         const getTopButtons = () => [...actionsHost.children];
         const setVerticalBounds = () => {

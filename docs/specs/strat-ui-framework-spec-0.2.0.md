@@ -35,7 +35,6 @@ For visual design tokens, contrast, radii, stacking tiers, and `.nom` block arch
   - `window_mode: "single"` (`singleton: true`): Hard cap of at most 1 live instance across all workspaces (`1..9`). Click (and `Shift+Click` / `spawnWindow`) focuses the existing instance, switching to its workspace if needed; spawns the single instance only when none exists.
 - **Utility & Core Bottom Zone:**
   - Core-only `placement: "bottom"` launchers (such as `app-log` when `logging.enabled == true`) mount directly above the anchored Shell footer controls.
-  - Desktop Balance splits button (`Alt+B`) resets all split ratios in the active workspace to `0.5`.
 - **Anchored Shell Footer (Always Present):** Vault switcher button (`Vault`, opening the Vault switcher popover and Vault manager) and Settings button (`Settings`, opening the Settings modal).
 
 ### 2.2 Region B: Top Bar (`frontend/tiling/top_bar.js`)
@@ -51,13 +50,15 @@ Single compact horizontal bar (`38px` desktop, `44px` mobile):
 2. **Center Cluster (Active Window, Command Palette, Mobile Cycle & Frameless OS Drag):**
    - **Active Window Fast Switcher & Command Palette Pill (`4A`):** Shows `<icon> <window title> (<position>/<total>)` in Maximum/Auto-max modes and quick switcher access on all sizes; clicking opens the Fast Switcher (`Alt+P`), while `Alt+Shift+P` (or typing `>` inside Fast Switcher) switches directly to the **Unified Command Palette** backed by `shell/command_registry.js` (built-in Shell actions, saved layout presets, and plugin commands registered via `context.shell.registerCommand`).
    - **Mobile Prev/Next Window Cycle Controls:** On compact/mobile viewports (`< 720px`) with multiple windows in the active workspace, compact prev/next buttons (`.tile-mobile-cycle-btn`) beside the active window pill cycle directly between open tiles without opening the switcher sheet.
-   - **Layout Mode Toggle:** Cycles Tiled vs Maximized mode (displaying `Auto-max` indicator when forced below `720px`).
-   - **Header Visibility Toggle (`6B`):** Toggles desktop window headers between `pinned` (default) and `auto` (`hover-reveal`) (persisted via `app.window_header_mode` in `config.nom`; hidden on touch devices where `touch-bar` is always active).
    - **Frameless OS Drag Spacer:** On desktop Tauri (`app.window_frame == "custom"`), empty space initiates native OS window dragging (`startWindowDragging`) and double-click toggles OS maximize (`toggleWindowMaximize`).
-3. **Right Cluster (SSE Connection Pill, Status Pills, Utility Controls, OS Window Controls):**
-   - **SSE Connection Status Pill:** In HTTP transport mode (`transport/http_sse.js`), displays a clickable `Reconnecting...` or `Disconnected` status pill whenever `onConnectionStateChange` reports degraded connectivity; clicking triggers `reconnectNow()`. Hidden when connected or on Tauri IPC.
+3. **Right Cluster (Status Pills, SSE Connection Pill, Icon-Only Layout & Utility Controls, OS Window Controls):**
    - **Plugin Top Bar Status Pills (`region top_bar`, `8A`):** Compact status/sync/conflict indicators (for example `app-sync`'s live WebDAV sync and conflict status pill) sorted by `(order, id)`.
-   - **Shortcuts (`?`)** and **Theme toggle (Dark / Light; `"system"` follows OS `prefers-color-scheme` via Settings)**.
+   - **SSE Connection Status Pill:** In HTTP transport mode (`transport/http_sse.js`), displays a clickable `Reconnecting...` or `Disconnected` status pill immediately before the icon control groups whenever `onConnectionStateChange` reports degraded connectivity; clicking triggers `reconnectNow()`. Hidden when connected or on Tauri IPC.
+   - **Workspace Layout Icon Group (`.tile-topbar-icon-group`, icon-only `28x28` buttons):**
+     - **Layout Mode Toggle (`Alt+M`):** Single icon-only button cycling Tiled (neutral `grid` icon, default) vs Maximized (`--accent`-highlighted `maximize` icon; displays `--warn` amber highlight when `Auto-max` engages below `720px` or on overflow).
+     - **Balance Split Ratios (`Alt+B`):** Desktop/tablet icon-only button (`balance` icon, hidden on mobile `< 720px`) resetting all split ratios in the active workspace to `0.5`.
+     - **Header Visibility Toggle (`6B`, `Alt+H`):** Desktop/tablet icon-only button (hidden on mobile `< 720px`) toggling desktop window headers between `pinned` (default, neutral `eye` icon, `aria-pressed="false"`) and `auto` (`hover-reveal`, `--accent`-highlighted `eye-off` icon, `aria-pressed="true"`, persisted via `app.window_header_mode` in `config.nom`).
+   - **Global Utility Icon Group (`.tile-topbar-utility-group`, separated by `1px` vertical divider):** Icon-only **Shortcuts (`?`)** and **Theme toggle (Dark / Light; `"system"` follows OS `prefers-color-scheme` via Settings)**.
    - **Pinned Desktop OS Window Controls (`114px` = `3 x 38px`):** Minimize, Maximize/Restore, and Close controls displayed only on desktop Tauri with `app.window_frame == "custom"` (hidden in native frame mode, browser debug mode, and Android).
 
 ### 2.3 Region C: Tiling Stage & Transient Toasts (`frontend/tiling/stage.js`, `frontend/tiling/toasts.js`)

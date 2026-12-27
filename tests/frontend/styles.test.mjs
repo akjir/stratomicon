@@ -509,6 +509,7 @@ test("raw editor fills remaining viewport height with matching bottom window gap
 
 test("Tile Shell Top Bar CSS aligns workspace strip, active switcher pill, and desktop OS controls cleanly", () => {
     const shellStyles = readShellStylesheet();
+    const tokensCss = readFileSync(TOKENS_CSS_URL, "utf8");
     assert.ok(
         shellStyles.includes(".tile-topbar") && shellStyles.includes(".tile-workspace-strip"),
         "tile_shell.css must define .tile-topbar and .tile-workspace-strip"
@@ -521,6 +522,25 @@ test("Tile Shell Top Bar CSS aligns workspace strip, active switcher pill, and d
     assert.ok(
         shellStyles.includes(".tile-ws-pill[aria-selected=\"true\"]"),
         "tile_shell.css must style active workspace pills"
+    );
+    assert.ok(
+        shellStyles.includes(".tile-topbar-icon-group") &&
+            shellStyles.includes(".tile-topbar-utility-group") &&
+            shellStyles.includes('.tile-topbar-icon-btn[aria-pressed="true"]') &&
+            shellStyles.includes('.tile-topbar-icon-btn[data-auto-max="true"]') &&
+            shellStyles.includes(".tile-topbar-icon-btn:focus-visible"),
+        "tile_shell.css must style grouped Top Bar icon controls and their active/auto-max/focus states"
+    );
+    assert.equal(
+        shellStyles.includes(".tile-topbar-pill-btn") ||
+            shellStyles.includes(".tile-topbar-pill-label") ||
+            shellStyles.includes(".tile-ribbon-desktop-only"),
+        false,
+        "tile_shell.css must remove retired Top Bar pill and Ribbon desktop-only balance rules"
+    );
+    assert.ok(
+        tokensCss.includes(".tile-topbar-icon-btn") && !tokensCss.includes(".tile-topbar-pill-btn"),
+        "tokens.css reduced-motion selectors must cover .tile-topbar-icon-btn instead of removed .tile-topbar-pill-btn"
     );
 });
 

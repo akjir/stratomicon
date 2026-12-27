@@ -89,23 +89,26 @@
     <text x="280" y="104" text-anchor="middle" class="mono-muted">..9</text>
 
     <!-- Active Window Fast Switcher & Command Palette Pill (4A) -->
-    <rect x="310" y="85" width="232" height="30" rx="6" class="slot-win" />
+    <rect x="310" y="85" width="238" height="30" rx="6" class="slot-win" />
     <text x="320" y="104" class="label-sm">Welcome (1/3)</text>
-    <text x="532" y="104" text-anchor="end" class="mono">Alt+P / Alt+Shift+P</text>
-
-    <!-- Layout & Header toggles (6B) -->
-    <rect x="548" y="85" width="66" height="30" rx="6" class="slot-shell" />
-    <text x="581" y="104" text-anchor="middle" class="label-muted">Tiled</text>
-    <rect x="620" y="85" width="82" height="30" rx="6" class="slot-shell" />
-    <text x="661" y="104" text-anchor="middle" class="label-muted">Hdr: Pinned</text>
+    <text x="538" y="104" text-anchor="end" class="mono">Alt+P / Alt+Shift+P</text>
 
     <!-- OS Drag spacer -->
-    <rect x="708" y="85" width="82" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
-    <text x="749" y="104" text-anchor="middle" class="mono-muted">OS drag</text>
+    <rect x="556" y="85" width="136" height="30" rx="6" fill="none" stroke="#2a3442" stroke-dasharray="3 3" />
+    <text x="624" y="104" text-anchor="middle" class="mono-muted">OS drag</text>
 
     <!-- Top Bar Plugin Status Pills & SSE Pill (8A) -->
-    <rect x="796" y="85" width="184" height="30" rx="6" class="slot-global" />
-    <text x="888" y="104" text-anchor="middle" class="mono-green">top_bar: app-sync | SSE</text>
+    <rect x="700" y="85" width="144" height="30" rx="6" class="slot-global" />
+    <text x="772" y="104" text-anchor="middle" class="mono-green">top_bar: sync | SSE</text>
+
+    <!-- Workspace Layout Icon-Only Controls (Mode, Balance, Headers 6B) -->
+    <rect x="852" y="85" width="126" height="30" rx="6" class="slot-shell" />
+    <rect x="858" y="89" width="36" height="22" rx="4" class="pill-ws" />
+    <text x="876" y="104" text-anchor="middle" class="mono-muted">Tile</text>
+    <rect x="897" y="89" width="36" height="22" rx="4" class="pill-ws" />
+    <text x="915" y="104" text-anchor="middle" class="mono-muted">Bal</text>
+    <rect x="936" y="89" width="36" height="22" rx="4" class="pill-ws" />
+    <text x="954" y="104" text-anchor="middle" class="mono-muted">Hdr</text>
 
     <!-- ? + Theme -->
     <rect x="986" y="85" width="60" height="30" rx="6" class="slot-shell" />
@@ -145,14 +148,10 @@
     <text x="62" y="370" text-anchor="middle" class="mono-muted">1x=focus</text>
 
     <!-- Core-only bottom placement (app-log) -->
-    <rect x="36" y="390" width="52" height="62" rx="6" class="slot-core" />
-    <text x="62" y="410" text-anchor="middle" class="label-sm">Logs</text>
-    <text x="62" y="424" text-anchor="middle" class="mono-amber">single</text>
-    <text x="62" y="438" text-anchor="middle" class="mono-amber">bottom</text>
-
-    <!-- Balance splits -->
-    <rect x="36" y="462" width="52" height="34" rx="6" class="slot-shell" />
-    <text x="62" y="483" text-anchor="middle" class="label-muted">Bal ⊞</text>
+    <rect x="36" y="434" width="52" height="62" rx="6" class="slot-core" />
+    <text x="62" y="454" text-anchor="middle" class="label-sm">Logs</text>
+    <text x="62" y="468" text-anchor="middle" class="mono-amber">single</text>
+    <text x="62" y="482" text-anchor="middle" class="mono-amber">bottom</text>
 
     <!-- Shell-owned Vault & Settings -->
     <rect x="36" y="506" width="52" height="106" rx="6" class="slot-shell" />

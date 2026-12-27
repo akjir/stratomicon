@@ -3,9 +3,10 @@
 
 /**
  * Region B (Top Bar) controller: fixed-expandable Hyprland workspace strip (1..5 -> 9) with
- * drag-drop targets and inline rename, Active Window Fast Switcher pill, layout mode & window
- * header visibility toggles, frameless OS drag zone, plugin `top_bar` status pills, keyboard
- * shortcuts trigger, theme toggle, and pinned desktop OS window controls.
+ * drag-drop targets and inline rename, Active Window Fast Switcher pill, frameless OS drag zone,
+ * plugin `top_bar` status pills, icon-only workspace layout controls (tiled/maximum toggle,
+ * balance split ratios, window header visibility toggle), keyboard shortcuts trigger, theme
+ * toggle, and pinned desktop OS window controls.
  */
 
 import { reconcileElementChildren, sortByOrderThenId } from "../shared/dom.js";
@@ -14,12 +15,13 @@ import { MAX_WORKSPACES } from "./types.js";
 
 /**
  * Creates the Region B Top Bar controller bound to static skeleton containers in `index.html`.
- * @param {{ container: HTMLElement, documentObject: Document, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onOpenFastSwitcher: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, onBalanceSplits?: () => void, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onOpenFastSwitcher: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
  */
 export function createTopBar(options) {
     const {
         container,
         documentObject,
+        onBalanceSplits = null,
         onCycleWindow = null,
         onExpandWorkspaces,
         onOpenFastSwitcher,
@@ -44,10 +46,13 @@ export function createTopBar(options) {
         createChild(documentObject, "button", "tile-active-window-pill");
     const modeToggleBtn =
         container.querySelector("#tile-mode-toggle-btn") ??
-        createChild(documentObject, "button", "tile-topbar-pill-btn");
+        createChild(documentObject, "button", "tile-topbar-icon-btn");
+    const balanceBtn =
+        container.querySelector("#tile-balance-btn") ??
+        createChild(documentObject, "button", "tile-topbar-icon-btn tile-topbar-desktop-only");
     const headerModeBtn =
         container.querySelector("#tile-header-mode-btn") ??
-        createChild(documentObject, "button", "tile-topbar-pill-btn tile-topbar-desktop-only");
+        createChild(documentObject, "button", "tile-topbar-icon-btn tile-topbar-desktop-only");
     const pluginStatusSlot =
         container.querySelector("#topbar-status-slot") ??
         createChild(documentObject, "div", "tile-topbar-status-slot");
@@ -72,7 +77,7 @@ export function createTopBar(options) {
     let activeConnectionRetry = /** @type {(() => void) | null} */ (null);
     let lastAddWorkspaceHidden = /** @type {boolean | null} */ (null);
     let lastConnectionKey = "connected\0";
-    let lastHeaderPinned = /** @type {boolean | null} */ (null);
+    let lastHeaderAuto = /** @type {boolean | null} */ (null);
     let lastModeKey = "";
     let lastShowCustomControls = /** @type {boolean | null} */ (null);
     let lastShowMobileCycle = /** @type {boolean | null} */ (null);
@@ -104,15 +109,25 @@ export function createTopBar(options) {
     connectionPill.setAttribute("aria-live", "polite");
     const rightCluster =
         container.querySelector(".tile-topbar-right") ??
+        modeToggleBtn.parentNode ??
         shortcutsBtn.parentNode ??
         themeBtn.parentNode ??
         container;
+    const firstIconGroup = rightCluster.querySelector?.(".tile-topbar-icon-group") ?? null;
     const rightAnchor =
-        shortcutsBtn.parentNode === rightCluster
-            ? shortcutsBtn
-            : themeBtn.parentNode === rightCluster
-              ? themeBtn
-              : null;
+        firstIconGroup?.parentNode === rightCluster
+            ? firstIconGroup
+            : modeToggleBtn.parentNode === rightCluster
+              ? modeToggleBtn
+              : balanceBtn.parentNode === rightCluster
+                ? balanceBtn
+                : headerModeBtn.parentNode === rightCluster
+                  ? headerModeBtn
+                  : shortcutsBtn.parentNode === rightCluster
+                    ? shortcutsBtn
+                    : themeBtn.parentNode === rightCluster
+                      ? themeBtn
+                      : null;
     insertChildBefore(rightCluster, connectionPill, rightAnchor);
 
     const bind = (target, eventName, handler) => {
@@ -126,6 +141,9 @@ export function createTopBar(options) {
     if (addWorkspaceBtn.childNodes.length === 0) {
         addWorkspaceBtn.appendChild(createShellIcon(documentObject, "plus", "ui-icon-xs"));
     }
+    if (balanceBtn.childNodes.length === 0) {
+        balanceBtn.appendChild(createShellIcon(documentObject, "balance", "ui-icon-xs"));
+    }
     if (shortcutsBtn.childNodes.length === 0) {
         shortcutsBtn.appendChild(createShellIcon(documentObject, "keyboard", "ui-icon-xs"));
     }
@@ -136,6 +154,7 @@ export function createTopBar(options) {
     bind(connectionPill, "click", () => activeConnectionRetry?.());
     bind(switcherPill, "click", onOpenFastSwitcher);
     bind(modeToggleBtn, "click", onToggleMaximizeMode);
+    bind(balanceBtn, "click", () => onBalanceSplits?.());
     bind(headerModeBtn, "click", onToggleHeaderVisibility);
     bind(shortcutsBtn, "click", onOpenShortcuts);
     bind(themeBtn, "click", onToggleTheme);
@@ -336,36 +355,24 @@ export function createTopBar(options) {
             lastShowMobileCycle = showMobileCycle;
         }
         const isAutoMax = policy.effectiveMode === "maximized-auto";
-        const modeLabel = isAutoMax
-            ? policy.autoMaximizeReason === "mobile"
-                ? "Mobile max"
-                : "Auto-max"
-            : policy.effectiveMode === "maximized-user"
-              ? "Maximized"
-              : "Tiled";
-        const modeKey = `${isMaximized ? "1" : "0"}\0${isAutoMax ? "1" : "0"}\0${modeLabel}`;
+        const modeKey = `${isMaximized ? "1" : "0"}\0${isAutoMax ? "1" : "0"}`;
         if (modeKey !== lastModeKey) {
             modeToggleBtn.setAttribute("aria-pressed", String(isMaximized));
             modeToggleBtn.dataset.autoMax = isAutoMax ? "true" : "false";
             modeToggleBtn.replaceChildren(
-                createShellIcon(documentObject, isMaximized ? "maximize" : "grid", "ui-icon-xs"),
-                createSpan(documentObject, "tile-topbar-pill-label", modeLabel)
+                createShellIcon(documentObject, isMaximized ? "maximize" : "grid", "ui-icon-xs")
             );
             lastModeKey = modeKey;
         }
 
-        const headerPinned = store.getHeaderVisibility() === "pinned";
-        if (headerPinned !== lastHeaderPinned) {
-            headerModeBtn.setAttribute("aria-pressed", String(headerPinned));
+        const headerAuto = store.getHeaderVisibility() === "auto";
+        if (headerAuto !== lastHeaderAuto) {
+            headerModeBtn.setAttribute("aria-pressed", String(headerAuto));
+            headerModeBtn.dataset.headerMode = headerAuto ? "auto" : "pinned";
             headerModeBtn.replaceChildren(
-                createShellIcon(documentObject, headerPinned ? "eye" : "eye-off", "ui-icon-xs"),
-                createSpan(
-                    documentObject,
-                    "tile-topbar-pill-label",
-                    headerPinned ? "Headers pinned" : "Auto headers"
-                )
+                createShellIcon(documentObject, headerAuto ? "eye-off" : "eye", "ui-icon-xs")
             );
-            lastHeaderPinned = headerPinned;
+            lastHeaderAuto = headerAuto;
         }
 
         const themeIcon = theme === "light" ? "moon" : "sun";

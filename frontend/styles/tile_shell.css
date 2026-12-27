@@ -387,44 +387,22 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     animation: none;
 }
 
-.tile-topbar-pill-btn {
+.tile-topbar-icon-group {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 8px;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-muted);
-    font: inherit;
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+    gap: 2px;
 }
 
-.tile-topbar-pill-btn:hover {
-    background: var(--surface-hover);
-    color: var(--text);
-}
-
-.tile-topbar-pill-btn[aria-pressed="true"] {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent);
-}
-
-.tile-topbar-pill-btn[data-auto-max="true"] {
-    background: var(--warn-soft);
-    border-color: var(--warn);
-    color: var(--warn);
+.tile-topbar-utility-group {
+    margin-left: 2px;
+    padding-left: 6px;
+    border-left: 1px solid var(--border-subtle);
 }
 
 .tile-topbar-icon-btn {
     width: 28px;
     height: 28px;
+    padding: 0;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -433,11 +411,30 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
 }
 
 .tile-topbar-icon-btn:hover {
     background: var(--surface-hover);
     color: var(--text);
+}
+
+.tile-topbar-icon-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.tile-topbar-icon-btn[aria-pressed="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.tile-topbar-icon-btn[data-auto-max="true"] {
+    background: var(--warn-soft);
+    border-color: var(--warn);
+    color: var(--warn);
 }
 
 .tile-os-window-controls {
@@ -700,13 +697,11 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     display: inline-flex;
 }
 
-.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-desktop-only,
 .tile-app-shell[data-breakpoint="mobile"] .tile-topbar-desktop-only,
 .tile-app-shell[data-breakpoint="tablet"] .tile-os-window-controls {
     display: none;
 }
 
-.tile-app-shell[data-breakpoint="mobile"] .tile-topbar-pill-label,
 .tile-app-shell[data-breakpoint="mobile"] .tile-ws-name {
     display: none;
 }
