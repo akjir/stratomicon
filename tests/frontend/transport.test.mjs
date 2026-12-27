@@ -3080,6 +3080,10 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
         "http://stratomicon-plugin.localhost/plugins/app-docs/ui/app-docs.js"
     );
     assert.equal(
+        androidTransport.resolveSandboxFrameUrl(),
+        "http://stratomicon-plugin.localhost/sandbox"
+    );
+    assert.equal(
         androidTransport.resolveVaultFileUrl("docs/manual.pdf"),
         "http://stratomicon-plugin.localhost/vault/docs/manual.pdf"
     );
@@ -3093,6 +3097,10 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
         androidUaOnlyTransport.resolvePluginAssetUrl("app-log", "ui/app-log.js"),
         "http://stratomicon-plugin.localhost/plugins/app-log/ui/app-log.js"
     );
+    assert.equal(
+        androidUaOnlyTransport.resolveSandboxFrameUrl(),
+        "http://stratomicon-plugin.localhost/sandbox"
+    );
 
     const httpsTauriTransport = createTauriTransport(tauriStub, {
         location: { hostname: "tauri.localhost", protocol: "https:" },
@@ -3104,6 +3112,10 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
         httpsTauriTransport.resolvePluginAssetUrl("pdf", "ui/pdf-viewer.js"),
         "https://stratomicon-plugin.localhost/plugins/pdf/ui/pdf-viewer.js"
     );
+    assert.equal(
+        httpsTauriTransport.resolveSandboxFrameUrl(),
+        "https://stratomicon-plugin.localhost/sandbox"
+    );
 
     const windowsTransport = createTauriTransport(tauriStub, {
         navigator: {
@@ -3113,6 +3125,10 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
     assert.equal(
         windowsTransport.resolvePluginAssetUrl("app-docs", "ui/app-docs.js"),
         "http://stratomicon-plugin.localhost/plugins/app-docs/ui/app-docs.js"
+    );
+    assert.equal(
+        windowsTransport.resolveSandboxFrameUrl(),
+        "http://stratomicon-plugin.localhost/sandbox"
     );
 
     const linuxTransport = createTauriTransport(tauriStub, {
@@ -3124,6 +3140,22 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
     assert.equal(
         linuxTransport.resolvePluginAssetUrl("app-docs", "ui/app-docs.js"),
         "stratomicon-plugin://localhost/plugins/app-docs/ui/app-docs.js"
+    );
+    assert.equal(
+        linuxTransport.resolveSandboxFrameUrl(),
+        "stratomicon-plugin://localhost/sandbox"
+    );
+
+    const httpTransport = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl() {
+            return new Response("{}", { status: 200 });
+        },
+    });
+    assert.equal(
+        httpTransport.resolveSandboxFrameUrl,
+        undefined,
+        "HTTP transport must omit resolveSandboxFrameUrl so browser mode uses blob fallback"
     );
 });
 

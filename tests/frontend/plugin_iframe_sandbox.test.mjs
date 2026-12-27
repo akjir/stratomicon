@@ -3,7 +3,10 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { mountApp } from "../../frontend/app.js";
@@ -37,6 +40,7 @@ import {
     buildSandboxFrameDocument,
     computeSha256Base64,
 } from "../../frontend/plugin-host/sandbox_bootstrap.js";
+import { SANDBOX_BASE_STYLES } from "../../frontend/plugin-host/sandbox_crypto.js";
 import { createSandboxDomAndTheme } from "../../frontend/plugin-host/sandbox_ui_dom.js";
 import { createSandboxWindowController } from "../../frontend/plugin-host/sandbox_window_shell.js";
 import { createShellSessionStateController } from "../../frontend/shell/session_state.js";
@@ -7380,4 +7384,493 @@ test("sandboxed external plugin tracks only Shell drawer toggles per window type
     assert.equal(syncPayloads.at(-1)?.shellToggle, false, "programmatic setDrawerOpen must emit shellToggle=false");
     directRoot.querySelector(".tile-sandbox-scrim").dispatchEvent({ type: "click" });
     assert.equal(syncPayloads.at(-1)?.shellToggle, true, "overlay scrim click must emit shellToggle=true");
+});
+
+test("sandbox two-stage custom-protocol handshake verifies loader-ready, rejects spoofing and duplicates, and skips frame blob creation", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    /** @type {Set<Function>} */
+    const hostMessageListeners = new Set();
+    let capturedNonce = null;
+    let capturedIframe = null;
+    let capturedFrameDocument = null;
+    const postedToFrame = [];
+
+    const originalCreateObjectURL = URL.createObjectURL;
+    let createObjectUrlCalls = 0;
+    URL.createObjectURL = (...args) => {
+        createObjectUrlCalls += 1;
+        return originalCreateObjectURL.apply(URL, args);
+    };
+    t.after(() => {
+        URL.createObjectURL = originalCreateObjectURL;
+    });
+
+    const globalObject = {
+        MessageChannel,
+        addEventListener(type, fn) {
+            if (type === "message") {
+                hostMessageListeners.add(fn);
+            }
+        },
+        removeEventListener(type, fn) {
+            if (type === "message") {
+                hostMessageListeners.delete(fn);
+            }
+        },
+    };
+    const fakeFrameWindow = {
+        postMessage(data, targetOrigin, transfer) {
+            postedToFrame.push({ data, targetOrigin, transfer });
+        },
+    };
+
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl: (pluginId, assetPath) =>
+            `stratomicon-plugin://localhost/plugins/${pluginId}/${assetPath}`,
+        resolveSandboxFrameUrl: () => "stratomicon-plugin://localhost/sandbox",
+    };
+
+    // ScopedPluginTransport must never leak resolveSandboxFrameUrl to plugin code.
+    const scoped = createScopedPluginTransport(transport, {
+        id: "ext-two-stage",
+        origin: "external",
+        permissions: [],
+    });
+    assert.equal(
+        /** @type {Record<string, unknown>} */ (scoped).resolveSandboxFrameUrl,
+        undefined,
+        "ScopedPluginTransport must not expose resolveSandboxFrameUrl"
+    );
+
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "export function activate() {}",
+        globalObject,
+        handshakeTimeoutMs: 500,
+        onIframeMounted({ frameDocument, iframe, nonce }) {
+            capturedFrameDocument = frameDocument;
+            capturedIframe = iframe;
+            capturedNonce = nonce;
+            iframe.contentWindow = fakeFrameWindow;
+        },
+        plugin: { id: "ext-two-stage", name: "Two Stage", origin: "external", permissions: [] },
+        surface: "window",
+        transport,
+    });
+    t.after(() => {
+        for (const msg of postedToFrame) {
+            for (const port of msg.transfer ?? []) {
+                try {
+                    port.close?.();
+                } catch {
+                    // Ignore already-closed ports.
+                }
+            }
+        }
+        handle.dispose({ immediate: true });
+    });
+
+    await flushMicrotasks();
+    assert.ok(capturedNonce && capturedIframe && capturedFrameDocument);
+    assert.equal(
+        capturedIframe.src,
+        `stratomicon-plugin://localhost/sandbox#nonce=${capturedNonce}`,
+        "iframe.src must target custom-protocol /sandbox route with CSPRNG nonce hash"
+    );
+    assert.equal(
+        createObjectUrlCalls,
+        0,
+        "custom-protocol /sandbox load must not allocate a host blob URL for frame HTML"
+    );
+    assert.equal(capturedIframe.getAttribute("sandbox"), "allow-scripts");
+    assert.equal(capturedIframe.getAttribute("referrerpolicy"), "no-referrer");
+
+    const dispatch = (event) => {
+        for (const fn of [...hostMessageListeners]) {
+            fn(event);
+        }
+    };
+
+    // Reject spoofed sandbox:loader-ready messages (wrong origin, source, nonce, protocol).
+    dispatch({
+        data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" },
+        origin: "stratomicon-plugin://localhost",
+        source: fakeFrameWindow,
+    });
+    dispatch({
+        data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" },
+        origin: "tauri://localhost",
+        source: fakeFrameWindow,
+    });
+    dispatch({
+        data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" },
+        origin: "null",
+        source: { postMessage() {} },
+    });
+    dispatch({
+        data: { nonce: "0".repeat(32), protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" },
+        origin: "null",
+        source: fakeFrameWindow,
+    });
+    dispatch({
+        data: { nonce: capturedNonce, protocol: "plugin-bridge/2", type: "sandbox:loader-ready" },
+        origin: "null",
+        source: fakeFrameWindow,
+    });
+    assert.equal(postedToFrame.length, 0, "spoofed sandbox:loader-ready must never trigger host:bootstrap");
+
+    // First authentic sandbox:loader-ready triggers host:bootstrap with baseStyles and bootstrapSource.
+    dispatch({
+        data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" },
+        origin: "null",
+        source: fakeFrameWindow,
+    });
+    assert.equal(postedToFrame.length, 1);
+    assert.equal(postedToFrame[0].targetOrigin, "*");
+    assert.equal(postedToFrame[0].transfer, undefined);
+    assert.equal(postedToFrame[0].data.protocol, PLUGIN_BRIDGE_PROTOCOL);
+    assert.equal(postedToFrame[0].data.type, "host:bootstrap");
+    assert.equal(postedToFrame[0].data.nonce, capturedNonce);
+    assert.equal(postedToFrame[0].data.baseStyles, SANDBOX_BASE_STYLES);
+    assert.equal(postedToFrame[0].data.bootstrapSource, capturedFrameDocument.scriptSource);
+
+    // Duplicate authentic sandbox:loader-ready must be ignored (single-use enforcement).
+    dispatch({
+        data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" },
+        origin: "null",
+        source: fakeFrameWindow,
+    });
+    assert.equal(postedToFrame.length, 1, "duplicate sandbox:loader-ready must not resend host:bootstrap");
+
+    // Spoofed sandbox:ready with non-null origin or wrong source/nonce must be ignored.
+    dispatch({
+        data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:ready" },
+        origin: "stratomicon-plugin://localhost",
+        source: fakeFrameWindow,
+    });
+    dispatch({
+        data: { nonce: "f".repeat(32), protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:ready" },
+        origin: "null",
+        source: fakeFrameWindow,
+    });
+    assert.equal(postedToFrame.length, 1, "spoofed sandbox:ready must never trigger host:init");
+
+    // Authentic sandbox:ready completes the handshake and transfers MessageChannel.port2.
+    dispatch({
+        data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:ready" },
+        origin: "null",
+        source: fakeFrameWindow,
+    });
+    assert.equal(await handle.ready, true);
+    assert.equal(postedToFrame.length, 2);
+    assert.equal(postedToFrame[1].data.type, "host:init");
+    assert.equal(postedToFrame[1].transfer.length, 1);
+    assert.equal(hostMessageListeners.size, 0, "global handshake listener must detach on completion");
+});
+
+test("sandbox falls back to blob document and never sends host:bootstrap when resolveSandboxFrameUrl is absent, null, or invalid", async (t) => {
+    const cases = [
+        { label: "absent", transport: { kind: "http" } },
+        {
+            label: "returns null",
+            transport: { kind: "http", resolveSandboxFrameUrl: () => null },
+        },
+        {
+            label: "unsafe javascript scheme",
+            transport: { kind: "tauri", resolveSandboxFrameUrl: () => "javascript:alert(1)" },
+        },
+        {
+            label: "host tauri scheme rejected",
+            transport: { kind: "tauri", resolveSandboxFrameUrl: () => "tauri://localhost/sandbox" },
+        },
+        {
+            label: "embedded credentials rejected",
+            transport: {
+                kind: "tauri",
+                resolveSandboxFrameUrl: () => "https://user:pass@stratomicon-plugin.localhost/sandbox",
+            },
+        },
+        {
+            label: "fragment injection rejected",
+            transport: {
+                kind: "tauri",
+                resolveSandboxFrameUrl: () => "stratomicon-plugin://localhost/sandbox#evil",
+            },
+        },
+        {
+            label: "remote https origin rejected",
+            transport: {
+                kind: "tauri",
+                resolveSandboxFrameUrl: () => "https://evil.example/sandbox",
+            },
+        },
+        {
+            label: "non-sandbox path on plugin origin rejected",
+            transport: {
+                kind: "tauri",
+                resolveSandboxFrameUrl: () => "stratomicon-plugin://localhost/plugins/a/ui/a.js",
+            },
+        },
+    ];
+
+    for (const testCase of cases) {
+        const doc = createMockDocument();
+        const container = doc.createElement("div");
+        doc.body.appendChild(container);
+        /** @type {Set<Function>} */
+        const hostMessageListeners = new Set();
+        let capturedNonce = null;
+        let capturedIframe = null;
+        const postedToFrame = [];
+
+        const globalObject = {
+            MessageChannel,
+            addEventListener(type, fn) {
+                if (type === "message") {
+                    hostMessageListeners.add(fn);
+                }
+            },
+            removeEventListener(type, fn) {
+                if (type === "message") {
+                    hostMessageListeners.delete(fn);
+                }
+            },
+        };
+        const fakeFrameWindow = {
+            postMessage(data, targetOrigin, transfer) {
+                postedToFrame.push({ data, targetOrigin, transfer });
+            },
+        };
+
+        const handle = mountSandboxedPluginIframe(container, {
+            documentObject: doc,
+            entrySource: "export function activate() {}",
+            globalObject,
+            handshakeTimeoutMs: 500,
+            onIframeMounted({ iframe, nonce }) {
+                capturedIframe = iframe;
+                capturedNonce = nonce;
+                iframe.contentWindow = fakeFrameWindow;
+            },
+            plugin: { id: "ext-blob-fallback", name: "Fallback", origin: "external", permissions: [] },
+            surface: "window",
+            transport: testCase.transport,
+        });
+        t.after(() => {
+            for (const msg of postedToFrame) {
+                for (const port of msg.transfer ?? []) {
+                    try {
+                        port.close?.();
+                    } catch {
+                        // Ignore already-closed ports.
+                    }
+                }
+            }
+            handle.dispose({ immediate: true });
+        });
+
+        await flushMicrotasks();
+        assert.ok(capturedNonce && capturedIframe, `case=${testCase.label}`);
+        assert.ok(
+            capturedIframe.src.startsWith("blob:") &&
+                capturedIframe.src.endsWith(`#nonce=${capturedNonce}`),
+            `case=${testCase.label}: expected blob fallback src, got ${capturedIframe.src}`
+        );
+
+        const dispatch = (event) => {
+            for (const fn of [...hostMessageListeners]) {
+                fn(event);
+            }
+        };
+
+        // Direct blob path must never send host:bootstrap even if sandbox:loader-ready arrives.
+        dispatch({
+            data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" },
+            origin: "null",
+            source: fakeFrameWindow,
+        });
+        assert.equal(
+            postedToFrame.length,
+            0,
+            `case=${testCase.label}: blob path must never send host:bootstrap`
+        );
+
+        // Authentic sandbox:ready still completes cleanly.
+        dispatch({
+            data: { nonce: capturedNonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:ready" },
+            origin: "null",
+            source: fakeFrameWindow,
+        });
+        assert.equal(await handle.ready, true, `case=${testCase.label}: blob fallback must complete`);
+        assert.equal(postedToFrame.length, 1);
+        assert.equal(postedToFrame[0].data.type, "host:init");
+    }
+});
+
+test("Rust /sandbox static loader script executes single-use host:bootstrap and preserves #nonce for bootstrap runtime", () => {
+    const testDirectory = path.dirname(fileURLToPath(import.meta.url));
+    const protocolRsPath = path.resolve(
+        testDirectory,
+        "..",
+        "..",
+        "crates",
+        "stratomicon-app",
+        "src",
+        "protocol.rs"
+    );
+    const protocolSource = fs.readFileSync(protocolRsPath, "utf8");
+    const match = protocolSource.match(/const SANDBOX_HOST_SCRIPT:\s*&str\s*=\s*r(#+)"([\s\S]*?)"\1;/);
+    assert.ok(match, "protocol.rs must define SANDBOX_HOST_SCRIPT raw string constant");
+    const loaderScript = match[2];
+
+    const nonce = "0123456789abcdef0123456789abcdef";
+    /** @type {Set<Function>} */
+    const frameMessageListeners = new Set();
+    const sentToParent = [];
+    const createdBlobs = [];
+    const revokedUrls = [];
+    const appendedHead = [];
+    const appendedBody = [];
+    const parentWindow = {
+        postMessage(data, targetOrigin) {
+            sentToParent.push({ data, targetOrigin });
+        },
+    };
+    const fakeDocument = {
+        body: {
+            appendChild(node) {
+                appendedBody.push(node);
+                return node;
+            },
+        },
+        createElement(tagName) {
+            return {
+                onerror: null,
+                onload: null,
+                src: "",
+                tagName: tagName.toLowerCase(),
+                textContent: "",
+            };
+        },
+        head: {
+            appendChild(node) {
+                appendedHead.push(node);
+                return node;
+            },
+        },
+    };
+    const fakeWindow = {
+        addEventListener(type, fn) {
+            if (type === "message") {
+                frameMessageListeners.add(fn);
+            }
+        },
+        location: { hash: `#nonce=${nonce}` },
+        parent: parentWindow,
+        removeEventListener(type, fn) {
+            if (type === "message") {
+                frameMessageListeners.delete(fn);
+            }
+        },
+    };
+    const fakeUrl = {
+        createObjectURL(blob) {
+            const url = `blob:null/loader-${createdBlobs.length + 1}`;
+            createdBlobs.push({ blob, url });
+            return url;
+        },
+        revokeObjectURL(url) {
+            revokedUrls.push(url);
+        },
+    };
+
+    vm.runInNewContext(loaderScript, {
+        Blob,
+        URL: fakeUrl,
+        document: fakeDocument,
+        window: fakeWindow,
+    });
+
+    assert.equal(sentToParent.length, 1);
+    assert.equal(sentToParent[0].targetOrigin, "*");
+    assert.deepEqual(
+        {
+            nonce: sentToParent[0].data.nonce,
+            protocol: sentToParent[0].data.protocol,
+            type: sentToParent[0].data.type,
+        },
+        { nonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "sandbox:loader-ready" }
+    );
+    assert.equal(frameMessageListeners.size, 1);
+    assert.equal(
+        fakeWindow.location.hash,
+        `#nonce=${nonce}`,
+        "loader must leave #nonce intact for runSandboxBootstrap"
+    );
+
+    const dispatchToLoader = (event) => {
+        for (const fn of [...frameMessageListeners]) {
+            fn(event);
+        }
+    };
+
+    // Reject spoofed host:bootstrap events before authentic delivery.
+    dispatchToLoader({
+        data: { bootstrapSource: "1", nonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "host:bootstrap" },
+        source: {},
+    });
+    dispatchToLoader({
+        data: { bootstrapSource: "1", nonce: "f".repeat(32), protocol: PLUGIN_BRIDGE_PROTOCOL, type: "host:bootstrap" },
+        source: parentWindow,
+    });
+    dispatchToLoader({
+        data: { bootstrapSource: "1", nonce, protocol: "other/1", type: "host:bootstrap" },
+        source: parentWindow,
+    });
+    dispatchToLoader({
+        data: { bootstrapSource: 42, nonce, protocol: PLUGIN_BRIDGE_PROTOCOL, type: "host:bootstrap" },
+        source: parentWindow,
+    });
+    assert.equal(appendedBody.length, 0);
+    assert.equal(appendedHead.length, 0);
+    assert.equal(frameMessageListeners.size, 1);
+
+    // Authentic host:bootstrap injects base style and blob script once, detaches listener, and revokes blob on load.
+    dispatchToLoader({
+        data: {
+            baseStyles: "body { color: red; }",
+            bootstrapSource: "console.log('bootstrap');",
+            nonce,
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "host:bootstrap",
+        },
+        source: parentWindow,
+    });
+    assert.equal(frameMessageListeners.size, 0, "loader must remove message listener on first valid host:bootstrap");
+    assert.equal(appendedHead.length, 1);
+    assert.equal(appendedHead[0].tagName, "style");
+    assert.equal(appendedHead[0].textContent, "body { color: red; }");
+    assert.equal(appendedBody.length, 1);
+    assert.equal(appendedBody[0].tagName, "script");
+    assert.equal(appendedBody[0].src, "blob:null/loader-1");
+    assert.equal(revokedUrls.length, 0);
+    appendedBody[0].onload();
+    assert.deepEqual(revokedUrls, ["blob:null/loader-1"]);
+
+    // Second host:bootstrap must be ignored cleanly.
+    dispatchToLoader({
+        data: {
+            baseStyles: "body { color: blue; }",
+            bootstrapSource: "second();",
+            nonce,
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "host:bootstrap",
+        },
+        source: parentWindow,
+    });
+    assert.equal(appendedBody.length, 1);
+    assert.equal(appendedHead.length, 1);
 });

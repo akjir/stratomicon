@@ -9,9 +9,14 @@
 import { UI_TOKENS, getActiveTheme } from "../stratomicon-ui/theme_helpers.js";
 import { fetchPluginAssetText, fetchUiKitStylesText } from "../transport/plugin_assets.js";
 import { appendPackageVersionQuery } from "./helpers.js";
-import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
+import { PLUGIN_BRIDGE_PROTOCOL, SANDBOX_BASE_STYLES } from "./sandbox_crypto.js";
 import { loadPluginModuleGraph, normalizeContainedModulePath } from "./sandbox_modules.js";
 
+const ALLOWED_SANDBOX_FRAME_URLS = new Set([
+    "http://stratomicon-plugin.localhost/sandbox",
+    "https://stratomicon-plugin.localhost/sandbox",
+    "stratomicon-plugin://localhost/sandbox",
+]);
 const ALL_SANDBOX_THEME_VARS = Object.freeze(Object.values(UI_TOKENS));
 const HOST_BOUND_FETCH_CACHE = new WeakMap();
 const MAX_CACHED_PLUGIN_ASSETS = 256;
@@ -157,8 +162,9 @@ export function getPluginModuleRewriteCache(plugin, fetchAsset) {
 
 /**
  * Fetches plugin script/CSS and UI-kit assets, generates a CSPRNG handshake nonce, navigates the
- * sandbox iframe to its blob document, and transfers a `MessageChannel` port on authenticated
- * `sandbox:ready`.
+ * sandbox iframe to either the Tauri custom-protocol `/sandbox` static loader (two-stage
+ * `sandbox:loader-ready` -> `host:bootstrap` -> `sandbox:ready` handshake) or a fallback `blob:`
+ * HTML document, and transfers a `MessageChannel` port on authenticated `sandbox:ready`.
  * @param {Record<string, any>} context Bound mount state, DOM nodes, and host callbacks.
  * @returns {Promise<boolean>}
  */
@@ -421,7 +427,9 @@ export async function initializeSandboxSession(context) {
         };
     };
 
+    const sandboxFrameUrl = resolveValidSandboxFrameUrl(options.transport);
     const handshakePromise = new Promise((resolve) => {
+        let bootstrapSent = false;
         let completed = false;
         /** @type {(() => void) | null} */
         let handshakeCleanup = null;
@@ -454,9 +462,33 @@ export async function initializeSandboxSession(context) {
                 event?.source !== frameWindow ||
                 event?.origin !== "null" ||
                 event?.data?.protocol !== PLUGIN_BRIDGE_PROTOCOL ||
-                event?.data?.type !== "sandbox:ready" ||
                 event?.data?.nonce !== nonce
             ) {
+                return;
+            }
+            if (event?.data?.type === "sandbox:loader-ready") {
+                if (sandboxFrameUrl === null || bootstrapSent) {
+                    return;
+                }
+                bootstrapSent = true;
+                try {
+                    frameWindow.postMessage(
+                        {
+                            baseStyles: SANDBOX_BASE_STYLES,
+                            bootstrapSource: frameDocument.scriptSource,
+                            nonce,
+                            protocol: PLUGIN_BRIDGE_PROTOCOL,
+                            type: "host:bootstrap",
+                        },
+                        "*"
+                    );
+                } catch {
+                    renderLocalPluginError("Failed to initialize external plugin sandbox loader.");
+                    finish(false);
+                }
+                return;
+            }
+            if (event?.data?.type !== "sandbox:ready") {
                 return;
             }
             const channel = new ChannelCtor();
@@ -502,7 +534,9 @@ export async function initializeSandboxSession(context) {
         setHandshakeTimer(timerId);
     });
 
-    if (typeof URL?.createObjectURL === "function" && typeof Blob === "function") {
+    if (sandboxFrameUrl !== null) {
+        iframe.src = `${sandboxFrameUrl}#nonce=${nonce}`;
+    } else if (typeof URL?.createObjectURL === "function" && typeof Blob === "function") {
         const blobUrl = URL.createObjectURL(
             new Blob([frameDocument.html], { type: "text/html;charset=utf-8" })
         );
@@ -737,6 +771,35 @@ function resolveHostFetchImpl(globalObject) {
     const boundFetch = rawFetch.bind(globalObject);
     HOST_BOUND_FETCH_CACHE.set(globalObject, { boundFetch, rawFetch });
     return boundFetch;
+}
+
+function resolveValidSandboxFrameUrl(transport) {
+    if (typeof transport?.resolveSandboxFrameUrl !== "function") {
+        return null;
+    }
+    const rawUrl = transport.resolveSandboxFrameUrl();
+    if (typeof rawUrl !== "string") {
+        return null;
+    }
+    const trimmed = rawUrl.trim();
+    if (trimmed.length === 0 || trimmed.includes("#")) {
+        return null;
+    }
+    try {
+        const parsedUrl = new URL(trimmed);
+        if (
+            parsedUrl.username.length > 0 ||
+            parsedUrl.password.length > 0 ||
+            parsedUrl.search.length > 0 ||
+            parsedUrl.hash.length > 0 ||
+            !ALLOWED_SANDBOX_FRAME_URLS.has(parsedUrl.href)
+        ) {
+            return null;
+        }
+        return parsedUrl.href;
+    } catch {
+        return null;
+    }
 }
 
 function serializePluginDescriptorSnapshot(plugin) {

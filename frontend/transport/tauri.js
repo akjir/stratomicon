@@ -131,6 +131,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 "tauri"
             );
         },
+        resolveSandboxFrameUrl() {
+            return `${protocolOrigin}/sandbox`;
+        },
         resolveVaultFileUrl(relativePath) {
             return resolveVaultFileUrl(`${protocolOrigin}/vault`, relativePath);
         },

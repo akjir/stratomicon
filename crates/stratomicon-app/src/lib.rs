@@ -34,7 +34,8 @@ use tauri::Manager;
 use crate::ipc::AppState;
 use crate::protocol::{
     build_plugin_protocol_http_response_from_headers,
-    build_plugin_protocol_preflight_response_from_headers, PLUGIN_PROTOCOL_SCHEME,
+    build_plugin_protocol_preflight_response_from_headers,
+    try_build_sandbox_host_protocol_response, PLUGIN_PROTOCOL_SCHEME,
 };
 #[cfg(not(target_os = "android"))]
 use crate::window_state::{DebouncedFlushAction, LiveWindowSample};
@@ -92,6 +93,12 @@ pub fn try_run() -> Result<(), tauri::Error> {
             PLUGIN_PROTOCOL_SCHEME,
             |context, request, responder| {
                 let method = request.method().clone();
+                if let Some(sandbox_response) =
+                    try_build_sandbox_host_protocol_response(&method, request.uri().path())
+                {
+                    responder.respond(sandbox_response);
+                    return;
+                }
                 if method == HttpMethod::OPTIONS {
                     responder.respond(build_plugin_protocol_preflight_response_from_headers(
                         request.uri().path(),

@@ -5,13 +5,15 @@
 //!
 //! Supported routes:
 //! - `/plugins/<plugin_id>/<asset_path>` -> read-only plugin UI JS/CSS assets contained in plugin root
+//! - `/sandbox` -> immutable static HTML loader for isolated external UI plugin iframes
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_valid_http_field_value, is_valid_plugin_id,
-    is_valid_strong_etag, percent_decode_utf8, trim_http_ows, PercentDecodeError,
+    encode_base64, has_unsafe_relative_path_pattern, is_valid_http_field_value, is_valid_plugin_id,
+    is_valid_strong_etag, percent_decode_utf8, sha256_bytes, trim_http_ows, PercentDecodeError,
 };
 use stratomicon_protocol::ConditionalBinaryResponse;
 use tauri::http::header::{IF_NONE_MATCH, IF_RANGE, ORIGIN, RANGE};
@@ -48,7 +50,51 @@ const MAX_IF_RANGE_HEADER_BYTES: usize = 1024;
 /// Maximum UTF-8 byte length accepted for a single HTTP `Range` header value.
 const MAX_RANGE_HEADER_BYTES: usize = 1024;
 
-/// Decoded protocol route targeting either a plugin asset or a vault file.
+/// Allowed HTTP methods exposed in `Allow` headers on `/sandbox` `405` responses.
+const SANDBOX_HOST_ALLOW_METHODS: &str = "GET, HEAD";
+
+/// Lazily initialized immutable `/sandbox` HTML body, `Content-Length`, and hash-pinned CSP header.
+static SANDBOX_HOST_PAYLOAD: OnceLock<SandboxHostPayload> = OnceLock::new();
+
+/// Static inline bootstrap loader script served inside `/sandbox`, pinned by its exact SHA-256 CSP
+/// digest. Intentionally preserves `#nonce=` in `window.location.hash` for `runSandboxBootstrap`.
+const SANDBOX_HOST_SCRIPT: &str = r##"(() => {
+"use strict";
+const PROTOCOL = "plugin-bridge/1";
+const rawHash = String(window.location.hash || "");
+if (!rawHash.startsWith("#nonce=")) return;
+const nonce = rawHash.slice(7);
+if (!/^[0-9a-f]{32,64}$/.test(nonce) || !window.parent || window.parent === window) return;
+const onMessage = (event) => {
+    if (
+        event.source !== window.parent ||
+        !event.data ||
+        event.data.protocol !== PROTOCOL ||
+        event.data.type !== "host:bootstrap" ||
+        event.data.nonce !== nonce ||
+        typeof event.data.bootstrapSource !== "string"
+    ) return;
+    window.removeEventListener("message", onMessage);
+    if (typeof event.data.baseStyles === "string" && event.data.baseStyles.length > 0) {
+        const styleElement = document.createElement("style");
+        styleElement.textContent = event.data.baseStyles;
+        document.head.appendChild(styleElement);
+    }
+    const blobUrl = URL.createObjectURL(
+        new Blob([event.data.bootstrapSource], { type: "text/javascript;charset=utf-8" })
+    );
+    const scriptElement = document.createElement("script");
+    const cleanup = () => { try { URL.revokeObjectURL(blobUrl); } catch {} };
+    scriptElement.onload = cleanup;
+    scriptElement.onerror = cleanup;
+    scriptElement.src = blobUrl;
+    document.body.appendChild(scriptElement);
+};
+window.addEventListener("message", onMessage);
+window.parent.postMessage({ nonce, protocol: PROTOCOL, type: "sandbox:loader-ready" }, "*");
+})();"##;
+
+/// Decoded protocol route targeting a plugin asset, the static sandbox loader, or a vault file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PluginProtocolRoute {
     /// Read-only asset inside a registered plugin directory.
@@ -58,6 +104,8 @@ pub enum PluginProtocolRoute {
         /// Registered plugin identifier.
         plugin_id: String,
     },
+    /// Immutable static HTML loader document for isolated external UI plugin iframes.
+    SandboxHost,
     /// Read-only file inside the currently open vault.
     VaultFile {
         /// Normalized relative path inside the active vault.
@@ -77,6 +125,13 @@ enum IfRangeHeader<'a> {
     StrongTag(&'a str),
 }
 
+/// Precomputed immutable response data for the `/sandbox` static loader document.
+struct SandboxHostPayload {
+    content_length: String,
+    csp: String,
+    html: Vec<u8>,
+}
+
 /// Parses and validates a custom-protocol request URI path, rejecting traversal and control bytes.
 ///
 /// # Errors
@@ -87,6 +142,9 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
         .split(['?', '#'])
         .next()
         .unwrap_or(raw_uri_path);
+    if path_without_query == "/sandbox" {
+        return Ok(PluginProtocolRoute::SandboxHost);
+    }
     let trimmed = path_without_query.trim_start_matches('/');
     let Some((prefix, remainder)) = trimmed.split_once('/') else {
         return Err("Missing protocol route prefix.");
@@ -133,6 +191,9 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     headers: &HeaderMap,
 ) -> HttpResponse<Vec<u8>> {
     let parsed_route = parse_protocol_route(uri_path);
+    if matches!(parsed_route, Ok(PluginProtocolRoute::SandboxHost)) {
+        return build_sandbox_host_route_response(method);
+    }
     let raw_origin = extract_single_origin_header(headers);
     let allowed_origin = resolve_allowed_origin_for_route(&parsed_route, raw_origin);
 
@@ -141,7 +202,7 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     }
 
     if *method != HttpMethod::GET && *method != HttpMethod::HEAD {
-        return build_method_not_allowed_response(allowed_origin);
+        return build_method_not_allowed_response(allowed_origin, CORS_ALLOW_METHODS);
     }
 
     let is_head = *method == HttpMethod::HEAD;
@@ -194,6 +255,7 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
             };
             result.map_err(IpcError::from)
         }
+        PluginProtocolRoute::SandboxHost => return build_sandbox_host_route_response(method),
         PluginProtocolRoute::VaultFile { relative_path } => {
             // Vault files emit only weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110
             // Sections 8.8.3.2 and 13.1.5, strong `If-Range` comparison is always false so `Range`
@@ -242,6 +304,9 @@ pub(crate) fn build_plugin_protocol_preflight_response(
     raw_origin: Option<&str>,
 ) -> HttpResponse<Vec<u8>> {
     let parsed_route = parse_protocol_route(uri_path);
+    if matches!(parsed_route, Ok(PluginProtocolRoute::SandboxHost)) {
+        return build_method_not_allowed_response(None, SANDBOX_HOST_ALLOW_METHODS);
+    }
     let allowed_origin = resolve_allowed_origin_for_route(&parsed_route, raw_origin);
     build_preflight_response_for_origin(allowed_origin)
 }
@@ -254,6 +319,23 @@ pub(crate) fn build_plugin_protocol_preflight_response_from_headers(
     headers: &HeaderMap,
 ) -> HttpResponse<Vec<u8>> {
     build_plugin_protocol_preflight_response(uri_path, extract_single_origin_header(headers))
+}
+
+/// Fast-path handler for exact `/sandbox` requests, avoiding `AppState`/`HeaderMap` cloning and
+/// `spawn_blocking` dispatch for the immutable static sandbox loader.
+#[must_use]
+pub(crate) fn try_build_sandbox_host_protocol_response(
+    method: &HttpMethod,
+    uri_path: &str,
+) -> Option<HttpResponse<Vec<u8>>> {
+    if matches!(
+        parse_protocol_route(uri_path),
+        Ok(PluginProtocolRoute::SandboxHost)
+    ) {
+        Some(build_sandbox_host_route_response(method))
+    } else {
+        None
+    }
 }
 
 /// Returns the validated Tauri `WebView` or plugin-protocol self-origin permitted to receive CORS
@@ -461,10 +543,11 @@ fn build_error_http_response(
 /// Builds a `405 Method Not Allowed` response for unsupported HTTP methods on `stratomicon-plugin://`.
 fn build_method_not_allowed_response(
     allowed_origin: Option<&'static str>,
+    allow_methods: &'static str,
 ) -> HttpResponse<Vec<u8>> {
     let mut builder = HttpResponse::builder()
         .status(405)
-        .header("Allow", CORS_ALLOW_METHODS)
+        .header("Allow", allow_methods)
         .header("Content-Type", "text/plain; charset=utf-8")
         .header("X-Content-Type-Options", "nosniff")
         .header("Vary", "Origin");
@@ -491,6 +574,33 @@ fn build_preflight_response_for_origin(
     }
     builder
         .body(Vec::new())
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+}
+
+/// Builds the immutable `/sandbox` loader response for `GET` and `HEAD`, rejecting all other
+/// methods with `405 Method Not Allowed` and never emitting `Access-Control-Allow-Origin`.
+fn build_sandbox_host_route_response(method: &HttpMethod) -> HttpResponse<Vec<u8>> {
+    let is_head = if *method == HttpMethod::GET {
+        false
+    } else if *method == HttpMethod::HEAD {
+        true
+    } else {
+        return build_method_not_allowed_response(None, SANDBOX_HOST_ALLOW_METHODS);
+    };
+    let payload = sandbox_host_payload();
+    HttpResponse::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Content-Length", payload.content_length.as_str())
+        .header("Content-Security-Policy", payload.csp.as_str())
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .body(if is_head {
+            Vec::new()
+        } else {
+            payload.html.clone()
+        })
         .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
@@ -627,10 +737,31 @@ fn resolve_allowed_origin_for_route(
 ) -> Option<&'static str> {
     match parsed_route {
         Ok(PluginProtocolRoute::PluginAsset { .. }) => allowed_plugin_protocol_origin(raw_origin),
+        Ok(PluginProtocolRoute::SandboxHost) => None,
         Ok(PluginProtocolRoute::VaultFile { .. }) | Err(_) => {
             allowed_vault_protocol_origin(raw_origin)
         }
     }
+}
+
+/// Returns the lazily initialized immutable HTML document and SHA-256 CSP header for `/sandbox`.
+fn sandbox_host_payload() -> &'static SandboxHostPayload {
+    SANDBOX_HOST_PAYLOAD.get_or_init(|| {
+        let digest = encode_base64(&sha256_bytes(SANDBOX_HOST_SCRIPT.as_bytes()));
+        let csp = format!(
+            "default-src 'none'; script-src 'sha256-{digest}' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data:; media-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'"
+        );
+        let html = format!(
+            "<!doctype html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"utf-8\">\n<title>Stratomicon Plugin Sandbox</title>\n</head>\n<body><div id=\"plugin-root\"></div><script>{SANDBOX_HOST_SCRIPT}</script></body>\n</html>\n"
+        )
+        .into_bytes();
+        let content_length = html.len().to_string();
+        SandboxHostPayload {
+            content_length,
+            csp,
+            html,
+        }
+    })
 }
 
 /// Maps a sanitized [`IpcError`] code to an appropriate HTTP status code.

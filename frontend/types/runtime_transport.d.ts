@@ -546,6 +546,7 @@ interface StratomiconTransport {
         request: RestoreDocumentVersionRequest
     ) => Promise<RestoreDocumentVersionResult>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
+    resolveSandboxFrameUrl?: () => string | null;
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;
     revealVaultInExplorer: (vaultId: string) => Promise<null>;

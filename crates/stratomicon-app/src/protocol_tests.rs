@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{CoreError, RuntimeMode};
+use stratomicon_library::{encode_base64, sha256_bytes};
 use stratomicon_plugin::PluginError;
 use tauri::http::header::HeaderValue;
 
@@ -892,6 +893,14 @@ fn tauri_csp_allows_all_three_plugin_protocol_origins_across_asset_directives() 
                 segment.contains(origin),
                 "CSP `{directive}` must allow `{origin}`, got `{segment}`"
             );
+        }
+        if directive == "script-src" {
+            for forbidden in ["blob:", "'unsafe-inline'", "'unsafe-eval'", "'sha256-"] {
+                assert!(
+                    !segment.contains(forbidden),
+                    "host CSP `script-src` must stay locked down without `{forbidden}`, got `{segment}`"
+                );
+            }
         }
     }
 }
@@ -1782,4 +1791,250 @@ fn protocol_combines_multiple_if_none_match_and_ignores_duplicate_range_or_origi
     );
 
     let _ = std::fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn protocol_sandbox_route_serves_static_loader_with_exact_csp_sha256_and_strict_isolation() {
+    assert_eq!(
+        parse_protocol_route("/sandbox"),
+        Ok(PluginProtocolRoute::SandboxHost)
+    );
+    assert_eq!(
+        parse_protocol_route("/sandbox?v=1"),
+        Ok(PluginProtocolRoute::SandboxHost)
+    );
+    assert_eq!(
+        parse_protocol_route("/sandbox#nonce=0123456789abcdef0123456789abcdef"),
+        Ok(PluginProtocolRoute::SandboxHost)
+    );
+    for invalid_sandbox_uri in [
+        "/sandbox/",
+        "/sandbox/extra",
+        "/sandbox/..",
+        "//sandbox",
+        "/%73andbox",
+    ] {
+        assert!(
+            parse_protocol_route(invalid_sandbox_uri).is_err(),
+            "expected route rejection for `{invalid_sandbox_uri}`"
+        );
+    }
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let get_response = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/sandbox",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(get_response.status().as_u16(), 200);
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Cache-Control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        get_response
+            .headers()
+            .get("X-Content-Type-Options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Referrer-Policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert!(
+        get_response
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .is_none(),
+        "/sandbox GET must never emit Access-Control-Allow-Origin"
+    );
+
+    let html_body = std::str::from_utf8(get_response.body()).expect("sandbox loader must be UTF-8");
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some(html_body.len().to_string().as_str())
+    );
+    assert!(
+        html_body.contains("<div id=\"plugin-root\"></div>"),
+        "sandbox loader must include #plugin-root container"
+    );
+    assert!(
+        html_body.contains("sandbox:loader-ready") && html_body.contains("host:bootstrap"),
+        "sandbox loader must implement two-stage loader handshake"
+    );
+
+    let script_start = html_body
+        .find("<script>")
+        .expect("sandbox loader must contain inline <script>");
+    let script_body_start = script_start + "<script>".len();
+    let script_end = html_body[script_body_start..]
+        .find("</script>")
+        .map(|offset| script_body_start + offset)
+        .expect("sandbox loader must close </script>");
+    assert_eq!(
+        html_body.matches("<script>").count(),
+        1,
+        "sandbox loader must contain exactly one inline script element"
+    );
+    let inline_script = &html_body[script_body_start..script_end];
+    let expected_sha256 = encode_base64(&sha256_bytes(inline_script.as_bytes()));
+    let expected_csp = format!(
+        "default-src 'none'; script-src 'sha256-{expected_sha256}' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data:; media-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'"
+    );
+    assert_eq!(
+        get_response
+            .headers()
+            .get("Content-Security-Policy")
+            .and_then(|value| value.to_str().ok()),
+        Some(expected_csp.as_str()),
+        "sandbox loader CSP must match exact inline script SHA-256 digest"
+    );
+
+    // HEAD /sandbox returns 200 with empty body and identical security headers.
+    let head_response = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/sandbox",
+        Some("stratomicon-plugin://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(head_response.status().as_u16(), 200);
+    assert_eq!(head_response.body().as_slice(), b"");
+    assert!(
+        head_response
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .is_none(),
+        "/sandbox HEAD must never emit Access-Control-Allow-Origin"
+    );
+    for header_name in [
+        "Content-Type",
+        "Content-Length",
+        "Content-Security-Policy",
+        "Cache-Control",
+        "X-Content-Type-Options",
+        "Referrer-Policy",
+    ] {
+        assert_eq!(
+            head_response.headers().get(header_name),
+            get_response.headers().get(header_name),
+            "HEAD /sandbox header `{header_name}` must match GET /sandbox"
+        );
+    }
+
+    // Non-GET/HEAD methods (including POST and OPTIONS) are rejected with 405 and zero CORS.
+    for rejected_method in [
+        HttpMethod::POST,
+        HttpMethod::PUT,
+        HttpMethod::DELETE,
+        HttpMethod::OPTIONS,
+    ] {
+        for origin in [
+            Some("tauri://localhost"),
+            Some("stratomicon-plugin://localhost"),
+            None,
+        ] {
+            let rejected = build_plugin_protocol_http_response(
+                &state,
+                &rejected_method,
+                "/sandbox",
+                origin,
+                None,
+                None,
+            );
+            assert_eq!(
+                rejected.status().as_u16(),
+                405,
+                "{rejected_method} /sandbox must return 405 Method Not Allowed"
+            );
+            assert_eq!(
+                rejected
+                    .headers()
+                    .get("Allow")
+                    .and_then(|value| value.to_str().ok()),
+                Some("GET, HEAD")
+            );
+            assert!(
+                rejected
+                    .headers()
+                    .get("Access-Control-Allow-Origin")
+                    .is_none(),
+                "{rejected_method} /sandbox must never emit Access-Control-Allow-Origin"
+            );
+        }
+    }
+
+    let preflight = build_plugin_protocol_preflight_response("/sandbox", Some("tauri://localhost"));
+    assert_eq!(preflight.status().as_u16(), 405);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("Allow")
+            .and_then(|value| value.to_str().ok()),
+        Some("GET, HEAD")
+    );
+    assert!(preflight
+        .headers()
+        .get("Access-Control-Allow-Origin")
+        .is_none());
+
+    // Fast-path helper handles exact /sandbox directly and returns None for all other routes.
+    let fast_get = try_build_sandbox_host_protocol_response(&HttpMethod::GET, "/sandbox")
+        .expect("fast-path must handle /sandbox");
+    assert_eq!(fast_get.status().as_u16(), 200);
+    assert_eq!(fast_get.body(), get_response.body());
+    let fast_options = try_build_sandbox_host_protocol_response(&HttpMethod::OPTIONS, "/sandbox")
+        .expect("fast-path must handle OPTIONS /sandbox");
+    assert_eq!(fast_options.status().as_u16(), 405);
+    assert!(try_build_sandbox_host_protocol_response(
+        &HttpMethod::GET,
+        "/plugins/app-pdf/ui/app-pdf.js"
+    )
+    .is_none());
+    assert!(try_build_sandbox_host_protocol_response(&HttpMethod::GET, "/sandbox/extra").is_none());
+
+    // Trailing segments on /sandbox fail with 400 (and empty body on HEAD).
+    for bad_path in ["/sandbox/extra", "/sandbox/"] {
+        let bad_get = build_plugin_protocol_http_response(
+            &state,
+            &HttpMethod::GET,
+            bad_path,
+            Some("tauri://localhost"),
+            None,
+            None,
+        );
+        assert_eq!(bad_get.status().as_u16(), 400);
+
+        let bad_head = build_plugin_protocol_http_response(
+            &state,
+            &HttpMethod::HEAD,
+            bad_path,
+            Some("tauri://localhost"),
+            None,
+            None,
+        );
+        assert_eq!(bad_head.status().as_u16(), 400);
+        assert_eq!(bad_head.body().as_slice(), b"");
+    }
 }
