@@ -177,6 +177,16 @@ export function buildInputMenuItems(inputElement, context) {
             shortcut: "Ctrl+I",
         },
         {
+            label: "Strikethrough",
+            onSelect: () => actions.applyInlineFormat(inputElement, "strikethrough"),
+            shortcut: "Ctrl+Shift+X",
+        },
+        {
+            label: "Highlight",
+            onSelect: () => actions.applyInlineFormat(inputElement, "highlight"),
+            shortcut: "Ctrl+Shift+H",
+        },
+        {
             label: "Inline code",
             onSelect: () => actions.applyInlineFormat(inputElement, "code"),
             shortcut: "Ctrl+E",

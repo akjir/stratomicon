@@ -2019,3 +2019,27 @@ test("drawer tab bars never silently clip overflow and define adaptive compact i
         "sandbox iframe drawer tabs must not clip tabs into horizontal overflow-x scrolling"
     );
 });
+
+test("app-docs styles style inline strikethrough <del> and highlight <mark.nom-highlight> with Tier 2 tokens only", () => {
+    const appDocsStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+    const delBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.blocks-stack\s+del\s*\{([^}]*)\}/,
+        ".blocks-stack del"
+    );
+    assert.ok(delBody.includes("text-decoration: line-through;"));
+
+    const highlightBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.blocks-stack\s+mark\.nom-highlight\s*\{([^}]*)\}/,
+        ".blocks-stack mark.nom-highlight"
+    );
+    assert.ok(highlightBody.includes("background: var(--warn-soft);"));
+    assert.ok(highlightBody.includes("color: inherit;"));
+    assert.ok(highlightBody.includes("box-decoration-break: clone;"));
+    assert.equal(
+        /#[0-9a-fA-F]{3,8}|rgba?\(|hsla?\(/.test(highlightBody),
+        false,
+        ".blocks-stack mark.nom-highlight must not hardcode literal colors"
+    );
+});

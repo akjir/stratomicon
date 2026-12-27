@@ -4,7 +4,8 @@
 /**
  * Single-pass O(N) inline parser and safe DOM renderer for `.nom` inline syntax,
  * supporting nested canonical interlinks and external `url` / `local_path` links inside
- * `**bold**` and `*italic*` containers with exact parity to `stratomicon-core::nom::inline`.
+ * `**bold**`, `*italic*`, `~~strikethrough~~`, and `==highlight==` containers with exact parity
+ * to `stratomicon-core::nom::inline`.
  */
 
 import { parseNodeAddress } from "./nom_ast_helpers.js";
@@ -17,6 +18,7 @@ const BARE_LINK_STOP_CHARS = new Set(["<", ">", '"', "'", "`"]);
 const BARE_LINK_TRAILING_PUNCTUATION = new Set([".", ",", ";", ":", "!", "?"]);
 const BIDI_OR_CONTROL_PATTERN =
     /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
+const HIGHLIGHT_WHITESPACE_PATTERN = /\s/u;
 const IDENTIFIER_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MAX_EXTERNAL_TARGET_BYTES = 2048;
 const URL_PORT_PATTERN = /^[1-9]\d{0,4}$/;
@@ -38,7 +40,7 @@ const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:(?:$|[/\\])/;
  *   target?: string,
  *   targetId?: string,
  *   text?: string,
- *   type: "bold" | "code" | "external_link" | "italic" | "link" | "text",
+ *   type: "bold" | "code" | "external_link" | "highlight" | "italic" | "link" | "strikethrough" | "text",
  * }} InlineSpan
  * @typedef {{
  *   allowFormatting: boolean,
@@ -48,6 +50,7 @@ const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:(?:$|[/\\])/;
  *   closeParenCache: DelimiterCache,
  *   codeCache: DelimiterCache,
  *   crCache: DelimiterCache,
+ *   highlightCloseCache: DelimiterCache,
  *   input: string,
  *   italicCache: DelimiterCache,
  *   linkCloseCache: DelimiterCache,
@@ -58,6 +61,7 @@ const WINDOWS_FILE_URI_DRIVE_PATTERN = /^\/[A-Za-z]:(?:$|[/\\])/;
  *   openBracketCache: DelimiterCache,
  *   spanLimit: number,
  *   spans: Array<InlineSpan>,
+ *   strikethroughCache: DelimiterCache,
  *   textBuffer: string,
  * }} InlineScannerState
  */
@@ -259,7 +263,8 @@ function advancePlainRun(state) {
         const character = input[cursor];
         if (
             character === "[" ||
-            (state.allowFormatting && (character === "`" || character === "*"))
+            (state.allowFormatting &&
+                (character === "`" || character === "*" || character === "~" || character === "="))
         ) {
             nextDelimiter = cursor;
             break;
@@ -276,7 +281,7 @@ function advancePlainRun(state) {
  * @param {Map<string, { id: string, titlePlain: string }> | null} entityLookup Indexed document lookup map.
  */
 function appendSpanDisplayText(parts, span, entityLookup) {
-    if (span.type === "bold" || span.type === "italic") {
+    if (isFormattedContainerSpan(span.type)) {
         if (Array.isArray(span.children)) {
             for (const child of span.children) {
                 appendSpanDisplayText(parts, child, entityLookup);
@@ -298,12 +303,12 @@ function appendSpanDisplayText(parts, span, entityLookup) {
 }
 
 /**
- * Appends plain-text projection for `span` into `parts`, recursing into bold/italic child spans.
+ * Appends plain-text projection for `span` into `parts`, recursing into formatted child spans.
  * @param {Array<string>} parts Output chunk list.
  * @param {InlineSpan} span Parsed span.
  */
 function appendSpanPlainText(parts, span) {
-    if (span.type === "bold" || span.type === "italic") {
+    if (isFormattedContainerSpan(span.type)) {
         if (Array.isArray(span.children)) {
             for (const child of span.children) {
                 appendSpanPlainText(parts, child);
@@ -378,17 +383,76 @@ function consumeBold(state, budget) {
         state.offset = contentStart;
         return;
     }
-    const pendingText = state.textBuffer.length > 0 ? 1 : 0;
-    if (budget.used + pendingText + 2 >= state.spanLimit) {
-        finishRemainingAsText(state, budget);
+    pushFormattedContainer(state, contentStart, closeIndex, closeIndex + 2, "bold", budget);
+}
+
+/**
+ * Consumes a non-empty `==highlight==` span with non-whitespace flanking guards, or consumes the
+ * exact `=` run literally when part of `===`/`====`, whitespace-flanked, or unclosed.
+ * @param {InlineScannerState} state Scanner state.
+ * @param {SpanBudget} budget Shared total span counter.
+ */
+function consumeHighlight(state, budget) {
+    let runEnd = state.offset + 2;
+    while (runEnd < state.input.length && state.input[runEnd] === "=") {
+        runEnd += 1;
+    }
+    if (runEnd > state.offset + 2) {
+        state.textBuffer += state.input.slice(state.offset, runEnd);
+        state.offset = runEnd;
         return;
     }
-    const content = state.input.slice(contentStart, closeIndex);
-    flushText(state, budget);
-    budget.used += 1;
-    const children = parseInlineChildren(content, budget, state.spanLimit - 1);
-    state.spans.push({ children, type: "bold" });
-    state.offset = closeIndex + 2;
+    const contentStart = runEnd;
+    if (contentStart >= state.input.length) {
+        state.textBuffer += "==";
+        state.offset = contentStart;
+        return;
+    }
+    const firstCodePoint = state.input.codePointAt(contentStart);
+    if (firstCodePoint === undefined || isHighlightWhitespaceCodePoint(firstCodePoint)) {
+        state.textBuffer += "==";
+        state.offset = contentStart;
+        return;
+    }
+    const closeIndex = findHighlightCloseAtOrAfter(
+        state.highlightCloseCache,
+        state.input,
+        contentStart
+    );
+    if (closeIndex === -1) {
+        state.textBuffer += "==";
+        state.offset = contentStart;
+        return;
+    }
+    pushFormattedContainer(state, contentStart, closeIndex, closeIndex + 2, "highlight", budget);
+}
+
+/**
+ * Consumes a non-empty `~~strikethrough~~` span (parsing nested links inside) or literal `~~` when unclosed/empty.
+ * @param {InlineScannerState} state Scanner state.
+ * @param {SpanBudget} budget Shared total span counter.
+ */
+function consumeStrikethrough(state, budget) {
+    const contentStart = state.offset + 2;
+    const closeIndex = findDelimiterAtOrAfter(
+        state.strikethroughCache,
+        state.input,
+        "~~",
+        contentStart
+    );
+    if (closeIndex === -1 || closeIndex === contentStart) {
+        state.textBuffer += "~~";
+        state.offset = contentStart;
+        return;
+    }
+    pushFormattedContainer(
+        state,
+        contentStart,
+        closeIndex,
+        closeIndex + 2,
+        "strikethrough",
+        budget
+    );
 }
 
 /**
@@ -549,8 +613,19 @@ function createLinkChipNode(documentObject, span, entityLookup, onNavigateLink, 
  * @returns {Node}
  */
 function createSpanNode(documentObject, span, entityLookup, onNavigateLink, renderOptions) {
-    if (span.type === "bold" || span.type === "italic") {
-        const element = documentObject.createElement(span.type === "bold" ? "strong" : "em");
+    if (isFormattedContainerSpan(span.type)) {
+        const tagName =
+            span.type === "bold"
+                ? "strong"
+                : span.type === "italic"
+                  ? "em"
+                  : span.type === "strikethrough"
+                    ? "del"
+                    : "mark";
+        const element = documentObject.createElement(tagName);
+        if (span.type === "highlight") {
+            element.className = "nom-highlight";
+        }
         if (Array.isArray(span.children)) {
             for (const child of span.children) {
                 element.appendChild(
@@ -737,6 +812,49 @@ function findDelimiterAtOrAfter(cache, input, needle, fromIndex) {
 }
 
 /**
+ * Finds the next valid closing `==` delimiter (exact pair, non-whitespace predecessor) at or after `fromIndex`
+ * in amortized O(1) per character via memoized forward scanning.
+ * @param {DelimiterCache} cache Memoized highlight-closer cursor.
+ * @param {string} input Source inline string.
+ * @param {number} fromIndex Starting UTF-16 offset.
+ * @returns {number}
+ */
+function findHighlightCloseAtOrAfter(cache, input, fromIndex) {
+    if (cache.exhausted) {
+        return -1;
+    }
+    if (cache.nextPosition >= fromIndex) {
+        return cache.nextPosition;
+    }
+    let cursor = fromIndex;
+    while (cursor < input.length) {
+        const position = input.indexOf("==", cursor);
+        if (position === -1) {
+            cache.exhausted = true;
+            cache.nextPosition = -1;
+            return -1;
+        }
+        const precededByEq = position > 0 && input[position - 1] === "=";
+        const followedByEq = input[position + 2] === "=";
+        if (precededByEq || followedByEq) {
+            cursor = position + 2;
+            while (cursor < input.length && input[cursor] === "=") {
+                cursor += 1;
+            }
+            continue;
+        }
+        if (isNonWhitespaceBefore(input, position)) {
+            cache.nextPosition = position;
+            return position;
+        }
+        cursor = position + 2;
+    }
+    cache.exhausted = true;
+    cache.nextPosition = -1;
+    return -1;
+}
+
+/**
  * Consumes the remainder of `state.input` as one plain-text span once span limits are reached.
  * @param {InlineScannerState} state Scanner state.
  * @param {SpanBudget} budget Shared total span counter.
@@ -813,17 +931,34 @@ function hasForbiddenLabelDelimiter(state, labelStart, midIndex) {
 }
 
 /**
- * Returns true when `input` may contain formatting, canonical interlinks, or external links.
+ * Returns true when `input` may contain formatting, canonical interlinks, or external links
+ * in a single non-allocating UTF-16 code-unit pass.
  * @param {string} input Candidate inline string.
  * @returns {boolean}
  */
 function hasInlineSyntax(input) {
-    return (
-        input.includes("[") ||
-        input.includes("`") ||
-        input.includes("*") ||
-        input.includes("://")
-    );
+    const length = input.length;
+    for (let index = 0; index < length; index += 1) {
+        const codeUnit = input.charCodeAt(index);
+        if (codeUnit === 0x5b || codeUnit === 0x60 || codeUnit === 0x2a) {
+            return true;
+        }
+        if (codeUnit === 0x7e && index + 1 < length && input.charCodeAt(index + 1) === 0x7e) {
+            return true;
+        }
+        if (codeUnit === 0x3d && index + 1 < length && input.charCodeAt(index + 1) === 0x3d) {
+            return true;
+        }
+        if (
+            codeUnit === 0x3a &&
+            index + 2 < length &&
+            input.charCodeAt(index + 1) === 0x2f &&
+            input.charCodeAt(index + 2) === 0x2f
+        ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -882,19 +1017,62 @@ function isBareLinkBoundaryBefore(input, offset) {
     if (offset === 0) {
         return true;
     }
-    let previousIndex = offset - 1;
-    const previousUnit = input.charCodeAt(previousIndex);
-    if (previousUnit >= 0xdc00 && previousUnit <= 0xdfff && previousIndex > 0) {
-        const highUnit = input.charCodeAt(previousIndex - 1);
-        if (highUnit >= 0xd800 && highUnit <= 0xdbff) {
-            previousIndex -= 1;
-        }
-    }
-    const previousCodePoint = input.codePointAt(previousIndex);
+    const previousCodePoint = readCodePointBefore(input, offset);
     if (previousCodePoint === undefined) {
         return true;
     }
     return !BARE_LINK_BOUNDARY_FORBIDDEN_PATTERN.test(String.fromCodePoint(previousCodePoint));
+}
+
+/**
+ * Returns true when `spanType` is one of the bounded formatted inline container kinds.
+ * @param {string} spanType Candidate span type.
+ * @returns {boolean}
+ */
+function isFormattedContainerSpan(spanType) {
+    return (
+        spanType === "bold" ||
+        spanType === "highlight" ||
+        spanType === "italic" ||
+        spanType === "strikethrough"
+    );
+}
+
+/**
+ * Returns true when `codePoint` is whitespace for `==highlight==` flanking guards, using an
+ * allocation-free ASCII fast path before falling back to Unicode `\s`.
+ * @param {number} codePoint Unicode scalar code point.
+ * @returns {boolean}
+ */
+function isHighlightWhitespaceCodePoint(codePoint) {
+    if (codePoint <= 0x7f) {
+        return (
+            codePoint === 0x20 ||
+            codePoint === 0x09 ||
+            codePoint === 0x0a ||
+            codePoint === 0x0d ||
+            codePoint === 0x0b ||
+            codePoint === 0x0c
+        );
+    }
+    return HIGHLIGHT_WHITESPACE_PATTERN.test(String.fromCodePoint(codePoint));
+}
+
+/**
+ * Returns true when a Unicode scalar immediately precedes `offset` and is not whitespace.
+ * @param {string} input Source inline string.
+ * @param {number} offset UTF-16 offset.
+ * @returns {boolean}
+ */
+function isNonWhitespaceBefore(input, offset) {
+    if (offset <= 0) {
+        return false;
+    }
+    const previousCodePoint = readCodePointBefore(input, offset);
+    if (previousCodePoint === undefined) {
+        return false;
+    }
+    return !isHighlightWhitespaceCodePoint(previousCodePoint);
 }
 
 /**
@@ -1025,6 +1203,30 @@ function parseLinkInner(inner) {
 }
 
 /**
+ * Emits a bounded formatted container span wrapping `input.slice(contentStart, closeIndex)`
+ * and advances `offset` to `nextOffset`, or falls back to literal text at the span cap.
+ * @param {InlineScannerState} state Scanner state.
+ * @param {number} contentStart Start offset of inner span content.
+ * @param {number} closeIndex Closing delimiter start offset.
+ * @param {number} nextOffset Next scanner offset after closing delimiter.
+ * @param {"bold" | "highlight" | "italic" | "strikethrough"} spanType Container span type.
+ * @param {SpanBudget} budget Shared total span counter.
+ */
+function pushFormattedContainer(state, contentStart, closeIndex, nextOffset, spanType, budget) {
+    const pendingText = state.textBuffer.length > 0 ? 1 : 0;
+    if (budget.used + pendingText + 2 >= state.spanLimit) {
+        finishRemainingAsText(state, budget);
+        return;
+    }
+    const content = state.input.slice(contentStart, closeIndex);
+    flushText(state, budget);
+    budget.used += 1;
+    const children = parseInlineChildren(content, budget, state.spanLimit - 1);
+    state.spans.push({ children, type: spanType });
+    state.offset = nextOffset;
+}
+
+/**
  * Pushes a structured non-text span, flushing any pending plain text first.
  * @param {InlineScannerState} state Scanner state.
  * @param {InlineSpan} span Structured span to append.
@@ -1034,6 +1236,24 @@ function pushStructuredSpan(state, span, budget) {
     flushText(state, budget);
     state.spans.push(span);
     budget.used += 1;
+}
+
+/**
+ * Reads the full Unicode code point immediately preceding `offset`, handling UTF-16 surrogate pairs.
+ * @param {string} input Source string.
+ * @param {number} offset UTF-16 offset (`> 0`).
+ * @returns {number | undefined}
+ */
+function readCodePointBefore(input, offset) {
+    let previousIndex = offset - 1;
+    const previousUnit = input.charCodeAt(previousIndex);
+    if (previousUnit >= 0xdc00 && previousUnit <= 0xdfff && previousIndex > 0) {
+        const highUnit = input.charCodeAt(previousIndex - 1);
+        if (highUnit >= 0xd800 && highUnit <= 0xdbff) {
+            previousIndex -= 1;
+        }
+    }
+    return input.codePointAt(previousIndex);
 }
 
 /**
@@ -1104,6 +1324,7 @@ function scanInline(input, allowFormatting, spanLimit, budget) {
         closeParenCache: createDelimiterCache(),
         codeCache: createDelimiterCache(),
         crCache: createDelimiterCache(),
+        highlightCloseCache: createDelimiterCache(),
         input,
         italicCache: createDelimiterCache(),
         linkCloseCache: createDelimiterCache(),
@@ -1114,6 +1335,7 @@ function scanInline(input, allowFormatting, spanLimit, budget) {
         openBracketCache: createDelimiterCache(),
         spanLimit,
         spans: [],
+        strikethroughCache: createDelimiterCache(),
         textBuffer: "",
     };
 
@@ -1154,6 +1376,14 @@ function stepScanner(state, budget) {
             return;
         }
         if (input[offset] === "*" && tryParseItalic(state, budget)) {
+            return;
+        }
+        if (input.startsWith("~~", offset)) {
+            consumeStrikethrough(state, budget);
+            return;
+        }
+        if (input.startsWith("==", offset)) {
+            consumeHighlight(state, budget);
             return;
         }
     }
@@ -1276,17 +1506,7 @@ function tryParseItalic(state, budget) {
     if (closeIndex === -1 || closeIndex === contentStart) {
         return false;
     }
-    const pendingText = state.textBuffer.length > 0 ? 1 : 0;
-    if (budget.used + pendingText + 2 >= state.spanLimit) {
-        finishRemainingAsText(state, budget);
-        return true;
-    }
-    const content = state.input.slice(contentStart, closeIndex);
-    flushText(state, budget);
-    budget.used += 1;
-    const children = parseInlineChildren(content, budget, state.spanLimit - 1);
-    state.spans.push({ children, type: "italic" });
-    state.offset = closeIndex + 1;
+    pushFormattedContainer(state, contentStart, closeIndex, closeIndex + 1, "italic", budget);
     return true;
 }
 

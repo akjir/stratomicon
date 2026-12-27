@@ -208,7 +208,7 @@
 /**
  * @typedef {{
  *   addBlock: (blockDirective: string, insertAfterIndex: number | null, paneId?: string) => void,
- *   applyInlineFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => boolean,
+ *   applyInlineFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => boolean,
  *   closeWindow?: (paneId: string) => void,
  *   copyInterlink: (token: string) => void,
  *   copyText: (text: string, label?: string) => void,
@@ -253,7 +253,7 @@
 
 /**
  * @typedef {{
- *   onApplyFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => void,
+ *   onApplyFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => void,
  *   onCancelInline: () => void,
  *   onCommitInline: () => Promise<boolean> | void,
  *   onCommitInlineAliases?: (rawAlias: string, fromBlur?: boolean) => void,
@@ -336,7 +336,7 @@
  * @typedef {{
  *   autoSaveDebounceMs: number,
  *   autocomplete: {
- *     applyFormatToField: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => boolean,
+ *     applyFormatToField: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => boolean,
  *     close: () => void,
  *     containsNode: (node: Node | null | undefined) => boolean,
  *     dispose: () => void,

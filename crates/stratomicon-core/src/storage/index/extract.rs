@@ -913,4 +913,53 @@ acme::board 4bOaRd0001 2026-12-06T12:00:00Z {
         assert!(prepared.fts_body_lower.contains("see core"));
         assert!(prepared.fts_body_lower.contains("guide"));
     }
+
+    #[test]
+    fn prepare_entity_rows_indexes_nested_links_and_plain_text_for_strikethrough_and_highlight() {
+        let source = concat!(
+            "NOM 1.0.0\n\n",
+            "document 4sTrIkE001 2026-12-27T12:00:00Z {\n",
+            "    text t1 2026-12-27T12:00:00Z {\n",
+            "        content \"~~Drop [[5cOrEdEs1g|Old]]~~ and ==Keep [[6tSkMv01aB:b2]]== while a == 1 and b == 2\"\n",
+            "    }\n",
+            "}\n",
+        );
+        let parsed = parse_nom_base_str(source).expect("parse strikethrough highlight doc");
+        let path = RelativeNomPath::parse("notes/Styled.nom").expect("path");
+        let prepared = prepare_entity_rows(
+            &path,
+            &parsed,
+            &CompiledRegistry::empty(),
+            FileStatSignature::default(),
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        assert_eq!(
+            prepared.links,
+            vec![
+                EntityLink {
+                    label: Some("Old".to_owned()),
+                    link_kind: LinkKind::Inline,
+                    source_block_path: Some("t1".to_owned()),
+                    source_field: "content".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "5cOrEdEs1g".to_owned(),
+                },
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::Inline,
+                    source_block_path: Some("t1".to_owned()),
+                    source_field: "content".to_owned(),
+                    target_block_path: Some("b2".to_owned()),
+                    target_entity_id: "6tSkMv01aB".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            prepared.blocks[0].plain_text,
+            "Drop Old and Keep 6tSkMv01aB while a == 1 and b == 2"
+        );
+        assert!(prepared.fts_body_lower.contains("drop old"));
+        assert!(prepared.fts_body_lower.contains("keep 6tskmv01ab"));
+        assert!(prepared.fts_body_lower.contains("a == 1 and b == 2"));
+    }
 }

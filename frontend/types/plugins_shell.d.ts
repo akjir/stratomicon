@@ -992,7 +992,7 @@ interface NomHandlerViewContext {
     ) => Promise<{ dispose: () => void; update?: (nextBlock: NomBlock, nextIndex: number) => void } | null>;
     onApplyFormat?: (
         inputElement: HTMLInputElement | HTMLTextAreaElement,
-        formatKind: "bold" | "code" | "italic" | "link"
+        formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough"
     ) => void;
     onCancelInline?: () => void;
     onCommitInline?: () => void;
@@ -1023,7 +1023,7 @@ interface NomHandlerViewContext {
     onRegisterCommitMode?: (mode: "ctrl-enter" | "enter") => void;
     onRegisterFocusTarget?: (element: HTMLElement | null) => void;
     onRegisterFormatHandler?: (
-        applyFormat: (formatKind: "bold" | "code" | "italic" | "link") => void
+        applyFormat: (formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => void
     ) => void;
     onRerender?: (nextFocusHint?: { entryIndex?: number; field?: string } | null) => void;
     onStartEdit?: (focusHint?: { entryIndex?: number; field?: string } | null) => void;

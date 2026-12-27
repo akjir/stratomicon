@@ -1564,6 +1564,118 @@ test("inline parser handles minimal formatting, nested links, external URLs/path
     assert.deepEqual(parseInline(adversarial), [{ text: adversarial, type: "text" }]);
 });
 
+test("inline parser handles strikethrough and highlight with nested links, flanking guards, and O(N) bounds", () => {
+    const sample =
+        "Drop ~~old [[1eNtItYa01|Legacy]] and [Ref](https://example.com/old)~~ and keep ==key [[2eNtItYb02:b1]] and https://example.org/key== plus `~~verbatim~~ ==verbatim==`.";
+    assert.deepEqual(parseInline(sample), [
+        { text: "Drop ", type: "text" },
+        {
+            children: [
+                { text: "old ", type: "text" },
+                { blockId: null, label: "Legacy", targetId: "1eNtItYa01", type: "link" },
+                { text: " and ", type: "text" },
+                { kind: "url", label: "Ref", target: "https://example.com/old", type: "external_link" },
+            ],
+            type: "strikethrough",
+        },
+        { text: " and keep ", type: "text" },
+        {
+            children: [
+                { text: "key ", type: "text" },
+                { blockId: "b1", label: null, targetId: "2eNtItYb02", type: "link" },
+                { text: " and ", type: "text" },
+                { kind: "url", label: null, target: "https://example.org/key", type: "external_link" },
+            ],
+            type: "highlight",
+        },
+        { text: " plus ", type: "text" },
+        { text: "~~verbatim~~ ==verbatim==", type: "code" },
+        { text: ".", type: "text" },
+    ]);
+    assert.equal(
+        inlineToPlainText(sample),
+        "Drop old Legacy and Ref and keep key 2eNtItYb02 and https://example.org/key plus ~~verbatim~~ ==verbatim==."
+    );
+    assert.equal(
+        inlineToDisplayText(
+            "~~[[1eNtItYa01|Old]]~~ ==[[2eNtItYb02:b1]]==",
+            new Map([["2eNtItYb02", { id: "2eNtItYb02", titlePlain: "Spec" }]])
+        ),
+        "Old Spec :b1"
+    );
+
+    // No cross-nesting across formatting delimiters.
+    assert.deepEqual(parseInline("~~**raw** ==raw==~~ ==**raw** ~~raw~~=="), [
+        { children: [{ text: "**raw** ==raw==", type: "text" }], type: "strikethrough" },
+        { text: " ", type: "text" },
+        { children: [{ text: "**raw** ~~raw~~", type: "text" }], type: "highlight" },
+    ]);
+
+    // Flanking, equality, tilde, and empty delimiter guards stay strictly literal.
+    for (const literalInput of [
+        "~50 meters~",
+        "~/Notes",
+        "unclosed ~~text",
+        "~~~~",
+        "~~~",
+        "a = b",
+        "a == b",
+        "a == 1 and b == 2",
+        "a === 1 && b === 2",
+        "a===b===c",
+        "====",
+        "== spaced ==",
+        "== leading space==",
+        "==trailing space ==",
+        "==\nmultiline\n==",
+        "===foo==",
+        "==foo===",
+        "==foo=====",
+        "approx~",
+        "x=",
+        "http:",
+        "http:/",
+    ]) {
+        assert.deepEqual(
+            parseInline(literalInput),
+            [{ text: literalInput, type: "text" }],
+            `non-formatting input must stay literal text: ${literalInput}`
+        );
+    }
+    assert.deepEqual(parseInline("~~a~~"), [
+        { children: [{ text: "a", type: "text" }], type: "strikethrough" },
+    ]);
+    assert.deepEqual(parseInline("==a=="), [
+        { children: [{ text: "a", type: "text" }], type: "highlight" },
+    ]);
+
+    // Mixed literal equality alongside highlights and UTF-16 surrogate emoji boundaries.
+    assert.deepEqual(
+        parseInline("a == 1 and ==real mark== and ==start a == 1 end== and ä==🚀==ü ~~🚀~~"),
+        [
+            { text: "a == 1 and ", type: "text" },
+            { children: [{ text: "real mark", type: "text" }], type: "highlight" },
+            { text: " and ", type: "text" },
+            { children: [{ text: "start a == 1 end", type: "text" }], type: "highlight" },
+            { text: " and ä", type: "text" },
+            { children: [{ text: "🚀", type: "text" }], type: "highlight" },
+            { text: "ü ", type: "text" },
+            { children: [{ text: "🚀", type: "text" }], type: "strikethrough" },
+        ]
+    );
+
+    const countTotalSpans = (list) =>
+        list.reduce(
+            (sum, span) => sum + 1 + (Array.isArray(span.children) ? countTotalSpans(span.children) : 0),
+            0
+        );
+    assert.ok(countTotalSpans(parseInline("~~[[1eNtItYa01]]~~ ".repeat(MAX_INLINE_SPANS))) <= MAX_INLINE_SPANS);
+    assert.ok(countTotalSpans(parseInline("==[[1eNtItYa01]]== ".repeat(MAX_INLINE_SPANS))) <= MAX_INLINE_SPANS);
+
+    const adversarial = `${"~".repeat(20_000)}${"=".repeat(20_000)}${"==x ".repeat(10_000)}`;
+    assert.deepEqual(parseInline(adversarial), [{ text: adversarial, type: "text" }]);
+});
+
 test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, console logs, and direct Tauri leaks", () => {
     const frontendDirectory = path.join(REPOSITORY_ROOT, "frontend");
     const appBaseDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-docs", "ui");

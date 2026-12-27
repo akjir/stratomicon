@@ -1794,6 +1794,83 @@ test("Ctrl+Shift+B/I/E and IME composing shortcuts do not hijack inline text for
         });
         assert.equal(boldPrevented, true, "plain Ctrl+B must still format bold");
         assert.equal(textarea.value, "**hello**");
+
+        // Ctrl+Shift+X and Ctrl+Shift+H format strikethrough and highlight while respecting IME composition.
+        textarea.value = "note";
+        textarea.setSelectionRange(0, 4);
+        let composingStrikePrevented = false;
+        textarea.dispatchEvent({
+            ctrlKey: true,
+            isComposing: true,
+            key: "X",
+            preventDefault() {
+                composingStrikePrevented = true;
+            },
+            shiftKey: true,
+            type: "keydown",
+        });
+        assert.equal(composingStrikePrevented, false, "IME composing Ctrl+Shift+X must not trigger strikethrough");
+        assert.equal(textarea.value, "note");
+
+        let strikePrevented = false;
+        textarea.dispatchEvent({
+            ctrlKey: true,
+            isComposing: false,
+            key: "X",
+            preventDefault() {
+                strikePrevented = true;
+            },
+            shiftKey: true,
+            type: "keydown",
+        });
+        assert.equal(strikePrevented, true, "Ctrl+Shift+X must format strikethrough");
+        assert.equal(textarea.value, "~~note~~");
+
+        textarea.value = "key";
+        textarea.setSelectionRange(0, 3);
+        let highlightPrevented = false;
+        textarea.dispatchEvent({
+            ctrlKey: true,
+            isComposing: false,
+            key: "H",
+            preventDefault() {
+                highlightPrevented = true;
+            },
+            shiftKey: true,
+            type: "keydown",
+        });
+        assert.equal(highlightPrevented, true, "Ctrl+Shift+H must format highlight");
+        assert.equal(textarea.value, "==key==");
+
+        // Toolbar buttons and input context menu expose Strikethrough and Highlight.
+        const toolbarLabels = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".format-toolbar")
+            .querySelectorAll("button")
+            .map((button) => button.textContent);
+        assert.equal(toolbarLabels.includes("Strikethrough"), true);
+        assert.equal(toolbarLabels.includes("Highlight"), true);
+
+        textarea.dispatchEvent({ clientX: 200, clientY: 160, type: "contextmenu" });
+        const menuItems = documentObject.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item");
+        const strikeItem = menuItems.find(
+            (item) =>
+                item.textContent.includes("Strikethrough") &&
+                item.textContent.includes("Ctrl+Shift+X")
+        );
+        const highlightItem = menuItems.find(
+            (item) =>
+                item.textContent.includes("Highlight") &&
+                item.textContent.includes("Ctrl+Shift+H")
+        );
+        assert.ok(strikeItem, "input context menu must expose Strikethrough (Ctrl+Shift+X)");
+        assert.ok(highlightItem, "input context menu must expose Highlight (Ctrl+Shift+H)");
+        textarea.value = "menu";
+        textarea.setSelectionRange(0, 4);
+        strikeItem.dispatchEvent({ type: "click" });
+        assert.equal(textarea.value, "~~menu~~");
     } finally {
         app.dispose();
     }

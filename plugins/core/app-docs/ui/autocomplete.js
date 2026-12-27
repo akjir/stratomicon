@@ -24,11 +24,15 @@ const MAX_SUGGESTIONS = 8;
 const POPOVER_MARGIN_PX = 8;
 const POPOVER_MAX_WIDTH_PX = 340;
 const POPOVER_OFFSET_PX = 6;
+const SHIFT_FORMAT_SHORTCUTS = new Map([
+    ["h", "highlight"],
+    ["x", "strikethrough"],
+]);
 
 /**
  * Creates a leak-free delegated interlink autocomplete and formatting shortcut controller.
  * @param {{ documentObject: Document, getContext: () => { activeBlocks: Array<NomBlock>, activeEntityId: string | null, entities: Array<EntitySummary>, getEntityBlocks?: (entityId: string) => Promise<Array<NomBlock>>, vaultFiles?: Array<VaultFileEntry> }, globalObject?: StratomiconGlobalObject, onCreateStubEntity?: (target: { relativePath: string, title: string }) => Promise<{ entityId: string } | null> | { entityId: string } | null }} options Controller options.
- * @returns {{ applyFormatToField: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => boolean, close: () => void, containsNode: (node: Node | null | undefined) => boolean, dispose: () => void, isOpen: () => boolean, registerField: (inputElement: HTMLInputElement | HTMLTextAreaElement, onValueChange: (nextValue: string) => void, fieldOptions?: { disableFormatShortcuts?: boolean }) => void }}
+ * @returns {{ applyFormatToField: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => boolean, close: () => void, containsNode: (node: Node | null | undefined) => boolean, dispose: () => void, isOpen: () => boolean, registerField: (inputElement: HTMLInputElement | HTMLTextAreaElement, onValueChange: (nextValue: string) => void, fieldOptions?: { disableFormatShortcuts?: boolean }) => void }}
  */
 export function createLinkAutocomplete(options) {
     const documentObject = options.documentObject;
@@ -323,9 +327,9 @@ function applyCreateStubCandidate(
 }
 
 /**
- * Applies inline formatting syntax (`bold`, `italic`, `code`, `link`) to a registered text field.
+ * Applies inline formatting syntax (`bold`, `italic`, `strikethrough`, `highlight`, `code`, `link`) to a registered text field.
  * @param {HTMLInputElement | HTMLTextAreaElement | null | undefined} inputElement Target text control.
- * @param {"bold" | "code" | "italic" | "link"} formatKind Formatting kind.
+ * @param {"bold" | "code" | "highlight" | "italic" | "link" | "strikethrough"} formatKind Formatting kind.
  * @param {WeakMap<object, { disableFormatShortcuts: boolean, onValueChange: (nextValue: string) => void }>} fieldRegistrations Registered field descriptors.
  * @param {(inputElement: HTMLInputElement | HTMLTextAreaElement) => void} refreshForInput Suggestion refresher.
  * @returns {boolean}
@@ -402,7 +406,7 @@ function createAutocompletePopover(documentObject) {
 }
 
 /**
- * Dispatches inline formatting shortcuts (`Ctrl/Cmd+B/I/E/L` without Shift or IME composition)
+ * Dispatches inline formatting shortcuts (`Ctrl/Cmd+B/I/E/L` and `Ctrl/Cmd+Shift+X/H`, ignoring IME composition)
  * and keyboard navigation inside the open autocomplete listbox.
  * @param {KeyboardEvent} event Capture-phase keydown event.
  * @param {WeakMap<object, { disableFormatShortcuts: boolean, onValueChange: (nextValue: string) => void }>} fieldRegistrations Registered field descriptors.
@@ -433,10 +437,12 @@ function dispatchAutocompleteKeydown(
         !registration.disableFormatShortcuts &&
         (event.ctrlKey || event.metaKey) &&
         !event.altKey &&
-        !event.shiftKey &&
         !event.isComposing
     ) {
-        const shortcutFormat = FORMAT_SHORTCUTS.get(String(event.key ?? "").toLowerCase());
+        const normalizedKey = String(event.key ?? "").toLowerCase();
+        const shortcutFormat = event.shiftKey
+            ? SHIFT_FORMAT_SHORTCUTS.get(normalizedKey)
+            : FORMAT_SHORTCUTS.get(normalizedKey);
         if (shortcutFormat) {
             event.preventDefault();
             applyFormatToField(target, shortcutFormat);

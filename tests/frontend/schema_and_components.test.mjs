@@ -2851,3 +2851,48 @@ test("explicit block link labels omit :blockId suffix, NOM-LEX-003 property keys
     });
     assert.equal(draftCheck.valid, true, "draft validation must accept NOM-LEX-003 property keys");
 });
+
+test("renderInlineFragment renders strikethrough <del> and highlight <mark.nom-highlight> with nested links and literal guards", () => {
+    const documentObject = createMockDocument();
+    const entityLookup = new Map([
+        [WELCOME_ENTITY_ID, { id: WELCOME_ENTITY_ID, titlePlain: "Welcome Guide" }],
+    ]);
+    const navigated = [];
+    const openedExternal = [];
+
+    const fragment = renderInlineFragment(
+        documentObject,
+        `~~old [[${WELCOME_ENTITY_ID}|Legacy]]~~ ==key [Spec](https://example.com/spec)== a == 1 and b == 2 \`~~code~~ ==code==\``,
+        entityLookup,
+        (targetId, blockId) => navigated.push({ blockId, targetId }),
+        {
+            onOpenExternalLink(kind, target, options) {
+                openedExternal.push({ kind, label: options?.label ?? null, target });
+                return true;
+            },
+        }
+    );
+    const host = documentObject.createElement("div");
+    host.appendChild(fragment);
+
+    const delNode = host.querySelector("del");
+    assert.ok(delNode, "strikethrough span must render as <del>");
+    const nestedInternalLink = delNode.querySelector(".nom-link");
+    assert.ok(nestedInternalLink, "nested [[...]] inside strikethrough must render inside <del>");
+    assert.equal(nestedInternalLink.textContent, "Legacy");
+    nestedInternalLink.dispatchEvent({ stopPropagation() {}, type: "click" });
+    assert.deepEqual(navigated, [{ blockId: null, targetId: WELCOME_ENTITY_ID }]);
+
+    const markNode = host.querySelector("mark.nom-highlight");
+    assert.ok(markNode, "highlight span must render as <mark class='nom-highlight'>");
+    const nestedExternalLink = markNode.querySelector("a.nom-external-link");
+    assert.ok(nestedExternalLink, "nested URL inside highlight must render inside <mark>");
+    assert.equal(nestedExternalLink.textContent, "Spec");
+    nestedExternalLink.dispatchEvent({ preventDefault() {}, stopPropagation() {}, type: "click" });
+    assert.deepEqual(openedExternal, [
+        { kind: "url", label: "Spec", target: "https://example.com/spec" },
+    ]);
+
+    assert.equal(host.querySelectorAll("mark.nom-highlight").length, 1, "a == 1 and b == 2 must not render <mark>");
+    assert.equal(host.querySelector("code")?.textContent, "~~code~~ ==code==");
+});

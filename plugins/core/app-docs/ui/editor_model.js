@@ -40,19 +40,21 @@ const DEFAULT_AUTOCOMPLETE_LIMIT = 8;
 const INLINE_FORMAT_SPECS = new Map([
     ["bold", { delimiter: "**", placeholder: "bold" }],
     ["code", { delimiter: "`", placeholder: "code" }],
+    ["highlight", { delimiter: "==", placeholder: "highlight" }],
     ["italic", { delimiter: "*", placeholder: "italic" }],
+    ["strikethrough", { delimiter: "~~", placeholder: "strikethrough" }],
 ]);
 const LEADING_HASH_PATTERN = /^#+/;
 const MAX_RELATIVE_PATH_BYTES = 1024;
 const NOM_EXTENSION = ".nom";
 
 /**
- * Applies minimal `.nom` inline formatting (`bold`, `italic`, `code`, or `link`) to a text range.
+ * Applies `.nom` inline formatting (`bold`, `italic`, `strikethrough`, `highlight`, `code`, or `link`) to a text range.
  * Toggles delimiters off when the active selection is already wrapped by matching markers.
  * @param {string} text Current raw field text.
  * @param {number} rawSelectionStart Selection start index.
  * @param {number} rawSelectionEnd Selection end index.
- * @param {"bold" | "code" | "italic" | "link"} formatKind Inline formatting action.
+ * @param {"bold" | "code" | "highlight" | "italic" | "link" | "strikethrough"} formatKind Inline formatting action.
  * @returns {{ selectionEnd: number, selectionStart: number, text: string }}
  */
 export function applyInlineFormat(text, rawSelectionStart, rawSelectionEnd, formatKind) {

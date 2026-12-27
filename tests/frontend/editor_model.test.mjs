@@ -88,6 +88,48 @@ test("applyInlineFormat wraps, unwraps, and inserts placeholder syntax for minim
         selectionStart: 6,
         text: "See [[",
     });
+
+    const wrappedStrike = applyInlineFormat("Hello world", 6, 11, "strikethrough");
+    assert.deepEqual(wrappedStrike, {
+        selectionEnd: 13,
+        selectionStart: 8,
+        text: "Hello ~~world~~",
+    });
+
+    const unwrappedStrike = applyInlineFormat("Hello ~~world~~", 8, 13, "strikethrough");
+    assert.deepEqual(unwrappedStrike, {
+        selectionEnd: 11,
+        selectionStart: 6,
+        text: "Hello world",
+    });
+
+    const emptyStrike = applyInlineFormat("Hello ", 6, 6, "strikethrough");
+    assert.deepEqual(emptyStrike, {
+        selectionEnd: 21,
+        selectionStart: 8,
+        text: "Hello ~~strikethrough~~",
+    });
+
+    const wrappedHighlight = applyInlineFormat("Hello world", 6, 11, "highlight");
+    assert.deepEqual(wrappedHighlight, {
+        selectionEnd: 13,
+        selectionStart: 8,
+        text: "Hello ==world==",
+    });
+
+    const unwrappedHighlight = applyInlineFormat("Hello ==world==", 8, 13, "highlight");
+    assert.deepEqual(unwrappedHighlight, {
+        selectionEnd: 11,
+        selectionStart: 6,
+        text: "Hello world",
+    });
+
+    const emptyHighlight = applyInlineFormat("Hello ", 6, 6, "highlight");
+    assert.deepEqual(emptyHighlight, {
+        selectionEnd: 17,
+        selectionStart: 8,
+        text: "Hello ==highlight==",
+    });
 });
 
 test("extractLinkTrigger and insertLinkSuggestion handle canonical NOM-ADDR-001 entity and colon block links", () => {

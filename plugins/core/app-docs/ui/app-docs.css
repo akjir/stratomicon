@@ -1435,6 +1435,19 @@ body.is-dragging-block {
     padding: 1px 5px;
 }
 
+.blocks-stack del {
+    text-decoration: line-through;
+}
+
+.blocks-stack mark.nom-highlight {
+    background: var(--warn-soft);
+    color: inherit;
+    border-radius: 3px;
+    padding: 0 3px;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+}
+
 .block-text-body {
     margin: 0;
     padding: 0;

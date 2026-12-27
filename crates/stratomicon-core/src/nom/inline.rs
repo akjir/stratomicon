@@ -59,10 +59,14 @@ pub enum InlineSpan {
     Code(String),
     /// Validated external web URL or local path (`[label](target)` or bare `http(s)://`/`file:///`).
     ExternalLink(ExternalLink),
+    /// Highlighted span (`==...==`) containing bounded non-formatting child spans.
+    Highlight(Vec<InlineSpan>),
     /// Italic formatted span (`*...*`) containing bounded non-formatting child spans.
     Italic(Vec<InlineSpan>),
     /// Path-independent canonical interlink (`[[<entity_id>[:<block_id>]*[|<label>]]]`).
     Link(InlineLink),
+    /// Strikethrough formatted span (`~~...~~`) containing bounded non-formatting child spans.
+    Strikethrough(Vec<InlineSpan>),
     /// Unformatted plain text run.
     Text(String),
 }
@@ -154,7 +158,63 @@ impl DelimiterCache {
     }
 }
 
-/// Shared span counter enforcing [`MAX_INLINE_SPANS`] across outer spans and nested bold/italic children.
+/// Memoized cursor locating the next valid closing `==` delimiter (exact pair, non-whitespace predecessor) in `O(N)` total time.
+#[derive(Clone, Copy, Debug)]
+struct HighlightCloseCache {
+    exhausted: bool,
+    next_position: Option<usize>,
+}
+
+impl HighlightCloseCache {
+    /// Creates an empty unsearched highlight-closer cursor.
+    const fn new() -> Self {
+        Self {
+            exhausted: false,
+            next_position: None,
+        }
+    }
+
+    /// Returns the first byte offset at or after `from` where a valid closing `==` occurs.
+    fn find_at_or_after(&mut self, input: &str, from: usize) -> Option<usize> {
+        if self.exhausted {
+            return None;
+        }
+        if let Some(cached) = self.next_position {
+            if cached >= from {
+                return Some(cached);
+            }
+        }
+        let bytes = input.as_bytes();
+        let mut cursor = from;
+        while let Some(remainder) = input.get(cursor..) {
+            let Some(relative) = remainder.find("==") else {
+                self.exhausted = true;
+                self.next_position = None;
+                return None;
+            };
+            let position = cursor + relative;
+            let preceded_by_eq = position > 0 && bytes[position - 1] == b'=';
+            let followed_by_eq = bytes.get(position + 2) == Some(&b'=');
+            if preceded_by_eq || followed_by_eq {
+                cursor = position + 2;
+                while bytes.get(cursor) == Some(&b'=') {
+                    cursor += 1;
+                }
+                continue;
+            }
+            if is_non_whitespace_before(input, position) {
+                self.next_position = Some(position);
+                return Some(position);
+            }
+            cursor = position + 2;
+        }
+        self.exhausted = true;
+        self.next_position = None;
+        None
+    }
+}
+
+/// Shared span counter enforcing [`MAX_INLINE_SPANS`] across outer spans and nested formatted children.
 #[derive(Clone, Copy, Debug)]
 struct SpanBudget {
     used: usize,
@@ -176,6 +236,7 @@ struct InlineScanner<'a> {
     close_paren_cache: DelimiterCache,
     code_cache: DelimiterCache,
     cr_cache: DelimiterCache,
+    highlight_close_cache: HighlightCloseCache,
     input: &'a str,
     italic_cache: DelimiterCache,
     link_close_cache: DelimiterCache,
@@ -186,6 +247,7 @@ struct InlineScanner<'a> {
     open_bracket_cache: DelimiterCache,
     span_limit: usize,
     spans: Vec<InlineSpan>,
+    strikethrough_cache: DelimiterCache,
     text_buffer: String,
 }
 
@@ -200,6 +262,7 @@ impl<'a> InlineScanner<'a> {
             close_paren_cache: DelimiterCache::new(),
             code_cache: DelimiterCache::new(),
             cr_cache: DelimiterCache::new(),
+            highlight_close_cache: HighlightCloseCache::new(),
             input,
             italic_cache: DelimiterCache::new(),
             link_close_cache: DelimiterCache::new(),
@@ -210,6 +273,7 @@ impl<'a> InlineScanner<'a> {
             open_bracket_cache: DelimiterCache::new(),
             span_limit,
             spans: Vec::new(),
+            strikethrough_cache: DelimiterCache::new(),
             text_buffer: String::with_capacity(input.len().min(INITIAL_TEXT_BUFFER_CAPACITY)),
         }
     }
@@ -232,7 +296,7 @@ impl<'a> InlineScanner<'a> {
             .and_then(|tail| {
                 if self.allow_formatting {
                     tail.iter()
-                        .position(|byte| matches!(byte, b'[' | b'`' | b'*'))
+                        .position(|byte| matches!(byte, b'[' | b'`' | b'*' | b'~' | b'='))
                 } else {
                     tail.iter().position(|byte| *byte == b'[')
                 }
@@ -261,17 +325,80 @@ impl<'a> InlineScanner<'a> {
             self.offset = content_start;
             return;
         }
-        let pending_text = usize::from(!self.text_buffer.is_empty());
-        if budget.used + pending_text + 2 >= self.span_limit {
-            self.finish_remaining_as_text(budget);
+        self.push_formatted_container(
+            content_start,
+            close_position,
+            close_position + 2,
+            InlineSpan::Bold,
+            budget,
+        );
+    }
+
+    /// Consumes a non-empty `==highlight==` span with non-whitespace flanking guards, or consumes the
+    /// exact run of `=` bytes literally when part of `===`/`====`, whitespace-flanked, or unclosed.
+    fn consume_highlight(&mut self, budget: &mut SpanBudget) {
+        let bytes = self.input.as_bytes();
+        let mut run_end = self.offset + 2;
+        while bytes.get(run_end) == Some(&b'=') {
+            run_end += 1;
+        }
+        if run_end > self.offset + 2 {
+            self.text_buffer.push_str(&self.input[self.offset..run_end]);
+            self.offset = run_end;
             return;
         }
-        let content = &self.input[content_start..close_position];
-        self.flush_text(budget);
-        budget.used += 1;
-        let children = parse_inline_children(content, budget, self.span_limit - 1);
-        self.spans.push(InlineSpan::Bold(children));
-        self.offset = close_position + 2;
+        let content_start = run_end;
+        let Some(first_char) = self.input[content_start..].chars().next() else {
+            self.text_buffer.push_str("==");
+            self.offset = content_start;
+            return;
+        };
+        if first_char.is_whitespace() {
+            self.text_buffer.push_str("==");
+            self.offset = content_start;
+            return;
+        }
+        let Some(close_position) = self
+            .highlight_close_cache
+            .find_at_or_after(self.input, content_start)
+        else {
+            self.text_buffer.push_str("==");
+            self.offset = content_start;
+            return;
+        };
+        self.push_formatted_container(
+            content_start,
+            close_position,
+            close_position + 2,
+            InlineSpan::Highlight,
+            budget,
+        );
+    }
+
+    /// Consumes a non-empty `~~strikethrough~~` span at the current offset (parsing nested links inside),
+    /// or consumes `~~` as literal plain text when unclosed or empty (`~~~~`).
+    fn consume_strikethrough(&mut self, budget: &mut SpanBudget) {
+        let content_start = self.offset + 2;
+        let Some(close_position) =
+            self.strikethrough_cache
+                .find_at_or_after(self.input, "~~", content_start)
+        else {
+            self.text_buffer.push_str("~~");
+            self.offset = content_start;
+            return;
+        };
+        if close_position == content_start {
+            self.text_buffer.push_str("~~");
+            self.offset = content_start;
+            return;
+        }
+        self.push_formatted_container(
+            content_start,
+            close_position,
+            close_position + 2,
+            InlineSpan::Strikethrough,
+            budget,
+        );
     }
 
     /// Consumes the remainder of the input as a single plain-text span once span limits are reached.
@@ -290,6 +417,29 @@ impl<'a> InlineScanner<'a> {
             self.spans.push(InlineSpan::Text(chunk));
             budget.used += 1;
         }
+    }
+
+    /// Emits a bounded formatted container span wrapping `input[content_start..close_position]`
+    /// and advances `offset` to `next_offset`, or falls back to literal text at the span cap.
+    fn push_formatted_container(
+        &mut self,
+        content_start: usize,
+        close_position: usize,
+        next_offset: usize,
+        build_span: fn(Vec<InlineSpan>) -> InlineSpan,
+        budget: &mut SpanBudget,
+    ) {
+        let pending_text = usize::from(!self.text_buffer.is_empty());
+        if budget.used + pending_text + 2 >= self.span_limit {
+            self.finish_remaining_as_text(budget);
+            return;
+        }
+        self.flush_text(budget);
+        budget.used += 1;
+        let content = &self.input[content_start..close_position];
+        let children = parse_inline_children(content, budget, self.span_limit - 1);
+        self.spans.push(build_span(children));
+        self.offset = next_offset;
     }
 
     /// Pushes a structured non-text span, flushing any pending plain text first.
@@ -331,6 +481,14 @@ impl<'a> InlineScanner<'a> {
                 return;
             }
             if remaining.starts_with('*') && self.try_parse_italic(budget) {
+                return;
+            }
+            if remaining.starts_with("~~") {
+                self.consume_strikethrough(budget);
+                return;
+            }
+            if remaining.starts_with("==") {
+                self.consume_highlight(budget);
                 return;
             }
         }
@@ -413,17 +571,13 @@ impl<'a> InlineScanner<'a> {
         if close_position == content_start {
             return false;
         }
-        let pending_text = usize::from(!self.text_buffer.is_empty());
-        if budget.used + pending_text + 2 >= self.span_limit {
-            self.finish_remaining_as_text(budget);
-            return true;
-        }
-        let content = &self.input[content_start..close_position];
-        self.flush_text(budget);
-        budget.used += 1;
-        let children = parse_inline_children(content, budget, self.span_limit - 1);
-        self.spans.push(InlineSpan::Italic(children));
-        self.offset = close_position + 1;
+        self.push_formatted_container(
+            content_start,
+            close_position,
+            close_position + 1,
+            InlineSpan::Italic,
+            budget,
+        );
         true
     }
 
@@ -568,7 +722,10 @@ fn append_span_plain_text_and_link(
     span: InlineSpan,
 ) {
     match span {
-        InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+        InlineSpan::Bold(children)
+        | InlineSpan::Highlight(children)
+        | InlineSpan::Italic(children)
+        | InlineSpan::Strikethrough(children) => {
             for child in children {
                 append_span_plain_text_and_link(output, links, child);
             }
@@ -635,13 +792,25 @@ fn find_balanced_link_target_end(input: &str, target_start: usize) -> Option<usi
     None
 }
 
-/// Returns true when `input` may contain inline formatting, canonical links, or external links.
+/// Returns true when `input` may contain inline formatting, canonical links, or external links
+/// in a single non-allocating byte pass.
 fn has_inline_syntax(input: &str) -> bool {
-    input
-        .as_bytes()
-        .iter()
-        .any(|byte| matches!(byte, b'[' | b'`' | b'*'))
-        || input.contains("://")
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut index: usize = 0;
+    while index < len {
+        match bytes[index] {
+            b'[' | b'`' | b'*' => return true,
+            b'~' if index + 1 < len && bytes[index + 1] == b'~' => return true,
+            b'=' if index + 1 < len && bytes[index + 1] == b'=' => return true,
+            b':' if index + 2 < len && bytes[index + 1] == b'/' && bytes[index + 2] == b'/' => {
+                return true;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Returns true when `input` may contain canonical interlinks or external links (without formatting).
@@ -657,7 +826,15 @@ fn is_bare_link_boundary_before(input: &str, offset: usize) -> bool {
     !(previous.is_alphanumeric() || matches!(previous, '_' | '-' | '.' | '/' | ':'))
 }
 
-/// Parses bounded link-only child spans inside a `**bold**` or `*italic*` container.
+/// Returns true when a Unicode scalar immediately precedes `offset` and is not whitespace.
+fn is_non_whitespace_before(input: &str, offset: usize) -> bool {
+    input
+        .get(..offset)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_some_and(|character| !character.is_whitespace())
+}
+
+/// Parses bounded link-only child spans inside a formatted inline container (`**`, `*`, `~~`, `==`).
 fn parse_inline_children(
     content: &str,
     budget: &mut SpanBudget,
@@ -767,9 +944,10 @@ mod tests {
         spans
             .iter()
             .map(|span| match span {
-                InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
-                    1 + count_total_spans(children)
-                }
+                InlineSpan::Bold(children)
+                | InlineSpan::Highlight(children)
+                | InlineSpan::Italic(children)
+                | InlineSpan::Strikethrough(children) => 1 + count_total_spans(children),
                 InlineSpan::Code(_)
                 | InlineSpan::ExternalLink(_)
                 | InlineSpan::Link(_)
@@ -782,7 +960,10 @@ mod tests {
         let mut output = String::new();
         for span in spans {
             match span {
-                InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+                InlineSpan::Bold(children)
+                | InlineSpan::Highlight(children)
+                | InlineSpan::Italic(children)
+                | InlineSpan::Strikethrough(children) => {
                     output.push_str(&reference_plain_text_from_spans(children));
                 }
                 InlineSpan::Code(text) | InlineSpan::Text(text) => output.push_str(text),
@@ -809,7 +990,10 @@ mod tests {
         let mut links = Vec::new();
         for span in spans {
             match span {
-                InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+                InlineSpan::Bold(children)
+                | InlineSpan::Highlight(children)
+                | InlineSpan::Italic(children)
+                | InlineSpan::Strikethrough(children) => {
                     links.extend(reference_links_from_spans(children));
                 }
                 InlineSpan::Link(link) => links.push(link.clone()),
@@ -1072,10 +1256,11 @@ mod tests {
             "",
             "Plain ASCII without any inline syntax delimiters.",
             "Plain UTF-8 without syntax: äöü ß 日本語 🚀 café.",
-            "See **bold**, *italic*, `code`, [[4wElC0mE1a]], [[5cOrEdEs1g:b1pR0p|Übersicht 🚀]].",
-            "UTF-8 adjacent to delimiters: ä**ö**ü*ß*`漢`[[4wElC0mE1a|日本語]]🚀",
-            "Code suppresses links: `[[4wElC0mE1a]]` while **[[4wElC0mE1a]]** and *[[5cOrEdEs1g|Ref]]* extract.",
-            "External links: **[Spec](https://example.com)** and *file:///tmp/demo* and [Dir](/tmp/a).",
+            "See **bold**, *italic*, ~~struck~~, ==marked==, `code`, [[4wElC0mE1a]], [[5cOrEdEs1g:b1pR0p|Übersicht 🚀]].",
+            "UTF-8 adjacent to delimiters: ä**ö**ü*ß*~~é~~==漢==`漢`[[4wElC0mE1a|日本語]]🚀",
+            "Code suppresses links: `[[4wElC0mE1a]]` while **[[4wElC0mE1a]]**, *[[5cOrEdEs1g|Ref]]*, ~~[[4wElC0mE1a]]~~, and ==[[5cOrEdEs1g|Key]]== extract.",
+            "External links: **[Spec](https://example.com)**, *file:///tmp/demo*, ~~[Old](https://example.org/old)~~, ==https://example.com/key==, and [Dir](/tmp/a).",
+            "Equations and guards: a == 1 and b == 2, a === b, ==start a == 1 end==, ~50, ~~unclosed, and ====",
             "🚀https://example.com/utf8-adjacent",
             "Unclosed **bold and *italic and `code and [single] bracket",
             "Empty delimiters **** and *** and ** and `` and [[]]",
@@ -1161,6 +1346,161 @@ mod tests {
         assert_eq!(
             parse_inline("ühttps://example.com/no-boundary"),
             vec![InlineSpan::Text("ühttps://example.com/no-boundary".into())]
+        );
+    }
+
+    #[test]
+    fn parse_inline_supports_strikethrough_and_highlight_with_nested_links_and_guards() {
+        let input = "Drop ~~old [[4wElC0mE1a|Legacy]] and [Ref](https://example.com/old)~~ and keep ==key [[5cOrEdEs1g:b1]] and https://example.org/key== plus `~~verbatim~~ ==verbatim==`.";
+        let spans = parse_inline(input);
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Text("Drop ".into()),
+                InlineSpan::Strikethrough(vec![
+                    InlineSpan::Text("old ".into()),
+                    InlineSpan::Link(InlineLink {
+                        label: Some("Legacy".into()),
+                        target_block_path: None,
+                        target_entity_id: "4wElC0mE1a".into(),
+                    }),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::ExternalLink(ExternalLink {
+                        kind: ExternalLinkKind::Url,
+                        label: Some("Ref".into()),
+                        target: "https://example.com/old".into(),
+                    }),
+                ]),
+                InlineSpan::Text(" and keep ".into()),
+                InlineSpan::Highlight(vec![
+                    InlineSpan::Text("key ".into()),
+                    InlineSpan::Link(InlineLink {
+                        label: None,
+                        target_block_path: Some("b1".into()),
+                        target_entity_id: "5cOrEdEs1g".into(),
+                    }),
+                    InlineSpan::Text(" and ".into()),
+                    InlineSpan::ExternalLink(ExternalLink {
+                        kind: ExternalLinkKind::Url,
+                        label: None,
+                        target: "https://example.org/key".into(),
+                    }),
+                ]),
+                InlineSpan::Text(" plus ".into()),
+                InlineSpan::Code("~~verbatim~~ ==verbatim==".into()),
+                InlineSpan::Text(".".into()),
+            ]
+        );
+
+        let (plain_text, links) = extract_plain_text_and_links(input);
+        assert_eq!(
+            plain_text,
+            "Drop old Legacy and Ref and keep key 5cOrEdEs1g and https://example.org/key plus ~~verbatim~~ ==verbatim==."
+        );
+        assert_eq!(links.len(), 2);
+
+        // No cross-nesting across formatting delimiters.
+        assert_eq!(
+            parse_inline("~~**raw** ==raw==~~ ==**raw** ~~raw~~=="),
+            vec![
+                InlineSpan::Strikethrough(vec![InlineSpan::Text("**raw** ==raw==".into())]),
+                InlineSpan::Text(" ".into()),
+                InlineSpan::Highlight(vec![InlineSpan::Text("**raw** ~~raw~~".into())]),
+            ]
+        );
+
+        // Flanking, equality, tilde, and empty delimiter guards stay strictly literal.
+        let literal_cases = [
+            "~50 meters~",
+            "~/Notes",
+            "unclosed ~~text",
+            "~~~~",
+            "~~~",
+            "a = b",
+            "a == b",
+            "a == 1 and b == 2",
+            "a === 1 && b === 2",
+            "a===b===c",
+            "====",
+            "== spaced ==",
+            "== leading space==",
+            "==trailing space ==",
+            "==\nmultiline\n==",
+            "===foo==",
+            "==foo===",
+            "==foo=====",
+            "approx~",
+            "x=",
+            "http:",
+            "http:/",
+        ];
+        for case in literal_cases {
+            assert_eq!(
+                parse_inline(case),
+                vec![InlineSpan::Text(case.into())],
+                "non-formatting delimiter input must stay literal text: `{case}`"
+            );
+        }
+        assert_eq!(
+            parse_inline("~~a~~"),
+            vec![InlineSpan::Strikethrough(vec![InlineSpan::Text(
+                "a".into()
+            )])]
+        );
+        assert_eq!(
+            parse_inline("==a=="),
+            vec![InlineSpan::Highlight(vec![InlineSpan::Text("a".into())])]
+        );
+
+        // Mixed literal `==` operators alongside real highlights and UTF-8 / emoji boundaries.
+        assert_eq!(
+            parse_inline("a == 1 and ==real mark== and ==start a == 1 end== and ä==🚀==ü ~~🚀~~"),
+            vec![
+                InlineSpan::Text("a == 1 and ".into()),
+                InlineSpan::Highlight(vec![InlineSpan::Text("real mark".into())]),
+                InlineSpan::Text(" and ".into()),
+                InlineSpan::Highlight(vec![InlineSpan::Text("start a == 1 end".into())]),
+                InlineSpan::Text(" and ä".into()),
+                InlineSpan::Highlight(vec![InlineSpan::Text("🚀".into())]),
+                InlineSpan::Text("ü ".into()),
+                InlineSpan::Strikethrough(vec![InlineSpan::Text("🚀".into())]),
+            ]
+        );
+
+        // Unclosed `~~` and `==` still allow subsequent links to parse.
+        assert_eq!(
+            parse_inline("~~open [[4wElC0mE1a]] ==open [[5cOrEdEs1g]]"),
+            vec![
+                InlineSpan::Text("~~open ".into()),
+                InlineSpan::Link(InlineLink {
+                    label: None,
+                    target_block_path: None,
+                    target_entity_id: "4wElC0mE1a".into(),
+                }),
+                InlineSpan::Text(" ==open ".into()),
+                InlineSpan::Link(InlineLink {
+                    label: None,
+                    target_block_path: None,
+                    target_entity_id: "5cOrEdEs1g".into(),
+                }),
+            ]
+        );
+
+        // Span budget and O(N) adversarial inputs stay bounded and linear.
+        let many_struck = "~~[[4wElC0mE1a]]~~ ".repeat(MAX_INLINE_SPANS + 20);
+        assert!(count_total_spans(&parse_inline(&many_struck)) <= MAX_INLINE_SPANS);
+        let many_highlighted = "==[[4wElC0mE1a]]== ".repeat(MAX_INLINE_SPANS + 20);
+        assert!(count_total_spans(&parse_inline(&many_highlighted)) <= MAX_INLINE_SPANS);
+
+        let adversarial = format!(
+            "{}{}{}",
+            "~".repeat(20_000),
+            "=".repeat(20_000),
+            "==x ".repeat(10_000),
+        );
+        assert_eq!(
+            parse_inline(&adversarial),
+            vec![InlineSpan::Text(adversarial)]
         );
     }
 }

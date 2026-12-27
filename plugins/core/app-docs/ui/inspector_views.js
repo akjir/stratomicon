@@ -45,10 +45,12 @@ const MIN_TEXTAREA_HEIGHT_PX = 72;
  * }>}
  */
 const OUTLINE_CACHE = new WeakMap();
-/** @type {Array<{ formatKind: "bold" | "code" | "italic" | "link", label: string, title: string }>} */
+/** @type {Array<{ formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough", label: string, title: string }>} */
 const TOOLBAR_ACTIONS = [
     { formatKind: "bold", label: "Bold", title: "Bold (Ctrl+B)" },
     { formatKind: "italic", label: "Italic", title: "Italic (Ctrl+I)" },
+    { formatKind: "strikethrough", label: "Strikethrough", title: "Strikethrough (Ctrl+Shift+X)" },
+    { formatKind: "highlight", label: "Highlight", title: "Highlight (Ctrl+Shift+H)" },
     { formatKind: "code", label: "Code", title: "Inline code (Ctrl+E)" },
     { formatKind: "link", label: "Link", title: "Insert interlink (Ctrl+L or [[)" },
 ];
@@ -111,9 +113,9 @@ export function autoSizeTextarea(textarea) {
 }
 
 /**
- * Builds a compact inline formatting bar (`Bold`, `Italic`, `Code`, `Link`) without stealing focus.
+ * Builds a compact inline formatting bar (`Bold`, `Italic`, `Strikethrough`, `Highlight`, `Code`, `Link`) without stealing focus.
  * @param {Document} documentObject DOM document factory.
- * @param {(formatKind: "bold" | "code" | "italic" | "link") => void} onFormat Action handler.
+ * @param {(formatKind: "bold" | "code" | "highlight" | "italic" | "link" | "strikethrough") => void} onFormat Action handler.
  * @returns {HTMLDivElement}
  */
 export function createFormattingToolbar(documentObject, onFormat) {

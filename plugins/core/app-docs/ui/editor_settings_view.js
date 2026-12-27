@@ -17,6 +17,7 @@ const WORKSPACE_SHORTCUT_ROWS = Object.freeze([
     ["Ctrl+N", "Create a new entity or instantiate a template"],
     ["Ctrl+Z / Ctrl+Shift+Z", "Undo or redo structured document edits"],
     ["Ctrl+B / I / E / L", "Format bold, italic, inline code, or insert interlink"],
+    ["Ctrl+Shift+X / H", "Format strikethrough or highlight"],
     ["Ctrl+Enter", "Commit active inline block edit"],
     ["F2", "Rename selected file or folder in the file tree"],
     ["Tab / Shift+Tab", "Indent or outdent in Raw edit mode"],
