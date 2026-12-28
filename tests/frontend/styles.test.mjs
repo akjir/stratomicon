@@ -2224,3 +2224,105 @@ test("app-docs.css reserves stable scrollbar gutter on .workspace-scroll to avoi
         ".workspace-scroll must reserve scrollbar-gutter: stable so showing Add block bar never shifts layout"
     );
 });
+
+test("app-docs.css aligns nested tree chevrons under parent first letters with compact non-cramped spacing", () => {
+    const appDocsStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+    const rowBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.tree-folder-row,\s*\n\.tree-file-item\s*\{([^}]*)\}/,
+        ".tree-folder-row, .tree-file-item"
+    );
+    const chevronBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.tree-folder-chevron\s*\{([^}]*)\}/,
+        ".tree-folder-chevron"
+    );
+    const childrenBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.tree-folder-children\s*\{([^}]*)\}/,
+        ".tree-folder-children"
+    );
+    const fileItemBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n\n)\.tree-file-item\s*\{([^}]*)\}/,
+        ".tree-file-item"
+    );
+    const showMoreBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.tree-show-more-btn\s*\{([^}]*)\}/,
+        ".tree-show-more-btn"
+    );
+    const renamingBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.tree-file-item-renaming,\s*\n\.tree-folder-row\.tree-folder-row-renaming\s*\{([^}]*)\}/,
+        ".tree-file-item-renaming, .tree-folder-row.tree-folder-row-renaming"
+    );
+
+    const rowPaddingMatch = rowBody.match(/padding:\s*(\d+)px\s+(\d+)px;/);
+    const rowGapMatch = rowBody.match(/gap:\s*(\d+)px;/);
+    const chevronWidthMatch = chevronBody.match(/width:\s*(\d+)px;/);
+    const childrenMarginMatch = childrenBody.match(/margin-left:\s*(\d+)px;/);
+    const childrenPaddingMatch = childrenBody.match(/padding-left:\s*(\d+)px;/);
+    const filePaddingLeftMatch = fileItemBody.match(/padding-left:\s*(\d+)px;/);
+    const showMorePaddingMatch = showMoreBody.match(/padding:\s*(\d+)px\s+(\d+)px;/);
+    const renamingPaddingMatch = renamingBody.match(/padding:\s*(\d+)px\s+(\d+)px;/);
+
+    assert.ok(rowPaddingMatch, "tree rows must define vertical and horizontal padding");
+    assert.ok(rowGapMatch, "tree rows must define flex gap");
+    assert.ok(chevronWidthMatch, ".tree-folder-chevron must define width");
+    assert.ok(childrenMarginMatch, ".tree-folder-children must define margin-left");
+    assert.ok(childrenPaddingMatch, ".tree-folder-children must define padding-left");
+    assert.ok(filePaddingLeftMatch, ".tree-file-item must define padding-left");
+    assert.ok(showMorePaddingMatch, ".tree-show-more-btn must define padding");
+    assert.ok(renamingPaddingMatch, "inline rename rows must define compact symmetric padding");
+    assert.ok(
+        childrenBody.includes("border-left: 1px solid var(--border-subtle);"),
+        ".tree-folder-children must keep 1px subtle indent guide"
+    );
+
+    const rowPaddingY = Number.parseInt(rowPaddingMatch[1], 10);
+    const rowPaddingX = Number.parseInt(rowPaddingMatch[2], 10);
+    const rowGap = Number.parseInt(rowGapMatch[1], 10);
+    const chevronWidth = Number.parseInt(chevronWidthMatch[1], 10);
+    const guideMarginLeft = Number.parseInt(childrenMarginMatch[1], 10);
+    const guidePaddingLeft = Number.parseInt(childrenPaddingMatch[1], 10);
+    const filePaddingLeft = Number.parseInt(filePaddingLeftMatch[1], 10);
+    const showMorePaddingY = Number.parseInt(showMorePaddingMatch[1], 10);
+    const showMorePaddingX = Number.parseInt(showMorePaddingMatch[2], 10);
+    const renamingPaddingY = Number.parseInt(renamingPaddingMatch[1], 10);
+    const renamingPaddingX = Number.parseInt(renamingPaddingMatch[2], 10);
+
+    assert.equal(rowPaddingY, 3, "tree rows should slightly tighten vertical padding to 3px");
+    assert.equal(rowPaddingX, 6, "tree rows should use 6px horizontal padding");
+    assert.equal(rowGap, 6, "tree rows should keep 6px gap");
+    assert.equal(chevronWidth, 10, "folder chevron box should use 10px width");
+    assert.equal(guidePaddingLeft, 4, "tree children should keep 4px breathing clearance past the guide line");
+    assert.equal(
+        guideMarginLeft,
+        rowPaddingX + chevronWidth / 2 - 1,
+        "1px vertical guide line must stay centered beneath the parent folder chevron"
+    );
+
+    const indentStep = guideMarginLeft + 1 + guidePaddingLeft;
+    const parentTextStart = rowPaddingX + chevronWidth + rowGap;
+    const childChevronCenter = rowPaddingX + chevronWidth / 2 + indentStep;
+    assert.equal(indentStep, 15, "per-level tree indentation should tighten from 22px to 15px");
+    assert.ok(
+        childChevronCenter >= parentTextStart && childChevronCenter <= parentTextStart + 6,
+        `child chevron center (${childChevronCenter}px) must sit under parent first letter starting at ${parentTextStart}px`
+    );
+
+    assert.equal(filePaddingLeft, 10, "file rows should keep 10px left padding for balanced active-pill inset");
+    assert.equal(showMorePaddingY, rowPaddingY, "show-more button vertical padding must match tree rows");
+    assert.equal(showMorePaddingX, filePaddingLeft, "show-more button left alignment must match file rows");
+    assert.equal(
+        renamingPaddingY,
+        rowPaddingY - 2,
+        "inline rename row vertical padding + 1px border + 1px input padding must preserve row height"
+    );
+    assert.equal(
+        renamingPaddingX,
+        rowPaddingX - 1,
+        "inline rename row horizontal padding + 1px border must keep folder chevron and file text stationary"
+    );
+});
