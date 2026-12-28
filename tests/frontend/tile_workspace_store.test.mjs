@@ -5325,3 +5325,355 @@ test("ribbon bar supports vertical and horizontal pointer drag-and-drop reorder,
     assert.equal(documentObject.querySelector(".tile-drag-ghost"), null, "dispose must remove ribbon drag ghost");
     assert.equal(documentObject.listenerCount(), 0, "dispose must remove click suppression listeners");
 });
+
+test("fast switcher displays normalized distinct subtitles, omits empty/null/title-identical subtitles, and stays XSS-inert", (t) => {
+    const documentObject = createMockDocument();
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const distinctWindow = store.spawnWindow("mock-notes:doc", {
+        subtitle: "  docs/design/architecture.nom\n\t  ",
+        title: "Architecture",
+    });
+    store.spawnWindow("mock-notes:doc", {
+        subtitle: "",
+        title: "Scratch",
+    });
+    store.spawnWindow("mock-notes:doc", {
+        subtitle: "   \t\n  ",
+        title: "Gallery",
+    });
+    store.spawnWindow("mock-notes:doc", {
+        subtitle: "diagram.png",
+        title: "diagram.png",
+    });
+    store.spawnWindow("mock-notes:doc", {
+        subtitle: "  Overview\n",
+        title: "Overview",
+    });
+    const xssPayload = '<img src=x onerror="window.__xss=1"><script>evil()</script>';
+    store.spawnWindow("mock-notes:doc", {
+        subtitle: xssPayload,
+        title: "Untrusted",
+    });
+    store.focusWindow(distinctWindow.windowId);
+
+    const switcher = createFastSwitcher({
+        documentObject,
+        onCloseWindow: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    t.after(() => switcher.dispose());
+
+    switcher.open({ initialScope: "workspace" });
+    const dialog = documentObject.querySelector(".tile-switcher-dialog");
+    const rowsByTitle = new Map();
+    for (const row of dialog.querySelectorAll(".tile-switcher-row")) {
+        const titleText = row.querySelector(".tile-switcher-row-title-text")?.textContent ?? "";
+        rowsByTitle.set(titleText, row);
+    }
+
+    const distinctRow = rowsByTitle.get("Architecture");
+    assert.ok(distinctRow, "distinct subtitle window row must render title inside .tile-switcher-row-title-text");
+    const distinctSubtitle = distinctRow.querySelector(".tile-switcher-row-subtitle");
+    assert.ok(distinctSubtitle, "distinct non-empty subtitle must render .tile-switcher-row-subtitle");
+    assert.equal(distinctSubtitle.textContent, "docs/design/architecture.nom");
+    assert.equal(distinctSubtitle.title, "docs/design/architecture.nom");
+    assert.equal(
+        distinctRow.querySelector(".tile-switcher-pill-accent")?.textContent,
+        "Focused",
+        "focused pill must remain intact alongside subtitle"
+    );
+    assert.equal(
+        distinctRow.querySelector(".tile-switcher-row-meta")?.textContent,
+        "WS 1 | mock-notes",
+        "workspace and plugin metadata must stay intact below subtitle"
+    );
+    const infoChildren = [...distinctRow.querySelector(".tile-switcher-row-info").children].map(
+        (child) => child.className
+    );
+    assert.deepEqual(
+        infoChildren,
+        ["tile-switcher-row-title", "tile-switcher-row-subtitle", "tile-switcher-row-meta"],
+        "subtitle line must sit cleanly between title and metadata"
+    );
+
+    for (const omittedTitle of ["Scratch", "Gallery", "diagram.png", "Overview"]) {
+        const row = rowsByTitle.get(omittedTitle);
+        assert.ok(row, `window row for ${omittedTitle} must render`);
+        assert.equal(
+            row.querySelector(".tile-switcher-row-subtitle"),
+            null,
+            `subtitle must be omitted for ${omittedTitle}`
+        );
+    }
+
+    const xssRow = rowsByTitle.get("Untrusted");
+    assert.ok(xssRow, "XSS test window row must render");
+    const xssSubtitle = xssRow.querySelector(".tile-switcher-row-subtitle");
+    assert.ok(xssSubtitle, "XSS payload subtitle must render via textContent");
+    assert.equal(xssSubtitle.textContent, xssPayload);
+    assert.equal(xssSubtitle.children.length, 0, "XSS subtitle must not inject DOM children");
+    assert.equal(xssRow.querySelector("img"), null, "XSS subtitle must not create img nodes");
+    assert.equal(xssRow.querySelector("script"), null, "XSS subtitle must not create script nodes");
+
+    // Verify null and undefined record.subtitle values from custom store records are also omitted safely.
+    const nullRecord = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState(),
+        icon: "documents",
+        pluginId: "mock-notes",
+        subtitle: null,
+        title: "NullSub",
+        typeId: "mock-notes:doc",
+        windowId: "win-null",
+        workspaceId: 1,
+    };
+    const undefinedRecord = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState(),
+        icon: "documents",
+        pluginId: "mock-notes",
+        title: "UndefinedSub",
+        typeId: "mock-notes:doc",
+        windowId: "win-undef",
+        workspaceId: 1,
+    };
+    const syntheticStore = {
+        getActiveWorkspace: () => ({ focusedWindowId: "win-null", id: 1, label: null, mruWindowIds: ["win-null", "win-undef"] }),
+        getActiveWorkspaceId: () => 1,
+        getAllWindows: () => [nullRecord, undefinedRecord],
+        getWindow: (id) => (id === "win-null" ? nullRecord : id === "win-undef" ? undefinedRecord : null),
+        getWindowTypes: () => [],
+        getWorkspace: () => ({ id: 1, label: null }),
+        getWorkspaceWindows: () => [nullRecord, undefinedRecord],
+        subscribe: () => () => {},
+    };
+    const syntheticDocument = createMockDocument();
+    const syntheticSwitcher = createFastSwitcher({
+        documentObject: syntheticDocument,
+        onCloseWindow: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store: syntheticStore,
+    });
+    t.after(() => syntheticSwitcher.dispose());
+    syntheticSwitcher.open({ initialScope: "workspace" });
+    const syntheticRows = syntheticDocument.querySelectorAll(".tile-switcher-row");
+    assert.equal(syntheticRows.length, 2);
+    for (const row of syntheticRows) {
+        assert.equal(
+            row.querySelector(".tile-switcher-row-subtitle"),
+            null,
+            "null or undefined subtitle must be omitted cleanly"
+        );
+    }
+
+    // Verify overlays.css enforces single-line ellipsis and non-shrinking pills/actions with Tier 2 tokens.
+    const overlaysCss = fs.readFileSync(
+        path.join(REPOSITORY_ROOT, "frontend", "styles", "overlays.css"),
+        "utf8"
+    );
+    assert.match(
+        overlaysCss,
+        /\.tile-switcher-row-title-text\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+        "overlays.css must ellipsize long titles without displacing pills"
+    );
+    assert.match(
+        overlaysCss,
+        /\.tile-switcher-row-subtitle\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;[^}]*color:\s*var\(--text-muted\);/s,
+        "overlays.css must style .tile-switcher-row-subtitle with single-line ellipsis and Tier 2 --text-muted token"
+    );
+    assert.match(
+        overlaysCss,
+        /\.tile-switcher-row-actions\s*\{[^}]*flex-shrink:\s*0;/s,
+        "overlays.css must keep row action buttons from shrinking on narrow viewports"
+    );
+    assert.match(
+        overlaysCss,
+        /\.tile-switcher-pill\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s,
+        "overlays.css must keep switcher pills intact without wrapping or shrinking"
+    );
+});
+
+test("fast switcher filters open windows by record.subtitle in workspace and all scopes without changing launch or commands scopes", (t) => {
+    const documentObject = createMockDocument();
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const alphaWindow = store.spawnWindow("mock-notes:doc", {
+        subtitle: "projects/alpha/index.nom",
+        title: "Index",
+    });
+    store.spawnWindow("mock-notes:doc", {
+        subtitle: "archive/legacy/index.nom",
+        title: "Index",
+    });
+    store.spawnWindow("mock-board:kanban", {
+        subtitle: "/mnt/shared/q4-roadmap",
+        title: "Tracker",
+        workspaceId: 2,
+    });
+    store.focusWindow(alphaWindow.windowId);
+
+    const switcher = createFastSwitcher({
+        documentObject,
+        getCommands: () => [{ id: "shell:open-settings", title: "Open settings" }],
+        onCloseWindow: () => {},
+        onExecuteCommand: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    t.after(() => switcher.dispose());
+
+    switcher.open({ initialScope: "workspace" });
+    const dialog = documentObject.querySelector(".tile-switcher-dialog");
+    const input = dialog.querySelector(".tile-switcher-input");
+    const scopeButtons = dialog.querySelectorAll(".tile-switcher-scope-btn");
+
+    // Workspace scope: case-insensitive match against record.subtitle disambiguates same-title windows.
+    input.value = "LEGACY";
+    input.dispatchEvent({ type: "input" });
+    const workspaceMatches = dialog.querySelectorAll(".tile-switcher-row");
+    assert.equal(workspaceMatches.length, 1, "workspace scope must match only the window whose subtitle contains query");
+    assert.equal(
+        workspaceMatches[0].querySelector(".tile-switcher-row-subtitle")?.textContent,
+        "archive/legacy/index.nom"
+    );
+
+    // Workspace scope does not include WS 2 windows even when subtitle matches.
+    input.value = "q4-roadmap";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(
+        dialog.querySelectorAll(".tile-switcher-row").length,
+        0,
+        "workspace scope must not leak other-workspace subtitle matches"
+    );
+
+    // All workspaces scope: case-insensitive subtitle match finds WS 2 window.
+    scopeButtons[1].click();
+    input.value = "Q4-ROADMAP";
+    input.dispatchEvent({ type: "input" });
+    const allMatches = dialog.querySelectorAll(".tile-switcher-row");
+    assert.equal(allMatches.length, 1, "all scope must match window subtitle across workspaces");
+    assert.equal(allMatches[0].querySelector(".tile-switcher-row-subtitle")?.textContent, "/mnt/shared/q4-roadmap");
+    assert.equal(allMatches[0].querySelector(".tile-switcher-row-meta")?.textContent, "WS 2 | mock-board");
+
+    // Launch scope: must ignore open window subtitles and continue matching launchable window types.
+    scopeButtons[2].click();
+    input.value = "archive/legacy";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(dialog.querySelectorAll(".tile-switcher-row").length, 0, "launch scope must not match window subtitles");
+    input.value = "Task board";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(dialog.querySelectorAll(".tile-switcher-row").length, 1, "launch scope must still match window types");
+
+    // Commands scope and '>' prefix: must ignore open window subtitles and continue matching commands.
+    scopeButtons[3].click();
+    input.value = "archive/legacy";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(dialog.querySelectorAll(".tile-switcher-row").length, 0, "commands scope must not match window subtitles");
+    input.value = "> settings";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(
+        dialog.querySelector(".tile-switcher-row")?.dataset.commandId,
+        "shell:open-settings",
+        "commands prefix mode must still match commands"
+    );
+});
+
+test("fast switcher re-renders subtitle and active filter results live on updateWindowMeta and windowShell.setSubtitle", (t) => {
+    const documentObject = createMockDocument();
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const targetWindow = store.spawnWindow("mock-notes:doc", {
+        subtitle: "",
+        title: "README",
+    });
+    const windowShell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: (windowId, patch) => store.updateWindowMeta(windowId, patch),
+        },
+        documentObject,
+        record: targetWindow,
+    });
+    t.after(() => windowShell.dispose());
+
+    const switcher = createFastSwitcher({
+        documentObject,
+        onCloseWindow: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    t.after(() => switcher.dispose());
+
+    switcher.open({ initialScope: "workspace" });
+    const dialog = documentObject.querySelector(".tile-switcher-dialog");
+    const input = dialog.querySelector(".tile-switcher-input");
+
+    assert.equal(
+        dialog.querySelector(".tile-switcher-row-subtitle"),
+        null,
+        "subtitle must initially be absent"
+    );
+
+    // Updating subtitle through windowShell.setSubtitle emits window-meta and updates open switcher live.
+    windowShell.windowShellApi.setSubtitle("guides/intro/readme.nom");
+    assert.equal(
+        dialog.querySelector(".tile-switcher-row-subtitle")?.textContent,
+        "guides/intro/readme.nom",
+        "windowShell.setSubtitle must update open switcher live"
+    );
+
+    // Active subtitle filter updates live when subtitle changes via updateWindowMeta.
+    input.value = "guides/intro";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(dialog.querySelectorAll(".tile-switcher-row").length, 1);
+
+    store.updateWindowMeta(targetWindow.windowId, { subtitle: "specs/final/readme.nom" });
+    assert.equal(
+        dialog.querySelectorAll(".tile-switcher-row").length,
+        0,
+        "stale subtitle filter must drop window live after subtitle changes"
+    );
+
+    input.value = "specs/final";
+    input.dispatchEvent({ type: "input" });
+    assert.equal(dialog.querySelectorAll(".tile-switcher-row").length, 1);
+    assert.equal(
+        dialog.querySelector(".tile-switcher-row-subtitle")?.textContent,
+        "specs/final/readme.nom"
+    );
+
+    // Setting subtitle equal to title or clearing it removes the subtitle line live.
+    input.value = "";
+    input.dispatchEvent({ type: "input" });
+    store.updateWindowMeta(targetWindow.windowId, { subtitle: "README" });
+    assert.equal(
+        dialog.querySelector(".tile-switcher-row-subtitle"),
+        null,
+        "title-identical subtitle update must hide subtitle line live"
+    );
+
+    store.updateWindowMeta(targetWindow.windowId, { subtitle: "docs/readme.nom" });
+    assert.equal(dialog.querySelector(".tile-switcher-row-subtitle")?.textContent, "docs/readme.nom");
+
+    windowShell.windowShellApi.setSubtitle(null);
+    assert.equal(
+        dialog.querySelector(".tile-switcher-row-subtitle"),
+        null,
+        "clearing subtitle via windowShell.setSubtitle(null) must remove subtitle line live"
+    );
+});

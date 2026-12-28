@@ -245,18 +245,46 @@
 .tile-switcher-row-info {
     flex: 1;
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
 }
 
 .tile-switcher-row-title {
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     font-size: 13px;
     font-weight: 600;
+    line-height: 1.35;
+    color: var(--text);
+}
+
+.tile-switcher-row-title-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tile-switcher-row-subtitle {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--text-muted);
 }
 
 .tile-switcher-row-meta {
-    font-size: 11.5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    line-height: 1.35;
     color: var(--text-muted);
 }
 
@@ -264,16 +292,24 @@
     display: flex;
     align-items: center;
     gap: 2px;
+    flex-shrink: 0;
+}
+
+.tile-switcher-row .tile-kbd {
+    flex-shrink: 0;
 }
 
 .tile-switcher-pill {
     font-size: 10.5px;
     font-weight: 500;
+    line-height: 1.35;
     padding: 1px 6px;
     border-radius: 999px;
     background: var(--surface-alt);
     border: 1px solid var(--border-subtle);
     color: var(--text-muted);
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 .tile-switcher-pill-accent {

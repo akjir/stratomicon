@@ -9,7 +9,7 @@
 
 import { collectFocusableElements, restoreFocusSafely } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
-import { isTypeLaunchable } from "./types.js";
+import { MAX_TITLE_LENGTH, isTypeLaunchable, sanitizeLabel } from "./types.js";
 
 const COMMAND_PREFIX_PATTERN = /^\s*>+\s*/;
 const SCOPE_ORDER = Object.freeze(["workspace", "all", "launch", "commands"]);
@@ -252,24 +252,28 @@ export function createFastSwitcher(options) {
             });
         }
 
-        const filteredWindows = windowRecords
-            .filter((record) => {
-                if (!query) {
-                    return true;
-                }
-                return (
-                    record.title.toLowerCase().includes(query) ||
-                    record.pluginId.toLowerCase().includes(query) ||
-                    `ws ${record.workspaceId}`.includes(query)
-                );
-            })
-            .map((record) => ({
+        /** @type {Array<{ isFocused: boolean, kind: "window", record: TileWindowRecord, subtitle: string }>} */
+        const filteredWindows = [];
+        for (const record of windowRecords) {
+            const subtitle = resolveWindowSubtitle(record.subtitle, record.title);
+            if (
+                query.length > 0 &&
+                !record.title.toLowerCase().includes(query) &&
+                !(subtitle.length > 0 && subtitle.toLowerCase().includes(query)) &&
+                !record.pluginId.toLowerCase().includes(query) &&
+                !`ws ${record.workspaceId}`.includes(query)
+            ) {
+                continue;
+            }
+            filteredWindows.push({
                 isFocused:
                     record.workspaceId === activeWorkspaceId &&
                     activeWorkspace?.focusedWindowId === record.windowId,
                 kind: "window",
                 record,
-            }));
+                subtitle,
+            });
+        }
 
         if (query.length > 0) {
             const matchingTypes = getLaunchableWindowTypes()
@@ -328,14 +332,17 @@ export function createFastSwitcher(options) {
             row.dataset.selected = index === selectedIndex ? "true" : "false";
 
             if (entry.kind === "window") {
-                const { record } = entry;
+                const { record, subtitle } = entry;
                 const leadIcon = createShellIcon(documentObject, record.icon, "ui-icon-xs");
                 const info = documentObject.createElement("div");
                 info.className = "tile-switcher-row-info";
 
                 const titleLine = documentObject.createElement("div");
                 titleLine.className = "tile-switcher-row-title";
-                titleLine.textContent = record.title;
+                const titleText = documentObject.createElement("span");
+                titleText.className = "tile-switcher-row-title-text";
+                titleText.textContent = record.title;
+                titleLine.appendChild(titleText);
                 if (entry.isFocused) {
                     const activeBadge = documentObject.createElement("span");
                     activeBadge.className = "tile-switcher-pill tile-switcher-pill-accent";
@@ -345,13 +352,21 @@ export function createFastSwitcher(options) {
 
                 const metaLine = documentObject.createElement("div");
                 metaLine.className = "tile-switcher-row-meta";
-                const ws = store.getWorkspace(record.workspaceId);
-                const wsLabel = ws?.label
-                    ? `WS ${record.workspaceId}: ${ws.label}`
+                const workspace = store.getWorkspace(record.workspaceId);
+                const workspaceLabel = workspace?.label
+                    ? `WS ${record.workspaceId}: ${workspace.label}`
                     : `WS ${record.workspaceId}`;
-                metaLine.textContent = `${wsLabel} | ${record.pluginId}`;
+                metaLine.textContent = `${workspaceLabel} | ${record.pluginId}`;
 
-                info.append(titleLine, metaLine);
+                if (subtitle.length > 0) {
+                    const subtitleLine = documentObject.createElement("div");
+                    subtitleLine.className = "tile-switcher-row-subtitle";
+                    subtitleLine.textContent = subtitle;
+                    subtitleLine.title = subtitle;
+                    info.append(titleLine, subtitleLine, metaLine);
+                } else {
+                    info.append(titleLine, metaLine);
+                }
 
                 const rowActions = documentObject.createElement("div");
                 rowActions.className = "tile-switcher-row-actions";
@@ -392,7 +407,10 @@ export function createFastSwitcher(options) {
 
                 const titleLine = documentObject.createElement("div");
                 titleLine.className = "tile-switcher-row-title";
-                titleLine.textContent = typeSpec.title;
+                const titleText = documentObject.createElement("span");
+                titleText.className = "tile-switcher-row-title-text";
+                titleText.textContent = typeSpec.title;
+                titleLine.appendChild(titleText);
 
                 const launchPill = documentObject.createElement("span");
                 launchPill.className = "tile-switcher-pill";
@@ -584,7 +602,10 @@ function renderCommandRow(documentObject, row, command) {
 
     const titleLine = documentObject.createElement("div");
     titleLine.className = "tile-switcher-row-title";
-    titleLine.textContent = command.title;
+    const titleText = documentObject.createElement("span");
+    titleText.className = "tile-switcher-row-title-text";
+    titleText.textContent = command.title;
+    titleLine.appendChild(titleText);
     info.appendChild(titleLine);
 
     const metaParts = [command.category, command.pluginId, command.description]
@@ -604,4 +625,20 @@ function renderCommandRow(documentObject, row, command) {
         shortcutBadge.textContent = command.shortcut.trim();
         row.appendChild(shortcutBadge);
     }
+}
+
+/**
+ * Normalizes an optional window subtitle for Fast Switcher display and search.
+ * Returns an empty string when absent, whitespace-only, or identical to the window title.
+ * @param {unknown} rawSubtitle Candidate window subtitle.
+ * @param {unknown} rawTitle Window title to deduplicate against.
+ * @returns {string}
+ */
+function resolveWindowSubtitle(rawSubtitle, rawTitle) {
+    const normalizedSubtitle = sanitizeLabel(rawSubtitle, MAX_TITLE_LENGTH, "");
+    if (normalizedSubtitle.length === 0) {
+        return "";
+    }
+    const normalizedTitle = sanitizeLabel(rawTitle, MAX_TITLE_LENGTH, "");
+    return normalizedSubtitle === normalizedTitle ? "" : normalizedSubtitle;
 }
