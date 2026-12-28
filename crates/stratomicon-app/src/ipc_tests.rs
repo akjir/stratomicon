@@ -808,6 +808,7 @@ fn platform_ipc_errors_serialize_stable_codes_and_sentence_case_messages() {
             IpcError::FolderPickerUnavailable,
             "folder_picker_unavailable",
         ),
+        (IpcError::InvalidClipboardFiles, "invalid_clipboard_files"),
         (IpcError::InvalidClipboardText, "invalid_clipboard_text"),
     ];
 

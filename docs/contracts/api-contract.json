@@ -7675,6 +7675,43 @@
         "method": null
       },
       "errorCodes": [
+        "clipboard_write_failed",
+        "invalid_clipboard_files"
+      ],
+      "frontend": {
+        "method": "writeClipboardFiles",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "write_clipboard_files",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ paths: string[] }",
+      "responseType": "boolean",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "write_clipboard_files",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
         "clipboard_text_too_large",
         "clipboard_write_failed",
         "invalid_clipboard_text"
@@ -7765,7 +7802,7 @@
     },
     {
       "code": "clipboard_write_failed",
-      "description": "Writing text to the native OS clipboard failed.",
+      "description": "Writing content to the native OS clipboard failed.",
       "httpStatus": null,
       "source": "app"
     },
@@ -8026,6 +8063,12 @@
       "description": "Target block position is invalid or out of range.",
       "httpStatus": 400,
       "source": "core"
+    },
+    {
+      "code": "invalid_clipboard_files",
+      "description": "Clipboard file-list paths failed local-path validation, exceeded bounds, or were missing.",
+      "httpStatus": null,
+      "source": "app"
     },
     {
       "code": "invalid_clipboard_text",

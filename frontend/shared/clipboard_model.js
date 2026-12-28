@@ -17,10 +17,11 @@ import {
     normalizeClipboardEffect,
     normalizeTransferTypes,
 } from "./data_transfer.js";
-import { validateClipboardText } from "./clipboard.js";
+import { validateClipboardFilePaths, validateClipboardText } from "./clipboard.js";
 
-const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g;
-const UNSAFE_CONTROL_OR_BIDI_PATTERN = /[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g;
+const UNSAFE_CONTROL_OR_BIDI_PATTERN =
+    /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const MAX_CLIPBOARD_PATH_CHARS = 4096;
 const MAX_DIRECTIVE_CHARS = 128;
 const MAX_ENTITY_ID_CHARS = 64;
@@ -65,6 +66,15 @@ export class ClipboardData {
      */
     getItemCount() {
         return 1;
+    }
+
+    /**
+     * Returns an optional list of validated absolute local filesystem paths synchronized to the
+     * native OS file clipboard, or `null` when this representation has no OS file-list projection.
+     * @returns {ReadonlyArray<string> | null}
+     */
+    toOsFiles() {
+        return null;
     }
 
     /**
@@ -379,6 +389,11 @@ export class SystemFsEntriesClipboardData extends ClipboardData {
             hasDirectories: this.entries.some((entry) => entry.isDir),
             itemCount: this.entries.length,
         };
+    }
+
+    /** @override */
+    toOsFiles() {
+        return validateClipboardFilePaths(this.paths).ok ? this.paths : null;
     }
 
     /** @override */
@@ -742,6 +757,37 @@ export class ClipboardItem {
             sourceWindowId: this.sourceWindowId,
             types: this.types,
         });
+    }
+
+    /**
+     * Projects the best validated local filesystem path list for native OS file-list clipboard
+     * synchronization, returning `null` when no representation exposes valid OS file paths.
+     * @returns {ReadonlyArray<string> | null}
+     */
+    toOsFiles() {
+        const systemEntries = this.representations.get("stratomicon/system-fs-entries");
+        if (systemEntries) {
+            const files = systemEntries.toOsFiles();
+            if (
+                files !== null &&
+                files.length > 0 &&
+                (systemEntries instanceof SystemFsEntriesClipboardData ||
+                    validateClipboardFilePaths(files).ok)
+            ) {
+                return files;
+            }
+        }
+        for (const type of this.types) {
+            if (type === "stratomicon/system-fs-entries") {
+                continue;
+            }
+            const repr = this.representations.get(type);
+            const projected = repr?.toOsFiles() ?? null;
+            if (projected !== null && projected.length > 0 && validateClipboardFilePaths(projected).ok) {
+                return projected;
+            }
+        }
+        return null;
     }
 
     /**

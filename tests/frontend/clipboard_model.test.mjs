@@ -276,3 +276,65 @@ test("clipboard_model rejects traversal, BiDi, control chars, and oversized path
     });
     assert.deepEqual(cleanCtx, { nested: { keep: 42 }, paneId: "win-1", surface: "nom-editor" });
 });
+
+test("ClipboardData, SystemFsEntriesClipboardData, and ClipboardItem project validated OS file lists via toOsFiles", () => {
+    const textData = TextClipboardData.fromRaw("plain text");
+    assert.ok(textData);
+    assert.equal(textData.toOsFiles(), null);
+
+    const vaultData = VaultFilesClipboardData.fromRaw([{ relativePath: "notes/alpha.nom" }]);
+    assert.ok(vaultData);
+    assert.equal(vaultData.toOsFiles(), null);
+
+    const posixFs = SystemFsEntriesClipboardData.fromRaw([
+        { isDir: false, path: "/home/alice/docs/one.pdf" },
+        { isDir: true, path: "/home/alice/docs/folder" },
+    ]);
+    assert.ok(posixFs);
+    assert.deepEqual(posixFs.toOsFiles(), [
+        "/home/alice/docs/one.pdf",
+        "/home/alice/docs/folder",
+    ]);
+
+    const winFs = SystemFsEntriesClipboardData.fromRaw([
+        "C:\\Users\\alice\\photo.png",
+        "D:/Projects/-draft.nom",
+    ]);
+    assert.ok(winFs);
+    assert.deepEqual(winFs.toOsFiles(), [
+        "C:\\Users\\alice\\photo.png",
+        "D:/Projects/-draft.nom",
+    ]);
+
+    // Any relative or traversal entry fails closed so partial file lists are never written silently.
+    const unsafeFs = SystemFsEntriesClipboardData.fromRaw([
+        "/home/alice/ok.txt",
+        "relative/bad.txt",
+    ]);
+    assert.ok(unsafeFs);
+    assert.equal(unsafeFs.toOsFiles(), null);
+
+    const traversalFs = SystemFsEntriesClipboardData.fromRaw(["/home/alice/../secret.txt"]);
+    assert.ok(traversalFs);
+    assert.equal(traversalFs.toOsFiles(), null);
+
+    // Dual-representation ClipboardItem (vault-files + system-fs-entries) projects absolute OS files.
+    const dualBuilt = createClipboardItemFromSpec(
+        {
+            dataByType: {
+                "stratomicon/system-fs-entries": {
+                    entries: [{ isDir: false, path: "/vault/notes/Alpha.nom" }],
+                },
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, relativePath: "notes/Alpha.nom" }],
+                },
+            },
+            effect: "cut",
+            types: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+        },
+        { id: "clip-dual", revision: 9, sourcePluginId: "app-docs", vaultEpoch: 1 }
+    );
+    assert.equal(dualBuilt.ok, true);
+    assert.deepEqual(dualBuilt.value.toOsFiles(), ["/vault/notes/Alpha.nom"]);
+    assert.equal(dualBuilt.value.toOsText(), "notes/Alpha.nom");
+});

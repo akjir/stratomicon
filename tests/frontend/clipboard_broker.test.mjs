@@ -396,3 +396,200 @@ test("clipboard broker hardens external surfaceContext, action ownership/caps, a
 
     broker.dispose();
 });
+
+test("clipboard broker syncs desktop file lists natively, suppresses self-write fingerprint, and falls back to plain text cleanly", async () => {
+    const documentObject = createMockDocument();
+    const workspaceStore = createTestWorkspaceStore("win-1");
+    let osFingerprint = { byteLength: 0, fingerprint: "empty-fp", itemCount: 0, kind: "empty" };
+    let osSnapshot = { byteLength: 0, fingerprint: "empty-fp", itemCount: 0, kind: "empty", paths: null, text: null };
+    let failNativeFileWrite = false;
+    let returnFalseNativeFileWrite = false;
+    const fileWrites = [];
+    const textWrites = [];
+    let snapshotReadCount = 0;
+
+    const transport = {
+        kind: "tauri",
+        async readClipboardFingerprint() {
+            return osFingerprint;
+        },
+        async readClipboardSnapshot() {
+            snapshotReadCount += 1;
+            return osSnapshot;
+        },
+        async writeClipboardFiles(paths) {
+            fileWrites.push(paths);
+            if (failNativeFileWrite) {
+                throw new Error("clipboard_write_failed");
+            }
+            if (returnFalseNativeFileWrite) {
+                return false;
+            }
+            const joined = paths.join("\0");
+            osFingerprint = {
+                byteLength: joined.length,
+                fingerprint: `fp:files:${joined}`,
+                itemCount: paths.length,
+                kind: "files",
+            };
+            osSnapshot = { ...osFingerprint, paths: [...paths], text: null };
+            return true;
+        },
+        async writeClipboardText(text) {
+            textWrites.push(text);
+            osFingerprint = {
+                byteLength: text.length,
+                fingerprint: `fp:text:${text}`,
+                itemCount: 1,
+                kind: "text",
+            };
+            osSnapshot = { ...osFingerprint, paths: null, text };
+            return true;
+        },
+    };
+
+    const broker = createShellClipboardController({
+        documentObject,
+        emit: () => {},
+        getTransport: () => transport,
+        getVaultEpoch: () => 1,
+        workspaceStore,
+    });
+
+    // 1. Writing dual vault-files + system-fs-entries with effect: "cut" writes native OS file list,
+    //    skips plain-text write, and preserves cut + dual representations across syncFromOs().
+    const cutDualInfo = await broker.write(
+        {
+            dataByType: {
+                "stratomicon/system-fs-entries": {
+                    entries: [
+                        { isDir: false, path: "/home/alice/vault/notes/Alpha.nom" },
+                        { isDir: false, path: "/home/alice/vault/assets/diagram.png" },
+                    ],
+                },
+                "stratomicon/vault-files": {
+                    entries: [
+                        { isDir: false, relativePath: "notes/Alpha.nom" },
+                        { isDir: false, relativePath: "assets/diagram.png" },
+                    ],
+                },
+            },
+            effect: "cut",
+            types: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+        },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-1" }
+    );
+    assert.ok(cutDualInfo);
+    assert.deepEqual(fileWrites, [[
+        "/home/alice/vault/notes/Alpha.nom",
+        "/home/alice/vault/assets/diagram.png",
+    ]]);
+    assert.deepEqual(textWrites, [], "successful native file-list write must skip plain-text fallback");
+
+    // Returning window focus via syncFromOs must treat our own file-list write as self-write
+    // and preserve internal cut effect and vault-files dual representation.
+    const afterFocusSync = await broker.syncFromOs();
+    assert.equal(afterFocusSync.sourceOrigin, "internal");
+    assert.equal(afterFocusSync.effect, "cut");
+    assert.deepEqual(afterFocusSync.types, ["stratomicon/vault-files", "stratomicon/system-fs-entries"]);
+    assert.equal(snapshotReadCount, 0);
+
+    const readBack = await broker.read("app-docs");
+    assert.equal(readBack?.effect, "cut");
+    assert.equal(readBack?.sourceOrigin, "internal");
+    assert.deepEqual(
+        readBack?.dataByType["stratomicon/vault-files"]?.entries.map((entry) => entry.relativePath),
+        ["notes/Alpha.nom", "assets/diagram.png"]
+    );
+
+    // 2. When native file-list write fails (e.g. Android unsupported or missing file), fall back to plain text.
+    failNativeFileWrite = true;
+    await broker.write(
+        {
+            effect: "copy",
+            payload: { entries: [{ isDir: false, path: "/home/alice/docs/report.pdf" }] },
+            types: ["stratomicon/system-fs-entries"],
+        },
+        { sourcePluginId: "sys-files", sourceWindowId: "win-1" }
+    );
+    assert.equal(fileWrites.length, 2);
+    assert.deepEqual(textWrites, ["/home/alice/docs/report.pdf"]);
+    const syncedAfterFallback = await broker.syncFromOs();
+    assert.equal(syncedAfterFallback.sourceOrigin, "internal");
+    assert.deepEqual(syncedAfterFallback.types, ["stratomicon/system-fs-entries"]);
+
+    // 3. Returning false (e.g. HTTP transport) also falls back cleanly to plain text.
+    failNativeFileWrite = false;
+    returnFalseNativeFileWrite = true;
+    await broker.write(
+        {
+            effect: "copy",
+            payload: { entries: [{ isDir: false, path: "C:\\Users\\alice\\note.txt" }] },
+            types: ["stratomicon/system-fs-entries"],
+        },
+        { sourcePluginId: "sys-files", sourceWindowId: "win-1" }
+    );
+    assert.equal(fileWrites.length, 3);
+    assert.deepEqual(textWrites, ["/home/alice/docs/report.pdf", "C:\\Users\\alice\\note.txt"]);
+
+    // 4. syncToOs: false suppresses both native file-list and plain-text OS writes.
+    returnFalseNativeFileWrite = false;
+    await broker.write(
+        {
+            effect: "copy",
+            payload: { entries: [{ isDir: false, path: "/home/alice/private.txt" }] },
+            syncToOs: false,
+            types: ["stratomicon/system-fs-entries"],
+        },
+        { sourcePluginId: "sys-files", sourceWindowId: "win-1" }
+    );
+    assert.equal(fileWrites.length, 3);
+    assert.equal(textWrites.length, 2);
+
+    // 5. Concurrent syncFromOs() firing mid-write (after native OS file write completes, before
+    //    post-write fingerprint capture settles) must await the write and preserve cut + dual data.
+    let releasePostWriteFingerprint = null;
+    let markFingerprintReadStarted = null;
+    const fingerprintReadStarted = new Promise((resolve) => {
+        markFingerprintReadStarted = resolve;
+    });
+    let pauseNextFingerprintRead = false;
+    const originalReadFp = transport.readClipboardFingerprint;
+    transport.readClipboardFingerprint = async () => {
+        if (pauseNextFingerprintRead) {
+            pauseNextFingerprintRead = false;
+            markFingerprintReadStarted?.();
+            await new Promise((resolve) => {
+                releasePostWriteFingerprint = resolve;
+            });
+        }
+        return originalReadFp();
+    };
+    pauseNextFingerprintRead = true;
+    const pendingWrite = broker.write(
+        {
+            dataByType: {
+                "stratomicon/system-fs-entries": {
+                    entries: [{ isDir: false, path: "/home/alice/vault/notes/Beta.nom" }],
+                },
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, relativePath: "notes/Beta.nom" }],
+                },
+            },
+            effect: "cut",
+            types: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+        },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-1" }
+    );
+    await fingerprintReadStarted;
+    const concurrentSync = broker.syncFromOs();
+    releasePostWriteFingerprint?.();
+    await pendingWrite;
+    const syncedMidWrite = await concurrentSync;
+    assert.equal(syncedMidWrite.sourceOrigin, "internal");
+    assert.equal(syncedMidWrite.effect, "cut");
+    assert.deepEqual(syncedMidWrite.types, ["stratomicon/vault-files", "stratomicon/system-fs-entries"]);
+    assert.equal(snapshotReadCount, 0);
+
+    broker.dispose();
+});

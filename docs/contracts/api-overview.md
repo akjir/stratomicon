@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `178` |
-| Tauri IPC commands (`tauri.enabled`) | `178` |
+| Total public RPC commands | `179` |
+| Tauri IPC commands (`tauri.enabled`) | `179` |
 | HTTP RPC commands (`http.enabled`) | `132` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `44` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `204` |
+| Registered wire error codes | `205` |
 
 ## 2. Auxiliary Endpoints
 
@@ -212,4 +212,5 @@
 | `window_minimize` | `window` | `write` | `none` | `window_minimize` | off | off | `minimizeWindow` | `null` | `native_platform_ui` |
 | `window_start_dragging` | `window` | `write` | `none` | `window_start_dragging` | off | off | `startWindowDragging` | `null` | `native_platform_ui` |
 | `window_toggle_maximize` | `window` | `write` | `none` | `window_toggle_maximize` | off | off | `toggleMaximizeWindow` | `WindowStateDto` | `native_platform_ui` |
+| `write_clipboard_files` | `platform` | `write` | `none` | `write_clipboard_files` | off | off | `writeClipboardFiles` | `boolean` | `native_platform_ui` |
 | `write_clipboard_text` | `platform` | `write` | `none` | `write_clipboard_text` | off | off | `writeClipboardText` | `boolean` | `native_platform_ui` |

@@ -3,10 +3,16 @@
 
 /**
  * Unified App Shell clipboard writer and payload validator with deterministic native-to-Web fallback:
- * Tauri IPC (`write_clipboard_text`) -> `navigator.clipboard.writeText` -> `document.execCommand("copy")`.
+ * Tauri IPC (`write_clipboard_files` / `write_clipboard_text`) -> `navigator.clipboard.writeText`
+ * -> `document.execCommand("copy")`.
  */
 
-import { MAX_CLIPBOARD_TEXT_BYTES, validateClipboardText } from "../transport/clipboard.js";
+import {
+    MAX_CLIPBOARD_PATHS,
+    MAX_CLIPBOARD_TEXT_BYTES,
+    validateClipboardFilePaths,
+    validateClipboardText,
+} from "../transport/clipboard.js";
 import { restoreFocusSafely } from "./dom.js";
 
 const NON_FALLBACK_CLIPBOARD_ERRORS = new Set([
@@ -14,7 +20,12 @@ const NON_FALLBACK_CLIPBOARD_ERRORS = new Set([
     "invalid_clipboard_text",
 ]);
 
-export { MAX_CLIPBOARD_TEXT_BYTES, validateClipboardText };
+export {
+    MAX_CLIPBOARD_PATHS,
+    MAX_CLIPBOARD_TEXT_BYTES,
+    validateClipboardFilePaths,
+    validateClipboardText,
+};
 
 /**
  * Computes a deterministic non-reversible 64-bit two-lane FNV-1a digest for browser clipboard text
@@ -133,6 +144,38 @@ export async function readClipboardSnapshotWithFallback(options = {}) {
         }
     }
     return null;
+}
+
+/**
+ * Copies a validated list of local filesystem paths to the native OS file clipboard when
+ * supported by the active desktop transport. Returns `true` when the native host confirms
+ * the write, or `false` when invalid, unavailable (HTTP or Android), failed, or disposed so
+ * callers can fall back cleanly to plain-text paths.
+ * @param {ReadonlyArray<string>} paths Validated absolute local filesystem paths.
+ * @param {{ isDisposed?: (() => boolean) | null, transport?: StratomiconTransport | null } | null} [options] Host environment handles.
+ * @returns {Promise<boolean>}
+ */
+export async function writeClipboardFilesWithFallback(paths, options = {}) {
+    const isDisposed = () =>
+        typeof options?.isDisposed === "function" && Boolean(options.isDisposed());
+    if (isDisposed() || !validateClipboardFilePaths(paths).ok) {
+        return false;
+    }
+
+    const transport = options?.transport ?? null;
+    if (
+        transport === null ||
+        transport.kind === "http" ||
+        typeof transport.writeClipboardFiles !== "function"
+    ) {
+        return false;
+    }
+    try {
+        const wroteNative = await transport.writeClipboardFiles([...paths]);
+        return !isDisposed() && wroteNative === true;
+    } catch {
+        return false;
+    }
 }
 
 /**

@@ -694,6 +694,7 @@ interface StratomiconTransport {
         rawSource: string,
         relativePath?: string | null
     ) => Promise<RawNomValidation>;
+    writeClipboardFiles?: (paths: string[]) => Promise<boolean>;
     writeClipboardText?: (text: string) => Promise<boolean>;
 }
 

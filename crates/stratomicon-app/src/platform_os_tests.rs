@@ -804,3 +804,162 @@ fn clipboard_snapshot_builders_enforce_bounds_sanitization_and_deterministic_fin
     let capped = build_files_clipboard_snapshot(&many_paths).expect("capped file list");
     assert_eq!(capped.item_count, MAX_CLIPBOARD_PATHS);
 }
+
+#[test]
+fn validate_clipboard_file_paths_enforces_bounds_absolute_paths_traversal_and_controls() {
+    #[cfg(windows)]
+    let (
+        valid_a,
+        valid_dash,
+        nul_path,
+        c1_path,
+        bidi_path,
+        traversal_slash,
+        traversal_back,
+        oversized,
+    ) = (
+        r"C:\Users\alice\docs\report.pdf".to_owned(),
+        r"C:\Users\alice\docs\-draft.txt".to_owned(),
+        "C:\\Users\\alice\\bad\0file.txt".to_owned(),
+        "C:\\Users\\alice\\bad\u{0085}file.txt".to_owned(),
+        "C:\\Users\\alice\\bad\u{202E}file.txt".to_owned(),
+        r"C:\Users\alice/../secret.txt".to_owned(),
+        r"C:\Users\alice\..\secret.txt".to_owned(),
+        format!(r"C:\{}", "a".repeat(MAX_PICKED_PATH_BYTES - 2)),
+    );
+    #[cfg(not(windows))]
+    let (
+        valid_a,
+        valid_dash,
+        nul_path,
+        c1_path,
+        bidi_path,
+        traversal_slash,
+        traversal_back,
+        oversized,
+    ) = (
+        "/home/alice/docs/report.pdf".to_owned(),
+        "/home/alice/docs/-draft.txt".to_owned(),
+        "/home/alice/bad\0file.txt".to_owned(),
+        "/home/alice/bad\u{0085}file.txt".to_owned(),
+        "/home/alice/bad\u{202E}file.txt".to_owned(),
+        "/home/alice/../secret.txt".to_owned(),
+        "/home/alice\\..\\secret.txt".to_owned(),
+        format!("/{}", "a".repeat(MAX_PICKED_PATH_BYTES)),
+    );
+
+    assert_eq!(oversized.len(), MAX_PICKED_PATH_BYTES + 1);
+    #[cfg(windows)]
+    let (exact_limit, multibyte_over_limit) = (
+        format!(r"C:\{}", "a".repeat(MAX_PICKED_PATH_BYTES - 3)),
+        format!(r"C:\{}", "é".repeat(MAX_PICKED_PATH_BYTES / 2)),
+    );
+    #[cfg(not(windows))]
+    let (exact_limit, multibyte_over_limit) = (
+        format!("/{}", "a".repeat(MAX_PICKED_PATH_BYTES - 1)),
+        format!("/{}", "é".repeat(MAX_PICKED_PATH_BYTES / 2)),
+    );
+    assert_eq!(exact_limit.len(), MAX_PICKED_PATH_BYTES);
+    assert!(multibyte_over_limit.len() > MAX_PICKED_PATH_BYTES);
+    assert!(
+        validate_clipboard_file_paths(&[exact_limit]).is_ok(),
+        "exact MAX_PICKED_PATH_BYTES path must pass"
+    );
+    assert_eq!(
+        validate_clipboard_file_paths(&[multibyte_over_limit])
+            .expect_err("multibyte UTF-8 path exceeding MAX_PICKED_PATH_BYTES must fail")
+            .code(),
+        "invalid_clipboard_files"
+    );
+    let validated = validate_clipboard_file_paths(&[valid_a.clone(), valid_dash.clone()])
+        .expect("valid absolute local paths including leading-dash filename must pass");
+    assert_eq!(
+        validated,
+        vec![PathBuf::from(&valid_a), PathBuf::from(&valid_dash)]
+    );
+
+    let max_batch = vec![valid_a.clone(); MAX_CLIPBOARD_PATHS];
+    assert_eq!(
+        validate_clipboard_file_paths(&max_batch)
+            .expect("exact MAX_CLIPBOARD_PATHS must pass")
+            .len(),
+        MAX_CLIPBOARD_PATHS
+    );
+
+    assert_eq!(
+        validate_clipboard_file_paths(&[])
+            .expect_err("empty list must fail")
+            .code(),
+        "invalid_clipboard_files"
+    );
+    let over_batch = vec![valid_a.clone(); MAX_CLIPBOARD_PATHS + 1];
+    assert_eq!(
+        validate_clipboard_file_paths(&over_batch)
+            .expect_err("list exceeding MAX_CLIPBOARD_PATHS must fail")
+            .code(),
+        "invalid_clipboard_files"
+    );
+
+    for invalid in [
+        String::new(),
+        "   ".to_owned(),
+        "relative/file.txt".to_owned(),
+        "./file.txt".to_owned(),
+        "file:///tmp/file.txt".to_owned(),
+        "https://example.com/file.txt".to_owned(),
+        "//server/share/file.txt".to_owned(),
+        r"\\.\pipe\stratomicon".to_owned(),
+        r"\\?\GLOBALROOT\Device\Harddisk0".to_owned(),
+        r"\\?\C:\tmp/../secret.txt".to_owned(),
+        nul_path,
+        c1_path,
+        bidi_path,
+        traversal_slash,
+        traversal_back,
+        oversized,
+    ] {
+        assert_eq!(
+            validate_clipboard_file_paths(&[valid_a.clone(), invalid.clone()])
+                .expect_err(&format!("invalid path `{invalid:?}` must fail whole batch"))
+                .code(),
+            "invalid_clipboard_files"
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn desktop_clipboard_state_write_files_rejects_empty_oversized_and_missing_paths() {
+    let workspace = unique_temp_dir("clipboard-write-files");
+    fs::create_dir_all(&workspace).expect("create workspace dir");
+    let existing_file = workspace.join("existing.txt");
+    fs::write(&existing_file, "hello").expect("create existing file");
+    let missing_file = workspace.join("missing.txt");
+
+    let state = DesktopClipboardState::new();
+    assert_eq!(
+        state
+            .write_files(&[])
+            .expect_err("empty slice must fail")
+            .code(),
+        "invalid_clipboard_files"
+    );
+    let too_many = vec![existing_file.clone(); MAX_CLIPBOARD_PATHS + 1];
+    assert_eq!(
+        state
+            .write_files(&too_many)
+            .expect_err("oversized slice must fail")
+            .code(),
+        "invalid_clipboard_files"
+    );
+    assert_eq!(
+        state
+            .write_files(&[existing_file, missing_file])
+            .expect_err("batch containing a missing path must fail closed")
+            .code(),
+        "invalid_clipboard_files"
+    );
+
+    state.cleanup();
+    let _ = fs::remove_dir_all(&workspace);
+}

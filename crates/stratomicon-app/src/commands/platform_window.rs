@@ -436,6 +436,41 @@ pub(crate) fn window_toggle_maximize(
     }
 }
 
+/// Handles the `write_clipboard_files` IPC command writing a bounded local file list to the native
+/// OS clipboard off the main UI thread.
+#[tauri::command]
+pub(crate) async fn write_clipboard_files(
+    paths: Vec<String>,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let item_count = paths.len();
+    let byte_length = paths
+        .iter()
+        .fold(0_usize, |total, path| total.saturating_add(path.len()));
+    let core = state.inner().core().clone();
+    let validated_paths = match platform_os::validate_clipboard_file_paths(&paths) {
+        Ok(validated) => validated,
+        Err(error) => {
+            let outcome = Err(error);
+            record_clipboard_files_write_log(&core, item_count, byte_length, &outcome);
+            return Err(outcome.err().unwrap_or(IpcError::InvalidClipboardFiles));
+        }
+    };
+    commands::run_blocking_ipc_with_error(
+        IpcError::ClipboardWriteFailed,
+        "transport",
+        "Handled write_clipboard_files IPC request.",
+        move || {
+            let outcome =
+                platform_os::write_validated_clipboard_files(&app_handle, &validated_paths);
+            record_clipboard_files_write_log(&core, item_count, byte_length, &outcome);
+            outcome
+        },
+    )
+    .await
+}
+
 /// Handles the `write_clipboard_text` IPC command writing bounded UTF-8 text to the native OS clipboard.
 #[tauri::command]
 pub(crate) async fn write_clipboard_text(
@@ -546,6 +581,39 @@ fn reconcile_toggle_maximize_tracker(
         WindowStartupState::Maximized
     };
     tracker.record_explicit_mode(next_mode).is_some()
+}
+
+/// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard file-list writes
+/// without logging raw paths or contents.
+///
+/// Allocates zero field maps or strings when diagnostic logging is disabled or below threshold.
+fn record_clipboard_files_write_log(
+    core: &CoreBridge,
+    item_count: usize,
+    byte_length: usize,
+    outcome: &Result<(), IpcError>,
+) {
+    let (level, outcome_code, message) = match outcome {
+        Ok(()) => (LogLevel::Debug, "ok", None),
+        Err(error) => (LogLevel::Warn, error.code(), Some(error.public_message())),
+    };
+    let _ = core.log_event_lazy(
+        level,
+        LogSubsystem::Transport,
+        "transport.write_clipboard_files",
+        message,
+        |fields| {
+            fields.insert("bytes".to_owned(), byte_length.to_string());
+            fields.insert("item_count".to_owned(), item_count.to_string());
+            fields.insert(
+                "platform".to_owned(),
+                platform_os::current_platform_capabilities()
+                    .platform()
+                    .to_owned(),
+            );
+            fields.insert("outcome".to_owned(), outcome_code.to_owned());
+        },
+    );
 }
 
 /// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard reads without logging content.
@@ -724,6 +792,73 @@ mod tests {
         assert_eq!(ok_line.level, Some("debug"));
         assert_eq!(ok_line.source_label.as_deref(), Some("TRANSPORT"));
         assert!(ok_line.text.contains("bytes=64"));
+        assert!(ok_line.text.contains("outcome=ok"));
+    }
+
+    #[test]
+    fn record_clipboard_files_write_log_honors_levels_and_omits_paths() {
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let core = state.core();
+
+        // Disabled by default -> zero lines recorded.
+        record_clipboard_files_write_log(core, 2, 48, &Ok(()));
+        record_clipboard_files_write_log(core, 0, 0, &Err(IpcError::InvalidClipboardFiles));
+        let disabled = core.get_logs().expect("get logs");
+        assert!(disabled
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("transport.write_clipboard_files")));
+
+        let logging_scope = ConfigScopeDto {
+            kind: "module".to_owned(),
+            name: "logging".to_owned(),
+            tier: None,
+        };
+        let _ = core
+            .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
+            .expect("enable logging");
+        let _ = core
+            .set_config_option(
+                logging_scope.clone(),
+                "level",
+                &JsonValue::String("info".into()),
+            )
+            .expect("set info level");
+
+        record_clipboard_files_write_log(core, 2, 48, &Ok(()));
+        record_clipboard_files_write_log(core, 1, 20, &Err(IpcError::InvalidClipboardFiles));
+        record_clipboard_files_write_log(core, 3, 96, &Err(IpcError::ClipboardWriteFailed));
+
+        let info_logs = core.get_logs().expect("get info logs");
+        let lines: Vec<_> = info_logs
+            .lines
+            .iter()
+            .filter(|line| line.text.contains("transport.write_clipboard_files"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].level, Some("warn"));
+        assert!(lines[0].text.contains("outcome=invalid_clipboard_files"));
+        assert!(lines[0].text.contains("item_count=1"));
+        assert!(lines[0].text.contains("bytes=20"));
+        assert!(lines[1].text.contains("outcome=clipboard_write_failed"));
+        assert!(lines[1].text.contains("item_count=3"));
+        assert!(lines[1].text.contains("bytes=96"));
+
+        let _ = core
+            .set_config_option(logging_scope, "level", &JsonValue::String("debug".into()))
+            .expect("set debug level");
+        record_clipboard_files_write_log(core, 4, 128, &Ok(()));
+
+        let debug_logs = core.get_logs().expect("get debug logs");
+        let ok_line = debug_logs
+            .lines
+            .iter()
+            .rfind(|line| line.text.contains("transport.write_clipboard_files"))
+            .expect("debug ok line must be recorded");
+        assert_eq!(ok_line.level, Some("debug"));
+        assert_eq!(ok_line.source_label.as_deref(), Some("TRANSPORT"));
+        assert!(ok_line.text.contains("item_count=4"));
+        assert!(ok_line.text.contains("bytes=128"));
         assert!(ok_line.text.contains("outcome=ok"));
     }
 

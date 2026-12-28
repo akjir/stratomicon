@@ -13,6 +13,7 @@
 import {
     readClipboardFingerprintWithFallback,
     readClipboardSnapshotWithFallback,
+    writeClipboardFilesWithFallback,
     writeClipboardTextWithFallback,
 } from "../shared/clipboard.js";
 import {
@@ -97,6 +98,8 @@ export function createShellClipboardController(deps) {
     let mutationSeq = 0;
     /** @type {Promise<Readonly<ClipboardInfo>> | null} */
     let inFlightSyncPromise = null;
+    /** @type {Promise<void> | null} */
+    let inFlightOsWritePromise = null;
     /** @type {Set<string>} */
     const activeCutConsumptionIds = new Set();
 
@@ -140,8 +143,14 @@ export function createShellClipboardController(deps) {
         if (inFlightSyncPromise !== null) {
             return inFlightSyncPromise;
         }
-        const startSeq = mutationSeq;
         const run = (async () => {
+            while (inFlightOsWritePromise !== null) {
+                await inFlightOsWritePromise;
+                if (isDisposed()) {
+                    return getInfo();
+                }
+            }
+            const startSeq = mutationSeq;
             const transport = getTransport();
             const fp = await readClipboardFingerprintWithFallback({
                 isDisposed,
@@ -304,16 +313,48 @@ export function createShellClipboardController(deps) {
             rawSpec === null ||
             typeof rawSpec !== "object" ||
             /** @type {{ syncToOs?: unknown }} */ (rawSpec).syncToOs !== false;
+        const osFiles = shouldSyncToOs ? item.toOsFiles() : null;
         const osText = shouldSyncToOs ? item.toOsText() : null;
         const transport = getTransport();
-        if (osText !== null) {
-            const wrote = await writeClipboardTextWithFallback(osText, {
-                documentObject,
-                globalObject,
-                isDisposed,
-                transport,
-            });
-            if (wrote && !isDisposed() && mutationSeq === writeSeq && activeItem === item) {
+        const osWriteTask = (async () => {
+            let wroteToOs = false;
+            if (osFiles !== null && osFiles.length > 0) {
+                wroteToOs = await writeClipboardFilesWithFallback(osFiles, {
+                    isDisposed,
+                    transport,
+                });
+            }
+            if (
+                !wroteToOs &&
+                osText !== null &&
+                !isDisposed() &&
+                mutationSeq === writeSeq &&
+                activeItem === item
+            ) {
+                wroteToOs = await writeClipboardTextWithFallback(osText, {
+                    documentObject,
+                    globalObject,
+                    isDisposed,
+                    transport,
+                });
+            }
+            if (wroteToOs && !isDisposed() && mutationSeq === writeSeq && activeItem === item) {
+                const fp = await readClipboardFingerprintWithFallback({
+                    isDisposed,
+                    transport,
+                });
+                if (!isDisposed() && mutationSeq === writeSeq && activeItem === item && fp !== null) {
+                    lastSyncedOsFingerprint = fp.fingerprint;
+                }
+            } else if (
+                !wroteToOs &&
+                lastSyncedOsFingerprint === null &&
+                !isDisposed() &&
+                mutationSeq === writeSeq &&
+                activeItem === item
+            ) {
+                // Snapshot baseline OS fingerprint so pre-existing OS content is not later mistaken
+                // for a fresh external OS change when reading an internal-only clipboard item.
                 const fp = await readClipboardFingerprintWithFallback({
                     isDisposed,
                     transport,
@@ -322,15 +363,13 @@ export function createShellClipboardController(deps) {
                     lastSyncedOsFingerprint = fp.fingerprint;
                 }
             }
-        } else if (lastSyncedOsFingerprint === null) {
-            // Snapshot baseline OS fingerprint so pre-existing OS content is not later mistaken
-            // for a fresh external OS change when reading an internal-only clipboard item.
-            const fp = await readClipboardFingerprintWithFallback({
-                isDisposed,
-                transport,
-            });
-            if (!isDisposed() && mutationSeq === writeSeq && activeItem === item && fp !== null) {
-                lastSyncedOsFingerprint = fp.fingerprint;
+        })();
+        inFlightOsWritePromise = osWriteTask;
+        try {
+            await osWriteTask;
+        } finally {
+            if (inFlightOsWritePromise === osWriteTask) {
+                inFlightOsWritePromise = null;
             }
         }
         return item.toInfo();
@@ -846,6 +885,7 @@ export function createShellClipboardController(deps) {
     const dispose = () => {
         mutationSeq += 1;
         inFlightSyncPromise = null;
+        inFlightOsWritePromise = null;
         activeCutConsumptionIds.clear();
         registeredActions.clear();
         targetsByWindow.clear();

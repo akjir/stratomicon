@@ -30,6 +30,8 @@ pub enum IpcError {
     FilePickerUnavailable,
     /// Native OS folder selection dialog is unavailable on this system.
     FolderPickerUnavailable,
+    /// Clipboard file-list paths failed local-path validation, exceeded bounds, or were missing.
+    InvalidClipboardFiles,
     /// Clipboard text payload contains unsupported embedded NUL characters.
     InvalidClipboardText,
     /// Configured `server.bind_address` is not a valid IP:port or `localhost:port` socket address.
@@ -71,6 +73,7 @@ impl IpcError {
             Self::ExternalOpenUnsupported => "external_open_unsupported",
             Self::FilePickerUnavailable => "file_picker_unavailable",
             Self::FolderPickerUnavailable => "folder_picker_unavailable",
+            Self::InvalidClipboardFiles => "invalid_clipboard_files",
             Self::InvalidClipboardText => "invalid_clipboard_text",
             Self::InvalidServerBindAddress => "invalid_server_bind_address",
             Self::OsLaunchFailed => "os_launch_failed",
@@ -93,7 +96,7 @@ impl IpcError {
         match self {
             Self::ClipboardReadFailed => "Could not read the system clipboard.",
             Self::ClipboardTextTooLarge => "Clipboard text exceeds the maximum allowed size.",
-            Self::ClipboardWriteFailed => "Could not write text to the system clipboard.",
+            Self::ClipboardWriteFailed => "Could not write to the system clipboard.",
             Self::Core(error) => error.public_message(),
             Self::ExternalOpenFailed => "Could not open file with the default system application.",
             Self::ExternalOpenUnsupported => {
@@ -104,6 +107,9 @@ impl IpcError {
             }
             Self::FolderPickerUnavailable => {
                 "Native folder picker is unavailable on this system. Enter a directory path manually."
+            }
+            Self::InvalidClipboardFiles => {
+                "Clipboard file paths are invalid, missing, or exceed allowed limits."
             }
             Self::InvalidClipboardText => "Clipboard text contains unsupported NUL characters.",
             Self::InvalidServerBindAddress => {
@@ -144,6 +150,7 @@ impl IpcError {
             | Self::ExternalOpenUnsupported
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
+            | Self::InvalidClipboardFiles
             | Self::InvalidClipboardText
             | Self::InvalidServerBindAddress
             | Self::OsLaunchFailed
@@ -178,6 +185,7 @@ impl Error for IpcError {
             | Self::ExternalOpenUnsupported
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
+            | Self::InvalidClipboardFiles
             | Self::InvalidClipboardText
             | Self::InvalidServerBindAddress
             | Self::OsLaunchFailed
@@ -249,6 +257,7 @@ mod tests {
             IpcError::ExternalOpenUnsupported,
             IpcError::FilePickerUnavailable,
             IpcError::FolderPickerUnavailable,
+            IpcError::InvalidClipboardFiles,
             IpcError::InvalidClipboardText,
             IpcError::InvalidServerBindAddress,
             IpcError::OsLaunchFailed,

@@ -16,6 +16,7 @@ import {
 } from "./errors.js";
 import { subscribeHttpCoreEvents } from "./http_sse.js";
 import {
+    assertValidClipboardFilePaths,
     assertValidClipboardText,
     bindSharedRpcMethods,
     resolvePluginAssetUrl,
@@ -213,6 +214,10 @@ export function createHttpTransport(configuration) {
         },
         async toggleMaximizeWindow() {
             return { ...BROWSER_WINDOW_STATE };
+        },
+        async writeClipboardFiles(paths) {
+            assertValidClipboardFilePaths(paths, "http");
+            return false;
         },
         async writeClipboardText(text) {
             assertValidClipboardText(text, "http");

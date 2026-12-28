@@ -3419,6 +3419,61 @@ test("Transport adapters enforce parity for writeClipboardText and keep it block
     assert.equal(writtenPayloads.length, 1, "Invalid clipboard payloads must fail before Tauri IPC");
 });
 
+test("Transport adapters enforce parity for writeClipboardFiles and keep it blocked from plugin call()", async () => {
+    const writtenPayloads = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, payload) {
+                if (command === "write_clipboard_files") {
+                    writtenPayloads.push(payload);
+                    return null;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            throw new Error(`Unexpected HTTP call: ${init.method} ${url}`);
+        },
+    });
+
+    const samplePaths = ["/home/alice/docs/report.pdf", "C:\\Users\\alice\\photo.png"];
+    assert.equal(await tauriAdapter.writeClipboardFiles(samplePaths), true);
+    assert.deepEqual(writtenPayloads, [{ paths: samplePaths }]);
+    assert.equal(await httpAdapter.writeClipboardFiles(samplePaths), false);
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        await assert.rejects(
+            () => adapter.writeClipboardFiles(/** @type {any} */ ("/home/alice/a.txt")),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_files"
+        );
+        await assert.rejects(
+            () => adapter.writeClipboardFiles([]),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_files"
+        );
+        await assert.rejects(
+            () => adapter.writeClipboardFiles(["relative/file.txt"]),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_files"
+        );
+        await assert.rejects(
+            () => adapter.writeClipboardFiles(["/tmp/bad\0nul.txt"]),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_files"
+        );
+        await assert.rejects(
+            () => adapter.writeClipboardFiles(["/tmp/../secret.txt"]),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_files"
+        );
+        await assert.rejects(
+            () => adapter.call("write_clipboard_files", { paths: samplePaths }),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
+    assert.equal(writtenPayloads.length, 1, "Invalid clipboard file lists must fail before Tauri IPC");
+});
+
 test("Transport adapters enforce parity for workspace state endpoints and block host-only routes from call()", async () => {
     const sampleSnapshot = {
         enabled: true,

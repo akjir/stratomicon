@@ -25,6 +25,7 @@ import {
 } from "./norm_platform.js";
 import { normalizeVaultFileEntry } from "./norm_vault_files.js";
 import {
+    assertValidClipboardFilePaths,
     assertValidClipboardText,
     bindSharedRpcMethods,
     resolvePluginAssetUrl,
@@ -187,6 +188,11 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async toggleMaximizeWindow() {
             const payload = await invoke("window_toggle_maximize");
             return normalizeWindowState(payload, "tauri");
+        },
+        async writeClipboardFiles(paths) {
+            assertValidClipboardFilePaths(paths, "tauri");
+            await invoke("write_clipboard_files", { paths });
+            return true;
         },
         async writeClipboardText(text) {
             assertValidClipboardText(text, "tauri");

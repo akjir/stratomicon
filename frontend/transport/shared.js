@@ -6,7 +6,7 @@
  * and plugin/vault URL builders shared between the Tauri IPC and HTTP transport adapters.
  */
 
-import { validateClipboardText } from "./clipboard.js";
+import { validateClipboardFilePaths, validateClipboardText } from "./clipboard.js";
 import {
     TransportError,
     encodeRelativePathSegments,
@@ -655,6 +655,18 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeRawNomValidation,
     },
 });
+
+/**
+ * Validates local clipboard file paths before writing through any transport adapter.
+ * @param {unknown} paths Candidate local filesystem path list.
+ * @param {string} transportKind Origin transport identifier.
+ */
+export function assertValidClipboardFilePaths(paths, transportKind) {
+    const validation = validateClipboardFilePaths(paths);
+    if (!validation.ok) {
+        throw new TransportError(validation.code, validation.message, transportKind);
+    }
+}
 
 /**
  * Validates clipboard text before writing through any transport adapter.

@@ -5,8 +5,10 @@
 //!
 //! # Platform Support
 //!
-//! - **Windows, Linux, and Android:** Native clipboard writes use `arboard` (text-only, without
-//!   image codecs) on desktop and `tauri-plugin-clipboard-manager` (`ClipboardManager`) on Android;
+//! - **Windows, Linux, and Android:** Native clipboard reads and writes use `arboard` (UTF-8 text
+//!   and native OS file lists: Windows `CF_HDROP` and Linux `text/uri-list` over Wayland/X11,
+//!   without image codecs) on desktop and `tauri-plugin-clipboard-manager` (`ClipboardManager`,
+//!   text-only with file-list write fallback) on Android;
 //!   native dialogs use `tauri-plugin-dialog` (Win32 `IFileDialog`, Linux GTK, Android Storage
 //!   Access Framework); external opening uses `open` plus `org.freedesktop.FileManager1` over
 //!   `dbus` on Linux and `tauri-plugin-opener` (Windows `ShellExecute`/`SHOpenFolderAndSelectItems`,
@@ -27,7 +29,7 @@ use std::collections::BTreeSet;
 use std::env;
 #[cfg(any(target_os = "linux", test))]
 use std::fmt::Write as _;
-#[cfg(desktop)]
+#[cfg(not(target_os = "android"))]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
@@ -61,7 +63,7 @@ pub use crate::dto::{
     PlatformCapabilitiesDto,
 };
 
-/// Maximum number of local file paths read from a single native OS clipboard file-list snapshot.
+/// Maximum number of local file paths read from or written to a single native OS clipboard file list.
 pub const MAX_CLIPBOARD_PATHS: usize = 256;
 
 /// Maximum UTF-8 byte length accepted for a single native OS clipboard text read or write (`1 MiB`).
@@ -159,6 +161,52 @@ impl DesktopClipboardState {
         let snapshot = read_arboard_snapshot(&mut fresh)?;
         *guard = Some(fresh);
         Ok(snapshot)
+    }
+
+    /// Writes a pre-validated local file list to the desktop OS clipboard (`CF_HDROP` on Windows,
+    /// `text/uri-list` on Linux X11/Wayland), verifying every path exists on disk first and
+    /// recreating a stale handle once on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::InvalidClipboardFiles`] when `paths` is empty, exceeds
+    /// [`MAX_CLIPBOARD_PATHS`], or references a missing or non-file/non-directory path, or
+    /// [`IpcError::ClipboardWriteFailed`] when the OS clipboard cannot be opened or written.
+    pub(crate) fn write_files(&self, paths: &[PathBuf]) -> Result<(), IpcError> {
+        if paths.is_empty() || paths.len() > MAX_CLIPBOARD_PATHS {
+            return Err(IpcError::InvalidClipboardFiles);
+        }
+        for path in paths {
+            let metadata = fs::metadata(path).map_err(|_| IpcError::InvalidClipboardFiles)?;
+            if !metadata.is_file() && !metadata.is_dir() {
+                return Err(IpcError::InvalidClipboardFiles);
+            }
+        }
+        let mut guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| IpcError::ClipboardWriteFailed)?;
+        let reused_existing = guard.is_some();
+        if !reused_existing {
+            let instance = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardWriteFailed)?;
+            *guard = Some(instance);
+        }
+        if let Some(clipboard) = guard.as_mut() {
+            if clipboard.set().file_list(paths).is_ok() {
+                return Ok(());
+            }
+        }
+        // Drop broken or disconnected clipboard handle so subsequent writes do not get stuck.
+        *guard = None;
+        if !reused_existing {
+            return Err(IpcError::ClipboardWriteFailed);
+        }
+        let mut fresh = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardWriteFailed)?;
+        if fresh.set().file_list(paths).is_err() {
+            return Err(IpcError::ClipboardWriteFailed);
+        }
+        *guard = Some(fresh);
+        Ok(())
     }
 
     /// Writes validated UTF-8 text to the desktop OS clipboard, recreating a stale handle once on error.
@@ -585,6 +633,27 @@ pub fn save_file(
         .and_then(normalize_dialog_file_path))
 }
 
+/// Validates a list of local filesystem paths for native OS file-list clipboard writes.
+///
+/// Enforces `1..=MAX_CLIPBOARD_PATHS` non-empty absolute local paths (`<= MAX_PICKED_PATH_BYTES`
+/// UTF-8 bytes each) with zero NUL/C0/DEL/C1/`BiDi` control characters, zero `..` parent traversal
+/// segments, and no network UNC or Windows NT device/pipe/malformed verbatim namespaces.
+///
+/// # Errors
+///
+/// Returns [`IpcError::InvalidClipboardFiles`] when the list or any path fails validation.
+pub fn validate_clipboard_file_paths(paths: &[String]) -> Result<Vec<PathBuf>, IpcError> {
+    if paths.is_empty() || paths.len() > MAX_CLIPBOARD_PATHS {
+        return Err(IpcError::InvalidClipboardFiles);
+    }
+    let mut validated = Vec::with_capacity(paths.len());
+    for raw in paths {
+        validate_single_clipboard_file_path(raw)?;
+        validated.push(PathBuf::from(raw));
+    }
+    Ok(validated)
+}
+
 /// Validates plain text for native OS clipboard writes, enforcing UTF-8 size bounds and rejecting NUL bytes.
 ///
 /// Preserves newlines, tabs, quotes, and source-code characters verbatim so code blocks copy cleanly.
@@ -772,6 +841,33 @@ fn read_arboard_snapshot(
     }
 }
 
+/// Writes a pre-validated local file list to the native OS clipboard (`arboard` on desktop;
+/// returns [`IpcError::ClipboardWriteFailed`] on Android so the frontend falls back to text).
+///
+/// Callers MUST validate `paths` with [`validate_clipboard_file_paths`] beforehand and invoke this
+/// helper off the main UI thread (for example inside `tauri::async_runtime::spawn_blocking`).
+///
+/// # Errors
+///
+/// Returns [`IpcError::InvalidClipboardFiles`] when a path is missing or not a file/directory, or
+/// [`IpcError::ClipboardWriteFailed`] when the OS clipboard rejects or does not support file lists.
+pub(crate) fn write_validated_clipboard_files(
+    app_handle: &AppHandle,
+    paths: &[PathBuf],
+) -> Result<(), IpcError> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app_handle, paths);
+        Err(IpcError::ClipboardWriteFailed)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        app_handle
+            .state::<DesktopClipboardState>()
+            .write_files(paths)
+    }
+}
+
 /// Writes pre-validated UTF-8 text to the native OS clipboard (`arboard` on desktop,
 /// `tauri-plugin-clipboard-manager` on Android) without re-scanning for size or NUL bytes.
 ///
@@ -951,6 +1047,28 @@ fn contains_percent_separator(raw: &str) -> bool {
         let pair = [high, low];
         pair.eq_ignore_ascii_case(b"2f") || pair.eq_ignore_ascii_case(b"5c") || pair == *b"00"
     })
+}
+
+/// Returns true when `raw` begins with a supported absolute local filesystem prefix (POSIX `/...`
+/// excluding `//` and `/\`, Windows drive `X:/...` / `X:\...`, or clean Windows verbatim drive
+/// `\\?\X:\...` without forward slashes).
+fn is_supported_clipboard_local_path_prefix(raw: &str) -> bool {
+    if raw.starts_with('/') {
+        return !raw.starts_with("//") && !raw.starts_with("/\\");
+    }
+    if let Some(verbatim_tail) = raw.strip_prefix(r"\\?\") {
+        let tail_bytes = verbatim_tail.as_bytes();
+        return !verbatim_tail.contains('/')
+            && tail_bytes.len() >= 3
+            && tail_bytes[0].is_ascii_alphabetic()
+            && tail_bytes[1] == b':'
+            && tail_bytes[2] == b'\\';
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 
 /// Normalizes a local filesystem [`Path`] returned by a native file dialog.
@@ -1163,6 +1281,27 @@ fn validate_open_path_components(path: &Path) -> Result<(), IpcError> {
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// Validates one raw path string for native OS file-list clipboard writing.
+fn validate_single_clipboard_file_path(raw: &str) -> Result<(), IpcError> {
+    if raw.trim().is_empty()
+        || raw.len() > MAX_PICKED_PATH_BYTES
+        || raw.chars().any(is_forbidden_control_or_bidi)
+        || !is_supported_clipboard_local_path_prefix(raw)
+        || raw.split(['/', '\\']).any(|segment| segment == "..")
+    {
+        return Err(IpcError::InvalidClipboardFiles);
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(IpcError::InvalidClipboardFiles);
     }
     Ok(())
 }

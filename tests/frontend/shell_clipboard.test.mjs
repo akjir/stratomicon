@@ -12,8 +12,11 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import {
+    MAX_CLIPBOARD_PATHS,
     MAX_CLIPBOARD_TEXT_BYTES,
+    validateClipboardFilePaths,
     validateClipboardText,
+    writeClipboardFilesWithFallback,
     writeClipboardTextWithFallback,
 } from "../../frontend/shared/clipboard.js";
 import {
@@ -722,4 +725,116 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
         title: "Late",
     });
     assert.equal(lateMountCalled, false, "Revoked shell register* APIs must never invoke mount");
+});
+
+test("validateClipboardFilePaths and writeClipboardFilesWithFallback enforce path bounds, disposal, and clean fallback", async () => {
+    assert.equal(MAX_CLIPBOARD_PATHS, 256);
+    assert.equal(validateClipboardFilePaths(["/home/alice/a.txt", "C:\\Users\\alice\\b.png"]).ok, true);
+    assert.equal(validateClipboardFilePaths(["/home/alice/-draft.nom"]).ok, true);
+    assert.equal(
+        validateClipboardFilePaths(Array.from({ length: MAX_CLIPBOARD_PATHS }, (_, i) => `/tmp/f-${i}.txt`)).ok,
+        true
+    );
+
+    for (const invalid of [
+        null,
+        "not-an-array",
+        [],
+        Array.from({ length: MAX_CLIPBOARD_PATHS + 1 }, (_, i) => `/tmp/f-${i}.txt`),
+        [""],
+        ["   "],
+        [42],
+        ["relative/file.txt"],
+        ["./file.txt"],
+        ["file:///tmp/file.txt"],
+        ["//server/share/file.txt"],
+        ["\\\\.\\pipe\\named"],
+        ["\\\\?\\GLOBALROOT\\Device\\Harddisk0"],
+        ["/tmp/../etc/passwd"],
+        ["C:\\Users\\alice\\..\\secret.txt"],
+        ["/tmp/bad\0nul.txt"],
+        ["/tmp/bad\u0085c1.txt"],
+        ["/tmp/bad\u202ebidi.txt"],
+        ["/tmp/bad\uD800surrogate.txt"],
+        [`/${"a".repeat(4096)}`],
+    ]) {
+        const result = validateClipboardFilePaths(/** @type {any} */ (invalid));
+        assert.equal(result.ok, false, `expected failure for ${JSON.stringify(invalid)}`);
+        assert.equal(result.code, "invalid_clipboard_files");
+    }
+
+    const nativeFileWrites = [];
+    const nativeOk = await writeClipboardFilesWithFallback(["/tmp/a.txt", "/tmp/b.txt"], {
+        transport: {
+            kind: "tauri",
+            async writeClipboardFiles(paths) {
+                nativeFileWrites.push(paths);
+                return true;
+            },
+        },
+    });
+    assert.equal(nativeOk, true);
+    assert.deepEqual(nativeFileWrites, [["/tmp/a.txt", "/tmp/b.txt"]]);
+
+    // Invalid paths reject before calling transport.
+    assert.equal(
+        await writeClipboardFilesWithFallback(["relative/a.txt"], {
+            transport: {
+                kind: "tauri",
+                async writeClipboardFiles(paths) {
+                    nativeFileWrites.push(paths);
+                    return true;
+                },
+            },
+        }),
+        false
+    );
+    assert.equal(nativeFileWrites.length, 1);
+
+    // HTTP transport skips native write and returns false cleanly.
+    let httpCalled = false;
+    assert.equal(
+        await writeClipboardFilesWithFallback(["/tmp/a.txt"], {
+            transport: {
+                kind: "http",
+                async writeClipboardFiles() {
+                    httpCalled = true;
+                    return false;
+                },
+            },
+        }),
+        false
+    );
+    assert.equal(httpCalled, false);
+
+    // Native IPC errors (e.g. Android unsupported or missing file) return false cleanly for text fallback.
+    assert.equal(
+        await writeClipboardFilesWithFallback(["/tmp/missing.txt"], {
+            transport: {
+                kind: "tauri",
+                async writeClipboardFiles() {
+                    const err = new Error("Could not write to the system clipboard.");
+                    /** @type {any} */ (err).code = "clipboard_write_failed";
+                    throw err;
+                },
+            },
+        }),
+        false
+    );
+
+    // Mid-flight disposal returns false.
+    let disposed = false;
+    assert.equal(
+        await writeClipboardFilesWithFallback(["/tmp/a.txt"], {
+            isDisposed: () => disposed,
+            transport: {
+                kind: "tauri",
+                async writeClipboardFiles() {
+                    disposed = true;
+                    return true;
+                },
+            },
+        }),
+        false
+    );
 });
