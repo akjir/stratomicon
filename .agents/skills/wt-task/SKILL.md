@@ -11,18 +11,20 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 - Never commit on `main` or any non-`wt/` branch.
 - Never run `git push` on `wt/<slug>` and never set an upstream tracking branch.
 - Never apply architectural minor version bumps (`0.X.0` -> `0.(X+1).0`) or update `docs/codebase-map.md` Section 1.2 version numbers during `/wt-task`; version bumps happen strictly when landing into `main` via `/wt-merge` (or `/commit`).
+- **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
 - Run builds and tests inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds` (`P-ANTI-HANG`). Use `CARGO_TARGET_DIR="<cargo_target_dir>"` (`../stratomicon-wt/.target`) for sequential single-worktree runs, or `unset CARGO_TARGET_DIR` (isolated gitignored `build/cargo` from `.cargo/config.toml`) whenever concurrent Rust worktrees are active and modifying workspace crates (`crates/*`).
 
-## 1. Create Branch and Worktree (from Clean `main` HEAD)
-- **Question / clarification guard:** If the prompt only asks a question or describes no actionable repository change, answer or clarify first without creating a branch or worktree.
-- **New task:** Derive a short lowercase kebab-case `<slug>` (`[a-z0-9._-]`, max 64 chars) or use the provided `<slug>`. Run `scripts/wt.sh create <slug>` to branch local-only `wt/<slug>` (`--no-track`) from the latest commit of `main` into `../stratomicon-wt/<slug>`, initialize `../stratomicon-wt/.target`, and seed gitignored `Cargo.lock` files from primary root when present. Record `worktree` and `cargo_target_dir` from stdout. Never modify the primary `main` checkout.
+## 1. Sync Conversation Title, Create Branch and Worktree (from Clean `main` HEAD)
+- **Conversation title (always first, before any guard or worktree creation):** Immediately run `scripts/wt.sh title active --fallback "<concise task title>"` (adding `--slug <slug>` when invoked as `continue <slug> ...`). This ensures the conversation title shows `WT: <Title>` on every `/wt-task` start regardless of whether a worktree is created yet, and resets `WT: MERGE: <Title>` back to `WT: <Title>` on `continue`.
+- **Question / clarification guard:** If the prompt only asks a question or describes no actionable repository change, answer or clarify first without creating a branch or worktree (keeping `WT: <Title>` on the conversation until resolved or cancelled via `scripts/wt.sh title clear`).
+- **New task:** Derive a short lowercase kebab-case `<slug>` (`[a-z0-9._-]`, max 64 chars) or use the provided `<slug>`. Run `scripts/wt.sh create <slug>` to branch local-only `wt/<slug>` (`--no-track`) from the latest commit of `main` into `../stratomicon-wt/<slug>`, initialize `../stratomicon-wt/.target`, seed gitignored `Cargo.lock` files from primary root when present, and bind the current conversation ID to local `branch.wt/<slug>` config. Record `worktree` and `cargo_target_dir` from stdout. Never modify the primary `main` checkout.
 - **Follow-up (`continue <slug> <follow-up>`):** Run `scripts/wt.sh status <slug>` to resolve the existing `worktree` and `cargo_target_dir`, confirm `wt/<slug>` exists, then proceed to Step 2 inside that worktree. If the follow-up is a narrow, unambiguous verification, compiler, or test fix (1 to 3 files, zero architectural or UX choices), skip the Step 2 approval pause and proceed directly to Step 3.
 
 ## 2. Plan and Refine (User Approval Gate)
 1. Inspect relevant code, specs, and tests strictly inside `<worktree>` (not the primary checkout, so unrelated uncommitted edits on `main` never leak into the plan).
 2. Draft a concise implementation plan covering scope, affected files, invariants, TDD test plan, and open edge cases. If inspection reveals that a small prompt expands into a multi-crate architectural feature alongside unrelated small fixes, explicitly offer splitting into separate `/wt-task` branches to limit conflict surface and context churn.
 3. Present the plan to the user and **stop to wait for approval or refinements**. Do not edit code before explicit approval.
-4. If the user cancels during plan review on a newly created empty worktree, run `scripts/wt.sh discard <slug>` so no orphan branch or directory remains.
+4. If the user cancels during plan review on a newly created empty worktree, run `scripts/wt.sh discard <slug>` so no orphan branch or directory remains (this also strips the `WT:` title prefix back to `<Title>`). If cancelled before any worktree was created, run `scripts/wt.sh title clear`.
 
 ## 3. Implement and Run Scoped Verification (TDD)
 1. **Sync fresh base before first edit:** If `<worktree>` is clean with `0` commits ahead of base and `main` advanced during plan review (`git -C "<worktree>" rev-list --count HEAD..main` > 0), run `git -C "<worktree>" merge --ff-only main` and re-read any planned target files that changed in `HEAD..main` before editing.
@@ -55,7 +57,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 - Otherwise, re-verify branch `wt/<slug>`, run `git -C "<worktree>" add -A` with the same Step 4 artifact/secret staging guard, and commit concisely (`git -C "<worktree>" commit -m "Fix and optimize <topic>"`).
 
 ## 7. Summary and Handoff
-Confirm `git -C "<worktree>" status --short` is empty, then stop and report:
+Confirm `git -C "<worktree>" status --short` is empty, run `scripts/wt.sh title ready --slug <slug>` to update the Antigravity conversation title to `WT: MERGE: <Title>`, then stop and report:
 - Branch (`wt/<slug>`), worktree path, and base `main` commit
 - Commits created (`git -C "<worktree>" log --oneline main..HEAD`)
 - Changed files (`git -C "<worktree>" diff --stat main...HEAD`)

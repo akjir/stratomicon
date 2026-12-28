@@ -5,9 +5,12 @@
 set -euo pipefail
 
 # Manages local-only wt/<slug> Git branches and sibling worktrees for isolated agent tasks.
-# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard> [args]
+# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|title> [args]
 
 DEFAULT_BASE_REF="main"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+WT_TITLE_SCRIPT="${SCRIPT_DIR}/wt-title.py"
+PYTHON_CMD=()
 
 print_usage() {
     cat <<'EOF'
@@ -22,10 +25,115 @@ Commands:
   rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/target).
   cleanup <slug> [--base <ref>]         Remove clean wt/<slug> worktree and delete local branch after main commit.
   discard <slug> [--force]              Remove wt/<slug> worktree and delete local branch without touching main.
+  title <active|ready|clear> [--slug <slug>] [--fallback <text>]
+                                        Sync Antigravity conversation title (WT: / WT: MERGE: / base title).
 
 Environment:
   STRATOMICON_WT_DIR                    Override sibling worktree root (default: <parent>/<repo>-wt).
+  STRATOMICON_WT_DISABLE_TITLE          Set to 1 to disable Antigravity conversation title updates.
 EOF
+}
+
+to_native_path() {
+    local target="$1"
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$target" | tr -d '\r'
+    else
+        printf '%s\n' "$target"
+    fi
+}
+
+resolve_python_cmd() {
+    if ((${#PYTHON_CMD[@]} > 0)); then
+        return 0
+    fi
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            if command -v python >/dev/null 2>&1; then
+                PYTHON_CMD=(python)
+                return 0
+            fi
+            ;;
+    esac
+    if command -v python3 >/dev/null 2>&1; then
+        PYTHON_CMD=(python3)
+    elif command -v python >/dev/null 2>&1; then
+        PYTHON_CMD=(python)
+    elif command -v py >/dev/null 2>&1; then
+        PYTHON_CMD=(py -3)
+    else
+        return 1
+    fi
+}
+
+humanize_slug() {
+    local spaced="${1//[-_.]/ }"
+    if [[ -z "$spaced" ]]; then
+        return 0
+    fi
+    printf '%s%s\n' "$(printf '%s' "${spaced:0:1}" | tr '[:lower:]' '[:upper:]')" "${spaced:1}"
+}
+
+record_branch_conversation_id() {
+    local branch="$1"
+    local conv_id="${ANTIGRAVITY_CONVERSATION_ID:-}"
+    if [[ -z "$conv_id" || -z "${PRIMARY_ROOT:-}" ]] || ! branch_exists "$branch"; then
+        return 0
+    fi
+    local existing
+    while IFS= read -r existing; do
+        existing="${existing%$'\r'}"
+        if [[ "$existing" == "$conv_id" ]]; then
+            return 0
+        fi
+    done < <(git -C "$PRIMARY_ROOT" config --get-all "branch.${branch}.antigravityConversationId" 2>/dev/null || true)
+    git -C "$PRIMARY_ROOT" config --add "branch.${branch}.antigravityConversationId" "$conv_id" >/dev/null 2>&1 || true
+}
+
+read_branch_conversation_ids() {
+    local branch="$1"
+    if [[ -z "${PRIMARY_ROOT:-}" ]] || ! branch_exists "$branch"; then
+        return 0
+    fi
+    local line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ -n "$line" ]]; then
+            printf '%s\n' "$line"
+        fi
+    done < <(git -C "$PRIMARY_ROOT" config --get-all "branch.${branch}.antigravityConversationId" 2>/dev/null || true)
+}
+
+sync_conversation_title() {
+    local mode="$1"
+    local fallback="$2"
+    local quiet="$3"
+    shift 3
+    case "${STRATOMICON_WT_DISABLE_TITLE:-}" in
+        1|true|TRUE|yes|YES|on|ON)
+            return 0
+            ;;
+    esac
+    if [[ -z "${ANTIGRAVITY_LS_ADDRESS:-}" || ! -f "$WT_TITLE_SCRIPT" ]]; then
+        return 0
+    fi
+    resolve_python_cmd || return 0
+    local script_path
+    script_path="$(to_native_path "$WT_TITLE_SCRIPT")"
+    local args=("$script_path" "$mode")
+    if [[ -n "$fallback" ]]; then
+        args+=(--fallback "$fallback")
+    fi
+    if [[ "$quiet" == "true" ]]; then
+        args+=(--quiet)
+    fi
+    local extra_id
+    for extra_id in "$@"; do
+        if [[ -n "$extra_id" ]]; then
+            args+=(--extra-conversation-id "$extra_id")
+        fi
+    done
+    "${PYTHON_CMD[@]}" "${args[@]}" || true
 }
 
 die() {
@@ -263,6 +371,8 @@ cmd_create() {
     shopt -u nullglob
 
     base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
+    record_branch_conversation_id "$branch"
+    sync_conversation_title "active" "$(humanize_slug "$slug")" "true"
 
     cat <<EOF
 slug=${slug}
@@ -648,6 +758,11 @@ cmd_cleanup() {
     fi
 
     branch_exists "$branch" || die "Local branch '$branch' does not exist."
+    local recorded_ids=()
+    local recorded_id
+    while IFS= read -r recorded_id; do
+        recorded_ids+=("$recorded_id")
+    done < <(read_branch_conversation_ids "$branch")
     wt_path="$(find_worktree_for_branch "$branch" || true)"
     if [[ -n "$wt_path" ]]; then
         if [[ "$wt_path" == "$PRIMARY_ROOT" ]]; then
@@ -664,6 +779,7 @@ cmd_cleanup() {
 
     git -C "$PRIMARY_ROOT" worktree prune
     git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
+    sync_conversation_title "clear" "" "true" ${recorded_ids[@]+"${recorded_ids[@]}"}
     echo "Removed worktree and deleted local branch '$branch' (preserved cache '$CARGO_CACHE_DIR')."
 }
 
@@ -698,6 +814,14 @@ cmd_discard() {
         die "No local branch or worktree found for '$branch'."
     fi
 
+    local recorded_ids=()
+    if [[ "$has_branch" == "true" ]]; then
+        local recorded_id
+        while IFS= read -r recorded_id; do
+            recorded_ids+=("$recorded_id")
+        done < <(read_branch_conversation_ids "$branch")
+    fi
+
     if [[ -n "$wt_path" ]]; then
         if [[ "$wt_path" == "$PRIMARY_ROOT" ]]; then
             die "Refusing to discard primary checkout root."
@@ -717,7 +841,66 @@ cmd_discard() {
     if [[ "$has_branch" == "true" ]]; then
         git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
     fi
+    sync_conversation_title "clear" "" "true" ${recorded_ids[@]+"${recorded_ids[@]}"}
     echo "Discarded local worktree and branch '$branch'."
+}
+
+cmd_title() {
+    if (($# < 1)); then
+        die "Missing mode. Usage: scripts/wt.sh title <active|ready|clear> [--slug <slug>] [--fallback <text>]"
+    fi
+    local mode="$1"
+    shift
+    case "$mode" in
+        active|ready|clear)
+            ;;
+        *)
+            die "Unknown title mode '$mode'. Expected active, ready, or clear."
+            ;;
+    esac
+
+    local raw_slug=""
+    local fallback=""
+    while (($# > 0)); do
+        case "$1" in
+            --slug)
+                shift
+                (($# > 0)) || die "Missing value for --slug."
+                raw_slug="$1"
+                ;;
+            --fallback)
+                shift
+                (($# > 0)) || die "Missing value for --fallback."
+                fallback="$1"
+                ;;
+            *)
+                die "Unknown option for title: $1"
+                ;;
+        esac
+        shift
+    done
+
+    local recorded_ids=()
+    if [[ -n "$raw_slug" ]]; then
+        local slug branch
+        slug="$(normalize_slug "$raw_slug")"
+        branch="wt/${slug}"
+        if [[ -z "$fallback" && "$mode" != "clear" ]]; then
+            fallback="$(humanize_slug "$slug")"
+        fi
+        if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            init_repo_context
+            if [[ "$mode" == "active" || "$mode" == "ready" ]]; then
+                record_branch_conversation_id "$branch"
+            fi
+            local recorded_id
+            while IFS= read -r recorded_id; do
+                recorded_ids+=("$recorded_id")
+            done < <(read_branch_conversation_ids "$branch")
+        fi
+    fi
+
+    sync_conversation_title "$mode" "$fallback" "false" ${recorded_ids[@]+"${recorded_ids[@]}"}
 }
 
 main() {
@@ -737,6 +920,8 @@ main() {
         create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard)
             init_repo_context
             ;;
+        title)
+            ;;
         *)
             echo "Unknown command: $command" >&2
             print_usage >&2
@@ -753,6 +938,7 @@ main() {
         rollback-main)   cmd_rollback_main "$@" ;;
         cleanup)         cmd_cleanup "$@" ;;
         discard)         cmd_discard "$@" ;;
+        title)           cmd_title "$@" ;;
     esac
 }
 

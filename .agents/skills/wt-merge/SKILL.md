@@ -11,7 +11,8 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
 - Never push any `wt/<slug>` branch to any remote.
 - Never touch or delete branches outside the `wt/` prefix (enforced by `scripts/wt.sh`).
 - Keep the primary `main` checkout clean between merges; never leave ad-hoc uncommitted edits (such as `/learn` skill or doc tweaks) on `main` while `wt/*` worktrees are active (when applying `/learn` updates while `wt/*` worktrees exist, check `scripts/wt.sh list` and confirm whether to commit them directly on `main` or place them inside the active `wt/<slug>` worktree).
-- On verification failure or staging-guard failure, restore `main` cleanly back to HEAD via `scripts/wt.sh rollback-main` and keep `wt/<slug>` and its worktree intact for fixes.
+- On verification failure or staging-guard failure, restore `main` cleanly back to HEAD via `scripts/wt.sh rollback-main` and keep `wt/<slug>` and its worktree intact for fixes (do not clear the `WT:` / `WT: MERGE:` conversation title while the worktree remains open).
+- **Conversation title cleanup:** `scripts/wt.sh cleanup <slug>` (Mode 3 Step 6) and `scripts/wt.sh discard <slug>` (Mode 2) automatically strip any leading `WT:` or `WT: MERGE:` prefix from the current conversation and any recorded originating `/wt-task` conversation (leaving unrelated conversation titles unchanged; silent no-op outside Antigravity). If a merge or discard concludes without invoking `cleanup` or `discard` (for example, the branch was already removed), run `scripts/wt.sh title clear` so any remaining `WT:` or `WT: MERGE:` prefix on the current conversation is removed.
 
 ## Mode 1: `list` (or No Arguments)
 1. Run `scripts/wt.sh list`.
@@ -20,7 +21,7 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
 
 ## Mode 2: `discard <slug>`
 1. Inspect `scripts/wt.sh status <slug>` (when the branch exists) so the removed work is visible in the report.
-2. Run `scripts/wt.sh discard <slug>`.
+2. Run `scripts/wt.sh discard <slug>` (this also strips any leading `WT:` or `WT: MERGE:` prefix from the current and originating conversation titles once the branch is removed).
 3. If the worktree has uncommitted files, `scripts/wt.sh` exits non-zero and lists them; ask the user for explicit confirmation before running `scripts/wt.sh discard <slug> --force`. Never touch `main`.
 
 ## Mode 3: `<slug> [push]` (Squash-Merge into `main`, Verify, Commit, Cleanup)
@@ -58,7 +59,7 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
    - Choose a concise factual imperative English subject (`P-LANG-RULES`). When Step 3 bumped versions, include all bumped crate and plugin versions in the commit body (`Versions: ...`).
    - Run `git commit -m "<subject>"` (with `-m "<body-line>"` when versions changed).
 6. **Cleanup Temp Worktree and Local Branch (Only After Commit Succeeds):**
-   - Run `scripts/wt.sh cleanup <slug>`. This verifies `main` is clean, removes `../stratomicon-wt/<slug>`, prunes worktrees, deletes local branch `wt/<slug>`, and preserves `../stratomicon-wt/.target`.
+   - Run `scripts/wt.sh cleanup <slug>`. This verifies `main` is clean, removes `../stratomicon-wt/<slug>`, prunes worktrees, deletes local branch `wt/<slug>`, strips any leading `WT:` or `WT: MERGE:` prefix from the current and originating conversation titles, and preserves `../stratomicon-wt/.target`.
 7. **Push (Only if `push`):**
    - Run `git push origin main` (never push `wt/<slug>`).
 8. **Report:**

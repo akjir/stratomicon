@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.dont_write_bytecode = True
@@ -33,6 +36,100 @@ def parse_kv(output: str) -> dict[str, str]:
             key, value = line.split("=", 1)
             parsed[key.strip()] = value.strip()
     return parsed
+
+
+class MockConversationServer:
+    """Loopback stub for Antigravity ConversationService Get/UpdateConversation."""
+
+    def __init__(self, initial_titles: dict[str, str], csrf_token: str = "test-csrf") -> None:
+        self.titles: dict[str, str] = dict(initial_titles)
+        self.csrf_token = csrf_token
+        self.requests: list[tuple[str, dict[str, object]]] = []
+        self._lock = threading.Lock()
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                content_length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(content_length)
+                try:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                except json.JSONDecodeError:
+                    self._send_json(400, {"error": "invalid json"})
+                    return
+
+                if self.headers.get("x-antigravity-csrf-token") != owner.csrf_token:
+                    self._send_json(403, {"error": "invalid csrf"})
+                    return
+                if self.headers.get("Connect-Protocol-Version") != "1":
+                    self._send_json(400, {"error": "missing connect header"})
+                    return
+
+                with owner._lock:
+                    owner.requests.append((self.path, payload))
+                    conversation_id = str(payload.get("conversationId", ""))
+                    if self.path == "/product.v1.ConversationService/GetConversation":
+                        if conversation_id not in owner.titles:
+                            self._send_json(404, {"error": "not found"})
+                            return
+                        title = owner.titles[conversation_id]
+                        self._send_json(
+                            200,
+                            {
+                                "id": conversation_id,
+                                "annotations": {"title": title} if title else {},
+                                "state": {"summary": "fallback prompt summary"},
+                            },
+                        )
+                        return
+
+                    if self.path == "/product.v1.ConversationService/UpdateConversation":
+                        if conversation_id not in owner.titles:
+                            self._send_json(404, {"error": "not found"})
+                            return
+                        annotations = payload.get("annotations")
+                        if not isinstance(annotations, dict) or "title" not in annotations:
+                            self._send_json(400, {"error": "missing title"})
+                            return
+                        owner.titles[conversation_id] = str(annotations["title"])
+                        self._send_json(
+                            200,
+                            {
+                                "id": conversation_id,
+                                "annotations": {"title": owner.titles[conversation_id]},
+                            },
+                        )
+                        return
+
+                self._send_json(404, {"error": "unknown method"})
+
+            def _send_json(self, status_code: int, body: dict[str, object]) -> None:
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.address = f"127.0.0.1:{self._server.server_port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def env_for(self, conversation_id: str) -> dict[str, str]:
+        return {
+            "ANTIGRAVITY_LS_ADDRESS": self.address,
+            "ANTIGRAVITY_CSRF_TOKEN": self.csrf_token,
+            "ANTIGRAVITY_CONVERSATION_ID": conversation_id,
+        }
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
 
 
 class WorktreeScriptTests(unittest.TestCase):
@@ -69,11 +166,21 @@ class WorktreeScriptTests(unittest.TestCase):
         self,
         *args: str,
         cwd: pathlib.Path | None = None,
+        env: dict[str, str] | None = None,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
+        isolated_env = {
+            "ANTIGRAVITY_LS_ADDRESS": "",
+            "ANTIGRAVITY_CSRF_TOKEN": "",
+            "ANTIGRAVITY_CONVERSATION_ID": "",
+            "STRATOMICON_WT_DISABLE_TITLE": "",
+        }
+        if env:
+            isolated_env.update(env)
         return run_cmd(
             [BASH_EXECUTABLE, str(WT_SCRIPT), *args],
             cwd=cwd or self.repo_dir,
+            env=isolated_env,
             check=check,
         )
 
@@ -465,6 +572,134 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertEqual(discarded.returncode, 0)
         self.assertFalse(wt_path.exists())
         self.assertIn("No active wt/* worktrees.", self.run_wt("list").stdout)
+
+    def test_title_command_transitions_without_worktree_and_idempotency(self) -> None:
+        """title active/ready/clear works without any worktree, handles fallbacks, UTF-8, and idempotency."""
+        server = MockConversationServer(
+            {
+                "conv-a": "Aufgabe A",
+                "conv-empty": "",
+                "conv-utf8": "Umlaut-Änderung für Prüfung",
+                "conv-plain": "Regular chat",
+                "conv-spaced": "WT: MERGE : WT: Aufgabe B",
+                "conv-prefix-only": "WT:   ",
+            }
+        )
+        self.addCleanup(server.close)
+
+        # active prefixes an existing title even before any worktree exists.
+        self.run_wt("title", "active", env=server.env_for("conv-a"))
+        self.assertEqual(server.titles["conv-a"], "WT: Aufgabe A")
+
+        # Repeated active is idempotent and avoids redundant UpdateConversation calls.
+        updates_before = sum(
+            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
+        )
+        self.run_wt("title", "active", env=server.env_for("conv-a"))
+        updates_after = sum(
+            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
+        )
+        self.assertEqual(updates_before, updates_after)
+
+        # ready switches WT: -> WT: MERGE:, active switches WT: MERGE: back to WT:.
+        self.run_wt("title", "ready", env=server.env_for("conv-a"))
+        self.assertEqual(server.titles["conv-a"], "WT: MERGE: Aufgabe A")
+        self.run_wt("title", "active", env=server.env_for("conv-a"))
+        self.assertEqual(server.titles["conv-a"], "WT: Aufgabe A")
+
+        # clear strips WT: or WT: MERGE: back to base title.
+        self.run_wt("title", "ready", env=server.env_for("conv-a"))
+        self.run_wt("title", "clear", env=server.env_for("conv-a"))
+        self.assertEqual(server.titles["conv-a"], "Aufgabe A")
+
+        # clear leaves unrelated titles completely untouched.
+        updates_before_plain = sum(
+            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
+        )
+        self.run_wt("title", "clear", env=server.env_for("conv-plain"))
+        updates_after_plain = sum(
+            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
+        )
+        self.assertEqual(server.titles["conv-plain"], "Regular chat")
+        self.assertEqual(updates_before_plain, updates_after_plain)
+
+        # Empty title uses --fallback (stripping any accidental prefix in fallback).
+        self.run_wt(
+            "title",
+            "active",
+            "--fallback",
+            "WT: Neue Aufgabe",
+            env=server.env_for("conv-empty"),
+        )
+        self.assertEqual(server.titles["conv-empty"], "WT: Neue Aufgabe")
+
+        # UTF-8 titles round-trip losslessly.
+        self.run_wt("title", "active", env=server.env_for("conv-utf8"))
+        self.assertEqual(server.titles["conv-utf8"], "WT: Umlaut-Änderung für Prüfung")
+        self.run_wt("title", "ready", env=server.env_for("conv-utf8"))
+        self.assertEqual(server.titles["conv-utf8"], "WT: MERGE: Umlaut-Änderung für Prüfung")
+        self.run_wt("title", "clear", env=server.env_for("conv-utf8"))
+        self.assertEqual(server.titles["conv-utf8"], "Umlaut-Änderung für Prüfung")
+
+        # Repeated or irregularly spaced prefixes normalize cleanly, and prefix-only titles are never blanked.
+        self.run_wt("title", "clear", env=server.env_for("conv-spaced"))
+        self.assertEqual(server.titles["conv-spaced"], "Aufgabe B")
+        self.run_wt("title", "clear", env=server.env_for("conv-prefix-only"))
+        self.assertEqual(server.titles["conv-prefix-only"], "WT:   ")
+
+    def test_worktree_lifecycle_hooks_sync_and_restore_titles_across_conversations(self) -> None:
+        """create/ready/cleanup/discard sync titles in same and cross-conversation flows without breaking on errors."""
+        server = MockConversationServer(
+            {
+                "conv-task": "Aufgabe A",
+                "conv-merge": "Merge runner",
+                "conv-discard": "Aborted task",
+            }
+        )
+        self.addCleanup(server.close)
+
+        # Task conversation creates worktree -> title becomes WT: Aufgabe A and branch binds conv-task.
+        created = parse_kv(
+            self.run_wt("create", "task-a", env=server.env_for("conv-task")).stdout
+        )
+        wt_path = pathlib.Path(created["worktree"])
+        self.assertEqual(server.titles["conv-task"], "WT: Aufgabe A")
+
+        # Commit in worktree and mark ready for merge.
+        (wt_path / "feature.txt").write_text("done\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=wt_path)
+        run_cmd(["git", "commit", "-m", "Implement task A"], cwd=wt_path)
+        self.run_wt("title", "ready", "--slug", "task-a", env=server.env_for("conv-task"))
+        self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
+
+        # Merge and rollback-main must NOT clear WT: MERGE: while worktree remains open.
+        self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
+        self.run_wt("rollback-main", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
+        self.assertEqual(server.titles["conv-merge"], "Merge runner")
+
+        # Successful merge + cleanup from a separate conversation clears conv-task and preserves conv-merge.
+        self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
+        run_cmd(["git", "commit", "-m", "Land task A"], cwd=self.repo_dir)
+        self.run_wt("cleanup", "task-a", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-task"], "Aufgabe A")
+        self.assertEqual(server.titles["conv-merge"], "Merge runner")
+
+        # Discard clears WT: prefix back to base title.
+        self.run_wt("create", "discard-a", env=server.env_for("conv-discard"))
+        self.assertEqual(server.titles["conv-discard"], "WT: Aborted task")
+        self.run_wt("discard", "discard-a", env=server.env_for("conv-discard"))
+        self.assertEqual(server.titles["conv-discard"], "Aborted task")
+
+        # Unreachable Antigravity server never fails worktree operations.
+        dead_env = {
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+            "ANTIGRAVITY_CSRF_TOKEN": "dead",
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-dead",
+        }
+        self.assertEqual(self.run_wt("title", "active", env=dead_env).returncode, 0)
+        self.assertEqual(self.run_wt("create", "offline-wt", env=dead_env).returncode, 0)
+        self.assertEqual(self.run_wt("discard", "offline-wt", env=dead_env).returncode, 0)
 
 
 if __name__ == "__main__":
