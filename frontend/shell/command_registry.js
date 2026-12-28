@@ -404,7 +404,7 @@ export function createShellCommandRegistry(options = {}) {
  * Registers the built-in App Shell commands and returns a synchronized layout-preset command
  * updater plus a single combined disposer.
  * @param {ShellCommandRegistry} commandRegistry Active shell command registry.
- * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: () => void, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, hasActiveVault?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
+ * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: () => void, clipboardClear?: () => boolean | void, clipboardCopy?: () => Promise<boolean> | boolean, clipboardCut?: () => Promise<boolean> | boolean, clipboardPaste?: () => Promise<unknown> | unknown, clipboardPasteAs?: () => Promise<unknown> | unknown, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, hasActiveVault?: () => boolean, hasClipboardContent?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
  * @returns {{ dispose: () => void, syncPresetCommands: () => void }}
  */
 export function registerBuiltInShellCommands(commandRegistry, handlers) {
@@ -529,6 +529,72 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: handlers.openShortcuts,
             shortcut: "?",
             title: "Show keyboard shortcuts",
+        },
+        {
+            category: "Clipboard",
+            description: "Copy the focused window selection to the Stratomicon and system clipboard.",
+            icon: "copy",
+            id: "shell:clipboard-copy",
+            keywords: ["clipboard", "copy"],
+            run: () => {
+                void handlers.clipboardCopy?.();
+            },
+            shortcut: "Ctrl+C",
+            title: "Copy selection",
+        },
+        {
+            category: "Clipboard",
+            description: "Cut the focused window selection to the Stratomicon clipboard.",
+            icon: "copy",
+            id: "shell:clipboard-cut",
+            keywords: ["clipboard", "cut", "move"],
+            run: () => {
+                void handlers.clipboardCut?.();
+            },
+            shortcut: "Ctrl+X",
+            title: "Cut selection",
+        },
+        {
+            category: "Clipboard",
+            description: "Paste the active Stratomicon or system clipboard item into the focused window.",
+            icon: "copy",
+            id: "shell:clipboard-paste",
+            keywords: ["clipboard", "paste"],
+            run: () => {
+                void handlers.clipboardPaste?.();
+            },
+            shortcut: "Ctrl+V",
+            title: "Paste into focused window",
+        },
+        {
+            category: "Clipboard",
+            description: "Choose a registered clipboard paste action for the focused window.",
+            icon: "copy",
+            id: "shell:clipboard-paste-as",
+            keywords: ["clipboard", "paste", "paste as"],
+            run: () => {
+                void handlers.clipboardPasteAs?.();
+            },
+            title: "Paste as...",
+            when: () =>
+                typeof handlers.hasClipboardContent === "function"
+                    ? Boolean(handlers.hasClipboardContent())
+                    : false,
+        },
+        {
+            category: "Clipboard",
+            description: "Clear the active Stratomicon clipboard item.",
+            icon: "close",
+            id: "shell:clipboard-clear",
+            keywords: ["clear", "clipboard"],
+            run: () => {
+                handlers.clipboardClear?.();
+            },
+            title: "Clear clipboard",
+            when: () =>
+                typeof handlers.hasClipboardContent === "function"
+                    ? Boolean(handlers.hasClipboardContent())
+                    : false,
         },
         {
             category: "Plugins",

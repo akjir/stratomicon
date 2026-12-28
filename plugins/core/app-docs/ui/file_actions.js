@@ -517,50 +517,56 @@ export async function copyFileToFolder(runtime, controllers, sourceRelativePath,
 }
 
 /**
- * Duplicates a `.nom` or non-`.nom` vault file alongside the original via `PluginFilesApi.copyVaultFile`.
+ * Recursively copies a vault folder into `targetParentFolderPath` (`""` for vault root) via
+ * `PluginFilesApi.copyFolder`, allocating a collision-free suffix when needed.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {string} relativePath Vault-relative source file path.
+ * @param {string} sourceFolderPath Normalized source vault-relative folder path.
+ * @param {string} targetParentFolderPath Destination parent folder (`""` for vault root).
  * @returns {Promise<boolean>}
  */
-export async function duplicateVaultFileByPath(runtime, controllers, relativePath) {
-    const { state, transport } = runtime;
-    const normalized = normalizeVaultRelativePath(relativePath);
-    if (normalized.length === 0 || state.isCommittingRename) {
+export async function copyFolderToFolder(
+    runtime,
+    controllers,
+    sourceFolderPath,
+    targetParentFolderPath
+) {
+    const { state } = runtime;
+    const normalizedSource = normalizeVaultRelativePath(sourceFolderPath);
+    const normalizedParent = normalizeVaultRelativePath(targetParentFolderPath);
+    if (normalizedSource.length === 0 || state.isCommittingRename) {
         return false;
     }
-    const targetRelativePath = allocateDuplicateVaultFilePath(state, normalized);
+    if (
+        normalizedParent.length > 0 &&
+        isPathInsideFolder(normalizedParent, normalizedSource)
+    ) {
+        controllers.save.setNotice(
+            "Cannot copy a folder into itself or one of its subfolders.",
+            "error"
+        );
+        return false;
+    }
+    const targetRelativePath = allocateCopyFolderPathInParent(
+        state,
+        normalizedSource,
+        normalizedParent
+    );
     const expectedGeneration = state.vaultGeneration;
     state.isCommittingRename = true;
     try {
-        const copied = await invokePluginCopyVaultFile(runtime, normalized, targetRelativePath);
+        const copied = await invokePluginCopyFolder(runtime, normalizedSource, targetRelativePath);
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        uncollapseAncestorFolders(state.collapsedFolders, copied.relativePath);
-        if (copied.isNom && copied.entityId && typeof transport.getEntity === "function") {
-            const detail = await transport.getEntity(copied.entityId);
-            if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
-                commitCatalogDeltaUi(runtime, controllers, applyEntityDetailCatalogDelta(state, detail));
-            }
-        } else if (copied.isNom) {
-            commitCatalogDeltaUi(
-                runtime,
-                controllers,
-                applyInvalidNomCatalogDelta(state, copied.relativePath, copied.sizeBytes)
-            );
-        } else {
-            commitCatalogDeltaUi(
-                runtime,
-                controllers,
-                applyVaultFileChangedCatalogDelta(state, {
-                    changeKind: "created",
-                    relativePath: copied.relativePath,
-                    type: "vault_file_changed",
-                })
+        uncollapseAncestorFolders(state.collapsedFolders, copied.targetRelativePath);
+        await controllers.save.refreshCatalogAndStats?.();
+        if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
+            controllers.save.setNotice(
+                `Copied folder to ${copied.targetRelativePath}.`,
+                "success"
             );
         }
-        controllers.save.setNotice(`Duplicated file to ${copied.relativePath}.`, "success");
         return true;
     } catch (error) {
         if (!runtime.disposed && state.vaultGeneration === expectedGeneration) {
@@ -1115,21 +1121,42 @@ function allocateCopyVaultFilePathInFolder(state, sourceRelativePath, targetFold
     return `${baseTarget}.copy`;
 }
 
-function allocateDuplicateVaultFilePath(state, sourceRelativePath) {
-    const existingPaths = collectExistingVaultFilePathsLower(state);
-    const parent = parentFolderPath(sourceRelativePath);
-    const { displayName, extensionSuffix } = splitFileNameStemExtension(
-        extractVaultFileName(sourceRelativePath)
-    );
+function allocateCopyFolderPathInParent(state, sourceFolderPath, targetParentFolderPath) {
+    const existingFolders = new Set();
+    for (const folder of state.folders ?? []) {
+        existingFolders.add(normalizeVaultRelativePath(folder).toLowerCase());
+    }
+    for (const filePath of collectExistingVaultFilePathsLower(state)) {
+        existingFolders.add(filePath);
+    }
+    const folderName = extractVaultFileName(sourceFolderPath);
+    const baseTarget =
+        targetParentFolderPath.length > 0 ? `${targetParentFolderPath}/${folderName}` : folderName;
+    if (!existingFolders.has(baseTarget.toLowerCase())) {
+        return baseTarget;
+    }
     for (let suffixIndex = 1; suffixIndex < 1000; suffixIndex += 1) {
         const suffix = suffixIndex === 1 ? " Copy" : ` Copy ${suffixIndex}`;
-        const candidateName = `${displayName}${suffix}${extensionSuffix}`;
-        const candidatePath = parent.length > 0 ? `${parent}/${candidateName}` : candidateName;
-        if (!existingPaths.has(candidatePath.toLowerCase())) {
+        const candidateName = `${folderName}${suffix}`;
+        const candidatePath =
+            targetParentFolderPath.length > 0
+                ? `${targetParentFolderPath}/${candidateName}`
+                : candidateName;
+        if (!existingFolders.has(candidatePath.toLowerCase())) {
             return candidatePath;
         }
     }
-    return `${sourceRelativePath}.copy`;
+    return `${baseTarget}-copy`;
+}
+
+function invokePluginCopyFolder(runtime, sourceRelativePath, targetRelativePath) {
+    if (typeof runtime.filesApi?.copyFolder === "function") {
+        return runtime.filesApi.copyFolder(sourceRelativePath, targetRelativePath);
+    }
+    if (typeof runtime.transport?.pluginCopyFolder === "function") {
+        return runtime.transport.pluginCopyFolder("app-docs", sourceRelativePath, targetRelativePath);
+    }
+    throw new Error("Folder copy is unavailable in this environment.");
 }
 
 function collectExistingVaultFilePathsLower(state) {

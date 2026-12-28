@@ -754,25 +754,42 @@ test("adding, duplicating, and reordering blocks never leaves a persistent highl
             "Switching to Display mode after adding a block must leave zero highlighted borders"
         );
 
-        // Duplicate and reorder blocks in Edit mode -> no persistent highlight border
+        // Copy/Paste and reorder blocks in Edit mode -> no persistent highlight border
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const lastCard = displayBlocks.querySelectorAll(".block-card").at(-1);
         lastCard.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const duplicateButton = displayBlocks
+        assert.equal(
+            displayBlocks
+                .querySelectorAll("button")
+                .find((button) => button.textContent === "Duplicate"),
+            undefined,
+            "Duplicate button must be removed from block editor toolbar"
+        );
+        const copyButton = displayBlocks
             .querySelectorAll("button")
-            .find((button) => button.textContent === "Duplicate");
-        duplicateButton.dispatchEvent({ type: "click" });
+            .find((button) => button.textContent === "Copy");
+        assert.ok(copyButton, "Copy button must appear in block editor toolbar");
+        copyButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const activeCard = displayBlocks.querySelectorAll(".block-card").at(-1);
+        activeCard.dispatchEvent({ clientX: 60, clientY: 60, type: "contextmenu" });
+        await flushMicrotasks();
+        const pasteBelowItem = documentObject
+            .querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent?.includes("Paste block below"));
+        assert.ok(pasteBelowItem, "Paste block below must appear after copying a block");
+        pasteBelowItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
             displayBlocks.querySelector(".block-card-highlighted"),
             null,
-            "Duplicating a block must not leave a stuck highlight border"
+            "Pasting a block must not leave a stuck highlight border"
         );
 
-        const duplicatedCard = displayBlocks.querySelectorAll(".block-card").at(-1);
-        duplicatedCard.dispatchEvent({ type: "click" });
+        const pastedCard = displayBlocks.querySelectorAll(".block-card").at(-1);
+        pastedCard.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const upButton = displayBlocks
             .querySelectorAll("button")

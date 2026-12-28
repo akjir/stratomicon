@@ -15,14 +15,24 @@ import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
  * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
  */
 
+function canPasteIntoFilesTree(clipboardInfo) {
+    if (!clipboardInfo?.hasContent || !Array.isArray(clipboardInfo.types)) {
+        return false;
+    }
+    return (
+        clipboardInfo.types.includes("stratomicon/vault-files") ||
+        clipboardInfo.types.includes("stratomicon/system-fs-entries")
+    );
+}
+
 /**
  * Builds context menu items for a `.nom` entity entry in the left drawer tree or search list.
  * @param {string} entityId Target entity ID.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, clipboardInfo?: Readonly<ClipboardInfo> | null, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildFileMenuItems(entityId, context) {
-    const { actions, canRevealInExplorer, paneId, state } = context;
+    const { actions, canRevealInExplorer, clipboardInfo = null, paneId, state } = context;
     const summary = state.entityLookup.get(entityId) ?? null;
     const relativePath = summary?.relativePath ?? null;
     const folderPath = relativePath ? parentFolderPath(relativePath) : "";
@@ -80,12 +90,29 @@ export function buildFileMenuItems(entityId, context) {
         },
         {
             disabled: relativePath === null,
-            label: "Duplicate",
+            label: "Cut",
             onSelect: () => {
                 if (relativePath !== null) {
-                    actions.duplicateVaultFile?.(relativePath, paneId);
+                    actions.cutVaultEntry?.({ entityId, isFolder: false, relativePath }, paneId);
                 }
             },
+            shortcut: "Ctrl+X",
+        },
+        {
+            disabled: relativePath === null,
+            label: "Copy",
+            onSelect: () => {
+                if (relativePath !== null) {
+                    actions.copyVaultEntry?.({ entityId, isFolder: false, relativePath }, paneId);
+                }
+            },
+            shortcut: "Ctrl+C",
+        },
+        {
+            disabled: !canPasteIntoFilesTree(clipboardInfo),
+            label: "Paste",
+            onSelect: () => actions.pasteIntoFolder?.(folderPath, paneId),
+            shortcut: "Ctrl+V",
         },
         { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${entityId}]]`) }
     );
@@ -118,11 +145,11 @@ export function buildFileMenuItems(entityId, context) {
 /**
  * Builds context menu items for a folder row in the left drawer tree.
  * @param {string} folderPath Normalized relative folder path.
- * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, clipboardInfo?: Readonly<ClipboardInfo> | null, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildFolderMenuItems(folderPath, context) {
-    const { actions, paneId, state } = context;
+    const { actions, clipboardInfo = null, paneId, state } = context;
     const isCollapsed = state.collapsedFolders.has(folderPath);
     const allFolderPaths = collectFolderPaths(state.fileTree);
     const allCollapsed =
@@ -163,6 +190,25 @@ export function buildFolderMenuItems(folderPath, context) {
     }
     items.push(
         { type: "separator" },
+        {
+            label: "Cut",
+            onSelect: () =>
+                actions.cutVaultEntry?.({ isFolder: true, relativePath: folderPath }, paneId),
+            shortcut: "Ctrl+X",
+        },
+        {
+            label: "Copy",
+            onSelect: () =>
+                actions.copyVaultEntry?.({ isFolder: true, relativePath: folderPath }, paneId),
+            shortcut: "Ctrl+C",
+        },
+        {
+            disabled: !canPasteIntoFilesTree(clipboardInfo),
+            label: "Paste",
+            onSelect: () => actions.pasteIntoFolder?.(folderPath, paneId),
+            shortcut: "Ctrl+V",
+        },
+        { type: "separator" },
         { label: "Rename", onSelect: () => actions.startInlineFolderRename(folderPath, paneId) },
         { label: "Move folder...", onSelect: () => actions.moveFolder?.(folderPath, paneId) },
         { type: "separator" },
@@ -187,11 +233,11 @@ export function buildFolderMenuItems(folderPath, context) {
 
 /**
  * Builds context menu items for empty space in the left drawer file explorer.
- * @param {{ actions: AppBaseContextMenuActions, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, clipboardInfo?: Readonly<ClipboardInfo> | null, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildSidebarEmptyMenuItems(context) {
-    const { actions, paneId, state } = context;
+    const { actions, clipboardInfo = null, paneId, state } = context;
     const allFolderPaths = collectFolderPaths(state.fileTree);
     const allCollapsed =
         allFolderPaths.length > 0 &&
@@ -213,6 +259,13 @@ export function buildSidebarEmptyMenuItems(context) {
         },
         { type: "separator" },
         {
+            disabled: !canPasteIntoFilesTree(clipboardInfo),
+            label: "Paste",
+            onSelect: () => actions.pasteIntoFolder?.("", paneId),
+            shortcut: "Ctrl+V",
+        },
+        { type: "separator" },
+        {
             disabled: allFolderPaths.length === 0,
             label: allCollapsed ? "Expand all folders" : "Collapse all folders",
             onSelect: () => actions.toggleCollapseAllFolders(),
@@ -223,11 +276,11 @@ export function buildSidebarEmptyMenuItems(context) {
 /**
  * Builds context menu items for a non-`.nom` vault file entry in the left drawer tree.
  * @param {string} relativePath Vault-relative file path.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, clipboardInfo?: Readonly<ClipboardInfo> | null, paneId?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildVaultFileMenuItems(relativePath, context) {
-    const { actions, canRevealInExplorer, paneId, state } = context;
+    const { actions, canRevealInExplorer, clipboardInfo = null, paneId, state } = context;
     const folderPath = parentFolderPath(relativePath);
     const isBookmarked = findBookmarkItem(state.bookmarks, "file", relativePath) !== null;
     /** @type {Array<ContextMenuItem>} */
@@ -264,8 +317,20 @@ export function buildVaultFileMenuItems(relativePath, context) {
             onSelect: () => actions.startInlineFileRename(relativePath, paneId),
         },
         {
-            label: "Duplicate",
-            onSelect: () => actions.duplicateVaultFile?.(relativePath, paneId),
+            label: "Cut",
+            onSelect: () => actions.cutVaultEntry?.({ isFolder: false, relativePath }, paneId),
+            shortcut: "Ctrl+X",
+        },
+        {
+            label: "Copy",
+            onSelect: () => actions.copyVaultEntry?.({ isFolder: false, relativePath }, paneId),
+            shortcut: "Ctrl+C",
+        },
+        {
+            disabled: !canPasteIntoFilesTree(clipboardInfo),
+            label: "Paste",
+            onSelect: () => actions.pasteIntoFolder?.(folderPath, paneId),
+            shortcut: "Ctrl+V",
         }
     );
     if (canRevealInExplorer) {

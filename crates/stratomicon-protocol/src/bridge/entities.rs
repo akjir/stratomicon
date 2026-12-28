@@ -19,7 +19,7 @@ use crate::entity_patches::{
     InsertBlockAfterRequestDto, MoveBlockRequestDto, RemoveEntityFieldRequestDto,
     SetEntityFieldRequestDto, UpdateBlockRequestDto,
 };
-use crate::files::{DeletedFolderDto, RenamedFolderDto};
+use crate::files::{CopiedFolderDto, DeletedFolderDto, RenamedFolderDto};
 use crate::nom_ast::NomFileDto;
 use crate::query::{QueryResultDto, VaultQueryDto};
 use crate::ruleset_schema::ActiveSchemaDto;
@@ -269,6 +269,23 @@ impl CoreBridge {
         .map(EntityDetailDto::from)
     }
 
+    /// Recursively copies a folder inside the active vault to `target_relative_path`, assigning
+    /// fresh Base62 entity IDs to copied `.nom` entities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, paths are unsafe/excluded, or copying fails.
+    pub fn copy_folder(
+        &self,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<CopiedFolderDto, CoreBridgeError> {
+        self.mutate_core("copy_folder", |api| {
+            api.copy_folder(source_relative_path, target_relative_path)
+        })
+        .map(CopiedFolderDto::from)
+    }
+
     /// Moves a folder inside the active vault to `new_relative_path`, updating nested `.nom` index paths.
     ///
     /// # Errors
@@ -283,6 +300,23 @@ impl CoreBridge {
             api.move_folder(old_relative_path, new_relative_path)
         })
         .map(RenamedFolderDto::from)
+    }
+
+    /// Recursively copies a folder inside the active vault on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write` or copying fails.
+    pub fn plugin_copy_folder(
+        &self,
+        plugin_id: &str,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<CopiedFolderDto, CoreBridgeError> {
+        self.mutate_core("plugin_copy_folder", |api| {
+            api.plugin_copy_folder(plugin_id, source_relative_path, target_relative_path)
+        })
+        .map(CopiedFolderDto::from)
     }
 
     /// Deletes a vault folder on behalf of an active plugin holding `file:write`.

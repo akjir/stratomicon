@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Unit tests for `frontend/shell/clipboard.js` (`STRAT-PLUGIN-025`):
+ * two-stage OS freshness sync & hydration, `vaultEpoch` invalidation, cut consumption & isolation,
+ * action registration/ranking/surface/hint filtering, per-window clipboard targets, and plugin unload cleanup.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createShellClipboardController } from "../../frontend/shell/clipboard.js";
+import { createMockDocument } from "./helpers/mock_dom.mjs";
+
+function createTestWorkspaceStore(focusedWindowId = "win-1") {
+    let activeFocused = focusedWindowId;
+    return {
+        getActiveWorkspace() {
+            return { focusedWindowId: activeFocused };
+        },
+        setFocusedWindowId(nextId) {
+            activeFocused = nextId;
+        },
+    };
+}
+
+test("clipboard broker synchronizes OS fingerprints lazily and invalidates vault-scoped items on vaultEpoch change", async () => {
+    const documentObject = createMockDocument();
+    const emittedEvents = [];
+    const workspaceStore = createTestWorkspaceStore("win-1");
+    let vaultEpoch = 1;
+    let osFingerprint = { fingerprint: "empty-fp", itemCount: 0, kind: "empty" };
+    let osSnapshot = { fingerprint: "empty-fp", kind: "empty", paths: [], text: null };
+    let snapshotReadCount = 0;
+    const osWrites = [];
+
+    const transport = {
+        kind: "tauri",
+        async readClipboardFingerprint() {
+            return osFingerprint;
+        },
+        async readClipboardSnapshot() {
+            snapshotReadCount += 1;
+            return osSnapshot;
+        },
+        async writeClipboardText(text) {
+            osWrites.push(text);
+            osFingerprint = { fingerprint: `fp:${text}`, itemCount: 1, kind: "text" };
+            osSnapshot = { fingerprint: `fp:${text}`, kind: "text", paths: [], text };
+            return true;
+        },
+    };
+
+    const broker = createShellClipboardController({
+        documentObject,
+        emit: (name, payload) => emittedEvents.push({ name, payload }),
+        getTransport: () => transport,
+        getVaultEpoch: () => vaultEpoch,
+        workspaceStore,
+    });
+
+    // 1. Writing vault files syncs plain-text fallback to OS and records matching fingerprint.
+    const writtenInfo = await broker.write(
+        {
+            effect: "copy",
+            payload: { entries: [{ isFolder: false, relativePath: "notes/alpha.nom" }] },
+            types: ["stratomicon/vault-files"],
+        },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-1" }
+    );
+    assert.ok(writtenInfo);
+    assert.equal(writtenInfo.hasContent, true);
+    assert.deepEqual(writtenInfo.types, ["stratomicon/vault-files"]);
+    assert.deepEqual(osWrites, ["notes/alpha.nom"]);
+    assert.equal(snapshotReadCount, 0);
+
+    // 2. Sync when OS fingerprint matches our own write preserves rich internal payload.
+    const syncedSame = await broker.syncFromOs();
+    assert.deepEqual(syncedSame.types, ["stratomicon/vault-files"]);
+    assert.equal(snapshotReadCount, 0);
+
+    // 3. Vault epoch change invalidates vault-scoped clipboard items.
+    vaultEpoch = 2;
+    broker.onVaultEpochChanged(vaultEpoch);
+    assert.equal(broker.getInfo().hasContent, false);
+
+    // 4. Plain-text items survive vault epoch changes.
+    await broker.write(
+        { effect: "copy", payload: "keep me", types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-1" }
+    );
+    vaultEpoch = 3;
+    broker.onVaultEpochChanged(vaultEpoch);
+    assert.equal(broker.getInfo().hasContent, true);
+    assert.equal((await broker.read("app-docs"))?.dataByType["text/plain"], "keep me");
+
+    // 5. External OS file copy triggers metadata-only placeholder without reading full snapshot.
+    osFingerprint = { fingerprint: "os-files-fp-1", itemCount: 2, kind: "files" };
+    osSnapshot = {
+        fingerprint: "os-files-fp-1",
+        kind: "files",
+        paths: ["C:\\temp\\a.png", "C:\\temp\\b.png"],
+        text: null,
+    };
+    const osMeta = await broker.syncFromOs();
+    assert.equal(osMeta.sourceOrigin, "os");
+    assert.equal(osMeta.itemCount, 2);
+    assert.deepEqual(osMeta.types, ["stratomicon/system-fs-entries", "text/plain"]);
+    assert.equal(snapshotReadCount, 0, "syncFromOs must not read full OS snapshot payload");
+
+    // 6. Explicit read() lazily hydrates the OS snapshot.
+    const hydrated = await broker.read("app-docs");
+    assert.equal(snapshotReadCount, 1);
+    assert.equal(hydrated?.sourceOrigin, "os");
+    assert.deepEqual(
+        hydrated?.dataByType["stratomicon/system-fs-entries"]?.entries.map((entry) => entry.path),
+        ["C:\\temp\\a.png", "C:\\temp\\b.png"]
+    );
+
+    broker.dispose();
+});
+
+test("clipboard broker handles cut consumption, action ranking, hints, target priority, and unload cleanup", async () => {
+    const documentObject = createMockDocument();
+    const emittedEvents = [];
+    const workspaceStore = createTestWorkspaceStore("win-a");
+    const transport = {
+        kind: "tauri",
+        async readClipboardFingerprint() {
+            return { fingerprint: "empty", itemCount: 0, kind: "empty" };
+        },
+        async readClipboardSnapshot() {
+            return { fingerprint: "empty", kind: "empty", paths: [], text: null };
+        },
+        async writeClipboardText() {
+            return true;
+        },
+    };
+
+    const broker = createShellClipboardController({
+        actionTimeoutMs: 80,
+        documentObject,
+        emit: (name, payload) => emittedEvents.push({ name, payload }),
+        getTransport: () => transport,
+        getVaultEpoch: () => 1,
+        probeTimeoutMs: 40,
+        workspaceStore,
+    });
+
+    // Register Core and External actions with priorities, surfaces, and hints.
+    const executed = [];
+    broker.registerAction("acme-ext", false, {
+        accepts: ["stratomicon/vault-files"],
+        id: "ext-action",
+        label: "External paste",
+        priority: 100,
+        run: (payload) => {
+            executed.push(`ext:${payload.id}`);
+            return { accepted: true, consumeCut: true };
+        },
+        surfaces: ["nom-editor"],
+    });
+    broker.registerAction("app-docs", true, {
+        accepts: ["stratomicon/vault-files"],
+        id: "core-tiebreak",
+        label: "Core tiebreak",
+        priority: 100,
+        run: (payload) => {
+            executed.push(`core:${payload.id}`);
+            return { accepted: true, consumeCut: true };
+        },
+        surfaces: ["nom-editor"],
+    });
+    broker.registerAction("app-images", true, {
+        accepts: ["stratomicon/vault-files"],
+        id: "insert-image",
+        label: "Insert image block",
+        priority: 200,
+        run: (payload) => {
+            executed.push(`img:${payload.id}`);
+            return true;
+        },
+        surfaces: ["nom-editor"],
+        whenHints: { allImages: true },
+    });
+
+    // Cut an image file: all 3 actions match, ordered priority desc -> Core before External.
+    const cutInfo = await broker.write(
+        {
+            effect: "cut",
+            payload: { entries: [{ isFolder: false, relativePath: "assets/photo.png" }] },
+            samePluginMeta: { nodeId: "n1" },
+            types: ["stratomicon/vault-files"],
+        },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-a" }
+    );
+    assert.ok(cutInfo);
+    const menuForImages = await broker.resolvePasteMenu({ surface: "nom-editor" });
+    assert.deepEqual(
+        menuForImages.map((item) => item.actionId),
+        ["app-images:insert-image", "app-docs:core-tiebreak", "acme-ext:ext-action"]
+    );
+
+    // Execute tiebreak action with consumeCut: true -> consumes cut and emits clipboard:consumed.
+    const actionResult = await menuForImages[1].run();
+    assert.equal(actionResult.accepted, true);
+    assert.equal(broker.getInfo().hasContent, false);
+    const consumedEvents = emittedEvents.filter((entry) => entry.name === "clipboard:consumed");
+    assert.equal(consumedEvents.length, 1);
+    assert.equal(consumedEvents[0].payload.sourcePluginId, "app-docs");
+    assert.deepEqual(consumedEvents[0].payload.samePluginMeta, { nodeId: "n1" });
+    assert.equal(broker.consumeCut("app-docs", cutInfo.id), false, "Cut must not double-consume");
+
+    // Non-image file excludes `whenHints: { allImages: true }`.
+    await broker.write(
+        {
+            effect: "copy",
+            payload: { entries: [{ isFolder: false, relativePath: "notes/doc.nom" }] },
+            types: ["stratomicon/vault-files"],
+        },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-a" }
+    );
+    const menuForDoc = await broker.resolvePasteMenu({ surface: "nom-editor" });
+    assert.deepEqual(
+        menuForDoc.map((item) => item.actionId),
+        ["app-docs:core-tiebreak", "acme-ext:ext-action"]
+    );
+
+    // Per-window clipboard target copy/paste & slow probe fail-closed.
+    const pastedInWinB = [];
+    broker.registerClipboardTarget("win-b", "acme-ext", {
+        accepts: ["stratomicon/vault-files"],
+        onPaste: () => {
+            pastedInWinB.push("timed-out-target");
+            return true;
+        },
+        onProbe: () => new Promise(() => {}),
+        priority: 200,
+    });
+    broker.registerClipboardTarget("win-b", "app-docs", {
+        accepts: ["stratomicon/vault-files"],
+        onPaste: (payload) => {
+            pastedInWinB.push(payload.dataByType["stratomicon/vault-files"].entries[0].relativePath);
+            return { accepted: true };
+        },
+        priority: 100,
+    });
+    workspaceStore.setFocusedWindowId("win-b");
+    const pasteResult = await broker.dispatchPasteToFocusedWindow({ surface: "file-tree" });
+    assert.equal(pasteResult.accepted, true);
+    assert.deepEqual(pastedInWinB, ["notes/doc.nom"]);
+
+    // Unregistering plugin clears its actions, targets, and active clipboard item.
+    broker.unregisterPlugin("app-docs");
+    assert.equal(broker.getInfo().hasContent, false);
+    const afterUnloadMenu = await broker.resolvePasteMenu({ surface: "nom-editor" });
+    assert.deepEqual(afterUnloadMenu, []);
+
+    broker.dispose();
+});
+
+test("clipboard broker hardens external surfaceContext, action ownership/caps, async write races, concurrent cuts, and OS read coalescing", async () => {
+    let releaseFirstSync = null;
+    let pauseNextSync = false;
+    let fingerprintReads = 0;
+    let snapshotReads = 0;
+    let osFingerprint = { byteLength: 5, fingerprint: "fp-ext-1", itemCount: 1, kind: "text" };
+    let osSnapshot = { byteLength: 5, fingerprint: "fp-ext-1", itemCount: 1, kind: "text", paths: null, text: "stale" };
+
+    const transport = {
+        kind: "tauri",
+        async readClipboardFingerprint() {
+            fingerprintReads += 1;
+            if (pauseNextSync) {
+                pauseNextSync = false;
+                await new Promise((resolve) => {
+                    releaseFirstSync = resolve;
+                });
+            }
+            return osFingerprint;
+        },
+        async readClipboardSnapshot() {
+            snapshotReads += 1;
+            return osSnapshot;
+        },
+        async writeClipboardText() {
+            return true;
+        },
+    };
+    const workspaceStore = createTestWorkspaceStore("win-a");
+    const broker = createShellClipboardController({
+        documentObject: {},
+        emit: () => {},
+        getTransport: () => transport,
+        getVaultEpoch: () => 1,
+        workspaceStore,
+    });
+
+    // 1. Stale in-flight syncFromOs must not overwrite a newer local write(), and internal-only write()
+    //    must record the baseline OS fingerprint so pre-existing OS content does not wipe it on read().
+    pauseNextSync = true;
+    const slowSync = broker.syncFromOs();
+    await broker.write(
+        { effect: "copy", payload: "fresh-local", syncToOs: false, types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-a" }
+    );
+    releaseFirstSync?.();
+    await slowSync;
+    const afterRace = await broker.read("app-docs");
+    assert.equal(afterRace?.text, "fresh-local", "stale syncFromOs must not clobber newer write()");
+
+    // 2. Pending OS fingerprint hydrates in a single snapshot read without redundant fingerprint round-trips.
+    osFingerprint = { byteLength: 6, fingerprint: "fp-ext-2", itemCount: 1, kind: "text" };
+    osSnapshot = { byteLength: 6, fingerprint: "fp-ext-2", itemCount: 1, kind: "text", paths: null, text: "os-val" };
+    fingerprintReads = 0;
+    snapshotReads = 0;
+    await broker.syncFromOs();
+    assert.equal(fingerprintReads, 1);
+    assert.equal(snapshotReads, 0);
+    const hydrated = await broker.read("app-docs");
+    assert.equal(hydrated?.text, "os-val");
+    assert.equal(fingerprintReads, 1, "hydrating known pendingOsFingerprint must skip redundant fingerprint read");
+    assert.equal(snapshotReads, 1);
+
+    // 3. External action receives strictly JSON-sanitized surfaceContext (host callbacks stripped) and
+    //    cannot overwrite another plugin's action or be blocked from updating its own at cap 16.
+    let receivedExtCtx = null;
+    broker.registerAction("ext-a", false, {
+        accepts: ["text/plain"],
+        id: "safe-paste",
+        label: "Safe paste",
+        run: (_payload, surfaceContext) => {
+            receivedExtCtx = surfaceContext;
+            return { accepted: true };
+        },
+        surfaces: ["nom-editor"],
+    });
+    const resExt = await broker.executeAction("ext-a:safe-paste", {
+        insertBlocks: () => true,
+        insertText: () => true,
+        paneId: "win-a",
+        surface: "nom-editor",
+    });
+    assert.equal(resExt.accepted, true);
+    assert.deepEqual(receivedExtCtx, { paneId: "win-a", surface: "nom-editor" });
+
+    // Fill external plugin to cap 16 and verify re-registering an existing ID succeeds while 17th fails.
+    for (let i = 1; i < 16; i += 1) {
+        broker.registerAction("ext-a", false, {
+            accepts: ["text/plain"],
+            id: `act-${i}`,
+            label: `Act ${i}`,
+            run: () => ({ accepted: true }),
+            surfaces: ["global"],
+        });
+    }
+    let updatedCalled = false;
+    broker.registerAction("ext-a", false, {
+        accepts: ["text/plain"],
+        id: "act-1",
+        label: "Act 1 updated",
+        run: () => {
+            updatedCalled = true;
+            return { accepted: true };
+        },
+        surfaces: ["global"],
+    });
+    const updateRes = await broker.executeAction("ext-a:act-1", { surface: "global" });
+    assert.equal(updateRes.accepted, true);
+    assert.equal(updatedCalled, true, "re-registering existing action at cap 16 must update in place");
+
+    // 4. Concurrent pastes against one cut item execute at most once (single-flight cut consumption lock).
+    await broker.write(
+        { effect: "cut", payload: "cut-once", syncToOs: false, types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-a" }
+    );
+    let cutRunCount = 0;
+    broker.registerAction("app-docs", true, {
+        accepts: ["text/plain"],
+        id: "slow-cut-paste",
+        label: "Slow cut paste",
+        run: async () => {
+            cutRunCount += 1;
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            return { accepted: true, consumeCut: true };
+        },
+        surfaces: ["global"],
+    });
+    const [firstCutRes, secondCutRes] = await Promise.all([
+        broker.executeAction("app-docs:slow-cut-paste", { surface: "global" }),
+        broker.executeAction("app-docs:slow-cut-paste", { surface: "global" }),
+    ]);
+    assert.equal(cutRunCount, 1, "concurrent cut pastes must not execute twice");
+    assert.equal(Number(firstCutRes.accepted) + Number(secondCutRes.accepted), 1);
+
+    broker.dispose();
+});

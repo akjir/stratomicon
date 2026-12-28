@@ -26,10 +26,10 @@ import {
     commitInlineFileRename,
     commitInlineFolderRename,
     copyFileToFolder,
+    copyFolderToFolder,
     createPlainTextFileInFolder,
     deleteFolderByPath,
     deleteVaultFileByPath,
-    duplicateVaultFileByPath,
     moveFileToFolder,
     moveFolderToFolder,
     moveVaultFileToPath,
@@ -92,6 +92,8 @@ export function createExplorerController(runtime, controllers) {
             commitInlineFolderRename(runtime, controllers, folderPath, rawNextFolderName, options),
         copyFileToFolder: (sourceRelativePath, targetFolderPath) =>
             copyFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
+        copyFolderToFolder: (sourceFolderPath, targetParentFolderPath) =>
+            copyFolderToFolder(runtime, controllers, sourceFolderPath, targetParentFolderPath),
         copyInterlinkToken: (token) => copyInterlinkToken(runtime, controllers, token),
         copyPlainText: (text, label = "text") => copyPlainText(runtime, controllers, text, label),
         createEmptyFileInFolder: (folderPath = "", paneId) =>
@@ -106,8 +108,6 @@ export function createExplorerController(runtime, controllers) {
         deleteFolderByPath: (folderPath) => deleteFolderByPath(runtime, controllers, folderPath),
         deleteVaultFileByPath: (relativePath) =>
             deleteVaultFileByPath(runtime, controllers, relativePath),
-        duplicateVaultFileByPath: (relativePath) =>
-            duplicateVaultFileByPath(runtime, controllers, relativePath),
         handleCreateEntitySubmit: (event, paneId) =>
             handleCreateEntitySubmit(runtime, controllers, event, paneId),
         handleMoveEntitySubmit: (event, paneId) =>

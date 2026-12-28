@@ -97,6 +97,7 @@ export function createSandboxWindowController(runtimeDeps) {
     const drawerViews = { bottom: [], left: [], right: [] };
     const mountedPanesBySide = { bottom: new Map(), left: new Map(), right: new Map() };
     const beforeCloseGuards = new Set();
+    const clipboardTargets = [];
     const externalFileDropHandlers = new Set();
     const captureCloseStateHandlers = new Set();
     const headerActionHandlers = new Map();
@@ -187,6 +188,64 @@ export function createSandboxWindowController(runtimeDeps) {
             drawerMode,
             shellToggle,
             state: stateSnapshot,
+        }).catch(() => {});
+    };
+
+    const syncClipboardTargetConfig = () => {
+        if (isDisposed()) {
+            return;
+        }
+        if (clipboardTargets.length === 0) {
+            void sendRpcRequest("windowShell.setClipboardTargetConfig", {
+                accepts: [],
+                active: false,
+                hasCopy: false,
+                hasCut: false,
+                hasPaste: false,
+                hasProbe: false,
+                priority: 100,
+            }).catch(() => {});
+            return;
+        }
+        const acceptsSet = new Set();
+        let hasCopy = false;
+        let hasCut = false;
+        let hasPaste = false;
+        let hasProbe = false;
+        let maxPriority = -Infinity;
+        let acceptsAll = false;
+        for (const target of clipboardTargets) {
+            if (target.accepts.length === 0 && target.onPaste !== null) {
+                acceptsAll = true;
+            } else {
+                for (const mimeType of target.accepts) {
+                    acceptsSet.add(mimeType);
+                }
+            }
+            if (target.onCopy !== null) {
+                hasCopy = true;
+            }
+            if (target.onCut !== null) {
+                hasCut = true;
+            }
+            if (target.onPaste !== null) {
+                hasPaste = true;
+            }
+            if (target.onProbe !== null) {
+                hasProbe = true;
+            }
+            if (target.priority > maxPriority) {
+                maxPriority = target.priority;
+            }
+        }
+        void sendRpcRequest("windowShell.setClipboardTargetConfig", {
+            accepts: acceptsAll ? [] : [...acceptsSet],
+            active: true,
+            hasCopy,
+            hasCut,
+            hasPaste,
+            hasProbe,
+            priority: Number.isFinite(maxPriority) ? maxPriority : 100,
         }).catch(() => {});
     };
 
@@ -734,6 +793,47 @@ export function createSandboxWindowController(runtimeDeps) {
                 externalFileDropHandlers.delete(handler);
             };
         },
+        registerClipboardTarget(spec) {
+            if (isDisposed() || !spec || typeof spec !== "object" || clipboardTargets.length >= 8) {
+                return () => {};
+            }
+            const hasHandler =
+                typeof spec.onCopy === "function" ||
+                typeof spec.onCut === "function" ||
+                typeof spec.onPaste === "function";
+            if (!hasHandler) {
+                return () => {};
+            }
+            const entry = {
+                accepts: Array.isArray(spec.accepts)
+                    ? spec.accepts.filter((type) => typeof type === "string" && type.trim().length > 0)
+                    : [],
+                onCopy: typeof spec.onCopy === "function" ? spec.onCopy : null,
+                onCut: typeof spec.onCut === "function" ? spec.onCut : null,
+                onPaste: typeof spec.onPaste === "function" ? spec.onPaste : null,
+                onProbe: typeof spec.onProbe === "function" ? spec.onProbe : null,
+                priority:
+                    typeof spec.priority === "number" && Number.isFinite(spec.priority)
+                        ? Math.round(spec.priority)
+                        : 100,
+            };
+            clipboardTargets.push(entry);
+            syncClipboardTargetConfig();
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                const index = clipboardTargets.indexOf(entry);
+                if (index >= 0) {
+                    clipboardTargets.splice(index, 1);
+                    if (!isDisposed()) {
+                        syncClipboardTargetConfig();
+                    }
+                }
+            };
+        },
         registerDrawerView(side, spec) {
             if (
                 isDisposed() ||
@@ -865,6 +965,7 @@ export function createSandboxWindowController(runtimeDeps) {
             // Ignore scrim click teardown errors.
         }
         beforeCloseGuards.clear();
+        clipboardTargets.length = 0;
         externalFileDropHandlers.clear();
         captureCloseStateHandlers.clear();
         headerActionHandlers.clear();
@@ -915,6 +1016,98 @@ export function createSandboxWindowController(runtimeDeps) {
                     reportPluginError(error, false);
                 }
             }
+        },
+        async handleClipboardTargetInvoke(message) {
+            const operation = String(message?.operation ?? "");
+            const args = message?.args && typeof message.args === "object" ? message.args : {};
+            const ordered = [...clipboardTargets].sort((left, right) => right.priority - left.priority);
+            const reply = (result) =>
+                postBridgeMessage({
+                    requestId: message?.requestId,
+                    result,
+                    type: "sandbox:clipboard-target-result",
+                });
+            if (operation === "copy" || operation === "cut") {
+                for (const target of ordered) {
+                    const handler = operation === "cut" ? target.onCut : target.onCopy;
+                    if (typeof handler !== "function") {
+                        continue;
+                    }
+                    try {
+                        const result = await handler();
+                        if (result !== null && result !== undefined && result !== false) {
+                            reply(result);
+                            return;
+                        }
+                    } catch (error) {
+                        reportPluginError(error, false);
+                    }
+                }
+                reply(null);
+                return;
+            }
+            if (operation === "probe") {
+                const info = args.info ?? null;
+                const surfaceContext = args.surfaceContext ?? {};
+                const infoTypes = Array.isArray(info?.types) ? info.types : [];
+                for (const target of ordered) {
+                    if (typeof target.onPaste !== "function") {
+                        continue;
+                    }
+                    if (
+                        target.accepts.length > 0 &&
+                        !target.accepts.some((type) => infoTypes.includes(type))
+                    ) {
+                        continue;
+                    }
+                    if (typeof target.onProbe !== "function") {
+                        reply(true);
+                        return;
+                    }
+                    try {
+                        const accepted = await target.onProbe(info, surfaceContext);
+                        if (accepted) {
+                            reply(true);
+                            return;
+                        }
+                    } catch (error) {
+                        reportPluginError(error, false);
+                    }
+                }
+                reply(false);
+                return;
+            }
+            if (operation === "paste") {
+                const payload = args.payload ?? null;
+                const surfaceContext = args.surfaceContext ?? {};
+                const payloadTypes = Array.isArray(payload?.types) ? payload.types : [];
+                for (const target of ordered) {
+                    if (typeof target.onPaste !== "function") {
+                        continue;
+                    }
+                    if (
+                        target.accepts.length > 0 &&
+                        !target.accepts.some((type) => payloadTypes.includes(type))
+                    ) {
+                        continue;
+                    }
+                    try {
+                        const result = await target.onPaste(payload, surfaceContext);
+                        if (
+                            result === true ||
+                            (result && typeof result === "object" && result.accepted === true)
+                        ) {
+                            reply(result);
+                            return;
+                        }
+                    } catch (error) {
+                        reportPluginError(error, false);
+                    }
+                }
+                reply({ accepted: false, consumeCut: false, effect: "none", message: null });
+                return;
+            }
+            reply(null);
         },
         handleDrawerCommand(command) {
             if (isDisposed() || !command || typeof command !== "object") {

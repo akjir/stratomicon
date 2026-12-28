@@ -637,6 +637,7 @@ tests_for_frontend_layer() {
             ;;
         shared)
             printf '%s\n' \
+                tests/frontend/clipboard_model.test.mjs \
                 tests/frontend/shell_clipboard.test.mjs \
                 tests/frontend/shell_i18n_and_a11y.test.mjs \
                 tests/frontend/host_api_extensions.test.mjs \
@@ -659,6 +660,7 @@ tests_for_frontend_layer() {
         plugin-host)
             printf '%s\n' \
                 tests/frontend/plugin_iframe_sandbox.test.mjs \
+                tests/frontend/sandbox_clipboard.test.mjs \
                 tests/frontend/sandbox_modules_and_nom_parity.test.mjs \
                 tests/frontend/plugin_permissions.test.mjs \
                 tests/frontend/nom_plugin_views.test.mjs \
@@ -686,6 +688,7 @@ tests_for_frontend_layer() {
                 tests/frontend/shell_reactive_events.test.mjs \
                 tests/frontend/shell_vaults_and_files.test.mjs \
                 tests/frontend/shell_clipboard.test.mjs \
+                tests/frontend/clipboard_broker.test.mjs \
                 tests/frontend/shell_i18n_and_a11y.test.mjs \
                 tests/frontend/frontend_0_10_integration.test.mjs \
                 tests/frontend/tile_shell_integration.test.mjs \
@@ -712,6 +715,7 @@ tests_for_core_plugin() {
             printf '%s\n' \
                 tests/frontend/app_display_edit_modes.test.mjs \
                 tests/frontend/app_docs_bookmarks_tags.test.mjs \
+                tests/frontend/app_docs_clipboard.test.mjs \
                 tests/frontend/app_docs_finalization.test.mjs \
                 tests/frontend/app_entity_aliases.test.mjs \
                 tests/frontend/app_inline_editing.test.mjs \

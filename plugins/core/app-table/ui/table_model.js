@@ -104,27 +104,73 @@ export function deleteRow(model, rowIndex) {
 }
 
 /**
- * Duplicates column `colIndex` immediately to its right when below `MAX_TABLE_COLUMNS`.
+ * Extracts a column snapshot for clipboard copy/cut (`plugin:app-table/column`).
  * @param {TableModel} model Source table model.
  * @param {number} colIndex Zero-based column index.
+ * @returns {{ align: TableAlignment, cells: Array<string>, header: string | null } | null}
+ */
+export function extractColumnData(model, colIndex) {
+    const columnCount = getColumnCount(model);
+    if (colIndex < 0 || colIndex >= columnCount) {
+        return null;
+    }
+    const normalized = normalizeTableGrid(model, columnCount);
+    return {
+        align: normalized.align[colIndex] ?? "left",
+        cells: normalized.rows.map((row) => String(row[colIndex] ?? "")),
+        header: normalized.hasHeader ? String(normalized.header[colIndex] ?? "") : null,
+    };
+}
+
+/**
+ * Extracts a body row snapshot for clipboard copy/cut (`plugin:app-table/row`).
+ * @param {TableModel} model Source table model.
+ * @param {number} rowIndex Zero-based body row index.
+ * @returns {{ cells: Array<string> } | null}
+ */
+export function extractRowData(model, rowIndex) {
+    if (rowIndex < 0 || rowIndex >= model.rows.length) {
+        return null;
+    }
+    const columnCount = getColumnCount(model);
+    const normalized = normalizeTableGrid(model, columnCount);
+    return {
+        cells: [...normalized.rows[rowIndex]],
+    };
+}
+
+/**
+ * Inserts a populated column snapshot at `insertIndex` when below `MAX_TABLE_COLUMNS`.
+ * @param {TableModel} model Source table model.
+ * @param {number} insertIndex Zero-based insertion index.
+ * @param {{ align?: TableAlignment, cells?: ReadonlyArray<string>, header?: string | null }} columnData Copied column data.
  * @returns {TableModel}
  */
-export function duplicateColumn(model, colIndex) {
+export function insertColumnWithData(model, insertIndex, columnData) {
     const columnCount = getColumnCount(model);
-    if (columnCount >= MAX_TABLE_COLUMNS || colIndex < 0 || colIndex >= columnCount) {
+    if (columnCount >= MAX_TABLE_COLUMNS || !columnData || typeof columnData !== "object") {
         return model;
     }
     const normalized = normalizeTableGrid(model, columnCount);
-    const insertAt = colIndex + 1;
+    const boundedIndex = clampInteger(insertIndex, 0, columnCount);
     const nextAlign = [...normalized.align];
-    nextAlign.splice(insertAt, 0, normalized.align[colIndex] ?? "left");
+    nextAlign.splice(boundedIndex, 0, normalizeAlignment(columnData.align ?? "left"));
     const nextHeader = normalized.hasHeader ? [...normalized.header] : [];
     if (normalized.hasHeader) {
-        nextHeader.splice(insertAt, 0, normalized.header[colIndex] ?? "");
+        nextHeader.splice(
+            boundedIndex,
+            0,
+            typeof columnData.header === "string" ? columnData.header : ""
+        );
     }
-    const nextRows = normalized.rows.map((row) => {
+    const sourceCells = Array.isArray(columnData.cells) ? columnData.cells : [];
+    const nextRows = normalized.rows.map((row, rowIndex) => {
         const copy = [...row];
-        copy.splice(insertAt, 0, row[colIndex] ?? "");
+        copy.splice(
+            boundedIndex,
+            0,
+            typeof sourceCells[rowIndex] === "string" ? sourceCells[rowIndex] : ""
+        );
         return copy;
     });
     return {
@@ -136,19 +182,27 @@ export function duplicateColumn(model, colIndex) {
 }
 
 /**
- * Duplicates body row `rowIndex` immediately below it when below `MAX_TABLE_ROWS`.
+ * Inserts a populated body row snapshot at `insertIndex` when below `MAX_TABLE_ROWS`.
  * @param {TableModel} model Source table model.
- * @param {number} rowIndex Zero-based body row index.
+ * @param {number} insertIndex Zero-based insertion index.
+ * @param {{ cells?: ReadonlyArray<string> }} rowData Copied row data.
  * @returns {TableModel}
  */
-export function duplicateRow(model, rowIndex) {
-    if (model.rows.length >= MAX_TABLE_ROWS || rowIndex < 0 || rowIndex >= model.rows.length) {
+export function insertRowWithData(model, insertIndex, rowData) {
+    if (model.rows.length >= MAX_TABLE_ROWS || !rowData || typeof rowData !== "object") {
         return model;
     }
-    const nextRows = model.rows.map((row) => [...row]);
-    nextRows.splice(rowIndex + 1, 0, [...nextRows[rowIndex]]);
+    const columnCount = getColumnCount(model);
+    const normalized = normalizeTableGrid(model, columnCount);
+    const boundedIndex = clampInteger(insertIndex, 0, normalized.rows.length);
+    const sourceCells = Array.isArray(rowData.cells) ? rowData.cells : [];
+    const newRow = Array.from({ length: columnCount }, (_, colIdx) =>
+        typeof sourceCells[colIdx] === "string" ? sourceCells[colIdx] : ""
+    );
+    const nextRows = normalized.rows.map((row) => [...row]);
+    nextRows.splice(boundedIndex, 0, newRow);
     return {
-        ...model,
+        ...normalized,
         rows: nextRows,
     };
 }

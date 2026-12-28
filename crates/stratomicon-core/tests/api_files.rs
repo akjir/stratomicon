@@ -1355,3 +1355,117 @@ fn case_mismatched_delete_rename_and_move_folder_keep_sqlite_index_consistent() 
 
     let _ = fs::remove_dir_all(&vault_directory);
 }
+
+#[test]
+fn copy_folder_recursively_clones_tree_with_fresh_entity_ids_and_enforces_safety_invariants() {
+    use stratomicon_core::{
+        ArgumentToken, CoreError, CreateEntityRequest, EntityFilter, FieldNode, IndexHealthStatus,
+    };
+
+    let vault_directory = common::unique_temp_vault("copy-folder-ops");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_directory.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let doc_spec_field = || FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+        name: "doc_spec".to_owned(),
+        span: None,
+    };
+
+    let alpha = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: vec![doc_spec_field()],
+            relative_path: Some("Projects/Alpha.nom".to_owned()),
+            title: "Alpha".to_owned(),
+        })
+        .expect("create Projects/Alpha.nom");
+    let beta = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: vec![doc_spec_field()],
+            relative_path: Some("Projects/Sub/Beta.nom".to_owned()),
+            title: "Beta".to_owned(),
+        })
+        .expect("create Projects/Sub/Beta.nom");
+    let _ = core
+        .create_raw_text_file("Projects/Sub/notes.txt", "hello copy folder")
+        .expect("create Projects/Sub/notes.txt");
+    let _ = core
+        .create_folder("Projects/EmptyDir")
+        .expect("create Projects/EmptyDir");
+
+    // Reject self-copy and descendant-copy.
+    assert!(matches!(
+        core.copy_folder("Projects", "Projects"),
+        Err(CoreError::FolderAlreadyExists)
+    ));
+    assert!(matches!(
+        core.copy_folder("Projects", "Projects/Nested"),
+        Err(CoreError::FolderMoveIntoSelf)
+    ));
+
+    // Recursive folder copy creates subdirs, copies raw/binary files, and assigns fresh unique entity IDs.
+    let copied = core
+        .copy_folder("Projects", "Archive/Projects Copy")
+        .expect("copy folder recursively");
+    assert_eq!(copied.old_relative_path, "Projects");
+    assert_eq!(copied.new_relative_path, "Archive/Projects Copy");
+    assert_eq!(copied.copied_file_count, 3);
+    assert_eq!(copied.copied_entity_count, 2);
+    assert_eq!(copied.index_status, IndexHealthStatus::Current);
+    assert!(copied.folders.contains(&"Archive/Projects Copy".to_owned()));
+    assert!(copied
+        .folders
+        .contains(&"Archive/Projects Copy/Sub".to_owned()));
+    assert!(copied
+        .folders
+        .contains(&"Archive/Projects Copy/EmptyDir".to_owned()));
+
+    let entities = core
+        .list_entities(&EntityFilter::default())
+        .expect("list entities");
+    assert_eq!(entities.len(), 4);
+    let copied_alpha = entities
+        .iter()
+        .find(|entry| entry.relative_path == "Archive/Projects Copy/Alpha.nom")
+        .expect("copied Alpha must be indexed");
+    let copied_beta = entities
+        .iter()
+        .find(|entry| entry.relative_path == "Archive/Projects Copy/Sub/Beta.nom")
+        .expect("copied Beta must be indexed");
+    assert_ne!(copied_alpha.id, alpha.file.entity.id);
+    assert_ne!(copied_beta.id, beta.file.entity.id);
+    assert_ne!(copied_alpha.id, copied_beta.id);
+    assert_eq!(
+        fs::read_to_string(vault_directory.join("Archive/Projects Copy/Sub/notes.txt"))
+            .expect("read copied notes.txt"),
+        "hello copy folder"
+    );
+
+    // Reject collision with existing target folder or existing file.
+    assert!(matches!(
+        core.copy_folder("Projects", "Archive/Projects Copy"),
+        Err(CoreError::FolderAlreadyExists)
+    ));
+    assert!(matches!(
+        core.copy_folder("Projects", "Archive/Projects Copy/Sub/notes.txt"),
+        Err(CoreError::TargetPathIsFile)
+    ));
+
+    // Plugin copy_folder enforces file:write permission.
+    assert!(core
+        .plugin_copy_folder("app-docs", "Projects", "Backups/Projects")
+        .is_ok());
+    assert!(matches!(
+        core.plugin_copy_folder("app-images", "Projects", "Backups/Projects2"),
+        Err(CoreError::Plugin(_))
+    ));
+
+    let _ = fs::remove_dir_all(&vault_directory);
+}

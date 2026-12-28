@@ -12,11 +12,13 @@ import {
     MAX_TABLE_ROWS,
     deleteColumn,
     deleteRow,
-    duplicateColumn,
-    duplicateRow,
+    extractColumnData,
+    extractRowData,
     getColumnCount,
     insertColumn,
+    insertColumnWithData,
     insertRow,
+    insertRowWithData,
     moveColumn,
     moveRow,
     setCaption,
@@ -38,10 +40,14 @@ import {
  * @typedef {{ index: number, kind: "col" | "row" }} OpenGripMenu
  */
 
+const TABLE_COLUMN_CLIPBOARD_TYPE = "plugin:app-table/column";
+const TABLE_ROW_CLIPBOARD_TYPE = "plugin:app-table/row";
+
 /**
  * Mounts the interactive table editor inside `container` and returns an update/disposal handle.
  * @param {HTMLElement} container Mount slot inside `<stratomicon-table-block>`.
  * @param {{
+ *   clipboard?: Readonly<Partial<ShellClipboardApi>> | null,
  *   documentObject: Document,
  *   initialFocusHint?: { col?: number, row?: number, section?: "body" | "caption" | "header" } | null,
  *   initialModel: TableModel,
@@ -51,7 +57,7 @@ import {
  * @returns {{ dispose: () => void, getFocusTarget: () => HTMLElement | null, syncExternalModel: (nextModel: TableModel) => void }}
  */
 export function mountTableEditorView(container, options) {
-    const { documentObject, nom, onModelChange } = options;
+    const { clipboard = null, documentObject, nom, onModelChange } = options;
     let model = options.initialModel;
     let disposed = false;
     let showCaptionInput = model.caption.trim().length > 0;
@@ -543,6 +549,55 @@ export function mountTableEditorView(container, options) {
 
         const toDisplayText =
             typeof nom.inlineToDisplayText === "function" ? nom.inlineToDisplayText : null;
+        const colClipInfo = clipboard?.getInfo?.() ?? null;
+        const canPasteColumn = Boolean(
+            colCount < MAX_TABLE_COLUMNS &&
+                colClipInfo?.hasContent &&
+                Array.isArray(colClipInfo.types) &&
+                colClipInfo.types.includes(TABLE_COLUMN_CLIPBOARD_TYPE)
+        );
+        const writeColumnToClipboard = async (effect) => {
+            const colData = extractColumnData(model, colIndex);
+            if (colData === null || typeof clipboard?.write !== "function") {
+                return;
+            }
+            const lines =
+                colData.header !== null ? [colData.header, ...colData.cells] : [...colData.cells];
+            const written = await clipboard.write({
+                dataByType: {
+                    [TABLE_COLUMN_CLIPBOARD_TYPE]: colData,
+                    "text/plain": lines.join("\n"),
+                },
+                effect,
+                types: [TABLE_COLUMN_CLIPBOARD_TYPE, "text/plain"],
+            });
+            if (written !== null && effect === "cut" && !disposed && getColumnCount(model) > 1) {
+                commitModelUpdate(deleteColumn(model, colIndex), {
+                    ...activeCell,
+                    col: Math.min(colIndex, getColumnCount(model) - 2),
+                });
+            }
+        };
+        const pasteColumnRight = async () => {
+            if (typeof clipboard?.read !== "function" || getColumnCount(model) >= MAX_TABLE_COLUMNS) {
+                return;
+            }
+            const payload = await clipboard.read();
+            if (disposed || !payload) {
+                return;
+            }
+            const colData = payload.dataByType?.[TABLE_COLUMN_CLIPBOARD_TYPE];
+            if (!colData || typeof colData !== "object") {
+                return;
+            }
+            commitModelUpdate(insertColumnWithData(model, colIndex + 1, colData), {
+                ...activeCell,
+                col: colIndex + 1,
+            });
+            if (payload.effect === "cut" && typeof clipboard.consumeCut === "function") {
+                clipboard.consumeCut(payload.id);
+            }
+        };
         /** @type {Array<{ danger?: boolean, disabled?: boolean, label: string, onSelect: () => void }>} */
         const items = [
             {
@@ -606,13 +661,19 @@ export function mountTableEditorView(container, options) {
                     }),
             },
             {
-                disabled: colCount >= MAX_TABLE_COLUMNS,
-                label: "Duplicate column",
-                onSelect: () =>
-                    commitModelUpdate(duplicateColumn(model, colIndex), {
-                        ...activeCell,
-                        col: colIndex + 1,
-                    }),
+                disabled: colCount <= 1 || typeof clipboard?.write !== "function",
+                label: "Cut column",
+                onSelect: () => void writeColumnToClipboard("cut"),
+            },
+            {
+                disabled: typeof clipboard?.write !== "function",
+                label: "Copy column",
+                onSelect: () => void writeColumnToClipboard("copy"),
+            },
+            {
+                disabled: !canPasteColumn,
+                label: "Paste column right",
+                onSelect: () => void pasteColumnRight(),
             },
             {
                 danger: true,
@@ -653,6 +714,60 @@ export function mountTableEditorView(container, options) {
         guardMouseDown(menu);
 
         const rowCount = model.rows.length;
+        const rowClipInfo = clipboard?.getInfo?.() ?? null;
+        const canPasteRow = Boolean(
+            rowCount < MAX_TABLE_ROWS &&
+                rowClipInfo?.hasContent &&
+                Array.isArray(rowClipInfo.types) &&
+                rowClipInfo.types.includes(TABLE_ROW_CLIPBOARD_TYPE)
+        );
+        const writeRowToClipboard = async (effect) => {
+            const rowData = extractRowData(model, rowIndex);
+            if (rowData === null || typeof clipboard?.write !== "function") {
+                return;
+            }
+            const written = await clipboard.write({
+                dataByType: {
+                    [TABLE_ROW_CLIPBOARD_TYPE]: rowData,
+                    "text/plain": rowData.cells.join("\t"),
+                },
+                effect,
+                types: [TABLE_ROW_CLIPBOARD_TYPE, "text/plain"],
+            });
+            if (
+                written !== null &&
+                effect === "cut" &&
+                !disposed &&
+                (model.hasHeader || model.rows.length > 1)
+            ) {
+                commitModelUpdate(deleteRow(model, rowIndex), {
+                    col: activeCell.col,
+                    row: Math.max(0, Math.min(rowIndex, model.rows.length - 2)),
+                    section: "body",
+                });
+            }
+        };
+        const pasteRowBelow = async () => {
+            if (typeof clipboard?.read !== "function" || model.rows.length >= MAX_TABLE_ROWS) {
+                return;
+            }
+            const payload = await clipboard.read();
+            if (disposed || !payload) {
+                return;
+            }
+            const rowData = payload.dataByType?.[TABLE_ROW_CLIPBOARD_TYPE];
+            if (!rowData || typeof rowData !== "object") {
+                return;
+            }
+            commitModelUpdate(insertRowWithData(model, rowIndex + 1, rowData), {
+                col: activeCell.col,
+                row: rowIndex + 1,
+                section: "body",
+            });
+            if (payload.effect === "cut" && typeof clipboard.consumeCut === "function") {
+                clipboard.consumeCut(payload.id);
+            }
+        };
         /** @type {Array<{ danger?: boolean, disabled?: boolean, label: string, onSelect: () => void }>} */
         const items = [
             {
@@ -696,14 +811,19 @@ export function mountTableEditorView(container, options) {
                     }),
             },
             {
-                disabled: rowCount >= MAX_TABLE_ROWS,
-                label: "Duplicate row",
-                onSelect: () =>
-                    commitModelUpdate(duplicateRow(model, rowIndex), {
-                        col: activeCell.col,
-                        row: rowIndex + 1,
-                        section: "body",
-                    }),
+                disabled: (!model.hasHeader && rowCount <= 1) || typeof clipboard?.write !== "function",
+                label: "Cut row",
+                onSelect: () => void writeRowToClipboard("cut"),
+            },
+            {
+                disabled: typeof clipboard?.write !== "function",
+                label: "Copy row",
+                onSelect: () => void writeRowToClipboard("copy"),
+            },
+            {
+                disabled: !canPasteRow,
+                label: "Paste row below",
+                onSelect: () => void pasteRowBelow(),
             },
             {
                 danger: true,

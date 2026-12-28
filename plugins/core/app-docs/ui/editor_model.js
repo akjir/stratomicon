@@ -220,32 +220,102 @@ export function createBlockForEntity(activeSchema, entityDirective, blockDirecti
 }
 
 /**
- * Clones one Top-Level Block with a fresh Base62 ID (avoiding live IDs and `deleted` tombstones)
- * and inserts it immediately after `blockIndex`.
+ * Clones one or more Top-Level `NomBlock` AST nodes with collision-free fresh Base62 IDs
+ * (recursively refreshing nested sub-block IDs and avoiding live IDs + `deleted` tombstones)
+ * and inserts them at `insertIndex` in `file.entity.blocks`.
  * @param {NomFile} file Enclosing `.nom` file AST.
- * @param {number} blockIndex Zero-based index of the block to duplicate.
- * @returns {{ blocks: Array<NomBlock>, insertedBlockId: string, insertedIndex: number } | null}
+ * @param {ReadonlyArray<NomBlock>} rawBlocks Source block AST nodes to clone and insert.
+ * @param {number} [insertIndex] Zero-based insertion position (defaults to end of `blocks`).
+ * @returns {{ blocks: Array<NomBlock>, insertedBlockIds: Array<string>, insertedIndex: number } | null}
  */
-export function duplicateBlock(file, blockIndex) {
-    const blocks = file?.entity?.blocks;
-    if (!Array.isArray(blocks) || !Number.isFinite(blockIndex)) {
+export function insertClonedBlocksAt(file, rawBlocks, insertIndex) {
+    const existingBlocks = file?.entity?.blocks;
+    if (!Array.isArray(existingBlocks) || !Array.isArray(rawBlocks) || rawBlocks.length === 0) {
         return null;
     }
-    if (blockIndex < 0 || blockIndex >= blocks.length) {
-        return null;
+    const nextBlocks = cloneNomAst(existingBlocks);
+    const boundedIndex = Number.isFinite(insertIndex)
+        ? Math.max(0, Math.min(nextBlocks.length, Math.trunc(insertIndex)))
+        : nextBlocks.length;
+    const allocatedIds = new Set();
+    const collectExistingIds = (blocks) => {
+        for (const block of blocks ?? []) {
+            if (typeof block?.id === "string" && block.id.length > 0) {
+                allocatedIds.add(block.id);
+            }
+            if (Array.isArray(block?.children)) {
+                for (const child of block.children) {
+                    if (child?.kind === "sub_block") {
+                        if (typeof child.id === "string" && child.id.length > 0) {
+                            allocatedIds.add(child.id);
+                        }
+                        if (Array.isArray(child.children)) {
+                            collectExistingIds(
+                                child.children.filter((grand) => grand?.kind === "sub_block")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    };
+    collectExistingIds(nextBlocks);
+    for (const tombstone of file?.deleted ?? []) {
+        if (typeof tombstone?.blockId === "string") {
+            allocatedIds.add(tombstone.blockId);
+        }
     }
 
-    const nextBlocks = cloneNomAst(blocks);
-    const nextBlockId = allocateBase62BlockId(file);
-    const duplicated = cloneNomAst(nextBlocks[blockIndex]);
-    duplicated.id = nextBlockId;
-    duplicated.modified = null;
-    const insertedIndex = blockIndex + 1;
-    nextBlocks.splice(insertedIndex, 0, duplicated);
+    const nextUniqueId = () => {
+        for (let attempt = 0; attempt < 64; attempt += 1) {
+            const candidate = allocateBase62BlockId(file);
+            if (!allocatedIds.has(candidate)) {
+                allocatedIds.add(candidate);
+                return candidate;
+            }
+        }
+        const fallback = allocateBase62BlockId(file);
+        allocatedIds.add(fallback);
+        return fallback;
+    };
+
+    const refreshSubBlockIds = (children) => {
+        if (!Array.isArray(children)) {
+            return;
+        }
+        for (const child of children) {
+            if (child && typeof child === "object" && child.kind === "sub_block") {
+                child.id = nextUniqueId();
+                child.modified = null;
+                refreshSubBlockIds(child.children);
+            }
+        }
+    };
+
+    /** @type {Array<NomBlock>} */
+    const clonedBlocks = [];
+    /** @type {Array<string>} */
+    const insertedBlockIds = [];
+    for (const rawBlock of rawBlocks) {
+        if (!rawBlock || typeof rawBlock !== "object" || typeof rawBlock.directive !== "string") {
+            continue;
+        }
+        const cloned = cloneNomAst(rawBlock);
+        const freshId = nextUniqueId();
+        cloned.id = freshId;
+        cloned.modified = null;
+        refreshSubBlockIds(cloned.children);
+        clonedBlocks.push(cloned);
+        insertedBlockIds.push(freshId);
+    }
+    if (clonedBlocks.length === 0) {
+        return null;
+    }
+    nextBlocks.splice(boundedIndex, 0, ...clonedBlocks);
     return {
         blocks: nextBlocks,
-        insertedBlockId: nextBlockId,
-        insertedIndex,
+        insertedBlockIds,
+        insertedIndex: boundedIndex,
     };
 }
 

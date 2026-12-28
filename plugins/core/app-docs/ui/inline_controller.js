@@ -10,7 +10,6 @@ import {
     handleMutateBlock,
     handleMutateFile,
     handleOpenInlineBlockPicker,
-    handleQuickDuplicateBlock,
     handleQuickMoveBlock,
     handleQuickRemoveAlias,
     handleQuickRemoveBlock,
@@ -82,8 +81,6 @@ export function createInlineController(runtime, controllers) {
                 paneId,
                 options
             ),
-        handleQuickDuplicateBlock: (blockIndex, paneId) =>
-            handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneId),
         handleQuickMoveBlock: (blockIndex, delta, paneId) =>
             handleQuickMoveBlock(runtime, controllers, blockIndex, delta, paneId),
         handleQuickRemoveAlias: (aliasToRemove, paneId) =>

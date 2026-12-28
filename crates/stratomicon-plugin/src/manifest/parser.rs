@@ -446,6 +446,8 @@ fn parse_requires_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
 /// Maps each [`PluginPermission`] variant to its unique deduplication bit.
 const fn permission_bit(permission: PluginPermission) -> u16 {
     match permission {
+        PluginPermission::ClipboardRead => 1 << 13,
+        PluginPermission::ClipboardWrite => 1 << 14,
         PluginPermission::ConfigRead => 1 << 0,
         PluginPermission::ConfigWrite => 1 << 1,
         PluginPermission::FileRead => 1 << 2,

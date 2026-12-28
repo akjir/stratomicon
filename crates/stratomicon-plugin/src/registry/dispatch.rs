@@ -89,11 +89,17 @@ pub(crate) fn describe_plugin_with_active_set(
         .as_ref()
         .map_or_else(Vec::new, |wasm| wasm.commands.clone());
     let host_permissions_declared = entry.manifest.host_privileged_permissions();
-    let approved_host_permissions = host_permissions_declared
-        .iter()
-        .copied()
-        .filter(|permission| policy.is_host_permission_approved(&entry.manifest.id, *permission))
-        .collect();
+    let approved_host_permissions = if entry.origin == PluginOrigin::Core {
+        host_permissions_declared.clone()
+    } else {
+        host_permissions_declared
+            .iter()
+            .copied()
+            .filter(|permission| {
+                policy.is_host_permission_approved(&entry.manifest.id, *permission)
+            })
+            .collect()
+    };
 
     PluginDescriptor {
         active,
@@ -191,12 +197,16 @@ pub(crate) fn evaluate_effective_active_set<'a>(
     effective_active
 }
 
-/// Returns the sorted intersection of declared and policy-approved desktop host permissions.
+/// Returns the sorted declared host permissions granted to `entry` (always all declared host
+/// permissions for verified Core plugins; intersection with policy approvals for External plugins).
 #[must_use]
 pub(crate) fn effective_approved_host_permissions(
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
 ) -> Vec<PluginPermission> {
+    if entry.origin == PluginOrigin::Core {
+        return entry.manifest.host_privileged_permissions();
+    }
     entry
         .manifest
         .host_privileged_permissions()
@@ -447,15 +457,23 @@ pub(crate) fn require_active_plugin<'a>(
     Ok(entry)
 }
 
-/// Verifies that `plugin_id` is active, declares `permission`, and holds desktop host approval when required.
+/// Verifies that `plugin_id` is active, declares `permission`, and holds host approval when required.
+/// Verified Core plugins hold all declared permissions automatically without revocable approval gates.
 pub(crate) fn require_host_permission(
     plugins: &BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
     plugin_id: &str,
     permission: PluginPermission,
 ) -> Result<(), PluginError> {
-    require_permission(plugins, policy, plugin_id, permission)?;
-    if permission.is_host_privileged() && !policy.is_host_permission_approved(plugin_id, permission)
+    let entry = require_active_plugin(plugins, policy, plugin_id)?;
+    if !entry.manifest.has_permission(permission) {
+        return Err(PluginError::PermissionDenied {
+            permission: permission.as_str(),
+        });
+    }
+    if entry.origin != PluginOrigin::Core
+        && permission.is_host_privileged()
+        && !policy.is_host_permission_approved(plugin_id, permission)
     {
         return Err(PluginError::HostPermissionApprovalRequired {
             permission: permission.as_str(),

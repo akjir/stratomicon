@@ -105,6 +105,18 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             ),
     ],
     [
+        "plugin_copy_folder",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginCopyFolder?.(
+                    parameters.pluginId,
+                    parameters.sourceRelativePath,
+                    parameters.targetRelativePath
+                ),
+                adapter.kind
+            ),
+    ],
+    [
         "plugin_copy_vault_file",
         (adapter, parameters) =>
             resolveOptionalTransportCall(

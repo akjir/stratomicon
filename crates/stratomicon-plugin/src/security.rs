@@ -1165,4 +1165,112 @@ plugin 4cOmBiNe01 2026-12-06T00:00:00Z {
             )
         );
     }
+
+    #[test]
+    fn clipboard_permissions_require_external_approval_and_core_host_permissions_are_non_revocable()
+    {
+        use crate::registry::PluginRegistry;
+
+        let core_manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 4cOrEhOsT1 2026-12-28T00:00:00Z {
+    plugin_spec 0.4.0
+    id core-clip
+    name "Core clipboard"
+    version 0.1.0
+    origin core
+    permissions clipboard:read clipboard:write system_fs:read
+
+    ui ui-main 2026-12-28T00:00:00Z {
+        entry "ui/core-clip.js"
+    }
+}
+"#,
+        )
+        .expect("core clipboard manifest must parse");
+
+        let external_manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 4eXtClIp01 2026-12-28T00:00:00Z {
+    plugin_spec 0.4.0
+    id ext-clip
+    name "External clipboard"
+    version 0.1.0
+    origin external
+    permissions clipboard:read clipboard:write
+
+    ui ui-main 2026-12-28T00:00:00Z {
+        entry "ui/ext-clip.js"
+    }
+}
+"#,
+        )
+        .expect("external clipboard manifest must parse");
+
+        assert_eq!(
+            classify_risk_metadata(&external_manifest),
+            (RiskLevel::High, "host_access", "High (Host access)")
+        );
+
+        let mut policy = PluginTrustPolicy::new();
+        policy.set_allow_external_plugins(true);
+        let mut registry = PluginRegistry::new(policy);
+        registry
+            .register_plugin(core_manifest, PluginOrigin::Core, None, None)
+            .expect("register core plugin");
+        registry
+            .register_plugin(external_manifest, PluginOrigin::External, None, None)
+            .expect("register external plugin");
+
+        // Core plugin holds all declared host permissions automatically and cannot have them revoked.
+        assert!(registry.has_approved_host_permission("core-clip", PluginPermission::ClipboardRead));
+        assert!(
+            registry.has_approved_host_permission("core-clip", PluginPermission::ClipboardWrite)
+        );
+        assert!(registry.has_approved_host_permission("core-clip", PluginPermission::SystemFsRead));
+        assert!(registry
+            .require_host_permission("core-clip", PluginPermission::ClipboardRead)
+            .is_ok());
+        assert!(matches!(
+            registry.set_host_permissions_approval("core-clip", &[]),
+            Err(crate::error::PluginError::OriginMismatch)
+        ));
+        let core_desc = registry
+            .list_plugins()
+            .into_iter()
+            .find(|entry| entry.id == "core-clip")
+            .expect("core descriptor");
+        assert_eq!(
+            core_desc.approved_host_permissions,
+            vec![
+                PluginPermission::ClipboardRead,
+                PluginPermission::ClipboardWrite,
+                PluginPermission::SystemFsRead,
+            ]
+        );
+
+        // External plugin starts with zero approved clipboard permissions and can be approved independently.
+        assert!(!registry.has_approved_host_permission("ext-clip", PluginPermission::ClipboardRead));
+        assert!(
+            !registry.has_approved_host_permission("ext-clip", PluginPermission::ClipboardWrite)
+        );
+        assert!(matches!(
+            registry.require_host_permission("ext-clip", PluginPermission::ClipboardRead),
+            Err(crate::error::PluginError::HostPermissionApprovalRequired {
+                permission: "clipboard:read"
+            })
+        ));
+
+        let write_only = registry
+            .set_host_permissions_approval("ext-clip", &[PluginPermission::ClipboardWrite])
+            .expect("approve clipboard:write independently");
+        assert_eq!(
+            write_only.approved_host_permissions,
+            vec![PluginPermission::ClipboardWrite]
+        );
+        assert!(!registry.has_approved_host_permission("ext-clip", PluginPermission::ClipboardRead));
+        assert!(registry.has_approved_host_permission("ext-clip", PluginPermission::ClipboardWrite));
+    }
 }

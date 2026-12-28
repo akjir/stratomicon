@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `165` |
-| Tauri IPC commands (`tauri.enabled`) | `165` |
-| HTTP RPC commands (`http.enabled`) | `124` |
+| Total public RPC commands | `169` |
+| Tauri IPC commands (`tauri.enabled`) | `169` |
+| HTTP RPC commands (`http.enabled`) | `126` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `43` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `194` |
+| Registered wire error codes | `195` |
 
 ## 2. Auxiliary Endpoints
 
@@ -41,6 +41,7 @@
 | `clear_workspace_state` | `workspace` | `write` | `none` | `clear_workspace_state` | `POST /api/workspace-state/clear` | off | `clearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `close_vault` | `vault` | `write` | `none` | `close_vault` | `POST /api/vault/close` | off | `closeVault` | `RuntimeStatusDto` | `vault_lifecycle` |
 | `configure_webdav_sync` | `sync` | `write` | `none` | `configure_webdav_sync` | `POST /api/sync/webdav/config/set` | off | `configureWebdavSync` | `WebDavSyncConfigDto` | `privileged_config_mutation` |
+| `copy_folder` | `folders` | `write` | `none` | `copy_folder` | `POST /api/folders/copy` | off | `copyFolder` | `CopiedFolderDto` | `core_write` |
 | `copy_vault_file` | `files` | `write` | `none` | `copy_vault_file` | `POST /api/files/copy` | off | `copyVaultFile` | `VaultFileEntryDto` | `core_write` |
 | `create_binary_vault_file` | `files` | `write` | `none` | `create_binary_vault_file` | `POST /api/files/create-binary` | off | `createBinaryVaultFile` | `VaultFileEntryDto` | `core_write` |
 | `create_entity` | `entities` | `write` | `none` | `create_entity` | `POST /api/entities/create` | `create_entity` | `createEntity` | `EntityDetailDto` | `core_write` |
@@ -99,6 +100,7 @@
 | `pick_folder` | `platform` | `read` | `none` | `pick_folder` | off | off | `pickFolder` | `Option<String>` | `native_platform_ui` |
 | `plugin_clear_logs` | `logging` | `write` | `none` | `plugin_clear_logs` | `POST /api/plugins/logs/clear` | off | `pluginClearLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
 | `plugin_clear_workspace_state` | `workspace` | `write` | `none` | `plugin_clear_workspace_state` | `POST /api/plugins/workspace-state/clear` | off | `pluginClearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
+| `plugin_copy_folder` | `folders` | `write` | `none` | `plugin_copy_folder` | `POST /api/plugins/folders/copy` | off | `pluginCopyFolder` | `CopiedFolderDto` | `plugin_capability_gated` |
 | `plugin_copy_vault_file` | `files` | `write` | `none` | `plugin_copy_vault_file` | `POST /api/plugins/files/copy` | off | `pluginCopyVaultFile` | `VaultFileEntryDto` | `plugin_capability_gated` |
 | `plugin_create_binary_vault_file` | `files` | `write` | `none` | `plugin_create_binary_vault_file` | `POST /api/plugins/files/create-binary` | off | `pluginCreateBinaryVaultFile` | `VaultFileEntryDto` | `plugin_capability_gated` |
 | `plugin_create_raw_text_file` | `files` | `write` | `none` | `plugin_create_raw_text_file` | `POST /api/plugins/files/create-raw-text` | off | `pluginCreateRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
@@ -153,6 +155,8 @@
 | `purge_document_history` | `history` | `write` | `none` | `purge_document_history` | `POST /api/history/purge-document` | off | `purgeDocumentHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `purge_vault_history` | `history` | `write` | `none` | `purge_vault_history` | `POST /api/history/purge-vault` | off | `purgeVaultHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `query_vault` | `entities` | `read` | `none` | `query_vault` | `POST /api/query` | `query_vault` | `queryVault` | `QueryResultDto` | `core_read` |
+| `read_clipboard_fingerprint` | `platform` | `read` | `none` | `read_clipboard_fingerprint` | off | off | `readClipboardFingerprint` | `OsClipboardFingerprintDto` | `native_platform_ui` |
+| `read_clipboard_snapshot` | `platform` | `read` | `none` | `read_clipboard_snapshot` | off | off | `readClipboardSnapshot` | `OsClipboardSnapshotDto` | `native_platform_ui` |
 | `read_system_file_grant_base64` | `system_fs` | `read` | `none` | `read_system_file_grant_base64` | off | off | `readSystemFileGrantBase64` | `SystemFileBinaryDto` | `desktop_host_only` |
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |

@@ -28,6 +28,73 @@ export {
 } from "./norm_config_plugins.js";
 
 /**
+ * Validates a metadata-only native OS clipboard freshness fingerprint payload.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {OsClipboardFingerprint}
+ */
+export function normalizeOsClipboardFingerprint(payload, transportKind) {
+    const message = "Backend returned an invalid OS clipboard fingerprint.";
+    const record = requireRecord(payload, message, transportKind);
+    const kind = record.kind;
+    const validKind = kind === "empty" || kind === "files" || kind === "text";
+    if (
+        !validKind ||
+        typeof record.fingerprint !== "string" ||
+        record.fingerprint.length === 0 ||
+        !Number.isFinite(record.byteLength) ||
+        /** @type {number} */ (record.byteLength) < 0 ||
+        !Number.isFinite(record.itemCount) ||
+        /** @type {number} */ (record.itemCount) < 0
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        byteLength: /** @type {number} */ (record.byteLength),
+        fingerprint: /** @type {string} */ (record.fingerprint),
+        itemCount: /** @type {number} */ (record.itemCount),
+        kind,
+    };
+}
+
+/**
+ * Validates a bounded native OS clipboard snapshot payload.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {OsClipboardSnapshot}
+ */
+export function normalizeOsClipboardSnapshot(payload, transportKind) {
+    const base = normalizeOsClipboardFingerprint(payload, transportKind);
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    if (base.kind === "text") {
+        if (typeof record.text !== "string") {
+            throw new TransportError(
+                "invalid_response",
+                "Backend returned an invalid OS clipboard text snapshot.",
+                transportKind
+            );
+        }
+        return { ...base, paths: null, text: record.text };
+    }
+    if (base.kind === "files") {
+        const rawPaths = requireArray(
+            record.paths,
+            "Backend returned an invalid OS clipboard file-list snapshot.",
+            transportKind
+        );
+        if (!rawPaths.every((entry) => typeof entry === "string" && entry.length > 0)) {
+            throw new TransportError(
+                "invalid_response",
+                "Backend returned an invalid OS clipboard file path.",
+                transportKind
+            );
+        }
+        return { ...base, paths: /** @type {Array<string>} */ (rawPaths), text: null };
+    }
+    return { ...base, paths: null, text: null };
+}
+
+/**
  * Validates a reactive core event envelope delivered by Tauri IPC or HTTP SSE.
  * @param {unknown} payload Raw deserialized event envelope.
  * @param {string} transportKind Origin transport identifier.

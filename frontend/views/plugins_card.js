@@ -72,11 +72,14 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
     const wasmModeKey = formatWasmMode(plugin);
     const trustProfile = resolvePluginTrustProfile(plugin);
     const declaredHostPermissions = collectDeclaredHostPermissions(plugin);
-    const approvedHostPermissions = Array.isArray(plugin.approvedHostPermissions)
-        ? plugin.approvedHostPermissions.filter((permission) =>
-              declaredHostPermissions.includes(permission)
-          )
-        : [];
+    const approvedHostPermissions =
+        plugin.origin === "core"
+            ? [...declaredHostPermissions]
+            : Array.isArray(plugin.approvedHostPermissions)
+              ? plugin.approvedHostPermissions.filter((permission) =>
+                    declaredHostPermissions.includes(permission)
+                )
+              : [];
 
     details.append(
         buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustProfile),
@@ -97,7 +100,11 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
         details.appendChild(wasmActionRow);
     }
     const onSetHostPermissions = cardOptions.onSetHostPermissions;
-    if (
+    if (plugin.origin === "core" && declaredHostPermissions.length > 0) {
+        details.appendChild(
+            buildCoreHostPermissionsSection(documentObject, declaredHostPermissions)
+        );
+    } else if (
         typeof onSetHostPermissions === "function" &&
         canManagePluginHostPermissions(plugin, declaredHostPermissions, cardOptions)
     ) {
@@ -228,7 +235,31 @@ function buildExternalWasmActionRow(documentObject, plugin, cardOptions) {
 }
 
 /**
- * Builds hash-pinned desktop host-permission approval controls reading live checkbox states so
+ * Builds a read-only built-in host-permissions display for verified Core plugins without revoke controls.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Array<string>} declaredHostPermissions Declared host permissions from `plugin.nom`.
+ * @returns {HTMLDivElement}
+ */
+function buildCoreHostPermissionsSection(documentObject, declaredHostPermissions) {
+    const wrapper = documentObject.createElement("div");
+    wrapper.className = "plugin-host-permissions-box plugin-host-permissions-readonly";
+    wrapper.setAttribute("data-role", "core-host-permissions");
+
+    const list = documentObject.createElement("div");
+    list.className = "plugin-host-permissions-list";
+    for (const permission of declaredHostPermissions) {
+        const item = documentObject.createElement("div");
+        item.className = "plugin-host-permission-readonly-item";
+        item.setAttribute("data-permission", permission);
+        item.textContent = `${HOST_PERMISSION_LABELS.get(permission) ?? permission} (Built-in)`;
+        list.appendChild(item);
+    }
+    wrapper.appendChild(list);
+    return wrapper;
+}
+
+/**
+ * Builds hash-pinned host-permission approval controls reading live checkbox states so
  * rapid sequential toggles never overwrite earlier selections.
  * @param {Document} documentObject DOM document factory.
  * @param {string} pluginId Plugin identifier.
@@ -349,9 +380,11 @@ function buildPluginDetailGrid(
     }
     if (declaredHostPermissions.length > 0) {
         const hostSummary =
-            approvedHostPermissions.length > 0
-                ? `Approved: ${approvedHostPermissions.join(", ")}`
-                : "Not approved (Vault mode only)";
+            plugin.origin === "core"
+                ? `Built-in (always granted): ${declaredHostPermissions.join(", ")}`
+                : approvedHostPermissions.length > 0
+                  ? `Approved: ${approvedHostPermissions.join(", ")}`
+                  : "Not approved";
         appendDetailRow(documentObject, detailGrid, "Host access", hostSummary, true);
     }
     const extensions = collectHandlerExtensions(plugin.fileHandlers);
@@ -484,7 +517,8 @@ function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOpti
 }
 
 /**
- * Returns true when desktop host-permission controls should render for `plugin`.
+ * Returns true when interactive host-permission approval controls should render for `plugin`.
+ * Only external plugins allow granting or revoking host permissions; Core plugins hold them permanently.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {Array<string>} declaredHostPermissions Declared host permissions.
  * @param {{ allowExternalPlugins: boolean, onSetHostPermissions: unknown }} cardOptions Card state and callbacks.
@@ -492,10 +526,11 @@ function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOpti
  */
 function canManagePluginHostPermissions(plugin, declaredHostPermissions, cardOptions) {
     return (
+        plugin.origin === "external" &&
         declaredHostPermissions.length > 0 &&
         typeof cardOptions.onSetHostPermissions === "function" &&
-        (plugin.origin === "core" ||
-            (cardOptions.allowExternalPlugins && plugin.status !== "disabled_by_external_policy"))
+        cardOptions.allowExternalPlugins &&
+        plugin.status !== "disabled_by_external_policy"
     );
 }
 

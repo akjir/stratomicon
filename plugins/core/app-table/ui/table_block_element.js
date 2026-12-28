@@ -148,6 +148,7 @@ class TableBlockController {
             }
 
             this.#editorHandle = mountTableEditorView(this.#host, {
+                clipboard: this.#context?.clipboard ?? null,
                 documentObject,
                 initialFocusHint: nom.focusHint ?? null,
                 initialModel,

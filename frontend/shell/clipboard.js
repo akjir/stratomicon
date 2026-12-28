@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Host-brokered Stratomicon Shell Clipboard Controller (`STRAT-PLUGIN-025`).
+ *
+ * Unifies cross-window Cut/Copy/Paste across Core and sandboxed External `<iframe>` plugins,
+ * synchronizes cleanly with the native OS clipboard via SHA-256 freshness fingerprints, enforces
+ * two-stage privacy (metadata-only `getInfo()` and `clipboard:changed`), manages per-window
+ * clipboard targets, and resolves registrable contextual paste actions (`Paste as...`).
+ */
+
+import {
+    readClipboardFingerprintWithFallback,
+    readClipboardSnapshotWithFallback,
+    writeClipboardTextWithFallback,
+} from "../shared/clipboard.js";
+import {
+    ClipboardItem,
+    createClipboardItemFromOsSnapshot,
+    createClipboardItemFromSpec,
+} from "../shared/clipboard_model.js";
+import {
+    MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN,
+    MAX_CLIPBOARD_TARGETS_PER_WINDOW,
+    hasMatchingTransferType,
+    matchesClipboardHints,
+    normalizeClipboardActionSpec,
+    normalizeClipboardPasteResult,
+    normalizeTransferTypes,
+    sanitizeExternalSurfaceContext,
+} from "../shared/data_transfer.js";
+
+const DEFAULT_ACTION_TIMEOUT_MS = 15_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 250;
+
+const EMPTY_CLIPBOARD_INFO = Object.freeze({
+    createdAtMs: 0,
+    effect: /** @type {"copy"} */ ("copy"),
+    hasContent: false,
+    hints: Object.freeze({}),
+    id: null,
+    itemCount: 0,
+    preview: Object.freeze({ count: 0, icon: null, label: "" }),
+    revision: 0,
+    sourceOrigin: /** @type {"internal"} */ ("internal"),
+    sourcePluginId: null,
+    sourceWindowId: null,
+    types: Object.freeze([]),
+});
+
+/**
+ * Creates the host-brokered Shell clipboard controller.
+ * @param {{
+ *   actionTimeoutMs?: number,
+ *   documentObject: Document,
+ *   emit: (eventName: string, payload?: unknown) => void,
+ *   getTransport: () => StratomiconTransport | null,
+ *   getVaultEpoch: () => number,
+ *   globalObject?: StratomiconGlobalObject,
+ *   isDisposed?: () => boolean,
+ *   onError?: (context: string, error: unknown) => void,
+ *   probeTimeoutMs?: number,
+ *   workspaceStore: TileWorkspaceStore,
+ * }} deps Controller dependencies.
+ */
+export function createShellClipboardController(deps) {
+    const {
+        documentObject,
+        emit,
+        getTransport,
+        getVaultEpoch,
+        globalObject = globalThis,
+        isDisposed = () => false,
+        onError = null,
+        workspaceStore,
+    } = deps;
+
+    const actionTimeoutMs =
+        typeof deps.actionTimeoutMs === "number" && deps.actionTimeoutMs > 0
+            ? deps.actionTimeoutMs
+            : DEFAULT_ACTION_TIMEOUT_MS;
+    const probeTimeoutMs =
+        typeof deps.probeTimeoutMs === "number" && deps.probeTimeoutMs > 0
+            ? deps.probeTimeoutMs
+            : DEFAULT_PROBE_TIMEOUT_MS;
+
+    /** @type {ClipboardItem | null} */
+    let activeItem = null;
+    /** @type {Readonly<ClipboardInfo> | null} */
+    let pendingOsInfo = null;
+    /** @type {string | null} */
+    let pendingOsFingerprint = null;
+    /** @type {string | null} */
+    let lastSyncedOsFingerprint = null;
+    let revisionCounter = 0;
+    let mutationSeq = 0;
+    /** @type {Promise<Readonly<ClipboardInfo>> | null} */
+    let inFlightSyncPromise = null;
+    /** @type {Set<string>} */
+    const activeCutConsumptionIds = new Set();
+
+    /** @type {Map<string, { accepts: ReadonlyArray<string>, actionId: string, icon: string | null, id: string, isCore: boolean, label: string, pluginId: string, priority: number, run: Function, surfaces: ReadonlyArray<string>, whenHints: Record<string, unknown> | null }>} */
+    const registeredActions = new Map();
+
+    /** @type {Map<string, Set<{ accepts: ReadonlyArray<string>, onCopy: Function | null, onCut: Function | null, onPaste: Function | null, onProbe: Function | null, pluginId: string, priority: number }>>} */
+    const targetsByWindow = new Map();
+
+    const nextRevision = () => {
+        revisionCounter += 1;
+        return revisionCounter;
+    };
+
+    const buildEmptyInfo = () =>
+        Object.freeze({
+            ...EMPTY_CLIPBOARD_INFO,
+            revision: revisionCounter,
+        });
+
+    const getInfo = () => {
+        if (pendingOsInfo !== null) {
+            return pendingOsInfo;
+        }
+        if (activeItem !== null) {
+            return activeItem.toInfo();
+        }
+        return buildEmptyInfo();
+    };
+
+    const emitChanged = () => {
+        if (!isDisposed()) {
+            emit("clipboard:changed", getInfo());
+        }
+    };
+
+    const syncFromOs = () => {
+        if (isDisposed()) {
+            return Promise.resolve(getInfo());
+        }
+        if (inFlightSyncPromise !== null) {
+            return inFlightSyncPromise;
+        }
+        const startSeq = mutationSeq;
+        const run = (async () => {
+            const transport = getTransport();
+            const fp = await readClipboardFingerprintWithFallback({
+                isDisposed,
+                transport,
+            });
+            if (isDisposed() || fp === null || mutationSeq !== startSeq) {
+                return getInfo();
+            }
+            if (fp.kind === "empty") {
+                if (pendingOsInfo !== null || activeItem?.sourceOrigin === "os") {
+                    pendingOsInfo = null;
+                    pendingOsFingerprint = null;
+                    activeItem = null;
+                    lastSyncedOsFingerprint = fp.fingerprint;
+                    nextRevision();
+                    emitChanged();
+                } else if (lastSyncedOsFingerprint === null) {
+                    lastSyncedOsFingerprint = fp.fingerprint;
+                }
+                return getInfo();
+            }
+            if (fp.fingerprint === lastSyncedOsFingerprint || fp.fingerprint === pendingOsFingerprint) {
+                return getInfo();
+            }
+            // OS clipboard changed externally outside Stratomicon: record metadata-only placeholder
+            // until an explicit paste/read hydrates the bounded snapshot.
+            const rev = nextRevision();
+            const types =
+                fp.kind === "files"
+                    ? Object.freeze(["stratomicon/system-fs-entries", "text/plain"])
+                    : Object.freeze(["text/plain"]);
+            const label =
+                fp.kind === "files"
+                    ? fp.itemCount === 1
+                        ? "1 external file"
+                        : `${fp.itemCount} external files`
+                    : "External text";
+            activeItem = null;
+            pendingOsFingerprint = fp.fingerprint;
+            pendingOsInfo = Object.freeze({
+                createdAtMs: Date.now(),
+                effect: /** @type {"copy"} */ ("copy"),
+                hasContent: true,
+                hints: Object.freeze({
+                    itemCount: fp.itemCount,
+                    osKind: fp.kind,
+                }),
+                id: `clip-os-${rev}`,
+                itemCount: fp.itemCount,
+                preview: Object.freeze({
+                    count: fp.itemCount,
+                    icon: fp.kind === "files" ? "files" : "file-text",
+                    label,
+                }),
+                revision: rev,
+                sourceOrigin: /** @type {"os"} */ ("os"),
+                sourcePluginId: null,
+                sourceWindowId: null,
+                types,
+            });
+            emitChanged();
+            return pendingOsInfo;
+        })();
+        inFlightSyncPromise = run;
+        void run.finally(() => {
+            if (inFlightSyncPromise === run) {
+                inFlightSyncPromise = null;
+            }
+        });
+        return run;
+    };
+
+    const hydrateOsIfNeeded = async (hydrateOptions = {}) => {
+        if (isDisposed()) {
+            return null;
+        }
+        const skipSync = Boolean(hydrateOptions?.skipSync);
+        // When pendingOsFingerprint is already known, skip the redundant fingerprint IPC round-trip
+        // and hydrate directly from readClipboardSnapshotWithFallback (which includes the fingerprint).
+        if (!skipSync && pendingOsFingerprint === null) {
+            await syncFromOs();
+            if (isDisposed()) {
+                return null;
+            }
+        }
+        const transport = getTransport();
+        const shouldHydrate =
+            pendingOsFingerprint !== null ||
+            (activeItem === null && (transport === null || transport.kind === "http"));
+        if (!shouldHydrate) {
+            return activeItem;
+        }
+        const startSeq = mutationSeq;
+        const snapshot = await readClipboardSnapshotWithFallback({
+            globalObject,
+            isDisposed,
+            transport,
+        });
+        if (isDisposed()) {
+            return null;
+        }
+        if (mutationSeq !== startSeq) {
+            return activeItem;
+        }
+        if (snapshot === null || snapshot.kind === "empty") {
+            if (pendingOsInfo !== null || activeItem?.sourceOrigin === "os") {
+                pendingOsInfo = null;
+                pendingOsFingerprint = null;
+                activeItem = null;
+                if (snapshot !== null) {
+                    lastSyncedOsFingerprint = snapshot.fingerprint;
+                }
+                nextRevision();
+                emitChanged();
+            }
+            return activeItem;
+        }
+        const rev = pendingOsInfo?.revision ?? nextRevision();
+        const hydrated = createClipboardItemFromOsSnapshot(snapshot, {
+            id: pendingOsInfo?.id ?? `clip-os-${rev}`,
+            revision: rev,
+        });
+        pendingOsInfo = null;
+        pendingOsFingerprint = null;
+        lastSyncedOsFingerprint = snapshot.fingerprint;
+        activeItem = hydrated;
+        return activeItem;
+    };
+
+    /**
+     * Writes a typed item to the Shell clipboard and synchronizes its plain-text projection to the OS.
+     * @param {unknown} rawSpec Clipboard write specification.
+     * @param {{ sourcePluginId: string | null, sourceWindowId?: string | null }} writerContext Verified writer metadata.
+     * @returns {Promise<Readonly<ClipboardInfo> | null>}
+     */
+    const write = async (rawSpec, writerContext) => {
+        if (isDisposed()) {
+            return null;
+        }
+        const rev = nextRevision();
+        const built = createClipboardItemFromSpec(rawSpec, {
+            id: `clip-${rev}`,
+            revision: rev,
+            sourcePluginId: writerContext?.sourcePluginId ?? null,
+            sourceWindowId: writerContext?.sourceWindowId ?? null,
+            vaultEpoch: getVaultEpoch(),
+        });
+        if (!built.ok || built.value === null) {
+            return null;
+        }
+        const item = built.value;
+        mutationSeq += 1;
+        const writeSeq = mutationSeq;
+        activeItem = item;
+        pendingOsInfo = null;
+        pendingOsFingerprint = null;
+        emitChanged();
+
+        const shouldSyncToOs =
+            rawSpec === null ||
+            typeof rawSpec !== "object" ||
+            /** @type {{ syncToOs?: unknown }} */ (rawSpec).syncToOs !== false;
+        const osText = shouldSyncToOs ? item.toOsText() : null;
+        const transport = getTransport();
+        if (osText !== null) {
+            const wrote = await writeClipboardTextWithFallback(osText, {
+                documentObject,
+                globalObject,
+                isDisposed,
+                transport,
+            });
+            if (wrote && !isDisposed() && mutationSeq === writeSeq && activeItem === item) {
+                const fp = await readClipboardFingerprintWithFallback({
+                    isDisposed,
+                    transport,
+                });
+                if (!isDisposed() && mutationSeq === writeSeq && activeItem === item && fp !== null) {
+                    lastSyncedOsFingerprint = fp.fingerprint;
+                }
+            }
+        } else if (lastSyncedOsFingerprint === null) {
+            // Snapshot baseline OS fingerprint so pre-existing OS content is not later mistaken
+            // for a fresh external OS change when reading an internal-only clipboard item.
+            const fp = await readClipboardFingerprintWithFallback({
+                isDisposed,
+                transport,
+            });
+            if (!isDisposed() && mutationSeq === writeSeq && activeItem === item && fp !== null) {
+                lastSyncedOsFingerprint = fp.fingerprint;
+            }
+        }
+        return item.toInfo();
+    };
+
+    /**
+     * Convenience plain-text write backing `shell.copyText` while keeping Shell and OS clipboards in sync.
+     * @param {string} text Validated plain text.
+     * @param {{ sourcePluginId: string | null, sourceWindowId?: string | null }} [writerContext] Optional writer metadata.
+     * @returns {Promise<boolean>}
+     */
+    const writeText = async (text, writerContext = { sourcePluginId: null }) => {
+        if (isDisposed() || typeof text !== "string") {
+            return false;
+        }
+        mutationSeq += 1;
+        const writeSeq = mutationSeq;
+        const transport = getTransport();
+        const wrote = await writeClipboardTextWithFallback(text, {
+            documentObject,
+            globalObject,
+            isDisposed,
+            transport,
+        });
+        if (!wrote || isDisposed()) {
+            return false;
+        }
+        if (mutationSeq !== writeSeq) {
+            return true;
+        }
+        if (text.length === 0) {
+            activeItem = null;
+            pendingOsInfo = null;
+            pendingOsFingerprint = null;
+            const fp = await readClipboardFingerprintWithFallback({
+                isDisposed,
+                transport,
+            });
+            if (!isDisposed() && mutationSeq === writeSeq && fp !== null) {
+                lastSyncedOsFingerprint = fp.fingerprint;
+            }
+            nextRevision();
+            emitChanged();
+            return true;
+        }
+        const rev = nextRevision();
+        const built = createClipboardItemFromSpec(
+            {
+                effect: "copy",
+                payload: text,
+                syncToOs: false,
+                types: ["text/plain"],
+            },
+            {
+                id: `clip-${rev}`,
+                revision: rev,
+                sourcePluginId: writerContext?.sourcePluginId ?? null,
+                sourceWindowId: writerContext?.sourceWindowId ?? null,
+                vaultEpoch: getVaultEpoch(),
+            }
+        );
+        if (built.ok && built.value !== null && mutationSeq === writeSeq) {
+            activeItem = built.value;
+            pendingOsInfo = null;
+            pendingOsFingerprint = null;
+            const fp = await readClipboardFingerprintWithFallback({
+                isDisposed,
+                transport,
+            });
+            if (!isDisposed() && mutationSeq === writeSeq && activeItem === built.value && fp !== null) {
+                lastSyncedOsFingerprint = fp.fingerprint;
+            }
+            emitChanged();
+        }
+        return true;
+    };
+
+    /**
+     * @param {string | null} [requestingPluginId]
+     * @param {{ skipSync?: boolean }} [readOptions]
+     */
+    const read = async (requestingPluginId = null, readOptions = {}) => {
+        const item = await hydrateOsIfNeeded(readOptions);
+        if (item === null || isDisposed()) {
+            return null;
+        }
+        return item.toPayload(requestingPluginId);
+    };
+
+    const clear = () => {
+        if (activeItem === null && pendingOsInfo === null) {
+            return false;
+        }
+        mutationSeq += 1;
+        activeItem = null;
+        pendingOsInfo = null;
+        pendingOsFingerprint = null;
+        nextRevision();
+        emitChanged();
+        return true;
+    };
+
+    /**
+     * @param {string | null} [consumedByPluginId]
+     * @param {string | null} [expectedItemId]
+     */
+    const consumeCut = (consumedByPluginId = null, expectedItemId = null) => {
+        if (activeItem === null || activeItem.effect !== "cut") {
+            return false;
+        }
+        if (expectedItemId !== null && expectedItemId !== undefined && activeItem.id !== expectedItemId) {
+            return false;
+        }
+        mutationSeq += 1;
+        const consumedItem = activeItem;
+        activeItem = null;
+        pendingOsInfo = null;
+        pendingOsFingerprint = null;
+        nextRevision();
+
+        if (!isDisposed()) {
+            emit(
+                "clipboard:consumed",
+                Object.freeze({
+                    consumedByPluginId,
+                    id: consumedItem.id,
+                    revision: consumedItem.revision,
+                    samePluginMeta: consumedItem.samePluginMeta,
+                    sourcePluginId: consumedItem.sourcePluginId,
+                    sourceWindowId: consumedItem.sourceWindowId,
+                    types: consumedItem.types,
+                })
+            );
+            emitChanged();
+        }
+        return true;
+    };
+
+    const registerAction = (pluginId, isCore, spec) => {
+        if (typeof pluginId !== "string" || pluginId.trim().length === 0) {
+            return () => {};
+        }
+        if (spec === null || typeof spec !== "object" || typeof spec.run !== "function") {
+            return () => {};
+        }
+        const normalized = normalizeClipboardActionSpec(spec, pluginId);
+        if (!normalized.ok || normalized.value === null) {
+            return () => {};
+        }
+        const existing = registeredActions.get(normalized.value.actionId);
+        if (existing !== undefined && existing.pluginId !== pluginId) {
+            return () => {};
+        }
+        if (!isCore && existing === undefined) {
+            let ownedCount = 0;
+            for (const entry of registeredActions.values()) {
+                if (entry.pluginId === pluginId) {
+                    ownedCount += 1;
+                }
+            }
+            if (ownedCount >= MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN) {
+                return () => {};
+            }
+        }
+        const record = {
+            ...normalized.value,
+            isCore: Boolean(isCore),
+            pluginId,
+            run: spec.run,
+        };
+        registeredActions.set(record.actionId, record);
+
+        let disposed = false;
+        return () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            if (registeredActions.get(record.actionId) === record) {
+                registeredActions.delete(record.actionId);
+            }
+        };
+    };
+
+    const executeAction = async (actionId, surfaceContext = {}) => {
+        if (isDisposed() || typeof actionId !== "string") {
+            return normalizeClipboardPasteResult(false, "copy");
+        }
+        const action = registeredActions.get(actionId);
+        if (!action) {
+            return normalizeClipboardPasteResult(false, "copy");
+        }
+        const payload = await read(action.pluginId);
+        if (payload === null || isDisposed()) {
+            return normalizeClipboardPasteResult(false, "copy");
+        }
+        if (
+            !hasMatchingTransferType(action.accepts, payload.types) ||
+            !matchesClipboardHints(action.whenHints, payload.hints)
+        ) {
+            return normalizeClipboardPasteResult(false, payload.effect);
+        }
+        const cutLockId = payload.effect === "cut" ? payload.id : null;
+        if (cutLockId !== null && activeCutConsumptionIds.has(cutLockId)) {
+            return normalizeClipboardPasteResult(false, payload.effect);
+        }
+        if (cutLockId !== null) {
+            activeCutConsumptionIds.add(cutLockId);
+        }
+        const deliveredSurfaceContext = action.isCore
+            ? surfaceContext
+            : sanitizeExternalSurfaceContext(surfaceContext);
+        try {
+            const rawResult = await runWithTimeout(
+                () => action.run(payload, deliveredSurfaceContext),
+                actionTimeoutMs
+            );
+            const normalized = normalizeClipboardPasteResult(rawResult, payload.effect);
+            if (normalized.accepted && normalized.consumeCut) {
+                consumeCut(action.pluginId, payload.id);
+            }
+            return normalized;
+        } catch (error) {
+            onError?.(`clipboard.action:${actionId}`, error);
+            return normalizeClipboardPasteResult(false, payload.effect);
+        } finally {
+            if (cutLockId !== null) {
+                activeCutConsumptionIds.delete(cutLockId);
+            }
+        }
+    };
+
+    const resolvePasteMenuSync = (surfaceContext = {}) => {
+        if (isDisposed()) {
+            return Object.freeze([]);
+        }
+        const info = getInfo();
+        if (!info.hasContent) {
+            return Object.freeze([]);
+        }
+        const surface =
+            typeof surfaceContext?.surface === "string" ? surfaceContext.surface.trim() : "global";
+        const extraAccepts = Array.isArray(surfaceContext?.accepts)
+            ? normalizeTransferTypes(surfaceContext.accepts)
+            : null;
+
+        const matching = [];
+        for (const action of registeredActions.values()) {
+            const surfaceMatches =
+                action.surfaces.includes(surface) || action.surfaces.includes("global");
+            if (!surfaceMatches) {
+                continue;
+            }
+            if (!hasMatchingTransferType(action.accepts, info.types)) {
+                continue;
+            }
+            if (
+                extraAccepts !== null &&
+                extraAccepts.length > 0 &&
+                !hasMatchingTransferType(extraAccepts, action.accepts)
+            ) {
+                continue;
+            }
+            if (!matchesClipboardHints(action.whenHints, info.hints)) {
+                continue;
+            }
+            matching.push(action);
+        }
+
+        matching.sort((left, right) => {
+            if (right.priority !== left.priority) {
+                return right.priority - left.priority;
+            }
+            if (left.isCore !== right.isCore) {
+                return left.isCore ? -1 : 1;
+            }
+            return left.actionId.localeCompare(right.actionId);
+        });
+
+        return Object.freeze(
+            matching.map((action) =>
+                Object.freeze({
+                    actionId: action.actionId,
+                    icon: action.icon,
+                    label: action.label,
+                    priority: action.priority,
+                    run: () => executeAction(action.actionId, surfaceContext),
+                })
+            )
+        );
+    };
+
+    const resolvePasteMenu = async (surfaceContext = {}) => {
+        if (isDisposed()) {
+            return Object.freeze([]);
+        }
+        await syncFromOs();
+        return resolvePasteMenuSync(surfaceContext);
+    };
+
+    const registerClipboardTarget = (windowId, pluginId, spec) => {
+        if (
+            isDisposed() ||
+            typeof windowId !== "string" ||
+            windowId.length === 0 ||
+            spec === null ||
+            typeof spec !== "object"
+        ) {
+            return () => {};
+        }
+        const accepts = normalizeTransferTypes(spec.accepts);
+        const hasHandler =
+            typeof spec.onCopy === "function" ||
+            typeof spec.onCut === "function" ||
+            typeof spec.onPaste === "function";
+        if (!hasHandler) {
+            return () => {};
+        }
+        let set = targetsByWindow.get(windowId);
+        if (!set) {
+            set = new Set();
+            targetsByWindow.set(windowId, set);
+        }
+        if (set.size >= MAX_CLIPBOARD_TARGETS_PER_WINDOW) {
+            return () => {};
+        }
+        const priority =
+            typeof spec.priority === "number" && Number.isFinite(spec.priority)
+                ? Math.round(spec.priority)
+                : 100;
+        const entry = {
+            accepts,
+            onCopy: typeof spec.onCopy === "function" ? spec.onCopy : null,
+            onCut: typeof spec.onCut === "function" ? spec.onCut : null,
+            onPaste: typeof spec.onPaste === "function" ? spec.onPaste : null,
+            onProbe: typeof spec.onProbe === "function" ? spec.onProbe : null,
+            pluginId: typeof pluginId === "string" ? pluginId : "",
+            priority,
+        };
+        set.add(entry);
+        let removed = false;
+        return () => {
+            if (removed) {
+                return;
+            }
+            removed = true;
+            set.delete(entry);
+            if (set.size === 0) {
+                targetsByWindow.delete(windowId);
+            }
+        };
+    };
+
+    const getOrderedWindowTargets = (windowId) => {
+        const set = targetsByWindow.get(windowId);
+        if (!set || set.size === 0) {
+            return [];
+        }
+        return [...set].sort((left, right) => right.priority - left.priority);
+    };
+
+    const dispatchCopyToFocusedWindow = async (mode = "copy") => {
+        if (isDisposed()) {
+            return false;
+        }
+        const focusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (!focusedWindowId) {
+            return false;
+        }
+        const targets = getOrderedWindowTargets(focusedWindowId);
+        for (const target of targets) {
+            const handler = mode === "cut" ? target.onCut : target.onCopy;
+            if (typeof handler !== "function") {
+                continue;
+            }
+            try {
+                const spec = await runWithTimeout(() => handler(), actionTimeoutMs);
+                if (spec === null || spec === undefined || spec === false) {
+                    continue;
+                }
+                if (spec === true) {
+                    return true;
+                }
+                const nextSpec =
+                    typeof spec === "object" && !Array.isArray(spec)
+                        ? { .../** @type {Record<string, unknown>} */ (spec), effect: mode }
+                        : null;
+                if (nextSpec !== null) {
+                    const written = await write(nextSpec, {
+                        sourcePluginId: target.pluginId || null,
+                        sourceWindowId: focusedWindowId,
+                    });
+                    if (written !== null) {
+                        return true;
+                    }
+                }
+            } catch (error) {
+                onError?.(`clipboard.${mode}:${focusedWindowId}`, error);
+            }
+        }
+        return false;
+    };
+
+    const dispatchPasteToFocusedWindow = async (surfaceContext = {}) => {
+        if (isDisposed()) {
+            return normalizeClipboardPasteResult(false, "copy");
+        }
+        const focusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+        if (!focusedWindowId) {
+            return normalizeClipboardPasteResult(false, "copy");
+        }
+        const info = await syncFromOs();
+        if (!info.hasContent) {
+            return normalizeClipboardPasteResult(false, "copy");
+        }
+        const targets = getOrderedWindowTargets(focusedWindowId);
+        for (const target of targets) {
+            if (typeof target.onPaste !== "function") {
+                continue;
+            }
+            if (target.accepts.length > 0 && !hasMatchingTransferType(target.accepts, info.types)) {
+                continue;
+            }
+            const probeFn = target.onProbe;
+            if (typeof probeFn === "function") {
+                try {
+                    const accepted = await runWithTimeout(
+                        () => probeFn(info, surfaceContext),
+                        probeTimeoutMs
+                    );
+                    if (!accepted) {
+                        continue;
+                    }
+                } catch {
+                    continue;
+                }
+            }
+            const payload = await read(target.pluginId || null, { skipSync: true });
+            if (payload === null) {
+                return normalizeClipboardPasteResult(false, "copy");
+            }
+            const cutLockId = payload.effect === "cut" ? payload.id : null;
+            if (cutLockId !== null && activeCutConsumptionIds.has(cutLockId)) {
+                return normalizeClipboardPasteResult(false, payload.effect);
+            }
+            if (cutLockId !== null) {
+                activeCutConsumptionIds.add(cutLockId);
+            }
+            const pasteFn = target.onPaste;
+            try {
+                const rawResult = await runWithTimeout(
+                    () => pasteFn(payload, surfaceContext),
+                    actionTimeoutMs
+                );
+                const normalized = normalizeClipboardPasteResult(rawResult, payload.effect);
+                if (normalized.accepted) {
+                    if (normalized.consumeCut) {
+                        consumeCut(target.pluginId || null, payload.id);
+                    }
+                    return normalized;
+                }
+            } catch (error) {
+                onError?.(`clipboard.paste:${focusedWindowId}`, error);
+            } finally {
+                if (cutLockId !== null) {
+                    activeCutConsumptionIds.delete(cutLockId);
+                }
+            }
+        }
+        return normalizeClipboardPasteResult(false, info.effect);
+    };
+
+    const onVaultEpochChanged = (nextVaultEpoch) => {
+        if (activeItem !== null && activeItem.isVaultScoped() && activeItem.vaultEpoch !== nextVaultEpoch) {
+            mutationSeq += 1;
+            activeItem = null;
+            nextRevision();
+            emitChanged();
+        }
+    };
+
+    const unregisterWindow = (windowId) => {
+        targetsByWindow.delete(windowId);
+    };
+
+    const unregisterPlugin = (pluginId) => {
+        if (typeof pluginId !== "string" || pluginId.length === 0) {
+            return;
+        }
+        for (const [actionId, entry] of [...registeredActions.entries()]) {
+            if (entry.pluginId === pluginId) {
+                registeredActions.delete(actionId);
+            }
+        }
+        for (const [windowId, set] of [...targetsByWindow.entries()]) {
+            for (const target of [...set]) {
+                if (target.pluginId === pluginId) {
+                    set.delete(target);
+                }
+            }
+            if (set.size === 0) {
+                targetsByWindow.delete(windowId);
+            }
+        }
+        if (activeItem !== null && activeItem.sourcePluginId === pluginId) {
+            mutationSeq += 1;
+            activeItem = null;
+            nextRevision();
+            emitChanged();
+        }
+    };
+
+    const dispose = () => {
+        mutationSeq += 1;
+        inFlightSyncPromise = null;
+        activeCutConsumptionIds.clear();
+        registeredActions.clear();
+        targetsByWindow.clear();
+        activeItem = null;
+        pendingOsInfo = null;
+        pendingOsFingerprint = null;
+    };
+
+    return Object.freeze({
+        clear,
+        consumeCut,
+        dispatchCopyToFocusedWindow,
+        dispatchPasteToFocusedWindow,
+        dispose,
+        executeAction,
+        getInfo,
+        onVaultEpochChanged,
+        read,
+        registerAction,
+        registerClipboardTarget,
+        resolvePasteMenu,
+        resolvePasteMenuSync,
+        syncFromOs,
+        unregisterPlugin,
+        unregisterWindow,
+        write,
+        writeText,
+    });
+}
+
+/**
+ * Executes an async or sync callback under a bounded fail-closed timeout without leaking timers.
+ * @template T
+ * @param {() => Promise<T> | T} callback Target operation.
+ * @param {number} timeoutMs Maximum milliseconds to wait.
+ * @returns {Promise<T>}
+ */
+function runWithTimeout(callback, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                reject(new Error(`Clipboard operation timed out after ${timeoutMs}ms.`));
+            }
+        }, timeoutMs);
+        /** @type {any} */ (timer)?.unref?.();
+        Promise.resolve()
+            .then(callback)
+            .then(
+                (value) => {
+                    if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        resolve(value);
+                    }
+                },
+                (error) => {
+                    if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        reject(error);
+                    }
+                }
+            );
+    });
+}

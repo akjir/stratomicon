@@ -5,6 +5,7 @@
  * Per-window viewport rendering for `.nom` Display/Raw views, document header chrome, and vault file panes.
  */
 
+import { copyOrCutBlock } from "./clipboard_actions.js";
 import { renderDisplayWorkspace } from "./display_view.js";
 import { DOCUMENT_EVENTS } from "./document_state_machine.js";
 import { findBlockRulesForEntityNode, formatDirectiveLabel } from "./nom_ast_helpers.js";
@@ -156,8 +157,11 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
                 pickerOptions
             );
         },
-        onQuickDuplicateBlock: (blockIndex) => {
-            void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId);
+        onQuickCopyBlock: (blockIndex) => {
+            void copyOrCutBlock(runtime, controllers, blockIndex, "copy", paneId);
+        },
+        onQuickCutBlock: (blockIndex) => {
+            void copyOrCutBlock(runtime, controllers, blockIndex, "cut", paneId);
         },
         onQuickMoveBlock: (blockIndex, delta) => {
             void controllers.inline.handleQuickMoveBlock(blockIndex, delta, paneId);

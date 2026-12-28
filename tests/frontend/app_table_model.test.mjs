@@ -37,10 +37,12 @@ import {
     createStarterTableModel,
     deleteColumn,
     deleteRow,
-    duplicateColumn,
-    duplicateRow,
+    extractColumnData,
+    extractRowData,
     insertColumn,
+    insertColumnWithData,
     insertRow,
+    insertRowWithData,
     moveColumn,
     moveRow,
     parseTableBlock,
@@ -182,14 +184,18 @@ test("table_model grid mutations, natural-numeric sorting, and control/BiDi sani
     expanded = moveColumn(expanded, 1, 2);
     assert.equal(expanded.align[2], "center");
 
-    expanded = duplicateColumn(expanded, 0);
+    const copiedCol = extractColumnData(expanded, 0);
+    assert.ok(copiedCol);
+    expanded = insertColumnWithData(expanded, 1, copiedCol);
     assert.equal(expanded.header[0], "Name");
     assert.equal(expanded.header[1], "Name");
 
     expanded = deleteColumn(expanded, 1);
     assert.equal(expanded.header.length, 3);
 
-    expanded = duplicateRow(expanded, 0);
+    const copiedRow = extractRowData(expanded, 0);
+    assert.ok(copiedRow);
+    expanded = insertRowWithData(expanded, 1, copiedRow);
     assert.equal(expanded.rows.length, 4);
 
     expanded = moveRow(expanded, 0, 1);

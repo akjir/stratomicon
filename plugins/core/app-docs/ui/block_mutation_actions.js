@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Structured building-block and tag mutation actions (`add`, `duplicate`, `move`, `remove`, direct
+ * Structured building-block and tag mutation actions (`add`, `move`, `remove`, direct
  * block/file commits) with post-await entity and vault-generation guards for `app-base`.
  */
 
@@ -10,7 +10,6 @@ import { DOCUMENT_EVENTS } from "./document_state_machine.js";
 import {
     cloneNomFile,
     createBlockForEntity,
-    duplicateBlock,
     moveBlock,
 } from "./editor_model.js";
 import {
@@ -335,42 +334,6 @@ export async function handleOpenInlineBlockPicker(
         kind: "insert_block",
     };
     controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
-}
-
-/**
- * Duplicates a building block in place in `paneId` and persists the updated entity.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {number} blockIndex Zero-based block index to duplicate.
- * @param {string} [paneId] Target window ID (defaults to focused window).
- * @returns {Promise<void>}
- */
-export async function handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneId) {
-    const pane = runtime.getPane(paneId);
-    if (pane === null || pane.activeDetail === null || !pane.editMode) {
-        return;
-    }
-    const capturedGeneration = runtime.state.vaultGeneration;
-    const expectedEntityId = pane.activeDetail.file.entity.id;
-    if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
-        return;
-    }
-    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
-        return;
-    }
-    const duplicated = duplicateBlock(pane.activeDetail.file, blockIndex);
-    if (duplicated === null) {
-        return;
-    }
-    const nextFile = cloneNomFile(pane.activeDetail.file);
-    nextFile.entity.blocks = duplicated.blocks;
-    pane.highlightedBlockId = null;
-    await controllers.save.saveStructuredEntity(
-        nextFile,
-        `Duplicated block as :${duplicated.insertedBlockId}.`,
-        null,
-        pane.paneId
-    );
 }
 
 /**

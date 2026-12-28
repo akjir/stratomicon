@@ -158,6 +158,12 @@ export function createHttpTransport(configuration) {
         async pluginSystemFsGetCapabilities() {
             return { ...BROWSER_SYSTEM_FS_CAPABILITIES };
         },
+        async readClipboardFingerprint() {
+            return null;
+        },
+        async readClipboardSnapshot() {
+            return null;
+        },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return resolvePluginAssetUrl(
                 `${normalizedBaseUrl}/api/plugins`,
@@ -223,6 +229,7 @@ function createHttpCoreExecutors(sendJson) {
         clearWorkspaceState: () => sendJson("POST", "/api/workspace-state/clear", {}),
         closeVault: () => sendJson("POST", "/api/vault/close", {}),
         configureWebdavSync: (args) => sendJson("POST", "/api/sync/webdav/config/set", args),
+        copyFolder: (args) => sendJson("POST", "/api/folders/copy", args),
         copyVaultFile: (args) => sendJson("POST", "/api/files/copy", args),
         createBinaryVaultFile: (args) =>
             sendJson("POST", "/api/files/create-binary", args, {
@@ -280,6 +287,7 @@ function createHttpCoreExecutors(sendJson) {
         pluginClearLogs: (args) => sendJson("POST", "/api/plugins/logs/clear", args),
         pluginClearWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/clear", args),
+        pluginCopyFolder: (args) => sendJson("POST", "/api/plugins/folders/copy", args),
         pluginCopyVaultFile: (args) => sendJson("POST", "/api/plugins/files/copy", args),
         pluginCreateBinaryVaultFile: (args) =>
             sendJson("POST", "/api/plugins/files/create-binary", args, {

@@ -1088,7 +1088,6 @@ test("stub bar obeys visibility guards, double-click lock, and reactive template
             copyText() {},
             createEmptyFile() {},
             deleteEntity() {},
-            duplicateBlock() {},
             formatRawSource() {},
             jumpToRawError() {},
             moveBlock() {},

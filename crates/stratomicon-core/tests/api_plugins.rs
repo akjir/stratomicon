@@ -1178,10 +1178,43 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
         "export function activate() {}\n",
     )
     .expect("write ui entry");
-    let initial_hash =
+    let core_hash =
         stratomicon_plugin::compute_directory_package_sha256(&host_plugin_dir).expect("hash");
 
-    // 1. Hand-edited config with approved_permissions but NO permissions_sha256 must be rejected on startup.
+    let vault_dir = workspace.join("vault");
+    let ext_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("host-ext");
+    fs::create_dir_all(ext_plugin_dir.join("ui")).expect("create ext plugin dir");
+    fs::write(
+        ext_plugin_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7hOsTeXt01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id host-ext\n",
+            "    name \"Host External\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions system_fs:read\n",
+            "    ui ui-main 2026-12-06T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write external plugin.nom");
+    fs::write(
+        ext_plugin_dir.join("ui").join("entry.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write external ui entry");
+    let initial_ext_hash =
+        stratomicon_plugin::compute_directory_package_sha256(&ext_plugin_dir).expect("ext hash");
+
+    // 1. Hand-edited config with approved_permissions but NO permissions_sha256 must be rejected for External plugins,
+    //    while verified Core plugins permanently hold their declared host permissions and reject revocation.
     fs::write(
         &config_file,
         concat!(
@@ -1190,7 +1223,8 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
             "    config_spec 0.8.0\n",
             "    tier device\n\n",
             "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
-            "        plugin host-core {\n",
+            "        allow_external true\n",
+            "        plugin host-ext {\n",
             "            approved_permissions system_fs:read\n",
             "        }\n",
             "    }\n",
@@ -1200,7 +1234,7 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
     .expect("write unpinned config");
 
     let whitelist =
-        CorePluginWhitelist::from_static_pairs(&[("host-core", &initial_hash)]).expect("whitelist");
+        CorePluginWhitelist::from_static_pairs(&[("host-core", &core_hash)]).expect("whitelist");
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
         .configure_config_path(&config_file)
@@ -1208,8 +1242,19 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
     let _ = core
         .configure_core_plugins_dir_verified(&core_dir, &whitelist, &[])
         .expect("load verified core plugin");
+    assert!(core
+        .require_plugin_host_permission("host-core", PluginPermission::SystemFsRead)
+        .is_ok());
     assert!(matches!(
-        core.require_plugin_host_permission("host-core", PluginPermission::SystemFsRead),
+        core.set_plugin_host_permissions("host-core", &[]),
+        Err(CoreError::Plugin(PluginError::OriginMismatch))
+    ));
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), true)
+        .expect("open vault");
+    assert!(matches!(
+        core.require_plugin_host_permission("host-ext", PluginPermission::SystemFsRead),
         Err(CoreError::Plugin(
             PluginError::HostPermissionApprovalRequired {
                 permission: "system_fs:read"
@@ -1217,30 +1262,33 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
         ))
     ));
 
-    // 2. Pin approval, tamper package, reload verified core dir -> rejected immediately BEFORE open_vault.
+    // 2. Pin external approval, tamper external package, reload -> rejected immediately on vault open.
     let _ = core
-        .set_plugin_host_permissions("host-core", &[PluginPermission::SystemFsRead])
-        .expect("approve host permission");
+        .set_plugin_host_permissions("host-ext", &[PluginPermission::SystemFsRead])
+        .expect("approve external host permission");
+    assert!(core
+        .require_plugin_host_permission("host-ext", PluginPermission::SystemFsRead)
+        .is_ok());
     fs::write(
-        host_plugin_dir.join("ui").join("entry.js"),
+        ext_plugin_dir.join("ui").join("entry.js"),
         "export function activate() { /* tampered */ }\n",
     )
-    .expect("tamper ui entry");
-    let tampered_hash =
-        stratomicon_plugin::compute_directory_package_sha256(&host_plugin_dir).expect("rehash");
-    let tampered_whitelist =
-        CorePluginWhitelist::from_static_pairs(&[("host-core", &tampered_hash)])
-            .expect("tampered whitelist");
+    .expect("tamper external ui entry");
+    let tampered_ext_hash =
+        stratomicon_plugin::compute_directory_package_sha256(&ext_plugin_dir).expect("rehash");
 
     let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
     let _ = reloaded
         .configure_config_path(&config_file)
         .expect("load config");
     let _ = reloaded
-        .configure_core_plugins_dir_verified(&core_dir, &tampered_whitelist, &[])
-        .expect("load tampered core plugin");
+        .configure_core_plugins_dir_verified(&core_dir, &whitelist, &[])
+        .expect("load verified core plugin");
+    let _ = reloaded
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("reopen vault with tampered external plugin");
     assert!(matches!(
-        reloaded.require_plugin_host_permission("host-core", PluginPermission::SystemFsRead),
+        reloaded.require_plugin_host_permission("host-ext", PluginPermission::SystemFsRead),
         Err(CoreError::Plugin(
             PluginError::HostPermissionApprovalRequired {
                 permission: "system_fs:read"
@@ -1248,13 +1296,14 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
         ))
     ));
 
-    // 3. Unrelated toggle (set_global_wasm_enabled) must preserve the stale pin verbatim (never overwrite with tampered_hash).
+    // 3. Unrelated toggle (set_global_wasm_enabled) must preserve the stale pin verbatim (never overwrite with tampered_ext_hash).
     let _ = reloaded
         .set_global_wasm_enabled(false)
         .expect("unrelated policy toggle");
     let saved_after_toggle = fs::read_to_string(&config_file).expect("read config after toggle");
     assert!(
-        saved_after_toggle.contains(&initial_hash) && !saved_after_toggle.contains(&tampered_hash),
+        saved_after_toggle.contains(&initial_ext_hash)
+            && !saved_after_toggle.contains(&tampered_ext_hash),
         "unrelated toggle must never overwrite stale permissions_sha256 with tampered digest"
     );
 

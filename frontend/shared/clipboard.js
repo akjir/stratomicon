@@ -17,6 +17,125 @@ const NON_FALLBACK_CLIPBOARD_ERRORS = new Set([
 export { MAX_CLIPBOARD_TEXT_BYTES, validateClipboardText };
 
 /**
+ * Computes a deterministic non-reversible 64-bit two-lane FNV-1a digest for browser clipboard text
+ * so raw clipboard content never leaks into fingerprint metadata and mid-string edits never collide.
+ * @param {string} text Validated clipboard text.
+ * @returns {string}
+ */
+function hashBrowserClipboardText(text) {
+    let laneA = 0x811c9dc5;
+    let laneB = 0x9e3779b1;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        laneA ^= code;
+        laneA = Math.imul(laneA, 0x01000193) >>> 0;
+        laneB ^= (code + index) & 0xffff;
+        laneB = Math.imul(laneB, 0x01000193) >>> 0;
+    }
+    return `web:text:${text.length}:${laneA.toString(16).padStart(8, "0")}${laneB.toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * Reads a metadata-only OS clipboard freshness fingerprint when the native Tauri transport
+ * exposes `readClipboardFingerprint`, returning `null` in browser-only HTTP mode or on failure.
+ * @param {{ isDisposed?: (() => boolean) | null, transport?: StratomiconTransport | null } | null} [options] Host environment handles.
+ * @returns {Promise<OsClipboardFingerprint | null>}
+ */
+export async function readClipboardFingerprintWithFallback(options = {}) {
+    const isDisposed = () =>
+        typeof options?.isDisposed === "function" && Boolean(options.isDisposed());
+    if (isDisposed()) {
+        return null;
+    }
+    const transport = options?.transport ?? null;
+    if (
+        transport !== null &&
+        transport.kind !== "http" &&
+        typeof transport.readClipboardFingerprint === "function"
+    ) {
+        try {
+            const fingerprint = await transport.readClipboardFingerprint();
+            return isDisposed() ? null : fingerprint ?? null;
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+/**
+ * Reads a bounded native OS clipboard snapshot (file paths or UTF-8 text) via Tauri IPC when
+ * available, falling back to `navigator.clipboard.readText()` in browser contexts.
+ * @param {{ globalObject?: StratomiconGlobalObject | null, isDisposed?: (() => boolean) | null, transport?: StratomiconTransport | null } | null} [options] Host environment handles.
+ * @returns {Promise<OsClipboardSnapshot | null>}
+ */
+export async function readClipboardSnapshotWithFallback(options = {}) {
+    const isDisposed = () =>
+        typeof options?.isDisposed === "function" && Boolean(options.isDisposed());
+    if (isDisposed()) {
+        return null;
+    }
+    const transport = options?.transport ?? null;
+    if (
+        transport !== null &&
+        transport.kind !== "http" &&
+        typeof transport.readClipboardSnapshot === "function"
+    ) {
+        try {
+            const snapshot = await transport.readClipboardSnapshot();
+            if (isDisposed()) {
+                return null;
+            }
+            if (snapshot !== null && snapshot !== undefined) {
+                return snapshot;
+            }
+        } catch (error) {
+            if (
+                isDisposed() ||
+                NON_FALLBACK_CLIPBOARD_ERRORS.has(
+                    /** @type {{ code?: string } | null} */ (error)?.code ?? ""
+                )
+            ) {
+                return null;
+            }
+        }
+    }
+    const webClipboard = options?.globalObject?.navigator?.clipboard;
+    if (webClipboard && typeof webClipboard.readText === "function") {
+        try {
+            const rawText = await webClipboard.readText();
+            if (isDisposed() || typeof rawText !== "string") {
+                return null;
+            }
+            if (rawText.length === 0) {
+                return {
+                    byteLength: 0,
+                    fingerprint: "web:empty",
+                    itemCount: 0,
+                    kind: "empty",
+                    paths: null,
+                    text: null,
+                };
+            }
+            if (!validateClipboardText(rawText).ok) {
+                return null;
+            }
+            return {
+                byteLength: rawText.length,
+                fingerprint: hashBrowserClipboardText(rawText),
+                itemCount: 1,
+                kind: "text",
+                paths: null,
+                text: rawText,
+            };
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+/**
  * Copies plain text to the system clipboard using the active transport and WebView fallbacks.
  * Returns `true` when any clipboard backend confirms the write, or `false` when rejected,
  * disposed mid-flight, or unavailable.

@@ -38,8 +38,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use stratomicon_library::{
-    is_forbidden_control_or_bidi, is_valid_http_url, is_valid_inline_local_path,
-    normalize_file_uri_to_local_path,
+    encode_hex_lower, is_forbidden_control_or_bidi, is_valid_http_url, is_valid_inline_local_path,
+    normalize_file_uri_to_local_path, Sha256,
 };
 use tauri::AppHandle;
 #[cfg(not(target_os = "android"))]
@@ -56,9 +56,15 @@ use crate::dto::{
 };
 use crate::error::IpcError;
 
-pub use crate::dto::{FilePickerFilterDto, FilePickerOptionsDto, PlatformCapabilitiesDto};
+pub use crate::dto::{
+    FilePickerFilterDto, FilePickerOptionsDto, OsClipboardFingerprintDto, OsClipboardSnapshotDto,
+    PlatformCapabilitiesDto,
+};
 
-/// Maximum UTF-8 byte length accepted for a single native OS clipboard text write (`1 MiB`).
+/// Maximum number of local file paths read from a single native OS clipboard file-list snapshot.
+pub const MAX_CLIPBOARD_PATHS: usize = 256;
+
+/// Maximum UTF-8 byte length accepted for a single native OS clipboard text read or write (`1 MiB`).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1_048_576;
 
 /// Maximum byte length accepted for a suggested default file name in native file dialogs.
@@ -117,6 +123,42 @@ impl DesktopClipboardState {
         if let Ok(mut guard) = self.clipboard.lock() {
             let _ = guard.take();
         }
+    }
+
+    /// Reads a bounded snapshot of the native desktop OS clipboard (preferring file lists when
+    /// available, otherwise plain text), recreating a stale handle once on disconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::ClipboardReadFailed`], [`IpcError::ClipboardTextTooLarge`], or
+    /// [`IpcError::InvalidClipboardText`] when the clipboard cannot be read or exceeds bounds.
+    pub(crate) fn read_snapshot(&self) -> Result<OsClipboardSnapshotDto, IpcError> {
+        let mut guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| IpcError::ClipboardReadFailed)?;
+        let reused_existing = guard.is_some();
+        if !reused_existing {
+            let instance = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardReadFailed)?;
+            *guard = Some(instance);
+        }
+        if let Some(clipboard) = guard.as_mut() {
+            match read_arboard_snapshot(clipboard) {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(error @ (IpcError::ClipboardTextTooLarge | IpcError::InvalidClipboardText)) => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+        }
+        *guard = None;
+        if !reused_existing {
+            return Err(IpcError::ClipboardReadFailed);
+        }
+        let mut fresh = arboard::Clipboard::new().map_err(|_| IpcError::ClipboardReadFailed)?;
+        let snapshot = read_arboard_snapshot(&mut fresh)?;
+        *guard = Some(fresh);
+        Ok(snapshot)
     }
 
     /// Writes validated UTF-8 text to the desktop OS clipboard, recreating a stale handle once on error.
@@ -572,6 +614,161 @@ pub fn validate_external_http_url(raw_url: &str) -> Result<&str, IpcError> {
         Ok(raw_url)
     } else {
         Err(IpcError::ExternalOpenFailed)
+    }
+}
+
+/// Builds an empty [`OsClipboardSnapshotDto`] with a deterministic domain-separated digest.
+#[must_use]
+pub fn build_empty_clipboard_snapshot() -> OsClipboardSnapshotDto {
+    let mut hasher = Sha256::new();
+    hasher.update(b"stratomicon-os-clipboard:empty:");
+    OsClipboardSnapshotDto {
+        byte_length: 0,
+        fingerprint: encode_hex_lower(&hasher.finalize()),
+        item_count: 0,
+        kind: "empty",
+        paths: None,
+        text: None,
+    }
+}
+
+/// Builds a bounded, sanitized [`OsClipboardSnapshotDto`] from native OS clipboard file paths.
+///
+/// Drops invalid, oversized, or control-injected paths and caps entries at [`MAX_CLIPBOARD_PATHS`].
+/// Returns `None` when no valid local paths remain so callers can fall back to text.
+#[must_use]
+pub fn build_files_clipboard_snapshot(raw_paths: &[PathBuf]) -> Option<OsClipboardSnapshotDto> {
+    let mut sanitized = Vec::with_capacity(raw_paths.len().min(MAX_CLIPBOARD_PATHS));
+    let mut total_bytes: usize = 0;
+    for path in raw_paths {
+        if sanitized.len() >= MAX_CLIPBOARD_PATHS {
+            break;
+        }
+        if let Some(normalized) = normalize_local_path(path) {
+            total_bytes = total_bytes.saturating_add(normalized.len());
+            sanitized.push(normalized);
+        }
+    }
+    if sanitized.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"stratomicon-os-clipboard:files:");
+    for (index, entry) in sanitized.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b"\0");
+        }
+        hasher.update(entry.as_bytes());
+    }
+    let item_count = sanitized.len();
+    Some(OsClipboardSnapshotDto {
+        byte_length: total_bytes,
+        fingerprint: encode_hex_lower(&hasher.finalize()),
+        item_count,
+        kind: "files",
+        paths: Some(sanitized),
+        text: None,
+    })
+}
+
+/// Builds a bounded, validated [`OsClipboardSnapshotDto`] from native OS clipboard UTF-8 text.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ClipboardTextTooLarge`] or [`IpcError::InvalidClipboardText`] on bound/NUL failure.
+pub fn build_text_clipboard_snapshot(text: String) -> Result<OsClipboardSnapshotDto, IpcError> {
+    if text.is_empty() {
+        return Ok(build_empty_clipboard_snapshot());
+    }
+    let _ = validate_clipboard_text(&text)?;
+    let byte_length = text.len();
+    let mut hasher = Sha256::new();
+    hasher.update(b"stratomicon-os-clipboard:text:");
+    hasher.update(text.as_bytes());
+    Ok(OsClipboardSnapshotDto {
+        byte_length,
+        fingerprint: encode_hex_lower(&hasher.finalize()),
+        item_count: 1,
+        kind: "text",
+        paths: None,
+        text: Some(text),
+    })
+}
+
+/// Projects an [`OsClipboardSnapshotDto`] into a metadata-only [`OsClipboardFingerprintDto`].
+#[must_use]
+pub fn clipboard_snapshot_to_fingerprint(
+    snapshot: &OsClipboardSnapshotDto,
+) -> OsClipboardFingerprintDto {
+    OsClipboardFingerprintDto {
+        byte_length: snapshot.byte_length,
+        fingerprint: snapshot.fingerprint.clone(),
+        item_count: snapshot.item_count,
+        kind: snapshot.kind,
+    }
+}
+
+/// Reads a metadata-only freshness fingerprint from the native OS clipboard without returning content.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ClipboardReadFailed`], [`IpcError::ClipboardTextTooLarge`], or
+/// [`IpcError::InvalidClipboardText`] when reading fails.
+pub(crate) fn read_os_clipboard_fingerprint(
+    app_handle: &AppHandle,
+) -> Result<OsClipboardFingerprintDto, IpcError> {
+    let snapshot = read_os_clipboard_snapshot(app_handle)?;
+    Ok(clipboard_snapshot_to_fingerprint(&snapshot))
+}
+
+/// Reads a bounded snapshot of native OS clipboard content (`arboard` on desktop,
+/// `tauri-plugin-clipboard-manager` on Android).
+///
+/// # Errors
+///
+/// Returns [`IpcError::ClipboardReadFailed`], [`IpcError::ClipboardTextTooLarge`], or
+/// [`IpcError::InvalidClipboardText`] when reading fails.
+pub(crate) fn read_os_clipboard_snapshot(
+    app_handle: &AppHandle,
+) -> Result<OsClipboardSnapshotDto, IpcError> {
+    #[cfg(target_os = "android")]
+    {
+        match app_handle.clipboard().read_text() {
+            Ok(text) => build_text_clipboard_snapshot(text),
+            Err(_) => Ok(build_empty_clipboard_snapshot()),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        app_handle.state::<DesktopClipboardState>().read_snapshot()
+    }
+}
+
+/// Reads file paths first, then UTF-8 text from an open `arboard::Clipboard` instance.
+#[cfg(not(target_os = "android"))]
+fn read_arboard_snapshot(
+    clipboard: &mut arboard::Clipboard,
+) -> Result<OsClipboardSnapshotDto, IpcError> {
+    match clipboard.get().file_list() {
+        Ok(raw_paths) if !raw_paths.is_empty() => {
+            if let Some(files_snapshot) = build_files_clipboard_snapshot(&raw_paths) {
+                return Ok(files_snapshot);
+            }
+        }
+        Ok(_)
+        | Err(
+            arboard::Error::ContentNotAvailable
+            | arboard::Error::ConversionFailure
+            | arboard::Error::Unknown { .. },
+        ) => {}
+        Err(_) => return Err(IpcError::ClipboardReadFailed),
+    }
+    match clipboard.get_text() {
+        Ok(text) => build_text_clipboard_snapshot(text),
+        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => {
+            Ok(build_empty_clipboard_snapshot())
+        }
+        Err(_) => Err(IpcError::ClipboardReadFailed),
     }
 }
 

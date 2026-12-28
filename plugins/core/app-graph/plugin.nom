@@ -4,10 +4,10 @@ plugin 7gRaPhV100 2026-12-27T00:00:00Z {
     plugin_spec 0.4.0
     id app-graph
     name "Link graph"
-    version 0.1.0
+    version 0.2.0
     description "Optional core multi-window interactive link graph with global and local N-hop views, directive/tag/folder color and filter groups, and visual distinction for stubs and orphans."
     origin core
-    permissions config:read config:write file:read
+    permissions clipboard:write config:read config:write file:read
 
     ui ui-main 2026-12-27T00:00:00Z {
         entry "ui/app-graph.js"

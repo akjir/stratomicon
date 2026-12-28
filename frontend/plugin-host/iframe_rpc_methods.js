@@ -6,7 +6,11 @@
  * sandboxed external UI plugin `<iframe>` instances.
  */
 
-import { normalizeTransferTypes } from "../shared/data_transfer.js";
+import {
+    MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN,
+    normalizeClipboardActionSpec,
+    normalizeTransferTypes,
+} from "../shared/data_transfer.js";
 import { TransportError } from "../transport/errors.js";
 import { isReservedShellEventTopic } from "./sandbox.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
@@ -89,6 +93,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         nomCallbacks = null,
         onCustomShellEvent = null,
         plugin,
+        requestClipboardAction = null,
         scopedConfig,
         scopedFiles = null,
         scopedLog,
@@ -317,7 +322,8 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         onCustomShellEvent,
         dispatchCommandRun,
         isInteractiveAuthorized,
-        requireExternalLaunchActivation
+        requireExternalLaunchActivation,
+        requestClipboardAction
     );
     attachWindowShellRpcMethods(table, windowShellCallbacks, isInteractiveAuthorized, isModalOpen);
     attachSurfaceRpcMethods(
@@ -389,6 +395,7 @@ function attachFilesRpcMethods(table, scopedFiles) {
     if (scopedFiles === null) {
         return;
     }
+    table.set("files.copyFolder", (params) => scopedFiles.copyFolder(params.sourceRelativePath, params.targetRelativePath));
     table.set("files.copyVaultFile", (params) => scopedFiles.copyVaultFile(params.sourceRelativePath, params.targetRelativePath));
     table.set("files.createBinaryVaultFile", (params) => scopedFiles.createBinaryVaultFile(params.relativePath, params.bytesBase64 ?? ""));
     table.set("files.createRawTextFile", (params) => scopedFiles.createRawTextFile(params.relativePath, params.content ?? ""));
@@ -411,7 +418,8 @@ function attachShellRpcMethods(
     onCustomShellEvent,
     dispatchCommandRun,
     isInteractiveAuthorized,
-    requireExternalLaunchActivation
+    requireExternalLaunchActivation,
+    requestClipboardAction
 ) {
     if (shellApi === null) {
         return;
@@ -419,7 +427,23 @@ function attachShellRpcMethods(
     const pluginPermissions = resolvePluginEventPermissions(plugin);
     /** @type {Map<string, () => void>} */
     const registeredCommands = new Map();
+    /** @type {Map<string, () => void>} */
+    const registeredClipboardActions = new Map();
     const shellRecord = /** @type {Record<string, any>} */ (shellApi);
+    const hasClipboardPermission = (permission) => {
+        if (!pluginPermissions.permissions.has(permission)) {
+            return false;
+        }
+        return isCore || pluginPermissions.approvedHost.has(permission);
+    };
+    const requireClipboardPermission = (permission, methodLabel) => {
+        if (!hasClipboardPermission(permission)) {
+            throw bridgeError(
+                "permission_denied",
+                `Plugin ${pluginId} lacks declared and approved host permission ${permission} for ${methodLabel}.`
+            );
+        }
+    };
     const runInteractiveModal = async (invokeModal) => {
         if (modalState.activeCount >= MAX_CONCURRENT_PLUGIN_MODALS) {
             throw bridgeError("too_many_requests", "Plugin already has an active interactive modal dialog.");
@@ -443,7 +467,158 @@ function attachShellRpcMethods(
 
     table.set("shell.closeSettings", () => (shellApi.closeSettings(), true));
     table.set("shell.closeWindow", (params) => shellApi.closeWindow(String(params.windowId ?? "")));
-    table.set("shell.copyText", (params) => shellApi.copyText(String(params.text ?? "")));
+    table.set("shell.copyText", (params) => {
+        requireClipboardPermission("clipboard:write", "shell.copyText");
+        return shellApi.copyText(String(params.text ?? ""));
+    });
+    table.set("shell.clipboard.clear", () => {
+        requireClipboardPermission("clipboard:write", "shell.clipboard.clear");
+        return typeof shellRecord.clipboard?.clear === "function"
+            ? shellRecord.clipboard.clear()
+            : false;
+    });
+    table.set("shell.clipboard.consumeCut", (params) => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.consumeCut");
+        return typeof shellRecord.clipboard?.consumeCut === "function"
+            ? shellRecord.clipboard.consumeCut(
+                  typeof params.expectedItemId === "string" ? params.expectedItemId : null
+              )
+            : false;
+    });
+    table.set("shell.clipboard.executeAction", (params) => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.executeAction");
+        return typeof shellRecord.clipboard?.executeAction === "function"
+            ? shellRecord.clipboard.executeAction(
+                  String(params.actionId ?? ""),
+                  isPlainObject(params.surfaceContext) ? params.surfaceContext : {}
+              )
+            : { accepted: false, consumeCut: false, effect: "none", message: null };
+    });
+    table.set("shell.clipboard.getInfo", () => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.getInfo");
+        return typeof shellRecord.clipboard?.getInfo === "function"
+            ? shellRecord.clipboard.getInfo()
+            : null;
+    });
+    table.set("shell.clipboard.paste", (params) => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.paste");
+        return typeof shellRecord.clipboard?.paste === "function"
+            ? shellRecord.clipboard.paste(
+                  isPlainObject(params.surfaceContext) ? params.surfaceContext : {}
+              )
+            : { accepted: false, consumeCut: false, effect: "none", message: null };
+    });
+    table.set("shell.clipboard.read", () => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.read");
+        return typeof shellRecord.clipboard?.read === "function"
+            ? shellRecord.clipboard.read()
+            : null;
+    });
+    table.set("shell.clipboard.registerAction", (params) => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.registerAction");
+        if (
+            typeof shellRecord.clipboard?.registerAction !== "function" ||
+            typeof requestClipboardAction !== "function"
+        ) {
+            throw bridgeError(
+                "transport_unavailable",
+                "Clipboard action registration is unavailable in this environment."
+            );
+        }
+        const normalized = normalizeClipboardActionSpec(params, pluginId);
+        if (!normalized.ok || normalized.value === null) {
+            throw bridgeError(
+                "invalid_params",
+                normalized.reason || "Invalid clipboard action specification."
+            );
+        }
+        const actionId = normalized.value.actionId;
+        const existingRelease = registeredClipboardActions.get(actionId) ?? null;
+        if (
+            existingRelease === null &&
+            !isCore &&
+            registeredClipboardActions.size >= MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN
+        ) {
+            throw bridgeError(
+                "too_many_requests",
+                `Plugin ${pluginId} exceeded maximum registered clipboard actions (${MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN}).`
+            );
+        }
+        existingRelease?.();
+        const disposeHostAction = shellRecord.clipboard.registerAction({
+            ...normalized.value,
+            run: (payload, surfaceContext) =>
+                requestClipboardAction(actionId, payload, surfaceContext),
+        });
+        let released = false;
+        const releaseAction = () => {
+            if (released) {
+                return;
+            }
+            released = true;
+            if (registeredClipboardActions.get(actionId) === releaseAction) {
+                registeredClipboardActions.delete(actionId);
+            }
+            activeModalReleasers.delete(releaseAction);
+            if (typeof disposeHostAction === "function") {
+                try {
+                    disposeHostAction();
+                } catch {
+                    // Isolate host clipboard action cleanup errors on teardown.
+                }
+            }
+        };
+        registeredClipboardActions.set(actionId, releaseAction);
+        activeModalReleasers.add(releaseAction);
+        return { actionId };
+    });
+    table.set("shell.clipboard.resolvePasteMenu", async (params) => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.resolvePasteMenu");
+        if (typeof shellRecord.clipboard?.resolvePasteMenu !== "function") {
+            return [];
+        }
+        const items = await shellRecord.clipboard.resolvePasteMenu(
+            isPlainObject(params.surfaceContext) ? params.surfaceContext : {}
+        );
+        return Array.isArray(items)
+            ? items.map((item) => ({
+                  actionId: item.actionId,
+                  icon: item.icon ?? null,
+                  label: item.label,
+                  priority: item.priority,
+              }))
+            : [];
+    });
+    table.set("shell.clipboard.syncFromOs", () => {
+        requireClipboardPermission("clipboard:read", "shell.clipboard.syncFromOs");
+        return typeof shellRecord.clipboard?.syncFromOs === "function"
+            ? shellRecord.clipboard.syncFromOs()
+            : null;
+    });
+    table.set("shell.clipboard.unregisterAction", (params) => {
+        const rawId = typeof params.actionId === "string" ? params.actionId.trim() : "";
+        const scopedId =
+            rawId.length === 0
+                ? ""
+                : rawId.startsWith(`${pluginId}:`)
+                  ? rawId
+                  : `${pluginId}:${rawId}`;
+        const release = registeredClipboardActions.get(scopedId);
+        if (release === undefined) {
+            return false;
+        }
+        release();
+        return true;
+    });
+    table.set("shell.clipboard.write", (params) => {
+        requireClipboardPermission("clipboard:write", "shell.clipboard.write");
+        if (!isPlainObject(params.spec)) {
+            throw bridgeError("invalid_params", "shell.clipboard.write requires a spec object.");
+        }
+        return typeof shellRecord.clipboard?.write === "function"
+            ? shellRecord.clipboard.write(params.spec)
+            : null;
+    });
     table.set("shell.focusWindow", (params) => shellApi.focusWindow(String(params.windowId ?? "")));
     table.set("shell.emit", (params) => {
         const eventName = params.eventName;
@@ -797,6 +972,21 @@ function attachWindowShellRpcMethods(
     });
     table.set("windowShell.getMetrics", () => windowShellCallbacks.getMetrics?.() ?? null);
     setAction("windowShell.setBeforeCloseGuardActive", (params) => windowShellCallbacks.setBeforeCloseGuardActive?.(Boolean(params.active)));
+    setAction("windowShell.setClipboardTargetConfig", (params) => {
+        const accepts = normalizeTransferTypes(params.accepts);
+        windowShellCallbacks.setClipboardTargetConfig?.({
+            accepts,
+            active: Boolean(params.active),
+            hasCopy: Boolean(params.hasCopy),
+            hasCut: Boolean(params.hasCut),
+            hasPaste: Boolean(params.hasPaste),
+            hasProbe: Boolean(params.hasProbe),
+            priority:
+                typeof params.priority === "number" && Number.isFinite(params.priority)
+                    ? Math.round(params.priority)
+                    : 100,
+        });
+    });
     setAction("windowShell.setDirty", (params) => windowShellCallbacks.setDirty?.(Boolean(params.dirty)));
     setAction("windowShell.setDropTargetConfig", (params) => {
         const accepts = normalizeTransferTypes(params.accepts);

@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use stratomicon_library::extract_relative_file_name;
+use stratomicon_library::{extract_relative_file_name, is_valid_relative_path_segment};
 
 use crate::error::CoreError;
 use crate::fs_util::{
@@ -23,7 +23,10 @@ use super::ops::{
     canonical_relative_path_with_root, ensure_contained_target_parent,
     is_strictly_contained_non_hidden_path, resolve_deepest_existing_contained_parent_readonly,
 };
-use super::types::ResolvedFolderRename;
+use super::types::{
+    DiscoveredFolderCopyFile, ResolvedFolderCopyPlan, ResolvedFolderRename, MAX_COPY_FOLDER_BYTES,
+    MAX_COPY_FOLDER_FILES,
+};
 
 /// Canonicalizes any existing ancestor directory segments of `target_folder` to match their true
 /// on-disk casing while keeping non-existent intermediate segments and the leaf segment unchanged.
@@ -96,6 +99,242 @@ pub(crate) fn delete_contained_vault_folder(
         return Ok(());
     }
     remove_directory_tree_no_follow(&source_absolute)
+}
+
+/// Collects every non-hidden contained subdirectory and regular file inside `source_folder` for
+/// recursive copying into `target_folder`, rejecting symlinks/reparse points and enforcing file,
+/// folder, and cumulative byte bounds.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when symlinks/reparse points appear inside the source subtree, paths are
+/// invalid, or folder/file/byte limits are exceeded.
+pub(crate) fn collect_contained_folder_copy_plan(
+    canonical_root: &Path,
+    vault_root: &Path,
+    source_folder: &RelativeFolderPath,
+    target_folder: &RelativeFolderPath,
+    max_folders: usize,
+) -> Result<ResolvedFolderCopyPlan, CoreError> {
+    let (_source_absolute, canonical_source) =
+        resolve_contained_vault_folder(canonical_root, vault_root, source_folder)?;
+    let mut subdirectories: Vec<String> = Vec::new();
+    let mut files: Vec<DiscoveredFolderCopyFile> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut visited_folders: usize = 0;
+    let mut stack: Vec<(PathBuf, String)> = vec![(canonical_source, String::new())];
+
+    while let Some((current_dir, rel_suffix)) = stack.pop() {
+        let mut dir_entries = Vec::new();
+        for entry_result in fs::read_dir(&current_dir)? {
+            dir_entries.push(entry_result?);
+        }
+        dir_entries.sort_by_key(fs::DirEntry::file_name);
+
+        let mut child_dirs = Vec::new();
+        for entry in dir_entries {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if !is_valid_relative_path_segment(name_str) {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            let entry_path = entry.path();
+            let metadata = fs::symlink_metadata(&entry_path)?;
+            if is_symlink_or_reparse_point(&metadata) {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            let child_suffix = if rel_suffix.is_empty() {
+                name_str.to_owned()
+            } else {
+                format!("{rel_suffix}/{name_str}")
+            };
+            let target_rel = format!("{}/{child_suffix}", target_folder.as_str());
+
+            if metadata.is_dir() {
+                visited_folders = visited_folders.saturating_add(1);
+                if visited_folders > max_folders {
+                    return Err(CoreError::VaultFileLimitExceeded {
+                        max_files: max_folders,
+                    });
+                }
+                let canonical_dir = fs::canonicalize(&entry_path)?;
+                if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_dir)
+                    || !canonical_dir.is_dir()
+                {
+                    return Err(CoreError::InvalidRelativeFolderPath);
+                }
+                let validated_sub = RelativeFolderPath::parse(&target_rel)?;
+                subdirectories.push(validated_sub.as_str().to_owned());
+                child_dirs.push((canonical_dir, child_suffix));
+            } else if metadata.is_file() {
+                if files.len() >= MAX_COPY_FOLDER_FILES {
+                    return Err(CoreError::VaultFileLimitExceeded {
+                        max_files: MAX_COPY_FOLDER_FILES,
+                    });
+                }
+                total_bytes = total_bytes.saturating_add(metadata.len());
+                if total_bytes > MAX_COPY_FOLDER_BYTES {
+                    return Err(CoreError::BinaryFileTooLarge {
+                        length: usize::try_from(total_bytes).unwrap_or(usize::MAX),
+                        max_length: usize::try_from(MAX_COPY_FOLDER_BYTES).unwrap_or(usize::MAX),
+                    });
+                }
+                let canonical_file = fs::canonicalize(&entry_path)?;
+                if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_file)
+                    || !canonical_file.is_file()
+                {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                files.push(DiscoveredFolderCopyFile {
+                    source_absolute: canonical_file,
+                    target_relative: target_rel,
+                });
+            } else {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+        }
+        for child in child_dirs.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    Ok(ResolvedFolderCopyPlan {
+        subdirectories,
+        files,
+    })
+}
+
+/// Validates folder copy preconditions without creating missing target parent directories on disk.
+///
+/// # Errors
+///
+/// Returns [`CoreError::FolderMoveIntoSelf`], [`CoreError::FolderNotFound`],
+/// [`CoreError::FolderAlreadyExists`], [`CoreError::TargetPathIsFile`],
+/// [`CoreError::InvalidRelativeFolderPath`], or [`CoreError::Io`].
+pub(crate) fn verify_folder_copy_preconditions_without_mkdir(
+    canonical_root: &Path,
+    vault_root: &Path,
+    source_folder: &RelativeFolderPath,
+    target_folder: &RelativeFolderPath,
+) -> Result<(), CoreError> {
+    if source_folder == target_folder {
+        return Err(CoreError::FolderAlreadyExists);
+    }
+    if is_folder_descendant_with_case(
+        target_folder.as_str(),
+        source_folder.as_str(),
+        cfg!(windows),
+    ) {
+        return Err(CoreError::FolderMoveIntoSelf);
+    }
+    let (_source_absolute, canonical_source) =
+        resolve_contained_vault_folder(canonical_root, vault_root, source_folder)?;
+    ensure_target_parent_not_within_source(
+        canonical_root,
+        vault_root,
+        &canonical_source,
+        target_folder.as_str(),
+    )?;
+    let target_absolute = vault_root.join(target_folder.as_str());
+    let Some(target_parent) = target_absolute.parent() else {
+        return Err(CoreError::InvalidRelativeFolderPath);
+    };
+    if fs::symlink_metadata(target_parent).is_err() {
+        return Ok(());
+    }
+    let target_name = extract_relative_file_name(target_folder.as_str());
+    ensure_no_copy_target_conflict(target_parent, &target_absolute, target_name)
+}
+
+/// Validates source containment, creates missing target parents safely, and rejects target collisions
+/// before copying a folder into `target_folder`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::FolderMoveIntoSelf`], [`CoreError::FolderNotFound`],
+/// [`CoreError::FolderAlreadyExists`], [`CoreError::TargetPathIsFile`],
+/// [`CoreError::InvalidRelativeFolderPath`], or [`CoreError::Io`].
+pub(crate) fn prepare_contained_folder_copy(
+    canonical_root: &Path,
+    vault_root: &Path,
+    source_folder: &RelativeFolderPath,
+    target_folder: &RelativeFolderPath,
+) -> Result<(), CoreError> {
+    if source_folder == target_folder {
+        return Err(CoreError::FolderAlreadyExists);
+    }
+    if is_folder_descendant_with_case(
+        target_folder.as_str(),
+        source_folder.as_str(),
+        cfg!(windows),
+    ) {
+        return Err(CoreError::FolderMoveIntoSelf);
+    }
+    let (_source_absolute, canonical_source) =
+        resolve_contained_vault_folder(canonical_root, vault_root, source_folder)?;
+    ensure_target_parent_not_within_source(
+        canonical_root,
+        vault_root,
+        &canonical_source,
+        target_folder.as_str(),
+    )?;
+    ensure_contained_target_parent(canonical_root, vault_root, target_folder.as_str()).map_err(
+        |error| match error {
+            CoreError::InvalidRelativeVaultPath => CoreError::InvalidRelativeFolderPath,
+            other => other,
+        },
+    )?;
+    let target_absolute = vault_root.join(target_folder.as_str());
+    let Some(target_parent) = target_absolute.parent() else {
+        return Err(CoreError::InvalidRelativeFolderPath);
+    };
+    let target_name = extract_relative_file_name(target_folder.as_str());
+    ensure_no_copy_target_conflict(target_parent, &target_absolute, target_name)
+}
+
+/// Rejects any exact or case-insensitive sibling collision at `target_absolute` for folder copy.
+fn ensure_no_copy_target_conflict(
+    parent_directory: &Path,
+    target_absolute: &Path,
+    target_name: &str,
+) -> Result<(), CoreError> {
+    match fs::symlink_metadata(target_absolute) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse_point(&metadata) {
+                return Err(CoreError::InvalidRelativeFolderPath);
+            }
+            return Err(classify_file_type_conflict(metadata.file_type()));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(CoreError::Io(error)),
+    }
+    for entry_result in fs::read_dir(parent_directory)? {
+        let entry = entry_result?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !segments_eq_case_insensitive(name_str, target_name) {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if is_symlink_file_type(file_type) {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+        #[cfg(windows)]
+        if fs::symlink_metadata(entry.path())
+            .is_ok_and(|metadata| is_symlink_or_reparse_point(&metadata))
+        {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+        return Err(classify_file_type_conflict(file_type));
+    }
+    Ok(())
 }
 
 /// Validates source containment, creates missing target parents safely, and rejects target collisions

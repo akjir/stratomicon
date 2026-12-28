@@ -42,9 +42,9 @@ use crate::nom::{
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::{
-    extract_file_name, extract_folder_path, is_strictly_contained_non_hidden_path, DeletedFolder,
-    FileStore, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile,
-    VaultFileEntry, MAX_VAULT_BINARY_BYTES,
+    extract_file_name, extract_folder_path, is_strictly_contained_non_hidden_path, CopiedFolder,
+    DeletedFolder, FileStore, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
+    VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
 use crate::storage::vault::OpenVault;
 
@@ -833,6 +833,20 @@ impl DocumentService {
         expected_revision: Option<&Revision>,
     ) -> Result<IndexStats, CoreError> {
         coordinator.delete_vault_file(relative_path, expected_revision)
+    }
+
+    /// Recursively copies a vault folder to `target_relative_path` through [`MutationCoordinator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on invalid/excluded path, self-copy, collision, symlinks, bounds, or I/O failure.
+    pub(crate) fn copy_folder(
+        coordinator: &mut MutationCoordinator<'_>,
+        source_relative_path: &str,
+        target_relative_path: &str,
+        indent_width: usize,
+    ) -> Result<CopiedFolder, CoreError> {
+        coordinator.copy_folder(source_relative_path, target_relative_path, indent_width)
     }
 
     /// Creates a new vault folder through [`MutationCoordinator`].

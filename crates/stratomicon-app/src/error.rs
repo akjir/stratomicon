@@ -14,6 +14,8 @@ use stratomicon_protocol::{CoreBridgeError, ErrorEnvelopeDto};
 /// Typed boundary error returned by Tauri IPC commands with sanitized JSON serialization.
 #[derive(Debug)]
 pub enum IpcError {
+    /// Reading content from the native operating system clipboard failed.
+    ClipboardReadFailed,
     /// Clipboard text payload exceeded the maximum allowed UTF-8 byte length.
     ClipboardTextTooLarge,
     /// Writing text to the native operating system clipboard failed.
@@ -61,6 +63,7 @@ impl IpcError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::ClipboardReadFailed => "clipboard_read_failed",
             Self::ClipboardTextTooLarge => "clipboard_text_too_large",
             Self::ClipboardWriteFailed => "clipboard_write_failed",
             Self::Core(error) => error.code(),
@@ -88,6 +91,7 @@ impl IpcError {
     #[must_use]
     pub const fn public_message(&self) -> &'static str {
         match self {
+            Self::ClipboardReadFailed => "Could not read the system clipboard.",
             Self::ClipboardTextTooLarge => "Clipboard text exceeds the maximum allowed size.",
             Self::ClipboardWriteFailed => "Could not write text to the system clipboard.",
             Self::Core(error) => error.public_message(),
@@ -133,7 +137,8 @@ impl IpcError {
     #[must_use]
     pub fn sanitized_message(&self) -> String {
         match self {
-            Self::ClipboardTextTooLarge
+            Self::ClipboardReadFailed
+            | Self::ClipboardTextTooLarge
             | Self::ClipboardWriteFailed
             | Self::ExternalOpenFailed
             | Self::ExternalOpenUnsupported
@@ -166,7 +171,8 @@ impl Display for IpcError {
 impl Error for IpcError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::ClipboardTextTooLarge
+            Self::ClipboardReadFailed
+            | Self::ClipboardTextTooLarge
             | Self::ClipboardWriteFailed
             | Self::ExternalOpenFailed
             | Self::ExternalOpenUnsupported
@@ -236,6 +242,7 @@ mod tests {
             .collect();
 
         let variants = [
+            IpcError::ClipboardReadFailed,
             IpcError::ClipboardTextTooLarge,
             IpcError::ClipboardWriteFailed,
             IpcError::ExternalOpenFailed,

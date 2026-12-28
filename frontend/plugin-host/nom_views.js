@@ -202,7 +202,8 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             match,
             hostOptions.transport,
             mountAbortController.signal,
-            hostOptions.onShellEvent
+            hostOptions.onShellEvent,
+            hostOptions.clipboard ?? null
         );
         applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
     } catch (error) {
@@ -321,11 +322,19 @@ function applyNomContextToElement(element, baseContext, nomContext) {
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} transport Host transport adapter.
  * @param {AbortSignal} signal Per-mount abort signal aborted before element teardown.
  * @param {MountNomPluginElementOptions["onShellEvent"]} [onShellEvent] Optional Shell event bus subscriber.
+ * @param {Readonly<Partial<ShellClipboardApi>> | null} [clipboard] Optional plugin-scoped clipboard API.
  * @returns {Omit<NomPluginContext, "nom">}
  */
-function buildBasePluginContext(match, transport, signal, onShellEvent = undefined) {
+function buildBasePluginContext(
+    match,
+    transport,
+    signal,
+    onShellEvent = undefined,
+    clipboard = null
+) {
     const scopedTransport = createScopedPluginTransport(transport, match.plugin);
     return {
+        clipboard,
         config: createScopedPluginConfigApi(scopedTransport, match.plugin),
         handler: freezeHandlerSpec(match.handler),
         log: createPluginLogApi(scopedTransport, match.plugin.id),

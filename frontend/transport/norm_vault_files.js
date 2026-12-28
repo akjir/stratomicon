@@ -18,6 +18,35 @@ import {
 } from "./norm_nom.js";
 
 /**
+ * Validates a copied folder payload returned by `copyFolder` or `pluginCopyFolder`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {CopiedFolder}
+ */
+export function normalizeCopiedFolder(payload, transportKind) {
+    const message = "Backend returned an invalid copied folder payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidCoreFields =
+        typeof record.oldRelativePath === "string" &&
+        typeof record.newRelativePath === "string" &&
+        Number.isFinite(record.copiedFileCount) &&
+        /** @type {number} */ (record.copiedFileCount) >= 0 &&
+        Number.isFinite(record.copiedEntityCount) &&
+        /** @type {number} */ (record.copiedEntityCount) >= 0;
+    if (!hasValidCoreFields) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        copiedEntityCount: /** @type {number} */ (record.copiedEntityCount),
+        copiedFileCount: /** @type {number} */ (record.copiedFileCount),
+        folders: normalizeFolderList(record.folders, transportKind),
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
+        newRelativePath: /** @type {string} */ (record.newRelativePath),
+        oldRelativePath: /** @type {string} */ (record.oldRelativePath),
+    };
+}
+
+/**
  * Validates a deleted folder payload returned by `deleteFolder` or `pluginDeleteFolder`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.

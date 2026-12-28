@@ -149,6 +149,8 @@ const OPTIONAL_CORE_SYNC_MANAGE_METHODS = Object.freeze([
 ]);
 
 export const RESERVED_SHELL_EVENT_TOPICS = new Set([
+    "clipboard:changed",
+    "clipboard:consumed",
     "config:changed",
     "file-handlers:changed",
     "index:rebuilt",
@@ -208,6 +210,8 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
         );
     /** @type {PluginFilesApi} */
     const filesApi = {
+        copyFolder: (sourceRelativePath, targetRelativePath) =>
+            scopedTransport.pluginCopyFolder(pluginId, sourceRelativePath, targetRelativePath),
         copyVaultFile: (sourceRelativePath, targetRelativePath) =>
             scopedTransport.pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath),
         createBinaryVaultFile: (relativePath, bytesBase64) =>
@@ -280,6 +284,8 @@ export function isReservedShellEventTopic(eventName) {
     return (
         trimmed.length === 0 ||
         trimmed.startsWith("core:") ||
+        trimmed.startsWith("clipboard:") ||
+        trimmed.startsWith("shell:clipboard-") ||
         RESERVED_SHELL_EVENT_TOPICS.has(trimmed)
     );
 }
@@ -487,6 +493,15 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 [pluginId, expectedVaultEpoch],
                 "plugin_clear_workspace_state",
                 { expectedVaultEpoch, pluginId }
+            );
+        },
+        async pluginCopyFolder(_ignoredPluginId, sourceRelativePath, targetRelativePath) {
+            requirePermission("file:write");
+            return invokeOptionalRaw(
+                "pluginCopyFolder",
+                [pluginId, sourceRelativePath, targetRelativePath],
+                "plugin_copy_folder",
+                { pluginId, sourceRelativePath, targetRelativePath }
             );
         },
         async pluginCopyVaultFile(_ignoredPluginId, sourceRelativePath, targetRelativePath) {

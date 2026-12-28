@@ -17,7 +17,12 @@ import {
     normalizeTransportError,
     sanitizeFilePickerOptions,
 } from "./errors.js";
-import { normalizePlatformCapabilities, normalizeWindowState } from "./norm_platform.js";
+import {
+    normalizeOsClipboardFingerprint,
+    normalizeOsClipboardSnapshot,
+    normalizePlatformCapabilities,
+    normalizeWindowState,
+} from "./norm_platform.js";
 import { normalizeVaultFileEntry } from "./norm_vault_files.js";
 import {
     assertValidClipboardText,
@@ -123,6 +128,14 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizeVaultFileEntry(payload, "tauri");
         },
+        async readClipboardFingerprint() {
+            const payload = await invoke("read_clipboard_fingerprint");
+            return normalizeOsClipboardFingerprint(payload, "tauri");
+        },
+        async readClipboardSnapshot() {
+            const payload = await invoke("read_clipboard_snapshot");
+            return normalizeOsClipboardSnapshot(payload, "tauri");
+        },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return resolvePluginAssetUrl(
                 `${protocolOrigin}/plugins`,
@@ -208,6 +221,7 @@ function createTauriCoreExecutors(invoke) {
         clearWorkspaceState: () => invoke("clear_workspace_state"),
         closeVault: () => invoke("close_vault"),
         configureWebdavSync: (args) => invoke("configure_webdav_sync", args),
+        copyFolder: (args) => invoke("copy_folder", args),
         copyVaultFile: (args) => invoke("copy_vault_file", args),
         createBinaryVaultFile: (args) => invoke("create_binary_vault_file", args),
         createEntity: (args) => invoke("create_entity", args),
@@ -260,6 +274,7 @@ function createTauriCoreExecutors(invoke) {
         openVaultFile: (args) => invoke("open_vault_file", args),
         pluginClearLogs: (args) => invoke("plugin_clear_logs", args),
         pluginClearWorkspaceState: (args) => invoke("plugin_clear_workspace_state", args),
+        pluginCopyFolder: (args) => invoke("plugin_copy_folder", args),
         pluginCopyVaultFile: (args) => invoke("plugin_copy_vault_file", args),
         pluginCreateBinaryVaultFile: (args) => invoke("plugin_create_binary_vault_file", args),
         pluginCreateRawTextFile: (args) => invoke("plugin_create_raw_text_file", args),

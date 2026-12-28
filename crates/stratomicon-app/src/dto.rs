@@ -69,6 +69,40 @@ pub struct FilePickerOptionsDto {
     pub title: Option<String>,
 }
 
+/// Metadata-only native OS clipboard freshness fingerprint without raw clipboard content.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OsClipboardFingerprintDto {
+    /// UTF-8 byte length of text or cumulative path bytes on the native OS clipboard.
+    pub byte_length: usize,
+    /// Domain-separated SHA-256 hex digest identifying the current native OS clipboard state.
+    pub fingerprint: String,
+    /// Number of clipboard items (`0` for empty, `1` for text, or validated path count for files).
+    pub item_count: usize,
+    /// Native OS clipboard content category (`"empty"`, `"files"`, or `"text"`).
+    pub kind: &'static str,
+}
+
+/// Bounded native OS clipboard snapshot returned on explicit user-initiated paste/read.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OsClipboardSnapshotDto {
+    /// UTF-8 byte length of text or cumulative path bytes on the native OS clipboard.
+    pub byte_length: usize,
+    /// Domain-separated SHA-256 hex digest identifying this native OS clipboard snapshot.
+    pub fingerprint: String,
+    /// Number of clipboard items (`0` for empty, `1` for text, or validated path count for files).
+    pub item_count: usize,
+    /// Native OS clipboard content category (`"empty"`, `"files"`, or `"text"`).
+    pub kind: &'static str,
+    /// Sanitized local filesystem paths when `kind == "files"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// Validated UTF-8 plain text when `kind == "text"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// Serializable summary of native OS dialog and opener capabilities on the active target.
 ///
 /// Stores capability flags in a compact bitmask (`P-MASK-SAFE`) and serializes flat camelCase JSON

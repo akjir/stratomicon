@@ -61,6 +61,7 @@ import {
     normalizeWebdavSyncConfig,
 } from "./norm_sync.js";
 import {
+    normalizeCopiedFolder,
     normalizeDeletedFolder,
     normalizeFileHandlerList,
     normalizeFolderList,
@@ -106,6 +107,13 @@ const SHARED_RPC_SPECS = Object.freeze({
     configureWebdavSync: {
         buildArgs: (request) => ({ request }),
         normalize: normalizeWebdavSyncConfig,
+    },
+    copyFolder: {
+        buildArgs: (sourceRelativePath, targetRelativePath) => ({
+            sourceRelativePath,
+            targetRelativePath,
+        }),
+        normalize: normalizeCopiedFolder,
     },
     copyVaultFile: {
         buildArgs: (sourceRelativePath, targetRelativePath) => ({
@@ -290,6 +298,14 @@ const SHARED_RPC_SPECS = Object.freeze({
     pluginClearWorkspaceState: {
         buildArgs: (pluginId, expectedVaultEpoch = null) => ({ expectedVaultEpoch, pluginId }),
         normalize: normalizeWorkspaceStateMutation,
+    },
+    pluginCopyFolder: {
+        buildArgs: (pluginId, sourceRelativePath, targetRelativePath) => ({
+            pluginId,
+            sourceRelativePath,
+            targetRelativePath,
+        }),
+        normalize: normalizeCopiedFolder,
     },
     pluginCopyVaultFile: {
         buildArgs: (pluginId, sourceRelativePath, targetRelativePath) => ({

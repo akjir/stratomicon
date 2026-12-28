@@ -201,6 +201,26 @@ pub(crate) async fn move_entity(
     .await
 }
 
+/// Handles the `copy_folder` IPC command.
+#[tauri::command]
+pub(crate) async fn copy_folder(
+    source_relative_path: String,
+    target_relative_path: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled copy_folder IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .copy_folder(&source_relative_path, &target_relative_path)
+        },
+    )
+    .await
+}
+
 /// Handles the `move_folder` IPC command.
 #[tauri::command]
 pub(crate) async fn move_folder(
@@ -216,6 +236,29 @@ pub(crate) async fn move_folder(
             app_state
                 .core()
                 .move_folder(&old_relative_path, &new_relative_path)
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_copy_folder` IPC command enforcing plugin `file:write` permission.
+#[tauri::command]
+pub(crate) async fn plugin_copy_folder(
+    plugin_id: String,
+    source_relative_path: String,
+    target_relative_path: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled plugin_copy_folder IPC request.",
+        move |app_state| {
+            app_state.core().plugin_copy_folder(
+                &plugin_id,
+                &source_relative_path,
+                &target_relative_path,
+            )
         },
     )
     .await

@@ -352,7 +352,7 @@ impl PluginManifest {
             || !self.link_handlers.is_empty()
     }
 
-    /// Returns all desktop host-privileged permissions declared by this manifest in sorted order.
+    /// Returns all host-privileged permissions declared by this manifest in sorted order.
     #[must_use]
     pub fn host_privileged_permissions(&self) -> Vec<PluginPermission> {
         let mut permissions: Vec<PluginPermission> = self
@@ -432,6 +432,12 @@ impl PluginOrigin {
 /// Explicit capability permission declared in a plugin manifest.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum PluginPermission {
+    /// Read Stratomicon and synchronized OS clipboard items and register paste targets or actions.
+    #[serde(rename = "clipboard:read")]
+    ClipboardRead,
+    /// Write or clear Stratomicon and synchronized OS clipboard items.
+    #[serde(rename = "clipboard:write")]
+    ClipboardWrite,
     /// Read allowed module and plugin configuration options through `CoreApi`.
     #[serde(rename = "config:read")]
     ConfigRead,
@@ -478,6 +484,8 @@ impl PluginPermission {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ClipboardRead => "clipboard:read",
+            Self::ClipboardWrite => "clipboard:write",
             Self::ConfigRead => "config:read",
             Self::ConfigWrite => "config:write",
             Self::FileRead => "file:read",
@@ -498,6 +506,8 @@ impl PluginPermission {
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
+            "clipboard:read" => Some(Self::ClipboardRead),
+            "clipboard:write" => Some(Self::ClipboardWrite),
             "config:read" => Some(Self::ConfigRead),
             "config:write" => Some(Self::ConfigWrite),
             "file:read" => Some(Self::FileRead),
@@ -515,13 +525,18 @@ impl PluginPermission {
         }
     }
 
-    /// Returns true when this permission grants desktop OS host access outside the active vault
-    /// and requires explicit hash-pinned user approval in `PluginTrustPolicy`.
+    /// Returns true when this permission grants host-level OS or clipboard access outside the
+    /// isolated vault sandbox and requires explicit hash-pinned user approval for external plugins.
     #[must_use]
     pub const fn is_host_privileged(self) -> bool {
         matches!(
             self,
-            Self::OsLaunch | Self::SystemFsRead | Self::SystemFsTrash | Self::SystemFsWrite
+            Self::ClipboardRead
+                | Self::ClipboardWrite
+                | Self::OsLaunch
+                | Self::SystemFsRead
+                | Self::SystemFsTrash
+                | Self::SystemFsWrite
         )
     }
 }

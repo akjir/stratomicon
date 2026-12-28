@@ -126,6 +126,15 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
             scoped.pluginClearWorkspaceState(null, parameters.expectedVaultEpoch ?? null),
     ],
     [
+        "plugin_copy_folder",
+        (scoped, parameters) =>
+            scoped.pluginCopyFolder(
+                null,
+                parameters.sourceRelativePath,
+                parameters.targetRelativePath
+            ),
+    ],
+    [
         "plugin_copy_vault_file",
         (scoped, parameters) =>
             scoped.pluginCopyVaultFile(

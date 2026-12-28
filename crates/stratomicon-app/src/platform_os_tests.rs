@@ -744,3 +744,63 @@ fn desktop_clipboard_state_starts_empty_and_cleanup_is_idempotent() {
     state.cleanup();
     state.cleanup();
 }
+
+#[test]
+fn clipboard_snapshot_builders_enforce_bounds_sanitization_and_deterministic_fingerprints() {
+    let empty_a = build_empty_clipboard_snapshot();
+    let empty_b = build_empty_clipboard_snapshot();
+    assert_eq!(empty_a.kind, "empty");
+    assert_eq!(empty_a.item_count, 0);
+    assert_eq!(empty_a.byte_length, 0);
+    assert_eq!(empty_a.fingerprint, empty_b.fingerprint);
+    assert_eq!(empty_a.fingerprint.len(), 64);
+
+    let text_snap = build_text_clipboard_snapshot("Hello\nWorld".to_owned()).expect("valid text");
+    assert_eq!(text_snap.kind, "text");
+    assert_eq!(text_snap.item_count, 1);
+    assert_eq!(text_snap.byte_length, 11);
+    assert_eq!(text_snap.text.as_deref(), Some("Hello\nWorld"));
+    assert_ne!(text_snap.fingerprint, empty_a.fingerprint);
+    let fp = clipboard_snapshot_to_fingerprint(&text_snap);
+    assert_eq!(fp.kind, "text");
+    assert_eq!(fp.fingerprint, text_snap.fingerprint);
+    assert_eq!(fp.byte_length, 11);
+
+    // Empty string maps cleanly to empty snapshot.
+    let empty_from_text = build_text_clipboard_snapshot(String::new()).expect("empty text");
+    assert_eq!(empty_from_text.kind, "empty");
+
+    // NUL byte and >1 MiB text are rejected fail-closed.
+    assert!(matches!(
+        build_text_clipboard_snapshot("bad\0text".to_owned()),
+        Err(IpcError::InvalidClipboardText)
+    ));
+    assert!(matches!(
+        build_text_clipboard_snapshot("a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)),
+        Err(IpcError::ClipboardTextTooLarge)
+    ));
+
+    // File list snapshots sanitize invalid entries and cap at MAX_CLIPBOARD_PATHS.
+    #[cfg(windows)]
+    let (valid_a, valid_b, bad_nul) = (
+        PathBuf::from(r"C:\Users\alice\one.txt"),
+        PathBuf::from(r"C:\Users\alice\two.png"),
+        PathBuf::from("C:\\Users\\alice\\bad\0.txt"),
+    );
+    #[cfg(not(windows))]
+    let (valid_a, valid_b, bad_nul) = (
+        PathBuf::from("/home/alice/one.txt"),
+        PathBuf::from("/home/alice/two.png"),
+        PathBuf::from("/home/alice/bad\0.txt"),
+    );
+    let files_snap = build_files_clipboard_snapshot(&[valid_a.clone(), bad_nul, valid_b.clone()])
+        .expect("valid file list snapshot");
+    assert_eq!(files_snap.kind, "files");
+    assert_eq!(files_snap.item_count, 2);
+    assert_eq!(files_snap.paths.as_ref().map(Vec::len), Some(2));
+    assert_ne!(files_snap.fingerprint, text_snap.fingerprint);
+
+    let many_paths = vec![valid_a; MAX_CLIPBOARD_PATHS + 10];
+    let capped = build_files_clipboard_snapshot(&many_paths).expect("capped file list");
+    assert_eq!(capped.item_count, MAX_CLIPBOARD_PATHS);
+}

@@ -1219,6 +1219,84 @@ test("rapid host-permission checkbox toggles compute from live state without ove
     controller.dispose?.();
 });
 
+test("core plugins display declared host permissions read-only with zero revoke controls while external clipboard permissions toggle independently", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const emittedUpdates = [];
+
+    const coreDocs = {
+        active: true,
+        approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+        description: "Documents workspace",
+        enabled: true,
+        id: "app-docs",
+        name: "Documents",
+        origin: "core",
+        permissions: ["clipboard:read", "clipboard:write", "config:read", "file:read", "file:write"],
+        required: true,
+        riskLevel: "high",
+        status: "active",
+        uiSlots: [],
+        wasmMode: "none",
+    };
+    const extClip = {
+        active: true,
+        approvedHostPermissions: [],
+        description: "Clipboard helper",
+        enabled: true,
+        id: "ext-clip",
+        name: "Clipboard helper",
+        origin: "external",
+        permissions: ["clipboard:read", "clipboard:write"],
+        required: false,
+        riskLevel: "high",
+        status: "active",
+        uiSlots: [],
+        wasmMode: "none",
+    };
+
+    renderPluginsOverview(container, [coreDocs, extClip], {
+        allowExternalPlugins: true,
+        expandedPluginIds: new Set(["app-docs", "ext-clip"]),
+        globalWasmEnabled: false,
+        onSetHostPermissions(pluginId, permissions) {
+            emittedUpdates.push({ permissions, pluginId });
+        },
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+
+    const coreCard = container.querySelector('[data-plugin-id="app-docs"]');
+    assert.ok(coreCard, "core plugin card must render");
+    assert.equal(
+        coreCard.querySelectorAll('input[data-action="toggle-host-permission"]').length,
+        0,
+        "core plugin must never render interactive host-permission checkboxes"
+    );
+    assert.equal(
+        coreCard.querySelector('button[data-action="revoke-host-permissions"]'),
+        null,
+        "core plugin must never render a revoke host access button"
+    );
+    assert.ok(
+        coreCard.textContent.includes("Built-in (always granted)"),
+        "core plugin must clearly display built-in always-granted host permissions"
+    );
+    assert.ok(
+        coreCard.querySelector('[data-role="core-host-permissions"]'),
+        "core plugin must display read-only built-in host permissions list"
+    );
+
+    const extCard = container.querySelector('[data-plugin-id="ext-clip"]');
+    const extBoxes = extCard.querySelectorAll('input[data-action="toggle-host-permission"]');
+    assert.equal(extBoxes.length, 2, "external plugin must render independent clipboard checkboxes");
+    const writeBox = extBoxes.find((node) => node.getAttribute("data-permission") === "clipboard:write");
+    writeBox.checked = true;
+    writeBox.dispatchEvent({ stopPropagation() {}, type: "change" });
+    assert.deepEqual(emittedUpdates, [{ permissions: ["clipboard:write"], pluginId: "ext-clip" }]);
+});
+
 test("plugins view and file handling view preserve search input node, focus, and caret across background re-renders", () => {
     const doc = createMockDocument();
     const pluginsContainer = doc.createElement("div");

@@ -129,18 +129,23 @@ impl PluginRegistry {
         dispatch::has_active_file_handler_for_extension(&self.plugins, &self.policy, extension)
     }
 
-    /// Returns true when `plugin_id` is active, declares `permission`, and has explicit host approval
-    /// when `permission` is desktop host-privileged (`system_fs:*` or `os:launch`).
+    /// Returns true when `plugin_id` is active, declares `permission`, and holds host approval
+    /// when `permission` is host-privileged (verified Core plugins are always approved).
     #[must_use]
     pub fn has_approved_host_permission(
         &self,
         plugin_id: &str,
         permission: PluginPermission,
     ) -> bool {
-        self.has_permission(plugin_id, permission)
-            && self
-                .policy
-                .is_host_permission_approved(plugin_id, permission)
+        self.plugins.get(plugin_id).is_some_and(|entry| {
+            dispatch::is_entry_active(&self.plugins, &self.policy, entry)
+                && entry.manifest.has_permission(permission)
+                && (entry.origin == PluginOrigin::Core
+                    || !permission.is_host_privileged()
+                    || self
+                        .policy
+                        .is_host_permission_approved(plugin_id, permission))
+        })
     }
 
     /// Returns true when at least one registered plugin has `origin`.
@@ -814,15 +819,17 @@ impl PluginRegistry {
         }
     }
 
-    /// Sets the explicitly approved desktop host permissions for `plugin_id` and returns its descriptor.
+    /// Sets the explicitly approved host permissions for an external `plugin_id` and returns its descriptor.
     ///
-    /// Every requested permission must be host-privileged (`system_fs:*` or `os:launch`) and declared
-    /// in the plugin's manifest. Approving `system_fs:write` also confirms `system_fs:read` when declared.
+    /// Every requested permission must be host-privileged (`clipboard:*`, `system_fs:*`, or `os:launch`)
+    /// and declared in the plugin's manifest. Approving `system_fs:write` also confirms `system_fs:read`
+    /// when declared. Core plugins hold all declared permissions permanently and reject modification.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::PluginNotFound`] when missing or [`PluginError::PermissionDenied`]
-    /// when a requested permission is non-privileged or not declared by the plugin.
+    /// Returns [`PluginError::PluginNotFound`] when missing, [`PluginError::OriginMismatch`] when
+    /// targeting a [`PluginOrigin::Core`] plugin, or [`PluginError::PermissionDenied`] when a
+    /// requested permission is non-privileged or not declared by the plugin.
     pub fn set_host_permissions_approval(
         &mut self,
         plugin_id: &str,
@@ -831,6 +838,9 @@ impl PluginRegistry {
         let Some(existing) = self.plugins.get(plugin_id) else {
             return Err(PluginError::PluginNotFound);
         };
+        if existing.origin != PluginOrigin::External {
+            return Err(PluginError::OriginMismatch);
+        }
         let validated =
             dispatch::validate_host_permissions_approval(existing, approved_permissions)?;
         self.policy.set_host_permissions(plugin_id, &validated);

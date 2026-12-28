@@ -40,6 +40,16 @@ interface VaultFilePage {
     totalCount: number;
 }
 
+/** Outcome DTO returned after recursively copying a folder inside the open vault. */
+interface CopiedFolder {
+    copiedEntityCount: number;
+    copiedFileCount: number;
+    folders: string[];
+    indexStatus?: IndexHealthStatus;
+    newRelativePath: string;
+    oldRelativePath: string;
+}
+
 /** Outcome DTO returned after deleting a folder inside the open vault. */
 interface DeletedFolder {
     deletedEntityCount: number;

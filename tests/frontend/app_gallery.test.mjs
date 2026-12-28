@@ -104,7 +104,44 @@ function createFakeGalleryShellHarness(initialFiles) {
     let stateDirtyCount = 0;
     let vaultEpoch = 1;
 
+    let clipboardPayload = null;
     const shell = {
+        clipboard: {
+            consumeCut(expectedId) {
+                if (
+                    clipboardPayload &&
+                    clipboardPayload.effect === "cut" &&
+                    (!expectedId || clipboardPayload.id === expectedId)
+                ) {
+                    clipboardPayload = null;
+                    return true;
+                }
+                return false;
+            },
+            getInfo() {
+                if (!clipboardPayload) {
+                    return { hasContent: false, types: [] };
+                }
+                return {
+                    effect: clipboardPayload.effect,
+                    hasContent: true,
+                    id: clipboardPayload.id,
+                    types: clipboardPayload.types,
+                };
+            },
+            async read() {
+                return clipboardPayload;
+            },
+            async write(spec) {
+                clipboardPayload = {
+                    dataByType: spec.dataByType ?? {},
+                    effect: spec.effect ?? "copy",
+                    id: "clip-test-1",
+                    types: spec.types ?? [],
+                };
+                return this.getInfo();
+            },
+        },
         closeSettings() {},
         async copyText(text) {
             copiedTexts.push(text);
@@ -476,9 +513,10 @@ test("app-gallery registers single-window workspace, routes opens via shell.open
         await new Promise((resolve) => setTimeout(resolve, 200));
         assert.equal(windowContainer.querySelectorAll(".app-gallery-card").length, 2);
 
-        // Select first image and verify Details drawer actions (Open, Open in new window, Copy path, Copy .nom block, Duplicate).
+        // Select first image and verify Details drawer actions (Open, Open in new window, Copy path, Copy .nom block, Cut/Copy/Paste; no Duplicate).
         windowContainer.querySelector('[data-relative-path="assets/hero.png"]').click();
         const detailsDrawer = winShell.drawers.get("details").container;
+        assert.equal(detailsDrawer.querySelector('[data-action="duplicate-image"]'), null);
         detailsDrawer.querySelector('[data-action="open-image"]').click();
         detailsDrawer.querySelector('[data-action="open-image-new-window"]').click();
         assert.deepEqual(harness.openedVaultFiles[0], {
@@ -497,7 +535,9 @@ test("app-gallery registers single-window workspace, routes opens via shell.open
         assert.ok(harness.copiedTexts[1].startsWith("app-images::image "));
         assert.ok(harness.copiedTexts[1].includes('src "assets/hero.png"'));
 
-        detailsDrawer.querySelector('[data-action="duplicate-image"]').click();
+        detailsDrawer.querySelector('[data-action="copy-image"]').click();
+        await flushMicrotasks();
+        detailsDrawer.querySelector('[data-action="paste-image"]').click();
         await flushMicrotasks();
         assert.ok(harness.vaultFiles.some((entry) => entry.relativePath === "assets/hero-2.png"));
 

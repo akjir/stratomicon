@@ -313,7 +313,7 @@ fn app_state_dispatches_vault_files_runs_pdf_wasm_and_persists_raw_text() {
         .expect("list_plugins must succeed");
     assert!(plugins
         .iter()
-        .any(|plugin| plugin.id == "app-pdf" && plugin.risk_label == "High (WASM)"));
+        .any(|plugin| plugin.id == "app-pdf" && plugin.risk_label == "High (WASM + host)"));
 
     let opened_pdf = state
         .core()

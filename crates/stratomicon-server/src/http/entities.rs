@@ -96,12 +96,29 @@ struct MoveEntityBody {
     new_relative_path: String,
 }
 
+/// Request wrapper for `POST /api/folders/copy`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyFolderBody {
+    source_relative_path: String,
+    target_relative_path: String,
+}
+
 /// Request wrapper for `POST /api/folders/move`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MoveFolderBody {
     new_relative_path: String,
     old_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/folders/copy`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginCopyFolderBody {
+    plugin_id: String,
+    source_relative_path: String,
+    target_relative_path: String,
 }
 
 /// Request wrapper for `POST /api/plugins/folders/delete`.
@@ -236,10 +253,12 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/entities/delete", post(handle_delete_entity))
         .route("/api/entities/{entity_id}", get(handle_get_entity))
         .route("/api/folders", get(handle_list_folders))
+        .route("/api/folders/copy", post(handle_copy_folder))
         .route("/api/folders/create", post(handle_create_folder))
         .route("/api/folders/delete", post(handle_delete_folder))
         .route("/api/folders/move", post(handle_move_folder))
         .route("/api/folders/rename", post(handle_rename_folder))
+        .route("/api/plugins/folders/copy", post(handle_plugin_copy_folder))
         .route(
             "/api/plugins/folders/delete",
             post(handle_plugin_delete_folder),
@@ -394,6 +413,21 @@ async fn handle_move_entity(
     Ok(Json(detail).into_response())
 }
 
+/// Handles `POST /api/folders/copy`.
+async fn handle_copy_folder(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<CopyFolderBody>,
+) -> Result<Response, ServerError> {
+    let copied = run_blocking(move || {
+        Ok(state
+            .core()
+            .copy_folder(&payload.source_relative_path, &payload.target_relative_path)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/folders/copy.");
+    Ok(Json(copied).into_response())
+}
+
 /// Handles `POST /api/folders/move`.
 async fn handle_move_folder(
     State(state): State<ServerState>,
@@ -407,6 +441,23 @@ async fn handle_move_folder(
     .await?;
     middleware::log_debug("transport", "Handled POST /api/folders/move.");
     Ok(Json(moved).into_response())
+}
+
+/// Handles `POST /api/plugins/folders/copy`, enforcing plugin `file:write` permission.
+async fn handle_plugin_copy_folder(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginCopyFolderBody>,
+) -> Result<Response, ServerError> {
+    let copied = run_blocking(move || {
+        Ok(state.core().plugin_copy_folder(
+            &payload.plugin_id,
+            &payload.source_relative_path,
+            &payload.target_relative_path,
+        )?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/plugins/folders/copy.");
+    Ok(Json(copied).into_response())
 }
 
 /// Handles `POST /api/plugins/folders/delete`, enforcing plugin `file:write` permission.

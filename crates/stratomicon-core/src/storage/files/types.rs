@@ -13,6 +13,12 @@ use crate::nom::{EntityDetail, NomDiagnostic};
 /// Default page size applied by paginated vault file listing when `limit` is omitted.
 pub const DEFAULT_VAULT_FILES_PAGE_LIMIT: usize = 200;
 
+/// Maximum cumulative byte count permitted across all files in one recursive `copy_folder` operation (256 MiB).
+pub const MAX_COPY_FOLDER_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum number of regular files permitted in one recursive `copy_folder` operation.
+pub const MAX_COPY_FOLDER_FILES: usize = 5_000;
+
 /// Maximum permitted plugin asset file size served through host protocols (4 MiB).
 pub const MAX_PLUGIN_ASSET_BYTES: usize = 4 * 1024 * 1024;
 
@@ -24,6 +30,23 @@ pub const MAX_VAULT_FILES_PAGE_LIMIT: usize = 1_000;
 
 /// Maximum number of vault files returned in a single directory discovery scan.
 pub const MAX_VAULT_LISTED_FILES: usize = 250_000;
+
+/// Outcome returned after recursively copying a folder inside the open vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CopiedFolder {
+    /// Number of valid `.nom` entities copied with freshly allocated Base62 entity IDs and indexed.
+    pub copied_entity_count: usize,
+    /// Total number of regular files (`.nom` and non-`.nom`) copied inside the target subtree.
+    pub copied_file_count: usize,
+    /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
+    pub folders: Vec<String>,
+    /// Consistency status of the disposable `SQLite` index after committing the folder copy.
+    pub index_status: IndexHealthStatus,
+    /// Normalized relative folder path created as the copy destination.
+    pub new_relative_path: String,
+    /// Normalized relative folder path of the source folder that was copied.
+    pub old_relative_path: String,
+}
 
 /// Outcome returned after deleting a folder inside the open vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -351,6 +374,22 @@ pub struct VaultFilePage {
     pub offset: usize,
     /// Total number of matching vault files across all pages.
     pub total_count: usize,
+}
+
+/// Discovered regular file entry inside a source folder queued for recursive vault folder copy.
+pub(crate) struct DiscoveredFolderCopyFile {
+    /// Verified non-symlink absolute path of the source file on disk.
+    pub(crate) source_absolute: PathBuf,
+    /// Validated destination relative path under the target folder.
+    pub(crate) target_relative: String,
+}
+
+/// Verified filesystem paths prepared for a recursive vault folder copy.
+pub(crate) struct ResolvedFolderCopyPlan {
+    /// Deterministic parent-before-child relative paths of nested subdirectories to create.
+    pub(crate) subdirectories: Vec<String>,
+    /// Deterministic sorted list of regular files to copy into the destination subtree.
+    pub(crate) files: Vec<DiscoveredFolderCopyFile>,
 }
 
 /// Verified filesystem paths prepared for an in-place folder rename inside a vault.

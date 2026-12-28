@@ -92,6 +92,7 @@ const RATE_WINDOW_MS = 1_000;
  *   now?: () => number,
  *   onCustomShellEvent?: (eventName: string, payload: unknown) => void,
  *   plugin: PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> },
+ *   requestClipboardAction?: ((actionId: string, payload: unknown, surfaceContext: Record<string, any>) => Promise<unknown>) | null,
  *   rpcTimeoutMs?: number,
  *   scopedConfig: Readonly<PluginConfigApi>,
  *   scopedFiles?: Readonly<PluginFilesApi> | null,

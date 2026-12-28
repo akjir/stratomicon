@@ -33,7 +33,7 @@ import {
 /**
  * Resolves context-sensitive menu items for a right-clicked DOM node inside `app-base`.
  * @param {EventTarget | Node | null} targetNode Event target node.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, clipboardInfo?: Readonly<ClipboardInfo> | null, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function resolveContextMenuItems(targetNode, context) {

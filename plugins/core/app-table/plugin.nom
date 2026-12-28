@@ -4,10 +4,10 @@ plugin 6tAbLeP001 2026-12-27T00:00:00Z {
     plugin_spec 0.4.0
     id app-table
     name "Tables"
-    version 0.1.0
+    version 0.2.0
     description "Optional core Markdown-style table and embedded live vault query table building blocks for .nom documents."
     origin core
-    permissions file:read
+    permissions clipboard:read clipboard:write file:read
 
     ui ui-main 2026-12-27T00:00:00Z {
         entry "ui/app-table.js"

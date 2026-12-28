@@ -11,6 +11,7 @@ import { createShellIcon } from "../shared/icons.js";
 import { createPluginLogApi, isPluginActive } from "./helpers.js";
 import { buildThemePayload } from "./iframe_assets.js";
 import { filterCoreEventForPlugin } from "./iframe_rpc.js";
+import { resolvePluginEventPermissions } from "./iframe_rpc_methods.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
@@ -309,6 +310,31 @@ export function attachSandboxHostObservers(args) {
                 sendEvent("session-state:reset", {
                     vaultEpoch: Number.isFinite(payload?.vaultEpoch) ? payload.vaultEpoch : null,
                 });
+            }),
+            onShellEvent("clipboard:changed", (payload) => {
+                const perms = resolvePluginEventPermissions(plugin);
+                const isCore = plugin?.origin === "core";
+                if (
+                    perms.permissions.has("clipboard:read") &&
+                    (isCore || perms.approvedHost.has("clipboard:read"))
+                ) {
+                    sendEvent("clipboard:changed", payload);
+                }
+            }),
+            onShellEvent("clipboard:consumed", (payload) => {
+                if (payload?.sourcePluginId !== plugin?.id) {
+                    return;
+                }
+                const perms = resolvePluginEventPermissions(plugin);
+                const isCore = plugin?.origin === "core";
+                const canObserve =
+                    (perms.permissions.has("clipboard:write") &&
+                        (isCore || perms.approvedHost.has("clipboard:write"))) ||
+                    (perms.permissions.has("clipboard:read") &&
+                        (isCore || perms.approvedHost.has("clipboard:read")));
+                if (canObserve) {
+                    sendEvent("clipboard:consumed", payload);
+                }
             })
         );
     }
@@ -673,6 +699,15 @@ function registerManifestSlotsInSandbox(args) {
                     } = windowContext;
                     const initialDrawerState =
                         context.workspaceStore?.getWindow?.(windowId)?.drawerState ?? null;
+                    /** @type {(() => void) | null} */
+                    let disposeClipboardTarget = null;
+                    const clearClipboardTarget = () => {
+                        if (disposeClipboardTarget !== null) {
+                            const release = disposeClipboardTarget;
+                            disposeClipboardTarget = null;
+                            release();
+                        }
+                    };
                     const mounted = mountSlotFrame(container, "window", slot.id, {
                         initialDrawerState,
                         launchParams,
@@ -694,6 +729,51 @@ function registerManifestSlotsInSandbox(args) {
                             close: () => windowShell.close(),
                             focus: () => windowShell.focus(),
                             getMetrics: () => windowShell.getMetrics(),
+                            setClipboardTargetConfig: (config) => {
+                                clearClipboardTarget();
+                                if (
+                                    !config?.active ||
+                                    typeof windowShell?.registerClipboardTarget !== "function"
+                                ) {
+                                    return;
+                                }
+                                const perms = resolvePluginEventPermissions(plugin);
+                                const isCorePlugin = plugin?.origin === "core";
+                                const canRead =
+                                    perms.permissions.has("clipboard:read") &&
+                                    (isCorePlugin || perms.approvedHost.has("clipboard:read"));
+                                const canWrite =
+                                    perms.permissions.has("clipboard:write") &&
+                                    (isCorePlugin || perms.approvedHost.has("clipboard:write"));
+                                disposeClipboardTarget = windowShell.registerClipboardTarget({
+                                    accepts: Array.isArray(config.accepts) ? config.accepts : [],
+                                    onCopy:
+                                        config.hasCopy && canWrite
+                                            ? () => mounted.handle.requestClipboardTarget("copy", {})
+                                            : undefined,
+                                    onCut:
+                                        config.hasCut && canWrite
+                                            ? () => mounted.handle.requestClipboardTarget("cut", {})
+                                            : undefined,
+                                    onPaste:
+                                        config.hasPaste && canRead
+                                            ? (payload, surfaceContext) =>
+                                                  mounted.handle.requestClipboardTarget("paste", {
+                                                      payload,
+                                                      surfaceContext,
+                                                  })
+                                            : undefined,
+                                    onProbe:
+                                        config.hasProbe && canRead
+                                            ? (info, surfaceContext) =>
+                                                  mounted.handle.requestClipboardTarget("probe", {
+                                                      info,
+                                                      surfaceContext,
+                                                  })
+                                            : undefined,
+                                    priority: config.priority,
+                                });
+                            },
                             setDirty: (dirty) => windowShell.setDirty(dirty),
                             setDropTargetConfig: (config) =>
                                 context.dataTransferBridge?.setExternalDropTargetConfig(
@@ -805,6 +885,7 @@ function registerManifestSlotsInSandbox(args) {
                     context.registerWindowIframe?.(windowId, mounted.handle.element);
                     return () => {
                         windowHandlesById.delete(windowId);
+                        clearClipboardTarget();
                         unregisterExternalTransferBridge();
                         unsubscribeBeforeClose();
                         unsubscribeExternalDrop();

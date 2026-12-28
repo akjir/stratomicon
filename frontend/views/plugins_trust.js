@@ -19,6 +19,8 @@ export const EXECUTION_MODEL_LABELS = new Map([
     ["wasm_sandbox", "WASM sandbox"],
 ]);
 export const HOST_PERMISSION_LABELS = new Map([
+    ["clipboard:read", "Read Stratomicon and OS clipboard (clipboard:read)"],
+    ["clipboard:write", "Write Stratomicon and OS clipboard (clipboard:write)"],
     ["os:launch", "Launch apps and terminal (os:launch)"],
     ["system_fs:read", "Read host filesystem (system_fs:read)"],
     ["system_fs:trash", "Move to and manage OS Trash (system_fs:trash)"],
@@ -192,7 +194,7 @@ export function buildPluginTrustNotice(documentObject, plugin, trustProfile) {
 }
 
 /**
- * Collects declared desktop host permissions (`system_fs:*`, `os:launch`) in canonical order.
+ * Collects declared host-privileged permissions (`clipboard:*`, `system_fs:*`, `os:launch`) in canonical order.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @returns {Array<string>}
  */
@@ -358,11 +360,15 @@ function formatRiskLabel(plugin, trustProfile) {
 }
 
 /**
- * Returns true when an active plugin declares host-privileged permissions that are not all approved.
+ * Returns true when an active external plugin declares host-privileged permissions that are not all approved.
+ * Core plugins hold all declared permissions permanently and never enter a pending-approval state.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @returns {boolean}
  */
 function hasPendingHostPermissions(plugin) {
+    if (plugin.origin === "core") {
+        return false;
+    }
     const declared = collectDeclaredHostPermissions(plugin);
     if (declared.length === 0 || !isPluginEffectiveActive(plugin)) {
         return false;

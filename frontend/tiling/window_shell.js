@@ -24,7 +24,7 @@ const MAX_MOUNT_ERROR_LENGTH = 280;
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
  * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
@@ -36,6 +36,8 @@ export function createWindowShell(options) {
     const beforeCloseGuards = new Set();
     /** @type {(() => unknown) | null} */
     let captureCloseStateHandler = null;
+    /** @type {Set<() => void>} */
+    const clipboardTargetDisposers = new Set();
     /** @type {Set<RegisteredWindowDropTarget>} */
     const dropTargets = new Set();
     /** @type {Set<(event: ExternalFileDropEvent) => void>} */
@@ -298,6 +300,25 @@ export function createWindowShell(options) {
             externalFileDropHandlers.add(handler);
             return () => externalFileDropHandlers.delete(handler);
         },
+        registerClipboardTarget(spec) {
+            if (isDisposed || typeof callbacks?.onRegisterClipboardTarget !== "function") {
+                return () => {};
+            }
+            const disposeTarget = callbacks.onRegisterClipboardTarget(windowId, record.pluginId, spec);
+            if (typeof disposeTarget !== "function") {
+                return () => {};
+            }
+            clipboardTargetDisposers.add(disposeTarget);
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                clipboardTargetDisposers.delete(disposeTarget);
+                disposeTarget();
+            };
+        },
         registerDrawerView(side, spec) {
             return drawersController.registerDrawerView(side, spec);
         },
@@ -519,6 +540,15 @@ export function createWindowShell(options) {
             blurActiveElementIfInsideRoot();
             beforeCloseGuards.clear();
             captureCloseStateHandler = null;
+            for (const disposeTarget of [...clipboardTargetDisposers]) {
+                try {
+                    disposeTarget();
+                } catch {
+                    // Ignore target disposal errors.
+                }
+            }
+            clipboardTargetDisposers.clear();
+            callbacks?.onUnregisterClipboardWindow?.(windowId);
             dropTargets.clear();
             externalFileDropHandlers.clear();
             dragSourceKeepAlive = false;

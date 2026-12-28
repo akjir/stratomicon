@@ -8,6 +8,20 @@
  */
 
 import { createBlockDragController } from "./block_drag.js";
+import {
+    buildPasteAsSubmenuItems,
+    copyOrCutBlock,
+    copyOrCutVaultEntry,
+    cutFromTextInput,
+    importOsFilesIntoFolder,
+    insertBlocksIntoPane,
+    insertTextIntoInput,
+    pasteBlocksIntoPane,
+    pasteIntoFolder,
+    pasteIntoTextInput,
+    registerAppDocsClipboardActions,
+    registerAppDocsWindowClipboardTarget,
+} from "./clipboard_actions.js";
 import { resolveContextMenuItems } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
 import { createFileTreeDragController, createFileTreeDropTarget } from "./file_tree_drag.js";
@@ -119,6 +133,7 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
                 canRevealInExplorer: Boolean(
                     shell.getPlatformCapabilities?.()?.revealInExplorerSupported
                 ),
+                clipboardInfo: shell.clipboard?.getInfo?.() ?? null,
                 isRawDirty: controllers.save.isRawDirty(targetPane.paneId),
                 pane: targetPane,
                 paneId: targetPane.paneId,
@@ -129,6 +144,7 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
         },
         disposers
     );
+    registerAppDocsClipboardActions(runtime, controllers, disposers);
     addListener(
         documentObject,
         "keydown",
@@ -156,8 +172,11 @@ export function buildContextMenuActions(runtime, controllers) {
             controllers.bookmarksTags?.openBookmarkDialogForActiveView(paneId),
         bookmarkTarget: (target, paneId) =>
             controllers.bookmarksTags?.openBookmarkDialog(target, paneId),
+        copyBlock: (blockIndex, paneId) =>
+            void copyOrCutBlock(runtime, controllers, blockIndex, "copy", paneId),
         copyInterlink: (token) => void controllers.explorer.copyInterlinkToken(token),
         copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
+        copyVaultEntry: (entry) => void copyOrCutVaultEntry(runtime, controllers, entry, "copy"),
         createBookmarkGroup: (parentGroupPath, paneId) =>
             void controllers.bookmarksTags?.promptCreateSubgroup(parentGroupPath, paneId),
         createEmptyFile: (folderPath, paneId) =>
@@ -170,6 +189,10 @@ export function buildContextMenuActions(runtime, controllers) {
             }),
         createPlainTextFile: (folderPath, paneId) =>
             void controllers.explorer.createPlainTextFileInFolder?.(folderPath, paneId),
+        cutBlock: (blockIndex, paneId) =>
+            void copyOrCutBlock(runtime, controllers, blockIndex, "cut", paneId),
+        cutInputSelection: (inputElement) => void cutFromTextInput(runtime, inputElement),
+        cutVaultEntry: (entry) => void copyOrCutVaultEntry(runtime, controllers, entry, "cut"),
         deleteBookmarkGroup: (groupPath, paneId) =>
             void controllers.bookmarksTags?.promptDeleteGroup(groupPath, paneId),
         deleteEntity: (entityId) =>
@@ -178,10 +201,6 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.explorer.deleteFolderByPath?.(folderPath, paneId),
         deleteVaultFile: (relativePath, paneId) =>
             void controllers.explorer.deleteVaultFileByPath?.(relativePath, paneId),
-        duplicateBlock: (blockIndex, paneId) =>
-            void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId),
-        duplicateVaultFile: (relativePath, paneId) =>
-            void controllers.explorer.duplicateVaultFileByPath?.(relativePath, paneId),
         filterTagInSearch: (tagPath, paneId) =>
             controllers.bookmarksTags?.openTagInSearch(tagPath, paneId),
         formatRawSource: (paneId) => {
@@ -239,6 +258,33 @@ export function buildContextMenuActions(runtime, controllers) {
                 placement,
                 sourcePaneId
             ),
+        pasteBlock: (insertIndex, paneId) =>
+            void pasteBlocksIntoPane(runtime, controllers, paneId, insertIndex),
+        pasteIntoFolder: (folderPath) =>
+            void pasteIntoFolder(runtime, controllers, folderPath),
+        pasteIntoInput: (inputElement, isPlainUnformatted = false) =>
+            void pasteIntoTextInput(runtime, inputElement, isPlainUnformatted),
+        resolvePasteAsItems: (surfaceContext) => {
+            const paneId =
+                typeof surfaceContext?.paneId === "string" ? surfaceContext.paneId : undefined;
+            const insertIndex =
+                typeof surfaceContext?.insertIndex === "number"
+                    ? surfaceContext.insertIndex
+                    : null;
+            const inputElement =
+                /** @type {HTMLInputElement | HTMLTextAreaElement | null} */ (
+                    surfaceContext?.inputElement ?? null
+                );
+            return buildPasteAsSubmenuItems(runtime, {
+                importSystemFiles: (hostPaths) =>
+                    importOsFilesIntoFolder(runtime, controllers, hostPaths, ""),
+                insertBlocks: (blocks) =>
+                    insertBlocksIntoPane(runtime, controllers, paneId, blocks, insertIndex),
+                insertText: (text) =>
+                    inputElement !== null ? insertTextIntoInput(inputElement, text) : false,
+                surface: surfaceContext?.surface ?? "global",
+            });
+        },
         rebuildIndex: () => {
             void (async () => {
                 for (const pane of runtime.getVisiblePanes()) {
@@ -529,6 +575,7 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                         )
                     );
                 }
+                pane.disposers.push(registerAppDocsWindowClipboardTarget(runtime, controllers, pane));
 
                 const shouldOpenDefault = state.pendingDefaultOpen;
                 state.pendingDefaultOpen = false;

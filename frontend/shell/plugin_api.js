@@ -48,6 +48,7 @@ export function createShellApiForPlugin(
     signal = null
 ) {
     const {
+        clipboardController,
         closeWindowById,
         commandRegistry,
         contextMenu,
@@ -102,7 +103,159 @@ export function createShellApiForPlugin(
     const registerTopBarStatusItem = createTopBarStatusItemRegistrar(context, pluginId);
     const registerWindowType = createWindowTypeRegistrar(context, plugin);
 
+    const hasClipboardPermission = (permission) => {
+        const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
+        const declared = Array.isArray(latestDescriptor?.permissions)
+            ? latestDescriptor.permissions
+            : [];
+        if (!declared.includes(permission)) {
+            return false;
+        }
+        if (isCore) {
+            return true;
+        }
+        const approved = Array.isArray(latestDescriptor?.approvedHostPermissions)
+            ? latestDescriptor.approvedHostPermissions
+            : [];
+        return approved.includes(permission);
+    };
+
+    const hasExternalUserActivation = () => {
+        if (isCore) {
+            return true;
+        }
+        const userActivation = globalObject?.navigator?.userActivation;
+        return !userActivation || Boolean(userActivation.isActive);
+    };
+
+    const clipboardApi = Object.freeze({
+        clear() {
+            if (
+                !isAlive() ||
+                !clipboardController ||
+                !hasClipboardPermission("clipboard:write") ||
+                !isAuthorizedInteractive() ||
+                !hasExternalUserActivation()
+            ) {
+                return false;
+            }
+            return clipboardController.clear();
+        },
+        /** @param {string | null} [expectedItemId] */
+        consumeCut(expectedItemId = null) {
+            if (
+                !isAlive() ||
+                !clipboardController ||
+                !hasClipboardPermission("clipboard:read") ||
+                !isAuthorizedInteractive()
+            ) {
+                return false;
+            }
+            return clipboardController.consumeCut(pluginId, expectedItemId);
+        },
+        executeAction(actionId, surfaceContext = {}) {
+            if (
+                !isAlive() ||
+                !clipboardController ||
+                !hasClipboardPermission("clipboard:read") ||
+                !isAuthorizedInteractive() ||
+                !hasExternalUserActivation()
+            ) {
+                return Promise.resolve(
+                    Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null })
+                );
+            }
+            return clipboardController.executeAction(actionId, surfaceContext);
+        },
+        getInfo() {
+            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+                return Object.freeze({
+                    createdAtMs: 0,
+                    effect: /** @type {"copy"} */ ("copy"),
+                    hasContent: false,
+                    hints: Object.freeze({}),
+                    id: null,
+                    itemCount: 0,
+                    preview: Object.freeze({ count: 0, icon: null, label: "" }),
+                    revision: 0,
+                    sourceOrigin: /** @type {"internal"} */ ("internal"),
+                    sourcePluginId: null,
+                    sourceWindowId: null,
+                    types: Object.freeze([]),
+                });
+            }
+            return clipboardController.getInfo();
+        },
+        paste(surfaceContext = {}) {
+            if (
+                !isAlive() ||
+                !clipboardController ||
+                !hasClipboardPermission("clipboard:read") ||
+                !isAuthorizedInteractive() ||
+                !hasExternalUserActivation()
+            ) {
+                return Promise.resolve(
+                    Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null })
+                );
+            }
+            return clipboardController.dispatchPasteToFocusedWindow(surfaceContext);
+        },
+        read() {
+            if (
+                !isAlive() ||
+                !clipboardController ||
+                !hasClipboardPermission("clipboard:read") ||
+                !isAuthorizedInteractive() ||
+                !hasExternalUserActivation()
+            ) {
+                return Promise.resolve(null);
+            }
+            return clipboardController.read(pluginId);
+        },
+        registerAction(spec) {
+            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+                return () => {};
+            }
+            return trackDisposer(clipboardController.registerAction(pluginId, isCore, spec));
+        },
+        resolvePasteMenu(surfaceContext = {}) {
+            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+                return Promise.resolve(Object.freeze([]));
+            }
+            return clipboardController.resolvePasteMenu(surfaceContext);
+        },
+        resolvePasteMenuSync(surfaceContext = {}) {
+            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+                return Object.freeze([]);
+            }
+            return clipboardController.resolvePasteMenuSync(surfaceContext);
+        },
+        syncFromOs() {
+            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+                return Promise.resolve(clipboardApi.getInfo());
+            }
+            return clipboardController.syncFromOs();
+        },
+        write(spec) {
+            if (
+                !isAlive() ||
+                !clipboardController ||
+                !hasClipboardPermission("clipboard:write") ||
+                !isAuthorizedInteractive() ||
+                !hasExternalUserActivation()
+            ) {
+                return Promise.resolve(null);
+            }
+            const focusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            return clipboardController.write(spec, {
+                sourcePluginId: pluginId,
+                sourceWindowId: focusedWindowId,
+            });
+        },
+    });
+
     return Object.freeze({
+        clipboard: clipboardApi,
         closeSettings() {
             if (!isAlive()) {
                 return;
@@ -122,14 +275,19 @@ export function createShellApiForPlugin(
             return closeWindowById(windowId);
         },
         copyText(text) {
-            if (!isAuthorizedInteractive() || typeof copyText !== "function") {
+            if (
+                !isAuthorizedInteractive() ||
+                !hasClipboardPermission("clipboard:write") ||
+                !hasExternalUserActivation() ||
+                typeof copyText !== "function"
+            ) {
                 return Promise.resolve(false);
             }
-            const userActivation = globalObject?.navigator?.userActivation;
-            if (!isCore && userActivation && !userActivation.isActive) {
-                return Promise.resolve(false);
-            }
-            return copyText(text);
+            const focusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            return copyText(text, {
+                sourcePluginId: pluginId,
+                sourceWindowId: focusedWindowId,
+            });
         },
         createIcon: (iconName, extraClass = "") =>
             createShellIcon(documentObject, iconName, extraClass),
@@ -249,7 +407,25 @@ export function createShellApiForPlugin(
             notify(message, tone, safeUndoHandler);
         },
         on(eventName, handler) {
-            return isAlive() ? trackDisposer(on(eventName, handler)) : () => {};
+            if (!isAlive() || typeof handler !== "function") {
+                return () => {};
+            }
+            if (eventName === "clipboard:changed") {
+                if (!hasClipboardPermission("clipboard:read")) {
+                    return () => {};
+                }
+                return trackDisposer(on(eventName, handler));
+            }
+            if (eventName === "clipboard:consumed") {
+                return trackDisposer(
+                    on(eventName, (payload) => {
+                        if (payload && payload.sourcePluginId === pluginId) {
+                            handler(payload);
+                        }
+                    })
+                );
+            }
+            return trackDisposer(on(eventName, handler));
         },
         /**
          * @param {string} entityId
@@ -585,6 +761,78 @@ function buildFileViewsApi(plugin, context, isAlive, isAuthorizedInteractive) {
     return Object.freeze(fileViewsApi);
 }
 
+function createScopedHandlerClipboardApi(
+    clipboardController,
+    handlerPlugin,
+    isAlive,
+    isAuthorizedInteractive,
+    workspaceStore
+) {
+    const handlerPluginId = String(handlerPlugin?.id ?? "");
+    const declared = new Set(
+        Array.isArray(handlerPlugin?.permissions) ? handlerPlugin.permissions : []
+    );
+    const canRead = declared.has("clipboard:read");
+    const canWrite = declared.has("clipboard:write");
+    const emptyInfo = Object.freeze({
+        createdAtMs: 0,
+        effect: /** @type {"copy"} */ ("copy"),
+        hasContent: false,
+        hints: Object.freeze({}),
+        id: null,
+        itemCount: 0,
+        preview: Object.freeze({ count: 0, icon: null, label: "" }),
+        revision: 0,
+        sourceOrigin: /** @type {"internal"} */ ("internal"),
+        sourcePluginId: null,
+        sourceWindowId: null,
+        types: Object.freeze([]),
+    });
+    return Object.freeze({
+        clear() {
+            if (!isAlive() || !canWrite || !isAuthorizedInteractive()) {
+                return false;
+            }
+            return clipboardController.clear();
+        },
+        /** @param {string | null} [expectedItemId] */
+        consumeCut(expectedItemId = null) {
+            if (!isAlive() || !canRead || !isAuthorizedInteractive()) {
+                return false;
+            }
+            return clipboardController.consumeCut(handlerPluginId, expectedItemId);
+        },
+        getInfo() {
+            if (!isAlive() || !canRead) {
+                return emptyInfo;
+            }
+            return clipboardController.getInfo();
+        },
+        read() {
+            if (!isAlive() || !canRead || !isAuthorizedInteractive()) {
+                return Promise.resolve(null);
+            }
+            return clipboardController.read(handlerPluginId);
+        },
+        syncFromOs() {
+            if (!isAlive() || !canRead) {
+                return Promise.resolve(emptyInfo);
+            }
+            return clipboardController.syncFromOs();
+        },
+        write(spec) {
+            if (!isAlive() || !canWrite || !isAuthorizedInteractive()) {
+                return Promise.resolve(null);
+            }
+            const focusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+            return clipboardController.write(spec, {
+                sourcePluginId: handlerPluginId,
+                sourceWindowId: focusedWindowId,
+            });
+        },
+    });
+}
+
 function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractive) {
     const { documentObject, globalObject, importPluginModule, state } = context;
     const callerIsCore = callerPlugin.origin === "core";
@@ -616,7 +864,22 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
             typeof mountOptions?.isCurrentEpoch === "function"
                 ? mountOptions.isCurrentEpoch
                 : null;
+        const handlerClipboard =
+            context.clipboardController &&
+            match.plugin.origin === "core" &&
+            Array.isArray(match.plugin.permissions) &&
+            (match.plugin.permissions.includes("clipboard:read") ||
+                match.plugin.permissions.includes("clipboard:write"))
+                ? createScopedHandlerClipboardApi(
+                      context.clipboardController,
+                      match.plugin,
+                      isAlive,
+                      isAuthorizedInteractive,
+                      context.workspaceStore
+                  )
+                : null;
         return mountNomPluginElement(container, match, sanitizedNomContext, {
+            clipboard: handlerClipboard,
             fetchAssetText: callerIsCore
                 ? (mountOptions?.fetchAssetText ?? context.fetchPluginAssetText)
                 : context.fetchPluginAssetText,

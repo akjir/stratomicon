@@ -15,10 +15,10 @@ import {
     cloneNomFile,
     computeHeadingNumbers,
     createBlockForEntity,
-    duplicateBlock,
     extractLinkTrigger,
     extractTitleFromRelativePath,
     filterLinkCandidates,
+    insertClonedBlocksAt,
     insertLinkSuggestion,
     moveBlock,
     nomFilesEqual,
@@ -279,14 +279,15 @@ test("block helpers scaffold from ActiveSchema, avoid tombstones, duplicate, mov
     assert.equal(getBlockFieldInt(createdHeading, "level", 0), 2);
     assert.equal(getBlockFieldString(createdHeading, "text", "missing"), "");
 
-    const duplicated = duplicateBlock(baseFile, 0);
-    assert.ok(duplicated !== null);
-    assert.equal(duplicated.insertedIndex, 1);
-    assert.equal(isValidBlockId(duplicated.insertedBlockId), true);
-    assert.notEqual(duplicated.insertedBlockId, "pRp1");
-    assert.equal(duplicated.blocks.length, 3);
-    assert.deepEqual(duplicated.blocks[1].children, duplicated.blocks[0].children);
-    duplicated.blocks[1].children[0].arguments[0].value = "changed";
+    const pasted = insertClonedBlocksAt(baseFile, [baseFile.entity.blocks[0]], 1);
+    assert.ok(pasted !== null);
+    assert.equal(pasted.insertedIndex, 1);
+    assert.equal(pasted.insertedBlockIds.length, 1);
+    assert.equal(isValidBlockId(pasted.insertedBlockIds[0]), true);
+    assert.notEqual(pasted.insertedBlockIds[0], "pRp1");
+    assert.equal(pasted.blocks.length, 3);
+    assert.deepEqual(pasted.blocks[1].children, pasted.blocks[0].children);
+    pasted.blocks[1].children[0].arguments[0].value = "changed";
     assert.equal(baseFile.entity.blocks[0].children[0].arguments[0].value, "open");
 
     const moved = moveBlock(baseFile.entity.blocks, 1, -1);

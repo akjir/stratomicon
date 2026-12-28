@@ -216,6 +216,58 @@ pub(crate) fn resolve_window_frame_mode_from_modules(
     }
 }
 
+/// Handles the `read_clipboard_fingerprint` IPC command returning metadata-only OS clipboard freshness.
+#[tauri::command]
+pub(crate) async fn read_clipboard_fingerprint(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let core = state.inner().core().clone();
+    commands::run_blocking_ipc_with_error(
+        IpcError::ClipboardReadFailed,
+        "transport",
+        "Handled read_clipboard_fingerprint IPC request.",
+        move || {
+            let outcome = platform_os::read_os_clipboard_fingerprint(&app_handle);
+            record_clipboard_read_log(
+                &core,
+                "transport.read_clipboard_fingerprint",
+                outcome
+                    .as_ref()
+                    .map(|fp| (fp.kind, fp.item_count, fp.byte_length)),
+            );
+            outcome
+        },
+    )
+    .await
+}
+
+/// Handles the `read_clipboard_snapshot` IPC command returning bounded OS clipboard text or paths.
+#[tauri::command]
+pub(crate) async fn read_clipboard_snapshot(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let core = state.inner().core().clone();
+    commands::run_blocking_ipc_with_error(
+        IpcError::ClipboardReadFailed,
+        "transport",
+        "Handled read_clipboard_snapshot IPC request.",
+        move || {
+            let outcome = platform_os::read_os_clipboard_snapshot(&app_handle);
+            record_clipboard_read_log(
+                &core,
+                "transport.read_clipboard_snapshot",
+                outcome
+                    .as_ref()
+                    .map(|snap| (snap.kind, snap.item_count, snap.byte_length)),
+            );
+            outcome
+        },
+    )
+    .await
+}
+
 /// Handles the `reveal_file_in_explorer` IPC command for verified files inside the active vault.
 #[tauri::command]
 pub(crate) async fn reveal_file_in_explorer(
@@ -494,6 +546,39 @@ fn reconcile_toggle_maximize_tracker(
         WindowStartupState::Maximized
     };
     tracker.record_explicit_mode(next_mode).is_some()
+}
+
+/// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard reads without logging content.
+fn record_clipboard_read_log(
+    core: &CoreBridge,
+    event: &str,
+    outcome: Result<(&'static str, usize, usize), &IpcError>,
+) {
+    let (level, kind, item_count, byte_length, outcome_code, message) = match outcome {
+        Ok((kind, item_count, byte_length)) => {
+            (LogLevel::Debug, kind, item_count, byte_length, "ok", None)
+        }
+        Err(error) => (
+            LogLevel::Warn,
+            "error",
+            0,
+            0,
+            error.code(),
+            Some(error.public_message()),
+        ),
+    };
+    let _ = core.log_event_lazy(level, LogSubsystem::Transport, event, message, |fields| {
+        fields.insert("kind".to_owned(), kind.to_owned());
+        fields.insert("item_count".to_owned(), item_count.to_string());
+        fields.insert("bytes".to_owned(), byte_length.to_string());
+        fields.insert(
+            "platform".to_owned(),
+            platform_os::current_platform_capabilities()
+                .platform()
+                .to_owned(),
+        );
+        fields.insert("outcome".to_owned(), outcome_code.to_owned());
+    });
 }
 
 /// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard writes without logging content.

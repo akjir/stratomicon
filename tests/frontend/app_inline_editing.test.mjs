@@ -1695,19 +1695,19 @@ test("adding a block commits unsaved inline tags and post-await inline actions s
             "newly added block must open in inline edit mode after tags commit"
         );
 
-        // 2. Trigger a slow inline commit via duplicate block while closing the vault mid-await -> zero TypeError.
+        // 2. Trigger a slow inline commit via move block up while closing the vault mid-await -> zero TypeError.
         const editingTextarea = documentObject.getElementById("display-blocks").querySelector("textarea");
         editingTextarea.value = "Draft before vault close";
         editingTextarea.dispatchEvent({ type: "input" });
 
         pauseNextSave = true;
-        const duplicateButton = documentObject
+        const moveUpButton = documentObject
             .getElementById("display-blocks")
             .querySelector(".block-card-editing")
             .querySelectorAll("button")
-            .find((button) => button.textContent === "Duplicate");
-        assert.ok(duplicateButton);
-        duplicateButton.dispatchEvent({ type: "click" });
+            .find((button) => button.textContent === "Up");
+        assert.ok(moveUpButton);
+        moveUpButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
         subscribedHandler({

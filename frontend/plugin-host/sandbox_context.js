@@ -14,6 +14,7 @@
  * initialized sandbox session.
  * @param {{
  *   activeLocalOverlayServices: Set<any>,
+ *   clipboardActionHandlers?: Map<string, Function>,
  *   commandHandlers?: Map<string, Function>,
  *   createWindowController: (rootElement: any, initialDrawerState: any) => any,
  *   documentObject: any,
@@ -25,6 +26,7 @@
  *   mountedCleanups: Array<() => void>,
  *   protocol: string,
  *   runtime: {
+ *     activeClipboardInfo?: Readonly<Record<string, any>>,
  *     activeRestoreWorkspaceState: boolean,
  *     activeSlotId: string | null,
  *     activeSurface: string,
@@ -57,6 +59,7 @@
 export function createSandboxPluginContext(runtimeDeps) {
     const {
         activeLocalOverlayServices,
+        clipboardActionHandlers = new Map(),
         commandHandlers = new Map(),
         createWindowController,
         documentObject,
@@ -147,6 +150,8 @@ export function createSandboxPluginContext(runtimeDeps) {
     });
 
     const files = Object.freeze({
+        copyFolder: (sourceRelativePath, targetRelativePath) =>
+            sendRpcRequest("files.copyFolder", { sourceRelativePath, targetRelativePath }),
         copyVaultFile: (sourceRelativePath, targetRelativePath) =>
             sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
         createBinaryVaultFile: (relativePath, bytesBase64 = "") =>
@@ -576,7 +581,102 @@ export function createSandboxPluginContext(runtimeDeps) {
         });
     };
 
+    const clipboard = Object.freeze({
+        clear: () => sendRpcRequest("shell.clipboard.clear", {}),
+        consumeCut: (expectedItemId = null) =>
+            sendRpcRequest("shell.clipboard.consumeCut", { expectedItemId }),
+        executeAction: (actionId, surfaceContext = {}) =>
+            sendRpcRequest("shell.clipboard.executeAction", { actionId, surfaceContext }),
+        getInfo: () => runtime.activeClipboardInfo,
+        paste: (surfaceContext = {}) =>
+            sendRpcRequest("shell.clipboard.paste", { surfaceContext }),
+        read: () => sendRpcRequest("shell.clipboard.read", {}),
+        registerAction: (spec) => {
+            if (
+                runtime.disposed ||
+                !spec ||
+                typeof spec !== "object" ||
+                typeof spec.id !== "string" ||
+                typeof spec.label !== "string" ||
+                typeof spec.run !== "function"
+            ) {
+                return () => {};
+            }
+            const rawId = spec.id.trim();
+            if (rawId.length === 0) {
+                return () => {};
+            }
+            const scopedActionId = rawId.startsWith(`${pluginId}:`) ? rawId : `${pluginId}:${rawId}`;
+            const payload = {
+                accepts: Array.isArray(spec.accepts) ? spec.accepts : [],
+                icon: typeof spec.icon === "string" ? spec.icon : null,
+                id: rawId,
+                label: spec.label,
+                priority: Number.isFinite(spec.priority) ? spec.priority : 100,
+                surfaces: Array.isArray(spec.surfaces) ? spec.surfaces : ["global"],
+                whenHints:
+                    spec.whenHints && typeof spec.whenHints === "object" ? spec.whenHints : null,
+            };
+            const runHandler = spec.run;
+            clipboardActionHandlers.set(scopedActionId, runHandler);
+            void sendRpcRequest("shell.clipboard.registerAction", payload).catch(() => {
+                if (clipboardActionHandlers.get(scopedActionId) === runHandler) {
+                    clipboardActionHandlers.delete(scopedActionId);
+                }
+            });
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                if (clipboardActionHandlers.get(scopedActionId) === runHandler) {
+                    clipboardActionHandlers.delete(scopedActionId);
+                    if (!runtime.disposed) {
+                        void sendRpcRequest("shell.clipboard.unregisterAction", {
+                            actionId: scopedActionId,
+                        }).catch(() => {});
+                    }
+                }
+            };
+        },
+        resolvePasteMenu: (surfaceContext = {}) =>
+            sendRpcRequest("shell.clipboard.resolvePasteMenu", { surfaceContext }).then((items) =>
+                Object.freeze(
+                    (Array.isArray(items) ? items : []).map((item) =>
+                        Object.freeze({
+                            actionId: item.actionId,
+                            icon: item.icon ?? null,
+                            label: item.label,
+                            priority: item.priority,
+                            run: () =>
+                                sendRpcRequest("shell.clipboard.executeAction", {
+                                    actionId: item.actionId,
+                                    surfaceContext,
+                                }),
+                        })
+                    )
+                )
+            ),
+        syncFromOs: () =>
+            sendRpcRequest("shell.clipboard.syncFromOs", {}).then((info) => {
+                if (info && typeof info === "object") {
+                    runtime.activeClipboardInfo = Object.freeze({ ...info });
+                }
+                return runtime.activeClipboardInfo;
+            }),
+        write: (spec) =>
+            sendRpcRequest("shell.clipboard.write", { spec }).then((info) => {
+                if (info && typeof info === "object") {
+                    runtime.activeClipboardInfo = Object.freeze({ ...info });
+                    return runtime.activeClipboardInfo;
+                }
+                return null;
+            }),
+    });
+
     const shell = Object.freeze({
+        clipboard,
         closeSettings: () => sendRpcRequest("shell.closeSettings", {}),
         closeWindow: (windowId) => sendRpcRequest("shell.closeWindow", { windowId }),
         copyText: (text) => sendRpcRequest("shell.copyText", { text }),
@@ -908,6 +1008,7 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     const buildNomBaseContext = () =>
         Object.freeze({
+            clipboard: sandboxContext.shell.clipboard,
             config: sandboxContext.config,
             handler: Object.freeze({ ...(initPayload.handler ?? {}) }),
             log: sandboxContext.log,

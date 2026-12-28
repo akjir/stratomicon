@@ -55,12 +55,15 @@ export {
     normalizeLogRecordResponse,
     normalizeLogSnapshot,
     normalizeMemoryTrimReport,
+    normalizeOsClipboardFingerprint,
+    normalizeOsClipboardSnapshot,
     normalizePlatformCapabilities,
     normalizeRuntimeStatus,
     normalizeServerStatus,
     normalizeWindowState,
 } from "./norm_platform.js";
 export {
+    normalizeCopiedFolder,
     normalizeDeletedFolder,
     normalizeFileHandlerList,
     normalizeFolderList,

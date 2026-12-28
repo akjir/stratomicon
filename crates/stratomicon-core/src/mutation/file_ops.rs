@@ -24,8 +24,8 @@ use crate::nom::{EntityDetail, IndexStats};
 use crate::revision::Revision;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::{
-    extract_file_name, DeletedFolder, FileStore, MovedVaultFile, RawTextFileDetail, RenamedFolder,
-    VaultFileEntry, MAX_VAULT_BINARY_BYTES,
+    extract_file_name, CopiedFolder, DeletedFolder, FileStore, MovedVaultFile, RawTextFileDetail,
+    RenamedFolder, VaultFileEntry, MAX_COPY_FOLDER_BYTES, MAX_VAULT_BINARY_BYTES,
 };
 use crate::storage::index::IndexService;
 
@@ -101,6 +101,67 @@ struct CopiedFileOutput {
 
 impl WithIndexStatus for CopiedFileOutput {
     fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
+/// Validated Stage 1 entry for one file inside a recursive vault folder copy.
+enum PreparedFolderCopyFile {
+    Binary {
+        bytes: Vec<u8>,
+        target: RelativeVaultPath,
+    },
+    NomRaw {
+        raw_source: String,
+        target: RelativeVaultPath,
+    },
+    NomValid {
+        directive: String,
+        entity_id: String,
+        formatted: String,
+        parsed: Box<FileNode>,
+        target_nom: RelativeNomPath,
+    },
+}
+
+/// Validated Stage 1 plan for recursively copying a vault folder.
+struct PreparedFolderCopy {
+    files: Vec<PreparedFolderCopyFile>,
+    source_folder: RelativeFolderPath,
+    subdirectories: Vec<RelativeFolderPath>,
+    target_folder: RelativeFolderPath,
+}
+
+/// Persisted Stage 3 entry for one copied valid `.nom` file pending index upsert.
+struct PersistedCopiedNomFile {
+    directive: String,
+    entity_id: String,
+    parsed: Box<FileNode>,
+    revision: String,
+    stat: FileStatSignature,
+    target_nom: RelativeNomPath,
+}
+
+/// Persisted Stage 3 payload for recursively copying a vault folder.
+struct PersistedFolderCopy {
+    copied_file_count: usize,
+    created_non_nom_files: Vec<(String, String)>,
+    created_subdirectories: Vec<String>,
+    nom_files: Vec<PersistedCopiedNomFile>,
+    source_folder: RelativeFolderPath,
+    target_folder: RelativeFolderPath,
+}
+
+/// Completed Stage 4 output for recursively copying a vault folder.
+struct CopiedFolderOutput {
+    copied: CopiedFolder,
+    created_entities: Vec<(String, String, CopiedEntityMeta)>,
+    created_non_nom_files: Vec<(String, String)>,
+    created_subdirectories: Vec<String>,
+}
+
+impl WithIndexStatus for CopiedFolderOutput {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.copied.index_status = status;
+    }
 }
 
 /// Completed Stage 4 output for creating a new non-`.nom` binary vault file.
@@ -182,6 +243,257 @@ struct PersistedFolderRelocation {
 }
 
 impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
+    /// Recursively copies a vault folder to `target_relative_path` through the five-stage pipeline,
+    /// allocating fresh Base62 entity IDs for every Layer-1-valid `.nom` file and indexing them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when paths are invalid/excluded, copying into self/descendant, source
+    /// is missing, target collides, symlinks appear, bounds are exceeded, or I/O fails.
+    pub(crate) fn copy_folder(
+        &mut self,
+        source_relative_path: &str,
+        target_relative_path: &str,
+        indent_width: usize,
+    ) -> Result<CopiedFolder, CoreError> {
+        let check = RevisionCheck::FolderMutation;
+        let now_utc = self.now_utc();
+        let output = self.run_five_stage_pipeline(
+            MutationKind::StructuralPathOperation,
+            &check,
+            |files, index, _rulesets| {
+                let parsed_source = RelativeFolderPath::parse(source_relative_path)?;
+                let parsed_target = RelativeFolderPath::parse(target_relative_path)?;
+                let source_folder = files.resolve_canonical_folder_relative_path(&parsed_source)?;
+                let target_folder =
+                    files.canonicalize_existing_target_folder_parent(&parsed_target)?;
+                files.verify_folder_copy_preconditions(&source_folder, &target_folder)?;
+
+                let discovered = files.collect_folder_copy_plan(&source_folder, &target_folder)?;
+                let mut subdirectories = Vec::with_capacity(discovered.subdirectories.len());
+                for subdir in discovered.subdirectories {
+                    subdirectories.push(RelativeFolderPath::parse(&subdir)?);
+                }
+
+                let mut prepared_files = Vec::with_capacity(discovered.files.len());
+                let mut allocated_ids: BTreeSet<String> = BTreeSet::new();
+                let mut cumulative_bytes: u64 = 0;
+
+                for entry in discovered.files {
+                    let target_vault = RelativeVaultPath::parse(&entry.target_relative)?;
+                    if has_nom_extension(target_vault.as_str()) {
+                        let target_nom = RelativeNomPath::parse(target_vault.as_str())?;
+                        let raw_source = FileStore::read_bounded_nom_at(&entry.source_absolute)?;
+                        cumulative_bytes = cumulative_bytes
+                            .saturating_add(u64::try_from(raw_source.len()).unwrap_or(u64::MAX));
+                        ensure_copy_folder_byte_budget(cumulative_bytes)?;
+
+                        if let Ok(mut parsed) = parse_nom_base_str(&raw_source) {
+                            let entity_id =
+                                allocate_batch_unique_entity_id(index, &mut allocated_ids)?;
+                            parsed.entity.id.clone_from(&entity_id);
+                            parsed.entity.modified = now_utc;
+                            let directive = parsed.entity.directive.clone();
+                            let formatted = serialize_nom_base_with_indent(&parsed, indent_width)?;
+                            prepared_files.push(PreparedFolderCopyFile::NomValid {
+                                directive,
+                                entity_id,
+                                formatted,
+                                parsed: Box::new(parsed),
+                                target_nom,
+                            });
+                        } else {
+                            prepared_files.push(PreparedFolderCopyFile::NomRaw {
+                                raw_source,
+                                target: target_vault,
+                            });
+                        }
+                    } else {
+                        let bytes = FileStore::read_bounded_binary_bytes(
+                            &entry.source_absolute,
+                            MAX_VAULT_BINARY_BYTES,
+                        )?;
+                        cumulative_bytes = cumulative_bytes
+                            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                        ensure_copy_folder_byte_budget(cumulative_bytes)?;
+                        prepared_files.push(PreparedFolderCopyFile::Binary {
+                            bytes,
+                            target: target_vault,
+                        });
+                    }
+                }
+
+                let target_path = target_folder.as_str().to_owned();
+                Ok(PreparedStage::new(
+                    target_path.clone(),
+                    ObservedRevision::ExistingNonRegular,
+                    PreparedFolderCopy {
+                        files: prepared_files,
+                        source_folder,
+                        subdirectories,
+                        target_folder,
+                    },
+                )
+                .with_dirty_scope(DirtyLedgerScope::FolderPrefix(target_path)))
+            },
+            |files, prepared| {
+                let PreparedFolderCopy {
+                    files: planned_files,
+                    source_folder,
+                    subdirectories,
+                    target_folder,
+                } = prepared;
+                files.prepare_folder_copy_for_write(&source_folder, &target_folder)?;
+                files.create_folder(&target_folder)?;
+
+                let write_result = persist_copied_folder_contents(
+                    files,
+                    &subdirectories,
+                    planned_files,
+                    source_folder,
+                    target_folder.clone(),
+                );
+                match write_result {
+                    Ok(persisted) => Ok(PersistedStage::committed(persisted)),
+                    Err(error) => {
+                        let _ = files.delete_folder(&target_folder, true);
+                        Err(error)
+                    }
+                }
+            },
+            |files, index, rulesets, persisted| {
+                let PersistedFolderCopy {
+                    copied_file_count,
+                    created_non_nom_files,
+                    created_subdirectories,
+                    nom_files,
+                    source_folder,
+                    target_folder,
+                } = persisted;
+                let mut copied_entity_count: usize = 0;
+                let mut created_entities = Vec::with_capacity(nom_files.len());
+                let mut index_error: Option<CoreError> = None;
+
+                for nom_file in nom_files {
+                    let meta = CopiedEntityMeta {
+                        block_count: nom_file.parsed.entity.blocks.len(),
+                        entity_directive: nom_file.directive,
+                        entity_id: nom_file.entity_id,
+                        modified: nom_file.parsed.entity.modified.to_string(),
+                        title: nom_file.target_nom.title().to_owned(),
+                    };
+                    if index_error.is_none() {
+                        match index.upsert_entity(
+                            &nom_file.target_nom,
+                            &nom_file.parsed,
+                            rulesets,
+                            nom_file.stat,
+                            &nom_file.revision,
+                        ) {
+                            Ok(()) => {
+                                copied_entity_count = copied_entity_count.saturating_add(1);
+                            }
+                            Err(error) => {
+                                index_error = Some(error);
+                            }
+                        }
+                    }
+                    created_entities.push((
+                        nom_file.target_nom.as_str().to_owned(),
+                        nom_file.revision,
+                        meta,
+                    ));
+                }
+
+                let folders = files.discover_folders().unwrap_or_else(|_| {
+                    best_effort_folders_with_created(files, target_folder.as_str())
+                });
+                let copied = CopiedFolder {
+                    copied_entity_count,
+                    copied_file_count,
+                    folders,
+                    index_status: if let Some(ref error) = index_error {
+                        if matches!(error, CoreError::IndexDegraded) {
+                            IndexHealthStatus::Degraded
+                        } else {
+                            IndexHealthStatus::Dirty
+                        }
+                    } else {
+                        index.health_status()
+                    },
+                    new_relative_path: target_folder.as_str().to_owned(),
+                    old_relative_path: source_folder.as_str().to_owned(),
+                };
+                let stage_output = CopiedFolderOutput {
+                    copied,
+                    created_entities,
+                    created_non_nom_files,
+                    created_subdirectories,
+                };
+                match index_error {
+                    None => Stage4Outcome::Synced(stage_output),
+                    Some(error) => Stage4Outcome::CommittedWithIndexError {
+                        error,
+                        output: stage_output,
+                    },
+                }
+            },
+            |sink, output| {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "folder.copy",
+                    None,
+                    |fields| {
+                        fields.insert(
+                            "source_path".to_owned(),
+                            output.copied.old_relative_path.clone(),
+                        );
+                        fields.insert(
+                            "target_path".to_owned(),
+                            output.copied.new_relative_path.clone(),
+                        );
+                        fields.insert(
+                            "copied_files".to_owned(),
+                            output.copied.copied_file_count.to_string(),
+                        );
+                        fields.insert(
+                            "copied_entities".to_owned(),
+                            output.copied.copied_entity_count.to_string(),
+                        );
+                    },
+                );
+                sink.emit(CoreEvent::FolderCreated {
+                    relative_path: output.copied.new_relative_path.clone(),
+                });
+                for subdir in &output.created_subdirectories {
+                    sink.emit(CoreEvent::FolderCreated {
+                        relative_path: subdir.clone(),
+                    });
+                }
+                for (relative_path, revision, meta) in &output.created_entities {
+                    sink.emit(CoreEvent::EntityCreated {
+                        block_count: Some(meta.block_count),
+                        entity_directive: meta.entity_directive.clone(),
+                        entity_id: meta.entity_id.clone(),
+                        modified: Some(meta.modified.clone()),
+                        relative_path: relative_path.clone(),
+                        revision: Some(revision.clone()),
+                        title: meta.title.clone(),
+                    });
+                }
+                for (relative_path, revision) in &output.created_non_nom_files {
+                    sink.emit(CoreEvent::VaultFileChanged {
+                        change_kind: VaultFileChangeKind::Created,
+                        relative_path: relative_path.clone(),
+                        revision: Some(revision.clone()),
+                    });
+                }
+            },
+        )?;
+        Ok(output.copied)
+    }
+
     /// Copies a `.nom` or non-`.nom` vault file through the five-stage pipeline without overwriting
     /// existing targets, assigning a fresh Base62 entity ID to Layer-1-valid `.nom` copies.
     ///
@@ -1505,6 +1817,94 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
         )
     }
+}
+
+/// Allocates a Base62 entity ID unique against both `SQLite` and already-allocated IDs in this batch.
+fn allocate_batch_unique_entity_id(
+    index: &IndexService,
+    allocated_ids: &mut BTreeSet<String>,
+) -> Result<String, CoreError> {
+    for _ in 0..32 {
+        let candidate = index.allocate_unique_entity_id()?;
+        if allocated_ids.insert(candidate.clone()) {
+            return Ok(candidate);
+        }
+    }
+    Err(CoreError::DuplicateEntityId)
+}
+
+/// Enforces [`MAX_COPY_FOLDER_BYTES`] on cumulative read bytes during recursive folder copying.
+fn ensure_copy_folder_byte_budget(total_bytes: u64) -> Result<(), CoreError> {
+    if total_bytes > MAX_COPY_FOLDER_BYTES {
+        return Err(CoreError::BinaryFileTooLarge {
+            length: usize::try_from(total_bytes).unwrap_or(usize::MAX),
+            max_length: usize::try_from(MAX_COPY_FOLDER_BYTES).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(())
+}
+
+/// Writes planned subdirectories and files for a recursive folder copy into an empty target folder.
+fn persist_copied_folder_contents(
+    files: &FileStore,
+    subdirectories: &[RelativeFolderPath],
+    planned_files: Vec<PreparedFolderCopyFile>,
+    source_folder: RelativeFolderPath,
+    target_folder: RelativeFolderPath,
+) -> Result<PersistedFolderCopy, CoreError> {
+    let mut created_subdirectories = Vec::with_capacity(subdirectories.len());
+    for subdir in subdirectories {
+        files.create_folder(subdir)?;
+        created_subdirectories.push(subdir.as_str().to_owned());
+    }
+
+    let copied_file_count = planned_files.len();
+    let mut nom_files = Vec::new();
+    let mut created_non_nom_files = Vec::new();
+    for file_plan in planned_files {
+        match file_plan {
+            PreparedFolderCopyFile::NomValid {
+                directive,
+                entity_id,
+                formatted,
+                parsed,
+                target_nom,
+            } => {
+                let target_absolute = files.prepare_create_target_for_write(target_nom.as_str())?;
+                let stat = files.write_nom_atomically_new(&target_absolute, &formatted)?;
+                let revision = Revision::from_bytes(formatted.as_bytes()).into_string();
+                nom_files.push(PersistedCopiedNomFile {
+                    directive,
+                    entity_id,
+                    parsed,
+                    revision,
+                    stat,
+                    target_nom,
+                });
+            }
+            PreparedFolderCopyFile::NomRaw { raw_source, target } => {
+                let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
+                let _ = files.write_nom_atomically_new(&target_absolute, &raw_source)?;
+                let revision = Revision::from_bytes(raw_source.as_bytes()).into_string();
+                created_non_nom_files.push((target.as_str().to_owned(), revision));
+            }
+            PreparedFolderCopyFile::Binary { bytes, target } => {
+                let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
+                files.write_copied_bytes_atomically_new(&target_absolute, &bytes)?;
+                let revision = Revision::from_bytes(&bytes).into_string();
+                created_non_nom_files.push((target.as_str().to_owned(), revision));
+            }
+        }
+    }
+
+    Ok(PersistedFolderCopy {
+        copied_file_count,
+        created_non_nom_files,
+        created_subdirectories,
+        nom_files,
+        source_folder,
+        target_folder,
+    })
 }
 
 /// Builds a best-effort sorted folder list guaranteeing `created_folder` and its ancestor prefixes

@@ -14,7 +14,6 @@
  *                   ("Window as a Shell") with opt-in Left/Right/Bottom drawers.
  */
 
-import { writeClipboardTextWithFallback } from "../shared/clipboard.js";
 import { createContextMenu } from "../shared/context_menu.js";
 import { findSplitNode } from "../tiling/bsp_tree.js";
 import { createTileDragController } from "../tiling/drag_controller.js";
@@ -33,6 +32,7 @@ import {
     createWindowChromeController,
     logShellListenerError,
 } from "./chrome_bindings.js";
+import { createShellClipboardController } from "./clipboard.js";
 import { createShellCommandRegistry } from "./command_registry.js";
 import { createShellDataTransferController } from "./data_transfer.js";
 import {
@@ -153,16 +153,32 @@ export function createShellHost(options) {
     const notify = (message, tone = "info", undoHandler = null) =>
         toastController.show(message, tone, undoHandler);
 
-    const copyText = (text) => {
+    const clipboardController = createShellClipboardController({
+        documentObject,
+        emit,
+        getTransport: () => state.transport,
+        getVaultEpoch: () => state.activeVaultEpoch,
+        globalObject,
+        isDisposed: () => state.disposed,
+        onError: (topic, error) => logShellListenerError(state, topic, error),
+        workspaceStore,
+    });
+    disposers.push(() => clipboardController.dispose());
+    addListener(globalObject, "focus", () => {
+        if (!state.disposed) {
+            void clipboardController.syncFromOs();
+        }
+    });
+
+    /**
+     * @param {string} text
+     * @param {{ sourcePluginId: string | null, sourceWindowId?: string | null }} [writerContext]
+     */
+    const copyText = (text, writerContext = { sourcePluginId: null }) => {
         if (state.disposed) {
             return Promise.resolve(false);
         }
-        return writeClipboardTextWithFallback(text, {
-            documentObject,
-            globalObject,
-            isDisposed: () => state.disposed,
-            transport: state.transport,
-        });
+        return clipboardController.writeText(text, writerContext);
     };
 
     let sessionStateController = /** @type {any} */ (null);
@@ -203,6 +219,7 @@ export function createShellHost(options) {
     });
 
     const actions = createShellHostActions({
+        clipboardController,
         closeShortcutsModal,
         commandRegistry,
         contextMenu,
@@ -279,6 +296,8 @@ export function createShellHost(options) {
         globalObject,
         onFocusWindow: (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: false }),
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
+        onRegisterClipboardTarget: (windowId, pluginId, spec) =>
+            clipboardController.registerClipboardTarget(windowId, pluginId, spec),
         onResetSplitRatio: (splitId) =>
             workspaceStore.setSplitRatio(workspaceStore.getActiveWorkspaceId(), splitId, 0.5),
         onSpawnType: actions.launchWindowFromRibbon,
@@ -299,6 +318,7 @@ export function createShellHost(options) {
                 dragController?.startWindowDrag(event, windowId);
             }
         },
+        onUnregisterClipboardWindow: (windowId) => clipboardController.unregisterWindow(windowId),
         onWindowAction: actions.handleWindowAction,
         store: workspaceStore,
     });
@@ -433,8 +453,14 @@ export function createShellHost(options) {
     disposers.push(
         unsubscribeStore,
         on("config:changed", () => viewport.renderRibbon()),
-        on("vault:opened", () => dataTransferController.cancel()),
-        on("vault:closed", () => dataTransferController.cancel())
+        on("vault:opened", () => {
+            dataTransferController.cancel();
+            clipboardController.onVaultEpochChanged(state.activeVaultEpoch);
+        }),
+        on("vault:closed", () => {
+            dataTransferController.cancel();
+            clipboardController.onVaultEpochChanged(state.activeVaultEpoch);
+        })
     );
 
     vaultController = createVaultViewController({
@@ -465,6 +491,7 @@ export function createShellHost(options) {
 
     pluginManager = createShellPluginManager({
         autoSaveDebounceMs: options.autoSaveDebounceMs,
+        clipboardController,
         closeWindowById: actions.closeWindowById,
         commandRegistry,
         contextMenu,

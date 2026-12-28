@@ -218,6 +218,20 @@ interface VaultMutationResult {
     vault: VaultEntry;
 }
 
+/** Metadata-only native OS clipboard freshness fingerprint DTO. */
+interface OsClipboardFingerprint {
+    byteLength: number;
+    fingerprint: string;
+    itemCount: number;
+    kind: "empty" | "files" | "text";
+}
+
+/** Bounded native OS clipboard snapshot DTO returned on explicit paste/read. */
+interface OsClipboardSnapshot extends OsClipboardFingerprint {
+    paths: string[] | null;
+    text: string | null;
+}
+
 /** Native OS file dialog filter group. */
 interface FilePickerFilter {
     extensions: string[];
@@ -262,6 +276,10 @@ interface StratomiconTransport {
     closeVault: () => Promise<RuntimeStatus>;
     closeWindow: () => Promise<null>;
     configureWebdavSync?: (request: ConfigureWebDavSyncRequest) => Promise<WebDavSyncConfig>;
+    copyFolder?: (
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<CopiedFolder>;
     copyVaultFile?: (
         sourceRelativePath: string,
         targetRelativePath: string
@@ -358,6 +376,11 @@ interface StratomiconTransport {
         pluginId: string,
         expectedVaultEpoch?: number | null
     ) => Promise<WorkspaceStateMutation>;
+    pluginCopyFolder?: (
+        pluginId: string,
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<CopiedFolder>;
     pluginCopyVaultFile?: (
         pluginId: string,
         sourceRelativePath: string,
@@ -537,6 +560,8 @@ interface StratomiconTransport {
     purgeVaultHistory?: () => Promise<PurgeHistoryResult>;
     queryVault: (query?: VaultQuery) => Promise<QueryResult>;
     readSystemFileGrantBase64?: (token: string) => Promise<SystemFileBinary>;
+    readClipboardFingerprint?: () => Promise<OsClipboardFingerprint | null>;
+    readClipboardSnapshot?: () => Promise<OsClipboardSnapshot | null>;
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
     removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
@@ -696,6 +721,11 @@ interface ScopedPluginTransport {
         pluginId: string,
         expectedVaultEpoch?: number | null
     ) => Promise<WorkspaceStateMutation>;
+    pluginCopyFolder: (
+        pluginId: string,
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<CopiedFolder>;
     pluginCopyVaultFile: (
         pluginId: string,
         sourceRelativePath: string,

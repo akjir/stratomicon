@@ -9,8 +9,10 @@
  */
 
 import {
+    copyOrCutGalleryImage,
     handleExternalOsDrop,
     importBrowserImageFiles,
+    pasteIntoGallery,
     runImageMutationAction,
 } from "./gallery_actions.js";
 import { renderDetailsDrawer, renderFoldersAndFiltersDrawer } from "./gallery_drawers.js";
@@ -237,10 +239,19 @@ export function createGalleryWorkspaceController(options) {
         }
         const selectedEntry =
             allImages.find((entry) => entry.relativePath === pane.selectedPath) ?? null;
+        const clipInfo = shell.clipboard?.getInfo?.() ?? null;
+        const canPaste = Boolean(
+            clipInfo?.hasContent &&
+                Array.isArray(clipInfo.types) &&
+                (clipInfo.types.includes("stratomicon/vault-files") ||
+                    clipInfo.types.includes("stratomicon/system-fs-entries"))
+        );
         renderDetailsDrawer({
+            canPaste,
             container: pane.detailsDrawerContainer,
             dimensionsByPath,
             documentObject,
+            onCopy: (entry) => void copyOrCutGalleryImage(actionDeps, entry, "copy"),
             onCopyNomBlock: (entry) => {
                 void shell
                     .copyText(
@@ -262,9 +273,8 @@ export function createGalleryWorkspaceController(options) {
                     }
                 });
             },
+            onCut: (entry) => void copyOrCutGalleryImage(actionDeps, entry, "cut"),
             onDelete: (entry) => void runImageMutationAction(actionDeps, pane, "delete", entry),
-            onDuplicate: (entry) =>
-                void runImageMutationAction(actionDeps, pane, "duplicate", entry),
             onMove: (entry) => void runImageMutationAction(actionDeps, pane, "move", entry),
             onOpenExternally: (entry) => {
                 void transport?.openFileExternally?.(entry.relativePath).catch((error) => {
@@ -279,6 +289,7 @@ export function createGalleryWorkspaceController(options) {
             onOpenImage: (entry, newWindow) => {
                 openImageViaShell(pane, entry.relativePath, newWindow);
             },
+            onPaste: () => void pasteIntoGallery(actionDeps, pane),
             onRename: (entry) => void runImageMutationAction(actionDeps, pane, "rename", entry),
             onRevealInExplorer: (entry) => {
                 void transport?.revealFileInExplorer?.(entry.relativePath).catch((error) => {
@@ -712,6 +723,78 @@ export function createGalleryWorkspaceController(options) {
             pane.disposers.push(
                 windowShell.onExternalFileDrop((dropEvent) => {
                     void handleExternalOsDrop(actionDeps, pane, dropEvent);
+                })
+            );
+        }
+        if (typeof windowShell.registerClipboardTarget === "function") {
+            pane.disposers.push(
+                windowShell.registerClipboardTarget({
+                    accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+                    onCopy: () => {
+                        const selected =
+                            allImages.find((entry) => entry.relativePath === pane.selectedPath) ??
+                            null;
+                        if (selected === null) {
+                            return null;
+                        }
+                        return {
+                            dataByType: {
+                                "stratomicon/vault-files": {
+                                    entries: [
+                                        {
+                                            isDir: false,
+                                            mimeType: selected.mimeType ?? null,
+                                            relativePath: selected.relativePath,
+                                        },
+                                    ],
+                                },
+                                "text/plain": selected.relativePath,
+                            },
+                            effect: "copy",
+                            types: ["stratomicon/vault-files", "text/plain"],
+                        };
+                    },
+                    onCut: () => {
+                        const selected =
+                            allImages.find((entry) => entry.relativePath === pane.selectedPath) ??
+                            null;
+                        if (selected === null) {
+                            return null;
+                        }
+                        return {
+                            dataByType: {
+                                "stratomicon/vault-files": {
+                                    entries: [
+                                        {
+                                            isDir: false,
+                                            mimeType: selected.mimeType ?? null,
+                                            relativePath: selected.relativePath,
+                                        },
+                                    ],
+                                },
+                                "text/plain": selected.relativePath,
+                            },
+                            effect: "cut",
+                            types: ["stratomicon/vault-files", "text/plain"],
+                        };
+                    },
+                    onPaste: (payload) => pasteIntoGallery(actionDeps, pane, payload),
+                    onProbe: (info) =>
+                        Boolean(
+                            info?.hasContent &&
+                                Array.isArray(info.types) &&
+                                (info.types.includes("stratomicon/vault-files") ||
+                                    info.types.includes("stratomicon/system-fs-entries"))
+                        ),
+                })
+            );
+        }
+        if (typeof shell.on === "function") {
+            pane.disposers.push(
+                shell.on("clipboard:changed", () => {
+                    if (!disposed && openWindows.has(pane.windowId)) {
+                        syncDetailsDrawer(pane);
+                    }
                 })
             );
         }

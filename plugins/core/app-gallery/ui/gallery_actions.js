@@ -295,11 +295,177 @@ export async function handleExternalOsDrop(deps, pane, dropEvent) {
 }
 
 /**
- * Runs a validated CRUD action (`rename`, `move`, `duplicate`, `delete`) on one vault image,
+ * Copies or cuts a selected vault image to the unified Shell clipboard (`stratomicon/vault-files`
+ * plus `text/plain` relative-path fallback).
+ * @param {GalleryActionDeps} deps Workspace dependencies.
+ * @param {VaultFileEntry} entry Selected vault image entry.
+ * @param {"copy" | "cut"} effect Clipboard effect.
+ * @returns {Promise<boolean>}
+ */
+export async function copyOrCutGalleryImage(deps, entry, effect) {
+    const { shell } = deps;
+    if (deps.isDisposed() || !entry || typeof entry.relativePath !== "string") {
+        return false;
+    }
+    if (typeof shell.clipboard?.write !== "function") {
+        return false;
+    }
+    const info = await shell.clipboard.write({
+        dataByType: {
+            "stratomicon/vault-files": {
+                entries: [
+                    {
+                        isDir: false,
+                        mimeType: entry.mimeType ?? null,
+                        relativePath: entry.relativePath,
+                    },
+                ],
+            },
+            "text/plain": entry.relativePath,
+        },
+        effect,
+        types: ["stratomicon/vault-files", "text/plain"],
+    });
+    if (info !== null && !deps.isDisposed()) {
+        shell.notify(
+            effect === "cut" ? `Cut ${entry.fileName}.` : `Copied ${entry.fileName}.`,
+            "info"
+        );
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Pastes vault images (copy or move on cut) or external OS image files into the active gallery folder.
+ * @param {GalleryActionDeps} deps Workspace dependencies.
+ * @param {GalleryActionPaneTarget} pane Target Gallery pane.
+ * @param {ClipboardPayload | null} [explicitPayload] Optional pre-read clipboard payload.
+ * @returns {Promise<{ accepted: boolean, consumeCut: boolean, effect: "copy" | "cut" | "none" }>}
+ */
+export async function pasteIntoGallery(deps, pane, explicitPayload = null) {
+    const { dimensionsByPath, filesApi, shell } = deps;
+    const none = { accepted: false, consumeCut: false, effect: /** @type {"none"} */ ("none") };
+    if (deps.isDisposed() || !deps.isPaneOpen(pane.windowId)) {
+        return none;
+    }
+    const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+    const isStale = () =>
+        deps.isDisposed() ||
+        !deps.isPaneOpen(pane.windowId) ||
+        (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch);
+
+    const payload =
+        explicitPayload ??
+        (typeof shell.clipboard?.read === "function" ? await shell.clipboard.read() : null);
+    if (isStale() || !payload || typeof payload !== "object") {
+        return none;
+    }
+
+    const vaultEntries = payload.dataByType?.["stratomicon/vault-files"]?.entries ?? null;
+    if (Array.isArray(vaultEntries) && vaultEntries.length > 0 && filesApi) {
+        const imageEntries = vaultEntries.filter(
+            (entry) =>
+                entry &&
+                !entry.isDir &&
+                typeof entry.relativePath === "string" &&
+                isImageRelativePath(entry.relativePath)
+        );
+        if (imageEntries.length > 0) {
+            const isCut = payload.effect === "cut";
+            const workingPaths = new Set(deps.getAllVaultPaths());
+            let changedCount = 0;
+            /** @type {string | null} */
+            let lastTarget = null;
+            for (const entry of imageEntries) {
+                if (isStale()) {
+                    return none;
+                }
+                const fileName = extractFileName(entry.relativePath);
+                const destFolder =
+                    pane.activeFolder !== null
+                        ? pane.activeFolder
+                        : extractParentFolder(entry.relativePath);
+                if (isCut) {
+                    const desiredPath = destFolder ? `${destFolder}/${fileName}` : fileName;
+                    if (desiredPath === entry.relativePath) {
+                        continue;
+                    }
+                    const targetPath = buildUniqueImportTargetPath(workingPaths, destFolder, fileName);
+                    const moved = await filesApi.moveVaultFile(entry.relativePath, targetPath);
+                    if (isStale()) {
+                        return none;
+                    }
+                    rekeyDimensions(dimensionsByPath, entry.relativePath, moved.newRelativePath);
+                    workingPaths.delete(entry.relativePath);
+                    workingPaths.add(moved.newRelativePath);
+                    lastTarget = moved.newRelativePath;
+                    changedCount += 1;
+                } else {
+                    const targetPath = buildUniqueImportTargetPath(workingPaths, destFolder, fileName);
+                    const copied = await filesApi.copyVaultFile(entry.relativePath, targetPath);
+                    if (isStale()) {
+                        return none;
+                    }
+                    workingPaths.add(copied.relativePath);
+                    lastTarget = copied.relativePath;
+                    changedCount += 1;
+                }
+            }
+            if (changedCount > 0) {
+                if (explicitPayload === null && isCut && typeof shell.clipboard?.consumeCut === "function") {
+                    shell.clipboard.consumeCut(payload.id);
+                }
+                pane.selectedPath = lastTarget;
+                await deps.refreshVaultImages();
+                if (!isStale()) {
+                    shell.notify(
+                        isCut
+                            ? changedCount === 1
+                                ? "Moved 1 image."
+                                : `Moved ${changedCount} images.`
+                            : changedCount === 1
+                              ? "Pasted 1 image."
+                              : `Pasted ${changedCount} images.`,
+                        "success"
+                    );
+                    deps.onStateChanged();
+                }
+                return {
+                    accepted: true,
+                    consumeCut: isCut,
+                    effect: isCut ? "cut" : "copy",
+                };
+            }
+            return none;
+        }
+    }
+
+    const systemEntries = payload.dataByType?.["stratomicon/system-fs-entries"]?.entries ?? null;
+    if (Array.isArray(systemEntries) && systemEntries.length > 0) {
+        const imagePaths = systemEntries
+            .filter(
+                (entry) =>
+                    entry &&
+                    !entry.isDir &&
+                    typeof entry.path === "string" &&
+                    isImageRelativePath(entry.path)
+            )
+            .map((entry) => entry.path);
+        if (imagePaths.length > 0) {
+            await handleExternalOsDrop(deps, pane, { paths: imagePaths });
+            return { accepted: true, consumeCut: false, effect: "copy" };
+        }
+    }
+    return none;
+}
+
+/**
+ * Runs a validated CRUD action (`rename`, `move`, `delete`) on one vault image,
  * verifying `vaultEpoch` and pane liveness across interactive prompt/confirm awaits.
  * @param {GalleryActionDeps} deps Workspace dependencies.
  * @param {GalleryActionPaneTarget} pane Active Gallery pane.
- * @param {"rename" | "move" | "duplicate" | "delete"} action Mutation action kind.
+ * @param {"rename" | "move" | "delete"} action Mutation action kind.
  * @param {VaultFileEntry} entry Target vault image entry.
  */
 export async function runImageMutationAction(deps, pane, action, entry) {
@@ -409,21 +575,6 @@ export async function runImageMutationAction(deps, pane, action, entry) {
             await deps.refreshVaultImages();
             if (!isStale()) {
                 shell.notify(`Moved image to ${moved.newRelativePath}.`, "success");
-            }
-        } else if (action === "duplicate") {
-            const targetPath = buildUniqueImportTargetPath(
-                deps.getAllVaultPaths(),
-                extractParentFolder(entry.relativePath),
-                entry.fileName
-            );
-            const copied = await filesApi.copyVaultFile(entry.relativePath, targetPath);
-            if (isStale()) {
-                return;
-            }
-            pane.selectedPath = copied.relativePath;
-            await deps.refreshVaultImages();
-            if (!isStale()) {
-                shell.notify(`Duplicated image as ${copied.fileName}.`, "success");
             }
         } else if (action === "delete") {
             const confirmed = await shell.showConfirm({

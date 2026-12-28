@@ -33,9 +33,11 @@ export function createSandboxWindowTransferController(runtimeDeps) {
     const MAX_DROP_TARGETS = 8;
     const MAX_TRANSFER_TYPES = 8;
     const STANDARD_TYPES = new Set([
+        "stratomicon/nom-blocks",
         "stratomicon/nom-entities",
         "stratomicon/system-fs-entries",
         "stratomicon/vault-files",
+        "text/plain",
     ]);
     const CUSTOM_TYPE_PATTERN = /^plugin:[a-z][a-z0-9-]{0,31}\/[a-z][a-z0-9._-]{0,63}$/;
 

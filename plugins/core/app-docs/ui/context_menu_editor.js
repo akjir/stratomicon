@@ -35,11 +35,11 @@ const NON_TEXT_INPUT_TYPES = new Set([
 /**
  * Builds context menu items for one building block card in Edit mode.
  * @param {string} blockId Target block ID.
- * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, clipboardInfo?: Readonly<ClipboardInfo> | null, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildBlockMenuItems(blockId, context) {
-    const { actions, pane, paneId, state } = context;
+    const { actions, clipboardInfo = null, pane, paneId, state } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
     const activeEntity = pane.draftFile?.entity ?? pane.activeDetail?.file.entity ?? null;
     if (activeEntity === null) {
@@ -55,6 +55,19 @@ export function buildBlockMenuItems(blockId, context) {
         findBlockRule(state.activeSchema, activeEntity.directive, targetBlock.directive) !== null;
     const totalBlocks = activeEntity.blocks.length;
     const quickAddDirective = resolveQuickAddBlockDirective(state.activeSchema, activeEntity);
+    const hasBlockClipboard = Boolean(
+        clipboardInfo?.hasContent &&
+            Array.isArray(clipboardInfo.types) &&
+            clipboardInfo.types.includes("stratomicon/nom-blocks")
+    );
+    const pasteAsItems =
+        typeof actions.resolvePasteAsItems === "function"
+            ? actions.resolvePasteAsItems({
+                  insertIndex: blockIndex + 1,
+                  paneId,
+                  surface: "nom-editor",
+              })
+            : [];
     /** @type {Array<ContextMenuItem>} */
     const items = [];
     if (selectedText.length > 0) {
@@ -80,6 +93,38 @@ export function buildBlockMenuItems(blockId, context) {
         },
         { type: "separator" },
         {
+            label: "Cut block",
+            onSelect: () => actions.cutBlock?.(blockIndex, paneId),
+            shortcut: "Ctrl+X",
+        },
+        {
+            label: "Copy block",
+            onSelect: () => actions.copyBlock?.(blockIndex, paneId),
+            shortcut: "Ctrl+C",
+        }
+    );
+    if (hasBlockClipboard) {
+        items.push(
+            {
+                label: "Paste block above",
+                onSelect: () => actions.pasteBlock?.(blockIndex, paneId),
+            },
+            {
+                label: "Paste block below",
+                onSelect: () => actions.pasteBlock?.(blockIndex + 1, paneId),
+                shortcut: "Ctrl+V",
+            }
+        );
+    }
+    if (pasteAsItems.length > 0) {
+        items.push({
+            children: pasteAsItems,
+            label: "Paste as",
+        });
+    }
+    items.push(
+        { type: "separator" },
+        {
             disabled: blockIndex === 0,
             label: "Move up",
             onSelect: () => actions.moveBlock(blockIndex, -1, paneId),
@@ -88,10 +133,6 @@ export function buildBlockMenuItems(blockId, context) {
             disabled: blockIndex === totalBlocks - 1,
             label: "Move down",
             onSelect: () => actions.moveBlock(blockIndex, 1, paneId),
-        },
-        {
-            label: "Duplicate block",
-            onSelect: () => actions.duplicateBlock(blockIndex, paneId),
         }
     );
     if (quickAddDirective !== null) {
@@ -128,12 +169,13 @@ export function buildBlockMenuItems(blockId, context) {
  * Builds inline formatting and selection context menu items for text inputs and textareas.
  * Read-only fields omit formatting controls and expose only copy and select-all actions.
  * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Target text field.
- * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state?: AppBaseState }} context Action callbacks and selection text.
+ * @param {{ actions: AppBaseContextMenuActions, clipboardInfo?: Readonly<ClipboardInfo> | null, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state?: AppBaseState }} context Action callbacks and selection text.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildInputMenuItems(inputElement, context) {
-    const { actions } = context;
+    const { actions, clipboardInfo = null, paneId } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
+    const hasClipboardContent = Boolean(clipboardInfo?.hasContent);
     const selectAllItem = {
         label: "Select all",
         onSelect: () => {
@@ -165,17 +207,51 @@ export function buildInputMenuItems(inputElement, context) {
             selectAllItem,
         ];
     }
-    if (isPlainUnformattedInput(inputElement)) {
-        return selectedText.length > 0
-            ? [
-                  {
-                      label: "Copy",
-                      onSelect: () => actions.copyText(selectedText, "selection"),
-                      shortcut: "Ctrl+C",
-                  },
-                  selectAllItem,
-              ]
-            : [selectAllItem];
+    const isPlain = isPlainUnformattedInput(inputElement);
+    const pasteAsItems =
+        typeof actions.resolvePasteAsItems === "function"
+            ? actions.resolvePasteAsItems({
+                  inputElement,
+                  paneId,
+                  surface: "text-input",
+              })
+            : [];
+    const buildClipboardInputItems = () => {
+        /** @type {Array<ContextMenuItem>} */
+        const clipItems = [];
+        if (selectedText.length > 0) {
+            clipItems.push(
+                {
+                    label: "Cut",
+                    onSelect: () => actions.cutInputSelection?.(inputElement),
+                    shortcut: "Ctrl+X",
+                },
+                {
+                    label: "Copy",
+                    onSelect: () => actions.copyText(selectedText, "selection"),
+                    shortcut: "Ctrl+C",
+                }
+            );
+        }
+        if (hasClipboardContent && typeof actions.pasteIntoInput === "function") {
+            clipItems.push({
+                label: "Paste",
+                onSelect: () => actions.pasteIntoInput?.(inputElement, isPlain),
+                shortcut: "Ctrl+V",
+            });
+        }
+        if (pasteAsItems.length > 0) {
+            clipItems.push({
+                children: pasteAsItems,
+                label: "Paste as",
+            });
+        }
+        return clipItems;
+    };
+    if (isPlain) {
+        const plainItems = buildClipboardInputItems();
+        plainItems.push(selectAllItem);
+        return plainItems;
     }
     /** @type {Array<ContextMenuItem>} */
     const items = [
@@ -210,15 +286,9 @@ export function buildInputMenuItems(inputElement, context) {
             shortcut: "Ctrl+L",
         },
         { type: "separator" },
+        ...buildClipboardInputItems(),
+        selectAllItem,
     ];
-    if (selectedText.length > 0) {
-        items.push({
-            label: "Copy",
-            onSelect: () => actions.copyText(selectedText, "selection"),
-            shortcut: "Ctrl+C",
-        });
-    }
-    items.push(selectAllItem);
     return items;
 }
 
@@ -318,6 +388,13 @@ export function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
             onSelect: () => actions.copyText(blockDisplayText, isCodeBlock ? "code" : "text"),
         });
     }
+    const blockIndex = activeEntity.blocks.findIndex((candidate) => candidate.id === blockId);
+    if (blockIndex >= 0 && typeof actions.copyBlock === "function") {
+        items.push({
+            label: "Copy block",
+            onSelect: () => actions.copyBlock?.(blockIndex, paneId),
+        });
+    }
     items.push(
         { type: "separator" },
         {
@@ -336,11 +413,11 @@ export function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
 
 /**
  * Builds general workspace context menu items for clicks outside specific items.
- * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, clipboardInfo?: Readonly<ClipboardInfo> | null, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function buildWorkspaceMenuItems(context) {
-    const { actions, pane, paneId } = context;
+    const { actions, clipboardInfo = null, pane, paneId } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
     /** @type {Array<ContextMenuItem>} */
     const items = [];
@@ -375,6 +452,32 @@ export function buildWorkspaceMenuItems(context) {
                     items.push({
                         label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()}`,
                         onSelect: () => actions.addBlock(quickAddDirective, null, paneId),
+                    });
+                }
+                if (
+                    clipboardInfo?.hasContent &&
+                    Array.isArray(clipboardInfo.types) &&
+                    clipboardInfo.types.includes("stratomicon/nom-blocks") &&
+                    typeof actions.pasteBlock === "function"
+                ) {
+                    items.push({
+                        label: "Paste block",
+                        onSelect: () => actions.pasteBlock?.(null, paneId),
+                        shortcut: "Ctrl+V",
+                    });
+                }
+                const workspacePasteAs =
+                    typeof actions.resolvePasteAsItems === "function"
+                        ? actions.resolvePasteAsItems({
+                              insertIndex: null,
+                              paneId,
+                              surface: "nom-editor",
+                          })
+                        : [];
+                if (workspacePasteAs.length > 0) {
+                    items.push({
+                        children: workspacePasteAs,
+                        label: "Paste as",
                     });
                 }
             }
@@ -448,7 +551,7 @@ export function isTextInputElement(node) {
  * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Raw `.nom` textarea element.
  * @param {ContextMenuItem} selectAllItem Reusable select-all menu item.
  * @param {string} selectedText Currently selected text inside the editor.
- * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string }} context Workspace context.
+ * @param {{ actions: AppBaseContextMenuActions, clipboardInfo?: Readonly<ClipboardInfo> | null, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string }} context Workspace context.
  * @returns {Array<ContextMenuItem>}
  */
 function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, context) {
@@ -505,10 +608,38 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
     }
     editItems.push({ type: "separator" });
     if (selectedText.length > 0) {
+        editItems.push(
+            {
+                label: "Cut",
+                onSelect: () => actions.cutInputSelection?.(inputElement),
+                shortcut: "Ctrl+X",
+            },
+            {
+                label: "Copy",
+                onSelect: () => actions.copyText(selectedText, "selection"),
+                shortcut: "Ctrl+C",
+            }
+        );
+    }
+    if (context.clipboardInfo?.hasContent && typeof actions.pasteIntoInput === "function") {
         editItems.push({
-            label: "Copy",
-            onSelect: () => actions.copyText(selectedText, "selection"),
-            shortcut: "Ctrl+C",
+            label: "Paste",
+            onSelect: () => actions.pasteIntoInput?.(inputElement, true),
+            shortcut: "Ctrl+V",
+        });
+    }
+    const rawPasteAs =
+        typeof actions.resolvePasteAsItems === "function"
+            ? actions.resolvePasteAsItems({
+                  inputElement,
+                  paneId,
+                  surface: "raw-editor",
+              })
+            : [];
+    if (rawPasteAs.length > 0) {
+        editItems.push({
+            children: rawPasteAs,
+            label: "Paste as",
         });
     }
     editItems.push(

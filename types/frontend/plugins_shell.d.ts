@@ -797,6 +797,184 @@ interface ExternalTransferWindowBridge {
     ) => Promise<unknown>;
 }
 
+/** Clipboard operation effect (`"copy"` or `"cut"`). */
+type ClipboardEffect = "copy" | "cut";
+
+/** Privacy-safe metadata describing the active Shell clipboard item without exposing full payloads. */
+interface ClipboardInfo {
+    createdAtMs: number;
+    effect: ClipboardEffect;
+    hasContent: boolean;
+    hints: Readonly<Record<string, unknown>>;
+    id: string | null;
+    itemCount: number;
+    preview: Readonly<{ count: number | null; icon: string | null; label: string }>;
+    revision: number;
+    sourceOrigin: "internal" | "os";
+    sourcePluginId: string | null;
+    sourceWindowId: string | null;
+    types: ReadonlyArray<string>;
+}
+
+/** Authorized clipboard payload returned by `shell.clipboard.read()` and passed to paste targets/actions. */
+interface ClipboardReadResult {
+    dataByType: Readonly<Record<string, any>>;
+    effect: ClipboardEffect;
+    hints: Readonly<Record<string, unknown>>;
+    id: string;
+    itemCount: number;
+    payload: unknown;
+    preview: Readonly<{ count: number | null; icon: string | null; label: string }>;
+    revision: number;
+    samePluginMeta: Readonly<Record<string, unknown>> | null;
+    sourceOrigin: "internal" | "os";
+    sourcePluginId: string | null;
+    sourceWindowId: string | null;
+    text: string | null;
+    types: ReadonlyArray<string>;
+}
+
+type ClipboardPayload = ClipboardReadResult;
+
+/** Normalized outcome returned by clipboard paste targets and contextual paste actions. */
+interface ClipboardPasteResult {
+    accepted: boolean;
+    consumeCut: boolean;
+    effect: "copy" | "cut" | "none";
+    message: string | null;
+}
+
+/** Executable menu entry returned by `shell.clipboard.resolvePasteMenu(...)`. */
+interface ClipboardPasteMenuItem {
+    actionId: string;
+    icon: string | null;
+    label: string;
+    priority: number;
+    run: () => Promise<Readonly<ClipboardPasteResult>>;
+}
+
+/** Write specification accepted by `shell.clipboard.write(...)`. */
+interface ClipboardWriteSpec {
+    dataByType?: Record<string, unknown>;
+    effect?: ClipboardEffect;
+    hints?: Record<string, unknown> | null;
+    osText?: string | null;
+    payload?: unknown;
+    preview?: { count?: number | null; icon?: string | null; label?: string } | null;
+    samePluginMeta?: Record<string, unknown> | null;
+    syncToOs?: boolean;
+    text?: string | null;
+    types?: ReadonlyArray<string>;
+}
+
+/** Contextual paste action specification registered via `shell.clipboard.registerAction(...)`. */
+interface ClipboardActionSpec {
+    accepts: ReadonlyArray<string>;
+    icon?: string | null;
+    id: string;
+    label: string;
+    priority?: number;
+    run: (
+        payload: Readonly<ClipboardReadResult>,
+        surfaceContext: Record<string, any>
+    ) =>
+        | Promise<boolean | Partial<ClipboardPasteResult> | null | undefined>
+        | boolean
+        | Partial<ClipboardPasteResult>
+        | null
+        | undefined;
+    surfaces?: ReadonlyArray<string>;
+    whenHints?: Record<string, unknown> | null;
+}
+
+/** Per-window clipboard target registered via `windowShell.registerClipboardTarget(...)`. */
+interface ClipboardTargetSpec {
+    accepts?: ReadonlyArray<string>;
+    onCopy?: () => Promise<ClipboardWriteSpec | boolean | null | undefined> | ClipboardWriteSpec | boolean | null | undefined;
+    onCut?: () => Promise<ClipboardWriteSpec | boolean | null | undefined> | ClipboardWriteSpec | boolean | null | undefined;
+    onPaste?: (
+        payload: Readonly<ClipboardReadResult>,
+        surfaceContext: Record<string, any>
+    ) =>
+        | Promise<boolean | Partial<ClipboardPasteResult> | null | undefined>
+        | boolean
+        | Partial<ClipboardPasteResult>
+        | null
+        | undefined;
+    onProbe?: (
+        info: Readonly<ClipboardInfo>,
+        surfaceContext: Record<string, any>
+    ) => Promise<boolean> | boolean;
+    priority?: number;
+}
+
+/** Unified host-brokered clipboard API exposed as `context.shell.clipboard`. */
+interface ShellClipboardApi {
+    clear: () => Promise<boolean> | boolean;
+    consumeCut: (expectedItemId?: string | null) => Promise<boolean> | boolean;
+    executeAction?: (
+        actionId: string,
+        surfaceContext?: Record<string, any>
+    ) => Promise<Readonly<ClipboardPasteResult>>;
+    getInfo: () => Readonly<ClipboardInfo>;
+    paste: (surfaceContext?: Record<string, any>) => Promise<Readonly<ClipboardPasteResult>>;
+    read: () => Promise<Readonly<ClipboardReadResult> | null>;
+    registerAction: (spec: ClipboardActionSpec) => () => void;
+    resolvePasteMenu: (
+        surfaceContext?: Record<string, any>
+    ) => Promise<ReadonlyArray<Readonly<ClipboardPasteMenuItem>>>;
+    resolvePasteMenuSync?: (
+        surfaceContext?: Record<string, any>
+    ) => ReadonlyArray<Readonly<ClipboardPasteMenuItem>>;
+    syncFromOs: () => Promise<Readonly<ClipboardInfo>>;
+    write: (spec: ClipboardWriteSpec) => Promise<Readonly<ClipboardInfo> | null>;
+}
+
+/** Internal Shell clipboard broker controller owned by `createShellHost`. */
+interface ShellClipboardController {
+    clear: () => boolean;
+    consumeCut: (consumedByPluginId?: string | null, expectedItemId?: string | null) => boolean;
+    dispatchCopyToFocusedWindow: (mode?: ClipboardEffect) => Promise<boolean>;
+    dispatchPasteToFocusedWindow: (
+        surfaceContext?: Record<string, any>
+    ) => Promise<Readonly<ClipboardPasteResult>>;
+    dispose: () => void;
+    executeAction: (
+        actionId: string,
+        surfaceContext?: Record<string, any>
+    ) => Promise<Readonly<ClipboardPasteResult>>;
+    getInfo: () => Readonly<ClipboardInfo>;
+    onVaultEpochChanged: (nextVaultEpoch: number) => void;
+    read: (requestingPluginId?: string | null) => Promise<Readonly<ClipboardReadResult> | null>;
+    registerAction: (
+        pluginId: string,
+        isCore: boolean,
+        spec: ClipboardActionSpec
+    ) => () => void;
+    registerClipboardTarget: (
+        windowId: string,
+        pluginId: string,
+        spec: ClipboardTargetSpec
+    ) => () => void;
+    resolvePasteMenu: (
+        surfaceContext?: Record<string, any>
+    ) => Promise<ReadonlyArray<Readonly<ClipboardPasteMenuItem>>>;
+    resolvePasteMenuSync: (
+        surfaceContext?: Record<string, any>
+    ) => ReadonlyArray<Readonly<ClipboardPasteMenuItem>>;
+    syncFromOs: () => Promise<Readonly<ClipboardInfo>>;
+    unregisterPlugin: (pluginId: string) => void;
+    unregisterWindow: (windowId: string) => void;
+    write: (
+        rawSpec: unknown,
+        writerContext: { sourcePluginId: string | null; sourceWindowId?: string | null }
+    ) => Promise<Readonly<ClipboardInfo> | null>;
+    writeText: (
+        text: string,
+        writerContext?: { sourcePluginId: string | null; sourceWindowId?: string | null }
+    ) => Promise<boolean>;
+}
+
 /** Frozen per-window mini-shell API injected as `windowContext.windowShell`. */
 interface WindowShellApi {
     activateDrawerView: (side: WindowDrawerSide, viewId: string) => void;
@@ -806,6 +984,7 @@ interface WindowShellApi {
     onBeforeClose: (guard: () => Promise<boolean> | boolean) => () => void;
     onCaptureCloseState: (handler: () => unknown) => () => void;
     onExternalFileDrop: (handler: (event: ExternalFileDropEvent) => void) => () => void;
+    registerClipboardTarget?: (spec: ClipboardTargetSpec) => () => void;
     registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
     registerDropTarget: (spec: WindowDropTargetSpec) => () => void;
     setDirty: (dirty: boolean) => void;
@@ -1234,6 +1413,7 @@ interface NomHandlerViewContext {
 
 /** Frozen context object delivered to a mounted `.nom` `entity_handler` or `block_handler` element. */
 interface NomPluginContext {
+    clipboard?: Readonly<Partial<ShellClipboardApi>> | null;
     config: Readonly<PluginConfigApi>;
     handler: Readonly<EntityHandlerSpec | BlockHandlerSpec>;
     log: Readonly<PluginLogApi>;
@@ -1264,6 +1444,7 @@ type ResolvedNomHandlerMatch = ResolvedNomEntityHandlerMatch | ResolvedNomBlockH
 
 /** Host options passed to `mountNomPluginElement`. */
 interface MountNomPluginElementOptions {
+    clipboard?: Readonly<Partial<ShellClipboardApi>> | null;
     entrySource?: string;
     fetchAssetText?: (
         rawAssetUrl: string,
@@ -1417,6 +1598,15 @@ interface MountSandboxedPluginIframeOptions {
         focus?: () => void;
         getMetrics?: () => WindowMetrics;
         setBeforeCloseGuardActive?: (active: boolean) => void;
+        setClipboardTargetConfig?: (config: {
+            accepts: ReadonlyArray<string>;
+            active: boolean;
+            hasCopy?: boolean;
+            hasCut?: boolean;
+            hasPaste?: boolean;
+            hasProbe?: boolean;
+            priority?: number;
+        }) => void;
         setDirty?: (dirty: boolean) => void;
         setDropTargetConfig?: (config: { accepts: ReadonlyArray<string>; active: boolean }) => void;
         setHeaderActions?: (actions: WindowHeaderActionDescriptor[]) => void;
@@ -1442,6 +1632,17 @@ interface SandboxedIframeMountHandle {
     readonly isInitialized: boolean;
     ready: Promise<boolean>;
     requestBeforeClose: (timeoutMs?: number) => Promise<boolean>;
+    requestClipboardAction?: (
+        actionId: string,
+        payload: unknown,
+        surfaceContext: Record<string, any>,
+        timeoutMs?: number
+    ) => Promise<unknown>;
+    requestClipboardTarget?: (
+        operation: "copy" | "cut" | "paste" | "probe",
+        args?: Record<string, any>,
+        timeoutMs?: number
+    ) => Promise<unknown>;
     requestTransferDrop: (
         sessionId: number,
         transfer: Readonly<WindowTransferDropPayload>,
@@ -1615,6 +1816,10 @@ interface PluginConfigApi {
 
 /** Plugin-scoped vault file mutation helper attached to `pluginContext.files`. */
 interface PluginFilesApi {
+    copyFolder: (
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<CopiedFolder>;
     copyVaultFile: (
         sourceRelativePath: string,
         targetRelativePath: string
@@ -1718,6 +1923,7 @@ interface ShellActiveEntityInfo {
 
 /** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
 interface ShellPluginApi {
+    clipboard?: Readonly<ShellClipboardApi>;
     closeSettings: () => void;
     closeWindow: (windowId: string) => Promise<boolean>;
     copyText: (text: string) => Promise<boolean>;
@@ -2037,10 +2243,14 @@ interface ShellPluginManager {
 /** Internal context passed from `createShellHost` to `createShellPluginManager`. */
 interface ShellPluginManagerContext {
     autoSaveDebounceMs?: number;
+    clipboardController?: ShellClipboardController | null;
     closeWindowById: (windowId: string) => Promise<boolean>;
     commandRegistry?: ShellCommandRegistry;
     contextMenu: ContextMenuController;
-    copyText?: (text: string) => Promise<boolean>;
+    copyText?: (
+        text: string,
+        writerContext?: { sourcePluginId: string | null; sourceWindowId?: string | null }
+    ) => Promise<boolean>;
     dataTransferBridge?: {
         beginExternalDrag: (
             windowId: string,

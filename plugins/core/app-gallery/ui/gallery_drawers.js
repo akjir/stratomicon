@@ -46,16 +46,19 @@ const FOLDERS_DRAWER_HANDLES = new WeakMap();
 /**
  * Renders the Right `Details` drawer showing selected image metadata and file management actions.
  * @param {{
+ *   canPaste?: boolean,
  *   container: HTMLElement,
  *   dimensionsByPath: Map<string, { naturalHeight: number, naturalWidth: number }>,
  *   documentObject: Document,
+ *   onCopy?: (entry: VaultFileEntry) => void,
  *   onCopyNomBlock: (entry: VaultFileEntry) => void,
  *   onCopyPath: (entry: VaultFileEntry) => void,
+ *   onCut?: (entry: VaultFileEntry) => void,
  *   onDelete: (entry: VaultFileEntry) => void,
- *   onDuplicate: (entry: VaultFileEntry) => void,
  *   onMove: (entry: VaultFileEntry) => void,
  *   onOpenExternally: (entry: VaultFileEntry) => void,
  *   onOpenImage: (entry: VaultFileEntry, newWindow: boolean) => void,
+ *   onPaste?: () => void,
  *   onRename: (entry: VaultFileEntry) => void,
  *   onRevealInExplorer: (entry: VaultFileEntry) => void,
  *   selectedEntry: VaultFileEntry | null,
@@ -71,6 +74,14 @@ export function renderDetailsDrawer(options) {
         empty.className = "app-gallery-drawer-empty";
         empty.textContent = "Select an image to inspect details and actions.";
         root.appendChild(empty);
+        if (options.canPaste && typeof options.onPaste === "function") {
+            const emptyActions = documentObject.createElement("div");
+            emptyActions.className = "app-gallery-detail-actions";
+            emptyActions.appendChild(
+                makeDetailButton(documentObject, "Paste", "paste-image", () => options.onPaste?.())
+            );
+            root.appendChild(emptyActions);
+        }
         container.replaceChildren(root);
         return;
     }
@@ -131,13 +142,13 @@ export function renderDetailsDrawer(options) {
         makeDetailButton(documentObject, "Open externally", "open-external", () =>
             options.onOpenExternally(selectedEntry)
         ),
+        makeDetailButton(documentObject, "Cut", "cut-image", () => options.onCut?.(selectedEntry)),
+        makeDetailButton(documentObject, "Copy", "copy-image", () => options.onCopy?.(selectedEntry)),
+        makeDetailButton(documentObject, "Paste", "paste-image", () => options.onPaste?.()),
         makeDetailButton(documentObject, "Rename", "rename-image", () =>
             options.onRename(selectedEntry)
         ),
         makeDetailButton(documentObject, "Move", "move-image", () => options.onMove(selectedEntry)),
-        makeDetailButton(documentObject, "Duplicate", "duplicate-image", () =>
-            options.onDuplicate(selectedEntry)
-        ),
         makeDetailButton(
             documentObject,
             "Delete",

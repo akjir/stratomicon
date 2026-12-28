@@ -57,7 +57,7 @@ pub use crate::entity_patches::{
 };
 pub use crate::events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use crate::files::{
-    ConditionalBinaryResponse, DeletedFolderDto, FileHandlerPluginOptionDto,
+    ConditionalBinaryResponse, CopiedFolderDto, DeletedFolderDto, FileHandlerPluginOptionDto,
     FileHandlerPreferenceDto, LinkHandlerPluginOptionDto, LinkHandlerPreferenceDto,
     MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto, RenamedFolderDto,
     VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto,

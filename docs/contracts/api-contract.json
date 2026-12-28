@@ -341,6 +341,53 @@
       }
     },
     {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "copy_folder"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "folder_already_exists",
+        "folder_move_into_self",
+        "folder_not_found",
+        "invalid_relative_folder_path",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "state_unavailable",
+        "target_path_is_file",
+        "vault_file_limit_exceeded",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "copyFolder",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "copy_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ sourceRelativePath: string, targetRelativePath: string }",
+      "responseType": "CopiedFolderDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/folders/copy"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "copy_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -2782,6 +2829,56 @@
       }
     },
     {
+      "category": "folders",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_copy_folder"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "folder_already_exists",
+        "folder_move_into_self",
+        "folder_not_found",
+        "invalid_relative_folder_path",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "target_path_is_file",
+        "vault_file_limit_exceeded",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginCopyFolder",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_copy_folder",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, sourceRelativePath: string, targetRelativePath: string }",
+      "responseType": "CopiedFolderDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/folders/copy"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_copy_folder",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -5136,6 +5233,82 @@
       }
     },
     {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "clipboard_read_failed",
+        "clipboard_text_too_large",
+        "invalid_clipboard_text"
+      ],
+      "frontend": {
+        "method": "readClipboardFingerprint",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "read_clipboard_fingerprint",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{}",
+      "responseType": "OsClipboardFingerprintDto",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "read_clipboard_fingerprint",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "platform",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "clipboard_read_failed",
+        "clipboard_text_too_large",
+        "invalid_clipboard_text"
+      ],
+      "frontend": {
+        "method": "readClipboardSnapshot",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "read_clipboard_snapshot",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{}",
+      "responseType": "OsClipboardSnapshotDto",
+      "securityBoundary": "native_platform_ui",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "read_clipboard_snapshot",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "system_fs",
       "coreBridge": {
         "exposed": false,
@@ -7160,6 +7333,12 @@
       "description": "Requested change group identifier was not found.",
       "httpStatus": 404,
       "source": "core"
+    },
+    {
+      "code": "clipboard_read_failed",
+      "description": "Reading content from the native OS clipboard failed.",
+      "httpStatus": null,
+      "source": "app"
     },
     {
       "code": "clipboard_text_too_large",

@@ -400,6 +400,10 @@ body.is-dragging-file {
     flex-shrink: 0;
 }
 
+.is-clipboard-cut {
+    opacity: 0.52;
+}
+
 .outline-headings-toggle[aria-pressed="true"] {
     border-color: var(--accent);
     background: var(--accent-soft);

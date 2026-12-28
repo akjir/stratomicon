@@ -417,9 +417,11 @@ test("sidepanel creates empty folders and new empty files and custom context men
         assert.equal(menu.hidden, false);
         const blockMenuLabels = menu
             .querySelectorAll(".context-menu-item")
-            .map((item) => item.textContent);
+            .map((item) => item.querySelector(".context-menu-label")?.textContent ?? item.textContent);
         assert.ok(blockMenuLabels.includes("Edit block"));
-        assert.ok(blockMenuLabels.includes("Duplicate block"));
+        assert.ok(blockMenuLabels.includes("Cut block"));
+        assert.ok(blockMenuLabels.includes("Copy block"));
+        assert.equal(blockMenuLabels.includes("Duplicate block"), false);
         assert.ok(blockMenuLabels.includes("Remove block"));
 
         documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });

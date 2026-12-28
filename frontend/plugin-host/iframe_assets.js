@@ -394,6 +394,16 @@ export async function initializeSandboxSession(context) {
             typeof options.getVaultEpoch === "function"
                 ? options.getVaultEpoch()
                 : options.vaultEpoch;
+        const canReadClipboard =
+            Array.isArray(plugin?.permissions) &&
+            plugin.permissions.includes("clipboard:read") &&
+            (plugin.origin === "core" ||
+                (Array.isArray(plugin.approvedHostPermissions) &&
+                    plugin.approvedHostPermissions.includes("clipboard:read")));
+        const initialClipboardInfo =
+            canReadClipboard && typeof options.shellApi?.clipboard?.getInfo === "function"
+                ? options.shellApi.clipboard.getInfo()
+                : null;
         return {
             entryModules,
             entryPath: resolvedEntryPath,
@@ -401,6 +411,7 @@ export async function initializeSandboxSession(context) {
             fileContext: options.fileContext ?? null,
             handler: options.handler ?? null,
             hasShellApi: options.shellApi !== null && options.shellApi !== undefined,
+            initialClipboardInfo,
             initialDrawerState: options.initialDrawerState ?? null,
             launchParams: options.launchParams ?? null,
             nomContext: getLatestNomContext(),

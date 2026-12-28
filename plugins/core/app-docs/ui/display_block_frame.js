@@ -534,8 +534,11 @@ function buildBlockEditorHeader(
         blockIndex === totalBlocks - 1,
         () => callbacks.onQuickMoveBlock(blockIndex, 1)
     );
-    const duplicateButton = buildHeaderToolButton(documentObject, "Duplicate", false, () =>
-        callbacks.onQuickDuplicateBlock(blockIndex)
+    const cutButton = buildHeaderToolButton(documentObject, "Cut", false, () =>
+        callbacks.onQuickCutBlock?.(blockIndex)
+    );
+    const copyButton = buildHeaderToolButton(documentObject, "Copy", false, () =>
+        callbacks.onQuickCopyBlock?.(blockIndex)
     );
     const removeButton = buildHeaderToolButton(
         documentObject,
@@ -545,7 +548,7 @@ function buildBlockEditorHeader(
         true
     );
 
-    actions.append(upButton, downButton, duplicateButton, removeButton);
+    actions.append(upButton, downButton, cutButton, copyButton, removeButton);
     header.appendChild(actions);
     return header;
 }

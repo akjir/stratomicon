@@ -1295,3 +1295,46 @@ test("stratomicon-image-block preserves mounted <img> on resting readOnly toggle
         "Click to select an image..."
     );
 });
+
+test("app-images registers insert-image-block clipboard action for vault and OS images on nom-editor", async () => {
+    const registeredActions = [];
+    const harness = createFakeImagesShellHarness([makeImageEntry("assets/banner.png", 4096, 1000)]);
+    harness.context.shell.clipboard = {
+        registerAction(spec) {
+            registeredActions.push(spec);
+            return () => {};
+        },
+    };
+    const handle = await activateAppImages(harness.context);
+    try {
+        assert.equal(registeredActions.length, 1);
+        const action = registeredActions[0];
+        assert.equal(action.id, "insert-image-block");
+        assert.deepEqual(action.surfaces, ["nom-editor"]);
+        assert.deepEqual(action.whenHints, { allImages: true });
+
+        const insertedBlocks = [];
+        const vaultResult = await action.run(
+            {
+                dataByType: {
+                    "stratomicon/vault-files": {
+                        entries: [{ isFolder: false, relativePath: "assets/banner.png" }],
+                    },
+                },
+            },
+            {
+                insertBlocks: (blocks) => {
+                    insertedBlocks.push(...blocks);
+                    return true;
+                },
+            }
+        );
+        assert.equal(vaultResult.accepted, true);
+        assert.equal(insertedBlocks.length, 1);
+        assert.equal(insertedBlocks[0].directive, APP_IMAGES_BLOCK_DIRECTIVE);
+        assert.equal(insertedBlocks[0].fields.src, "assets/banner.png");
+        assert.equal(insertedBlocks[0].fields.caption, "banner");
+    } finally {
+        handle.dispose();
+    }
+});

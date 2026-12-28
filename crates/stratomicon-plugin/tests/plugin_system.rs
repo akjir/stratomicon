@@ -770,14 +770,21 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.36.0");
+    assert_eq!(app_docs.version, "0.37.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
         app_docs.config_modules,
         vec!["editor".to_owned(), "history".to_owned()]
     );
-    assert_eq!(app_docs.risk_level, RiskLevel::Medium);
+    assert_eq!(app_docs.risk_level, RiskLevel::High);
+    assert_eq!(
+        app_docs.approved_host_permissions,
+        vec![
+            PluginPermission::ClipboardRead,
+            PluginPermission::ClipboardWrite,
+        ]
+    );
     assert!(
         !app_docs.wasm_declared,
         "app-docs must be purely visual without WASM"
@@ -848,7 +855,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.18.0");
+    assert_eq!(app_images.version, "0.19.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
@@ -898,7 +905,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.5.0");
+    assert_eq!(app_gallery.version, "0.6.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
@@ -928,7 +935,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.13.0");
+    assert_eq!(app_pdf.version, "0.14.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);
@@ -938,6 +945,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
     assert_eq!(
         app_pdf.permissions,
         vec![
+            PluginPermission::ClipboardWrite,
             PluginPermission::ConfigRead,
             PluginPermission::ConfigWrite,
             PluginPermission::FileRead,
@@ -981,12 +989,19 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-table")
         .expect("bundled optional core app-table plugin must be discovered");
     assert_eq!(app_table.name, "Tables");
-    assert_eq!(app_table.version, "0.1.0");
+    assert_eq!(app_table.version, "0.2.0");
     assert_eq!(app_table.origin, PluginOrigin::Core);
     assert!(!app_table.required, "app-table must be optional Core");
     assert!(app_table.active);
     assert!(!app_table.wasm_declared, "app-table must have zero WASM");
-    assert_eq!(app_table.permissions, vec![PluginPermission::FileRead]);
+    assert_eq!(
+        app_table.permissions,
+        vec![
+            PluginPermission::ClipboardRead,
+            PluginPermission::ClipboardWrite,
+            PluginPermission::FileRead,
+        ]
+    );
     assert_eq!(
         app_table.ui.as_ref().map(|ui| ui.entry.as_str()),
         Some("ui/app-table.js")
@@ -3527,7 +3542,7 @@ fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
         .expect("bundled core app-graph plugin must be discovered");
 
     assert_eq!(app_graph.name, "Link graph");
-    assert_eq!(app_graph.version, "0.1.0");
+    assert_eq!(app_graph.version, "0.2.0");
     assert_eq!(app_graph.origin, PluginOrigin::Core);
     assert!(
         !app_graph.required,

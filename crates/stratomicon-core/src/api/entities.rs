@@ -26,7 +26,7 @@ use crate::services::change_group::{
     MAX_CHANGE_GROUP_ENTRY_IDENTIFIER_BYTES, MAX_CHANGE_GROUP_ENTRY_MESSAGE_BYTES,
 };
 use crate::services::{DocumentService, EventLogSink, QueryService, RecordedChangeGroupStep};
-use crate::storage::files::{DeletedFolder, RenamedFolder};
+use crate::storage::files::{CopiedFolder, DeletedFolder, RenamedFolder};
 use crate::storage::index::{
     BuiltIndexRebuild, EntityFilter, EntityPage, IndexRepairReport, LinkGraph, LinkGraphRequest,
     PreparedIndexRebuild,
@@ -348,6 +348,29 @@ impl CoreApi {
         )
     }
 
+    /// Recursively copies a folder inside the open vault to `target_relative_path`, assigning fresh
+    /// Base62 entity IDs to copied `.nom` entities and indexing them in `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, paths are invalid/excluded, copying into self
+    /// or a descendant, target collides, symlinks appear, bounds are exceeded, or I/O fails.
+    pub fn copy_folder(
+        &mut self,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<CopiedFolder, CoreError> {
+        let tab_width = self.config.editor_format_options().tab_width;
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::copy_folder(
+            &mut coordinator,
+            source_relative_path,
+            target_relative_path,
+            tab_width,
+        )
+    }
+
     /// Moves a folder inside the open vault to `new_relative_path`, updating nested `.nom` index
     /// entries while preserving stable entity identifiers and emitting [`crate::CoreEvent::FolderRenamed`].
     ///
@@ -362,6 +385,30 @@ impl CoreApi {
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::move_folder(&mut coordinator, old_relative_path, new_relative_path)
+    }
+
+    /// Recursively copies a vault folder on behalf of `plugin_id` after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or copying fails.
+    pub fn plugin_copy_folder(
+        &mut self,
+        plugin_id: &str,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<CopiedFolder, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let tab_width = self.config.editor_format_options().tab_width;
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::copy_folder(
+            &mut coordinator,
+            source_relative_path,
+            target_relative_path,
+            tab_width,
+        )
     }
 
     /// Deletes a vault folder on behalf of `plugin_id` after enforcing `file:write`.

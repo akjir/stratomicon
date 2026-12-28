@@ -25,10 +25,11 @@ import { createShellLinkRouter } from "./link_routing.js";
 
 /**
  * Creates the Tile App Shell action, routing, appearance, command, shortcut, and config handlers.
- * @param {{ closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
+ * @param {{ clipboardController?: ShellClipboardController | null, closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
  */
 export function createShellHostActions(context) {
     const {
+        clipboardController = null,
         closeShortcutsModal,
         commandRegistry = null,
         contextMenu = null,
@@ -654,6 +655,40 @@ export function createShellHostActions(context) {
                   applyLayoutPresetById(presetId, presetName);
               },
               balanceSplits: () => balanceSplits(),
+              clipboardClear: () => {
+                  if (clipboardController?.clear()) {
+                      notify("Cleared clipboard.", "info");
+                  }
+              },
+              clipboardCopy: () =>
+                  clipboardController?.dispatchCopyToFocusedWindow("copy") ?? false,
+              clipboardCut: () =>
+                  clipboardController?.dispatchCopyToFocusedWindow("cut") ?? false,
+              clipboardPaste: () => clipboardController?.dispatchPasteToFocusedWindow({ surface: "global" }),
+              clipboardPasteAs: async () => {
+                  if (!clipboardController || !contextMenu) {
+                      return;
+                  }
+                  const pasteActions = await clipboardController.resolvePasteMenu({
+                      surface: "global",
+                  });
+                  if (pasteActions.length === 0) {
+                      notify("No clipboard paste actions available.", "info");
+                      return;
+                  }
+                  const stageRect = getStageRect();
+                  contextMenu.open(
+                      Math.round((stageRect?.x ?? 0) + (stageRect?.width ?? 400) / 2),
+                      Math.round((stageRect?.y ?? 0) + 80),
+                      pasteActions.map((action) => ({
+                          icon: action.icon ?? undefined,
+                          label: action.label,
+                          onSelect: () => {
+                              void action.run();
+                          },
+                      }))
+                  );
+              },
               duplicateFocused: () => {
                   duplicateFocused();
               },
@@ -662,6 +697,7 @@ export function createShellHostActions(context) {
                       workspaceStore.getLayoutPresets?.() ?? []
                   ),
               hasActiveVault: () => state.vaultSnapshot !== null,
+              hasClipboardContent: () => Boolean(clipboardController?.getInfo()?.hasContent),
               openSettings: () => getSettingsController()?.openSettings(),
               openShortcuts: openShortcutsModal,
               openVaults: () => getVaultController?.()?.openVaultManager(),

@@ -23,6 +23,7 @@ import {
     APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
     DEFAULT_IMAGE_PREFERENCES,
     DEFAULT_ZOOM_PERCENT,
+    IMAGE_EXTENSIONS,
     MAX_ZOOM_PERCENT,
     MIN_ZOOM_PERCENT,
     formatByteSize,
@@ -50,6 +51,7 @@ export {
     APP_IMAGES_SETTINGS_SECTION_ID,
     APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
     DEFAULT_ZOOM_PERCENT,
+    IMAGE_EXTENSIONS,
     MAX_ZOOM_PERCENT,
     MIN_ZOOM_PERCENT,
     StratomiconImageViewer,
@@ -197,6 +199,96 @@ export async function activate(context) {
                 resetToDefault: () => workspaceController.resetState(),
                 restore: (saved) => workspaceController.applySavedState(saved),
                 version: 1,
+            })
+        );
+    }
+
+    if (typeof shell.clipboard?.registerAction === "function") {
+        disposers.push(
+            shell.clipboard.registerAction({
+                accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+                icon: "image",
+                id: "insert-image-block",
+                label: "Insert image block",
+                priority: 220,
+                run: async (payload, surfaceContext) => {
+                    if (disposed || typeof surfaceContext?.insertBlocks !== "function") {
+                        return { accepted: false, consumeCut: false, effect: "none" };
+                    }
+                    /** @type {Array<string>} */
+                    let targetRelativePaths = [];
+                    const vaultEntries =
+                        payload?.dataByType?.["stratomicon/vault-files"]?.entries ?? null;
+                    const hasSupportedImageExtension = (candidatePath) => {
+                        if (typeof candidatePath !== "string" || candidatePath.length === 0) {
+                            return false;
+                        }
+                        const lower = candidatePath.toLowerCase();
+                        const dotIndex = lower.lastIndexOf(".");
+                        return dotIndex >= 0 && IMAGE_EXTENSIONS.has(lower.slice(dotIndex));
+                    };
+                    if (Array.isArray(vaultEntries) && vaultEntries.length > 0) {
+                        targetRelativePaths = vaultEntries
+                            .filter(
+                                (entry) =>
+                                    entry &&
+                                    !entry.isDir &&
+                                    typeof entry.relativePath === "string" &&
+                                    hasSupportedImageExtension(entry.relativePath)
+                            )
+                            .map((entry) => entry.relativePath);
+                    } else {
+                        const systemEntries =
+                            payload?.dataByType?.["stratomicon/system-fs-entries"]?.entries ?? null;
+                        if (
+                            Array.isArray(systemEntries) &&
+                            systemEntries.length > 0 &&
+                            typeof surfaceContext.importSystemFiles === "function"
+                        ) {
+                            const hostPaths = systemEntries
+                                .filter(
+                                    (entry) =>
+                                        entry &&
+                                        !entry.isDir &&
+                                        typeof entry.path === "string" &&
+                                        hasSupportedImageExtension(entry.path)
+                                )
+                                .map((entry) => entry.path);
+                            if (hostPaths.length > 0) {
+                                const imported = await surfaceContext.importSystemFiles(hostPaths);
+                                if (Array.isArray(imported)) {
+                                    targetRelativePaths = imported.filter((path) =>
+                                        hasSupportedImageExtension(path)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if (disposed || targetRelativePaths.length === 0) {
+                        return { accepted: false, consumeCut: false, effect: "none" };
+                    }
+                    const blocks = targetRelativePaths.map((relativePath) => {
+                        const fileName = relativePath.split("/").pop() ?? relativePath;
+                        const lastDot = fileName.lastIndexOf(".");
+                        const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
+                        return {
+                            children: [],
+                            directive: APP_IMAGES_BLOCK_DIRECTIVE,
+                            fields: {
+                                caption: stem,
+                                src: relativePath,
+                            },
+                        };
+                    });
+                    const inserted = await surfaceContext.insertBlocks(blocks);
+                    return {
+                        accepted: Boolean(inserted),
+                        consumeCut: false,
+                        effect: "copy",
+                    };
+                },
+                surfaces: ["nom-editor"],
+                whenHints: { allImages: true },
             })
         );
     }

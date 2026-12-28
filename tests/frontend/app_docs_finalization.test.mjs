@@ -79,7 +79,13 @@ function createWindowFocusMockGlobal(doc) {
 
 function findContextMenuItemByLabel(doc, label) {
     const items = doc.querySelectorAll(".context-menu-item");
-    return items.find((item) => item.textContent.trim() === label) ?? null;
+    return (
+        items.find((item) => {
+            const labelEl = item.querySelector(".context-menu-item-label, .context-menu-label");
+            const text = (labelEl?.textContent ?? item.textContent ?? "").trim();
+            return text === label;
+        }) ?? null
+    );
 }
 
 function findDialogButtonByText(doc, label) {
@@ -401,12 +407,21 @@ test("app-docs Explorer exposes full PluginFilesApi CRUD (plain text create, dup
         assert.equal(transport.calls.pluginCreateRawTextFile.length, 1);
         assert.equal(transport.calls.pluginCreateRawTextFile[0].relativePath, "archive/readme.md");
 
-        // 2. Duplicate non-.nom file via context menu.
+        // 2. Copy & Paste non-.nom file via unified clipboard context menu (no Duplicate item).
         const txtRow = firstWin.querySelector('.tree-file-item[data-vault-file-path="scratch/notes.txt"]');
         assert.ok(txtRow, "scratch/notes.txt row must render in Explorer");
         txtRow.dispatchEvent({ clientX: 50, clientY: 80, type: "contextmenu" });
         await flushMicrotasks();
-        findContextMenuItemByLabel(doc, "Duplicate").dispatchEvent({ type: "click" });
+        assert.equal(
+            findContextMenuItemByLabel(doc, "Duplicate"),
+            null,
+            "Duplicate menu item must be replaced by Copy/Paste"
+        );
+        findContextMenuItemByLabel(doc, "Copy").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        txtRow.dispatchEvent({ clientX: 50, clientY: 80, type: "contextmenu" });
+        await flushMicrotasks();
+        findContextMenuItemByLabel(doc, "Paste").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(transport.calls.pluginCopyVaultFile.length, 1);
         assert.equal(transport.calls.pluginCopyVaultFile[0].sourceRelativePath, "scratch/notes.txt");

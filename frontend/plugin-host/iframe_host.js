@@ -12,6 +12,7 @@
  * propagation (`sandbox:focus`), `stratomicon-ui.css` injection, crash isolation, and clean teardown.
  */
 
+import { sanitizeExternalSurfaceContext } from "../shared/data_transfer.js";
 import { fetchPluginAssetText } from "../transport/plugin_assets.js";
 import { createPluginLogApi } from "./helpers.js";
 import {
@@ -50,6 +51,8 @@ import {
 } from "./sandbox_modules.js";
 
 const DEFAULT_BEFORE_CLOSE_TIMEOUT_MS = 2_000;
+const DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS = 15_000;
+const DEFAULT_CLIPBOARD_PROBE_TIMEOUT_MS = 250;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_TRANSFER_DROP_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSFER_OVER_TIMEOUT_MS = 250;
@@ -168,9 +171,14 @@ export function mountSandboxedPluginIframe(container, options) {
     let initialized = false;
     let sessionGeneration = 0;
     let nextBeforeCloseRequestId = 1;
+    let nextClipboardRequestId = 1;
     let nextTransferRequestId = 1;
     /** @type {Map<number, { resolve: (allowed: boolean) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingBeforeCloseChecks = new Map();
+    /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingClipboardActionChecks = new Map();
+    /** @type {Map<number, { fallback: unknown, resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingClipboardTargetChecks = new Map();
     /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingTransferDropChecks = new Map();
     /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
@@ -301,6 +309,10 @@ export function mountSandboxedPluginIframe(container, options) {
             now: options.now,
             onCustomShellEvent: options.onCustomShellEvent,
             plugin,
+            requestClipboardAction: (actionId, payload, surfaceContext) =>
+                sessionId === sessionGeneration
+                    ? requestClipboardAction(actionId, payload, surfaceContext)
+                    : Promise.resolve({ accepted: false, consumeCut: false, effect: "none", message: null }),
             rpcTimeoutMs: options.rpcTimeoutMs,
             scopedConfig,
             scopedFiles,
@@ -365,6 +377,20 @@ export function mountSandboxedPluginIframe(container, options) {
             }
             pending.resolve({ accepted: false, effect: "none" });
         }
+        for (const [checkId, pending] of [...pendingClipboardActionChecks.entries()]) {
+            pendingClipboardActionChecks.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve({ accepted: false, consumeCut: false, effect: "none", message: null });
+        }
+        for (const [checkId, pending] of [...pendingClipboardTargetChecks.entries()]) {
+            pendingClipboardTargetChecks.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve(pending.fallback);
+        }
     };
 
     const syncDrawersCallback = /** @type {((payload: Record<string, any> | null) => void) | undefined} */ (
@@ -377,6 +403,7 @@ export function mountSandboxedPluginIframe(container, options) {
         runHostCleanups();
         resolvePendingBeforeCloseChecks(true);
         resolvePendingTransferChecks();
+        options.windowShellCallbacks?.setClipboardTargetConfig?.({ accepts: [], active: false });
         options.windowShellCallbacks?.setDropTargetConfig?.({ accepts: [], active: false });
         options.onTransferChannelClosed?.();
         hasBeforeCloseGuard = false;
@@ -528,6 +555,136 @@ export function mountSandboxedPluginIframe(container, options) {
                     clearTimeout(entry.timerId);
                 }
                 resolve(true);
+            }
+        });
+    };
+
+    const requestClipboardAction = (
+        actionId,
+        payload,
+        surfaceContext,
+        explicitTimeoutMs = DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS
+    ) => {
+        const fallback = { accepted: false, consumeCut: false, effect: "none", message: null };
+        const port = activePort;
+        if (disposed || unmounting || !initialized || port === null) {
+            return Promise.resolve(fallback);
+        }
+        const effectiveTimeoutMs = resolvePositiveMs(
+            explicitTimeoutMs,
+            DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS
+        );
+        const requestId = nextClipboardRequestId;
+        nextClipboardRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                resolve,
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            const armTimer = () => {
+                entry.timerId = setTimeout(() => {
+                    if (!pendingClipboardActionChecks.has(requestId)) {
+                        return;
+                    }
+                    if (isModalOpen()) {
+                        armTimer();
+                        return;
+                    }
+                    pendingClipboardActionChecks.delete(requestId);
+                    entry.timerId = null;
+                    resolve(fallback);
+                }, effectiveTimeoutMs);
+                /** @type {any} */ (entry.timerId)?.unref?.();
+            };
+            pendingClipboardActionChecks.set(requestId, entry);
+            armTimer();
+            try {
+                port.postMessage({
+                    actionId,
+                    payload,
+                    protocol: PLUGIN_BRIDGE_PROTOCOL,
+                    requestId,
+                    surfaceContext: sanitizeExternalSurfaceContext(surfaceContext),
+                    type: "host:clipboard-action-run",
+                });
+            } catch {
+                pendingClipboardActionChecks.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve(fallback);
+            }
+        });
+    };
+
+    const requestClipboardTarget = (operation, args = {}, explicitTimeoutMs) => {
+        const isProbe = operation === "probe";
+        const fallback =
+            operation === "paste"
+                ? { accepted: false, consumeCut: false, effect: "none", message: null }
+                : isProbe
+                  ? false
+                  : null;
+        const port = activePort;
+        if (disposed || unmounting || !initialized || port === null) {
+            return Promise.resolve(fallback);
+        }
+        const defaultTimeout = isProbe
+            ? DEFAULT_CLIPBOARD_PROBE_TIMEOUT_MS
+            : DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS;
+        const effectiveTimeoutMs = resolvePositiveMs(explicitTimeoutMs, defaultTimeout);
+        const requestId = nextClipboardRequestId;
+        nextClipboardRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                fallback,
+                resolve,
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            const armTimer = () => {
+                entry.timerId = setTimeout(() => {
+                    if (!pendingClipboardTargetChecks.has(requestId)) {
+                        return;
+                    }
+                    if (!isProbe && isModalOpen()) {
+                        armTimer();
+                        return;
+                    }
+                    pendingClipboardTargetChecks.delete(requestId);
+                    entry.timerId = null;
+                    resolve(fallback);
+                }, effectiveTimeoutMs);
+                /** @type {any} */ (entry.timerId)?.unref?.();
+            };
+            pendingClipboardTargetChecks.set(requestId, entry);
+            armTimer();
+            const safeArgs =
+                args && typeof args === "object" && !Array.isArray(args)
+                    ? {
+                          ...args,
+                          ...(Object.hasOwn(args, "surfaceContext")
+                              ? {
+                                    surfaceContext: sanitizeExternalSurfaceContext(
+                                        /** @type {{ surfaceContext?: unknown }} */ (args).surfaceContext
+                                    ),
+                                }
+                              : {}),
+                      }
+                    : {};
+            try {
+                port.postMessage({
+                    args: safeArgs,
+                    operation,
+                    protocol: PLUGIN_BRIDGE_PROTOCOL,
+                    requestId,
+                    type: "host:clipboard-target-invoke",
+                });
+            } catch {
+                pendingClipboardTargetChecks.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve(fallback);
             }
         });
     };
@@ -832,6 +989,43 @@ export function mountSandboxedPluginIframe(container, options) {
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:clipboard-action-result"
+            ) {
+                const pending = pendingClipboardActionChecks.get(payload.requestId);
+                if (pending) {
+                    pendingClipboardActionChecks.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    pending.resolve(
+                        payload.result ?? {
+                            accepted: false,
+                            consumeCut: false,
+                            effect: "none",
+                            message: null,
+                        }
+                    );
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:clipboard-target-result"
+            ) {
+                const pending = pendingClipboardTargetChecks.get(payload.requestId);
+                if (pending) {
+                    pendingClipboardTargetChecks.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    pending.resolve(
+                        payload.result === undefined ? pending.fallback : payload.result
+                    );
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:transfer-over-result"
             ) {
                 const pending = pendingTransferOverChecks.get(payload.requestId);
@@ -1108,6 +1302,8 @@ export function mountSandboxedPluginIframe(container, options) {
             return currentReady;
         },
         requestBeforeClose,
+        requestClipboardAction,
+        requestClipboardTarget,
         requestTransferDrop,
         requestTransferOver,
         retry,

@@ -5,10 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    DeletedFolder, FileDispatchResult, FileHandlerPluginOption, FileHandlerPreferenceEntry,
-    FileHandlerSpec, LinkHandlerPluginOption, LinkHandlerPreferenceEntry, MovedVaultFile,
-    OpenedVaultFile, RawTextFileDetail, RenamedFolder, ResolvedSyncRules, VaultBinaryFile,
-    VaultFileEntry, VaultFileFilter, VaultFilePage,
+    CopiedFolder, DeletedFolder, FileDispatchResult, FileHandlerPluginOption,
+    FileHandlerPreferenceEntry, FileHandlerSpec, LinkHandlerPluginOption,
+    LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
+    ResolvedSyncRules, VaultBinaryFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
 };
 
 use crate::entities::{EntityDetailDto, NomDiagnosticDto};
@@ -91,6 +91,37 @@ pub enum ConditionalBinaryResponse {
         /// Total resource size in bytes for `Content-Range: bytes */<total_size>`.
         total_size: u64,
     },
+}
+
+/// Serializable outcome DTO returned after recursively copying a folder inside the open vault.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopiedFolderDto {
+    /// Number of valid `.nom` entities copied with freshly allocated Base62 IDs and indexed.
+    pub copied_entity_count: usize,
+    /// Total number of regular files copied inside the destination subtree.
+    pub copied_file_count: usize,
+    /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
+    pub folders: Vec<String>,
+    /// Consistency status of the disposable `SQLite` index after committing the folder copy.
+    pub index_status: &'static str,
+    /// Normalized relative folder path created as the copy destination.
+    pub new_relative_path: String,
+    /// Normalized relative folder path of the copied source folder.
+    pub old_relative_path: String,
+}
+
+impl From<CopiedFolder> for CopiedFolderDto {
+    fn from(copied: CopiedFolder) -> Self {
+        Self {
+            copied_entity_count: copied.copied_entity_count,
+            copied_file_count: copied.copied_file_count,
+            folders: copied.folders,
+            index_status: copied.index_status.as_str(),
+            new_relative_path: copied.new_relative_path,
+            old_relative_path: copied.old_relative_path,
+        }
+    }
 }
 
 /// Serializable outcome DTO returned after deleting a folder inside the open vault.

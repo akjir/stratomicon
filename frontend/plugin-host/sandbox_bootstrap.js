@@ -176,6 +176,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     }
 
     const runtime = {
+        activeClipboardInfo: Object.freeze({
+            createdAtMs: 0,
+            effect: "copy",
+            hasContent: false,
+            hints: Object.freeze({}),
+            id: null,
+            itemCount: 0,
+            preview: Object.freeze({ count: 0, icon: null, label: "" }),
+            revision: 0,
+            sourceOrigin: "internal",
+            sourcePluginId: null,
+            sourceWindowId: null,
+            types: Object.freeze([]),
+        }),
         activeCssVars: Object.freeze({}),
         /** @type {"comfortable" | "compact"} */
         activeDensity: "comfortable",
@@ -197,7 +211,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeTokens: Object.freeze({}),
         activeVaultEpoch: 0,
         activeWidthPx: 640,
-        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, deliverExternalFileDrop: (payload: unknown) => void, handleDrawerCommand: (command: unknown) => void, handleTransferComplete?: (payload: unknown) => void, handleTransferDrop?: (message: unknown) => void, handleTransferLeave?: () => void, handleTransferOver?: (message: unknown) => void, onResize: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
+        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, deliverExternalFileDrop: (payload: unknown) => void, handleClipboardTargetInvoke?: (message: unknown) => void, handleDrawerCommand: (command: unknown) => void, handleTransferComplete?: (payload: unknown) => void, handleTransferDrop?: (message: unknown) => void, handleTransferLeave?: () => void, handleTransferOver?: (message: unknown) => void, onResize: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
         activeWindowController: null,
         /** @type {string | null} */
         activeWindowId: null,
@@ -217,6 +231,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     };
     const lifecycleController = new AbortController();
     const pendingRequests = new Map();
+    const clipboardActionHandlers = new Map();
     const commandHandlers = new Map();
     const eventListeners = new Map();
     const slotActivateHandlers = [];
@@ -585,6 +600,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             delete windowObject.__stratomiconDynamicImport;
         });
         eventListeners.clear();
+        clipboardActionHandlers.clear();
+        commandHandlers.clear();
         if (runtime.activePort !== null) {
             const port = runtime.activePort;
             runtime.activePort = null;
@@ -599,6 +616,15 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     };
 
     const hostEventHandlers = {
+        "clipboard:changed": (payload) => {
+            if (payload && typeof payload === "object") {
+                runtime.activeClipboardInfo = Object.freeze({ ...payload });
+            }
+            emitLocalEvent("clipboard:changed", runtime.activeClipboardInfo);
+        },
+        "clipboard:consumed": (payload) => {
+            emitLocalEvent("clipboard:consumed", payload);
+        },
         "core:event": (payload) => {
             syncVaultEpoch(payload);
             emitLocalEvent("core:event", payload);
@@ -770,6 +796,50 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                     { currentRevision: errInfo.currentRevision, expectedRevision: errInfo.expectedRevision ?? null }
                 )
             );
+            return;
+        }
+        if (message.type === "host:clipboard-action-run") {
+            const actionHandler =
+                typeof message.actionId === "string"
+                    ? clipboardActionHandlers.get(message.actionId)
+                    : null;
+            const reply = (result) =>
+                postBridgeMessage({
+                    requestId: message.requestId,
+                    result,
+                    type: "sandbox:clipboard-action-result",
+                });
+            if (typeof actionHandler !== "function") {
+                reply({ accepted: false, consumeCut: false, effect: "none", message: null });
+                return;
+            }
+            Promise.resolve()
+                .then(() => actionHandler(message.payload, message.surfaceContext ?? {}))
+                .then(
+                    (result) => reply(result),
+                    (error) => {
+                        reportPluginError(error, false);
+                        reply({ accepted: false, consumeCut: false, effect: "none", message: null });
+                    }
+                );
+            return;
+        }
+        if (message.type === "host:clipboard-target-invoke") {
+            if (typeof runtime.activeWindowController?.handleClipboardTargetInvoke === "function") {
+                runtime.activeWindowController.handleClipboardTargetInvoke(message);
+            } else {
+                const fallback =
+                    message.operation === "paste"
+                        ? { accepted: false, consumeCut: false, effect: "none", message: null }
+                        : message.operation === "probe"
+                          ? false
+                          : null;
+                postBridgeMessage({
+                    requestId: message.requestId,
+                    result: fallback,
+                    type: "sandbox:clipboard-target-result",
+                });
+            }
             return;
         }
         if (message.type === "host:before-close-check") {
@@ -1025,6 +1095,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             runtime.activeHeightPx = initPayload.size.height;
         }
         runtime.activeVaultEpoch = Number.isFinite(initPayload.vaultEpoch) ? initPayload.vaultEpoch : 0;
+        if (initPayload.initialClipboardInfo && typeof initPayload.initialClipboardInfo === "object") {
+            runtime.activeClipboardInfo = Object.freeze({ ...initPayload.initialClipboardInfo });
+        }
         runtime.activeRestoreWorkspaceState = initPayload.restoreWorkspaceState !== false;
         applyThemeSnapshot(initPayload.themeSnapshot);
         domAndTheme.appendInlineStyle("data-stratomicon-ui-kit", "true", initPayload.uiKitStylesSource);
@@ -1073,6 +1146,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
 
         const contextBundle = resolvedModules.createSandboxPluginContext({
             activeLocalOverlayServices,
+            clipboardActionHandlers,
             commandHandlers,
             createWindowController: buildWindowController,
             documentObject,

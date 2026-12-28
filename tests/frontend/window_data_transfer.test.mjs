@@ -166,12 +166,14 @@ test("shared data_transfer helpers validate types, bounds, prototype safety, and
     assert.equal(isValidTransferType("stratomicon/system-fs-entries"), true);
     assert.equal(isValidTransferType("stratomicon/vault-files"), true);
     assert.equal(isValidTransferType("stratomicon/nom-entities"), true);
+    assert.equal(isValidTransferType("stratomicon/nom-blocks"), true);
+    assert.equal(isValidTransferType("text/plain"), true);
     assert.equal(isValidTransferType("plugin:files/entry-list"), true);
     assert.equal(isValidTransferType("plugin:files/item.v1"), true);
 
     for (const badType of [
         "",
-        "text/plain",
+        "text/html",
         "stratomicon/unknown",
         "plugin:BAD/item",
         "plugin:core_bad/item",
@@ -254,7 +256,7 @@ test("shared data_transfer helpers validate types, bounds, prototype safety, and
         effect: "copy",
     });
 
-    const invalidSpec = normalizeTransferDragSpec({ payload: {}, types: ["text/plain"] });
+    const invalidSpec = normalizeTransferDragSpec({ payload: {}, types: ["text/html"] });
     assert.equal(invalidSpec.ok, false);
 });
 

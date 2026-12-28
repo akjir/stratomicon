@@ -41,9 +41,11 @@ use crate::runtime::{
 use super::folders::canonicalize_existing_target_parent_path_simulating_case_insensitive;
 use super::folders::{
     canonicalize_existing_target_folder_parent, canonicalize_existing_target_parent_path,
-    delete_contained_vault_folder, prepare_contained_folder_move, prepare_contained_folder_rename,
+    collect_contained_folder_copy_plan, delete_contained_vault_folder,
+    prepare_contained_folder_copy, prepare_contained_folder_move, prepare_contained_folder_rename,
     rename_directory_on_disk, resolve_canonical_vault_folder_relative,
-    verify_delete_folder_preconditions, verify_folder_move_preconditions_without_mkdir,
+    verify_delete_folder_preconditions, verify_folder_copy_preconditions_without_mkdir,
+    verify_folder_move_preconditions_without_mkdir,
 };
 use super::ops::{
     build_vault_file_entry, canonical_relative_path_with_root, discover_vault_files,
@@ -60,7 +62,8 @@ use super::ops::{
     verify_move_target_without_mkdir_simulating_case_insensitive_mount,
 };
 use super::types::{
-    ResolvedFolderRename, VaultContainmentCheck, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
+    ResolvedFolderCopyPlan, ResolvedFolderRename, VaultContainmentCheck, VaultFileEntry,
+    MAX_VAULT_BINARY_BYTES,
 };
 
 /// Maximum number of non-hidden directories scanned inside a single vault.
@@ -897,6 +900,66 @@ impl FileStore {
             &self.root_directory,
             folder_path,
             recursive,
+        )
+    }
+
+    /// Collects every contained non-hidden subdirectory and regular file inside `source_folder`
+    /// for recursive copy into `target_folder`, enforcing containment, symlink, and size bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when paths are excluded, symlinked, invalid, or exceed copy bounds.
+    pub(crate) fn collect_folder_copy_plan(
+        &self,
+        source_folder: &RelativeFolderPath,
+        target_folder: &RelativeFolderPath,
+    ) -> Result<ResolvedFolderCopyPlan, CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(source_folder, Some(target_folder))?;
+        collect_contained_folder_copy_plan(
+            &self.canonical_root,
+            &self.root_directory,
+            source_folder,
+            target_folder,
+            MAX_VAULT_FOLDERS,
+        )
+    }
+
+    /// Verifies folder copy preconditions without creating missing parent directories on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on exclusion, self/descendant copy, missing source, collision, or containment escape.
+    pub(crate) fn verify_folder_copy_preconditions(
+        &self,
+        source_folder: &RelativeFolderPath,
+        target_folder: &RelativeFolderPath,
+    ) -> Result<(), CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(source_folder, Some(target_folder))?;
+        verify_folder_copy_preconditions_without_mkdir(
+            &self.canonical_root,
+            &self.root_directory,
+            source_folder,
+            target_folder,
+        )
+    }
+
+    /// Validates source containment, creates missing target parent directories, and rejects collisions
+    /// immediately before writing a copied folder tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on exclusion, self/descendant copy, missing source, collision, or containment escape.
+    pub(crate) fn prepare_folder_copy_for_write(
+        &self,
+        source_folder: &RelativeFolderPath,
+        target_folder: &RelativeFolderPath,
+    ) -> Result<(), CoreError> {
+        self.ensure_folder_subtree_has_no_exclusions(source_folder, Some(target_folder))?;
+        prepare_contained_folder_copy(
+            &self.canonical_root,
+            &self.root_directory,
+            source_folder,
+            target_folder,
         )
     }
 
