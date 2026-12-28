@@ -595,6 +595,7 @@ interface TilePresentationPolicy {
     gapPx: number;
     gutterHitPx: number;
     headerMode: "hover-reveal" | "pinned" | "touch-bar";
+    hoverFocusEnabled: boolean;
     outerGapPx: number;
     ribbonPlacement: "bottom" | "left";
     softKeyboardShrinkActive: boolean;

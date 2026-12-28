@@ -105,8 +105,10 @@ Every tiled window instance wraps plugin content in a standardized `WindowShell`
      - Tile width `520px..759px`: at most one side drawer docks inline at a time; opening the opposite side closes the first.
      - Tile width `< 520px`: Left and Right drawers automatically convert to **window-scoped slide-over overlays** (`position: absolute; z-index: 10`) dimmed by a local `.tile-drawer-scrim` scoped strictly to that single window (never dimming sibling tiles!).
    - Docked drawers include internal drag resize handles (`160px..360px` width for Left/Right, `100px..340px` height for Bottom).
-3. **Iframe Focus Tracking:**
-   - Host `window` `"blur"` detection paired with `WeakMap<HTMLIFrameElement, string>` AND authenticated `plugin-bridge/1` `"sandbox:focus"` messages ensure clicking inside a sandboxed external plugin iframe immediately updates the enclosing tile's focused state and active workspace MRU order.
+3. **Desktop Hover-to-Focus and Iframe Focus Tracking:**
+   - In **Desktop Tiled Mode** (`effectiveMode === "tiled"`, non-Android, fine pointer, non-mobile breakpoint), moving a mouse pointer (`pointerType === "mouse"`, zero pressed buttons, changed viewport coordinates, focused OS window) onto any visible tile window immediately transfers shell and DOM focus (`focusTile` with `preventScroll: true`) to that window so Shell `Alt+*` and window hotkeys act on the hovered window without clicking first.
+   - Hover-to-focus is strictly disabled in Maximum Mode (`maximized-user` and `maximized-auto`), on Android, on coarse-pointer/mobile viewports, during any active modal, context menu, popover, tile action menu, window/gutter/drawer drag, or cross-window transfer, and on stationary cursor coordinates after layout changes, swaps, workspace switches, overlay dismissal, or exiting Maximum Mode.
+   - Host `window` `"blur"` detection paired with `WeakMap<HTMLIFrameElement, string>`, host-verified `pointerover` on tiled `<iframe>` elements, and authenticated `plugin-bridge/1` `"sandbox:focus"` messages keep enclosing tile focus and active workspace MRU order synchronized for sandboxed external plugins without weakening iframe isolation.
 
 ## 4. Plugin Registration & Capability Abstractions (`context.shell` & `windowShell`)
 

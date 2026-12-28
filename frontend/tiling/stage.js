@@ -11,7 +11,7 @@
  * and external OS file drop hit-testing.
  */
 
-import { restoreFocusSafely } from "../shared/dom.js";
+import { isEditableTarget, restoreFocusSafely } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 import { computeStageLayout } from "./layout_solver.js";
 import { MAX_TOTAL_WINDOWS, isTypeLaunchable } from "./types.js";
@@ -39,13 +39,14 @@ const MAX_CLOSE_GUARD_ITERATIONS = MAX_TOTAL_WINDOWS * 4;
 
 /**
  * Creates the Region C Tiling Stage renderer and mounted-window lifecycle registry.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject: StratomiconGlobalObject, isHoverFocusBlocked?: () => boolean, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocusWindow: (windowId: string) => void, onKeyboardResizeSplit: (splitId: string, delta: number) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onResetSplitRatio: (splitId: string) => void, onSpawnType: (typeId: string, options?: Record<string, unknown>) => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "bottom" | "left" | "right") => void, onStartGutterResize: (event: PointerEvent, gutter: TileGutterDescriptor) => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onWindowAction: (action: string, windowId: string, payload?: unknown) => void, store: TileWorkspaceStore }} options Stage dependencies.
  */
 export function createTilingStage(options) {
     const {
         container,
         documentObject,
         globalObject,
+        isHoverFocusBlocked,
         onDropTargetsChanged,
         onFocusWindow,
         onKeyboardResizeSplit,
@@ -72,6 +73,9 @@ export function createTilingStage(options) {
     /** @type {TileStageLayout} */
     let latestLayout = createEmptyStageLayout();
     let latestEffectiveMode = "tiled";
+    let latestHoverFocusEnabled = false;
+    let lastPointerX = Number.NaN;
+    let lastPointerY = Number.NaN;
     /** @type {HTMLElement | null} */
     let activeActionMenu = null;
     /** @type {HTMLElement | null} */
@@ -123,10 +127,98 @@ export function createTilingStage(options) {
         }
     };
 
+    const isHoverFocusSuppressed = () =>
+        (typeof documentObject.hasFocus === "function" && !documentObject.hasFocus()) ||
+        Boolean(isHoverFocusBlocked?.()) ||
+        Boolean(documentObject.body?.classList?.contains?.("tile-is-dragging")) ||
+        Boolean(documentObject.body?.classList?.contains?.("tile-is-transfer-dragging"));
+
+    const maybeFocusHoveredTile = (event) => {
+        if (disposed || !latestHoverFocusEnabled || activeActionMenu !== null) {
+            return;
+        }
+        if (typeof event.buttons === "number" && event.buttons !== 0) {
+            return;
+        }
+        const tileElement = resolveHoveredTileElement(windowsLayer, event.target);
+        if (tileElement === null) {
+            return;
+        }
+        const windowId = tileElement.dataset?.windowId ?? "";
+        if (windowId.length === 0) {
+            return;
+        }
+        const shell = mountedShells.get(windowId);
+        const record = store.getWindow(windowId);
+        const activeWorkspace = store.getActiveWorkspace();
+        if (
+            !shell ||
+            !record ||
+            !activeWorkspace ||
+            record.workspaceId !== activeWorkspace.id ||
+            !latestLayout.leafRects.has(windowId) ||
+            shell.root.hidden ||
+            Boolean(/** @type {{ inert?: boolean }} */ (shell.root).inert) ||
+            shell.root.classList?.contains?.("is-hidden-tile")
+        ) {
+            return;
+        }
+        if (activeWorkspace.focusedWindowId === windowId) {
+            const activeElement = /** @type {HTMLElement | null} */ (
+                documentObject.activeElement ?? null
+            );
+            if (activeElement !== null && shell.root.contains(activeElement)) {
+                return;
+            }
+            if (isHoverFocusSuppressed()) {
+                return;
+            }
+            if (activeElement === null || !isEditableTarget(activeElement)) {
+                shell.focusTile?.();
+            }
+            return;
+        }
+        if (isHoverFocusSuppressed()) {
+            return;
+        }
+        onFocusWindow(windowId);
+    };
+
     const handleGlobalDismissMenu = (event) => {
+        if (isMousePointerEventWithCoords(event)) {
+            lastPointerX = event.clientX;
+            lastPointerY = event.clientY;
+        }
         if (activeActionMenu && !activeActionMenu.contains(event.target)) {
             closeActionMenu(false);
         }
+    };
+
+    const handleDocumentPointerMove = (event) => {
+        if (!isMousePointerEventWithCoords(event)) {
+            return;
+        }
+        const moved =
+            !Number.isFinite(lastPointerX) ||
+            event.clientX !== lastPointerX ||
+            event.clientY !== lastPointerY;
+        lastPointerX = event.clientX;
+        lastPointerY = event.clientY;
+        if (moved) {
+            maybeFocusHoveredTile(event);
+        }
+    };
+
+    const handleDocumentPointerOver = (event) => {
+        if (!Number.isFinite(lastPointerX) || !isMousePointerEventWithCoords(event)) {
+            return;
+        }
+        if (event.clientX === lastPointerX && event.clientY === lastPointerY) {
+            return;
+        }
+        lastPointerX = event.clientX;
+        lastPointerY = event.clientY;
+        maybeFocusHoveredTile(event);
     };
 
     const handleActionMenuKeyDown = (event) => {
@@ -193,6 +285,14 @@ export function createTilingStage(options) {
     };
 
     documentObject.addEventListener("pointerdown", handleGlobalDismissMenu, true);
+    documentObject.addEventListener("pointermove", handleDocumentPointerMove, {
+        capture: true,
+        passive: true,
+    });
+    documentObject.addEventListener("pointerover", handleDocumentPointerOver, {
+        capture: true,
+        passive: true,
+    });
     documentObject.addEventListener("keydown", handleActionMenuKeyDown, true);
     globalObject.addEventListener?.("blur", handleWindowBlur);
 
@@ -532,6 +632,10 @@ export function createTilingStage(options) {
             return latestLayout;
         }
         latestEffectiveMode = policy.effectiveMode;
+        latestHoverFocusEnabled =
+            typeof policy.hoverFocusEnabled === "boolean"
+                ? policy.hoverFocusEnabled
+                : policy.effectiveMode === "tiled" && policy.headerMode !== "touch-bar";
         if (liveSplitOverride !== null && policy.effectiveMode === "tiled") {
             const tiledLayout = computeStageLayout(liveSplitOverride, stageRect, {
                 gapPx: policy.gapPx,
@@ -852,6 +956,8 @@ export function createTilingStage(options) {
             closeActionMenu(false);
             clearGutters();
             documentObject.removeEventListener("pointerdown", handleGlobalDismissMenu, true);
+            documentObject.removeEventListener("pointermove", handleDocumentPointerMove, true);
+            documentObject.removeEventListener("pointerover", handleDocumentPointerOver, true);
             documentObject.removeEventListener("keydown", handleActionMenuKeyDown, true);
             globalObject.removeEventListener?.("blur", handleWindowBlur);
             for (const shell of mountedShells.values()) {
@@ -903,4 +1009,51 @@ function createSpan(documentObject, className, text) {
     span.className = className;
     span.textContent = text;
     return span;
+}
+
+/**
+ * Returns true when `event` is a mouse `PointerEvent` carrying finite viewport coordinates.
+ * @param {any} event Candidate DOM pointer event.
+ * @returns {boolean}
+ */
+function isMousePointerEventWithCoords(event) {
+    return (
+        Boolean(event) &&
+        event.pointerType === "mouse" &&
+        typeof event.clientX === "number" &&
+        typeof event.clientY === "number" &&
+        Number.isFinite(event.clientX) &&
+        Number.isFinite(event.clientY)
+    );
+}
+
+/**
+ * Resolves the enclosing mounted `.tile-window` element inside `windowsLayer` for `target`.
+ * @param {HTMLElement} windowsLayer Flat `.tile-stage-windows` container.
+ * @param {EventTarget | Node | null | undefined} target Pointer event target.
+ * @returns {HTMLElement | null}
+ */
+function resolveHoveredTileElement(windowsLayer, target) {
+    if (!target || typeof target !== "object") {
+        return null;
+    }
+    const candidate = /** @type {any} */ (target);
+    /** @type {HTMLElement | null} */
+    let tileElement = null;
+    if (typeof candidate.closest === "function") {
+        tileElement = candidate.closest(".tile-window");
+    } else {
+        let current = candidate;
+        while (current !== null && current !== undefined) {
+            if (current.classList?.contains?.("tile-window")) {
+                tileElement = current;
+                break;
+            }
+            current = current.parentNode ?? null;
+        }
+    }
+    if (tileElement === null || !windowsLayer.contains(tileElement)) {
+        return null;
+    }
+    return tileElement;
 }

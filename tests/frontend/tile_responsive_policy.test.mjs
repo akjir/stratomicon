@@ -18,6 +18,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
     });
     assert.equal(defaultDesktop.breakpoint, "desktop");
     assert.equal(defaultDesktop.headerMode, "pinned");
+    assert.equal(defaultDesktop.hoverFocusEnabled, true);
 
     const ultrawide = resolvePresentationPolicy({
         headerVisibility: "auto",
@@ -33,7 +34,56 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
     assert.equal(ultrawide.effectiveMode, "tiled");
     assert.equal(ultrawide.ribbonPlacement, "left");
     assert.equal(ultrawide.headerMode, "hover-reveal");
+    assert.equal(ultrawide.hoverFocusEnabled, true);
     assert.ok(ultrawide.splitWidthMultiplier > 1.0);
+
+    const fineTablet = resolvePresentationPolicy({
+        headerVisibility: "pinned",
+        isAndroid: false,
+        isCoarsePointer: false,
+        layoutExceedsBounds: false,
+        stageHeight: 760,
+        stageWidth: 960,
+        userLayoutMode: "tiled",
+        viewportWidth: 1000,
+    });
+    assert.equal(fineTablet.breakpoint, "tablet");
+    assert.equal(fineTablet.effectiveMode, "tiled");
+    assert.equal(fineTablet.hoverFocusEnabled, true);
+
+    const desktopMaximized = resolvePresentationPolicy({
+        headerVisibility: "pinned",
+        isAndroid: false,
+        isCoarsePointer: false,
+        layoutExceedsBounds: false,
+        stageHeight: 900,
+        stageWidth: 1400,
+        userLayoutMode: "maximized",
+        viewportWidth: 1440,
+    });
+    assert.equal(desktopMaximized.effectiveMode, "maximized-user");
+    assert.equal(
+        desktopMaximized.hoverFocusEnabled,
+        false,
+        "hover-to-focus must be disabled in user Maximum Mode"
+    );
+
+    const androidWide = resolvePresentationPolicy({
+        headerVisibility: "pinned",
+        isAndroid: true,
+        isCoarsePointer: false,
+        layoutExceedsBounds: false,
+        stageHeight: 900,
+        stageWidth: 1200,
+        userLayoutMode: "tiled",
+        viewportWidth: 1280,
+    });
+    assert.equal(androidWide.effectiveMode, "tiled");
+    assert.equal(
+        androidWide.hoverFocusEnabled,
+        false,
+        "hover-to-focus must stay disabled on Android even at desktop viewport widths"
+    );
 
     const mobile = resolvePresentationPolicy({
         headerVisibility: "pinned",
@@ -49,6 +99,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
     assert.equal(mobile.effectiveMode, "maximized-auto");
     assert.equal(mobile.ribbonPlacement, "bottom");
     assert.equal(mobile.headerMode, "touch-bar");
+    assert.equal(mobile.hoverFocusEnabled, false);
 
     const coarseTabletPinned = resolvePresentationPolicy({
         headerVisibility: "pinned",
@@ -64,6 +115,11 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
         coarseTabletPinned.headerMode,
         "touch-bar",
         "coarse-pointer devices must always use touch-bar even when headerVisibility is pinned"
+    );
+    assert.equal(
+        coarseTabletPinned.hoverFocusEnabled,
+        false,
+        "hover-to-focus must stay disabled on coarse-pointer devices"
     );
 });
 
@@ -81,6 +137,11 @@ test("resolvePresentationPolicy auto-maximizes when tree overflows stage and hon
     assert.equal(narrowOverflow.effectiveMode, "maximized-auto");
     assert.equal(narrowOverflow.autoMaximizeReason, "overflow");
     assert.equal(narrowOverflow.headerMode, "pinned");
+    assert.equal(
+        narrowOverflow.hoverFocusEnabled,
+        false,
+        "hover-to-focus must be disabled in overflow auto-max mode"
+    );
 
     const keyboardShrink = resolvePresentationPolicy({
         headerVisibility: "auto",

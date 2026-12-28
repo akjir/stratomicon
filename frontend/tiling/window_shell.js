@@ -122,11 +122,11 @@ export function createWindowShell(options) {
             !hasHiddenOrInertAncestor(candidate, root) &&
             typeof candidate.focus === "function"
         ) {
-            candidate.focus();
+            candidate.focus({ preventScroll: true });
             return;
         }
         if (typeof root.focus === "function") {
-            root.focus();
+            root.focus({ preventScroll: true });
         }
     };
 

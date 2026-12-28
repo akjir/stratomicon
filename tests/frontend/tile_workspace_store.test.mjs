@@ -5677,3 +5677,387 @@ test("fast switcher re-renders subtitle and active filter results live on update
         "clearing subtitle via windowShell.setSubtitle(null) must remove subtitle line live"
     );
 });
+
+test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mode with real mouse movement and strict guards", (t) => {
+    const documentObject = createMockDocument();
+    let osWindowFocused = true;
+    documentObject.hasFocus = () => osWindowFocused;
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const stageContainer = documentObject.createElement("div");
+    const outerButton = documentObject.createElement("button");
+    const outerInput = documentObject.createElement("input");
+    documentObject.body.append(outerButton, outerInput, stageContainer);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = store.spawnWindow("mock-notes:doc");
+    const win2 = store.spawnWindow("mock-notes:doc");
+    const iframeWin = store.spawnWindow("mock-board:kanban");
+
+    /** @type {Array<string>} */
+    const focusCalls = [];
+    let hoverBlocked = false;
+    let hoverBlockedChecks = 0;
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        isHoverFocusBlocked: () => {
+            hoverBlockedChecks += 1;
+            return hoverBlocked;
+        },
+        onFocusWindow: (windowId) => {
+            focusCalls.push(windowId);
+            store.focusWindow(windowId, { switchWorkspace: false });
+        },
+        onKeyboardResizeSplit: () => {},
+        onResetSplitRatio: () => {},
+        onSpawnType: () => {},
+        onStartDrawerResize: () => {},
+        onStartGutterResize: () => {},
+        onStartWindowDrag: () => {},
+        onWindowAction: () => {},
+        store,
+    });
+    t.after(() => stage.dispose());
+
+    const tiledPolicy = {
+        effectiveMode: "tiled",
+        gapPx: 6,
+        gutterHitPx: 10,
+        headerMode: "pinned",
+        hoverFocusEnabled: true,
+        outerGapPx: 6,
+    };
+    const stageRect = { height: 700, width: 1200, x: 0, y: 0 };
+    stage.reconcile(stageRect, tiledPolicy);
+
+    const shell1 = stage.getWindowShell(win1.windowId);
+    const shell2 = stage.getWindowShell(win2.windowId);
+    const shellIframe = stage.getWindowShell(iframeWin.windowId);
+    assert.ok(shell1 && shell2 && shellIframe);
+    const iframeElement = documentObject.createElement("iframe");
+    shellIframe.root.querySelector(".tile-window-surface").appendChild(iframeElement);
+    stage.registerWindowIframe(iframeWin.windowId, iframeElement);
+
+    // Track focus({ preventScroll: true }) options on focusTile().
+    /** @type {Array<unknown>} */
+    const shell1FocusOptions = [];
+    const origShell1Focus = shell1.root.focus.bind(shell1.root);
+    shell1.root.focus = (focusOpts) => {
+        shell1FocusOptions.push(focusOpts);
+        origShell1Focus();
+    };
+
+    // Moving mouse over win1 focuses win1 immediately.
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 120,
+        clientY: 220,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.deepEqual(focusCalls, [win1.windowId]);
+    assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
+    stage.reconcile(stageRect, tiledPolicy);
+
+    // Touch and pen events must never trigger hover focus.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 640,
+        clientY: 220,
+        pointerType: "touch",
+        type: "pointermove",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 645,
+        clientY: 220,
+        pointerType: "pen",
+        type: "pointermove",
+    });
+    assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
+
+    // Held mouse buttons (e.g. text selection or drag) must not switch focus.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 1,
+        clientX: 650,
+        clientY: 220,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(store.getActiveWorkspace().focusedWindowId, win1.windowId);
+
+    // Real mouse move with buttons=0 onto win2 focuses win2.
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 660,
+        clientY: 220,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(store.getActiveWorkspace().focusedWindowId, win2.windowId);
+    stage.reconcile(stageRect, tiledPolicy);
+
+    // Stationary coordinates (synthetic pointerover/pointermove after keyboard focus change) must not steal focus.
+    store.focusWindow(win1.windowId, { switchWorkspace: false });
+    stage.reconcile(stageRect, tiledPolicy);
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 660,
+        clientY: 220,
+        pointerType: "mouse",
+        type: "pointerover",
+    });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 660,
+        clientY: 220,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(
+        store.getActiveWorkspace().focusedWindowId,
+        win1.windowId,
+        "stationary pointer events at unchanged coordinates must not steal focus"
+    );
+
+    // Entering a sandboxed iframe via pointerover at new coordinates focuses its tile immediately.
+    iframeElement.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 980,
+        clientY: 420,
+        pointerType: "mouse",
+        type: "pointerover",
+    });
+    assert.equal(
+        store.getActiveWorkspace().focusedWindowId,
+        iframeWin.windowId,
+        "host pointerover on an iframe tile after movement must focus that tile"
+    );
+    stage.reconcile(stageRect, tiledPolicy);
+
+    // Blocked overlay/modal/drag state, unfocused OS window, and body drag classes must suppress hover focus.
+    hoverBlocked = true;
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 140,
+        clientY: 260,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
+    hoverBlocked = false;
+
+    // Stationary synthetic pointerover right after overlay closes must NOT steal focus.
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 140,
+        clientY: 260,
+        pointerType: "mouse",
+        type: "pointerover",
+    });
+    assert.equal(
+        store.getActiveWorkspace().focusedWindowId,
+        iframeWin.windowId,
+        "synthetic pointerover after overlay dismissal at same coords must be ignored"
+    );
+
+    // Open tile action menu must suppress hover focus.
+    shellIframe.root.querySelector(".tile-window-menu-btn").click();
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 145,
+        clientY: 260,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
+    stage.closeActionMenu();
+
+    // Unfocused OS window must suppress hover focus.
+    osWindowFocused = false;
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 150,
+        clientY: 260,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
+    osWindowFocused = true;
+
+    // Body drag class suppresses hover focus.
+    documentObject.body.classList.add("tile-is-dragging");
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 155,
+        clientY: 260,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(store.getActiveWorkspace().focusedWindowId, iframeWin.windowId);
+    documentObject.body.classList.remove("tile-is-dragging");
+
+    // Maximum Mode disables hover focus and keeps tracking coordinates so exiting Max Mode does not jump focus.
+    const maxPolicy = {
+        effectiveMode: "maximized-user",
+        gapPx: 0,
+        gutterHitPx: 10,
+        headerMode: "pinned",
+        hoverFocusEnabled: false,
+        outerGapPx: 0,
+    };
+    store.focusWindow(win1.windowId, { switchWorkspace: false });
+    stage.reconcile(stageRect, maxPolicy);
+    outerButton.focus();
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 700,
+        clientY: 300,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(
+        documentObject.activeElement,
+        outerButton,
+        "Maximum Mode must not steal DOM focus from outer chrome on hover"
+    );
+
+    // Exit Maximum Mode back to tiled; synthetic pointerover at (700, 300) over win2 must NOT switch focus.
+    stage.reconcile(stageRect, tiledPolicy);
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 700,
+        clientY: 300,
+        pointerType: "mouse",
+        type: "pointerover",
+    });
+    assert.equal(
+        store.getActiveWorkspace().focusedWindowId,
+        win1.windowId,
+        "exiting Maximum Mode with stationary cursor over sibling tile must not steal focus"
+    );
+
+    // Moving mouse onto already-focused win1 while outer non-editable chrome button holds focus reclaims focus with preventScroll.
+    shell1FocusOptions.length = 0;
+    outerButton.focus();
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 160,
+        clientY: 260,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(documentObject.activeElement, shell1.root);
+    assert.deepEqual(shell1FocusOptions, [{ preventScroll: true }]);
+
+    // Hot-path fast exit: moving inside already-focused win1 skips isHoverFocusBlocked entirely.
+    const checksBeforeInWindowMove = hoverBlockedChecks;
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 162,
+        clientY: 262,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(
+        hoverBlockedChecks,
+        checksBeforeInWindowMove,
+        "moving pointer inside already-focused tile with DOM focus inside must skip suppression checks"
+    );
+
+    // Outer editable input keeps focus when moving inside the already-focused tile.
+    outerInput.focus();
+    shell1.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 165,
+        clientY: 260,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(documentObject.activeElement, outerInput);
+
+    // Disposal detaches document hover listeners cleanly.
+    const callsBeforeDispose = focusCalls.length;
+    stage.dispose();
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 720,
+        clientY: 310,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(focusCalls.length, callsBeforeDispose);
+});
+
+test("tile drag controller exposes isDragging state across window drag lifecycle", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const stageElement = documentObject.createElement("div");
+    stageElement.getBoundingClientRect = () => ({
+        bottom: 600,
+        height: 600,
+        left: 0,
+        right: 1000,
+        top: 0,
+        width: 1000,
+    });
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = store.spawnWindow("mock-notes:doc");
+    const shell = createWindowShell({
+        callbacks: {
+            onClose: () => {},
+            onDrawerStateChange: () => {},
+            onFocus: () => {},
+            onOpenActionMenu: () => {},
+            onStartDrawerResize: () => {},
+            onStartWindowDrag: () => {},
+            onToggleMaximize: () => {},
+            onUpdateMeta: () => {},
+        },
+        documentObject,
+        record: win1,
+    });
+    t.after(() => shell.dispose());
+
+    const drag = createTileDragController({
+        documentObject,
+        getActiveLayout: () => ({ gutters: [], leafRects: new Map(), splitRects: new Map() }),
+        getSplitNodeById: () => null,
+        getStageElement: () => stageElement,
+        getWindowShell: () => shell,
+        globalObject,
+        onCommitDrawerWidth: () => {},
+        onCommitSplitRatio: () => {},
+        onDropWindow: () => {},
+        onLiveSplitRatio: () => {},
+        onUpdateDropPreview: () => {},
+        store,
+    });
+    t.after(() => drag.dispose());
+
+    assert.equal(drag.isDragging(), false);
+    drag.startWindowDrag({ clientX: 100, clientY: 50, pointerId: 1 }, win1.windowId);
+    assert.equal(drag.isDragging(), true);
+    drag.cancel();
+    assert.equal(drag.isDragging(), false);
+});

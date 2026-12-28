@@ -18,8 +18,8 @@ const SOFT_KEYBOARD_WIDTH_TOLERANCE_PX = 8;
 
 /**
  * Resolves breakpoint, effective tiling vs maximum mode, ribbon placement, header reveal mode,
- * gap size, split width multiplier, and soft-keyboard shrink hysteresis state from current stage
- * and device metrics.
+ * desktop hover-to-focus eligibility, gap size, split width multiplier, and soft-keyboard shrink
+ * hysteresis state from current stage and device metrics.
  * @param {{ baselineStageHeight?: number, baselineStageWidth?: number, headerVisibility?: "auto" | "pinned", isAndroid?: boolean, isCoarsePointer?: boolean, isEditableFocused?: boolean, layoutExceedsBounds?: boolean, previousEffectiveMode?: string | null, previousSoftKeyboardShrinkActive?: boolean, previousStageHeight?: number, previousStageWidth?: number, stageHeight: number, stageWidth: number, userLayoutMode: "tiled" | "maximized", viewportWidth: number }} metrics Runtime metrics.
  * @returns {TilePresentationPolicy & { softKeyboardShrinkActive: boolean }}
  */
@@ -40,6 +40,7 @@ export function resolvePresentationPolicy(metrics) {
             : headerVisibility === "auto"
               ? "hover-reveal"
               : "pinned";
+    const hoverFocusAllowed = !isAndroid && !isCoarsePointer && breakpoint !== "mobile";
 
     const gapPx = breakpoint === "ultrawide" ? 8 : breakpoint === "mobile" ? 0 : 6;
     const outerGapPx = breakpoint === "ultrawide" ? 8 : breakpoint === "mobile" ? 0 : 6;
@@ -54,6 +55,7 @@ export function resolvePresentationPolicy(metrics) {
             gapPx: 0,
             gutterHitPx,
             headerMode,
+            hoverFocusEnabled: false,
             outerGapPx: 0,
             ribbonPlacement,
             softKeyboardShrinkActive: false,
@@ -69,6 +71,7 @@ export function resolvePresentationPolicy(metrics) {
             gapPx: 0,
             gutterHitPx,
             headerMode,
+            hoverFocusEnabled: false,
             outerGapPx: 0,
             ribbonPlacement,
             softKeyboardShrinkActive: false,
@@ -111,6 +114,7 @@ export function resolvePresentationPolicy(metrics) {
             gapPx: 0,
             gutterHitPx,
             headerMode,
+            hoverFocusEnabled: false,
             outerGapPx: 0,
             ribbonPlacement,
             softKeyboardShrinkActive: false,
@@ -125,6 +129,7 @@ export function resolvePresentationPolicy(metrics) {
         gapPx,
         gutterHitPx,
         headerMode,
+        hoverFocusEnabled: hoverFocusAllowed,
         outerGapPx,
         ribbonPlacement,
         softKeyboardShrinkActive,

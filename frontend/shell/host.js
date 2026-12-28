@@ -294,6 +294,15 @@ export function createShellHost(options) {
         container: elements.stage,
         documentObject,
         globalObject,
+        isHoverFocusBlocked: () =>
+            Boolean(
+                isModalOpen() ||
+                    contextMenu.isOpen() ||
+                    overlayController.isPopoverOpen() ||
+                    (elements.vaultSwitcherPopover && !elements.vaultSwitcherPopover.hidden) ||
+                    dragController?.isDragging?.() ||
+                    dataTransferController?.isDragging?.()
+            ),
         onFocusWindow: (windowId) => workspaceStore.focusWindow(windowId, { switchWorkspace: false }),
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
         onRegisterClipboardTarget: (windowId, pluginId, spec) =>

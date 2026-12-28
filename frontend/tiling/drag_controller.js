@@ -400,6 +400,8 @@ export function createTileDragController(options) {
             ghostElement.remove();
         },
 
+        isDragging: () => activeSession !== null,
+
         startDrawerResize(event, windowId, side) {
             if (activeSession) {
                 return;

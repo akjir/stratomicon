@@ -683,3 +683,180 @@ test("production Tile Shell fast switcher exits command prefix mode cleanly when
         app.dispose();
     }
 });
+
+test("desktop hover-to-focus routes hotkeys immediately to hovered tiles, skips Maximum Mode, and respects stationary cursor and overlays", async () => {
+    const { app, appShell, documentObject, setViewportSize, stage } =
+        await createProductionTileShellHarness();
+    try {
+        // Spawn a second app-docs window and a sandboxed external iframe window alongside the default window.
+        documentObject.querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]').click();
+        await flushMicrotasks();
+        documentObject.querySelector('.tile-ribbon-btn[data-type-id="mock-external:mock-panel"]').click();
+        await settleSandboxMessages();
+        await flushMicrotasks();
+
+        const docsWindows = [...stage.querySelectorAll('.tile-window[data-type-id="app-docs:documents"]')];
+        const iframeWindow = stage.querySelector('.tile-window[data-type-id="mock-external:mock-panel"]');
+        assert.equal(docsWindows.length, 2);
+        assert.ok(iframeWindow);
+        const [firstDocs, secondDocs] = docsWindows;
+        const sandboxIframe = iframeWindow.querySelector("iframe");
+        assert.ok(sandboxIframe);
+
+        // Initially the newly spawned mock-external window is focused.
+        assert.equal(iframeWindow.dataset.focused, "true");
+        assert.equal(firstDocs.dataset.focused, "false");
+
+        // Pointing at firstDocs focuses it immediately so Alt+[ toggles firstDocs' left drawer.
+        const firstLeftToggle = firstDocs.querySelector(".tile-window-left-toggle");
+        const secondLeftToggle = secondDocs.querySelector(".tile-window-left-toggle");
+        const initialFirstLeftPressed = firstLeftToggle.getAttribute("aria-pressed");
+        const initialSecondLeftPressed = secondLeftToggle.getAttribute("aria-pressed");
+
+        firstDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 200,
+            clientY: 260,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await flushMicrotasks();
+        assert.equal(firstDocs.dataset.focused, "true");
+        assert.equal(iframeWindow.dataset.focused, "false");
+
+        documentObject.dispatchEvent({ altKey: true, key: "[", type: "keydown" });
+        await flushMicrotasks();
+        assert.notEqual(
+            firstLeftToggle.getAttribute("aria-pressed"),
+            initialFirstLeftPressed,
+            "Alt+[ must toggle hovered firstDocs window left drawer"
+        );
+        assert.equal(
+            secondLeftToggle.getAttribute("aria-pressed"),
+            initialSecondLeftPressed,
+            "unhovered sibling window drawer must stay unchanged"
+        );
+
+        // Pointing into the sandboxed iframe via pointerover focuses iframeWindow so Alt+Q closes it.
+        sandboxIframe.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 1050,
+            clientY: 420,
+            pointerType: "mouse",
+            type: "pointerover",
+        });
+        await flushMicrotasks();
+        assert.equal(iframeWindow.dataset.focused, "true");
+
+        documentObject.dispatchEvent({ altKey: true, key: "q", type: "keydown" });
+        await settleSandboxMessages();
+        await flushMicrotasks();
+        assert.equal(
+            stage.querySelectorAll('.tile-window[data-type-id="mock-external:mock-panel"]').length,
+            0,
+            "Alt+Q must close hovered sandboxed iframe window"
+        );
+
+        // Hover secondDocs, verify focus switches, then verify Alt+M Maximum Mode suppresses hover focus.
+        secondDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 900,
+            clientY: 260,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await flushMicrotasks();
+        assert.equal(secondDocs.dataset.focused, "true");
+
+        documentObject.dispatchEvent({ altKey: true, key: "m", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(appShell.dataset.effectiveMode, "maximized-user");
+
+        const topBarThemeBtn = documentObject.getElementById("tile-theme-btn");
+        assert.ok(topBarThemeBtn);
+        topBarThemeBtn.focus();
+        secondDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 250,
+            clientY: 300,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.activeElement,
+            topBarThemeBtn,
+            "Maximum Mode must not steal DOM focus from Top Bar on mouse hover"
+        );
+
+        // Exiting Maximum Mode with stationary cursor at (250, 300) over firstDocs must keep secondDocs focused.
+        documentObject.dispatchEvent({ altKey: true, key: "m", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(appShell.dataset.effectiveMode, "tiled");
+        firstDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 250,
+            clientY: 300,
+            pointerType: "mouse",
+            type: "pointerover",
+        });
+        await flushMicrotasks();
+        assert.equal(
+            secondDocs.dataset.focused,
+            "true",
+            "exiting Maximum Mode must not switch focus on stationary synthetic pointerover"
+        );
+
+        // Open Fast Switcher (Alt+P): hovering firstDocs while modal is open must not switch focus.
+        documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+        firstDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 260,
+            clientY: 310,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await flushMicrotasks();
+        assert.equal(secondDocs.dataset.focused, "true");
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+        firstDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 260,
+            clientY: 310,
+            pointerType: "mouse",
+            type: "pointerover",
+        });
+        await flushMicrotasks();
+        assert.equal(
+            secondDocs.dataset.focused,
+            "true",
+            "closing Fast Switcher with stationary pointer must not jump focus"
+        );
+
+        // Mobile viewport (< 720px auto-max) disables hover focus cleanly.
+        setViewportSize(390, 780);
+        await flushMicrotasks();
+        assert.equal(appShell.dataset.effectiveMode, "maximized-auto");
+        topBarThemeBtn.focus();
+        secondDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 180,
+            clientY: 300,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await flushMicrotasks();
+        assert.equal(documentObject.activeElement, topBarThemeBtn);
+    } finally {
+        app.dispose();
+    }
+});
