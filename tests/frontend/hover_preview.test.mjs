@@ -49,7 +49,7 @@ const TARGET_ENTITY_ID = "2cItAdE002";
 
 /**
  * Builds a rich lore document detail fixture covering tags, aliases, properties, headings,
- * prose, callouts, checklists, lists, code, divider, nested sub-blocks, and plugin blocks.
+ * prose, callouts, legacy blocks, lists, code, divider, nested sub-blocks, and plugin blocks.
  * @returns {EntityDetail}
  */
 function buildRichLoreDetail() {
@@ -354,11 +354,10 @@ test("buildHoverPreviewModel resolves targeted blocks, heading section excerpts,
     assert.equal(propsModel.blocks[0].entries.length, 7);
     assert.equal(propsModel.blocks[0].overflowCount, 0);
 
-    // Targeted checklist, list, code, divider, and generic plugin blocks.
-    const checklistModel = buildHoverPreviewModel({ blockPath: "cHk1", detail, entityId: LORE_ENTITY_ID });
-    assert.equal(checklistModel.blocks[0].kind, "checklist");
-    assert.equal(checklistModel.blocks[0].items.length, 2);
-    assert.equal(checklistModel.blocks[0].items[0].checked, true);
+    // Legacy directives use the generic preview.
+    const legacyBlockModel = buildHoverPreviewModel({ blockPath: "cHk1", detail, entityId: LORE_ENTITY_ID });
+    assert.equal(legacyBlockModel.blocks[0].kind, "generic");
+    assert.equal(legacyBlockModel.blocks[0].directiveLabel, "Checklist");
 
     const listModel = buildHoverPreviewModel({ blockPath: "lSt1", detail, entityId: LORE_ENTITY_ID });
     assert.equal(listModel.blocks[0].kind, "list");

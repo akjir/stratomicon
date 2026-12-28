@@ -134,6 +134,53 @@ impl IndexReadPool {
         Ok((handle, wait_duration))
     }
 
+    /// Atomically checks pool health and either returns the degraded [`IndexHealthSnapshot`] or
+    /// checks out a read-only `SQLite` WAL connection paired with the exact [`IndexHealthSnapshot`]
+    /// observed in the same critical section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when the pool was closed, or [`CoreError::IndexFailure`]
+    /// if opening a new read-only connection fails.
+    pub(crate) fn acquire_for_vault_snapshot(
+        self: &Arc<Self>,
+    ) -> Result<(VaultReadCheckout, Duration), CoreError> {
+        let wait_started = Instant::now();
+        let (cached, generation, health) = {
+            let mut state = lock_unpoisoned(&self.state);
+            while state.draining && !state.closed {
+                state = wait_unpoisoned(&self.condvar, state);
+            }
+            if state.closed {
+                return Err(CoreError::VaultNotOpen);
+            }
+            if !state.index_available || state.health.status == IndexHealthStatus::Degraded {
+                return Ok((
+                    VaultReadCheckout::Degraded(state.health.clone()),
+                    wait_started.elapsed(),
+                ));
+            }
+            state.active_readers = state.active_readers.saturating_add(1);
+            let generation = state.generation;
+            let health = state.health.clone();
+            let cached = state.idle.pop();
+            (cached, generation, health)
+        };
+        let wait_duration = wait_started.elapsed();
+
+        let mut handle = PooledReadConnection {
+            connection: cached,
+            generation,
+            health_status: health.status,
+            pool: Arc::clone(self),
+        };
+        if handle.connection.is_none() {
+            let opened = ReadOnlyVaultIndex::open(&self.database_path)?;
+            handle.connection = Some(opened);
+        }
+        Ok((VaultReadCheckout::Healthy(handle, health), wait_duration))
+    }
+
     /// Blocks new readers, closes all idle handles, and waits until every in-flight reader drops
     /// its OS file handle so the single writer can atomically replace `index.sqlite3` on disk.
     #[must_use]
@@ -231,6 +278,12 @@ impl IndexReadPool {
     fn idle_connection_count(&self) -> usize {
         lock_unpoisoned(&self.state).idle.len()
     }
+}
+
+/// Atomic checkout outcome returned by [`IndexReadPool::acquire_for_vault_snapshot`].
+pub(crate) enum VaultReadCheckout {
+    Degraded(IndexHealthSnapshot),
+    Healthy(PooledReadConnection, IndexHealthSnapshot),
 }
 
 /// Checked-out read-only `SQLite` WAL connection automatically returned or closed on [`Drop`].

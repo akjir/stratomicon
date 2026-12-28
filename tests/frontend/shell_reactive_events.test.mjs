@@ -10,6 +10,7 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import { createShellEventController } from "../../frontend/shell/events.js";
+import { createShellVaultLifecycle } from "../../frontend/shell/vault_lifecycle.js";
 import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
@@ -1372,5 +1373,776 @@ test("handleVaultClosedEvent ignores stale vault_closed events and reconcileCore
         eventsOrder.includes("unloadExternal"),
         false,
         "resync on unchanged open vault and epoch must preserve external UI plugins"
+    );
+});
+
+test("regression: large vault (>200 entities) index rebuild and resync keep links past index 200 valid via getVaultSnapshot and listEntitiesPage fallback", async (testContext) => {
+    const TOTAL_ENTITIES = 210;
+    const TARGET_ID = "TDZVjlhtln";
+    const SOURCE_ID = WELCOME_ENTITY_ID;
+
+    const buildLargeVaultFixture = () => {
+        const summaries = [];
+        const files = [];
+        const details = new Map();
+
+        const sourceFile = {
+            deleted: [],
+            entity: {
+                blocks: [
+                    makeBlock("text", "tXt1", [
+                        {
+                            arguments: [
+                                {
+                                    kind: "quoted",
+                                    value: `See [[${TARGET_ID}:overview|Vorige Übersicht]] for details.`,
+                                },
+                            ],
+                            name: "body",
+                        },
+                    ]),
+                ],
+                directive: "document",
+                fields: [{ arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" }],
+                id: SOURCE_ID,
+                modified: "2026-12-28T00:00:00Z",
+            },
+            nomVersion: "1.0.0",
+        };
+        summaries.push({
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: SOURCE_ID,
+            modified: "2026-12-28T00:00:00Z",
+            relativePath: "000 Welcome.nom",
+            titlePlain: "000 Welcome",
+        });
+        files.push({
+            entityDirective: "document",
+            entityId: SOURCE_ID,
+            extension: "nom",
+            fileName: "000 Welcome.nom",
+            isNom: true,
+            mimeType: "text/plain",
+            relativePath: "000 Welcome.nom",
+            sizeBytes: 120,
+        });
+        details.set(SOURCE_ID, {
+            backlinks: [],
+            file: sourceFile,
+            indexStatus: "current",
+            outgoingLinks: [
+                {
+                    kind: "inline",
+                    label: "Vorige Übersicht",
+                    resolvedPath: "ZZZ Vorige Uebersicht.nom",
+                    resolvedTitle: "ZZZ Vorige Uebersicht",
+                    sourceBlockId: "blk-link",
+                    targetBlockId: "overview",
+                    targetEntityId: TARGET_ID,
+                },
+            ],
+            rawNom: "",
+            relativePath: "000 Welcome.nom",
+            revision: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            rulesetErrors: [],
+            stats: {
+                blockCount: TOTAL_ENTITIES,
+                brokenLinkCount: 0,
+                entityCount: TOTAL_ENTITIES,
+                entityCountsByDirective: { document: TOTAL_ENTITIES },
+                indexStatus: "current",
+                linkCount: 1,
+            },
+            title: "000 Welcome",
+            validation: { diagnostics: [], ok: true },
+        });
+
+        for (let i = 1; i < TOTAL_ENTITIES - 1; i += 1) {
+            const id = `4bAtCh${String(i).padStart(4, "0")}`;
+            const title = `Note ${String(i).padStart(3, "0")}`;
+            const relativePath = `notes/${title}.nom`;
+            summaries.push({
+                blockCount: 1,
+                directive: "document",
+                fields: [],
+                id,
+                modified: "2026-12-28T00:00:00Z",
+                relativePath,
+                titlePlain: title,
+            });
+            files.push({
+                entityDirective: "document",
+                entityId: id,
+                extension: "nom",
+                fileName: `${title}.nom`,
+                isNom: true,
+                mimeType: "text/plain",
+                relativePath,
+                sizeBytes: 96,
+            });
+        }
+
+        summaries.push({
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: TARGET_ID,
+            modified: "2026-12-28T00:00:00Z",
+            relativePath: "ZZZ Vorige Uebersicht.nom",
+            titlePlain: "ZZZ Vorige Uebersicht",
+        });
+        files.push({
+            entityDirective: "document",
+            entityId: TARGET_ID,
+            extension: "nom",
+            fileName: "ZZZ Vorige Uebersicht.nom",
+            isNom: true,
+            mimeType: "text/plain",
+            relativePath: "ZZZ Vorige Uebersicht.nom",
+            sizeBytes: 128,
+        });
+        details.set(TARGET_ID, {
+            backlinks: [],
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [
+                        makeBlock("text", "oVw1", [
+                            {
+                                arguments: [{ kind: "quoted", value: "Target overview block." }],
+                                name: "body",
+                            },
+                        ]),
+                    ],
+                    directive: "document",
+                    fields: [{ arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" }],
+                    id: TARGET_ID,
+                    modified: "2026-12-28T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
+            },
+            indexStatus: "current",
+            outgoingLinks: [],
+            rawNom: "",
+            relativePath: "ZZZ Vorige Uebersicht.nom",
+            revision: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            rulesetErrors: [],
+            stats: {
+                blockCount: TOTAL_ENTITIES,
+                brokenLinkCount: 0,
+                entityCount: TOTAL_ENTITIES,
+                entityCountsByDirective: { document: TOTAL_ENTITIES },
+                indexStatus: "current",
+                linkCount: 1,
+            },
+            title: "ZZZ Vorige Uebersicht",
+            validation: { diagnostics: [], ok: true },
+        });
+
+        const snapshot = {
+            entities: summaries,
+            files,
+            folders: ["notes"],
+            indexHealth: {
+                dirtyPaths: [],
+                dirtyPrefixes: [],
+                fullRebuildRequired: false,
+                lastError: null,
+                recoveryRequired: false,
+                revision: 1,
+                status: "current",
+            },
+            stats: {
+                blockCount: TOTAL_ENTITIES,
+                brokenLinkCount: 0,
+                entityCount: TOTAL_ENTITIES,
+                entityCountsByDirective: { document: TOTAL_ENTITIES },
+                indexStatus: "current",
+                linkCount: 1,
+            },
+            vaultPath: "/tmp/large-vault-210",
+        };
+        return { details, files, snapshot, summaries };
+    };
+
+    const runScenario = async (includeGetVaultSnapshot) => {
+        const doc = createMockDocumentFromIndexHtml();
+        const timers = createSafeTestTimers(testContext);
+        const globalObject = {
+            HTMLElement: MockElement,
+            addEventListener() {},
+            clearInterval: timers.clearInterval,
+            clearTimeout: timers.clearTimeout,
+            customElements: doc.customElements,
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+            setInterval: timers.setInterval,
+            setTimeout: timers.setTimeout,
+        };
+        const fixture = buildLargeVaultFixture();
+        const eventSubscribers = new Set();
+        let capturedRebuildIndex = null;
+        let getVaultSnapshotCalls = 0;
+        let listEntitiesCalls = 0;
+        let listEntitiesPageCalls = 0;
+
+        const helperPlugin = {
+            active: true,
+            blockHandlers: [],
+            description: "Captures shell.rebuildIndex.",
+            enabled: true,
+            entityHandlers: [],
+            fileHandlers: [],
+            id: "test-large-rebuild",
+            name: "Test large rebuild",
+            origin: "core",
+            packageFormat: "directory",
+            permissions: [],
+            required: false,
+            riskCategory: "inspectable_script",
+            riskLabel: "Medium",
+            riskLevel: "medium",
+            rulesetFiles: [],
+            status: "active",
+            sync: null,
+            ui: { entry: "ui/trigger.js", styles: null, tagName: null },
+            uiSlots: [],
+            vaultSeeds: [],
+            version: "0.1.0",
+            wasmArtifactAvailable: false,
+            wasmCommands: [],
+            wasmDeclared: false,
+            wasmEnabled: false,
+        };
+
+        /** @type {Record<string, any>} */
+        const transport = {
+            kind: "http",
+            async getActiveSchema() {
+                return createDefaultActiveSchema();
+            },
+            async getConfig() {
+                return { modules: { app: { restore_workspace_state: false }, global: { theme: "dark" } }, plugins: {} };
+            },
+            async getEntity(entityId) {
+                return structuredClone(fixture.details.get(entityId));
+            },
+            async getPlatformCapabilities() {
+                return { platform: "linux", supportsExternalOpen: true, supportsNativeDialogs: false, supportsServerControl: false };
+            },
+            async getRuntimeStatus() {
+                return {
+                    eventSeq: 1,
+                    vaultEpoch: 1,
+                    vaultPath: fixture.snapshot.vaultPath,
+                    vaultState: "open",
+                };
+            },
+            async getServerStatus() {
+                return { running: false, supported: false };
+            },
+            async getWindowState() {
+                return { maximized: false };
+            },
+            async listEntities() {
+                // Mirror Rust Core MAX_SEARCH_RESULTS = 200 cap strictly!
+                listEntitiesCalls += 1;
+                return structuredClone(fixture.summaries.slice(0, 200));
+            },
+            async listEntitiesPage(filter = {}) {
+                listEntitiesPageCalls += 1;
+                const limit = Math.min(200, Math.max(1, Number(filter.limit ?? 200)));
+                const offset = filter.cursor
+                    ? Number.parseInt(String(filter.cursor).replace(/^off:/, ""), 10)
+                    : Number(filter.offset ?? 0);
+                const items = fixture.summaries.slice(offset, offset + limit);
+                const nextOffset = offset + items.length;
+                const hasMore = nextOffset < fixture.summaries.length;
+                return {
+                    hasMore,
+                    items: structuredClone(items),
+                    limit,
+                    nextCursor: hasMore ? `off:${nextOffset}` : null,
+                    nextOffset: hasMore ? nextOffset : null,
+                    offset,
+                    totalCount: fixture.summaries.length,
+                };
+            },
+            async listFileHandlers() {
+                return [];
+            },
+            async listFolders() {
+                return structuredClone(fixture.snapshot.folders);
+            },
+            async listPlugins() {
+                return [createAppBasePluginDescriptor(), helperPlugin];
+            },
+            async listVaultFiles() {
+                return structuredClone(fixture.files);
+            },
+            async listVaults() {
+                return {
+                    activeVaultId: "v1",
+                    activeVaultPath: fixture.snapshot.vaultPath,
+                    vaults: [
+                        {
+                            id: "v1",
+                            name: "Large",
+                            parentPath: "/tmp",
+                            path: fixture.snapshot.vaultPath,
+                        },
+                    ],
+                };
+            },
+            async openVault() {
+                return structuredClone(fixture.snapshot);
+            },
+            async pluginGetConfig() {
+                return {};
+            },
+            async rebuildIndex() {
+                return structuredClone(fixture.snapshot.stats);
+            },
+            resolvePluginAssetUrl(pluginId, assetPath) {
+                return `mock-plugin://${pluginId}/${assetPath}`;
+            },
+            subscribeEvents(listener) {
+                eventSubscribers.add(listener);
+                return () => eventSubscribers.delete(listener);
+            },
+        };
+        if (includeGetVaultSnapshot) {
+            transport.getVaultSnapshot = async () => {
+                getVaultSnapshotCalls += 1;
+                return structuredClone(fixture.snapshot);
+            };
+        }
+
+        const appBaseModule = await import("../../plugins/core/app-docs/ui/app-docs.js");
+        const app = mountApp({
+            documentObject: doc,
+            globalObject,
+            async importPluginModule(url) {
+                if (url === "mock-plugin://app-docs/ui/app-docs.js") {
+                    return appBaseModule;
+                }
+                if (url === "mock-plugin://test-large-rebuild/ui/trigger.js") {
+                    return {
+                        activate(context) {
+                            capturedRebuildIndex = () => context.shell.rebuildIndex();
+                            return { dispose() {} };
+                        },
+                    };
+                }
+                throw new Error(`Unexpected module URL ${url}`);
+            },
+            transport,
+        });
+        testContext.after(() => app.dispose());
+
+        await app.ready;
+        await flushMicrotasks();
+
+        const findTargetLink = () => {
+            const container = doc.getElementById("display-blocks") ?? doc.body;
+            const links = container?.querySelectorAll(".nom-link") ?? [];
+            return links.find((element) => element.dataset?.linkTargetId === TARGET_ID) ?? null;
+        };
+
+        const initialLink = findTargetLink();
+        assert.ok(initialLink, "initial document render must display link to TDZVjlhtln");
+        assert.equal(
+            initialLink.className.includes("nom-link-broken"),
+            false,
+            "initial link to TDZVjlhtln must not be marked broken"
+        );
+
+        // 1. Manual shell rebuildIndex() -> emits index:rebuilt.
+        await capturedRebuildIndex();
+        await flushMicrotasks();
+        const afterManualRebuildLink = findTargetLink();
+        assert.ok(afterManualRebuildLink, "link must remain rendered after manual rebuildIndex");
+        assert.equal(
+            afterManualRebuildLink.className.includes("nom-link-broken"),
+            false,
+            `manual rebuildIndex must not truncate catalog at 200 (includeGetVaultSnapshot=${includeGetVaultSnapshot})`
+        );
+
+        // 2. Backend core:index:rebuilt event -> debounced fullCatalogResync.
+        for (const subscriber of eventSubscribers) {
+            subscriber({
+                event: { stats: structuredClone(fixture.snapshot.stats), type: "index_rebuilt" },
+                seq: 2,
+                source: "core",
+                vaultEpoch: 1,
+            });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 160));
+        await flushMicrotasks();
+
+        const afterCoreRebuildLink = findTargetLink();
+        assert.ok(afterCoreRebuildLink, "link must remain rendered after core:index:rebuilt");
+        assert.equal(
+            afterCoreRebuildLink.className.includes("nom-link-broken"),
+            false,
+            `core:index:rebuilt must not truncate catalog at 200 (includeGetVaultSnapshot=${includeGetVaultSnapshot})`
+        );
+
+        assert.equal(
+            listEntitiesCalls,
+            0,
+            "catalog resync must never fall back to 200-capped listEntities({}) when getVaultSnapshot or listEntitiesPage is available"
+        );
+        if (includeGetVaultSnapshot) {
+            assert.ok(getVaultSnapshotCalls >= 2, "must use single-RPC getVaultSnapshot on rebuild");
+            assert.equal(listEntitiesPageCalls, 0, "must not paginate when getVaultSnapshot exists");
+        } else {
+            assert.ok(
+                listEntitiesPageCalls >= 2,
+                "fallback without getVaultSnapshot must paginate across all pages (>200 entities)"
+            );
+        }
+    };
+
+    await runScenario(true);
+    await runScenario(false);
+});
+
+test("regression: shell hydrateVaultSnapshot and triggerRebuildIndex preserve >200 entities via getVaultSnapshot and listEntitiesPage fallback", async () => {
+    const TOTAL = 205;
+    const entities = Array.from({ length: TOTAL }, (_, index) => ({
+        blockCount: 1,
+        directive: "document",
+        fields: [],
+        id: `4sHlHy${String(index).padStart(4, "0")}`,
+        modified: "2026-12-28T00:00:00Z",
+        relativePath: `Note ${String(index).padStart(3, "0")}.nom`,
+        titlePlain: `Note ${String(index).padStart(3, "0")}`,
+    }));
+
+    const buildShellState = (transport) => ({
+        activeVaultEpoch: 1,
+        disposed: false,
+        lastCoreEventSeq: 0,
+        openingVaultPath: null,
+        openingVaultToken: null,
+        restoreWorkspaceState: false,
+        theme: "dark",
+        themePreference: "dark",
+        transport,
+        vaultSnapshot: null,
+        vaultTransitionGeneration: 1,
+    });
+
+    const createCommonDeps = (emitted) => ({
+        async emitAsync(topic, payload) {
+            emitted.push({ payload, topic });
+        },
+        emit(topic, payload) {
+            emitted.push({ payload, topic });
+        },
+        clearOpenVaultState() {},
+        getConfigFetchGeneration: () => 1,
+        getPluginsFetchGeneration: () => 1,
+        nextConfigFetchGeneration: () => 1,
+        nextPluginsFetchGeneration: () => 1,
+        notify() {},
+        pluginManager: {
+            async reconcileUiPlugins() {},
+            unloadExternalUiPlugins() {},
+        },
+        async refreshWindowState() {},
+        sessionStateController: {
+            async captureAndFlushAll() {
+                return true;
+            },
+            async flush() {
+                return true;
+            },
+            isEnabled: () => false,
+            async prepareForOpenVault() {},
+            async resetSavedState() {
+                return true;
+            },
+            async restoreAllPendingPlugins() {},
+            setEnabled() {},
+        },
+        settingsController: {
+            async refreshFileHandlers() {},
+            async refreshPluginsList() {
+                return [];
+            },
+            async refreshServerStatus() {},
+            setExternalPluginsPath() {},
+            setPluginPolicy() {},
+            setRestoreWorkspaceState() {},
+            setVaultExcludedPaths() {},
+        },
+        vaultController: {
+            closeVaultManager() {},
+            openVaultManager() {},
+            async refreshVaults() {},
+            setLanguage() {},
+            setVaultPath() {},
+        },
+    });
+
+    // 1. External hydration with getVaultSnapshot.
+    const emittedPrimary = [];
+    const primaryState = buildShellState({
+        async getConfig() {
+            return { modules: {}, plugins: {} };
+        },
+        async getVaultSnapshot() {
+            return {
+                entities,
+                files: [],
+                folders: [],
+                indexHealth: { status: "current" },
+                stats: { entityCount: TOTAL },
+                vaultPath: "/vault-large",
+            };
+        },
+        async listEntities() {
+            throw new Error("must not call capped listEntities when getVaultSnapshot exists");
+        },
+    });
+    const primaryController = createShellEventController({
+        ...createCommonDeps(emittedPrimary),
+        state: primaryState,
+    });
+    const primaryHydrated = await primaryController.hydrateOpenVaultSnapshot(
+        "/vault-large",
+        null
+    );
+    assert.equal(primaryHydrated.entities.length, TOTAL);
+    assert.equal(primaryState.vaultSnapshot.entities.length, TOTAL);
+
+    // 2. External hydration fallback with listEntitiesPage (no getVaultSnapshot).
+    const emittedFallback = [];
+    const fallbackState = buildShellState({
+        async getConfig() {
+            return { modules: {}, plugins: {} };
+        },
+        async listEntities() {
+            return entities.slice(0, 200);
+        },
+        async listEntitiesPage(filter = {}) {
+            const offset = filter.cursor
+                ? Number.parseInt(String(filter.cursor).replace(/^off:/, ""), 10)
+                : 0;
+            const items = entities.slice(offset, offset + 200);
+            const nextOffset = offset + items.length;
+            const hasMore = nextOffset < entities.length;
+            return {
+                hasMore,
+                items,
+                limit: 200,
+                nextCursor: hasMore ? `off:${nextOffset}` : null,
+                nextOffset: hasMore ? nextOffset : null,
+                offset,
+                totalCount: entities.length,
+            };
+        },
+        async listFolders() {
+            return [];
+        },
+        async listVaultFiles() {
+            return [];
+        },
+    });
+    const fallbackController = createShellEventController({
+        ...createCommonDeps(emittedFallback),
+        state: fallbackState,
+    });
+    const fallbackHydrated = await fallbackController.hydrateOpenVaultSnapshot(
+        "/vault-large",
+        null
+    );
+    assert.equal(fallbackHydrated.entities.length, TOTAL);
+    assert.equal(fallbackState.vaultSnapshot.entities.length, TOTAL);
+
+    // 3. triggerRebuildIndex refreshes state.vaultSnapshot via getVaultSnapshot and passes snapshot on index:rebuilt.
+    const emittedRebuild = [];
+    const rebuildState = buildShellState({
+        async getVaultSnapshot() {
+            return {
+                entities,
+                files: [],
+                folders: [],
+                indexHealth: { status: "current" },
+                stats: { entityCount: TOTAL },
+                vaultPath: "/vault-large",
+            };
+        },
+        async rebuildIndex() {
+            return { entityCount: TOTAL };
+        },
+    });
+    rebuildState.vaultSnapshot = {
+        entities: [],
+        files: [],
+        folders: [],
+        stats: { entityCount: 0 },
+        vaultPath: "/vault-large",
+    };
+    const lifecycle = createShellVaultLifecycle({
+        async emitAsync(topic, payload) {
+            emittedRebuild.push({ payload, topic });
+        },
+        getEventController: () => null,
+        getPluginManager: () => null,
+        getSessionStateController: () => null,
+        getSettingsController: () => null,
+        getVaultController: () => null,
+        notify() {},
+        state: rebuildState,
+    });
+    const rebuiltStats = await lifecycle.triggerRebuildIndex();
+    assert.equal(rebuiltStats.entityCount, TOTAL);
+    assert.equal(rebuildState.vaultSnapshot.entities.length, TOTAL);
+    assert.equal(emittedRebuild.length, 1);
+    assert.equal(emittedRebuild[0].topic, "index:rebuilt");
+    assert.equal(emittedRebuild[0].payload.snapshot.entities.length, TOTAL);
+
+    // 4. triggerRebuildIndex preserves existing vaultPath if snapshot returns an empty vaultPath.
+    rebuildState.transport.getVaultSnapshot = async () => ({
+        entities,
+        files: [],
+        folders: [],
+        stats: { entityCount: TOTAL },
+        vaultPath: "",
+    });
+    await lifecycle.triggerRebuildIndex();
+    assert.equal(
+        rebuildState.vaultSnapshot.vaultPath,
+        "/vault-large",
+        "triggerRebuildIndex must never clobber vaultPath with an empty string"
+    );
+
+    // 5. Non-advancing cursor in listEntitiesPage fallback breaks immediately without spinning.
+    let stalledPageCalls = 0;
+    const stalledState = buildShellState({
+        async getConfig() {
+            return { modules: {}, plugins: {} };
+        },
+        async listEntitiesPage() {
+            stalledPageCalls += 1;
+            return {
+                hasMore: true,
+                items: entities.slice(0, 2),
+                limit: 200,
+                nextCursor: "off:2",
+                nextOffset: 2,
+                offset: 0,
+                totalCount: 1000,
+            };
+        },
+        async listFolders() {
+            return [];
+        },
+        async listVaultFiles() {
+            return [];
+        },
+    });
+    const stalledController = createShellEventController({
+        ...createCommonDeps([]),
+        state: stalledState,
+    });
+    const stalledHydrated = await stalledController.hydrateOpenVaultSnapshot("/vault-stalled", null);
+    assert.equal(
+        stalledPageCalls,
+        2,
+        "non-advancing nextCursor must break on the first repeated cursor instead of looping 1250 times"
+    );
+    assert.equal(stalledHydrated.entities.length, 4);
+});
+
+test("regression: refreshCatalogAndStats reconciles broken link chips in place on visible panes when target appears past index 200", async () => {
+    const { refreshCatalogAndStats } = await import(
+        "../../plugins/core/app-docs/ui/save_entity_lifecycle.js"
+    );
+    const TARGET_ID = "TDZVjlhtln";
+    const chip = {
+        className: "nom-link nom-link-broken",
+        dataset: { linkBlockId: "overview", linkCustomLabel: "1", linkTargetId: TARGET_ID },
+        textContent: "Vorige Übersicht",
+    };
+    const pane = {
+        activeDetail: { file: { entity: { id: WELCOME_ENTITY_ID } } },
+        drawers: { search: null },
+        paneId: "win-1",
+        rawMode: false,
+        viewport: {
+            displayBlocks: {
+                querySelectorAll(selector) {
+                    return selector === ".nom-link" ? [chip] : [];
+                },
+            },
+            displayHeader: null,
+        },
+    };
+    const allEntities = Array.from({ length: 205 }, (_, index) => ({
+        blockCount: 1,
+        directive: "document",
+        fields: [],
+        id: index === 204 ? TARGET_ID : `4cHpSy${String(index).padStart(4, "0")}`,
+        modified: "2026-12-28T00:00:00Z",
+        relativePath: index === 204 ? "ZZZ Vorige Uebersicht.nom" : `Note ${index}.nom`,
+        titlePlain: index === 204 ? "ZZZ Vorige Uebersicht" : `Note ${index}`,
+    }));
+    const state = {
+        allEntities: [],
+        entityLookup: new Map(),
+        lastIndexHealthStatus: "degraded",
+        vaultFiles: [],
+        vaultFolders: [],
+        vaultGeneration: 1,
+    };
+    const runtime = {
+        disposed: false,
+        getVisiblePanes: () => [pane],
+        state,
+        transport: {
+            async getVaultSnapshot() {
+                return {
+                    entities: allEntities,
+                    files: [],
+                    folders: [],
+                    indexHealth: { status: "current" },
+                    stats: { entityCount: allEntities.length },
+                    vaultPath: "/vault-large",
+                };
+            },
+        },
+    };
+    const controllers = {
+        explorer: {
+            invalidateUnlinkedMentions() {},
+            rebuildLookupAndSelectors() {
+                state.entityLookup = new Map(state.allEntities.map((entry) => [entry.id, entry]));
+            },
+        },
+        navigation: {
+            syncWindowShellMeta() {},
+        },
+    };
+
+    await refreshCatalogAndStats(runtime, controllers);
+
+    assert.equal(state.allEntities.length, 205);
+    assert.equal(state.lastIndexHealthStatus, "current");
+    assert.equal(
+        chip.className,
+        "nom-link",
+        "refreshCatalogAndStats must clear nom-link-broken in place on visible panes (including dirty or non-reloaded panes)"
+    );
+    assert.equal(
+        chip.textContent,
+        "Vorige Übersicht",
+        "custom link label must remain preserved during in-place chip sync"
     );
 });

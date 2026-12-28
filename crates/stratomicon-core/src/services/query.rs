@@ -245,7 +245,7 @@ impl<'a> QueryService<'a> {
             });
         }
 
-        let entities = self.index.list_all_entities()?;
+        let (entities, stats) = self.index.list_all_entities_with_stats()?;
         let mut entity_meta_by_path = HashMap::with_capacity(entities.len());
         for summary in &entities {
             entity_meta_by_path.insert(
@@ -256,7 +256,6 @@ impl<'a> QueryService<'a> {
         let (files, folders) = self
             .files
             .discover_files_and_folders(&entity_meta_by_path)?;
-        let stats = self.index.get_stats()?;
         Ok(VaultSnapshot {
             entities,
             files,

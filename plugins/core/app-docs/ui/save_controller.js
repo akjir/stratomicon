@@ -75,7 +75,8 @@ export function createSaveController(runtime, controllers) {
         isTitleDirty: (paneId) => isTitleDirty(runtime, paneId),
         jumpToRawError: (paneId) => jumpToRawError(runtime, paneId),
         refreshActiveSchema: () => refreshActiveSchema(runtime, controllers),
-        refreshCatalogAndStats: () => runCoalescedCatalogResync(runtime, controllers),
+        refreshCatalogAndStats: (preloadedSnapshot = null) =>
+            runCoalescedCatalogResync(runtime, controllers, preloadedSnapshot),
         refreshEditorConfig: () => refreshEditorConfig(runtime, controllers),
         refreshHistoryConfig: () => refreshHistoryConfig(runtime),
         refreshRawMetrics: (paneId) => refreshRawMetrics(runtime, paneId),

@@ -19,14 +19,13 @@ export const MIN_MENTION_TERM_LENGTH = 2;
 
 const INLINE_BLOCK_DIRECTIVES = new Set([
     "callout",
-    "checklist",
     "heading",
     "list",
     "properties",
     "text",
 ]);
 const NUMBER_FORMATTER = new Intl.NumberFormat("en-US");
-const PROSE_BLOCK_DIRECTIVES = new Set(["callout", "checklist", "heading", "list", "text"]);
+const PROSE_BLOCK_DIRECTIVES = new Set(["callout", "heading", "list", "text"]);
 const SNIPPET_CONTEXT_CHARS = 36;
 const WORD_CHAR_PATTERN = /[\p{L}\p{N}_]/u;
 const WORD_TOKEN_PATTERN = /[\p{L}\p{N}]+(?:['’\-][\p{L}\p{N}]+)*/gu;
@@ -228,7 +227,7 @@ export function collectMentionSearchTerms(detail, activeFile = null) {
 
 /**
  * Counts visible prose words, characters, headings, and estimated reading minutes for a `.nom` document.
- * Counts `text`, `heading`, `callout`, `list`, and `checklist` blocks while excluding `properties`,
+ * Counts `text`, `heading`, `callout`, and `list` blocks while excluding `properties`,
  * `code`, `divider`, and namespaced `::` plugin blocks.
  * @param {NomFile | null | undefined} file Active or draft `.nom` file AST.
  * @param {Map<string, { id: string, titlePlain: string }> | null} [entityLookup] Indexed entity title lookup.
@@ -274,7 +273,7 @@ export function countDocumentWords(file, entityLookup = null) {
 
 /**
  * Scans one candidate source document for occurrence-level unlinked plain-text mentions of `terms`
- * inside inline-capable core `STRAT-DOC` blocks (`text`, `heading`, `callout`, `checklist`, `list`,
+ * inside inline-capable core `STRAT-DOC` blocks (`text`, `heading`, `callout`, `list`,
  * `properties`), strictly skipping existing links, inline code, URLs, `code`/`divider`, metadata,
  * and namespaced `::` plugin blocks.
  * @param {EntityDetail | null | undefined} sourceDetail Candidate source entity detail.
@@ -679,7 +678,7 @@ function readCodePointBefore(text, offset) {
 
 /**
  * Resolves the zero-based string argument index for an inline-capable block field, or `-1` if skipped.
- * Supports both unified 3-arg `list` `item <depth> <kind> <text>` and legacy 2-arg `list`/`checklist` items.
+ * Supports both unified 3-arg `list` `item <depth> <kind> <text>` and legacy 2-arg `list` items.
  * @param {string} directive Block directive name.
  * @param {string} fieldName Direct field name.
  * @param {number} argCount Number of arguments present on the field statement.
@@ -700,9 +699,6 @@ function resolveInlineFieldArgIndex(directive, fieldName, argCount) {
             return -1;
         }
         return argCount >= 3 ? 2 : argCount === 2 ? 1 : -1;
-    }
-    if (directive === "checklist") {
-        return fieldName === "item" && argCount >= 2 ? 1 : -1;
     }
     if (directive === "properties") {
         return argCount >= 1 ? 0 : -1;

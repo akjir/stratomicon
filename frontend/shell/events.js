@@ -41,6 +41,8 @@ const CORE_EVENT_TOPIC_MAP = new Map([
     ["vault_opened", "core:vault:opened"],
     ["vault_registry_changed", "core:vault:registry_changed"],
 ]);
+const ENTITY_HYDRATION_PAGE_LIMIT = 200;
+const MAX_ENTITY_HYDRATION_PAGES = 1_250;
 
 /**
  * @typedef {ShellHostState & {
@@ -663,15 +665,101 @@ function applyConfigSnapshot(context, config, applyOptions) {
 }
 
 /**
- * Fetches entities, files, and folders concurrently for vault snapshot hydration.
+ * Paginates `listEntitiesPage` until all indexed entities are collected, falling back to
+ * `listEntities({})` only when neither `getVaultSnapshot` nor `listEntitiesPage` is available.
+ * Aborts early on stale vault transitions or non-advancing cursors/offsets.
  * @param {StratomiconTransport} transport Active backend transport adapter.
- * @returns {Promise<[Array<EntitySummary>, Array<VaultFileEntry>, Array<string>]>}
+ * @param {() => boolean} isStale Stale vault-transition or disposal predicate.
+ * @returns {Promise<Array<EntitySummary> | null>}
  */
-function fetchHydrationVaultLists(transport) {
-    return Promise.all([
-        typeof transport.listEntities === "function"
-            ? transport.listEntities({})
-            : Promise.resolve([]),
+async function fetchAllHydrationEntities(transport, isStale) {
+    if (typeof transport.listEntitiesPage === "function") {
+        /** @type {Array<EntitySummary>} */
+        const collected = [];
+        /** @type {string | null} */
+        let cursor = null;
+        /** @type {number | null} */
+        let offset = null;
+        let previousOffset = 0;
+        for (let pageIndex = 0; pageIndex < MAX_ENTITY_HYDRATION_PAGES; pageIndex += 1) {
+            /** @type {EntityFilter} */
+            const filter = { limit: ENTITY_HYDRATION_PAGE_LIMIT };
+            if (cursor !== null) {
+                filter.cursor = cursor;
+            } else if (offset !== null) {
+                filter.offset = offset;
+            }
+            const page = await transport.listEntitiesPage(filter);
+            if (isStale()) {
+                return null;
+            }
+            const items = Array.isArray(page?.items) ? page.items : [];
+            for (const item of items) {
+                collected.push(item);
+            }
+            if (!page?.hasMore || items.length === 0) {
+                break;
+            }
+            if (typeof page.nextCursor === "string" && page.nextCursor.length > 0) {
+                if (page.nextCursor === cursor) {
+                    break;
+                }
+                cursor = page.nextCursor;
+                offset = null;
+                previousOffset = collected.length;
+            } else if (
+                typeof page.nextOffset === "number" &&
+                Number.isSafeInteger(page.nextOffset) &&
+                page.nextOffset > previousOffset
+            ) {
+                cursor = null;
+                offset = page.nextOffset;
+                previousOffset = page.nextOffset;
+            } else {
+                break;
+            }
+        }
+        return collected;
+    }
+    if (typeof transport.listEntities === "function") {
+        const listed = await transport.listEntities({});
+        if (isStale()) {
+            return null;
+        }
+        return Array.isArray(listed) ? listed : [];
+    }
+    return [];
+}
+
+/**
+ * Fetches an untruncated vault snapshot for external vault hydration, preferring single-RPC
+ * `getVaultSnapshot` and falling back to paginated entity listing plus file/folder RPCs.
+ * @param {StratomiconTransport} transport Active backend transport adapter.
+ * @param {string} vaultPath Vault root path.
+ * @param {IndexStats | null} fallbackStats Optional fallback index stats.
+ * @param {() => boolean} isStale Stale vault-transition or disposal predicate.
+ * @returns {Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>}
+ */
+async function fetchHydrationVaultSnapshot(transport, vaultPath, fallbackStats, isStale) {
+    if (typeof transport.getVaultSnapshot === "function") {
+        const snapshot = await transport.getVaultSnapshot();
+        if (isStale()) {
+            return null;
+        }
+        return {
+            entities: Array.isArray(snapshot?.entities) ? snapshot.entities : [],
+            files: Array.isArray(snapshot?.files) ? snapshot.files : [],
+            folders: Array.isArray(snapshot?.folders) ? snapshot.folders : [],
+            indexHealth: snapshot?.indexHealth ?? null,
+            stats: snapshot?.stats ?? fallbackStats ?? null,
+            vaultPath:
+                typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0
+                    ? snapshot.vaultPath
+                    : vaultPath,
+        };
+    }
+    const [entities, files, folders] = await Promise.all([
+        fetchAllHydrationEntities(transport, isStale),
         typeof transport.listVaultFiles === "function"
             ? transport.listVaultFiles()
             : Promise.resolve([]),
@@ -679,6 +767,16 @@ function fetchHydrationVaultLists(transport) {
             ? transport.listFolders()
             : Promise.resolve([]),
     ]);
+    if (entities === null || isStale()) {
+        return null;
+    }
+    return {
+        entities,
+        files,
+        folders,
+        stats: fallbackStats ?? null,
+        vaultPath,
+    };
 }
 
 /**
@@ -713,28 +811,25 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
         typeof existingGeneration === "number"
             ? existingGeneration
             : advanceVaultTransitionGeneration(runtimeState);
+    const isStale = () => isStaleVaultTransition(runtimeState, transitionGeneration);
     runtimeState.activatingVaultPath = vaultPath;
-    let entities;
-    let files;
-    let folders;
+    let hydratedSnapshot;
     try {
-        [entities, files, folders] = await fetchHydrationVaultLists(state.transport);
+        hydratedSnapshot = await fetchHydrationVaultSnapshot(
+            state.transport,
+            vaultPath,
+            stats,
+            isStale
+        );
     } catch (error) {
         if (runtimeState.vaultTransitionGeneration === transitionGeneration) {
             runtimeState.activatingVaultPath = null;
         }
         throw error;
     }
-    if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
+    if (hydratedSnapshot === null || isStale()) {
         return null;
     }
-    const hydratedSnapshot = {
-        entities,
-        files,
-        folders,
-        stats: stats ?? null,
-        vaultPath,
-    };
     state.vaultSnapshot = hydratedSnapshot;
     if (typeof state.transport.getConfig === "function") {
         try {

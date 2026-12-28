@@ -49,21 +49,11 @@ function createBareField(name, value) {
     };
 }
 
-function createChecklistItemField(checked, value) {
-    return {
-        arguments: [
-            { kind: "bare", value: checked ? "true" : "false" },
-            { kind: "quoted", value },
-        ],
-        kind: "field",
-        name: "item",
-    };
-}
-
-function createListItemField(depth, value) {
+function createListItemField(depth, value, itemKind = "bullet") {
     return {
         arguments: [
             { kind: "bare", value: String(depth) },
+            { kind: "bare", value: itemKind },
             { kind: "quoted", value },
         ],
         kind: "field",
@@ -192,9 +182,9 @@ test("findUnlinkedMentionsInEntity enforces Unicode word boundaries, occurrence-
             },
             {
                 children: [
-                    createChecklistItemField(false, "Karte von Königreich prüfen"),
+                    createListItemField(0, "Karte von Königreich prüfen", "unchecked"),
                 ],
-                directive: "checklist",
+                directive: "list",
                 id: "bLkChK0004",
                 updatedUtc: "2026-12-27T00:00:00Z",
             },
@@ -348,11 +338,11 @@ test("buildReplacementLinkToken and applyUnlinkedMentionLinksToFile convert ment
         "[[tArGeT0001|Arden Vale]] borders [[tArGeT0001|arden]] and [[tArGeT0001]]."
     );
     assert.equal(
-        applied.file.entity.blocks[1].children[0].arguments[1].value,
+        applied.file.entity.blocks[1].children[0].arguments[2].value,
         "Unchanged item"
     );
     assert.equal(
-        applied.file.entity.blocks[1].children[1].arguments[1].value,
+        applied.file.entity.blocks[1].children[1].arguments[2].value,
         "Visit [[tArGeT0001|Arden Vale]]"
     );
     assert.equal(
@@ -465,8 +455,8 @@ test("countDocumentWords counts prose blocks with German Unicode and resolved li
             updatedUtc: "2026-12-27T00:00:00Z",
         },
         {
-            children: [createChecklistItemField(true, "Geprüft")],
-            directive: "checklist",
+            children: [createListItemField(0, "Geprüft", "checked")],
+            directive: "list",
             id: "bLkChK0005",
             updatedUtc: "2026-12-27T00:00:00Z",
         },
@@ -477,7 +467,7 @@ test("countDocumentWords counts prose blocks with German Unicode and resolved li
     // Text: "Über" "die" "Straße" (3) + "Das" "Alte" "Königreich" (3) + "und" (1) + "Nord-Reich" (1) + "sowie" (1) + "mIsSiNg999" (1) = 10
     // Callout: "Notiz" (1) + "Zwei" "Wörter" (2) = 3
     // List: "Erster" "Punkt" (2)
-    // Checklist: "Geprüft" (1)
+    // Checked list item: "Geprüft" (1)
     // Total = 18 words
     assert.equal(stats.wordCount, 18);
     assert.equal(stats.headingCount, 1);

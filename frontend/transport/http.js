@@ -252,6 +252,7 @@ function createHttpCoreExecutors(sendJson) {
         getSyncConflict: (args) => sendJson("POST", "/api/sync/conflicts/get", args),
         getSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
         getSyncStatus: () => sendJson("GET", "/api/sync/status"),
+        getVaultSnapshot: () => sendJson("GET", "/api/vault/snapshot"),
         getWebdavSyncConfig: () => sendJson("GET", "/api/sync/webdav/config"),
         getWorkspaceState: () => sendJson("GET", "/api/workspace-state"),
         insertBlockAfter: (args) => sendJson("POST", "/api/entities/blocks/insert-after", args),

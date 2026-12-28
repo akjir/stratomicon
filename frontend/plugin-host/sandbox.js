@@ -25,6 +25,7 @@ const OPTIONAL_FILE_READ_METHODS = Object.freeze([
         (rawTransport, entryId) => rawTransport.getHistorySnapshot(entryId),
     ],
     ["getLinkGraph", (rawTransport, request = {}) => rawTransport.getLinkGraph(request)],
+    ["getVaultSnapshot", (rawTransport) => rawTransport.getVaultSnapshot()],
     [
         "listDocumentHistory",
         (rawTransport, request = {}) => rawTransport.listDocumentHistory(request),

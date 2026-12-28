@@ -298,6 +298,7 @@ interface StratomiconTransport {
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
     getSyncStatus?: () => Promise<SyncStatus>;
+    getVaultSnapshot?: () => Promise<VaultSnapshot>;
     getWebdavSyncConfig?: () => Promise<WebDavSyncConfig>;
     getWindowState: () => Promise<WindowState>;
     getWorkspaceState?: () => Promise<WorkspaceStateSnapshot>;
@@ -663,6 +664,7 @@ interface ScopedPluginTransport {
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
     getSyncStatus?: () => Promise<SyncStatus>;
+    getVaultSnapshot?: () => Promise<VaultSnapshot>;
     getWebdavSyncConfig?: () => Promise<WebDavSyncConfig>;
     hasEventStream?: boolean;
     insertBlockAfter?: (request: InsertBlockAfterRequest) => Promise<EntityMutationResult>;

@@ -233,6 +233,7 @@ function createTauriCoreExecutors(invoke) {
         getSyncConflict: (args) => invoke("get_sync_conflict", args),
         getSyncRulesFor: (args) => invoke("get_sync_rules_for", args),
         getSyncStatus: () => invoke("get_sync_status"),
+        getVaultSnapshot: () => invoke("get_vault_snapshot"),
         getWebdavSyncConfig: () => invoke("get_webdav_sync_config"),
         getWorkspaceState: () => invoke("get_workspace_state"),
         insertBlockAfter: (args) => invoke("insert_block_after", args),

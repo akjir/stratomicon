@@ -310,7 +310,7 @@ export async function reloadActiveVaultFileFromDisk(runtime, controllers, reload
 
 /**
  * Coalesces reactive refresh requests over a short debounce window before querying the backend.
- * Full catalog resyncs (`listEntities`/`listFolders`/`listVaultFiles`) execute ONLY when
+ * Full catalog resyncs (`getVaultSnapshot` with paginated fallback) execute ONLY when
  * `syncOptions.fullCatalogResync` is explicitly requested (resync, sequence gap, index rebuild).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -448,6 +448,41 @@ export function syncMovedActiveEntityTitle(controllers, pane, newRelativePath) {
         const titleHeading = pane.viewport?.displayTitleSlot?.querySelector?.("h1");
         if (titleHeading) {
             titleHeading.textContent = nextTitle;
+        }
+    }
+}
+
+/**
+ * Reconciles rendered `.nom-link` chip broken state and non-custom display text in `pane` against
+ * `entityLookup` in place without disturbing active editor focus or unsaved draft edits.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {Map<string, EntitySummary>} entityLookup Live indexed entity lookup map.
+ */
+export function syncRenderedLinkChipsInPane(pane, entityLookup) {
+    if (!(entityLookup instanceof Map)) {
+        return;
+    }
+    const containers = [pane.viewport?.displayBlocks, pane.viewport?.displayHeader];
+    for (const container of containers) {
+        if (!container || typeof container.querySelectorAll !== "function") {
+            continue;
+        }
+        const chips = container.querySelectorAll(".nom-link");
+        for (const chip of chips) {
+            const targetId = chip.dataset?.linkTargetId ?? null;
+            if (!targetId) {
+                continue;
+            }
+            const resolved = entityLookup.get(targetId) ?? null;
+            chip.className = resolved !== null ? "nom-link" : "nom-link nom-link-broken";
+            if (chip.dataset?.linkCustomLabel === "1") {
+                continue;
+            }
+            const blockId = chip.dataset?.linkBlockId ?? null;
+            chip.textContent = resolveLinkDisplayText(
+                { blockId, label: null, targetId },
+                entityLookup
+            );
         }
     }
 }
@@ -987,33 +1022,4 @@ function preserveDirtyDraftAsReloadConflict(
         type: DOCUMENT_EVENTS.EXTERNAL_CHANGE,
         vaultGeneration: capturedGeneration,
     });
-}
-
-function syncRenderedLinkChipsInPane(pane, entityLookup) {
-    if (!(entityLookup instanceof Map)) {
-        return;
-    }
-    const containers = [pane.viewport?.displayBlocks, pane.viewport?.displayHeader];
-    for (const container of containers) {
-        if (!container || typeof container.querySelectorAll !== "function") {
-            continue;
-        }
-        const chips = container.querySelectorAll(".nom-link");
-        for (const chip of chips) {
-            const targetId = chip.dataset?.linkTargetId ?? null;
-            if (!targetId) {
-                continue;
-            }
-            const resolved = entityLookup.get(targetId) ?? null;
-            chip.className = resolved !== null ? "nom-link" : "nom-link nom-link-broken";
-            if (chip.dataset?.linkCustomLabel === "1") {
-                continue;
-            }
-            const blockId = chip.dataset?.linkBlockId ?? null;
-            chip.textContent = resolveLinkDisplayText(
-                { blockId, label: null, targetId },
-                entityLookup
-            );
-        }
-    }
 }

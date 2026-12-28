@@ -432,7 +432,25 @@ fn parallel_readers_handle_close_vault_switch_and_degraded_index_cleanly() {
         Err(CoreError::IndexDegraded)
     ));
 
-    // Direct FileStore reads remain operational in Degraded mode.
+    // Direct FileStore reads and degraded snapshots remain operational in Degraded mode.
+    let degraded_snapshot = read_handle
+        .get_vault_snapshot()
+        .expect("get_vault_snapshot must degrade gracefully without writer lock");
+    assert!(
+        degraded_snapshot.entities.is_empty(),
+        "degraded snapshot must return empty entities"
+    );
+    assert_eq!(degraded_snapshot.files.len(), 1);
+    assert_eq!(degraded_snapshot.files[0].relative_path, "Alpha.nom");
+    assert_eq!(
+        degraded_snapshot.index_health.status,
+        IndexHealthStatus::Degraded
+    );
+    assert_eq!(
+        degraded_snapshot.stats.index_status,
+        IndexHealthStatus::Degraded
+    );
+
     let files = read_handle
         .list_vault_files()
         .expect("list_vault_files must work in Degraded mode");

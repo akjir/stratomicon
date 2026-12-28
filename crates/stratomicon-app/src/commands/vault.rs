@@ -68,6 +68,18 @@ pub(crate) async fn get_server_status(state: State<'_, AppState>) -> Result<Resp
     .await
 }
 
+/// Handles the `get_vault_snapshot` IPC command.
+#[tauri::command]
+pub(crate) async fn get_vault_snapshot(state: State<'_, AppState>) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled get_vault_snapshot IPC request.",
+        |app_state| app_state.core().get_vault_snapshot(),
+    )
+    .await
+}
+
 /// Handles the `list_vaults` IPC command.
 #[tauri::command]
 pub(crate) async fn list_vaults(state: State<'_, AppState>) -> Result<Response, IpcError> {

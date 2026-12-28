@@ -366,6 +366,20 @@ impl IndexService {
         self.require_index()?.list_all_entities()
     }
 
+    /// Lists all indexed entities up to [`super::MAX_VAULT_FILES`] together with health-stamped
+    /// aggregate [`IndexStats`] inside one `SQLite` read snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn list_all_entities_with_stats(
+        &self,
+    ) -> Result<(Vec<EntitySummary>, IndexStats), CoreError> {
+        let (entities, mut stats) = self.require_index()?.list_all_entities_with_stats()?;
+        stats.index_status = self.health.status();
+        Ok((entities, stats))
+    }
+
     /// Lists or searches indexed entities matching `filter`.
     ///
     /// # Errors

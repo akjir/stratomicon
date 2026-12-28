@@ -184,6 +184,7 @@ macro_rules! build_tauri_invoke_handler {
             vault::create_vault,
             vault::get_runtime_status,
             vault::get_server_status,
+            vault::get_vault_snapshot,
             vault::list_vaults,
             vault::move_vault,
             vault::open_vault,

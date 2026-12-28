@@ -3451,7 +3451,6 @@ body.is-dragging-block {
     word-break: break-word;
 }
 
-.hover-preview-checklist,
 .hover-preview-list {
     margin: 0;
     padding: 0;
@@ -3461,7 +3460,6 @@ body.is-dragging-block {
     gap: 3px;
 }
 
-.hover-preview-checklist-item,
 .hover-preview-list-item {
     display: flex;
     align-items: baseline;
@@ -3469,12 +3467,11 @@ body.is-dragging-block {
     word-break: break-word;
 }
 
-.hover-preview-checklist-done .hover-preview-checklist-text {
+.hover-preview-list-item-checked .hover-preview-list-text {
     color: var(--text-muted);
     text-decoration: line-through;
 }
 
-.hover-preview-check-box,
 .hover-preview-list-marker {
     color: var(--text-muted);
     flex-shrink: 0;

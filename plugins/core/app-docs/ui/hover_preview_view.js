@@ -10,7 +10,6 @@ import { renderInlineFragment } from "./inline.js";
 
 /**
  * @typedef {import("./hover_preview_model.js").HoverPreviewBlockItem} HoverPreviewBlockItem
- * @typedef {import("./hover_preview_model.js").HoverPreviewChecklistItem} HoverPreviewChecklistItem
  * @typedef {import("./hover_preview_model.js").HoverPreviewKeyValue} HoverPreviewKeyValue
  * @typedef {import("./hover_preview_model.js").HoverPreviewListItem} HoverPreviewListItem
  * @typedef {import("./hover_preview_model.js").HoverPreviewModel} HoverPreviewModel
@@ -497,48 +496,6 @@ function buildPreviewBlockNode(
         return box;
     }
 
-    if (blockItem.kind === "checklist") {
-        const wrapper = documentObject.createElement("div");
-        wrapper.className = blockItem.isSectionFollow
-            ? "hover-preview-checklist-wrap hover-preview-section-follow"
-            : "hover-preview-checklist-wrap";
-        const list = documentObject.createElement("ul");
-        list.className = "hover-preview-checklist";
-        const checklistItems = /** @type {Array<HoverPreviewChecklistItem>} */ (
-            blockItem.items ?? []
-        );
-        for (const item of checklistItems) {
-            const row = documentObject.createElement("li");
-            row.className = item.checked
-                ? "hover-preview-checklist-item hover-preview-checklist-done"
-                : "hover-preview-checklist-item";
-            const indicator = documentObject.createElement("span");
-            indicator.className = "hover-preview-check-box";
-            indicator.setAttribute("aria-hidden", "true");
-            indicator.textContent = item.checked ? "\u2611" : "\u2610";
-            const label = documentObject.createElement("span");
-            label.className = "hover-preview-checklist-text";
-            label.appendChild(
-                renderInlineFragment(
-                    documentObject,
-                    item.text,
-                    entityLookup,
-                    onNavigateLink,
-                    inlineOptions
-                )
-            );
-            row.append(indicator, label);
-            list.appendChild(row);
-        }
-        wrapper.appendChild(list);
-        if ((blockItem.overflowCount ?? 0) > 0) {
-            wrapper.appendChild(
-                buildOverflowNote(documentObject, blockItem.overflowCount ?? 0, "items")
-            );
-        }
-        return wrapper;
-    }
-
     if (blockItem.kind === "list") {
         const wrapper = documentObject.createElement("div");
         wrapper.className = blockItem.isSectionFollow
@@ -551,7 +508,7 @@ function buildPreviewBlockNode(
             const row = documentObject.createElement("li");
             row.className =
                 item.itemKind === "checked"
-                    ? "hover-preview-list-item hover-preview-checklist-done"
+                    ? "hover-preview-list-item hover-preview-list-item-checked"
                     : "hover-preview-list-item";
             if (item.depth > 0) {
                 row.style.paddingLeft = `${item.depth * 14}px`;
@@ -560,10 +517,7 @@ function buildPreviewBlockNode(
             marker.className = "hover-preview-list-marker";
             marker.textContent = item.marker;
             const text = documentObject.createElement("span");
-            text.className =
-                item.itemKind === "checked"
-                    ? "hover-preview-list-text hover-preview-checklist-text"
-                    : "hover-preview-list-text";
+            text.className = "hover-preview-list-text";
             text.appendChild(
                 renderInlineFragment(
                     documentObject,

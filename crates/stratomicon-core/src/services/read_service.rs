@@ -23,7 +23,7 @@ use crate::mutation::{
 };
 use crate::nom::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span, EntityDetail,
-    EntitySummary, NomDiagnostic, RawNomValidation,
+    EntitySummary, IndexStats, NomDiagnostic, RawNomValidation,
 };
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
@@ -34,8 +34,9 @@ use crate::storage::files::{
 };
 use crate::storage::index::{
     encode_offset_cursor, resolve_pagination_offset, EntityFilter, EntityPage, IndexReadPool,
-    LinkGraph, LinkGraphRequest, ReadOnlyVaultIndex,
+    LinkGraph, LinkGraphRequest, ReadOnlyVaultIndex, VaultReadCheckout,
 };
+use crate::storage::vault::VaultSnapshot;
 
 use super::document::ResolvedVaultFileHandle;
 
@@ -102,6 +103,18 @@ impl CoreReadHandle {
     /// are invalid, the center entity does not exist, or the `SQLite` query fails.
     pub fn get_link_graph(&self, request: &LinkGraphRequest) -> Result<LinkGraph, CoreError> {
         self.begin_read().get_link_graph(request)
+    }
+
+    /// Builds a complete untruncated [`VaultSnapshot`] over a WAL read-only connection without
+    /// acquiring the writer lock, degrading gracefully to disk files and folders when the index is
+    /// `Degraded`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] when non-degraded
+    /// index queries or vault traversal fail.
+    pub fn get_vault_snapshot(&self) -> Result<VaultSnapshot, CoreError> {
+        self.begin_read().get_vault_snapshot()
     }
 
     /// Lists or searches indexed `.nom` entities matching `filter` over a WAL read-only connection.
@@ -359,6 +372,50 @@ impl CoreReadSession {
             return Err(CoreError::IndexDegraded);
         }
         connection.index()?.get_link_graph(request, health_status)
+    }
+
+    /// Builds a complete untruncated [`VaultSnapshot`] over a WAL read-only connection without
+    /// acquiring the writer lock, degrading gracefully to disk files and folders when the index is
+    /// `Degraded`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] when non-degraded
+    /// index queries or vault traversal fail.
+    pub fn get_vault_snapshot(&self) -> Result<VaultSnapshot, CoreError> {
+        let snapshot = self.active_vault_snapshot()?;
+        let (checkout, wait) = snapshot.read_pool.acquire_for_vault_snapshot()?;
+        self.record_wait(wait);
+        let (entities, mut stats, index_health) = match checkout {
+            VaultReadCheckout::Degraded(index_health) => {
+                return build_degraded_vault_snapshot(&snapshot.files, index_health);
+            }
+            VaultReadCheckout::Healthy(connection, index_health) => {
+                let (entities, stats) = connection.index()?.list_all_entities_with_stats()?;
+                // `connection` drops at the end of this match arm before filesystem traversal.
+                (entities, stats, index_health)
+            }
+        };
+        stats.index_status = index_health.status;
+
+        let mut entity_meta_by_path = HashMap::with_capacity(entities.len());
+        for summary in &entities {
+            entity_meta_by_path.insert(
+                summary.relative_path.as_str(),
+                (summary.id.as_str(), summary.directive.as_str()),
+            );
+        }
+        let (files, folders) = snapshot
+            .files
+            .discover_files_and_folders(&entity_meta_by_path)?;
+        Ok(VaultSnapshot {
+            entities,
+            files,
+            folders,
+            index_health,
+            stats,
+            vault_path: snapshot.files.vault_path().as_str().to_owned(),
+        })
     }
 
     /// Lists or searches indexed `.nom` entities matching `filter`.
@@ -781,6 +838,28 @@ fn assemble_entity_detail_read_only(
         stats,
         title: relative_path.title().to_owned(),
         validation,
+    })
+}
+
+/// Builds a degraded [`VaultSnapshot`] containing live disk files and folders alongside empty
+/// indexed entities so `.nom` files remain directly accessible without crashing the vault view.
+fn build_degraded_vault_snapshot(
+    files_store: &FileStore,
+    index_health: IndexHealthSnapshot,
+) -> Result<VaultSnapshot, CoreError> {
+    let empty_meta = HashMap::new();
+    let (files, folders) = files_store.discover_files_and_folders(&empty_meta)?;
+    let stats = IndexStats {
+        index_status: IndexHealthStatus::Degraded,
+        ..IndexStats::default()
+    };
+    Ok(VaultSnapshot {
+        entities: Vec::new(),
+        files,
+        folders,
+        index_health,
+        stats,
+        vault_path: files_store.vault_path().as_str().to_owned(),
     })
 }
 

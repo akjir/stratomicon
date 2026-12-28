@@ -12,9 +12,9 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `164` |
-| Tauri IPC commands (`tauri.enabled`) | `164` |
-| HTTP RPC commands (`http.enabled`) | `123` |
+| Total public RPC commands | `165` |
+| Tauri IPC commands (`tauri.enabled`) | `165` |
+| HTTP RPC commands (`http.enabled`) | `124` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `43` |
 | Auxiliary HTTP/streaming endpoints | `5` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
@@ -67,6 +67,7 @@
 | `get_sync_conflict` | `sync` | `read` | `none` | `get_sync_conflict` | `POST /api/sync/conflicts/get` | `get_sync_conflict` | `getSyncConflict` | `SyncConflictDetailDto` | `core_read` |
 | `get_sync_rules_for` | `files` | `read` | `none` | `get_sync_rules_for` | `POST /api/plugins/sync-rules` | `get_sync_rules_for` | `getSyncRulesFor` | `ResolvedSyncRules` | `core_read` |
 | `get_sync_status` | `sync` | `read` | `none` | `get_sync_status` | `GET /api/sync/status` | `get_sync_status` | `getSyncStatus` | `SyncStatusDto` | `core_read` |
+| `get_vault_snapshot` | `vault` | `read` | `none` | `get_vault_snapshot` | `GET /api/vault/snapshot` | off | `getVaultSnapshot` | `VaultSnapshotDto` | `core_read` |
 | `get_webdav_sync_config` | `sync` | `read` | `none` | `get_webdav_sync_config` | `GET /api/sync/webdav/config` | off | `getWebdavSyncConfig` | `WebDavSyncConfigDto` | `core_read` |
 | `get_workspace_state` | `workspace` | `read` | `none` | `get_workspace_state` | `GET /api/workspace-state` | off | `getWorkspaceState` | `WorkspaceStateSnapshotDto` | `workspace_session_only` |
 | `insert_block_after` | `entities` | `write` | `required` | `insert_block_after` | `POST /api/entities/blocks/insert-after` | `insert_block_after` | `insertBlockAfter` | `EntityMutationResultDto` | `core_write` |

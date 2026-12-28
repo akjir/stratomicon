@@ -617,6 +617,61 @@ fn large_vault_over_200_entities_never_truncates_list_vault_files_or_snapshot() 
         "list_entities with default filter must remain clamped to MAX_SEARCH_RESULTS"
     );
 
+    let rebuilt_stats = core.rebuild_index().expect("rebuild large vault index");
+    assert_eq!(rebuilt_stats.entity_count, total_entities);
+
+    let post_rebuild_snapshot = core
+        .get_vault_snapshot()
+        .expect("CoreApi::get_vault_snapshot after rebuild");
+    assert_eq!(
+        post_rebuild_snapshot.entities.len(),
+        total_entities,
+        "CoreApi::get_vault_snapshot must not truncate vaults above 200 entities after rebuild"
+    );
+    assert_eq!(
+        post_rebuild_snapshot.stats, rebuilt_stats,
+        "list_all_entities_with_stats must match rebuild_index stats identically"
+    );
+    assert!(
+        post_rebuild_snapshot
+            .entities
+            .iter()
+            .all(|summary| !summary.fields.is_empty()),
+        "CoreApi::get_vault_snapshot must attach fields across all >200 entities"
+    );
+
+    let read_handle = core.read_handle();
+    let parallel_snapshot = read_handle
+        .get_vault_snapshot()
+        .expect("CoreReadHandle::get_vault_snapshot after rebuild");
+    assert_eq!(
+        parallel_snapshot.entities.len(),
+        total_entities,
+        "CoreReadHandle::get_vault_snapshot must not truncate vaults above 200 entities"
+    );
+    assert_eq!(
+        parallel_snapshot.stats, rebuilt_stats,
+        "CoreReadHandle::get_vault_snapshot stats must match rebuild_index stats identically"
+    );
+    assert_eq!(
+        parallel_snapshot
+            .files
+            .iter()
+            .filter(|entry| entry.is_nom)
+            .count(),
+        total_entities
+    );
+
+    assert!(core.close_vault(), "open vault must close cleanly");
+    assert!(matches!(
+        core.get_vault_snapshot(),
+        Err(CoreError::VaultNotOpen)
+    ));
+    assert!(matches!(
+        read_handle.get_vault_snapshot(),
+        Err(CoreError::VaultNotOpen)
+    ));
+
     let _ = fs::remove_dir_all(&vault_dir);
 }
 

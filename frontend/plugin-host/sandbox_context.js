@@ -437,6 +437,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         getLinkGraph: (request = {}) => sendRpcRequest("transport.getLinkGraph", { request }),
         getSyncRulesFor: (relativePath) =>
             sendRpcRequest("transport.getSyncRulesFor", { relativePath }),
+        getVaultSnapshot: () => sendRpcRequest("transport.getVaultSnapshot", {}),
         insertBlockAfter: (request) => sendRpcRequest("transport.insertBlockAfter", { request }),
         invokePluginCommand: (_ignored, command, payload = {}) =>
             sendRpcRequest("transport.invokePluginCommand", { command, payload }),

@@ -5127,3 +5127,91 @@ test("getLinkGraph normalizes global and local snapshots identically across HTTP
         (error) => error instanceof TransportError && error.code === "invalid_response"
     );
 });
+
+test("getVaultSnapshot maintains Tauri IPC, HTTP, and plugin call() parity", async () => {
+    const sampleSnapshot = {
+        entities: [
+            {
+                blockCount: 1,
+                directive: "document",
+                fields: [],
+                id: "TDZVjlhtln",
+                modified: "2026-12-28T00:00:00Z",
+                relativePath: "Zeta Overview.nom",
+                titlePlain: "Zeta Overview",
+            },
+        ],
+        files: [
+            {
+                entityDirective: "document",
+                entityId: "TDZVjlhtln",
+                extension: "nom",
+                fileName: "Zeta Overview.nom",
+                isNom: true,
+                mimeType: "text/plain",
+                relativePath: "Zeta Overview.nom",
+                sizeBytes: 128,
+            },
+        ],
+        folders: [],
+        indexHealth: {
+            dirtyPaths: [],
+            dirtyPrefixes: [],
+            fullRebuildRequired: false,
+            lastError: null,
+            recoveryRequired: false,
+            revision: 1,
+            status: "current",
+        },
+        stats: {
+            blockCount: 1,
+            brokenLinkCount: 0,
+            entityCount: 1,
+            entityCountsByDirective: { document: 1 },
+            indexStatus: "current",
+            linkCount: 0,
+        },
+        vaultPath: "/tmp/large-vault",
+    };
+
+    const tauriCommands = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command) {
+                tauriCommands.push(command);
+                return structuredClone(sampleSnapshot);
+            },
+        },
+    });
+    const httpCalls = [];
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:41234",
+        async fetchImpl(url, init) {
+            httpCalls.push({ method: init?.method, url: String(url) });
+            return {
+                headers: new Headers({ "content-type": "application/json" }),
+                async json() {
+                    return structuredClone(sampleSnapshot);
+                },
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify(sampleSnapshot),
+            };
+        },
+    });
+
+    const [tauriSnap, httpSnap, tauriCallSnap, httpCallSnap] = await Promise.all([
+        tauriAdapter.getVaultSnapshot(),
+        httpAdapter.getVaultSnapshot(),
+        tauriAdapter.call("get_vault_snapshot", {}),
+        httpAdapter.call("get_vault_snapshot", {}),
+    ]);
+    assert.deepEqual(tauriSnap, httpSnap);
+    assert.deepEqual(tauriCallSnap, tauriSnap);
+    assert.deepEqual(httpCallSnap, httpSnap);
+    assert.equal(tauriSnap.entities.length, 1);
+    assert.equal(tauriSnap.entities[0].id, "TDZVjlhtln");
+    assert.deepEqual(tauriCommands, ["get_vault_snapshot", "get_vault_snapshot"]);
+    assert.equal(httpCalls[0].method, "GET");
+    assert.ok(httpCalls[0].url.endsWith("/api/vault/snapshot"));
+});

@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use stratomicon_core::CoreApi;
+use stratomicon_core::{CoreApi, CoreReadSession};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::vault::{
@@ -75,6 +75,22 @@ impl CoreBridge {
     pub fn get_runtime_status(&self) -> Result<RuntimeStatusDto, CoreBridgeError> {
         self.read_core("get_runtime_status", |core| Ok(core.get_runtime_status()))
             .map(RuntimeStatusDto::from)
+    }
+
+    /// Returns a complete untruncated [`VaultSnapshotDto`] for the currently open vault over the
+    /// parallel WAL read path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the state lock is unavailable, or
+    /// non-degraded index queries or vault traversal fail.
+    pub fn get_vault_snapshot(&self) -> Result<VaultSnapshotDto, CoreBridgeError> {
+        self.read_parallel(
+            "get_vault_snapshot",
+            CoreReadSession::get_vault_snapshot,
+            CoreApi::get_vault_snapshot,
+        )
+        .map(VaultSnapshotDto::from)
     }
 
     /// Lists all registered vaults and the current active selection.

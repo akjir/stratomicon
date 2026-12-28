@@ -11,7 +11,7 @@ use crate::api::{CoreApi, RuntimeStatus};
 use crate::error::CoreError;
 use crate::logging::LogLevel;
 use crate::runtime::CoreVaultPhase;
-use crate::services::{MemoryTrimReport, VaultSession};
+use crate::services::{MemoryTrimReport, QueryService, VaultSession};
 use crate::storage::vault::{VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot};
 
 impl CoreApi {
@@ -52,6 +52,18 @@ impl CoreApi {
             self.events.current_seq(),
             index_health,
         )
+    }
+
+    /// Builds a complete untruncated [`VaultSnapshot`] of the currently open vault (all indexed
+    /// entities up to `MAX_VAULT_FILES`, disk files, folders, index health, and aggregate stats).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] when non-degraded
+    /// index queries or vault traversal fail.
+    pub fn get_vault_snapshot(&self) -> Result<VaultSnapshot, CoreError> {
+        let open_vault = self.vault_session.open_vault_ref()?;
+        QueryService::new(open_vault).snapshot()
     }
 
     /// Lists all known registered vaults from `config.nom` together with the active selection.

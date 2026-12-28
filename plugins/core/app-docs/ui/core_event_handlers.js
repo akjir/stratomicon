@@ -69,7 +69,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
     const { shell } = runtime;
     disposers.push(
         shell.on("vault:opened", (snapshot) => controllers.reactive.applyVaultSnapshot(snapshot)),
-        shell.on("index:rebuilt", () => handleIndexRebuiltEvent(runtime, controllers)),
+        shell.on("index:rebuilt", (payload) => handleIndexRebuiltEvent(runtime, controllers, payload)),
         shell.on("plugins:changed", () => handlePluginsChangedEvent(runtime, controllers)),
         shell.on("window:focused", (payload) => {
             const focusedWindowId = payload?.windowId;
@@ -1038,12 +1038,13 @@ function handleCoreResyncEvent(runtime, controllers, envelope) {
  * Handles a shell `index:rebuilt` event by refreshing the catalog while preserving dirty panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {{ snapshot?: VaultSnapshot | null } | null | undefined} [payload] Optional shell event payload.
  * @returns {Promise<void>}
  */
-async function handleIndexRebuiltEvent(runtime, controllers) {
+async function handleIndexRebuiltEvent(runtime, controllers, payload) {
     controllers.hoverPreview?.clearCache?.();
     const capturedGeneration = runtime.state.vaultGeneration;
-    await controllers.save.refreshCatalogAndStats();
+    await controllers.save.refreshCatalogAndStats(payload?.snapshot ?? null);
     if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
         return;
     }

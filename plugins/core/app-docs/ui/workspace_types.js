@@ -581,7 +581,7 @@
  *   isTitleDirty: (paneId?: string) => boolean,
  *   jumpToRawError: (paneId?: string) => boolean,
  *   refreshActiveSchema: () => Promise<void>,
- *   refreshCatalogAndStats: () => Promise<void>,
+ *   refreshCatalogAndStats: (preloadedSnapshot?: VaultSnapshot | null) => Promise<void>,
  *   refreshEditorConfig: () => Promise<void>,
  *   refreshHistoryConfig?: () => Promise<void>,
  *   refreshRawMetrics: (paneId?: string) => void,

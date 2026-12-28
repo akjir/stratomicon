@@ -3,6 +3,7 @@
 
 //! Low-level `SQLite` v6 index connection and transaction layer ([`VaultIndex`]).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Error as IoError, ErrorKind};
@@ -161,6 +162,19 @@ impl ReadOnlyVaultIndex {
     /// Returns [`CoreError::IndexFailure`] if the `SQLite` aggregation fails.
     pub(crate) fn get_stats(&self) -> Result<IndexStats, CoreError> {
         self.inner.get_stats()
+    }
+
+    /// Lists all indexed entities up to [`MAX_VAULT_FILES`] together with aggregate [`IndexStats`]
+    /// inside a single consistent `SQLite` WAL read snapshot transaction without scanning `entities`
+    /// multiple times.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub(crate) fn list_all_entities_with_stats(
+        &self,
+    ) -> Result<(Vec<EntitySummary>, IndexStats), CoreError> {
+        self.inner.list_all_entities_with_stats()
     }
 
     /// Lists or searches indexed entities matching `filter`.
@@ -648,23 +662,48 @@ impl VaultIndex {
     /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
     pub fn list_all_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
         let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
-        let limit_i64 = i64::try_from(MAX_VAULT_FILES).unwrap_or(250_000);
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, relative_path, directive, title_plain, modified, block_count
-                 FROM entities
-                 ORDER BY title_plain COLLATE NOCASE ASC, relative_path ASC
-                 LIMIT ?1",
-            )
-            .map_err(wrap_sqlite_error)?;
-        let rows = statement
-            .query_map(params![limit_i64], map_entity_summary_row)
-            .map_err(wrap_sqlite_error)?;
-        let mut summaries = collect_rows(rows)?;
-        attach_fields_to_summaries(&self.connection, &mut summaries)?;
+        let summaries = query_all_entity_summaries(&self.connection)?;
         snapshot.finish()?;
         Ok(summaries)
+    }
+
+    /// Lists all indexed entities up to [`MAX_VAULT_FILES`] together with aggregate [`IndexStats`]
+    /// inside a single consistent `SQLite` read snapshot transaction, deriving `entity_count` and
+    /// `entity_counts_by_directive` directly from the fetched rows to avoid redundant `entities` scans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if any `SQLite` query fails.
+    pub fn list_all_entities_with_stats(
+        &self,
+    ) -> Result<(Vec<EntitySummary>, IndexStats), CoreError> {
+        let snapshot = ReadSnapshotGuard::begin(&self.connection)?;
+        let summaries = query_all_entity_summaries(&self.connection)?;
+        let mut entity_counts_by_directive: BTreeMap<String, usize> = BTreeMap::new();
+        for summary in &summaries {
+            *entity_counts_by_directive
+                .entry(summary.directive.clone())
+                .or_insert(0) += 1;
+        }
+        let block_count = query_count(&self.connection, "SELECT COUNT(*) FROM blocks")?;
+        let link_count = query_count(&self.connection, "SELECT COUNT(*) FROM links")?;
+        let broken_link_count = query_count(
+            &self.connection,
+            "SELECT COUNT(*) FROM links l
+             LEFT JOIN entities e ON e.id = l.target_entity_id
+             WHERE e.id IS NULL",
+        )?;
+        snapshot.finish()?;
+
+        let stats = IndexStats {
+            block_count,
+            broken_link_count,
+            entity_count: summaries.len(),
+            entity_counts_by_directive,
+            index_status: IndexHealthStatus::Current,
+            link_count,
+        };
+        Ok((summaries, stats))
     }
 
     /// Lists or searches indexed entities matching `filter` (clamped to [`MAX_SEARCH_RESULTS`]).
@@ -1207,6 +1246,26 @@ fn prepare_safe_sqlite_open_path(
         )));
     }
     Ok(resolved_path)
+}
+
+/// Fetches all indexed entities up to [`MAX_VAULT_FILES`] ordered deterministically and attaches
+/// their direct `entity_fields` inside the caller's active read snapshot.
+fn query_all_entity_summaries(connection: &Connection) -> Result<Vec<EntitySummary>, CoreError> {
+    let limit_i64 = i64::try_from(MAX_VAULT_FILES).unwrap_or(250_000);
+    let mut statement = connection
+        .prepare(
+            "SELECT id, relative_path, directive, title_plain, modified, block_count
+             FROM entities
+             ORDER BY title_plain COLLATE NOCASE ASC, relative_path ASC
+             LIMIT ?1",
+        )
+        .map_err(wrap_sqlite_error)?;
+    let rows = statement
+        .query_map(params![limit_i64], map_entity_summary_row)
+        .map_err(wrap_sqlite_error)?;
+    let mut summaries = collect_rows(rows)?;
+    attach_fields_to_summaries(connection, &mut summaries)?;
+    Ok(summaries)
 }
 
 /// Verifies a single `SQLite` file or sidecar is a non-symlink regular file (or absent when allowed),

@@ -29,7 +29,12 @@ const MAX_MODULE_PATH_CHARS = 256;
 const MAX_PROMPT_FIELD_CHARS = 512;
 const MAX_STATE_VERSION = 0xffff_ffff;
 const MAX_TITLE_CHARS = 160;
-const NO_ARG_TRANSPORT_METHODS = Object.freeze(["getActiveSchema", "listFolders", "listVaultFiles"]);
+const NO_ARG_TRANSPORT_METHODS = Object.freeze([
+    "getActiveSchema",
+    "getVaultSnapshot",
+    "listFolders",
+    "listVaultFiles",
+]);
 const PLUGIN_EVENT_PERMISSION_CACHE = new WeakMap();
 const REQUEST_OBJECT_TRANSPORT_METHODS = Object.freeze([
     "appendBlock", "beginChangeGroup", "deleteBlock", "insertBlockAfter", "listDocumentHistory",

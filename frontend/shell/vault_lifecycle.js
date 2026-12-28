@@ -375,8 +375,31 @@ export function createShellVaultLifecycle(context) {
             if (isStale()) {
                 return null;
             }
-            state.vaultSnapshot = { ...state.vaultSnapshot, stats };
-            await emitAsync("index:rebuilt", { stats });
+            let refreshedSnapshot = null;
+            if (typeof state.transport.getVaultSnapshot === "function") {
+                try {
+                    const snapshot = await state.transport.getVaultSnapshot();
+                    if (isStale()) {
+                        return null;
+                    }
+                    refreshedSnapshot = {
+                        ...snapshot,
+                        stats: snapshot?.stats ?? stats,
+                        vaultPath:
+                            typeof snapshot?.vaultPath === "string" && snapshot.vaultPath.length > 0
+                                ? snapshot.vaultPath
+                                : state.vaultSnapshot.vaultPath,
+                    };
+                } catch {
+                    // Retain rebuilt stats when snapshot refresh fails transiently.
+                }
+            }
+            state.vaultSnapshot =
+                refreshedSnapshot !== null ? refreshedSnapshot : { ...state.vaultSnapshot, stats };
+            await emitAsync(
+                "index:rebuilt",
+                refreshedSnapshot !== null ? { snapshot: refreshedSnapshot, stats } : { stats }
+            );
             if (isStale()) {
                 return null;
             }

@@ -1442,6 +1442,45 @@
       }
     },
     {
+      "category": "vault",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_vault_snapshot"
+      },
+      "errorCodes": [
+        "index_failure",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getVaultSnapshot",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "get_vault_snapshot",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "VaultSnapshotDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/vault/snapshot"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_vault_snapshot",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "sync",
       "coreBridge": {
         "exposed": true,

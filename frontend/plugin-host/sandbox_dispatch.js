@@ -40,6 +40,11 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
         (scoped, parameters) => scoped.pluginGetSyncRulesFor(null, parameters.relativePath),
     ],
     [
+        "get_vault_snapshot",
+        (scoped, _parameters, transportKind) =>
+            invokeOptionalScoped(scoped, "getVaultSnapshot", [], transportKind),
+    ],
+    [
         "invoke_plugin_command",
         (scoped, parameters) =>
             scoped.invokePluginCommand(null, parameters.command, parameters.payload),

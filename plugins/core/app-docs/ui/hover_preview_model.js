@@ -29,7 +29,6 @@ export const HOVER_PREVIEW_GAP_PX = 8;
 export const HOVER_PREVIEW_MARGIN_PX = 10;
 export const MAX_HOVER_PREVIEW_ALIASES = 6;
 export const MAX_HOVER_PREVIEW_CACHE_ENTRIES = 48;
-export const MAX_HOVER_PREVIEW_CHECKLIST_ITEMS = 8;
 export const MAX_HOVER_PREVIEW_CODE_CHARS = 520;
 export const MAX_HOVER_PREVIEW_CODE_LINES = 10;
 export const MAX_HOVER_PREVIEW_DIRECT_FIELDS = 6;
@@ -61,7 +60,6 @@ const VALID_LIST_ITEM_KINDS = new Set(["bullet", "checked", "ordered", "unchecke
 
 /**
  * @typedef {{ key: string, value: string }} HoverPreviewKeyValue
- * @typedef {{ checked: boolean, text: string }} HoverPreviewChecklistItem
  * @typedef {{ depth: number, itemKind: "bullet" | "checked" | "ordered" | "unchecked", marker: string, text: string }} HoverPreviewListItem
  * @typedef {{
  *   body?: string,
@@ -72,8 +70,8 @@ const VALID_LIST_ITEM_KINDS = new Set(["bullet", "checked", "ordered", "unchecke
  *   headingNumber?: string | null,
  *   id: string,
  *   isSectionFollow: boolean,
- *   items?: Array<HoverPreviewChecklistItem | HoverPreviewListItem>,
- *   kind: "callout" | "checklist" | "code" | "divider" | "generic" | "heading" | "list" | "properties" | "text",
+ *   items?: Array<HoverPreviewListItem>,
+ *   kind: "callout" | "code" | "divider" | "generic" | "heading" | "list" | "properties" | "text",
  *   language?: string,
  *   level?: number,
  *   overflowCount?: number,
@@ -594,36 +592,6 @@ function buildPreviewBlockItem(block, headingNumbers, entityLookup, options) {
                 kind: "callout",
                 tone,
                 truncated: clamped.truncated,
-            },
-        };
-    }
-
-    if (directive === "checklist") {
-        const rawItems = getBlockFieldsByName(block, "item");
-        if (rawItems.length === 0 && !options.isTargeted) {
-            return { charsUsed: 0, item: null };
-        }
-        const limit = options.isTargeted
-            ? MAX_HOVER_PREVIEW_CHECKLIST_ITEMS
-            : Math.min(4, MAX_HOVER_PREVIEW_CHECKLIST_ITEMS);
-        /** @type {Array<HoverPreviewChecklistItem>} */
-        const items = [];
-        let charsUsed = 0;
-        for (const field of rawItems.slice(0, limit)) {
-            const checked = field.arguments?.[0]?.value === "true";
-            const text = field.arguments?.[1]?.value ?? "";
-            const clamped = clampInlineRawText(text, 160, entityLookup);
-            items.push({ checked, text: clamped.text });
-            charsUsed += Math.max(16, clamped.displayLength);
-        }
-        return {
-            charsUsed,
-            item: {
-                id,
-                isSectionFollow,
-                items,
-                kind: "checklist",
-                overflowCount: Math.max(0, rawItems.length - items.length),
             },
         };
     }

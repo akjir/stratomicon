@@ -1142,6 +1142,15 @@ export function createFakeTransport(transportOptions = {}) {
                 vaultState: "open",
             };
         },
+        async getVaultSnapshot() {
+            return {
+                entities: buildSummaries(),
+                files: await this.listVaultFiles(),
+                folders: [...folders].sort(),
+                stats: buildStats(),
+                vaultPath: activeVaultPath ?? "",
+            };
+        },
         async listEntities(filter = {}) {
             let summaries = buildSummaries();
             if (filter?.directive) {

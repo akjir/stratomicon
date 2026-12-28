@@ -6,9 +6,13 @@
  */
 
 import { cloneNomFile } from "./editor_model.js";
+import { syncRenderedLinkChipsInPane } from "./external_conflict_sync.js";
 import { normalizeEditorConfig } from "./raw_editor_editing.js";
 import { isPaneNomDirty } from "./save_queue.js";
 import { getActiveWindowView } from "./workspace_model.js";
+
+const ENTITY_CATALOG_PAGE_LIMIT = 200;
+const MAX_ENTITY_CATALOG_PAGES = 1_250;
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -56,44 +60,80 @@ export async function refreshActiveSchema(runtime, controllers) {
 
 /**
  * Reloads entity, folder, and file catalogs from the backend while discarding stale cross-vault responses.
+ * Uses the single-RPC untruncated `getVaultSnapshot` endpoint (or an optional preloaded snapshot)
+ * and falls back to paginated `listEntitiesPage` scanning for minimal test transports.
  * Intended strictly for controlled full resynchronization (event gaps, SSE reconnect, index rebuild).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {VaultSnapshot | null} [preloadedSnapshot] Optional fresh snapshot already fetched by the shell.
  * @returns {Promise<void>}
  */
-export async function refreshCatalogAndStats(runtime, controllers) {
+export async function refreshCatalogAndStats(runtime, controllers, preloadedSnapshot = null) {
     const { state, transport } = runtime;
     const capturedGeneration = state.vaultGeneration;
+    const isStale = () => runtime.disposed || state.vaultGeneration !== capturedGeneration;
 
-    const entities = await transport.listEntities({});
-    if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
-        return;
-    }
-
+    /** @type {Array<EntitySummary>} */
+    let entities = [];
     let folders = state.vaultFolders;
-    if (typeof transport.listFolders === "function") {
-        folders = await transport.listFolders();
-        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+    let vaultFiles = state.vaultFiles;
+    /** @type {IndexHealthStatus | null} */
+    let nextIndexHealthStatus = null;
+
+    if (preloadedSnapshot && typeof preloadedSnapshot === "object") {
+        entities = Array.isArray(preloadedSnapshot.entities) ? preloadedSnapshot.entities : [];
+        folders = Array.isArray(preloadedSnapshot.folders) ? preloadedSnapshot.folders : [];
+        vaultFiles = Array.isArray(preloadedSnapshot.files) ? preloadedSnapshot.files : [];
+        if (typeof preloadedSnapshot.indexHealth?.status === "string") {
+            nextIndexHealthStatus = preloadedSnapshot.indexHealth.status;
+        }
+    } else if (typeof transport.getVaultSnapshot === "function") {
+        const snapshot = await transport.getVaultSnapshot();
+        if (isStale()) {
             return;
         }
-    }
-
-    let vaultFiles = state.vaultFiles;
-    if (typeof transport.listVaultFiles === "function") {
-        vaultFiles = await transport.listVaultFiles();
-        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+        entities = Array.isArray(snapshot?.entities) ? snapshot.entities : [];
+        folders = Array.isArray(snapshot?.folders) ? snapshot.folders : [];
+        vaultFiles = Array.isArray(snapshot?.files) ? snapshot.files : [];
+        if (typeof snapshot?.indexHealth?.status === "string") {
+            nextIndexHealthStatus = snapshot.indexHealth.status;
+        }
+    } else {
+        const fetchedEntities = await fetchAllCatalogEntitiesFallback(transport, isStale);
+        if (fetchedEntities === null || isStale()) {
             return;
+        }
+        entities = fetchedEntities;
+        if (typeof transport.listFolders === "function") {
+            folders = await transport.listFolders();
+            if (isStale()) {
+                return;
+            }
+        }
+        if (typeof transport.listVaultFiles === "function") {
+            vaultFiles = await transport.listVaultFiles();
+            if (isStale()) {
+                return;
+            }
         }
     }
 
     state.allEntities = entities;
     state.vaultFolders = folders;
     state.vaultFiles = vaultFiles;
+    if (nextIndexHealthStatus !== null) {
+        state.lastIndexHealthStatus = nextIndexHealthStatus;
+    }
     controllers.explorer.rebuildLookupAndSelectors();
+    for (const pane of runtime.getVisiblePanes()) {
+        if (!pane.rawMode && pane.activeDetail !== null) {
+            syncRenderedLinkChipsInPane(pane, state.entityLookup);
+        }
+    }
     controllers.explorer.invalidateUnlinkedMentions?.(null);
     if (runtime.getVisiblePanes().some((pane) => pane.drawers.search !== null)) {
         await controllers.explorer.applySearchAndFilter();
-        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+        if (isStale()) {
             return;
         }
     }
@@ -105,19 +145,23 @@ export async function refreshCatalogAndStats(runtime, controllers) {
  * and bursts collapse into a single trailing resync pass.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {VaultSnapshot | null} [preloadedSnapshot] Optional fresh snapshot for the first pass.
  * @returns {Promise<void>}
  */
-export function runCoalescedCatalogResync(runtime, controllers) {
+export function runCoalescedCatalogResync(runtime, controllers, preloadedSnapshot = null) {
     const { state } = runtime;
     if (state.catalogResyncInFlight !== null && state.catalogResyncInFlight !== undefined) {
         state.catalogResyncQueued = true;
         return state.catalogResyncInFlight;
     }
+    let nextSnapshot = preloadedSnapshot;
     const runLoop = async () => {
         do {
             state.catalogResyncQueued = false;
             const capturedGeneration = state.vaultGeneration;
-            await refreshCatalogAndStats(runtime, controllers);
+            const passSnapshot = nextSnapshot;
+            nextSnapshot = null;
+            await refreshCatalogAndStats(runtime, controllers, passSnapshot);
             if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
                 state.catalogResyncQueued = false;
                 break;
@@ -362,4 +406,71 @@ export function syncSiblingPaneAfterRawTextSave(runtime, controllers, sourcePane
         controllers.reactive.hideExternalChangeBanner(siblingPaneId);
         controllers.renderer.renderActiveVaultFilePane(siblingPaneId);
     }
+}
+
+/**
+ * Fallback catalog entity loader used only when a transport adapter does not expose
+ * `getVaultSnapshot`: paginates `listEntitiesPage` without hitting the 200-entity cap, falling
+ * back to `listEntities({})` solely for minimal legacy test mocks.
+ * @param {ScopedPluginTransport} transport Active plugin-scoped transport.
+ * @param {() => boolean} isStale Stale vault-generation or disposal predicate.
+ * @returns {Promise<Array<EntitySummary> | null>}
+ */
+async function fetchAllCatalogEntitiesFallback(transport, isStale) {
+    if (typeof transport.listEntitiesPage === "function") {
+        /** @type {Array<EntitySummary>} */
+        const collected = [];
+        /** @type {string | null} */
+        let cursor = null;
+        /** @type {number | null} */
+        let offset = null;
+        let previousOffset = 0;
+        for (let pageIndex = 0; pageIndex < MAX_ENTITY_CATALOG_PAGES; pageIndex += 1) {
+            /** @type {EntityFilter} */
+            const filter = { limit: ENTITY_CATALOG_PAGE_LIMIT };
+            if (cursor !== null) {
+                filter.cursor = cursor;
+            } else if (offset !== null) {
+                filter.offset = offset;
+            }
+            const page = await transport.listEntitiesPage(filter);
+            if (isStale()) {
+                return null;
+            }
+            const items = Array.isArray(page?.items) ? page.items : [];
+            for (const item of items) {
+                collected.push(item);
+            }
+            if (!page?.hasMore || items.length === 0) {
+                break;
+            }
+            if (typeof page.nextCursor === "string" && page.nextCursor.length > 0) {
+                if (page.nextCursor === cursor) {
+                    break;
+                }
+                cursor = page.nextCursor;
+                offset = null;
+                previousOffset = collected.length;
+            } else if (
+                typeof page.nextOffset === "number" &&
+                Number.isSafeInteger(page.nextOffset) &&
+                page.nextOffset > previousOffset
+            ) {
+                cursor = null;
+                offset = page.nextOffset;
+                previousOffset = page.nextOffset;
+            } else {
+                break;
+            }
+        }
+        return collected;
+    }
+    if (typeof transport.listEntities === "function") {
+        const listed = await transport.listEntities({});
+        if (isStale()) {
+            return null;
+        }
+        return Array.isArray(listed) ? listed : [];
+    }
+    return [];
 }

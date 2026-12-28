@@ -4384,4 +4384,86 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
         let _ = fs::remove_dir_all(&vault_directory);
     }
+
+    #[tokio::test]
+    async fn http_get_vault_snapshot_returns_over_200_entities_untruncated_and_rejects_closed_vault(
+    ) {
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let router = build_router(state.clone());
+
+        let closed_request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/vault/snapshot")
+            .header(header::HOST, "127.0.0.1:3847")
+            .body(Body::empty())
+            .expect("build closed snapshot request");
+        let closed_response = router
+            .clone()
+            .oneshot(closed_request)
+            .await
+            .expect("router oneshot closed");
+        assert_eq!(closed_response.status(), StatusCode::BAD_REQUEST);
+        let closed_bytes = closed_response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect closed body")
+            .to_bytes();
+        let closed_json: Value =
+            serde_json::from_slice(&closed_bytes).expect("parse closed error envelope");
+        assert_eq!(closed_json["code"], json!("vault_not_open"));
+
+        let vault_dir = unique_temp_dir("http-vault-snapshot-206");
+        fs::create_dir_all(vault_dir.join("notes")).expect("create notes directory");
+        let total_entities: usize = 206;
+        for index in 0..total_entities {
+            let entity_id = format!("4hTpSn{index:04}");
+            let file_path = vault_dir.join("notes").join(format!("Note {index:03}.nom"));
+            let source = format!(
+                "NOM 1.0.0\n\nrecord {entity_id} 2026-12-06T12:00:00Z {{\n    tags \"batch\"\n}}\n"
+            );
+            fs::write(&file_path, source).expect("write seeded entity");
+        }
+
+        let vault_str = vault_dir.to_str().expect("utf8 vault path");
+        state
+            .open_vault(Some(vault_str), false)
+            .expect("open seeded vault");
+        state.core().rebuild_index().expect("rebuild index");
+
+        let open_request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/vault/snapshot")
+            .header(header::HOST, "127.0.0.1:3847")
+            .body(Body::empty())
+            .expect("build open snapshot request");
+        let open_response = router
+            .oneshot(open_request)
+            .await
+            .expect("router oneshot open");
+        assert_eq!(open_response.status(), StatusCode::OK);
+        let open_bytes = open_response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect open snapshot body")
+            .to_bytes();
+        let snapshot_json: Value =
+            serde_json::from_slice(&open_bytes).expect("parse snapshot json");
+        let entities = snapshot_json["entities"]
+            .as_array()
+            .expect("snapshot entities array");
+        assert_eq!(
+            entities.len(),
+            total_entities,
+            "GET /api/vault/snapshot must return all >200 entities without truncation"
+        );
+        assert_eq!(
+            snapshot_json["stats"]["entityCount"],
+            json!(total_entities),
+            "snapshot stats.entityCount must match all indexed entities"
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

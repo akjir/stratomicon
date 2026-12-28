@@ -196,6 +196,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeSyncRules,
     },
     getSyncStatus: { normalize: normalizeSyncStatus },
+    getVaultSnapshot: { normalize: normalizeVaultSnapshot },
     getWebdavSyncConfig: { normalize: normalizeWebdavSyncConfig },
     getWorkspaceState: { normalize: normalizeWorkspaceStateSnapshot },
     insertBlockAfter: {

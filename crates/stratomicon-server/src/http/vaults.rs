@@ -73,6 +73,7 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/server/stop", post(handle_server_control_unavailable))
         .route("/api/vault/close", post(handle_close_vault))
         .route("/api/vault/open", post(handle_open_vault))
+        .route("/api/vault/snapshot", get(handle_get_vault_snapshot))
         .route("/api/vaults", get(handle_list_vaults))
         .route("/api/vaults/create", post(handle_create_vault))
         .route("/api/vaults/move", post(handle_move_vault))
@@ -124,6 +125,15 @@ async fn handle_get_server_status(
     let status = run_blocking(move || state.get_server_status()).await?;
     middleware::log_debug("transport", "Handled GET /api/server/status.");
     Ok(Json(status).into_response())
+}
+
+/// Handles `GET /api/vault/snapshot`.
+async fn handle_get_vault_snapshot(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let snapshot = run_blocking(move || Ok(state.core().get_vault_snapshot()?)).await?;
+    middleware::log_debug("transport", "Handled GET /api/vault/snapshot.");
+    Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/vaults`.

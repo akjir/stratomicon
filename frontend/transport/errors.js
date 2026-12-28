@@ -57,6 +57,10 @@ const TRANSPORT_CALL_HANDLERS = new Map([
     ],
     ["get_sync_rules_for", (adapter, parameters) => adapter.getSyncRulesFor(parameters.relativePath)],
     [
+        "get_vault_snapshot",
+        (adapter) => resolveOptionalTransportCall(adapter.getVaultSnapshot?.(), adapter.kind),
+    ],
+    [
         "invoke_plugin_command",
         (adapter, parameters) =>
             adapter.invokePluginCommand(parameters.pluginId, parameters.command, parameters.payload),
