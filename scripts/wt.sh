@@ -25,8 +25,8 @@ Commands:
   rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/target).
   cleanup <slug> [--base <ref>]         Remove clean wt/<slug> worktree and delete local branch after main commit.
   discard <slug> [--force]              Remove wt/<slug> worktree and delete local branch without touching main.
-  title <active|ready|clear> [--slug <slug>] [--fallback <text>]
-                                        Sync Antigravity conversation title (WT: / WT: MERGE: / base title).
+  title <active|ready|merging|clear> [--slug <slug>] [--fallback <text>]
+                                        Sync Antigravity conversation title (WT: / WT: MERGE: / WT: MERGE: RUN: / base).
 
 Environment:
   STRATOMICON_WT_DIR                    Override sibling worktree root (default: <parent>/<repo>-wt).
@@ -847,15 +847,15 @@ cmd_discard() {
 
 cmd_title() {
     if (($# < 1)); then
-        die "Missing mode. Usage: scripts/wt.sh title <active|ready|clear> [--slug <slug>] [--fallback <text>]"
+        die "Missing mode. Usage: scripts/wt.sh title <active|ready|merging|clear> [--slug <slug>] [--fallback <text>]"
     fi
     local mode="$1"
     shift
     case "$mode" in
-        active|ready|clear)
+        active|ready|merging|clear)
             ;;
         *)
-            die "Unknown title mode '$mode'. Expected active, ready, or clear."
+            die "Unknown title mode '$mode'. Expected active, ready, merging, or clear."
             ;;
     esac
 
@@ -890,7 +890,7 @@ cmd_title() {
         fi
         if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
             init_repo_context
-            if [[ "$mode" == "active" || "$mode" == "ready" ]]; then
+            if [[ "$mode" == "active" || "$mode" == "ready" || "$mode" == "merging" ]]; then
                 record_branch_conversation_id "$branch"
             fi
             local recorded_id

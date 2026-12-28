@@ -581,8 +581,8 @@ class WorktreeScriptTests(unittest.TestCase):
                 "conv-empty": "",
                 "conv-utf8": "Umlaut-Änderung für Prüfung",
                 "conv-plain": "Regular chat",
-                "conv-spaced": "WT: MERGE : WT: Aufgabe B",
-                "conv-prefix-only": "WT:   ",
+                "conv-spaced": "WT: MERGE : RUN : WT: Aufgabe B",
+                "conv-prefix-only": "WT: MERGE: RUN:   ",
             }
         )
         self.addCleanup(server.close)
@@ -601,14 +601,17 @@ class WorktreeScriptTests(unittest.TestCase):
         )
         self.assertEqual(updates_before, updates_after)
 
-        # ready switches WT: -> WT: MERGE:, active switches WT: MERGE: back to WT:.
+        # ready switches WT: -> WT: MERGE:, merging -> WT: MERGE: RUN:, active -> WT:.
         self.run_wt("title", "ready", env=server.env_for("conv-a"))
         self.assertEqual(server.titles["conv-a"], "WT: MERGE: Aufgabe A")
+        self.run_wt("title", "merging", env=server.env_for("conv-a"))
+        self.assertEqual(server.titles["conv-a"], "WT: MERGE: RUN: Aufgabe A")
         self.run_wt("title", "active", env=server.env_for("conv-a"))
         self.assertEqual(server.titles["conv-a"], "WT: Aufgabe A")
 
-        # clear strips WT: or WT: MERGE: back to base title.
-        self.run_wt("title", "ready", env=server.env_for("conv-a"))
+        # clear strips WT:, WT: MERGE:, or WT: MERGE: RUN: back to base title.
+        self.run_wt("title", "merging", env=server.env_for("conv-a"))
+        self.assertEqual(server.titles["conv-a"], "WT: MERGE: RUN: Aufgabe A")
         self.run_wt("title", "clear", env=server.env_for("conv-a"))
         self.assertEqual(server.titles["conv-a"], "Aufgabe A")
 
@@ -645,7 +648,7 @@ class WorktreeScriptTests(unittest.TestCase):
         self.run_wt("title", "clear", env=server.env_for("conv-spaced"))
         self.assertEqual(server.titles["conv-spaced"], "Aufgabe B")
         self.run_wt("title", "clear", env=server.env_for("conv-prefix-only"))
-        self.assertEqual(server.titles["conv-prefix-only"], "WT:   ")
+        self.assertEqual(server.titles["conv-prefix-only"], "WT: MERGE: RUN:   ")
 
     def test_worktree_lifecycle_hooks_sync_and_restore_titles_across_conversations(self) -> None:
         """create/ready/cleanup/discard sync titles in same and cross-conversation flows without breaking on errors."""
@@ -672,13 +675,22 @@ class WorktreeScriptTests(unittest.TestCase):
         self.run_wt("title", "ready", "--slug", "task-a", env=server.env_for("conv-task"))
         self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
 
-        # Merge and rollback-main must NOT clear WT: MERGE: while worktree remains open.
+        # Starting merge marks both running merge conversation and originating task conversation WT: MERGE: RUN:.
+        self.run_wt("title", "merging", "--slug", "task-a", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
+        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
+
+        # Rollback returns originating task to WT: MERGE: when downgraded via ready, without clearing to base.
         self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
         self.run_wt("rollback-main", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
+        self.run_wt("title", "ready", "--slug", "task-a", env=server.env_for("conv-task"))
         self.assertEqual(server.titles["conv-task"], "WT: MERGE: Aufgabe A")
-        self.assertEqual(server.titles["conv-merge"], "Merge runner")
 
-        # Successful merge + cleanup from a separate conversation clears conv-task and preserves conv-merge.
+        # Successful merge + cleanup from separate conversation restores both conversations to base titles.
+        self.run_wt("title", "merging", "--slug", "task-a", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-task"], "WT: MERGE: RUN: Aufgabe A")
+        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
         self.run_wt("merge-squash", "task-a", env=server.env_for("conv-merge"))
         run_cmd(["git", "commit", "-m", "Land task A"], cwd=self.repo_dir)
         self.run_wt("cleanup", "task-a", env=server.env_for("conv-merge"))

@@ -16,9 +16,14 @@ import urllib.request
 
 sys.dont_write_bytecode = True
 
-WT_PREFIX_RE = re.compile(r"^\s*WT\s*:\s*(?:MERGE\s*:\s*)?")
+WT_PREFIX_RE = re.compile(r"^\s*WT\s*:\s*(?:MERGE\s*:\s*(?:RUN\s*:\s*)?)?")
 VALID_ADDRESS_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 TRUTHY_VALUES = {"1", "true", "yes", "on"}
+MODE_PREFIXES = {
+    "active": "WT: ",
+    "ready": "WT: MERGE: ",
+    "merging": "WT: MERGE: RUN: ",
+}
 
 
 def normalize_whitespace(raw_text: str) -> str:
@@ -27,7 +32,7 @@ def normalize_whitespace(raw_text: str) -> str:
 
 
 def strip_wt_prefixes(title: str) -> tuple[str, bool]:
-    """Strips repeated leading WT: and WT: MERGE: prefixes from a conversation title."""
+    """Strips repeated leading WT:, WT: MERGE:, and WT: MERGE: RUN: prefixes from a title."""
     current = title
     had_prefix = False
     while True:
@@ -62,7 +67,7 @@ def compute_target_title(
     if not effective_base:
         return None
 
-    prefix = "WT: " if mode == "active" else "WT: MERGE: "
+    prefix = MODE_PREFIXES[mode]
     desired = f"{prefix}{effective_base}"
     return desired if desired != normalized_current else None
 
@@ -152,7 +157,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Sync Antigravity conversation title for /wt-task and /wt-merge."
     )
-    parser.add_argument("mode", choices=("active", "ready", "clear"))
+    parser.add_argument("mode", choices=("active", "ready", "merging", "clear"))
     parser.add_argument("--fallback", default="")
     parser.add_argument("--extra-conversation-id", action="append", default=[])
     parser.add_argument("--timeout", type=float, default=3.0)
@@ -179,7 +184,7 @@ def main(argv: list[str]) -> int:
         targets.append((current_conversation_id, False))
         seen.add(current_conversation_id)
 
-    if args.mode in ("ready", "clear"):
+    if args.mode in ("ready", "merging", "clear"):
         for raw_id in args.extra_conversation_id:
             cleaned_id = raw_id.strip()
             if cleaned_id and cleaned_id not in seen:

@@ -11,7 +11,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 - Never commit on `main` or any non-`wt/` branch.
 - Never run `git push` on `wt/<slug>` and never set an upstream tracking branch.
 - Never apply architectural minor version bumps (`0.X.0` -> `0.(X+1).0`) or update `docs/codebase-map.md` Section 1.2 version numbers during `/wt-task`; version bumps happen strictly when landing into `main` via `/wt-merge` (or `/commit`).
-- **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
+- **Conversation title lifecycle:** Keep the Antigravity conversation title synchronized via `scripts/wt.sh title` (`WT: <Title>` while active, `WT: MERGE: <Title>` once ready to merge, `WT: MERGE: RUN: <Title>` while `/wt-merge` runs, and `<Title>` when merged or discarded; silent no-op outside Antigravity).
 - Run builds and tests inside the worktree with an OS `timeout` and `NotificationTimeoutSeconds` (`P-ANTI-HANG`). Use `CARGO_TARGET_DIR="<cargo_target_dir>"` (`../stratomicon-wt/.target`) for sequential single-worktree runs, or `unset CARGO_TARGET_DIR` (isolated gitignored `build/cargo` from `.cargo/config.toml`) whenever concurrent Rust worktrees are active and modifying workspace crates (`crates/*`).
 
 ## 1. Sync Conversation Title, Create Branch and Worktree (from Clean `main` HEAD)
