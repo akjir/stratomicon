@@ -37,4 +37,4 @@ Load [references/performance-and-testing.md](references/performance-and-testing.
 
 ## 5. Testing
 Load [references/performance-and-testing.md](references/performance-and-testing.md) for the `M-*` catalog.
-- `P-TEST-MIRROR`, `M-EXHAUSTIVE-STATE-TESTS`, `M-FALLBACK-TESTS`, `M-EXTREME-BOUND-TESTS`, `M-XSS-PROTO-INJECT-TESTS`, `M-LIFECYCLE-ASYNC-TESTS`: Deterministic parallel-safe mirrored tests; semantic assertions with context strings.
+- `P-TEST-MIRROR`, `M-EXHAUSTIVE-STATE-TESTS`, `M-FALLBACK-TESTS`, `M-EXTREME-BOUND-TESTS`, `M-XSS-PROTO-INJECT-TESTS`, `M-LIFECYCLE-ASYNC-TESTS`: Deterministic parallel-safe mirrored tests; semantic assertions with context strings. Never pass DOM/mock nodes or cyclic/large object graphs directly to `node:assert/strict` `equal`/`strictEqual`/`deepEqual` (project to booleans or primitives first to prevent quadratic off-heap `myersDiff` OOM crashes).
