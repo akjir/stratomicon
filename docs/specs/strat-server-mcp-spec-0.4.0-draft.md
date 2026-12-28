@@ -33,10 +33,32 @@ To prevent local HTTP clients from clearing or weakening vault exclusions config
 3. In `ServerHostMode::Standalone` and over desktop Tauri IPC (`stratomicon-app`), configuring `core.excluded_paths` remains permitted.
 4. MCP remains strictly read-only for all `config.nom` mutations (`STRAT-SERVER-MCP 0.3.0` Section 3).
 
-## 3. Compatibility and Migration Notes from `0.3.0` to `0.4.0`
+## 3. Central Vault Thumbnails and Tier B File Previews
 
-- **Backward compatible:** Vaults without `core.excluded_paths` behave identically to `0.3.0`.
+`stratomicon-server` exposes vault-scoped central thumbnail routes and read-only Tier B structured file previews while strictly excluding desktop `system_fs` thumbnails and previews (desktop Tauri IPC only):
+
+1. **HTTP REST and Conditional Binary Routes:**
+   - `GET /api/thumbnails/stats`: Returns `ThumbnailCacheStatsDto` (`totalEntries`, `totalBytes`, `vaultEntries`, `vaultBytes`, `systemEntries`, `systemBytes`, `maxCacheBytes`, `cacheDir`).
+   - `POST /api/thumbnails/clear`: Clears both disposable thumbnail disk cache partitions (`vault/` and `system/`), returning `ThumbnailClearReportDto` (`removedEntries`, `reclaimedBytes`).
+   - `POST /api/thumbnails/vault`: Accepts `{ "relativePath": string, "size": "sm"|"md"|"lg"|"xl" }` and returns `ThumbnailResolutionDto` (`status: "ready"` with base64 PNG bytes and metadata, or `status: "unsupported"`).
+   - `GET /api/thumbnails/vault/{bucket}/{*relative_path}` (also `HEAD`): Serves cached or freshly generated sanitized PNG bytes with weak `ETag` / `If-None-Match` (`304 Not Modified`), `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`, and metadata headers (`X-Stratomicon-Thumbnail-Animated`, `X-Stratomicon-Thumbnail-Width`, `X-Stratomicon-Thumbnail-Height`, optional `X-Stratomicon-Thumbnail-Source-Width`/`Height`, `X-Stratomicon-Thumbnail-Provider`, `X-Stratomicon-Thumbnail-Cache-Hit`). Returns HTTP `422 Unprocessable Entity` (`thumbnail_unsupported_type`) when unsupported, `403` (`path_excluded`) for excluded paths before probing disk existence, `413` (`thumbnail_too_large`), `502` (`thumbnail_os_backend_failed`, `thumbnail_provider_failed`, `thumbnail_invalid_output`), `503` (`thumbnail_os_backend_unavailable`), or `504` (`thumbnail_timeout`).
+   - `POST /api/plugins/thumbnails/vault`: Plugin-scoped variant enforcing manifest `file:read`.
+   - `POST /api/previews/vault` and `POST /api/plugins/previews/vault`: Return pure-data Tier B `FilePreviewDto` (`kind`, `mimeType`, `sizeBytes`, `modifiedAtMs`, `thumbnailSupported`, `animated`, optional dimensions, `textExcerpt`, `nomSummary`, `folderSummary`, `lineCount`, `encoding`, `truncated`) without launching OS thumbnailers or WASM.
+2. **Stateless MCP `2026-07-28` Read-Only Preview Tool (`get_file_preview`):**
+   - Adds read-only MCP tool `get_file_preview` (`readOnlyHint: true`, `openWorldHint: false`, required `relativePath: string`; total MCP tools: `44`) returning structured `FilePreviewDto` (`structuredContent` + concise text summary).
+   - Enforces `core.excluded_paths` fail-closed (`isError: true` with `code: "path_excluded"` before probing disk existence).
+   - Visual thumbnail generation (`get_vault_thumbnail`), cache clearing (`clear_thumbnail_cache`), and all desktop `system_fs` thumbnail/preview commands (`plugin_get_system_thumbnail`, `plugin_inspect_system_file_preview`, `plugin_resolve_system_thumbnail_token`) remain strictly excluded from MCP.
+
+## 4. Compatibility and Migration Notes from `0.3.0` to `0.4.0`
+
+- **Backward compatible:** Vaults without `core.excluded_paths` behave identically to `0.3.0`, and all new thumbnail/preview routes and `get_file_preview` are purely additive.
 - **New structured wire error codes (`docs/contracts/api-contract.json`):**
   - `path_excluded` (`core`, HTTP `403`, Tauri `stratomicon-plugin://` `403`, MCP `isError: true` / `-32602` on resources and prompts).
   - `vault_exclusions_locked_by_app` (`server`, HTTP `409`).
-- Clients interacting with vaults that define `core.excluded_paths` should handle `403` / `path_excluded` without assuming the target file was deleted, and embedded HTTP clients should treat `409` / `vault_exclusions_locked_by_app` as a desktop-managed setting matching `vault_switch_locked_by_app`.
+  - `invalid_thumbnail_bucket` (`core`, HTTP `400`).
+  - `thumbnail_too_large` (`core`, HTTP `413`).
+  - `preview_unavailable` and `thumbnail_unsupported_type` (`core`, HTTP `422`).
+  - `thumbnail_invalid_output`, `thumbnail_os_backend_failed`, and `thumbnail_provider_failed` (`core`, HTTP `502`).
+  - `thumbnail_os_backend_unavailable` (`core`, HTTP `503`).
+  - `thumbnail_timeout` (`core`, HTTP `504`).
+- Clients interacting with vaults that define `core.excluded_paths` should handle `403` / `path_excluded` without assuming the target file was deleted, embedded HTTP clients should treat `409` / `vault_exclusions_locked_by_app` as a desktop-managed setting matching `vault_switch_locked_by_app`, and thumbnail consumers must distinguish clean `422` (`thumbnail_unsupported_type`) from operational `502`/`503`/`504` failures without silently falling back to raw bytes.

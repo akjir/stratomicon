@@ -633,7 +633,8 @@ tests_for_frontend_layer() {
                 tests/frontend/api_contract.test.mjs \
                 tests/frontend/query_transport.test.mjs \
                 tests/frontend/app_occ_revisions.test.mjs \
-                tests/frontend/pagination_lazy_ui.test.mjs
+                tests/frontend/pagination_lazy_ui.test.mjs \
+                tests/frontend/thumbnails.test.mjs
             ;;
         shared)
             printf '%s\n' \
@@ -668,6 +669,7 @@ tests_for_frontend_layer() {
                 tests/frontend/host_api_extensions.test.mjs \
                 tests/frontend/shell_plugin_lifecycle.test.mjs \
                 tests/frontend/window_data_transfer.test.mjs \
+                tests/frontend/thumbnails.test.mjs \
                 tests/frontend/styles.test.mjs
             ;;
         views)
@@ -677,7 +679,8 @@ tests_for_frontend_layer() {
                 tests/frontend/shell_i18n_and_a11y.test.mjs \
                 tests/frontend/plugins_and_files.test.mjs \
                 tests/frontend/tile_workspace_store.test.mjs \
-                tests/frontend/vault_exclusions.test.mjs
+                tests/frontend/vault_exclusions.test.mjs \
+                tests/frontend/thumbnails.test.mjs
             ;;
         shell|root|styles)
             printf '%s\n' \
@@ -695,6 +698,7 @@ tests_for_frontend_layer() {
                 tests/frontend/window_data_transfer.test.mjs \
                 tests/frontend/workspace_session_state.test.mjs \
                 tests/frontend/vault_exclusions.test.mjs \
+                tests/frontend/thumbnails.test.mjs \
                 tests/frontend/styles.test.mjs
             ;;
         all)

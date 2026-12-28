@@ -20,6 +20,7 @@ import {
     bindSharedRpcMethods,
     resolvePluginAssetUrl,
     resolveVaultFileUrl,
+    resolveVaultThumbnailUrl,
 } from "./shared.js";
 
 const BINARY_UPLOAD_DEFAULT_TIMEOUT_MS = 30_000;
@@ -176,6 +177,13 @@ export function createHttpTransport(configuration) {
         resolveVaultFileUrl(relativePath) {
             return resolveVaultFileUrl(`${normalizedBaseUrl}/api/files/raw`, relativePath);
         },
+        resolveVaultThumbnailUrl(bucket, relativePath) {
+            return resolveVaultThumbnailUrl(
+                `${normalizedBaseUrl}/api/thumbnails/vault`,
+                bucket,
+                relativePath
+            );
+        },
         async saveFile() {
             return null;
         },
@@ -226,6 +234,7 @@ function createHttpCoreExecutors(sendJson) {
         beginChangeGroup: (args) => sendJson("POST", "/api/change-groups/begin", args),
         cancelChangeGroup: (args) => sendJson("POST", "/api/change-groups/cancel", args),
         clearLogs: () => sendJson("POST", "/api/logs/clear", {}),
+        clearThumbnailCache: () => sendJson("POST", "/api/thumbnails/clear", {}),
         clearWorkspaceState: () => sendJson("POST", "/api/workspace-state/clear", {}),
         closeVault: () => sendJson("POST", "/api/vault/close", {}),
         configureWebdavSync: (args) => sendJson("POST", "/api/sync/webdav/config/set", args),
@@ -259,10 +268,13 @@ function createHttpCoreExecutors(sendJson) {
         getSyncConflict: (args) => sendJson("POST", "/api/sync/conflicts/get", args),
         getSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
         getSyncStatus: () => sendJson("GET", "/api/sync/status"),
+        getThumbnailCacheStats: () => sendJson("GET", "/api/thumbnails/stats"),
         getVaultSnapshot: () => sendJson("GET", "/api/vault/snapshot"),
+        getVaultThumbnail: (args) => sendJson("POST", "/api/thumbnails/vault", args),
         getWebdavSyncConfig: () => sendJson("GET", "/api/sync/webdav/config"),
         getWorkspaceState: () => sendJson("GET", "/api/workspace-state"),
         insertBlockAfter: (args) => sendJson("POST", "/api/entities/blocks/insert-after", args),
+        inspectVaultFilePreview: (args) => sendJson("POST", "/api/previews/vault", args),
         invokePluginCommand: (args) => sendJson("POST", "/api/plugins/invoke", args),
         listDocumentHistory: (args) => sendJson("POST", "/api/history/list", args),
         listEntities: (args) => sendJson("POST", "/api/entities/list", args),
@@ -303,8 +315,11 @@ function createHttpCoreExecutors(sendJson) {
         pluginGetLogs: (args) => sendJson("POST", "/api/plugins/logs/get", args),
         pluginGetLogsSince: (args) => sendJson("POST", "/api/plugins/logs/since", args),
         pluginGetSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
+        pluginGetVaultThumbnail: (args) => sendJson("POST", "/api/plugins/thumbnails/vault", args),
         pluginGetWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/get", args),
+        pluginInspectVaultFilePreview: (args) =>
+            sendJson("POST", "/api/plugins/previews/vault", args),
         pluginListLogFiles: (args) => sendJson("POST", "/api/plugins/logs/files", args),
         pluginLogBatch: (args) => sendJson("POST", "/api/plugins/logs/batch", args),
         pluginLogEvent: (args) => sendJson("POST", "/api/plugins/logs/emit", args),

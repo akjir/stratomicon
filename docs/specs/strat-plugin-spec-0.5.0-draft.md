@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directive:** `plugin`
 
-This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.5.0-draft`)**, a purely additive runtime and `plugin-bridge/1` extension on top of [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md) that retains the `plugin_spec 0.4.0` manifest wire format while adding: **First-Class Plugin Dependencies** (`requires <plugin_id...>` with `MAX_MANIFEST_DEPENDENCIES = 16`, cycle-safe least fixed-point evaluation, `PluginStatus::DisabledByDependency`, and `missingDependencies` on `PluginDescriptor`), **File-Handler Window Routing** (`file_handler.window_slot` paired with `ui_slot` `region window` and authoritative Shell routing via `CoreApi::open_vault_file`), **Registrable External Link Handlers** (`link_handler` manifest blocks targeting `url` and/or `local_path` paired with `window_slot`, `CoreApi::list_link_handlers` / `set_link_handler`, authoritative `shell.openExternalLink`, and `onOpenLink` / host-only `"shell:open-link"` delivery), **Strict External-Plugin Parity for Optional Core Block/Ruleset Plugins** (both `origin external` and optional `origin core` with `required false` enforce `<plugin_id>::<noun>` handler directives and `(RulesetOrigin::External, plugin.id)` compilation), **Unified Command Palette Registration** (`context.shell.registerCommand(spec)` across Core plugins and sandboxed External plugins over `plugin-bridge/1` `"shell.registerCommand"` / `"shell.unregisterCommand"` / host-only `"shell:command-run"`, capped at `MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32` with automatic unload revocation and spoof-blocking in `shell.emit`), **UI Density and Reduced-Motion Sandbox Propagation** (`density` and `motion` fields in `host:init.themeSnapshot` and `theme:changed` sandbox payloads synchronized onto iframe `documentElement` datasets), and **In-Place Sandbox Crash-Card Recovery** (`"Retry plugin"` button and `handle.retry()` with monotonic `sessionGeneration` invalidation and zero tile-reparenting), and **Cross-Window Typed Data Transfer** (`windowContext.windowShell.startDrag` and `registerDropTarget` with strict default-deny opt-in, two-stage privacy, standard `stratomicon/*` and `plugin:<id>/<name>` types, Top Bar workspace hover-switch, and `plugin-bridge/1` transfer brokering under `STRAT-PLUGIN-024`), and **Unified Host-Brokered Shell Clipboard** (`clipboard:read` and `clipboard:write` host permissions with non-revocable built-in Core grants and hash-pinned External approval, typed `ClipboardItem`/`ClipboardData` representations, native OS SHA-256 fingerprint sync and lazy hydration, `context.shell.clipboard` + `windowShell.registerClipboardTarget` + `context.clipboard` for `.nom` handlers, registrable contextual `Paste as` actions, and full `plugin-bridge/1` iframe parity under `STRAT-PLUGIN-025`). It preserves all `0.4.0` Tile Window Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`), single-window vs multi-window `window_mode`, Core-only `placement bottom`, `config_modules`, and `sync:manage`, capability-based `capabilities nom_entity_host` / `vault_file_host` routing, `min_width`/`min_height` constraints, **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) streaming file host imports and bounded LRU compiled-module caching, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, hash-pinned per-plugin desktop host-permission approvals (`system_fs:*`, `os:launch`), isolated `<iframe sandbox="allow-scripts">` execution over `plugin-bridge/1` `MessageChannel` RPC, zero-code declarative `.nom` views (`STRAT-PLUGIN-021`), four-axis `PluginTrustProfile` risk classifications, `vendor/` offline third-party asset governance, built-in `context.ui` injection, equal directory and `.nomp` package parity, `SemVer 2.0.0` precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing, `STRAT-RULESET 0.5.0` active-plugin-only recompilation, `STRAT-CONFIG 0.9.0` section tier policies, `.nom` entity/block Web Component dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
+This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.5.0-draft`)**, a purely additive runtime and `plugin-bridge/1` extension on top of [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md) that retains the `plugin_spec 0.4.0` manifest wire format while adding: **First-Class Plugin Dependencies** (`requires <plugin_id...>` with `MAX_MANIFEST_DEPENDENCIES = 16`, cycle-safe least fixed-point evaluation, `PluginStatus::DisabledByDependency`, and `missingDependencies` on `PluginDescriptor`), **File-Handler Window Routing** (`file_handler.window_slot` paired with `ui_slot` `region window` and authoritative Shell routing via `CoreApi::open_vault_file`), **Registrable External Link Handlers** (`link_handler` manifest blocks targeting `url` and/or `local_path` paired with `window_slot`, `CoreApi::list_link_handlers` / `set_link_handler`, authoritative `shell.openExternalLink`, and `onOpenLink` / host-only `"shell:open-link"` delivery), **Strict External-Plugin Parity for Optional Core Block/Ruleset Plugins** (both `origin external` and optional `origin core` with `required false` enforce `<plugin_id>::<noun>` handler directives and `(RulesetOrigin::External, plugin.id)` compilation), **Unified Command Palette Registration** (`context.shell.registerCommand(spec)` across Core plugins and sandboxed External plugins over `plugin-bridge/1` `"shell.registerCommand"` / `"shell.unregisterCommand"` / host-only `"shell:command-run"`, capped at `MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32` with automatic unload revocation and spoof-blocking in `shell.emit`), **UI Density and Reduced-Motion Sandbox Propagation** (`density` and `motion` fields in `host:init.themeSnapshot` and `theme:changed` sandbox payloads synchronized onto iframe `documentElement` datasets), and **In-Place Sandbox Crash-Card Recovery** (`"Retry plugin"` button and `handle.retry()` with monotonic `sessionGeneration` invalidation and zero tile-reparenting), and **Cross-Window Typed Data Transfer** (`windowContext.windowShell.startDrag` and `registerDropTarget` with strict default-deny opt-in, two-stage privacy, standard `stratomicon/*` and `plugin:<id>/<name>` types, Top Bar workspace hover-switch, and `plugin-bridge/1` transfer brokering under `STRAT-PLUGIN-024`), and **Unified Host-Brokered Shell Clipboard** (`clipboard:read` and `clipboard:write` host permissions with non-revocable built-in Core grants and hash-pinned External approval, typed `ClipboardItem`/`ClipboardData` representations, native OS SHA-256 fingerprint sync and lazy hydration, `context.shell.clipboard` + `windowShell.registerClipboardTarget` + `context.clipboard` for `.nom` handlers, registrable contextual `Paste as` actions, and full `plugin-bridge/1` iframe parity under `STRAT-PLUGIN-025`), and **Central Thumbnails, `thumbnail_provider` Manifest Block, and Tier B Previews** (`thumbnail_provider` manifest declarations with `extensions`, `mime_types`, `wasm_command`, `priority`, and `supports_system_files`, WASM ABI v2 `render_thumbnail` contract with pure-Rust PNG encoding, deterministic precedence over native OS thumbnail backends, animated safe raster passthrough, and `context.thumbnails` / `context.previews` parity across Core plugins and `<iframe sandbox="allow-scripts">` over `plugin-bridge/1` under `STRAT-PLUGIN-026`). It preserves all `0.4.0` Tile Window Shell regions (`window`, `top_bar`, `ribbon_action`, `settings`), single-window vs multi-window `window_mode`, Core-only `placement bottom`, `config_modules`, and `sync:manage`, capability-based `capabilities nom_entity_host` / `vault_file_host` routing, `min_width`/`min_height` constraints, **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) streaming file host imports and bounded LRU compiled-module caching, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, hash-pinned per-plugin desktop host-permission approvals (`system_fs:*`, `os:launch`), isolated `<iframe sandbox="allow-scripts">` execution over `plugin-bridge/1` `MessageChannel` RPC, zero-code declarative `.nom` views (`STRAT-PLUGIN-021`), four-axis `PluginTrustProfile` risk classifications, `vendor/` offline third-party asset governance, built-in `context.ui` injection, equal directory and `.nomp` package parity, `SemVer 2.0.0` precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing, `STRAT-RULESET 0.5.0` active-plugin-only recompilation, `STRAT-CONFIG 0.9.0` section tier policies, `.nom` entity/block Web Component dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
 
 Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, and canonical serialization are defined in [NOM Base 1.0.0](nom-base-spec-1.0.0.md). Declarative meta-schema compilation and read-only validation are defined in [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md). Three-tier configuration persistence and least-privilege mediation are defined in [STRAT-CONFIG 0.9.0](strat-config-spec-0.9.0.md). App Shell chrome, layout, and frontend sandbox mechanics are defined in [UI Framework 0.2.0](strat-ui-framework-spec-0.2.0.md). Future `crates/stratomicon-sync` WebDAV transport internals and extended host capabilities beyond UI Framework and WASM ABI v2 remain outside this specification.
 
@@ -42,6 +42,7 @@ Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, 
   - [5.10 Unified Command Palette Registration (`context.shell.registerCommand`, `STRAT-PLUGIN-023`)](#510-unified-command-palette-registration-contextshellregistercommand-strat-plugin-023)
   - [5.11 Cross-Window Typed Data Transfer (`STRAT-PLUGIN-024`)](#511-cross-window-typed-data-transfer-strat-plugin-024)
   - [5.12 Unified Host-Brokered Shell Clipboard (`STRAT-PLUGIN-025`)](#512-unified-host-brokered-shell-clipboard-strat-plugin-025)
+  - [5.13 Central Thumbnails, `thumbnail_provider` Manifest Block, and Tier B Previews (`STRAT-PLUGIN-026`)](#513-central-thumbnails-thumbnail_provider-manifest-block-and-tier-b-previews-strat-plugin-026)
 - [6. Backward Compatibility and Migration Notes (`0.4.0` to `0.5.0`)](#6-backward-compatibility-and-migration-notes-040-to-050)
 - [Appendix A: Error Codes and Normative Rule ID Index](#appendix-a-error-codes-and-normative-rule-id-index)
   - [A.1 Plugin Runtime Error Codes (`STRAT-PLUGIN-ERR-001`)](#a1-plugin-runtime-error-codes-strat-plugin-err-001)
@@ -138,7 +139,7 @@ A conforming `plugin.nom` file MUST satisfy all `NOM Base 1.0.0` rules (`NOM-COM
 
 ### 2.2 Top-Level Manifest Blocks (`STRAT-PLUGIN-005`)
 
-Inside `plugin <entity_id> <modified_utc> { ... }`, every Top-Level Block (`depth == 2` body, carrying unique sibling `<block_id>` and `<modified_utc>` per `NOM-MODEL-002` and `NOM-ID-002`) MUST use one of exactly twelve closed directives: `ui`, `ui_slot`, `file_handler`, `link_handler`, `entity_handler`, `block_handler`, `wasm`, `sync`, `ruleset_file`, `config_section`, `vault_seed`, or `view_file`.
+Inside `plugin <entity_id> <modified_utc> { ... }`, every Top-Level Block (`depth == 2` body, carrying unique sibling `<block_id>` and `<modified_utc>` per `NOM-MODEL-002` and `NOM-ID-002`) MUST use one of exactly thirteen closed directives: `ui`, `ui_slot`, `file_handler`, `link_handler`, `thumbnail_provider`, `entity_handler`, `block_handler`, `wasm`, `sync`, `ruleset_file`, `config_section`, `vault_seed`, or `view_file`.
 
 - Any unrecognized Top-Level Block directive MUST fail with `ManifestUnexpectedDirective`.
 - Any Nested Sub-Block inside any Top-Level Block (`depth == 3 > MAX_MANIFEST_DEPTH`) MUST fail with `ManifestMaxDepthExceeded`.
@@ -255,6 +256,17 @@ Declares a zero-code `NOM Base 1.0.0` declarative view file packaged inside the 
 
 - `path "<relative_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid relative plugin package path (`STRAT-PLUGIN-007`) ending in `.nom` (ASCII case-insensitive), NOT equal to `plugin.nom`, outside excluded development directories, and unique across `view_file` blocks (`InvalidRelativePath` or `ManifestInvalidValue`). Recommended location: `views/<name>.nom`.
 
+#### 12. `thumbnail_provider <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=16`)*
+
+Declares a sandboxed WASM thumbnail renderer integrated into Stratomicon's central thumbnail pipeline (`MAX_MANIFEST_THUMBNAIL_PROVIDERS = 16`, `ManifestLimitExceeded` if exceeded; `STRAT-PLUGIN-026`). Requires a `wasm` block in the same manifest (`ManifestMissingField("wasm")`), `wasm:execute` in `permissions`, and `wasm_command` declared in `wasm.commands` (`InvalidCommandName` / `ManifestInvalidValue` otherwise):
+
+- `extensions "<ext1>" ["<ext2>" ...]` *(Optional, `0..=1`, `1..=64` `QuotedString`s)*: Dot-prefixed extensions (`length 2..=33`, leading `.` followed by `1..=32` ASCII `[a-zA-Z0-9_+-]`, normalized to lowercase `.<ext>`). Forbids `.nom` and duplicates (`ManifestInvalidValue`).
+- `mime_types "<mime1>" ["<mime2>" ...]` *(Optional, `0..=1`, `1..=64` `QuotedString`s)*: Lowercase `type/subtype` strings (`3..=128` bytes, single `/`, ASCII `[a-z0-9.+_-]`). Duplicates or malformed values fail with `ManifestInvalidValue`.
+- At least one of `extensions` or `mime_types` MUST be declared (`ManifestMissingField("extensions")` otherwise).
+- `wasm_command <cmd>` *(Required, `1..=1`, 1 `BareWord`)*: Command identifier matching `[a-z][a-z0-9_-]{0,63}` that MUST appear in the manifest's `wasm.commands` list (`ManifestMissingField("wasm_command")` or `InvalidCommandName`).
+- `priority <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Precedence weight among active plugin providers (higher wins, tie-broken by Core over External then lexicographically smallest `<plugin_id>`).
+- `supports_system_files <bool>` *(Optional, `0..=1`, 1 `BareWord`: `true` | `false`; default `false`)*: Explicit opt-in allowing Stratomicon's desktop host (`stratomicon-app`) to dispatch out-of-vault `system` file thumbnail requests to this provider via a single-file read-only streaming WASM handle (`stratomicon_host::{file_size, read_file_slice}`). External WASM providers still require hash-pinned user approval (`wasm_approved` + `wasm_sha256`).
+
 ### 2.3 Normative Manifest Schema Reference and Bounds (`STRAT-PLUGIN-006`)
 
 The table below summarizes the legal containment tree of `plugin.nom` (maximum `depth == 2`, zero nested Sub-Blocks):
@@ -266,6 +278,7 @@ The table below summarizes the legal containment tree of `plugin.nom` (maximum `
 | `2` | `ui_slot` | `0..=32` | `id`, `region`, `title` | `icon`, `tag_name`, `window_mode`, `placement`, `capabilities`, `min_width`, `min_height`, `default`, `order` |
 | `2` | `file_handler` | `0..=32` | At least one of `extensions`, `mime_types` | `extensions`, `mime_types`, `priority`, `mode`, `window_slot` |
 | `2` | `link_handler` | `0..=8` | `targets`, `window_slot` | `priority` |
+| `2` | `thumbnail_provider` | `0..=16` | `wasm_command` + at least one of `extensions`, `mime_types` | `extensions`, `mime_types`, `priority`, `supports_system_files` |
 | `2` | `entity_handler` | `0..=32` | `directive`, `tag_name` | `priority` |
 | `2` | `block_handler` | `0..=64` | `directive`, `tag_name` | `applies_to`, `priority` |
 | `2` | `wasm` | `0..=1` | `path`, `mode` | `commands`, `hooks` |
@@ -290,6 +303,7 @@ Conforming implementations MUST enforce every manifest and registry resource bou
 | `MAX_MANIFEST_UI_SLOTS` | `32` | Maximum `ui_slot` blocks per manifest. | `ManifestLimitExceeded` |
 | `MAX_MANIFEST_FILE_HANDLERS` | `32` | Maximum `file_handler` blocks per manifest. | `ManifestLimitExceeded` |
 | `MAX_MANIFEST_LINK_HANDLERS` | `8` | Maximum `link_handler` blocks per manifest. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_THUMBNAIL_PROVIDERS` | `16` | Maximum `thumbnail_provider` blocks per manifest. | `ManifestLimitExceeded` |
 | `MAX_MANIFEST_ENTITY_HANDLERS` | `32` | Maximum `entity_handler` blocks per manifest. | `ManifestLimitExceeded` |
 | `MAX_MANIFEST_BLOCK_HANDLERS` | `64` | Maximum `block_handler` blocks per manifest. | `ManifestLimitExceeded` |
 | `MAX_MANIFEST_HANDLER_TARGETS` | `64` | Maximum target entity directives in one `block_handler.applies_to` field. | `ManifestLimitExceeded` |
@@ -681,11 +695,35 @@ Both verified Core plugins and sandboxed External UI plugins (as well as `.nom` 
 4. **External `<iframe>` Parity and Spoof-Blocking:**
    - `plugin-bridge/1` bridges `shell.clipboard.{getInfo,copy,cut,read,clear,registerAction,unregisterAction,resolvePasteMenu,executeAction}` and `windowShell.setClipboardTargetConfig`, forwarding `"clipboard:changed"` (metadata-only) and source-restricted `"clipboard:consumed"` as host events while rejecting external `shell.emit("clipboard:*", ...)` with `permission_denied`.
 
+### 5.13 Central Thumbnails, `thumbnail_provider` Manifest Block, and Tier B Previews (`STRAT-PLUGIN-026`)
+
+Stratomicon provides a unified central visual thumbnail and Tier B structured file preview service accessible to all active Core plugins, sandboxed External UI plugins, `.nom` handlers, and file handlers through `context.thumbnails` and `context.previews`:
+
+1. **Discrete Size Buckets and Deterministic Precedence:**
+   - All visual thumbnail requests target one of four discrete buckets (`sm = 128px`, `md = 256px`, `lg = 512px`, `xl = 1024px`). Invalid bucket tokens fail with `invalid_thumbnail_bucket`.
+   - For any eligible non-`.nom` file, active WASM `thumbnail_provider` plugins matching the file's extension or MIME type take precedence over the host OS thumbnail backend (`priority` desc, Core over External, lexicographically smallest `<plugin_id>`). Desktop `system` file requests match only providers declaring `supports_system_files true`.
+   - When no plugin provider matches (or a matching provider is disabled or unapproved for WASM), Stratomicon delegates to the native host OS thumbnail backend (Linux freedesktop `.thumbnailer` descriptors + read-only XDG cache lookups, Windows Shell `IShellItemImageFactory` STA worker, Android `ThumbnailPlugin.kt`).
+2. **Sandboxed WASM `thumbnail_provider` Execution Contract (ABI v2):**
+   - Thumbnail WASM invocations reuse `WasmEngine` ABI v2 with tighter thumbnail sandbox budgets (`WasmSandboxLimits::for_thumbnail()`: `48 MiB` linear memory, `120_000_000` fuel units, `4 MiB` output cap) and stream the single target file read-only through `stratomicon_host::{file_size, read_file_slice}` (never exposing sibling files or arbitrary paths).
+   - Host request JSON payload: `{ "bucket": "sm"|"md"|"lg"|"xl", "maxEdgePx": number, "mimeType": string, "fileName": string, "sizeBytes": number, "targetKind": "vault"|"system" }`.
+   - Guest JSON `result` returns either:
+     - `{ "status": "unsupported" }` (cleanly signals unsupported format without erroring);
+     - `{ "status": "ready", "format": "png", "bytesBase64": "<base64 PNG>", "width": u32, "height": u32, "sourceWidth"?: u32, "sourceHeight"?: u32, "animated"?: bool }`; or
+     - `{ "status": "ready", "format": "rgba8", "rgbaBase64": "<base64 W*H*4 RGBA>", "width": u32, "height": u32, "sourceWidth"?: u32, "sourceHeight"?: u32, "animated"?: bool }` (encoded deterministically by the host pure-Rust PNG encoder).
+   - Host validates PNG magic bytes, `IHDR` dimensions (`1..=maxEdgePx`), and byte cap (`<= 2 MiB`) before caching or serving; invalid output fails strictly with `thumbnail_invalid_output`. Traps or guest errors fail strictly with `thumbnail_provider_failed`.
+3. **Strict Error Propagation and Animated Safe Raster Preservation:**
+   - Operational failures (`thumbnail_os_backend_unavailable`, `thumbnail_os_backend_failed`, `thumbnail_provider_failed`, `thumbnail_timeout`, `thumbnail_invalid_output`, `thumbnail_too_large`) MUST propagate verbatim without silently falling back to WebView `<canvas>` downscaling or raw source bytes.
+   - Multi-frame animated safe rasters (`image/gif`, animated `image/webp`, `image/apng`/`image/png` with `acTL` `num_frames > 1`; NEVER `image/svg+xml` or HTML/XHTML) report `animated: true`. When callers pass `preserveAnimation: true`, the host serves the validated animated raster stream so animations continue playing natively.
+4. **Permission Gating, `context.thumbnails` / `context.previews`, and `plugin-bridge/1` Parity:**
+   - Vault targets (`{ kind: "vault", relativePath }`) require manifest `file:read` and enforce `core.excluded_paths` (fail-closed `path_excluded`, zero existence oracle) and `vault_epoch`.
+   - Desktop `system` targets (`{ kind: "system", path }`) require declared and hash-pinned approved `system_fs:read`, are strictly excluded from HTTP and MCP, reject symlinks/traversal/control bytes, and mint bounded 512-entry LRU capability tokens served on `stratomicon-plugin://thumb/system/<token>` (WebView-only CORS, `Cache-Control: no-store`, revoked automatically on plugin disable, permission revoke, or vault change).
+   - Sandboxed External `<iframe sandbox="allow-scripts">` plugins access identical `context.thumbnails.{request, bindImage, trimMemory}` and `context.previews.inspect` APIs over `plugin-bridge/1` RPCs `"thumbnails.request"` and `"previews.inspect"`. Because external iframes run with `connect-src 'none'`, the host returns bounded base64 payloads which the sandbox materializes into local `blob:` URLs revoked on `result.release()`, binding disposal, and `trimMemory()`.
+
 ## 6. Backward Compatibility and Migration Notes (`0.4.0` to `0.5.0`)
 
 `STRAT-PLUGIN 0.5.0-draft` is a **purely additive** extension over [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md):
 
-1. **Additive Manifest Fields (`plugin_spec 0.4.0`):** `plugin.nom` retains `plugin_spec 0.4.0` while adding optional `requires <plugin_id...>` on `plugin`, optional `window_slot <slot_id>` on `file_handler`, and optional `link_handler` blocks (`targets`, `window_slot`, `priority`). `.nomp` archive structure, `stratomicon-plugin-sha256-v1` digests, `STRAT-CONFIG 0.9.0` section tiers, declarative `.nom` views (`view_spec 0.1.0`), and Host-Guest WASM ABI v2 remain unchanged. Existing External plugins targeting `STRAT-PLUGIN 0.4.0` load and execute without modification.
+1. **Additive Manifest Fields (`plugin_spec 0.4.0`):** `plugin.nom` retains `plugin_spec 0.4.0` while adding optional `requires <plugin_id...>` on `plugin`, optional `window_slot <slot_id>` on `file_handler`, optional `link_handler` blocks (`targets`, `window_slot`, `priority`), and optional `thumbnail_provider` blocks (`extensions`, `mime_types`, `wasm_command`, `priority`, `supports_system_files`). `.nomp` archive structure, `stratomicon-plugin-sha256-v1` digests, `STRAT-CONFIG 0.9.0` section tiers, declarative `.nom` views (`view_spec 0.1.0`), and Host-Guest WASM ABI v2 remain unchanged. Existing External plugins targeting `STRAT-PLUGIN 0.4.0` load and execute without modification.
 2. **Optional Core Plugin Parity (`app-images`, `app-gallery`, `app-table`) and Block-Field Projection:** Optional Core plugins (`origin core`, `required false`) compile rulesets with `(RulesetOrigin::External, plugin.id)` and require `<plugin_id>::<noun>` directives on `entity_handler` / `block_handler` (matching ADR-0001). Bundled `app-images` is optional (`required false`, `directive app-images::image`, `file_handler.window_slot viewer`, `placement none`, no Ribbon icon); vault image browsing and import live in optional Core `app-gallery` (`requires app-images`, `window_mode single`, `placement top`); and optional Core `app-table` (`required false`, zero WASM, zero `ui_slot`, `permissions file:read`) delivers `app-table::table` (static Markdown/header-less tables) and `app-table::query` (embedded live query tables with `view_ref`, `$self` links, and `select_block_fields`). Declarative views gain purely additive optional `column.block_directive` (`VaultQuery.select_block_fields` / `EntityQueryHit.block_fields`), and `NomPluginContext` gains read-only lifecycle-scoped `onEvent`. Existing `.nom` documents containing pre-split unprefixed `image` or legacy `app-images_image` blocks remain Layer-1-valid and lossless in Raw `.nom` mode (`NOM-EXT-001`), and may be migrated to `app-images::image` by renaming the block directive.
 3. **Adopting `context.shell.registerCommand`:**
    - Plugins adding Command Palette actions SHOULD call `const dispose = context.shell.registerCommand({ id, title, category, keywords, run })` during `activate()` or window mount and invoke `dispose()` on teardown (the host also revokes remaining commands automatically on unload).
@@ -796,6 +834,7 @@ Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 
 | `STRAT-PLUGIN-023` | Unified Command Palette Registration (`context.shell.registerCommand`) | [Section 5.10](#510-unified-command-palette-registration-contextshellregistercommand-strat-plugin-023) |
 | `STRAT-PLUGIN-024` | Cross-Window Typed Data Transfer | [Section 5.11](#511-cross-window-typed-data-transfer-strat-plugin-024) |
 | `STRAT-PLUGIN-025` | Unified Host-Brokered Shell Clipboard | [Section 5.12](#512-unified-host-brokered-shell-clipboard-strat-plugin-025) |
+| `STRAT-PLUGIN-026` | Central Thumbnails, `thumbnail_provider` Manifest Block, and Tier B Previews | [Section 5.13](#513-central-thumbnails-thumbnail_provider-manifest-block-and-tier-b-previews-strat-plugin-026) |
 | `STRAT-PLUGIN-ERR-001` | Plugin Runtime Error Codes | [Appendix A.1](#a1-plugin-runtime-error-codes-strat-plugin-err-001) |
 | `STRAT-PLUGIN-TRACE-001` | Normative Rule ID Index | [Appendix A.2](#a2-normative-rule-id-index-strat-plugin-trace-001) |
 
@@ -992,6 +1031,7 @@ ruleset 5pLgNmRs04 2026-12-24T00:00:00Z {
         allow_block link_handler 0 8
         allow_block ruleset_file 0 16
         allow_block sync 0 1
+        allow_block thumbnail_provider 0 16
         allow_block ui 0 1
         allow_block ui_slot 0 32
         allow_block vault_seed 0 32
@@ -1567,6 +1607,59 @@ ruleset 5pLgNmRs04 2026-12-24T00:00:00Z {
             arg 1 {
                 type string
                 length 5 256
+            }
+        }
+    }
+
+    block_rule blk-thumbnail-provider 2026-12-28T00:00:00Z {
+        directive thumbnail_provider
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field extensions {
+            name extensions
+            cardinality 0 1
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 2 33
+            }
+        }
+        field mime_types {
+            name mime_types
+            cardinality 0 1
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 3 128
+            }
+        }
+        field wasm_command {
+            name wasm_command
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 1 64
+            }
+        }
+        field priority {
+            name priority
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 0 4294967295
+                default 100
+            }
+        }
+        field supports_system_files {
+            name supports_system_files
+            cardinality 0 1
+            arg 1 {
+                type bool
+                default false
             }
         }
     }

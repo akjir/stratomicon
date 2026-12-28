@@ -24,6 +24,7 @@ mod ruleset_schema;
 mod ruleset_validation;
 mod sync;
 mod telemetry;
+mod thumbnails;
 mod vault;
 mod workspace_state;
 
@@ -103,6 +104,11 @@ pub use crate::telemetry::{
     LockAccessKind, LockOperationStatsDto, LockStatsDto, LockTelemetryRecorder,
     LockTelemetrySnapshotDto, CONTENTION_THRESHOLD_20MS_NS, CONTENTION_THRESHOLD_5MS_NS,
     LOCK_TELEMETRY_WINDOW_CAPACITY, OPERATION_TELEMETRY_WINDOW_CAPACITY,
+};
+pub use crate::thumbnails::{
+    parse_thumbnail_bucket, ConditionalThumbnailResponse, FilePreviewDto, PreviewMetadataItemDto,
+    SystemThumbnailContext, ThumbnailCacheStatsDto, ThumbnailClearReportDto,
+    ThumbnailResolutionDto,
 };
 pub use crate::vault::{
     build_server_status, MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultEntryDto,

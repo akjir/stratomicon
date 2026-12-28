@@ -13,6 +13,7 @@ pub(crate) mod platform_window;
 pub(crate) mod plugins;
 pub(crate) mod sync;
 pub(crate) mod system_fs;
+pub(crate) mod thumbnails;
 pub(crate) mod vault;
 pub(crate) mod workspace_state;
 
@@ -184,6 +185,15 @@ macro_rules! build_tauri_invoke_handler {
             system_fs::plugin_system_fs_watch_directory,
             system_fs::read_system_file_grant_base64,
             system_fs::revoke_system_file_grant,
+            thumbnails::clear_thumbnail_cache,
+            thumbnails::get_thumbnail_cache_stats,
+            thumbnails::get_vault_thumbnail,
+            thumbnails::inspect_vault_file_preview,
+            thumbnails::plugin_get_system_thumbnail,
+            thumbnails::plugin_get_vault_thumbnail,
+            thumbnails::plugin_inspect_system_file_preview,
+            thumbnails::plugin_inspect_vault_file_preview,
+            thumbnails::plugin_resolve_system_thumbnail_token,
             vault::close_vault,
             vault::create_vault,
             vault::get_runtime_status,

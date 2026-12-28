@@ -371,15 +371,24 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         | CoreError::ConfigValueTooLarge { .. }
         | CoreError::NomFileTooLarge { .. }
         | CoreError::RawTextFileTooLarge { .. }
+        | CoreError::ThumbnailTooLarge { .. }
         | CoreError::VaultFileLimitExceeded { .. }
         | CoreError::VaultLimitExceeded { .. }
         | CoreError::VaultPathTooLong { .. }
         | CoreError::WorkspaceStateTooLarge { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
-        CoreError::SyncAuthFailed => Some(StatusCode::BAD_GATEWAY),
+        CoreError::PreviewUnavailable | CoreError::ThumbnailUnsupportedType => {
+            Some(StatusCode::UNPROCESSABLE_ENTITY)
+        }
+        CoreError::SyncAuthFailed
+        | CoreError::ThumbnailInvalidOutput
+        | CoreError::ThumbnailOsBackendFailed { .. }
+        | CoreError::ThumbnailProviderFailed { .. } => Some(StatusCode::BAD_GATEWAY),
         CoreError::ChangeGroupLimitExceeded { .. }
         | CoreError::EventSubscriberLimitExceeded { .. }
         | CoreError::IndexDegraded
-        | CoreError::SyncRemoteUnavailable { .. } => Some(StatusCode::SERVICE_UNAVAILABLE),
+        | CoreError::SyncRemoteUnavailable { .. }
+        | CoreError::ThumbnailOsBackendUnavailable { .. } => Some(StatusCode::SERVICE_UNAVAILABLE),
+        CoreError::ThumbnailTimeout => Some(StatusCode::GATEWAY_TIMEOUT),
         CoreError::HistorySnapshotCorrupt
         | CoreError::IndexFailure(_)
         | CoreError::Io(_)
@@ -489,15 +498,24 @@ mod tests {
             | CoreError::ConfigValueTooLarge { .. }
             | CoreError::NomFileTooLarge { .. }
             | CoreError::RawTextFileTooLarge { .. }
+            | CoreError::ThumbnailTooLarge { .. }
             | CoreError::VaultFileLimitExceeded { .. }
             | CoreError::VaultLimitExceeded { .. }
             | CoreError::VaultPathTooLong { .. }
             | CoreError::WorkspaceStateTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            CoreError::SyncAuthFailed => StatusCode::BAD_GATEWAY,
+            CoreError::PreviewUnavailable | CoreError::ThumbnailUnsupportedType => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            CoreError::SyncAuthFailed
+            | CoreError::ThumbnailInvalidOutput
+            | CoreError::ThumbnailOsBackendFailed { .. }
+            | CoreError::ThumbnailProviderFailed { .. } => StatusCode::BAD_GATEWAY,
             CoreError::ChangeGroupLimitExceeded { .. }
             | CoreError::EventSubscriberLimitExceeded { .. }
             | CoreError::IndexDegraded
-            | CoreError::SyncRemoteUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            | CoreError::SyncRemoteUnavailable { .. }
+            | CoreError::ThumbnailOsBackendUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            CoreError::ThumbnailTimeout => StatusCode::GATEWAY_TIMEOUT,
             CoreError::HistorySnapshotCorrupt
             | CoreError::IndexFailure(_)
             | CoreError::Io(_)
@@ -536,6 +554,7 @@ mod tests {
             | CoreError::InvalidRelativeNomPath
             | CoreError::InvalidRelativeVaultPath
             | CoreError::InvalidRevision
+            | CoreError::InvalidThumbnailBucket
             | CoreError::InvalidVaultName
             | CoreError::InvalidVaultPathSegment
             | CoreError::NomBase(_)

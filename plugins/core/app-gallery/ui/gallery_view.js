@@ -504,7 +504,15 @@ export function createGalleryWorkspaceController(options) {
                     cardLoader = createManagedGalleryLoader({
                         globalObject,
                         imageElement: built.image,
-                        onLoaded: ({ naturalHeight, naturalWidth }) => {
+                        onError: (message, code) => {
+                            built.card.setAttribute("data-thumbnail-error", code || "failed");
+                            built.card.title = message;
+                        },
+                        onLoaded: ({ animated, naturalHeight, naturalWidth }) => {
+                            built.card.removeAttribute("data-thumbnail-error");
+                            if (animated) {
+                                built.card.setAttribute("data-thumbnail-animated", "true");
+                            }
                             if (naturalWidth > 0 && naturalHeight > 0) {
                                 dimensionsByPath.set(entry.relativePath, {
                                     naturalHeight,
@@ -515,6 +523,8 @@ export function createGalleryWorkspaceController(options) {
                                 }
                             }
                         },
+                        size: pane.density === "large" ? "lg" : "md",
+                        thumbnails: context.thumbnails ?? null,
                         transport,
                     });
                     pane.thumbnailLoaders.push(cardLoader);

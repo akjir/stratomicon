@@ -224,6 +224,8 @@ pub enum CoreError {
     InvalidRelativeVaultPath,
     /// Caller-provided `expected_revision` failed canonical `sha256:<64-lowercase-hex>` validation.
     InvalidRevision,
+    /// Requested thumbnail bucket name was not one of `sm`, `md`, `lg`, or `xl`.
+    InvalidThumbnailBucket,
     /// Vault folder name was empty, oversized, hidden, or contained forbidden characters.
     InvalidVaultName,
     /// Vault path contained a forbidden segment such as `.`, `..`, control bytes, or root only.
@@ -247,6 +249,8 @@ pub enum CoreError {
     PathExcluded,
     /// Plugin subsystem validation, policy, or sandbox execution failed.
     Plugin(PluginError),
+    /// Structured preview could not be produced for the requested target.
+    PreviewUnavailable,
     /// Raw text file exceeded the maximum editable byte limit.
     RawTextFileTooLarge {
         /// Byte length of the rejected file or payload.
@@ -302,6 +306,34 @@ pub enum CoreError {
     TargetPathExists,
     /// Target folder name collides with an existing regular file in the same parent directory.
     TargetPathIsFile,
+    /// Provider or OS backend produced corrupt, oversized, or non-PNG thumbnail bytes.
+    ThumbnailInvalidOutput,
+    /// Operating system thumbnail backend failed while rendering the target file.
+    ThumbnailOsBackendFailed {
+        /// Sanitized single-line diagnostic reason.
+        detail: String,
+    },
+    /// Operating system thumbnail backend is unavailable or has no configured thumbnailers.
+    ThumbnailOsBackendUnavailable {
+        /// Sanitized single-line diagnostic reason.
+        detail: String,
+    },
+    /// Plugin WASM `thumbnail_provider` trapped or returned an error.
+    ThumbnailProviderFailed {
+        /// Sanitized single-line diagnostic reason.
+        detail: String,
+    },
+    /// Thumbnail generation exceeded its bounded wall-clock timeout.
+    ThumbnailTimeout,
+    /// Source file exceeded the maximum permitted byte size for thumbnail generation.
+    ThumbnailTooLarge {
+        /// Source file length in bytes.
+        length: usize,
+        /// Configured maximum source size in bytes.
+        max_length: usize,
+    },
+    /// Neither active plugin providers nor the OS backend support thumbnails for this file type.
+    ThumbnailUnsupportedType,
     /// File handling override targeted `.nom`, an unknown extension, or an invalid extension token.
     UnsupportedFileHandlerExtension,
     /// Link handling override targeted an unknown or invalid external link target identifier.
@@ -385,7 +417,10 @@ impl Display for CoreError {
             Self::InvalidQuery { detail }
             | Self::SchemaValidationFailed { detail }
             | Self::SyncConfigInvalid { detail }
-            | Self::SyncRemoteUnavailable { detail } => {
+            | Self::SyncRemoteUnavailable { detail }
+            | Self::ThumbnailOsBackendFailed { detail }
+            | Self::ThumbnailOsBackendUnavailable { detail }
+            | Self::ThumbnailProviderFailed { detail } => {
                 write!(formatter, "{} ({detail})", self.public_message())
             }
             Self::RevisionConflict {
@@ -408,6 +443,7 @@ impl Display for CoreError {
             | Self::ConfigFileTooLarge { length, max_length }
             | Self::NomFileTooLarge { length, max_length }
             | Self::RawTextFileTooLarge { length, max_length }
+            | Self::ThumbnailTooLarge { length, max_length }
             | Self::VaultPathTooLong { length, max_length } => {
                 write!(
                     formatter,
@@ -632,6 +668,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::InvalidRevision => {
             ErrorPresentation::new("invalid_revision", MSG_INVALID_REVISION)
         }
+        CoreError::InvalidThumbnailBucket => ErrorPresentation::new(
+            "invalid_thumbnail_bucket",
+            "Thumbnail size must be one of sm, md, lg, or xl.",
+        ),
         CoreError::Io(_) => {
             ErrorPresentation::new("io_error", "Local vault file operation failed.")
         }
@@ -650,6 +690,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::Plugin(plugin_error) => {
             ErrorPresentation::new(plugin_error.code(), plugin_error.public_message())
         }
+        CoreError::PreviewUnavailable => ErrorPresentation::new(
+            "preview_unavailable",
+            "Structured preview is unavailable for this target.",
+        ),
         CoreError::RevisionConflict { .. } => {
             ErrorPresentation::new("revision_conflict", MSG_REVISION_CONFLICT)
         }
@@ -700,6 +744,34 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::SyncStoreCorrupt => ErrorPresentation::new(
             "sync_store_corrupt",
             "Local synchronization metadata store is corrupt or exceeds bounds.",
+        ),
+        CoreError::ThumbnailInvalidOutput => ErrorPresentation::new(
+            "thumbnail_invalid_output",
+            "Thumbnail provider returned invalid or corrupt PNG data.",
+        ),
+        CoreError::ThumbnailOsBackendFailed { .. } => ErrorPresentation::new(
+            "thumbnail_os_backend_failed",
+            "Operating system thumbnail service failed to generate a thumbnail.",
+        ),
+        CoreError::ThumbnailOsBackendUnavailable { .. } => ErrorPresentation::new(
+            "thumbnail_os_backend_unavailable",
+            "Operating system thumbnail service is unavailable.",
+        ),
+        CoreError::ThumbnailProviderFailed { .. } => ErrorPresentation::new(
+            "thumbnail_provider_failed",
+            "Plugin thumbnail provider failed during execution.",
+        ),
+        CoreError::ThumbnailTimeout => ErrorPresentation::new(
+            "thumbnail_timeout",
+            "Thumbnail generation exceeded the maximum allowed time.",
+        ),
+        CoreError::ThumbnailTooLarge { .. } => ErrorPresentation::new(
+            "thumbnail_too_large",
+            "Source file exceeds the maximum allowed size for thumbnail generation.",
+        ),
+        CoreError::ThumbnailUnsupportedType => ErrorPresentation::new(
+            "thumbnail_unsupported_type",
+            "No thumbnail provider supports this file type.",
         ),
         CoreError::UnsupportedFileHandlerExtension => ErrorPresentation::new(
             "unsupported_file_handler_extension",
@@ -951,6 +1023,7 @@ mod tests {
             CoreError::InvalidRelativeNomPath => "invalid_relative_nom_path",
             CoreError::InvalidRelativeVaultPath => "invalid_relative_vault_path",
             CoreError::InvalidRevision => "invalid_revision",
+            CoreError::InvalidThumbnailBucket => "invalid_thumbnail_bucket",
             CoreError::InvalidVaultName => "invalid_vault_name",
             CoreError::InvalidVaultPathSegment => "invalid_vault_path_segment",
             CoreError::Io(_) => "io_error",
@@ -960,6 +1033,7 @@ mod tests {
             CoreError::NullByteInVaultPath => "null_byte_in_vault_path",
             CoreError::PathExcluded => "path_excluded",
             CoreError::Plugin(plugin_error) => plugin_error.code(),
+            CoreError::PreviewUnavailable => "preview_unavailable",
             CoreError::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
             CoreError::RawTextInvalidContent => "raw_text_invalid_content",
             CoreError::RevisionConflict { .. } => "revision_conflict",
@@ -977,6 +1051,13 @@ mod tests {
             CoreError::SyncStoreCorrupt => "sync_store_corrupt",
             CoreError::TargetPathExists => "target_path_exists",
             CoreError::TargetPathIsFile => "target_path_is_file",
+            CoreError::ThumbnailInvalidOutput => "thumbnail_invalid_output",
+            CoreError::ThumbnailOsBackendFailed { .. } => "thumbnail_os_backend_failed",
+            CoreError::ThumbnailOsBackendUnavailable { .. } => "thumbnail_os_backend_unavailable",
+            CoreError::ThumbnailProviderFailed { .. } => "thumbnail_provider_failed",
+            CoreError::ThumbnailTimeout => "thumbnail_timeout",
+            CoreError::ThumbnailTooLarge { .. } => "thumbnail_too_large",
+            CoreError::ThumbnailUnsupportedType => "thumbnail_unsupported_type",
             CoreError::UnsupportedFileHandlerExtension => "unsupported_file_handler_extension",
             CoreError::UnsupportedLinkHandlerTarget => "unsupported_link_handler_target",
             CoreError::VaultFileLimitExceeded { .. } => "vault_file_limit_exceeded",
@@ -1074,6 +1155,9 @@ mod tests {
             CoreError::InvalidRelativeNomPath => MSG_INVALID_RELATIVE_NOM_PATH,
             CoreError::InvalidRelativeVaultPath => "File path must be a safe relative vault path.",
             CoreError::InvalidRevision => MSG_INVALID_REVISION,
+            CoreError::InvalidThumbnailBucket => {
+                "Thumbnail size must be one of sm, md, lg, or xl."
+            }
             CoreError::InvalidVaultName => "Vault name must be a single valid folder name.",
             CoreError::InvalidVaultPathSegment => "Vault path contains an invalid segment.",
             CoreError::Io(_) => "Local vault file operation failed.",
@@ -1083,6 +1167,7 @@ mod tests {
             CoreError::NullByteInVaultPath => "Vault path must not contain null bytes.",
             CoreError::PathExcluded => "Path is excluded by vault configuration.",
             CoreError::Plugin(plugin_error) => plugin_error.public_message(),
+            CoreError::PreviewUnavailable => "Structured preview is unavailable for this target.",
             CoreError::RawTextFileTooLarge { .. } => {
                 "Raw text file exceeds the maximum allowed size."
             }
@@ -1122,6 +1207,27 @@ mod tests {
             }
             CoreError::TargetPathExists => "Target file path already exists in the vault.",
             CoreError::TargetPathIsFile => "A file with that name already exists in this location.",
+            CoreError::ThumbnailInvalidOutput => {
+                "Thumbnail provider returned invalid or corrupt PNG data."
+            }
+            CoreError::ThumbnailOsBackendFailed { .. } => {
+                "Operating system thumbnail service failed to generate a thumbnail."
+            }
+            CoreError::ThumbnailOsBackendUnavailable { .. } => {
+                "Operating system thumbnail service is unavailable."
+            }
+            CoreError::ThumbnailProviderFailed { .. } => {
+                "Plugin thumbnail provider failed during execution."
+            }
+            CoreError::ThumbnailTimeout => {
+                "Thumbnail generation exceeded the maximum allowed time."
+            }
+            CoreError::ThumbnailTooLarge { .. } => {
+                "Source file exceeds the maximum allowed size for thumbnail generation."
+            }
+            CoreError::ThumbnailUnsupportedType => {
+                "No thumbnail provider supports this file type."
+            }
             CoreError::UnsupportedFileHandlerExtension => MSG_UNSUPPORTED_FILE_HANDLER_EXT,
             CoreError::UnsupportedLinkHandlerTarget => MSG_UNSUPPORTED_LINK_HANDLER_TARGET,
             CoreError::VaultFileLimitExceeded { .. } => MSG_VAULT_FILE_LIMIT,
@@ -1207,6 +1313,7 @@ mod tests {
             CoreError::InvalidRelativeNomPath,
             CoreError::InvalidRelativeVaultPath,
             CoreError::InvalidRevision,
+            CoreError::InvalidThumbnailBucket,
             CoreError::InvalidVaultName,
             CoreError::InvalidVaultPathSegment,
             CoreError::Io(IoError::new(ErrorKind::NotFound, "/secret/path")),
@@ -1223,6 +1330,7 @@ mod tests {
             CoreError::NullByteInVaultPath,
             CoreError::PathExcluded,
             CoreError::Plugin(PluginError::PluginNotFound),
+            CoreError::PreviewUnavailable,
             CoreError::RawTextFileTooLarge {
                 length: 2_000_000,
                 max_length: 1_048_576,
@@ -1258,6 +1366,22 @@ mod tests {
             CoreError::SyncStoreCorrupt,
             CoreError::TargetPathExists,
             CoreError::TargetPathIsFile,
+            CoreError::ThumbnailInvalidOutput,
+            CoreError::ThumbnailOsBackendFailed {
+                detail: "simulated failure".to_owned(),
+            },
+            CoreError::ThumbnailOsBackendUnavailable {
+                detail: "no thumbnailers installed".to_owned(),
+            },
+            CoreError::ThumbnailProviderFailed {
+                detail: "plugin trap".to_owned(),
+            },
+            CoreError::ThumbnailTimeout,
+            CoreError::ThumbnailTooLarge {
+                length: 128,
+                max_length: 64,
+            },
+            CoreError::ThumbnailUnsupportedType,
             CoreError::UnsupportedFileHandlerExtension,
             CoreError::UnsupportedLinkHandlerTarget,
             CoreError::VaultFileLimitExceeded { max_files: 10_000 },

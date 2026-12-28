@@ -28,6 +28,10 @@ import {
     acquirePluginStylesheet,
     purgePluginStylesheets,
 } from "./style_registry.js";
+import {
+    createScopedPluginPreviewsApi,
+    createScopedPluginThumbnailsApi,
+} from "./thumbnails.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9]*-[a-z0-9-]+$/;
 /** @type {WeakMap<Function, Map<string, unknown>>} */
@@ -364,6 +368,7 @@ function buildBasePluginContext(
             return cleanup;
         },
         pluginId: match.plugin.id,
+        previews: createScopedPluginPreviewsApi(transport, match.plugin),
         resolveAssetUrl(assetPath) {
             if (typeof assetPath !== "string" || assetPath.length === 0) {
                 return null;
@@ -376,6 +381,7 @@ function buildBasePluginContext(
             );
         },
         signal,
+        thumbnails: createScopedPluginThumbnailsApi(transport, match.plugin),
         transport: scopedTransport,
         ui: STRATOMICON_UI,
     };

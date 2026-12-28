@@ -46,12 +46,13 @@ mod runtime;
 mod services;
 mod storage;
 mod sync;
+mod thumbnails;
 mod workspace_state;
 
 pub use serde_json::Value as JsonValue;
 pub use stratomicon_library::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, NomBaseError,
-    NomBaseErrorCode, NomUtcTimestamp, MAX_HTTP_RANGE_CHUNK_BYTES,
+    encode_base64, if_none_match_matches, parse_single_byte_range, ByteRangeResult, NomBaseError,
+    NomBaseErrorCode, NomUtcTimestamp, ThumbnailBucket, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 pub use stratomicon_plugin::{
     is_builtin_view_field, parse_declarative_view, ActiveCoreVaultSeed, ActivePluginRuleset,
@@ -66,22 +67,24 @@ pub use stratomicon_plugin::{
     LinkHandlerCandidate, LinkHandlerSpec, LinkTargetKind, MemoryAuthority, PluginCodeAuditability,
     PluginDescriptor, PluginError, PluginExecutionModel, PluginIsolationLevel, PluginOrigin,
     PluginPackageFormat, PluginPermission, PluginStatus, PluginSyncReconcileRequest,
-    PluginTrustProfile, PluginTrustRequirement, RejectedCorePlugin, ResolvedBlockHandler,
-    ResolvedEntityHandler, ResolvedLinkHandler, ResolvedPluginAsset, ResolvedSyncRules, RiskLevel,
-    RulesetDeclSpec, SlotPlacement, SyncDecision, SyncFileState, SyncHookContext, SyncRuleSpec,
-    SyncStrategy, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmDependencyMode,
-    WasmEngine, WasmMode, WindowCapability, WindowMode, DEFAULT_VIEW_ORDER, DEFAULT_VIEW_PAGE_SIZE,
-    DEFAULT_WINDOW_MIN_HEIGHT, DEFAULT_WINDOW_MIN_WIDTH, EXCLUDE_REQUIRED_CORE_PLUGINS,
-    KNOWN_LINK_TARGETS, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_MODULES,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_LINK_HANDLERS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS,
-    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
-    MAX_VIEW_ACTIONS, MAX_VIEW_COLUMNS, MAX_VIEW_DEPTH, MAX_VIEW_DESCRIPTION_SCALARS,
-    MAX_VIEW_FILE_BYTES, MAX_VIEW_FILTERS, MAX_VIEW_FILTER_IN_VALUES, MAX_VIEW_GROUP_ORDER,
-    MAX_VIEW_LABEL_SCALARS, MAX_VIEW_PAGE_SIZE, MAX_VIEW_PATH_BYTES, MAX_VIEW_SORTS,
-    MAX_VIEW_TITLE_SCALARS, MAX_VIEW_VALUE_BYTES, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH,
-    MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION,
-    VIEW_SPEC_VERSION, WASM_ABI_VERSION,
+    PluginTrustProfile, PluginTrustRequirement, PreparedWasmInvocation, RejectedCorePlugin,
+    ResolvedBlockHandler, ResolvedEntityHandler, ResolvedLinkHandler, ResolvedPluginAsset,
+    ResolvedSyncRules, ResolvedThumbnailProvider, RiskLevel, RulesetDeclSpec, SlotPlacement,
+    SyncDecision, SyncFileState, SyncHookContext, SyncRuleSpec, SyncStrategy,
+    ThumbnailProviderSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec,
+    WasmDependencyMode, WasmEngine, WasmMode, WindowCapability, WindowMode, DEFAULT_VIEW_ORDER,
+    DEFAULT_VIEW_PAGE_SIZE, DEFAULT_WINDOW_MIN_HEIGHT, DEFAULT_WINDOW_MIN_WIDTH,
+    EXCLUDE_REQUIRED_CORE_PLUGINS, KNOWN_LINK_TARGETS, MAX_MANIFEST_BLOCK_HANDLERS,
+    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_ENTITY_HANDLERS,
+    MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES,
+    MAX_MANIFEST_THUMBNAIL_PROVIDERS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
+    MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES, MAX_VIEW_ACTIONS,
+    MAX_VIEW_COLUMNS, MAX_VIEW_DEPTH, MAX_VIEW_DESCRIPTION_SCALARS, MAX_VIEW_FILE_BYTES,
+    MAX_VIEW_FILTERS, MAX_VIEW_FILTER_IN_VALUES, MAX_VIEW_GROUP_ORDER, MAX_VIEW_LABEL_SCALARS,
+    MAX_VIEW_PAGE_SIZE, MAX_VIEW_PATH_BYTES, MAX_VIEW_SORTS, MAX_VIEW_TITLE_SCALARS,
+    MAX_VIEW_VALUE_BYTES, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT,
+    MIN_WINDOW_MIN_WIDTH, PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION, VIEW_SPEC_VERSION,
+    WASM_ABI_VERSION,
 };
 pub use stratomicon_ruleset::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
@@ -219,6 +222,17 @@ pub use crate::sync::{
     MIN_WEBDAV_CONNECT_TIMEOUT_MS, MIN_WEBDAV_REQUEST_TIMEOUT_MS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
     NOM_SYNC_HANDLER_ID, PLUGIN_SYNC_HANDLER_PREFIX, SYNC_CONFLICT_ID_PREFIX,
     SYNC_ENGINE_HANDLER_ID, SYNC_STORE_SCHEMA_VERSION,
+};
+pub use crate::thumbnails::{
+    build_folder_preview, build_nom_entity_preview, build_regular_file_preview,
+    default_os_thumbnail_backend, FilePreview, LinuxOsThumbnailBackend, OsThumbnailBackend,
+    OsThumbnailOutcome, OsThumbnailRequest, PreparedThumbnailJob, PreviewKind, PreviewMetadataItem,
+    ThumbnailArtifact, ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailDomain,
+    ThumbnailResolution, ThumbnailRuntime, DEFAULT_THUMBNAIL_CACHE_MAX_MB,
+    DEFAULT_THUMBNAIL_MAX_SOURCE_MB, MAX_PREVIEW_EXCERPT_LINES, MAX_PREVIEW_FOLDER_SCAN_ENTRIES,
+    MAX_PREVIEW_METADATA_ITEMS, MAX_PREVIEW_SAMPLE_ITEMS, MAX_PREVIEW_TEXT_BYTES,
+    MAX_THUMBNAIL_CACHE_MAX_MB, MAX_THUMBNAIL_MAX_SOURCE_MB, MIN_THUMBNAIL_CACHE_MAX_MB,
+    MIN_THUMBNAIL_MAX_SOURCE_MB, THUMBNAIL_JOB_TIMEOUT_SECS, THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
 };
 pub use crate::workspace_state::{
     WorkspaceStateBatchUpdate, WorkspaceStateEntry, WorkspaceStatePayload, WorkspaceStateSnapshot,

@@ -6,6 +6,11 @@
  */
 
 import {
+    normalizeFilePreview,
+    normalizeResolvedSystemThumbnailToken,
+    normalizeThumbnailResolution,
+} from "./norm_thumbnails.js";
+import {
     normalizeResolvedSystemFileOpen,
     normalizeSystemAppList,
     normalizeSystemDirListing,
@@ -25,6 +30,22 @@ import {
  */
 export function createTauriSystemFsMethods(invoke) {
     return {
+        async pluginGetSystemThumbnail(pluginId, path, size, preserveAnimation = false) {
+            const payload = await invoke("plugin_get_system_thumbnail", {
+                path,
+                pluginId,
+                preserveAnimation: Boolean(preserveAnimation),
+                size,
+            });
+            return normalizeThumbnailResolution(payload, "tauri");
+        },
+        async pluginInspectSystemFilePreview(pluginId, path) {
+            const payload = await invoke("plugin_inspect_system_file_preview", {
+                path,
+                pluginId,
+            });
+            return normalizeFilePreview(payload, "tauri");
+        },
         async pluginResolveSystemFileOpen(pluginId, path, mimeType = null) {
             const payload = await invoke("plugin_resolve_system_file_open", {
                 mimeType,
@@ -32,6 +53,15 @@ export function createTauriSystemFsMethods(invoke) {
                 pluginId,
             });
             return normalizeResolvedSystemFileOpen(payload, "tauri");
+        },
+        async pluginResolveSystemThumbnailToken(pluginId, path, size, preserveAnimation = false) {
+            const payload = await invoke("plugin_resolve_system_thumbnail_token", {
+                path,
+                pluginId,
+                preserveAnimation: Boolean(preserveAnimation),
+                size,
+            });
+            return normalizeResolvedSystemThumbnailToken(payload, "tauri");
         },
         async pluginSystemFsCancelJob(pluginId, jobId) {
             const payload = await invoke("plugin_system_fs_cancel_job", { jobId, pluginId });

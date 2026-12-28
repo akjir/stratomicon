@@ -632,6 +632,45 @@ impl FileStore {
     }
 
     /// Resolves and canonicalizes an existing regular non-symlink file strictly inside the vault.
+    /// Resolves an existing non-symlinked vault folder strictly inside the vault root while
+    /// enforcing `core.excluded_paths` before touching disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::PathExcluded`] when excluded, [`CoreError::FolderNotFound`] when
+    /// missing, or [`CoreError::InvalidRelativeFolderPath`] when symlinked or escaping containment.
+    pub(crate) fn resolve_contained_directory(
+        &self,
+        relative_folder: &RelativeFolderPath,
+    ) -> Result<PathBuf, CoreError> {
+        self.ensure_dir_not_excluded(relative_folder.as_str())?;
+        let mut current = self.root_directory.clone();
+        for segment in relative_folder.as_str().split('/') {
+            current.push(segment);
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(CoreError::FolderNotFound);
+                }
+                Err(error) => return Err(CoreError::Io(error)),
+            };
+            if is_symlink_or_reparse_point(&metadata) {
+                return Err(CoreError::InvalidRelativeFolderPath);
+            }
+            if !metadata.is_dir() {
+                return Err(CoreError::FolderNotFound);
+            }
+        }
+        let canonical = fs::canonicalize(&current)?;
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+        if let Some(canonical_relative) = self.canonical_relative_path(&canonical) {
+            self.ensure_dir_not_excluded(&canonical_relative)?;
+        }
+        Ok(canonical)
+    }
+
     ///
     /// # Errors
     ///

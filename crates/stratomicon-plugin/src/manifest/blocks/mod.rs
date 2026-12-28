@@ -15,7 +15,7 @@ pub(crate) use self::args::{
 };
 pub(crate) use self::handler_blocks::{
     parse_block_handler_block, parse_entity_handler_block, parse_file_handler_block,
-    parse_link_handler_block,
+    parse_link_handler_block, parse_thumbnail_provider_block,
 };
 pub(crate) use self::runtime_blocks::{
     parse_config_section_block, parse_ruleset_file_block, parse_sync_block, parse_vault_seed_block,

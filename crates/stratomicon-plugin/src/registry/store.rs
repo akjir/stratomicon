@@ -26,6 +26,7 @@ use crate::registry::types::{
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::link::{LinkHandlerCandidate, ResolvedLinkHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
+use crate::routing::thumbnail::ResolvedThumbnailProvider;
 use crate::security::PluginTrustPolicy;
 use crate::sync_contract::{
     PluginSyncReconcileRequest, ResolvedSyncRules, SyncDecision, SyncHookContext,
@@ -436,6 +437,26 @@ impl PluginRegistry {
         )
     }
 
+    /// Validates trust policy and builds a thumbnail-bounded [`PreparedWasmInvocation`] for off-lock
+    /// `thumbnail_provider` execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin or command is missing, disabled, or WASM is disallowed.
+    pub fn prepare_thumbnail_provider_command(
+        &self,
+        plugin_id: &str,
+        command: &str,
+    ) -> Result<PreparedWasmInvocation, PluginError> {
+        dispatch::prepare_thumbnail_provider_command(
+            &self.plugins,
+            &self.policy,
+            &self.engine,
+            plugin_id,
+            command,
+        )
+    }
+
     /// Scans `directory` and stages validated external plugins without mutating this registry,
     /// allowing callers to commit or roll back atomically alongside policy persistence.
     ///
@@ -745,6 +766,24 @@ impl PluginRegistry {
     #[must_use]
     pub fn resolve_link_handler(&self, target: LinkTargetKind) -> Option<ResolvedLinkHandler> {
         dispatch::resolve_link_handler(&self.plugins, &self.policy, target)
+    }
+
+    /// Resolves the highest-precedence active, WASM-approved `thumbnail_provider` matching
+    /// `file_name` or `mime_type`.
+    #[must_use]
+    pub fn resolve_thumbnail_provider(
+        &self,
+        file_name: &str,
+        mime_type: Option<&str>,
+        is_system_file: bool,
+    ) -> Option<ResolvedThumbnailProvider> {
+        dispatch::resolve_thumbnail_provider(
+            &self.plugins,
+            &self.policy,
+            file_name,
+            mime_type,
+            is_system_file,
+        )
     }
 
     /// Resolves a matching active link handler belonging strictly to `plugin_id`.

@@ -61,6 +61,12 @@ import {
     normalizeWebdavSyncConfig,
 } from "./norm_sync.js";
 import {
+    normalizeFilePreview,
+    normalizeThumbnailCacheStats,
+    normalizeThumbnailClearReport,
+    normalizeThumbnailResolution,
+} from "./norm_thumbnails.js";
+import {
     normalizeCopiedFolder,
     normalizeDeletedFolder,
     normalizeFileHandlerList,
@@ -102,6 +108,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeChangeGroupSummary,
     },
     clearLogs: { normalize: normalizeLogSnapshot },
+    clearThumbnailCache: { normalize: normalizeThumbnailClearReport },
     clearWorkspaceState: { normalize: normalizeWorkspaceStateMutation },
     closeVault: { normalize: normalizeRuntimeStatus },
     configureWebdavSync: {
@@ -204,12 +211,21 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeSyncRules,
     },
     getSyncStatus: { normalize: normalizeSyncStatus },
+    getThumbnailCacheStats: { normalize: normalizeThumbnailCacheStats },
     getVaultSnapshot: { normalize: normalizeVaultSnapshot },
+    getVaultThumbnail: {
+        buildArgs: (relativePath, size) => ({ relativePath, size }),
+        normalize: normalizeThumbnailResolution,
+    },
     getWebdavSyncConfig: { normalize: normalizeWebdavSyncConfig },
     getWorkspaceState: { normalize: normalizeWorkspaceStateSnapshot },
     insertBlockAfter: {
         buildArgs: (request) => ({ request }),
         normalize: normalizeEntityMutationResult,
+    },
+    inspectVaultFilePreview: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: normalizeFilePreview,
     },
     invokePluginCommand: {
         buildArgs: (pluginId, command, payload = {}) => ({ command, payload, pluginId }),
@@ -369,9 +385,17 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
         normalize: normalizeSyncRules,
     },
+    pluginGetVaultThumbnail: {
+        buildArgs: (pluginId, relativePath, size) => ({ pluginId, relativePath, size }),
+        normalize: normalizeThumbnailResolution,
+    },
     pluginGetWorkspaceState: {
         buildArgs: (pluginId) => ({ pluginId }),
         normalize: normalizeWorkspaceStateEntry,
+    },
+    pluginInspectVaultFilePreview: {
+        buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
+        normalize: normalizeFilePreview,
     },
     pluginListLogFiles: {
         buildArgs: (pluginId) => ({ pluginId }),
@@ -709,6 +733,16 @@ export function resolveSystemFileUrl(basePrefix, token) {
 }
 
 /**
+ * Validates a 44-character Base62 host-brokered system thumbnail capability token onto a trusted URL prefix.
+ * @param {string} basePrefix Trusted origin/route prefix without trailing slash.
+ * @param {unknown} token Candidate capability grant token.
+ * @returns {string | null}
+ */
+export function resolveSystemThumbnailUrl(basePrefix, token) {
+    return resolveSystemFileUrl(basePrefix, token);
+}
+
+/**
  * Encodes a vault-relative file path onto a trusted URL prefix, rejecting traversal.
  * @param {string} basePrefix Trusted origin/route prefix without trailing slash.
  * @param {unknown} relativePath Candidate relative vault file path.
@@ -720,4 +754,22 @@ export function resolveVaultFileUrl(basePrefix, relativePath) {
         return null;
     }
     return `${basePrefix}/${encodedPath}`;
+}
+
+/**
+ * Validates a discrete thumbnail bucket (`sm`, `md`, `lg`, `xl`) and encodes a vault-relative path.
+ * @param {string} basePrefix Trusted origin/route prefix without trailing slash.
+ * @param {unknown} bucket Candidate thumbnail size bucket.
+ * @param {unknown} relativePath Candidate relative vault file path.
+ * @returns {string | null}
+ */
+export function resolveVaultThumbnailUrl(basePrefix, bucket, relativePath) {
+    if (bucket !== "sm" && bucket !== "md" && bucket !== "lg" && bucket !== "xl") {
+        return null;
+    }
+    const encodedPath = encodeRelativePathSegments(relativePath);
+    if (!encodedPath) {
+        return null;
+    }
+    return `${basePrefix}/${bucket}/${encodedPath}`;
 }

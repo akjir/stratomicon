@@ -14,8 +14,8 @@ use stratomicon_library::{constant_time_eq_bytes, sha256_bytes, SHA256_DIGEST_BY
 use crate::error::PluginError;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
-    PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec,
-    VaultSeedSpec, ViewDeclSpec, WasmMode,
+    PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, ThumbnailProviderSpec,
+    UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmMode,
 };
 use crate::package::directory::{
     ConditionalAssetRequest, ConditionalPluginAssetRead, PluginPackageFormat, PluginPackageSource,
@@ -154,6 +154,9 @@ pub struct PluginDescriptor {
     pub status: PluginStatus,
     /// Optional declarative sync rules.
     pub sync: Option<SyncRuleSpec>,
+    /// Declared WASM thumbnail providers for non-`.nom` file extensions and MIME types.
+    #[serde(default)]
+    pub thumbnail_providers: Vec<ThumbnailProviderSpec>,
     /// User trust and explicit-consent requirement derived from origin and execution model.
     pub trust_requirement: PluginTrustRequirement,
     /// Optional vanilla Web Component UI metadata.

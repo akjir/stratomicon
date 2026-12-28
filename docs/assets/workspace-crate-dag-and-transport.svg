@@ -95,6 +95,7 @@
   <text x="40" y="328" class="label-muted">• time/ (UTC ISO-8601)</text>
   <text x="40" y="346" class="label-muted">• base64 / path / exclusions</text>
   <text x="40" y="364" class="label-muted">• identifier &amp; tag rules</text>
+  <text x="40" y="382" class="label-muted">• thumbnail (PNG / anim)</text>
 
   <rect x="40" y="458" width="154" height="44" rx="5" class="sub-card" />
   <text x="50" y="476" class="mono-green">Zero disk / network I/O</text>
@@ -112,9 +113,9 @@
   <text x="246" y="196" class="label-muted">• plugin.nom + dir / .nomp</text>
   <text x="246" y="213" class="label-muted">• CorePluginWhitelist SHA</text>
   <text x="246" y="230" class="label-muted">• Risk &amp; trust policies</text>
-  <text x="246" y="247" class="label-muted">• 4-stage file routing</text>
+  <text x="246" y="247" class="label-muted">• 4-stage file + thumb routing</text>
   <text x="246" y="264" class="label-muted">• DeclarativeView parser</text>
-  <text x="246" y="281" class="label-muted">• wasmi ABI v2 + LRU cache</text>
+  <text x="246" y="281" class="label-muted">• wasmi ABI v2 + PNG enc</text>
   <text x="246" y="314" class="mono-amber">No core / SQLite / axum / UI</text>
 
   <!-- ================= RANK 1B: stratomicon-ruleset ================= -->
@@ -150,7 +151,8 @@
   <text x="480" y="344" class="label-muted">• ConfigService (config.nom)</text>
   <text x="480" y="362" class="label-muted">• workspace_state.json store</text>
   <text x="480" y="380" class="label-muted">• EventBus + LogStore (7d)</text>
-  <text x="480" y="398" class="label-muted">• Single-vault vault_epoch</text>
+  <text x="480" y="398" class="label-muted">• Thumbnails (OS/WASM) + Tier B</text>
+  <text x="480" y="416" class="label-muted">• Single-vault vault_epoch</text>
 
   <rect x="480" y="458" width="200" height="44" rx="5" class="sub-card" />
   <text x="490" y="476" class="mono">100% Entity-Blind Engine</text>
@@ -168,7 +170,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 165 commands / 194 errs</text>
+  <text x="732" y="254" class="label-muted">• 178 commands / 204 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>
@@ -191,8 +193,8 @@
   <text x="938" y="166" class="mono">Windows, Linux, Android</text>
   <text x="938" y="186" class="label-muted">• Direct Tauri IPC (0 UI port)</text>
   <text x="938" y="203" class="label-muted">• stratomicon://core-event push</text>
-  <text x="938" y="220" class="label-muted">• stratomicon-plugin:// assets</text>
-  <text x="938" y="237" class="label-muted">• Desktop system_fs + emb. server</text>
+  <text x="938" y="220" class="label-muted">• stratomicon-plugin:// + /thumb</text>
+  <text x="938" y="237" class="label-muted">• system_fs + Android/OS thumbs</text>
 
   <!-- Consumer B: stratomicon-server HTTP/SSE -->
   <rect x="926" y="270" width="246" height="114" rx="8" class="card-http" />
@@ -207,7 +209,7 @@
   <text x="938" y="419" class="title-sm">stratomicon-server (MCP)</text>
   <text x="938" y="436" class="mono-purple">Stateless MCP 2026-07-28</text>
   <text x="938" y="456" class="label-muted">• POST /mcp or --stdio JSON-RPC</text>
-  <text x="938" y="473" class="label-muted">• 43 tools + stratomicon:// URIs</text>
+  <text x="938" y="473" class="label-muted">• 44 tools (+ get_file_preview)</text>
   <text x="938" y="490" class="label-muted">• Blocks excluded/config/WS writes</text>
 
   <!-- ================= BOTTOM PANEL: TRANSPORT & CONCURRENCY ================= -->

@@ -15,6 +15,9 @@ mod platform_os;
 mod protocol;
 mod server_manager;
 mod system_fs;
+#[cfg(target_os = "android")]
+mod thumbnails_android;
+mod thumbnails_system;
 mod window_state;
 
 use std::collections::BTreeMap;
@@ -88,7 +91,9 @@ pub fn try_run() -> Result<(), tauri::Error> {
 
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    let builder = builder
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(thumbnails_android::init_android_thumbnail_plugin());
     #[cfg(not(target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_opener::init());
     #[cfg(not(target_os = "android"))]
@@ -135,14 +140,16 @@ pub fn try_run() -> Result<(), tauri::Error> {
         );
     let app = commands::register_ipc_handlers(builder).build(context)?;
     app.run(|app_handle, event| {
-        #[cfg(not(target_os = "android"))]
         if matches!(event, tauri::RunEvent::Exit) {
+            app_handle
+                .state::<AppState>()
+                .core()
+                .shutdown_thumbnail_workers();
+            #[cfg(not(target_os = "android"))]
             app_handle
                 .state::<platform_os::DesktopClipboardState>()
                 .cleanup();
         }
-        #[cfg(target_os = "android")]
-        let _ = (app_handle, event);
     });
     Ok(())
 }

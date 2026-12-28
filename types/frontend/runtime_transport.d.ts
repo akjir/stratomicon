@@ -27,11 +27,15 @@ interface TauriGlobal {
 
 /** Host global/window shape accepted by transport and App Shell adapters. */
 interface StratomiconGlobalObject {
+    Blob?: typeof Blob;
+    IntersectionObserver?: typeof IntersectionObserver;
     ResizeObserver?: typeof ResizeObserver;
     STRATOMICON_API_URL?: string;
+    URL?: typeof URL;
     __TAURI__?: TauriGlobal;
     __TAURI_INTERNALS__?: Record<string, unknown>;
     addEventListener?: Window["addEventListener"];
+    atob?: typeof atob;
     clearInterval?: typeof clearInterval;
     clearTimeout?: typeof clearTimeout;
     customElements?: CustomElementRegistry;
@@ -272,6 +276,7 @@ interface StratomiconTransport {
         reason?: string | null
     ) => Promise<ChangeGroupSummary>;
     clearLogs: () => Promise<LogSnapshot>;
+    clearThumbnailCache?: () => Promise<ThumbnailClearReport>;
     clearWorkspaceState?: () => Promise<WorkspaceStateMutation>;
     closeVault: () => Promise<RuntimeStatus>;
     closeWindow: () => Promise<null>;
@@ -316,11 +321,17 @@ interface StratomiconTransport {
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
     getSyncStatus?: () => Promise<SyncStatus>;
+    getThumbnailCacheStats?: () => Promise<ThumbnailCacheStats>;
     getVaultSnapshot?: () => Promise<VaultSnapshot>;
+    getVaultThumbnail?: (
+        relativePath: string,
+        size?: ThumbnailSizeBucket
+    ) => Promise<ThumbnailResolution>;
     getWebdavSyncConfig?: () => Promise<WebDavSyncConfig>;
     getWindowState: () => Promise<WindowState>;
     getWorkspaceState?: () => Promise<WorkspaceStateSnapshot>;
     insertBlockAfter?: (request: InsertBlockAfterRequest) => Promise<EntityMutationResult>;
+    inspectVaultFilePreview?: (relativePath: string) => Promise<FilePreview>;
     invokePluginCommand: (
         pluginId: string,
         command: string,
@@ -415,12 +426,28 @@ interface StratomiconTransport {
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
+    pluginGetSystemThumbnail?: (
+        pluginId: string,
+        path: string,
+        size?: ThumbnailSizeBucket,
+        preserveAnimation?: boolean
+    ) => Promise<ThumbnailResolution>;
+    pluginGetVaultThumbnail?: (
+        pluginId: string,
+        relativePath: string,
+        size?: ThumbnailSizeBucket
+    ) => Promise<ThumbnailResolution>;
     pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
     pluginImportVaultFile?: (
         pluginId: string,
         sourcePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginInspectSystemFilePreview?: (pluginId: string, path: string) => Promise<FilePreview>;
+    pluginInspectVaultFilePreview?: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<FilePreview>;
     pluginListLogFiles?: (pluginId: string) => Promise<LogFileSummary[]>;
     pluginLogBatch?: (
         pluginId: string,
@@ -462,6 +489,12 @@ interface StratomiconTransport {
         path: string,
         mimeType?: string | null
     ) => Promise<ResolvedSystemFileOpen>;
+    pluginResolveSystemThumbnailToken?: (
+        pluginId: string,
+        path: string,
+        size?: ThumbnailSizeBucket,
+        preserveAnimation?: boolean
+    ) => Promise<ResolvedSystemThumbnailToken>;
     pluginRevealLogsDirectory?: (pluginId: string) => Promise<null>;
     pluginSaveRawTextFile: (
         pluginId: string,
@@ -580,7 +613,12 @@ interface StratomiconTransport {
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveSandboxFrameUrl?: () => string | null;
     resolveSystemFileUrl?: (token: string) => string | null;
+    resolveSystemThumbnailUrl?: (token: string) => string | null;
     resolveVaultFileUrl: (relativePath: string) => string | null;
+    resolveVaultThumbnailUrl?: (
+        bucket: ThumbnailSizeBucket,
+        relativePath: string
+    ) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;
     revealVaultInExplorer: (vaultId: string) => Promise<null>;
     revokeSystemFileGrant?: (token: string) => Promise<boolean>;
@@ -760,12 +798,28 @@ interface ScopedPluginTransport {
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
+    pluginGetSystemThumbnail?: (
+        pluginId: string,
+        path: string,
+        size?: ThumbnailSizeBucket,
+        preserveAnimation?: boolean
+    ) => Promise<ThumbnailResolution>;
+    pluginGetVaultThumbnail?: (
+        pluginId: string,
+        relativePath: string,
+        size?: ThumbnailSizeBucket
+    ) => Promise<ThumbnailResolution>;
     pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
     pluginImportVaultFile?: (
         pluginId: string,
         sourcePath: string,
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
+    pluginInspectSystemFilePreview?: (pluginId: string, path: string) => Promise<FilePreview>;
+    pluginInspectVaultFilePreview?: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<FilePreview>;
     pluginListLogFiles?: (pluginId: string) => Promise<LogFileSummary[]>;
     pluginLogBatch?: (
         pluginId: string,
@@ -807,6 +861,12 @@ interface ScopedPluginTransport {
         path: string,
         mimeType?: string | null
     ) => Promise<ResolvedSystemFileOpen>;
+    pluginResolveSystemThumbnailToken?: (
+        pluginId: string,
+        path: string,
+        size?: ThumbnailSizeBucket,
+        preserveAnimation?: boolean
+    ) => Promise<ResolvedSystemThumbnailToken>;
     pluginRevealLogsDirectory?: (pluginId: string) => Promise<null>;
     pluginSaveRawTextFile: (
         pluginId: string,
@@ -835,6 +895,10 @@ interface ScopedPluginTransport {
         request: ResolveSyncConflictRequest
     ) => Promise<ResolveSyncConflictResult>;
     resolveVaultFileUrl?: (relativePath: string) => string | null;
+    resolveVaultThumbnailUrl?: (
+        bucket: ThumbnailSizeBucket,
+        relativePath: string
+    ) => string | null;
     restoreDocumentVersion?: (
         request: RestoreDocumentVersionRequest
     ) => Promise<RestoreDocumentVersionResult>;

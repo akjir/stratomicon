@@ -2228,3 +2228,43 @@ fn protocol_system_file_route_serves_grants_with_no_store_svg_sandbox_csp_and_st
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn plugin_protocol_parses_vault_and_system_thumbnail_routes_with_webview_only_cors() {
+    assert_eq!(
+        parse_protocol_route("/thumb/vault/md/assets/my%20photo.png"),
+        Ok(PluginProtocolRoute::VaultThumbnail {
+            bucket: "md".to_owned(),
+            relative_path: "assets/my photo.png".to_owned(),
+        })
+    );
+    assert!(parse_protocol_route("/thumb/vault/md/../escape.png").is_err());
+    assert!(parse_protocol_route("/thumb/system/too-short").is_err());
+    let valid_token = "A".repeat(44);
+    assert_eq!(
+        parse_protocol_route(&format!("/thumb/system/{valid_token}")),
+        Ok(PluginProtocolRoute::SystemThumbnail {
+            token: valid_token.clone(),
+        })
+    );
+
+    let vault_route = parse_protocol_route("/thumb/vault/md/assets/a.png");
+    let system_route = parse_protocol_route(&format!("/thumb/system/{valid_token}"));
+    for route in [&vault_route, &system_route] {
+        assert_eq!(
+            resolve_allowed_origin_for_route(route, Some("tauri://localhost")),
+            Some("tauri://localhost")
+        );
+        for blocked in [
+            Some("stratomicon-plugin://localhost"),
+            Some("https://evil.example"),
+            Some("null"),
+        ] {
+            assert_eq!(
+                resolve_allowed_origin_for_route(route, blocked),
+                None,
+                "thumbnail route must reject non-webview CORS origin {blocked:?}"
+            );
+        }
+    }
+}

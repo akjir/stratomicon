@@ -662,6 +662,19 @@ function applyConfigSnapshot(context, config, applyOptions) {
                     : undefined,
         });
     }
+    const thumbnailsConfiguration = config?.modules?.thumbnails;
+    if (thumbnailsConfiguration && typeof thumbnailsConfiguration === "object") {
+        settingsController.setThumbnailLimits?.({
+            maxCacheMb:
+                typeof thumbnailsConfiguration.max_cache_mb === "number"
+                    ? thumbnailsConfiguration.max_cache_mb
+                    : undefined,
+            maxSourceFileMb:
+                typeof thumbnailsConfiguration.max_source_file_mb === "number"
+                    ? thumbnailsConfiguration.max_source_file_mb
+                    : undefined,
+        });
+    }
 }
 
 /**

@@ -1084,44 +1084,13 @@ test("app-images:viewer renders host-granted out-of-vault system images via <img
     assert.deepEqual(revokedTokens, [svgToken, secondToken], "closing viewer must revoke active system grant");
 });
 
-test("image_source_loader downscales oversized block previews when maxEdgePx is set, keeps viewer full-res, and trims hidden viewer tiles", async (t) => {
+test("image_source_loader keeps viewer full-res without canvas downscaling, trims hidden viewer tiles, and image block uses central thumbnails with preserveAnimation", async (t) => {
     const doc = createMockDocument();
-    const createdImages = [];
-    const drawCalls = [];
-    let blobSeq = 0;
-    const revokedUrls = [];
-
-    const origCreateElement = doc.createElement.bind(doc);
-    doc.createElement = (tagName) => {
-        const element = origCreateElement(tagName);
-        if (String(tagName).toLowerCase() === "img") {
-            createdImages.push(element);
-        } else if (String(tagName).toLowerCase() === "canvas") {
-            element.width = 0;
-            element.height = 0;
-            element.getContext = () => ({
-                drawImage(source, dx, dy, dw, dh) {
-                    drawCalls.push({ dh, dw, src: source.src });
-                },
-            });
-            element.toBlob = (callback, mimeType) => {
-                callback(new Blob([new Uint8Array([9, 8, 7])], { type: mimeType }));
-            };
-        }
-        return element;
-    };
-
     const globalObject = {
         Blob,
-        URL: {
-            createObjectURL() {
-                blobSeq += 1;
-                return `blob:image-preview-${blobSeq}`;
-            },
-            revokeObjectURL(url) {
-                revokedUrls.push(url);
-            },
-        },
+        HTMLElement: MockElement,
+        URL,
+        customElements: doc.customElements,
         document: doc,
     };
     const transport = {
@@ -1134,47 +1103,67 @@ test("image_source_loader downscales oversized block previews when maxEdgePx is 
         disposePluginRuntime();
     });
 
-    // Block preview (maxEdgePx = 1280) downscales 2736x3648 JPEG to 960x1280.
-    const blockImg = doc.createElement("img");
-    let reportedMetrics = null;
-    const blockLoader = createManagedImageLoader({
-        globalObject,
-        imageElement: blockImg,
-        maxEdgePx: 1280,
-        onLoaded: (metrics) => {
-            reportedMetrics = metrics;
-        },
-        scope: "lazy",
-        transport,
-    });
-    blockLoader.load("photos/big.jpg");
-    const probeImg = createdImages.at(-1);
-    probeImg.naturalWidth = 2736;
-    probeImg.naturalHeight = 3648;
-    probeImg.dispatchEvent({ type: "load" });
-    assert.equal(drawCalls.length, 1);
-    assert.equal(drawCalls[0].dw, 960);
-    assert.equal(drawCalls[0].dh, 1280);
-    assert.equal(blockImg.src, "blob:image-preview-1");
-    blockImg.dispatchEvent({ type: "load" });
-    assert.deepEqual(reportedMetrics, { naturalHeight: 3648, naturalWidth: 2736 });
-
-    // Viewer loader (no maxEdgePx) loads full-resolution URL directly.
+    // Viewer loader always loads full-resolution URL directly (zero canvas downscaling).
     const viewerImg = doc.createElement("img");
+    let reportedMetrics = null;
     const viewerLoader = createManagedImageLoader({
         globalObject,
         imageElement: viewerImg,
+        onLoaded: (metrics) => {
+            reportedMetrics = metrics;
+        },
         scope: "workspace",
         transport,
     });
     viewerLoader.load("photos/big.jpg");
     assert.equal(viewerImg.src, "stratomicon-plugin://localhost/vault/photos/big.jpg");
-    assert.equal(drawCalls.length, 1);
-
-    trimPluginMemory();
-    assert.deepEqual(revokedUrls, ["blob:image-preview-1"]);
-    blockLoader.dispose();
+    viewerImg.naturalWidth = 2736;
+    viewerImg.naturalHeight = 3648;
+    viewerImg.dispatchEvent({ type: "load" });
+    assert.deepEqual(reportedMetrics, { naturalHeight: 3648, naturalWidth: 2736 });
     viewerLoader.dispose();
+
+    // Resting app-images::image block delegates to context.thumbnails with size="xl" and preserveAnimation=true.
+    registerNomComponents(globalObject);
+    const bindCalls = [];
+    const blockHost = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(blockHost);
+    blockHost.setPluginContext({
+        nom: {
+            block: {
+                children: [
+                    {
+                        arguments: [{ kind: "quoted", value: "assets/loop.gif" }],
+                        kind: "field",
+                        name: "src",
+                    },
+                ],
+                directive: APP_IMAGES_BLOCK_DIRECTIVE,
+                id: "imgBlkAnim",
+            },
+            globalObject,
+            isEditing: false,
+            onRegisterCardChrome() {},
+            readOnly: true,
+            vaultEpoch: 1,
+        },
+        signal: new AbortController().signal,
+        thumbnails: {
+            bindImage(img, options) {
+                bindCalls.push(options);
+                img.src = "stratomicon-plugin://localhost/vault/assets/loop.gif";
+                return { dispose() {}, reload() {}, restoreIfTrimmed() {}, trimMemory() {} };
+            },
+            async request() {
+                throw new Error("unused");
+            },
+        },
+        transport,
+    });
+    assert.equal(bindCalls.length, 1);
+    assert.equal(bindCalls[0].size, "xl");
+    assert.equal(bindCalls[0].preserveAnimation, true);
+    assert.deepEqual(bindCalls[0].target, { kind: "vault", relativePath: "assets/loop.gif" });
 
     // Hidden Image viewer tile trims after grace delay and restores on visibility return.
     const harness = createFakeImagesShellHarness([makeImageEntry("photos/big.jpg", 2_000_000, 1000)]);

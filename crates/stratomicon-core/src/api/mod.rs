@@ -18,6 +18,7 @@ mod plugin_wasm;
 mod plugins;
 mod ruleset;
 mod sync;
+mod thumbnails;
 mod vault;
 pub(crate) mod webdav_sync;
 mod workspace_state;
@@ -41,6 +42,7 @@ use crate::services::{
     VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
 use crate::sync::credentials::{DefaultSyncCredentialProvider, SyncCredentialProvider};
+use crate::thumbnails::ThumbnailRuntime;
 
 /// Single public entry point for all external consumers of `stratomicon-core`.
 ///
@@ -61,6 +63,7 @@ pub struct CoreApi {
     sync_in_progress: bool,
     sync_last_error: Option<String>,
     sync_run_seq: u64,
+    thumbnails: Arc<ThumbnailRuntime>,
     vault_session: VaultSession,
     workspace: WorkspaceService,
 }
@@ -91,6 +94,7 @@ impl CoreApi {
             sync_in_progress: false,
             sync_last_error: None,
             sync_run_seq: 0,
+            thumbnails: Arc::new(ThumbnailRuntime::new()),
             workspace: WorkspaceService::new(),
         }
     }
@@ -118,6 +122,7 @@ impl CoreApi {
             sync_in_progress: false,
             sync_last_error: None,
             sync_run_seq: 0,
+            thumbnails: Arc::new(ThumbnailRuntime::new()),
             workspace: WorkspaceService::new(),
         }
     }

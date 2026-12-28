@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `169` |
-| Tauri IPC commands (`tauri.enabled`) | `169` |
-| HTTP RPC commands (`http.enabled`) | `126` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `43` |
-| Auxiliary HTTP/streaming endpoints | `5` |
+| Total public RPC commands | `178` |
+| Tauri IPC commands (`tauri.enabled`) | `178` |
+| HTTP RPC commands (`http.enabled`) | `132` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `44` |
+| Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `195` |
+| Registered wire error codes | `204` |
 
 ## 2. Auxiliary Endpoints
 
@@ -29,6 +29,7 @@
 | `mcp_jsonrpc` | `POST /mcp` | none | none | Stateless MCP 2026-07-28 Streamable HTTP JSON-RPC 2.0 endpoint. |
 | `plugin_asset_raw` | `GET /api/plugins/{plugin_id}/assets/{*asset_path}` | `stratomicon-plugin://plugins/{plugin_id}/{*asset_path}` | `resolvePluginAssetUrl` | Conditional ETag (304) and bounded byte-Range (206/416) plugin asset delivery. |
 | `vault_file_raw` | `GET /api/files/raw/{*relative_path}` | `stratomicon-plugin://vault/{*relative_path}` | `resolveVaultFileUrl` | Conditional ETag (304) and bounded byte-Range (206/416) raw vault file delivery. |
+| `vault_thumbnail_raw` | `GET /api/thumbnails/vault/{bucket}/{*relative_path}` | `stratomicon-plugin://thumb/vault/{bucket}/{*relative_path}` | `resolveVaultThumbnailUrl` | Conditional ETag (304) and sanitized PNG vault thumbnail delivery with metadata headers and strict failure status codes. |
 
 ## 3. Public Command Matrix
 
@@ -38,6 +39,7 @@
 | `begin_change_group` | `change_groups` | `write` | `none` | `begin_change_group` | `POST /api/change-groups/begin` | `begin_change_group` | `beginChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `cancel_change_group` | `change_groups` | `write` | `none` | `cancel_change_group` | `POST /api/change-groups/cancel` | `cancel_change_group` | `cancelChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `clear_logs` | `logging` | `write` | `none` | `clear_logs` | `POST /api/logs/clear` | off | `clearLogs` | `LogSnapshotDto` | `diagnostics_only` |
+| `clear_thumbnail_cache` | `files` | `write` | `none` | `clear_thumbnail_cache` | `POST /api/thumbnails/clear` | off | `clearThumbnailCache` | `ThumbnailClearReportDto` | `runtime_maintenance` |
 | `clear_workspace_state` | `workspace` | `write` | `none` | `clear_workspace_state` | `POST /api/workspace-state/clear` | off | `clearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `close_vault` | `vault` | `write` | `none` | `close_vault` | `POST /api/vault/close` | off | `closeVault` | `RuntimeStatusDto` | `vault_lifecycle` |
 | `configure_webdav_sync` | `sync` | `write` | `none` | `configure_webdav_sync` | `POST /api/sync/webdav/config/set` | off | `configureWebdavSync` | `WebDavSyncConfigDto` | `privileged_config_mutation` |
@@ -68,10 +70,13 @@
 | `get_sync_conflict` | `sync` | `read` | `none` | `get_sync_conflict` | `POST /api/sync/conflicts/get` | `get_sync_conflict` | `getSyncConflict` | `SyncConflictDetailDto` | `core_read` |
 | `get_sync_rules_for` | `files` | `read` | `none` | `get_sync_rules_for` | `POST /api/plugins/sync-rules` | `get_sync_rules_for` | `getSyncRulesFor` | `ResolvedSyncRules` | `core_read` |
 | `get_sync_status` | `sync` | `read` | `none` | `get_sync_status` | `GET /api/sync/status` | `get_sync_status` | `getSyncStatus` | `SyncStatusDto` | `core_read` |
+| `get_thumbnail_cache_stats` | `files` | `read` | `none` | `get_thumbnail_cache_stats` | `GET /api/thumbnails/stats` | off | `getThumbnailCacheStats` | `ThumbnailCacheStatsDto` | `core_read` |
 | `get_vault_snapshot` | `vault` | `read` | `none` | `get_vault_snapshot` | `GET /api/vault/snapshot` | off | `getVaultSnapshot` | `VaultSnapshotDto` | `core_read` |
+| `get_vault_thumbnail` | `files` | `read` | `none` | `get_vault_thumbnail` | `POST /api/thumbnails/vault` | off | `getVaultThumbnail` | `ThumbnailResolutionDto` | `core_read` |
 | `get_webdav_sync_config` | `sync` | `read` | `none` | `get_webdav_sync_config` | `GET /api/sync/webdav/config` | off | `getWebdavSyncConfig` | `WebDavSyncConfigDto` | `core_read` |
 | `get_workspace_state` | `workspace` | `read` | `none` | `get_workspace_state` | `GET /api/workspace-state` | off | `getWorkspaceState` | `WorkspaceStateSnapshotDto` | `workspace_session_only` |
 | `insert_block_after` | `entities` | `write` | `required` | `insert_block_after` | `POST /api/entities/blocks/insert-after` | `insert_block_after` | `insertBlockAfter` | `EntityMutationResultDto` | `core_write` |
+| `inspect_vault_file_preview` | `files` | `read` | `none` | `inspect_vault_file_preview` | `POST /api/previews/vault` | `get_file_preview` | `inspectVaultFilePreview` | `FilePreviewDto` | `core_read` |
 | `invoke_plugin_command` | `plugins` | `write` | `none` | `invoke_plugin_command` | `POST /api/plugins/invoke` | `invoke_plugin_command` | `invokePluginCommand` | `JsonValue` | `sandboxed_plugin_exec` |
 | `list_document_history` | `history` | `read` | `none` | `list_document_history` | `POST /api/history/list` | `list_document_history` | `listDocumentHistory` | `DocumentHistoryListDto` | `core_read` |
 | `list_entities` | `entities` | `read` | `none` | `list_entities` | `POST /api/entities/list` | `list_entities` | `listEntities` | `Vec<EntitySummaryDto>` | `core_read` |
@@ -111,8 +116,12 @@
 | `plugin_get_logs` | `logging` | `read` | `none` | `plugin_get_logs` | `POST /api/plugins/logs/get` | off | `pluginGetLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_logs_since` | `logging` | `read` | `none` | `plugin_get_logs_since` | `POST /api/plugins/logs/since` | off | `pluginGetLogsSince` | `LogDeltaSnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_sync_rules_for` | `files` | `read` | `none` | `plugin_get_sync_rules_for` | `POST /api/plugins/sync-rules` | off | `pluginGetSyncRulesFor` | `ResolvedSyncRules` | `plugin_capability_gated` |
+| `plugin_get_system_thumbnail` | `system_fs` | `read` | `none` | `plugin_get_system_thumbnail` | off | off | `pluginGetSystemThumbnail` | `ThumbnailResolutionDto` | `desktop_host_only` |
+| `plugin_get_vault_thumbnail` | `files` | `read` | `none` | `plugin_get_vault_thumbnail` | `POST /api/plugins/thumbnails/vault` | off | `pluginGetVaultThumbnail` | `ThumbnailResolutionDto` | `plugin_capability_gated` |
 | `plugin_get_workspace_state` | `workspace` | `read` | `none` | `plugin_get_workspace_state` | `POST /api/plugins/workspace-state/get` | off | `pluginGetWorkspaceState` | `Option<WorkspaceStateEntryDto>` | `workspace_session_only` |
 | `plugin_import_vault_file` | `files` | `write` | `none` | `plugin_import_vault_file` | off | off | `pluginImportVaultFile` | `VaultFileEntryDto` | `core_plugin_native_import` |
+| `plugin_inspect_system_file_preview` | `system_fs` | `read` | `none` | `plugin_inspect_system_file_preview` | off | off | `pluginInspectSystemFilePreview` | `FilePreviewDto` | `desktop_host_only` |
+| `plugin_inspect_vault_file_preview` | `files` | `read` | `none` | `plugin_inspect_vault_file_preview` | `POST /api/plugins/previews/vault` | off | `pluginInspectVaultFilePreview` | `FilePreviewDto` | `plugin_capability_gated` |
 | `plugin_list_log_files` | `logging` | `read` | `none` | `plugin_list_log_files` | `POST /api/plugins/logs/files` | off | `pluginListLogFiles` | `Vec<LogFileSummaryDto>` | `plugin_capability_gated` |
 | `plugin_log_batch` | `logging` | `write` | `none` | `plugin_log_batch` | `POST /api/plugins/logs/batch` | off | `pluginLogBatch` | `LogBatchRecordResponseDto` | `plugin_capability_gated` |
 | `plugin_log_event` | `logging` | `write` | `none` | `plugin_log_event` | `POST /api/plugins/logs/emit` | off | `pluginLogEvent` | `LogRecordResponseDto` | `plugin_capability_gated` |
@@ -124,6 +133,7 @@
 | `plugin_rename_folder` | `folders` | `write` | `none` | `plugin_rename_folder` | `POST /api/plugins/folders/rename` | off | `pluginRenameFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
 | `plugin_reset_lock_telemetry` | `diagnostics` | `write` | `none` | `plugin_reset_lock_telemetry` | `POST /api/plugins/diagnostics/lock-telemetry/reset` | off | `pluginResetLockTelemetry` | `LockTelemetrySnapshotDto` | `plugin_capability_gated` |
 | `plugin_resolve_system_file_open` | `system_fs` | `read` | `none` | `plugin_resolve_system_file_open` | off | off | `pluginResolveSystemFileOpen` | `ResolvedSystemFileOpenDto` | `desktop_host_only` |
+| `plugin_resolve_system_thumbnail_token` | `system_fs` | `read` | `none` | `plugin_resolve_system_thumbnail_token` | off | off | `pluginResolveSystemThumbnailToken` | `ResolvedSystemThumbnailTokenDto` | `desktop_host_only` |
 | `plugin_reveal_logs_directory` | `logging` | `read` | `none` | `plugin_reveal_logs_directory` | `POST /api/plugins/logs/reveal-dir` | off | `pluginRevealLogsDirectory` | `null` | `plugin_capability_gated` |
 | `plugin_save_raw_text_file` | `files` | `write` | `required` | `plugin_save_raw_text_file` | `POST /api/plugins/files/save-raw-text` | off | `pluginSaveRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
 | `plugin_save_workspace_state` | `workspace` | `write` | `none` | `plugin_save_workspace_state` | `POST /api/plugins/workspace-state/save` | off | `pluginSaveWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |

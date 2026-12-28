@@ -41,6 +41,7 @@ pub(crate) fn call_tool(
         "get_change_group" => executors::execute_get_change_group(&mcp_state, arguments),
         "get_config" => executors::execute_get_config(&mcp_state, &arguments),
         "get_entity" => executors::execute_get_entity(&mcp_state, arguments),
+        "get_file_preview" => executors::execute_get_file_preview(&mcp_state, arguments),
         "get_history_snapshot" => executors::execute_get_history_snapshot(&mcp_state, arguments),
         "get_index_health" => executors::execute_get_index_health(&mcp_state, &arguments),
         "get_link_graph" => executors::execute_get_link_graph(&mcp_state, arguments),

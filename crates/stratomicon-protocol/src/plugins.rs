@@ -7,7 +7,8 @@ use serde::Serialize;
 use stratomicon_core::{
     BlockHandlerSpec, ConfigSectionSpec, DeclarativeViewDiagnostic, DeclarativeViewSpec,
     EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec, PluginDescriptor, PluginPermission,
-    RulesetDeclSpec, SyncRuleSpec, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec,
+    RulesetDeclSpec, SyncRuleSpec, ThumbnailProviderSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
+    ViewDeclSpec,
 };
 
 /// Serializable plugin metadata DTO returned by `list_plugins` and policy mutations.
@@ -76,6 +77,8 @@ pub struct PluginDescriptorDto {
     pub status: &'static str,
     /// Optional declarative sync rules.
     pub sync: Option<SyncRuleSpec>,
+    /// Declared WASM thumbnail providers (`STRAT-PLUGIN`).
+    pub thumbnail_providers: Vec<ThumbnailProviderSpec>,
     /// User trust requirement (`built_in_trusted`, `explicit_user_trust`, `explicit_wasm_opt_in`, `minimal_data_only`).
     pub trust_requirement: &'static str,
     /// Optional vanilla Web Component UI metadata.
@@ -148,6 +151,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             rulesets: descriptor.rulesets,
             status: descriptor.status.as_str(),
             sync: descriptor.sync,
+            thumbnail_providers: descriptor.thumbnail_providers,
             trust_requirement: descriptor.trust_requirement.as_str(),
             ui: descriptor.ui,
             ui_slots: descriptor.ui_slots,

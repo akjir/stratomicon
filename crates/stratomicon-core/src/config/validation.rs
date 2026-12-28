@@ -21,6 +21,10 @@ use crate::sync::webdav_config::{
     normalize_webdav_base_path, validate_webdav_url, validate_webdav_username,
     MAX_WEBDAV_SYNC_INTERVAL_SECONDS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
 };
+use crate::thumbnails::{
+    MAX_THUMBNAIL_CACHE_MAX_MB, MAX_THUMBNAIL_MAX_SOURCE_MB, MIN_THUMBNAIL_CACHE_MAX_MB,
+    MIN_THUMBNAIL_MAX_SOURCE_MB,
+};
 
 use super::types::{
     ConfigScope, ConfigTier, ConfigValue, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_SCOPES,
@@ -128,7 +132,7 @@ pub(super) fn ensure_tier_allows_option(
 /// Evaluates the `STRAT-CONFIG-007` tier policy matrix for one `<scope_directive>`.
 pub(super) fn is_tier_allowed_for_directive(tier: ConfigTier, directive: &str) -> bool {
     match directive {
-        "file-handling" | "link-handling" | "logging" | "server" | "vaults" => {
+        "file-handling" | "link-handling" | "logging" | "server" | "thumbnails" | "vaults" => {
             tier == ConfigTier::Device
         }
         "app" | "history" | "plugins" => {
@@ -616,6 +620,22 @@ pub(super) fn validate_core_option_value(
         },
         ("sync", sync_key) if is_forbidden_sync_secret_key(sync_key) => {
             Err(CoreError::ConfigInvalidKey)
+        }
+        ("thumbnails", "max_cache_mb") => {
+            let min_mb = i64::try_from(MIN_THUMBNAIL_CACHE_MAX_MB).unwrap_or(8);
+            let max_mb = i64::try_from(MAX_THUMBNAIL_CACHE_MAX_MB).unwrap_or(2048);
+            match value {
+                ConfigValue::Integer(megabytes) if (min_mb..=max_mb).contains(megabytes) => Ok(()),
+                _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+            }
+        }
+        ("thumbnails", "max_source_file_mb") => {
+            let min_mb = i64::try_from(MIN_THUMBNAIL_MAX_SOURCE_MB).unwrap_or(1);
+            let max_mb = i64::try_from(MAX_THUMBNAIL_MAX_SOURCE_MB).unwrap_or(512);
+            match value {
+                ConfigValue::Integer(megabytes) if (min_mb..=max_mb).contains(megabytes) => Ok(()),
+                _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+            }
         }
         _ => Ok(()),
     }

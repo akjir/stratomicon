@@ -954,6 +954,259 @@ export function createSandboxPluginContext(runtimeDeps) {
         version: "1.0.0",
     });
 
+    /** @type {Set<string>} */
+    const activeSandboxBlobUrls = new Set();
+    const revokeSandboxBlobUrl = (blobUrl) => {
+        if (!activeSandboxBlobUrls.has(blobUrl)) {
+            return;
+        }
+        activeSandboxBlobUrls.delete(blobUrl);
+        try {
+            windowObject?.URL?.revokeObjectURL?.(blobUrl);
+        } catch {
+            // Ignore already-revoked object URLs during sandbox teardown.
+        }
+    };
+    mountedCleanups.push(() => {
+        for (const blobUrl of [...activeSandboxBlobUrls]) {
+            revokeSandboxBlobUrl(blobUrl);
+        }
+    });
+
+    const decodeSandboxBase64 = (rawBase64) => {
+        const atobFunction = windowObject?.atob ?? globalThis.atob;
+        if (typeof atobFunction !== "function") {
+            return new Uint8Array(0);
+        }
+        const binary = atobFunction(rawBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) {
+            bytes[index] = binary.charCodeAt(index);
+        }
+        return bytes;
+    };
+
+    const requestSandboxThumbnail = async (requestOptions) => {
+        const signal = requestOptions?.signal ?? null;
+        if (signal?.aborted) {
+            const abortError = new Error("Thumbnail request was aborted.");
+            /** @type {any} */ (abortError).code = "aborted";
+            throw abortError;
+        }
+        const response = await sendRpcRequest("thumbnails.request", {
+            preserveAnimation: Boolean(requestOptions?.preserveAnimation),
+            size: requestOptions?.size ?? "md",
+            target: requestOptions?.target ?? null,
+        });
+        if (signal?.aborted) {
+            const abortError = new Error("Thumbnail request was aborted.");
+            /** @type {any} */ (abortError).code = "aborted";
+            throw abortError;
+        }
+        if (!response || response.status === "unsupported") {
+            return Object.freeze({
+                animated: Boolean(response?.animated),
+                mimeType: String(response?.mimeType ?? "application/octet-stream"),
+                status: "unsupported",
+            });
+        }
+        const contentType = String(response.contentType ?? "image/png");
+        const BlobCtor = windowObject?.Blob ?? globalThis.Blob;
+        const createObjectURL = windowObject?.URL?.createObjectURL;
+        let url = `data:${contentType};base64,${String(response.bytesBase64 ?? "")}`;
+        let release = () => {};
+        if (typeof BlobCtor === "function" && typeof createObjectURL === "function") {
+            const blob = new BlobCtor([decodeSandboxBase64(String(response.bytesBase64 ?? ""))], {
+                type: contentType,
+            });
+            url = createObjectURL.call(windowObject.URL, blob);
+            activeSandboxBlobUrls.add(url);
+            const trackedUrl = url;
+            release = () => revokeSandboxBlobUrl(trackedUrl);
+        }
+        return Object.freeze({
+            animated: Boolean(response.animated),
+            cacheHit: Boolean(response.cacheHit),
+            contentType,
+            etag: String(response.etag ?? ""),
+            height: Number(response.height ?? 0),
+            providerId: String(response.providerId ?? ""),
+            release,
+            sourceHeight: response.sourceHeight ?? null,
+            sourceWidth: response.sourceWidth ?? null,
+            status: "ready",
+            url,
+            width: Number(response.width ?? 0),
+        });
+    };
+
+    const bindSandboxThumbnailImage = (imageElement, initialOptions) => {
+        let currentOptions = initialOptions;
+        let disposed = false;
+        let generation = 0;
+        /** @type {(() => void) | null} */
+        let activeRelease = null;
+        /** @type {IntersectionObserver | null} */
+        let observer = null;
+        let trimmed = false;
+
+        const clearRelease = () => {
+            if (activeRelease !== null) {
+                const releaseCallback = activeRelease;
+                activeRelease = null;
+                releaseCallback();
+            }
+        };
+
+        const disconnectObserver = () => {
+            if (observer !== null) {
+                try {
+                    observer.disconnect();
+                } catch {
+                    // Ignore observer teardown errors.
+                }
+                observer = null;
+            }
+        };
+
+        const runLoad = async (loadGeneration) => {
+            if (disposed || trimmed || runtime.disposed || loadGeneration !== generation) {
+                return;
+            }
+            imageElement.setAttribute("data-thumbnail-state", "loading");
+            imageElement.removeAttribute("data-thumbnail-error-code");
+            try {
+                const result = await requestSandboxThumbnail({
+                    preserveAnimation: Boolean(currentOptions?.preserveAnimation),
+                    signal: currentOptions?.signal ?? null,
+                    size: currentOptions?.size ?? "md",
+                    target: currentOptions?.target,
+                });
+                if (disposed || trimmed || runtime.disposed || loadGeneration !== generation) {
+                    if (result.status === "ready") {
+                        result.release();
+                    }
+                    return;
+                }
+                if (result.status === "unsupported") {
+                    clearRelease();
+                    imageElement.removeAttribute("src");
+                    imageElement.setAttribute("data-thumbnail-state", "unsupported");
+                    imageElement.setAttribute(
+                        "data-thumbnail-animated",
+                        result.animated ? "true" : "false"
+                    );
+                    currentOptions?.onUnsupported?.(result);
+                    return;
+                }
+                clearRelease();
+                activeRelease = result.release;
+                imageElement.setAttribute("data-thumbnail-state", "ready");
+                imageElement.setAttribute(
+                    "data-thumbnail-animated",
+                    result.animated ? "true" : "false"
+                );
+                imageElement.setAttribute("data-thumbnail-provider", result.providerId);
+                imageElement.src = result.url;
+                currentOptions?.onLoaded?.(result);
+            } catch (error) {
+                if (disposed || trimmed || runtime.disposed || loadGeneration !== generation) {
+                    return;
+                }
+                clearRelease();
+                imageElement.removeAttribute("src");
+                const code = typeof error?.code === "string" ? error.code : "thumbnail_load_failed";
+                imageElement.setAttribute("data-thumbnail-state", "error");
+                imageElement.setAttribute("data-thumbnail-error-code", code);
+                currentOptions?.onError?.(error);
+            }
+        };
+
+        const schedule = () => {
+            if (disposed || trimmed || runtime.disposed || !currentOptions?.target) {
+                return;
+            }
+            const loadGeneration = ++generation;
+            disconnectObserver();
+            const ObserverCtor = windowObject?.IntersectionObserver;
+            if (
+                currentOptions?.lazy !== false &&
+                typeof ObserverCtor === "function" &&
+                imageElement.isConnected !== false
+            ) {
+                const nextObserver = new ObserverCtor(
+                    (entries) => {
+                        if (disposed || trimmed || loadGeneration !== generation) {
+                            return;
+                        }
+                        if (entries.some((entry) => entry.isIntersecting)) {
+                            disconnectObserver();
+                            void runLoad(loadGeneration);
+                        }
+                    },
+                    { rootMargin: "200px" }
+                );
+                observer = nextObserver;
+                nextObserver.observe(imageElement);
+                return;
+            }
+            void runLoad(loadGeneration);
+        };
+
+        const disposeBinding = () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            generation += 1;
+            disconnectObserver();
+            clearRelease();
+            imageElement.removeAttribute("src");
+        };
+        mountedCleanups.push(disposeBinding);
+        schedule();
+
+        return {
+            dispose: disposeBinding,
+            reload(nextOptions) {
+                if (disposed) {
+                    return;
+                }
+                if (nextOptions && typeof nextOptions === "object") {
+                    currentOptions = { ...currentOptions, ...nextOptions };
+                }
+                trimmed = false;
+                schedule();
+            },
+            restoreIfTrimmed() {
+                if (!disposed && trimmed) {
+                    trimmed = false;
+                    schedule();
+                }
+            },
+            trimMemory() {
+                if (disposed || trimmed) {
+                    return;
+                }
+                trimmed = true;
+                generation += 1;
+                disconnectObserver();
+                clearRelease();
+                imageElement.removeAttribute("src");
+            },
+        };
+    };
+
+    const previews = Object.freeze({
+        inspect: (request) =>
+            sendRpcRequest("previews.inspect", { target: request?.target ?? request ?? null }),
+    });
+
+    const thumbnails = Object.freeze({
+        bindImage: bindSandboxThumbnailImage,
+        request: requestSandboxThumbnail,
+    });
+
     const sandboxContext = Object.freeze({
         bridge,
         config,
@@ -963,10 +1216,12 @@ export function createSandboxPluginContext(runtimeDeps) {
         log,
         plugin: pluginMeta,
         pluginId,
+        previews,
         shell,
         signal: lifecycleSignal,
         state,
         systemFs,
+        thumbnails,
         transport,
         ui,
     });
@@ -1013,8 +1268,10 @@ export function createSandboxPluginContext(runtimeDeps) {
             handler: Object.freeze({ ...(initPayload.handler ?? {}) }),
             log: sandboxContext.log,
             pluginId: sandboxContext.pluginId,
+            previews: sandboxContext.previews,
             resolveAssetUrl: () => null,
             signal: sandboxContext.signal,
+            thumbnails: sandboxContext.thumbnails,
             transport: sandboxContext.transport,
             ui: sandboxContext.ui,
         });
@@ -1028,8 +1285,10 @@ export function createSandboxPluginContext(runtimeDeps) {
             log: sandboxContext.log,
             openExternally: () => sendRpcRequest("file.openExternally", {}),
             pluginId: sandboxContext.pluginId,
+            previews: sandboxContext.previews,
             signal: sandboxContext.signal,
             syncRules: initPayload.fileContext?.syncRules ?? null,
+            thumbnails: sandboxContext.thumbnails,
             transport: sandboxContext.transport,
             ui: sandboxContext.ui,
             wasmEnabled: Boolean(initPayload.fileContext?.wasmEnabled),

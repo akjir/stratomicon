@@ -17,17 +17,17 @@ use crate::error::PluginError;
 use crate::manifest::paths;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
-    LinkTargetKind, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion,
-    UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmMode, WasmSpec, WindowCapability,
-    MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS,
-    MAX_MANIFEST_DEPENDENCIES, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
-    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
+    LinkTargetKind, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec,
+    ThumbnailProviderSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmMode,
+    WasmSpec, WindowCapability, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_MODULES,
+    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES, MAX_MANIFEST_DESCRIPTION_SCALARS,
+    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
     MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_LINK_HANDLERS,
     MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
-    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
-    MAX_MANIFEST_VIEWS, MAX_MANIFEST_WASM_COMMANDS, MAX_MANIFEST_WASM_HOOKS, MAX_WINDOW_MIN_HEIGHT,
-    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
-    PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_THUMBNAIL_PROVIDERS, MAX_MANIFEST_UI_SLOTS,
+    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_MANIFEST_WASM_COMMANDS,
+    MAX_MANIFEST_WASM_HOOKS, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT,
+    MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 use crate::sync_contract::SyncHookKind;
 
@@ -96,6 +96,11 @@ impl PluginManifest {
             self.ui.is_some(),
         )?;
         validate_optional_wasm(self.wasm.as_ref())?;
+        validate_thumbnail_providers(
+            &self.thumbnail_providers,
+            self.wasm.as_ref(),
+            self.has_permission(PluginPermission::WasmExecute),
+        )?;
         validate_rulesets(&self.rulesets)?;
         validate_views(&self.views)?;
         validate_config_modules(&self.config_modules)?;
@@ -797,6 +802,49 @@ fn validate_ui_slots(ui_slots: &[UiSlotSpec]) -> Result<(), PluginError> {
     let mut seen_ids = HashSet::with_capacity(ui_slots.len());
     for slot in ui_slots {
         validate_single_ui_slot(slot, &mut seen_ids)?;
+    }
+    Ok(())
+}
+
+/// Validates declared `thumbnail_provider` entries against bounds, non-`.nom` extensions/MIME
+/// types, required `wasm` block membership, and `wasm:execute` permission.
+fn validate_thumbnail_providers(
+    providers: &[ThumbnailProviderSpec],
+    wasm_spec: Option<&WasmSpec>,
+    has_wasm_permission: bool,
+) -> Result<(), PluginError> {
+    if providers.len() > MAX_MANIFEST_THUMBNAIL_PROVIDERS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_THUMBNAIL_PROVIDERS,
+        });
+    }
+    if providers.is_empty() {
+        return Ok(());
+    }
+    if !has_wasm_permission {
+        return Err(PluginError::PermissionDenied {
+            permission: PluginPermission::WasmExecute.as_str(),
+        });
+    }
+    let Some(wasm) = wasm_spec else {
+        return Err(PluginError::ManifestMissingField { field: "wasm" });
+    };
+    for provider in providers {
+        if provider.extensions.is_empty() && provider.mime_types.is_empty() {
+            return Err(PluginError::ManifestMissingField {
+                field: "extensions",
+            });
+        }
+        validate_handler_extensions(&provider.extensions)?;
+        validate_handler_mime_types(&provider.mime_types)?;
+        if !is_valid_lowercase_identifier(&provider.wasm_command)
+            || !wasm
+                .commands
+                .iter()
+                .any(|declared| declared == &provider.wasm_command)
+        {
+            return Err(PluginError::InvalidCommandName);
+        }
     }
     Ok(())
 }

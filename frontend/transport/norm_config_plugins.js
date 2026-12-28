@@ -142,6 +142,9 @@ export function normalizePluginDescriptor(payload, transportKind) {
             : [],
         riskLevel: String(record.riskLevel),
         status: String(record.status),
+        thumbnailProviders: Array.isArray(record.thumbnailProviders)
+            ? record.thumbnailProviders
+            : [],
         trustRequirement: trustProfile.trustRequirement,
         uiSlots: Array.isArray(record.uiSlots)
             ? record.uiSlots.map((slot) => normalizeUiSlotSpec(slot)).filter(Boolean)

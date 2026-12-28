@@ -111,6 +111,7 @@ mod tests {
             CoreError::InvalidRelativeNomPath,
             CoreError::InvalidRelativeVaultPath,
             CoreError::InvalidRevision,
+            CoreError::InvalidThumbnailBucket,
             CoreError::InvalidVaultName,
             CoreError::InvalidVaultPathSegment,
             CoreError::Io(IoError::new(ErrorKind::NotFound, "missing")),
@@ -122,6 +123,7 @@ mod tests {
             CoreError::NullByteInVaultPath,
             CoreError::PathExcluded,
             CoreError::Plugin(PluginError::PluginNotFound),
+            CoreError::PreviewUnavailable,
             CoreError::RawTextFileTooLarge {
                 length: 2,
                 max_length: 1,
@@ -154,6 +156,22 @@ mod tests {
             CoreError::SyncStoreCorrupt,
             CoreError::TargetPathExists,
             CoreError::TargetPathIsFile,
+            CoreError::ThumbnailInvalidOutput,
+            CoreError::ThumbnailOsBackendFailed {
+                detail: "os thumbnailer failed".to_owned(),
+            },
+            CoreError::ThumbnailOsBackendUnavailable {
+                detail: "no thumbnailers installed".to_owned(),
+            },
+            CoreError::ThumbnailProviderFailed {
+                detail: "wasm trap".to_owned(),
+            },
+            CoreError::ThumbnailTimeout,
+            CoreError::ThumbnailTooLarge {
+                length: 2,
+                max_length: 1,
+            },
+            CoreError::ThumbnailUnsupportedType,
             CoreError::UnsupportedFileHandlerExtension,
             CoreError::UnsupportedLinkHandlerTarget,
             CoreError::VaultFileLimitExceeded { max_files: 1 },

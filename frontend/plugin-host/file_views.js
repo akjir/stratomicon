@@ -25,6 +25,10 @@ import {
     createScopedPluginTransport,
 } from "./sandbox.js";
 import { acquirePluginStylesheet } from "./style_registry.js";
+import {
+    createScopedPluginPreviewsApi,
+    createScopedPluginThumbnailsApi,
+} from "./thumbnails.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9]*-[a-z0-9-]+$/;
 const MAX_CUSTOM_ELEMENT_TAG_CHARS = 128;
@@ -293,8 +297,12 @@ export async function mountPluginHostView(container, openedFile, options) {
             hasWasm: Boolean(openedFile.hasWasm),
             log: createPluginLogApi(scopedTransport, openedFile.pluginId),
             pluginId: openedFile.pluginId,
+            previews: createScopedPluginPreviewsApi(options.transport, targetPlugin),
             signal: mountAbortController.signal,
             syncRules: openedFile.syncRules ?? null,
+            thumbnails: createScopedPluginThumbnailsApi(options.transport, targetPlugin, {
+                globalObject,
+            }),
             transport: scopedTransport,
             ui: STRATOMICON_UI,
             wasmEnabled: Boolean(openedFile.wasmEnabled),

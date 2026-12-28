@@ -319,6 +319,18 @@ pub(super) fn execute_get_entity(
     to_compact_json_value(detail)
 }
 
+/// Executes `get_file_preview` (read-only Tier B vault file, folder, or `.nom` entity preview).
+pub(super) fn execute_get_file_preview(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: RelativePathArguments = decode_tool_arguments(arguments)?;
+    let preview = state
+        .core()
+        .inspect_vault_file_preview(&parsed.relative_path)?;
+    to_compact_json_value(preview)
+}
+
 /// Executes `get_history_snapshot`, omitting redundant `bytesBase64` when `isUtf8` is true.
 pub(super) fn execute_get_history_snapshot(
     state: &ServerState,

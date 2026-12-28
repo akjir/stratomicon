@@ -44,6 +44,8 @@ impl CoreApi {
         self.clear_webdav_credentials_if_origin_changed(previous_webdav);
         if let Some(parent) = path.parent() {
             self.logging.configure_default_directory_under(parent);
+            self.thumbnails
+                .set_cache_root(parent.join("caches").join("thumbnails"));
         }
         self.logging.sync_from_config(self.config.document());
         let restore_enabled = self.config.is_workspace_state_enabled();
@@ -66,6 +68,7 @@ impl CoreApi {
             self.active_source,
         );
         if exclusions_changed {
+            self.clear_active_vault_thumbnail_cache();
             self.notify_visible_sync_conflicts_if_present();
         }
         if self.plugins.sync_policy_from_config(&self.config) {
@@ -411,6 +414,7 @@ impl CoreApi {
             self.active_source,
         );
         if exclusions_changed {
+            self.clear_active_vault_thumbnail_cache();
             self.notify_visible_sync_conflicts_if_present();
         }
         if plugins_changed {

@@ -65,6 +65,9 @@ pub const MAX_MANIFEST_RULESETS: usize = 16;
 /// Maximum permitted capability tokens inside a single `ui_slot.capabilities` field.
 pub const MAX_MANIFEST_SLOT_CAPABILITIES: usize = 8;
 
+/// Maximum permitted `thumbnail_provider` blocks inside a single plugin manifest.
+pub const MAX_MANIFEST_THUMBNAIL_PROVIDERS: usize = 16;
+
 /// Maximum permitted `ui_slot` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 
@@ -320,6 +323,9 @@ pub struct PluginManifest {
     pub rulesets: Vec<RulesetDeclSpec>,
     /// Optional declarative sync and external-change rules.
     pub sync: Option<SyncRuleSpec>,
+    /// Declared WASM thumbnail providers for non-`.nom` file extensions and MIME types.
+    #[serde(default)]
+    pub thumbnail_providers: Vec<ThumbnailProviderSpec>,
     /// Optional vanilla JavaScript Web Component UI entrypoint.
     pub ui: Option<UiSpec>,
     /// Declarative App Shell region contributions registered by this plugin.
@@ -746,6 +752,23 @@ pub struct VaultSeedSpec {
     pub source: String,
     /// Normalized vault-relative destination `.nom` path seeded into empty vaults.
     pub target: String,
+}
+
+/// Declarative WASM thumbnail provider registered inside `plugin.nom`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbnailProviderSpec {
+    /// Lowercase dot-prefixed non-`.nom` file extensions handled by this provider.
+    pub extensions: Vec<String>,
+    /// Optional lowercase MIME types handled by this provider.
+    pub mime_types: Vec<String>,
+    /// Numeric precedence; higher values win during thumbnail provider resolution.
+    pub priority: u32,
+    /// True when the host may invoke this provider for out-of-vault desktop `system_fs` files.
+    #[serde(default)]
+    pub supports_system_files: bool,
+    /// Declared `wasm.commands` identifier invoked via WASM ABI `v2` to render a thumbnail.
+    pub wasm_command: String,
 }
 
 /// Declares whether a plugin's bundled WebAssembly module is optional or strictly required.

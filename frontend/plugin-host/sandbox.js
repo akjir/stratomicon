@@ -379,6 +379,14 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
                 : null;
     }
 
+    const resolveVaultThumbnailUrl = rawTransport?.resolveVaultThumbnailUrl;
+    if (typeof resolveVaultThumbnailUrl === "function") {
+        scoped.resolveVaultThumbnailUrl = (bucket, relativePath) =>
+            permissions.has("file:read")
+                ? resolveVaultThumbnailUrl.call(rawTransport, bucket, relativePath)
+                : null;
+    }
+
     attachGuardedMethodTable(
         scoped,
         rawRecord,
@@ -600,12 +608,37 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 relativePath,
             });
         },
+        async pluginGetVaultThumbnail(_ignoredPluginId, relativePath, size = "md") {
+            requirePermission("file:read");
+            const bucket = /** @type {ThumbnailSizeBucket} */ (size);
+            if (typeof rawTransport?.pluginGetVaultThumbnail === "function") {
+                return rawTransport.pluginGetVaultThumbnail(pluginId, relativePath, bucket);
+            }
+            return invokeOptionalRaw(
+                "getVaultThumbnail",
+                [relativePath, bucket],
+                "get_vault_thumbnail",
+                { relativePath, size: bucket }
+            );
+        },
         async pluginGetWorkspaceState() {
             return invokeOptionalRaw(
                 "pluginGetWorkspaceState",
                 [pluginId],
                 "plugin_get_workspace_state",
                 { pluginId }
+            );
+        },
+        async pluginInspectVaultFilePreview(_ignoredPluginId, relativePath) {
+            requirePermission("file:read");
+            if (typeof rawTransport?.pluginInspectVaultFilePreview === "function") {
+                return rawTransport.pluginInspectVaultFilePreview(pluginId, relativePath);
+            }
+            return invokeOptionalRaw(
+                "inspectVaultFilePreview",
+                [relativePath],
+                "inspect_vault_file_preview",
+                { relativePath }
             );
         },
         async pluginImportVaultFile(_ignoredPluginId, sourcePath, targetRelativePath) {

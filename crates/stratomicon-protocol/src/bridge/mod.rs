@@ -11,6 +11,7 @@ mod files;
 mod history;
 mod plugins;
 mod sync;
+mod thumbnails;
 mod vault;
 mod workspace_state;
 

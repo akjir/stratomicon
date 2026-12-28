@@ -27,6 +27,21 @@ pub const DEFAULT_WASM_MAX_MODULE_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum output payload read back from a WASM invocation (1 MiB).
 pub const DEFAULT_WASM_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
+/// Maximum cumulative file slice bytes read per WASM thumbnail invocation (32 MiB).
+pub const THUMBNAIL_WASM_MAX_FILE_READ_BYTES: usize = 32 * 1024 * 1024;
+
+/// Deterministic instruction fuel budget per WASM thumbnail invocation.
+pub const THUMBNAIL_WASM_MAX_FUEL: u64 = 25_000_000;
+
+/// Maximum serialized JSON request payload passed to a WASM thumbnail invocation (64 KiB).
+pub const THUMBNAIL_WASM_MAX_INPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum guest linear memory permitted during a WASM thumbnail invocation (32 MiB).
+pub const THUMBNAIL_WASM_MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum serialized JSON output returned by a WASM thumbnail invocation (6 MiB for Base64 PNG/RGBA).
+pub const THUMBNAIL_WASM_MAX_OUTPUT_BYTES: usize = 6 * 1024 * 1024;
+
 /// Source code auditability classification, intentionally separate from technical runtime isolation.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -633,6 +648,21 @@ pub struct WasmSandboxLimits {
     pub max_module_bytes: usize,
     /// Maximum serialized output payload size read from the guest.
     pub max_output_bytes: usize,
+}
+
+impl WasmSandboxLimits {
+    /// Returns hardened resource bounds tailored for background `thumbnail_provider` invocations.
+    #[must_use]
+    pub const fn for_thumbnail() -> Self {
+        Self {
+            max_file_read_bytes: THUMBNAIL_WASM_MAX_FILE_READ_BYTES,
+            max_fuel: THUMBNAIL_WASM_MAX_FUEL,
+            max_input_bytes: THUMBNAIL_WASM_MAX_INPUT_BYTES,
+            max_memory_bytes: THUMBNAIL_WASM_MAX_MEMORY_BYTES,
+            max_module_bytes: DEFAULT_WASM_MAX_MODULE_BYTES,
+            max_output_bytes: THUMBNAIL_WASM_MAX_OUTPUT_BYTES,
+        }
+    }
 }
 
 impl Default for WasmSandboxLimits {

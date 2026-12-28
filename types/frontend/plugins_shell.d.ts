@@ -229,6 +229,7 @@ interface PluginDescriptor {
     rulesets?: RulesetDeclSpec[];
     status: string;
     sync?: SyncRuleSpec | null;
+    thumbnailProviders?: ThumbnailProviderSpec[];
     trustRequirement?: PluginTrustRequirement | string;
     ui?: UiSpec | null;
     uiSlots: UiSlotSpec[];
@@ -1420,8 +1421,10 @@ interface NomPluginContext {
     nom: Readonly<NomHandlerViewContext>;
     onEvent?: (topic: string, handler: (payload?: any) => void) => () => void;
     pluginId: string;
+    previews?: Readonly<PluginPreviewsApi>;
     resolveAssetUrl: (assetPath: string) => string | null;
     readonly signal: AbortSignal;
+    thumbnails?: Readonly<PluginThumbnailsApi>;
     transport: Readonly<ScopedPluginTransport>;
     ui: Readonly<StratomiconUiApi>;
 }
@@ -1577,8 +1580,10 @@ interface MountSandboxedPluginIframeOptions {
     scopedConfig?: Readonly<PluginConfigApi>;
     scopedFiles?: Readonly<PluginFilesApi> | null;
     scopedLog?: Readonly<PluginLogApi>;
+    scopedPreviews?: Readonly<PluginPreviewsApi> | null;
     scopedState?: Readonly<PluginStateApi> | null;
     scopedSystemFs?: Readonly<SystemFsHostApi> | null;
+    scopedThumbnailRpc?: ((params: Record<string, any>) => Promise<ThumbnailResolution>) | null;
     scopedTransport?: Readonly<ScopedPluginTransport>;
     sharedModalState?: { activeCount: number } | null;
     shellApi?: Readonly<ShellPluginApi> | null;
@@ -1741,8 +1746,10 @@ interface PluginFileHostContext {
     log: Readonly<PluginLogApi>;
     openExternally?: () => Promise<boolean>;
     pluginId: string;
+    previews?: Readonly<PluginPreviewsApi>;
     readonly signal?: AbortSignal;
     syncRules: ResolvedSyncRules | null;
+    thumbnails?: Readonly<PluginThumbnailsApi>;
     transport: Readonly<ScopedPluginTransport>;
     ui: Readonly<StratomiconUiApi>;
     wasmEnabled: boolean;
@@ -2075,10 +2082,12 @@ interface ShellPluginContext {
     log: Readonly<PluginLogApi>;
     plugin: Readonly<PluginDescriptor>;
     pluginId?: string;
+    previews?: Readonly<PluginPreviewsApi>;
     shell: Readonly<ShellPluginApi>;
     readonly signal: AbortSignal;
     state?: Readonly<PluginStateApi>;
     systemFs?: Readonly<SystemFsHostApi>;
+    thumbnails?: Readonly<PluginThumbnailsApi>;
     transport: Readonly<ScopedPluginTransport>;
     ui: Readonly<StratomiconUiApi>;
 }
@@ -2192,6 +2201,10 @@ interface ShellSettingsController {
     setReducedMotion?: (mode: string) => void;
     setRestoreWorkspaceState?: (enabled: boolean, hasActiveVault?: boolean) => void;
     setTheme: (theme: string) => void;
+    setThumbnailLimits?: (limits: {
+        maxCacheMb?: number;
+        maxSourceFileMb?: number;
+    }) => void;
     setTransport: (transport: StratomiconTransport | null) => void;
     setUiDensity?: (density: string) => void;
     setVaultExcludedPaths?: (

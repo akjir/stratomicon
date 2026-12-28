@@ -25,7 +25,6 @@ import { createManagedImageLoader } from "./image_source_loader.js";
 export const IMAGE_BLOCK_TAG_NAME = "stratomicon-image-block";
 
 const COPY_FEEDBACK_MS = 1500;
-const IMAGE_BLOCK_MAX_PREVIEW_EDGE_PX = 1280;
 const MAX_FIELD_SCALARS = 512;
 const MAX_PICKER_VISIBLE_ITEMS = 60;
 const PICKER_FILTER_DEBOUNCE_MS = 100;
@@ -44,7 +43,7 @@ let activeShellHandle = null;
  *   disposed: boolean,
  *   editorBlock: NomBlock | null,
  *   generation: number,
- *   loader: ReturnType<typeof createManagedImageLoader> | null,
+ *   loader: { dispose: () => void, load?: (source: string) => void } | null,
  *   pickerDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   pluginContext: NomPluginContext | null,
  *   previewDebounceTimerId: ReturnType<typeof setTimeout> | null,
@@ -433,22 +432,41 @@ function buildBlockRestingView(documentObject, block, state, renderGeneration) {
         image.draggable = false;
         stage.appendChild(image);
 
-        const loader = createManagedImageLoader({
-            globalObject: nom.globalObject ?? globalThis,
-            imageElement: image,
-            maxEdgePx: IMAGE_BLOCK_MAX_PREVIEW_EDGE_PX,
-            onError: () => {
-                const notice = documentObject.createElement("div");
-                notice.className = "image-block-missing";
-                notice.setAttribute("role", "alert");
-                notice.textContent = `Image not found: ${sourcePath}`;
-                stage.replaceChildren(notice);
-            },
-            scope: "lazy",
-            transport: pluginContext.transport,
-        });
-        state.loader = loader;
-        loader.load(sourcePath);
+        const renderLoadError = (error) => {
+            const notice = documentObject.createElement("div");
+            notice.className = "image-block-missing";
+            notice.setAttribute("role", "alert");
+            const detail =
+                typeof (/** @type {{ message?: unknown }} */ (error)?.message) === "string" &&
+                /** @type {{ message: string }} */ (error).message.length > 0
+                    ? /** @type {{ message: string }} */ (error).message
+                    : `Image not found: ${sourcePath}`;
+            notice.textContent = detail;
+            stage.replaceChildren(notice);
+        };
+
+        if (typeof pluginContext.thumbnails?.bindImage === "function") {
+            state.loader = pluginContext.thumbnails.bindImage(image, {
+                lazy: true,
+                onError: renderLoadError,
+                onUnsupported: () => {
+                    renderLoadError({ message: `Thumbnail unsupported for ${sourcePath}.` });
+                },
+                preserveAnimation: true,
+                size: "xl",
+                target: { kind: "vault", relativePath: sourcePath },
+            });
+        } else {
+            const loader = createManagedImageLoader({
+                globalObject: nom.globalObject ?? globalThis,
+                imageElement: image,
+                onError: () => renderLoadError(null),
+                scope: "lazy",
+                transport: pluginContext.transport,
+            });
+            state.loader = loader;
+            loader.load(sourcePath);
+        }
     }
 
     if (captionText.length > 0) {

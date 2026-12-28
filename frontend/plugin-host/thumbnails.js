@@ -1,0 +1,1133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Central capability-scoped `context.thumbnails` and `context.previews` service for Core plugins,
+ * `.nom` handlers, file handlers, and the host side of sandboxed external iframe RPC.
+ *
+ * Security and error invariants:
+ * - Never silently falls back to WebView `<canvas>` downscaling or raw file bytes on failure;
+ *   every OS backend or WASM provider error propagates strictly with its backend error code.
+ * - Enforces manifest `file:read` for vault targets and declared + approved `system_fs:read` for
+ *   desktop `system` targets.
+ * - Preserves native animation only when `preserveAnimation: true` and the backend confirms an
+ *   animated safe raster format (`GIF`, animated `WebP`, `APNG`; never `SVG`).
+ */
+
+import { TransportError } from "../transport/errors.js";
+
+/** @type {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
+const ACTIVE_THUMBNAIL_BINDINGS = new Set();
+
+const MAX_RPC_ANIMATED_PASSTHROUGH_BYTES = 8 * 1024 * 1024;
+const SAFE_ANIMATED_PASSTHROUGH_MIMES = new Set([
+    "image/apng",
+    "image/gif",
+    "image/png",
+    "image/webp",
+]);
+const VALID_THUMBNAIL_SIZES = new Set(["lg", "md", "sm", "xl"]);
+
+/** @type {Map<Document, { cleanup: () => void, count: number }>} */
+const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
+
+/**
+ * Builds the frozen capability-scoped `context.previews` API for a verified plugin.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @returns {Readonly<PluginPreviewsApi>}
+ */
+export function createScopedPluginPreviewsApi(rawTransport, plugin) {
+    const pluginId = String(plugin?.id ?? "");
+    const transportKind = rawTransport?.kind ?? "plugin";
+
+    return Object.freeze({
+        async inspect(request) {
+            const target = normalizeTarget(request?.target ?? request, transportKind);
+            if (target.kind === "vault") {
+                requirePluginPermission(plugin, "file:read", transportKind);
+                const transportAdapter = /** @type {Record<string, any>} */ (rawTransport ?? {});
+                if (typeof transportAdapter.pluginInspectVaultFilePreview === "function") {
+                    return transportAdapter.pluginInspectVaultFilePreview(
+                        pluginId,
+                        target.relativePath
+                    );
+                }
+                if (typeof transportAdapter.inspectVaultFilePreview === "function") {
+                    return transportAdapter.inspectVaultFilePreview(target.relativePath);
+                }
+                throw new TransportError(
+                    "transport_unavailable",
+                    "Vault file preview inspection is unavailable in this environment.",
+                    transportKind
+                );
+            }
+
+            requireSystemFsReadPermission(plugin, transportKind);
+            if (typeof rawTransport?.pluginInspectSystemFilePreview !== "function") {
+                throw new TransportError(
+                    "system_fs_unavailable",
+                    "Desktop system file preview inspection is not available on this platform.",
+                    transportKind
+                );
+            }
+            return rawTransport.pluginInspectSystemFilePreview(pluginId, target.path);
+        },
+    });
+}
+
+/**
+ * Builds the frozen capability-scoped `context.thumbnails` API for Core plugins and host views.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {{ globalObject?: StratomiconGlobalObject }} [options] Optional runtime globals.
+ * @returns {Readonly<PluginThumbnailsApi>}
+ */
+export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = {}) {
+    const pluginId = String(plugin?.id ?? "");
+    const transportKind = rawTransport?.kind ?? "plugin";
+    const globalObject = options.globalObject ?? globalThis;
+
+    /**
+     * Resolves a single vault or system thumbnail with strict error propagation.
+     * @param {ThumbnailRequestOptions} requestOptions Request parameters.
+     * @returns {Promise<ThumbnailClientResult>}
+     */
+    const request = async (requestOptions) => {
+        const target = normalizeTarget(requestOptions?.target, transportKind);
+        const size = normalizeBucketSize(requestOptions?.size, transportKind);
+        const preserveAnimation = Boolean(requestOptions?.preserveAnimation);
+        const signal = requestOptions?.signal ?? null;
+        const cacheBustToken = requestOptions?.cacheBustToken ?? null;
+        throwIfAborted(signal, transportKind);
+
+        if (target.kind === "system") {
+            requireSystemFsReadPermission(plugin, transportKind);
+            return resolveSystemThumbnailForHost(rawTransport, {
+                cacheBustToken,
+                globalObject,
+                path: target.path,
+                plugin,
+                pluginId,
+                preserveAnimation,
+                signal,
+                size,
+                transportKind,
+            });
+        }
+
+        requirePluginPermission(plugin, "file:read", transportKind);
+        return resolveVaultThumbnailForHost(rawTransport, {
+            cacheBustToken,
+            globalObject,
+            pluginId,
+            preserveAnimation,
+            relativePath: target.relativePath,
+            signal,
+            size,
+            transportKind,
+        });
+    };
+
+    /**
+     * Binds an `<img>` element to the central thumbnail pipeline with lazy `IntersectionObserver`
+     * scheduling, monotonic generation cancellation, strict error propagation, and memory trimming.
+     * @param {HTMLImageElement} imageElement Target image element.
+     * @param {ThumbnailBindImageOptions} bindOptions Binding parameters and callbacks.
+     * @returns {ThumbnailImageBinding}
+     */
+    const bindImage = (imageElement, bindOptions) =>
+        createThumbnailImageBinding(imageElement, bindOptions, request, globalObject);
+
+    return Object.freeze({
+        bindImage,
+        request,
+    });
+}
+
+/**
+ * Builds the host-side `thumbnails.request` RPC handler for sandboxed external iframe plugins,
+ * returning bounded base64 bytes (including optional bounded native animated raster passthrough)
+ * so isolated iframes keep `connect-src 'none'; img-src data: blob:;`.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @returns {(params: Record<string, any>) => Promise<ThumbnailResolution>}
+ */
+export function createSandboxThumbnailRpcHandler(rawTransport, plugin) {
+    const pluginId = String(plugin?.id ?? "");
+    const transportKind = rawTransport?.kind ?? "plugin";
+
+    return async (params) => {
+        const target = normalizeTarget(params?.target, transportKind);
+        const size = normalizeBucketSize(params?.size, transportKind);
+        const preserveAnimation = Boolean(params?.preserveAnimation);
+
+        if (target.kind === "system") {
+            requireSystemFsReadPermission(plugin, transportKind);
+            if (typeof rawTransport?.pluginGetSystemThumbnail !== "function") {
+                throw new TransportError(
+                    "system_fs_unavailable",
+                    "Desktop system thumbnails are not available on this platform.",
+                    transportKind
+                );
+            }
+            return rawTransport.pluginGetSystemThumbnail(
+                pluginId,
+                target.path,
+                size,
+                preserveAnimation
+            );
+        }
+
+        requirePluginPermission(plugin, "file:read", transportKind);
+        const resolution = await fetchVaultThumbnailRpc(
+            rawTransport,
+            pluginId,
+            target.relativePath,
+            size,
+            transportKind
+        );
+        if (resolution.status !== "ready" || !preserveAnimation || !resolution.animated) {
+            return resolution;
+        }
+        return maybeAttachVaultAnimatedBytes(
+            rawTransport,
+            pluginId,
+            target.relativePath,
+            resolution
+        );
+    };
+}
+
+/**
+ * Trims offscreen/managed thumbnail `<img>` elements and revokes owned Blob URLs on `trimMemory`.
+ */
+export function trimAllThumbnailBindings() {
+    for (const entry of [...ACTIVE_THUMBNAIL_BINDINGS]) {
+        try {
+            entry.trimMemory();
+        } catch {
+            // Isolate individual image binding cleanup errors.
+        }
+    }
+}
+
+/**
+ * Appends an optional cache-bust query parameter onto a validated thumbnail or vault URL.
+ * @param {string} url Base URL.
+ * @param {string | number | null} token Optional cache-bust revision token.
+ * @returns {string}
+ */
+function appendCacheBustQuery(url, token) {
+    if (token === null || token === undefined || token === "" || url.startsWith("blob:")) {
+        return url;
+    }
+    const separator = url.includes("?") ? "&" : "?";
+    return `${url}${separator}v=${encodeURIComponent(String(token))}`;
+}
+
+/**
+ * Converts a base64 payload into a `blob:` URL (or `data:` URL in minimal test DOMs lacking `URL.createObjectURL`).
+ * @param {string} bytesBase64 Standard base64 payload.
+ * @param {string} contentType Canonical MIME type.
+ * @param {StratomiconGlobalObject} globalObject Runtime globals.
+ * @returns {{ release: () => void, url: string }}
+ */
+function createImageUrlFromBase64(bytesBase64, contentType, globalObject) {
+    const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | undefined} */ (
+        globalObject?.URL
+    );
+    const BlobCtor = /** @type {typeof Blob | undefined} */ (globalObject?.Blob ?? globalThis.Blob);
+    if (typeof urlBridge?.createObjectURL === "function" && typeof BlobCtor === "function") {
+        const bytes = decodeBase64ToUint8Array(bytesBase64, globalObject);
+        const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: contentType });
+        const blobUrl = urlBridge.createObjectURL(blob);
+        let released = false;
+        return {
+            release() {
+                if (released) {
+                    return;
+                }
+                released = true;
+                try {
+                    urlBridge.revokeObjectURL?.(blobUrl);
+                } catch {
+                    // Ignore already-revoked object URLs.
+                }
+            },
+            url: blobUrl,
+        };
+    }
+    return {
+        release() {},
+        url: `data:${contentType};base64,${bytesBase64}`,
+    };
+}
+
+/**
+ * Creates a leak-safe `<img>` thumbnail binding with optional lazy `IntersectionObserver`,
+ * abort/generation cancellation, strict error reporting, and `trimMemory` lifecycle hooks.
+ * @param {HTMLImageElement} imageElement Target image element.
+ * @param {ThumbnailBindImageOptions} initialOptions Initial binding options.
+ * @param {(options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>} requestThumbnail Request executor.
+ * @param {StratomiconGlobalObject} globalObject Runtime globals.
+ * @returns {ThumbnailImageBinding}
+ */
+function createThumbnailImageBinding(imageElement, initialOptions, requestThumbnail, globalObject) {
+    const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
+    let currentOptions = initialOptions;
+    let disposed = false;
+    let generation = 0;
+    let inFlightController = /** @type {AbortController | null} */ (null);
+    let activeRelease = /** @type {(() => void) | null} */ (null);
+    let intersectionObserver = /** @type {IntersectionObserver | null} */ (null);
+    let loadScheduled = false;
+    let trimmed = false;
+
+    const releaseActiveUrl = () => {
+        if (activeRelease !== null) {
+            const release = activeRelease;
+            activeRelease = null;
+            release();
+        }
+    };
+
+    const disconnectObserver = () => {
+        if (intersectionObserver !== null) {
+            try {
+                intersectionObserver.disconnect();
+            } catch {
+                // Ignore observer disconnect errors in minimal DOMs.
+            }
+            intersectionObserver = null;
+        }
+    };
+
+    const abortInFlight = () => {
+        if (inFlightController !== null) {
+            try {
+                inFlightController.abort();
+            } catch {
+                // Ignore abort errors.
+            }
+            inFlightController = null;
+        }
+    };
+
+    const clearImage = () => {
+        releaseActiveUrl();
+        imageElement.removeAttribute("src");
+    };
+
+    const runLoad = async (loadGeneration) => {
+        if (disposed || trimmed || loadGeneration !== generation) {
+            return;
+        }
+        abortInFlight();
+        const controller = new AbortController();
+        inFlightController = controller;
+        const externalSignal = currentOptions?.signal ?? null;
+        const onExternalAbort = () => controller.abort();
+        if (externalSignal) {
+            if (externalSignal.aborted) {
+                controller.abort();
+            } else {
+                externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+            }
+        }
+        imageElement.setAttribute("data-thumbnail-state", "loading");
+        imageElement.removeAttribute("data-thumbnail-error-code");
+
+        try {
+            const result = await requestThumbnail({
+                cacheBustToken: currentOptions?.cacheBustToken ?? null,
+                preserveAnimation: Boolean(currentOptions?.preserveAnimation),
+                signal: controller.signal,
+                size: currentOptions?.size ?? "md",
+                target: currentOptions?.target,
+            });
+            if (disposed || trimmed || loadGeneration !== generation) {
+                if (result.status === "ready") {
+                    result.release();
+                }
+                return;
+            }
+            if (result.status === "unsupported") {
+                clearImage();
+                imageElement.setAttribute("data-thumbnail-state", "unsupported");
+                imageElement.setAttribute("data-thumbnail-animated", result.animated ? "true" : "false");
+                currentOptions?.onUnsupported?.(result);
+                return;
+            }
+
+            releaseActiveUrl();
+            activeRelease = result.release;
+            imageElement.setAttribute("data-thumbnail-state", "ready");
+            imageElement.setAttribute("data-thumbnail-animated", result.animated ? "true" : "false");
+            imageElement.setAttribute("data-thumbnail-provider", result.providerId);
+            imageElement.src = result.url;
+            currentOptions?.onLoaded?.({
+                animated: result.animated,
+                cacheHit: result.cacheHit,
+                contentType: result.contentType,
+                etag: result.etag,
+                height: result.height,
+                providerId: result.providerId,
+                sourceHeight: result.sourceHeight,
+                sourceWidth: result.sourceWidth,
+                url: result.url,
+                width: result.width,
+            });
+        } catch (error) {
+            if (disposed || trimmed || loadGeneration !== generation || controller.signal.aborted) {
+                return;
+            }
+            clearImage();
+            const code =
+                typeof (/** @type {{ code?: unknown }} */ (error)?.code) === "string"
+                    ? /** @type {{ code: string }} */ (error).code
+                    : "thumbnail_load_failed";
+            imageElement.setAttribute("data-thumbnail-state", "error");
+            imageElement.setAttribute("data-thumbnail-error-code", code);
+            currentOptions?.onError?.(error);
+        } finally {
+            if (externalSignal) {
+                externalSignal.removeEventListener("abort", onExternalAbort);
+            }
+            if (inFlightController === controller) {
+                inFlightController = null;
+            }
+        }
+    };
+
+    const scheduleLoad = () => {
+        if (disposed || trimmed || !currentOptions?.target) {
+            return;
+        }
+        const loadGeneration = ++generation;
+        disconnectObserver();
+        loadScheduled = true;
+
+        const useLazy = currentOptions?.lazy !== false;
+        const ObserverCtor = /** @type {typeof IntersectionObserver | undefined} */ (
+            globalObject?.IntersectionObserver
+        );
+        if (useLazy && typeof ObserverCtor === "function" && imageElement.isConnected !== false) {
+            intersectionObserver = new ObserverCtor(
+                (entries) => {
+                    if (disposed || trimmed || loadGeneration !== generation) {
+                        return;
+                    }
+                    const visible = entries.some((entry) => entry.isIntersecting);
+                    if (visible) {
+                        disconnectObserver();
+                        void runLoad(loadGeneration);
+                    }
+                },
+                { rootMargin: "200px" }
+            );
+            intersectionObserver.observe(imageElement);
+            return;
+        }
+        void runLoad(loadGeneration);
+    };
+
+    /** @type {{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }} */
+    const registryEntry = {
+        dispose() {
+            binding.dispose();
+        },
+        restoreIfTrimmed() {
+            if (disposed || !trimmed) {
+                return;
+            }
+            trimmed = false;
+            if (loadScheduled) {
+                scheduleLoad();
+            }
+        },
+        trimMemory() {
+            if (disposed || trimmed) {
+                return;
+            }
+            trimmed = true;
+            generation += 1;
+            disconnectObserver();
+            abortInFlight();
+            clearImage();
+        },
+    };
+
+    const binding = {
+        dispose() {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            generation += 1;
+            disconnectObserver();
+            abortInFlight();
+            clearImage();
+            ACTIVE_THUMBNAIL_BINDINGS.delete(registryEntry);
+            releaseVisibilityListener(ownerDocument);
+        },
+        reload(nextOptions) {
+            if (disposed) {
+                return;
+            }
+            if (nextOptions && typeof nextOptions === "object") {
+                currentOptions = { ...currentOptions, ...nextOptions };
+            }
+            trimmed = false;
+            scheduleLoad();
+        },
+        restoreIfTrimmed() {
+            registryEntry.restoreIfTrimmed();
+        },
+        trimMemory() {
+            registryEntry.trimMemory();
+        },
+    };
+
+    ACTIVE_THUMBNAIL_BINDINGS.add(registryEntry);
+    acquireVisibilityListener(ownerDocument);
+    scheduleLoad();
+    return binding;
+}
+
+/**
+ * Decodes RFC 4648 base64 into a `Uint8Array` across browser and Node runtimes.
+ * @param {string} base64 Encoded string.
+ * @param {StratomiconGlobalObject} globalObject Runtime globals.
+ * @returns {Uint8Array}
+ */
+function decodeBase64ToUint8Array(base64, globalObject) {
+    if (typeof globalObject?.atob === "function") {
+        const binary = globalObject.atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) {
+            bytes[index] = binary.charCodeAt(index);
+        }
+        return bytes;
+    }
+    const bufferCtor = /** @type {{ from?: (value: string, encoding: string) => Uint8Array } | undefined} */ (
+        /** @type {Record<string, any>} */ (globalThis).Buffer
+    );
+    if (typeof bufferCtor?.from === "function") {
+        return new Uint8Array(bufferCtor.from(base64, "base64"));
+    }
+    return new Uint8Array(0);
+}
+
+/**
+ * Invokes plugin-scoped or host-scoped vault thumbnail RPC.
+ * @param {any} rawTransport Underlying transport.
+ * @param {string} pluginId Verified plugin identifier.
+ * @param {string} relativePath Normalized vault-relative path.
+ * @param {ThumbnailSizeBucket} size Bucket name.
+ * @param {string} transportKind Transport identifier.
+ * @returns {Promise<ThumbnailResolution>}
+ */
+async function fetchVaultThumbnailRpc(rawTransport, pluginId, relativePath, size, transportKind) {
+    if (pluginId.length > 0 && typeof rawTransport?.pluginGetVaultThumbnail === "function") {
+        return rawTransport.pluginGetVaultThumbnail(pluginId, relativePath, size);
+    }
+    if (typeof rawTransport?.getVaultThumbnail === "function") {
+        return rawTransport.getVaultThumbnail(relativePath, size);
+    }
+    throw new TransportError(
+        "transport_unavailable",
+        "Vault thumbnail generation is unavailable in this environment.",
+        transportKind
+    );
+}
+
+/**
+ * Returns true when the current runtime can issue `HEAD` probes to `url` via `fetch`.
+ * @param {StratomiconGlobalObject} globalObject Runtime globals.
+ * @param {string} url Candidate thumbnail URL.
+ * @returns {boolean}
+ */
+function canHeadProbeThumbnailUrl(globalObject, url) {
+    if (typeof globalObject?.fetch !== "function") {
+        return false;
+    }
+    const isNode = Boolean(
+        /** @type {{ process?: { versions?: { node?: string } } }} */ (globalThis)?.process?.versions
+            ?.node
+    );
+    if (url.startsWith("http://") || url.startsWith("https://")) {
+        return !isNode || globalObject.fetch !== globalThis.fetch;
+    }
+    return !isNode;
+}
+
+/**
+ * Replaces static PNG bytes with bounded original animated bytes for sandboxed external iframes
+ * when `preserveAnimation: true` and the vault file is a verified animated safe raster image.
+ * @param {any} rawTransport Underlying transport.
+ * @param {string} pluginId Verified plugin ID.
+ * @param {string} relativePath Vault-relative path.
+ * @param {Extract<ThumbnailResolution, { status: "ready" }>} resolution Static thumbnail resolution.
+ * @returns {Promise<Extract<ThumbnailResolution, { status: "ready" }>>}
+ */
+async function maybeAttachVaultAnimatedBytes(rawTransport, pluginId, relativePath, resolution) {
+    const readBase64 =
+        typeof rawTransport?.pluginReadVaultFileBase64 === "function"
+            ? () => rawTransport.pluginReadVaultFileBase64(pluginId, relativePath)
+            : typeof rawTransport?.readVaultFileBase64 === "function"
+              ? () => rawTransport.readVaultFileBase64(relativePath)
+              : null;
+    if (readBase64 === null) {
+        return resolution;
+    }
+    try {
+        const binary = await readBase64();
+        const mime = String(binary?.mimeType ?? "").split(";")[0].trim().toLowerCase();
+        const sizeBytes = Number(binary?.sizeBytes ?? 0);
+        if (
+            typeof binary?.bytesBase64 === "string" &&
+            binary.bytesBase64.length > 0 &&
+            SAFE_ANIMATED_PASSTHROUGH_MIMES.has(mime) &&
+            Number.isFinite(sizeBytes) &&
+            sizeBytes > 0 &&
+            sizeBytes <= MAX_RPC_ANIMATED_PASSTHROUGH_BYTES
+        ) {
+            return {
+                ...resolution,
+                bytesBase64: binary.bytesBase64,
+                contentType: mime,
+                height: resolution.sourceHeight ?? resolution.height,
+                width: resolution.sourceWidth ?? resolution.width,
+            };
+        }
+    } catch {
+        // Keep the already-validated static PNG thumbnail if animated passthrough exceeds bounds.
+    }
+    return resolution;
+}
+
+/**
+ * Validates a discrete thumbnail size bucket token, defaulting to `"md"`.
+ * @param {unknown} rawSize Candidate bucket name.
+ * @param {string} transportKind Transport identifier.
+ * @returns {ThumbnailSizeBucket}
+ */
+function normalizeBucketSize(rawSize, transportKind) {
+    if (rawSize === undefined || rawSize === null || rawSize === "") {
+        return "md";
+    }
+    if (typeof rawSize !== "string" || !VALID_THUMBNAIL_SIZES.has(rawSize)) {
+        throw new TransportError(
+            "invalid_thumbnail_bucket",
+            "Thumbnail size bucket must be one of sm, md, lg, or xl.",
+            transportKind
+        );
+    }
+    return /** @type {ThumbnailSizeBucket} */ (rawSize);
+}
+
+/**
+ * Validates and normalizes a vault or system target descriptor.
+ * @param {unknown} rawTarget Candidate target object.
+ * @param {string} transportKind Transport identifier.
+ * @returns {ThumbnailTarget}
+ */
+function normalizeTarget(rawTarget, transportKind) {
+    if (typeof rawTarget !== "object" || rawTarget === null) {
+        throw new TransportError(
+            "invalid_thumbnail_target",
+            "Target must be an object with kind 'vault' or 'system'.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (rawTarget);
+    if (record.kind === "vault") {
+        const relativePath =
+            typeof record.relativePath === "string" ? record.relativePath.trim() : "";
+        if (relativePath.length === 0) {
+            throw new TransportError(
+                "invalid_relative_vault_path",
+                "Vault target requires a non-empty relativePath.",
+                transportKind
+            );
+        }
+        return { kind: "vault", relativePath };
+    }
+    if (record.kind === "system") {
+        const systemPath = typeof record.path === "string" ? record.path.trim() : "";
+        if (systemPath.length === 0) {
+            throw new TransportError(
+                "system_fs_invalid_path",
+                "System target requires a non-empty absolute path.",
+                transportKind
+            );
+        }
+        return { kind: "system", path: systemPath };
+    }
+    throw new TransportError(
+        "invalid_thumbnail_target",
+        "Target kind must be either 'vault' or 'system'.",
+        transportKind
+    );
+}
+
+/**
+ * Parses an optional positive integer from an HTTP response header.
+ * @param {Headers} headers Response headers.
+ * @param {string} name Header name.
+ * @returns {number | null}
+ */
+function parseOptionalHeaderInt(headers, name) {
+    const raw = headers.get(name);
+    if (raw === null) {
+        return null;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Enforces a manifest permission on a plugin descriptor (skipped for unscoped Shell callers with empty ID).
+ * @param {any} plugin Verified plugin descriptor.
+ * @param {string} permission Required permission string.
+ * @param {string} transportKind Transport identifier.
+ */
+function requirePluginPermission(plugin, permission, transportKind) {
+    const pluginId = String(plugin?.id ?? "");
+    if (pluginId.length === 0) {
+        return;
+    }
+    const declared = Array.isArray(plugin?.permissions) ? plugin.permissions : [];
+    if (!declared.includes(permission)) {
+        throw new TransportError(
+            "permission_denied",
+            `Plugin ${pluginId} lacks required permission ${permission}.`,
+            transportKind
+        );
+    }
+}
+
+/**
+ * Enforces declared + approved `system_fs:read` for desktop `system` target access.
+ * @param {any} plugin Verified plugin descriptor.
+ * @param {string} transportKind Transport identifier.
+ */
+function requireSystemFsReadPermission(plugin, transportKind) {
+    const pluginId = String(plugin?.id ?? "");
+    if (pluginId.length === 0) {
+        return;
+    }
+    const declared = Array.isArray(plugin?.permissions) ? plugin.permissions : [];
+    if (!declared.includes("system_fs:read")) {
+        throw new TransportError(
+            "permission_denied",
+            `Plugin ${pluginId} does not declare system_fs:read.`,
+            transportKind
+        );
+    }
+    if (plugin?.origin === "core") {
+        return;
+    }
+    const approved = Array.isArray(plugin?.approvedHostPermissions)
+        ? plugin.approvedHostPermissions
+        : [];
+    if (!approved.includes("system_fs:read")) {
+        throw new TransportError(
+            "host_permission_approval_required",
+            `Plugin ${pluginId} requires user approval for system_fs:read.`,
+            transportKind
+        );
+    }
+}
+
+/**
+ * Returns the canonical safe animated raster MIME type for a vault path extension, or `null` for
+ * static or active formats (`svg`, `html`, etc.) to enforce client-side defense-in-depth.
+ * @param {string} relativePath Vault-relative path.
+ * @returns {string | null}
+ */
+function resolveSafeAnimatedVaultMime(relativePath) {
+    const dotIndex = relativePath.lastIndexOf(".");
+    if (dotIndex < 0) {
+        return null;
+    }
+    const extension = relativePath.slice(dotIndex).toLowerCase();
+    if (extension === ".gif") {
+        return "image/gif";
+    }
+    if (extension === ".webp") {
+        return "image/webp";
+    }
+    if (extension === ".apng") {
+        return "image/apng";
+    }
+    if (extension === ".png") {
+        return "image/png";
+    }
+    return null;
+}
+
+/**
+ * Resolves a desktop `system` target thumbnail in the host/Core realm via capability token grants.
+ * @param {any} rawTransport Underlying transport.
+ * @param {Record<string, any>} params Resolution parameters.
+ * @returns {Promise<ThumbnailClientResult>}
+ */
+async function resolveSystemThumbnailForHost(rawTransport, params) {
+    const {
+        cacheBustToken,
+        globalObject,
+        path,
+        pluginId,
+        preserveAnimation,
+        signal,
+        size,
+        transportKind,
+    } = params;
+    if (typeof rawTransport?.pluginResolveSystemThumbnailToken === "function") {
+        const resolved = await rawTransport.pluginResolveSystemThumbnailToken(
+            pluginId,
+            path,
+            size,
+            preserveAnimation
+        );
+        throwIfAborted(signal, transportKind);
+        if (resolved.status === "vault_file") {
+            return resolveVaultThumbnailForHost(rawTransport, {
+                cacheBustToken,
+                globalObject,
+                pluginId,
+                preserveAnimation,
+                relativePath: resolved.relativePath,
+                signal,
+                size,
+                transportKind,
+            });
+        }
+        if (resolved.status === "unsupported") {
+            return {
+                animated: resolved.animated,
+                mimeType: resolved.mimeType,
+                status: "unsupported",
+            };
+        }
+        const directUrl =
+            typeof rawTransport?.resolveSystemThumbnailUrl === "function"
+                ? rawTransport.resolveSystemThumbnailUrl(resolved.token)
+                : null;
+        if (directUrl !== null) {
+            return {
+                animated: resolved.animated,
+                cacheHit: resolved.cacheHit,
+                contentType: resolved.contentType,
+                etag: resolved.etag,
+                height: resolved.height,
+                providerId: resolved.providerId,
+                release() {},
+                sourceHeight: resolved.sourceHeight,
+                sourceWidth: resolved.sourceWidth,
+                status: "ready",
+                url: appendCacheBustQuery(directUrl, cacheBustToken),
+                width: resolved.width,
+            };
+        }
+    }
+
+    if (typeof rawTransport?.pluginGetSystemThumbnail === "function") {
+        const rpcResult = await rawTransport.pluginGetSystemThumbnail(
+            pluginId,
+            path,
+            size,
+            preserveAnimation
+        );
+        throwIfAborted(signal, transportKind);
+        return convertRpcResolutionToClientResult(rpcResult, globalObject);
+    }
+
+    throw new TransportError(
+        "system_fs_unavailable",
+        "Desktop system thumbnails are not available on this platform.",
+        transportKind
+    );
+}
+
+/**
+ * Resolves a `vault` target thumbnail in the host/Core realm, preferring zero-Base64 `HEAD` +
+ * direct `stratomicon-plugin://` or `/api/thumbnails/vault/` streaming with strict error codes.
+ * @param {any} rawTransport Underlying transport.
+ * @param {Record<string, any>} params Resolution parameters.
+ * @returns {Promise<ThumbnailClientResult>}
+ */
+async function resolveVaultThumbnailForHost(rawTransport, params) {
+    const {
+        cacheBustToken,
+        globalObject,
+        pluginId,
+        preserveAnimation,
+        relativePath,
+        signal,
+        size,
+        transportKind,
+    } = params;
+
+    const rawThumbUrl =
+        typeof rawTransport?.resolveVaultThumbnailUrl === "function"
+            ? rawTransport.resolveVaultThumbnailUrl(size, relativePath)
+            : null;
+
+    if (rawThumbUrl !== null && canHeadProbeThumbnailUrl(globalObject, rawThumbUrl)) {
+        const probeUrl = appendCacheBustQuery(rawThumbUrl, cacheBustToken);
+        const response = await globalObject.fetch(probeUrl, {
+            method: "HEAD",
+            signal: signal ?? undefined,
+        });
+        throwIfAborted(signal, transportKind);
+
+        if (response.status === 422) {
+            return {
+                animated:
+                    response.headers.get("x-stratomicon-thumbnail-animated") === "true",
+                mimeType: "application/octet-stream",
+                status: "unsupported",
+            };
+        }
+        if (!response.ok) {
+            const errorCode =
+                response.headers.get("x-stratomicon-error-code") ||
+                statusToThumbnailErrorCode(response.status);
+            throw new TransportError(
+                errorCode,
+                `Thumbnail generation failed with HTTP ${response.status}.`,
+                transportKind
+            );
+        }
+
+        const animated = response.headers.get("x-stratomicon-thumbnail-animated") === "true";
+        const width = parseOptionalHeaderInt(response.headers, "x-stratomicon-thumbnail-width") ?? 0;
+        const height = parseOptionalHeaderInt(response.headers, "x-stratomicon-thumbnail-height") ?? 0;
+        const sourceWidth = parseOptionalHeaderInt(
+            response.headers,
+            "x-stratomicon-thumbnail-source-width"
+        );
+        const sourceHeight = parseOptionalHeaderInt(
+            response.headers,
+            "x-stratomicon-thumbnail-source-height"
+        );
+        const providerId =
+            response.headers.get("x-stratomicon-thumbnail-provider") || "os:unknown";
+        const cacheHit = response.headers.get("x-stratomicon-thumbnail-cache-hit") === "true";
+        const etag = response.headers.get("etag") || "";
+
+        const animatedMime = resolveSafeAnimatedVaultMime(relativePath);
+        if (
+            preserveAnimation &&
+            animated &&
+            animatedMime !== null &&
+            typeof rawTransport?.resolveVaultFileUrl === "function"
+        ) {
+            const directVaultUrl = rawTransport.resolveVaultFileUrl(relativePath);
+            if (directVaultUrl !== null) {
+                return {
+                    animated: true,
+                    cacheHit,
+                    contentType: animatedMime,
+                    etag,
+                    height: sourceHeight ?? height,
+                    providerId,
+                    release() {},
+                    sourceHeight,
+                    sourceWidth,
+                    status: "ready",
+                    url: appendCacheBustQuery(directVaultUrl, cacheBustToken),
+                    width: sourceWidth ?? width,
+                };
+            }
+        }
+
+        return {
+            animated,
+            cacheHit,
+            contentType: "image/png",
+            etag,
+            height,
+            providerId,
+            release() {},
+            sourceHeight,
+            sourceWidth,
+            status: "ready",
+            url: probeUrl,
+            width,
+        };
+    }
+
+    const rpcResult = await fetchVaultThumbnailRpc(
+        rawTransport,
+        pluginId,
+        relativePath,
+        size,
+        transportKind
+    );
+    throwIfAborted(signal, transportKind);
+    if (rpcResult.status === "unsupported") {
+        return {
+            animated: rpcResult.animated,
+            mimeType: rpcResult.mimeType,
+            status: "unsupported",
+        };
+    }
+    const animatedMime = resolveSafeAnimatedVaultMime(relativePath);
+    if (
+        preserveAnimation &&
+        rpcResult.animated &&
+        animatedMime !== null &&
+        typeof rawTransport?.resolveVaultFileUrl === "function"
+    ) {
+        const directVaultUrl = rawTransport.resolveVaultFileUrl(relativePath);
+        if (directVaultUrl !== null) {
+            return {
+                animated: true,
+                cacheHit: rpcResult.cacheHit,
+                contentType: animatedMime,
+                etag: rpcResult.etag,
+                height: rpcResult.sourceHeight ?? rpcResult.height,
+                providerId: rpcResult.providerId,
+                release() {},
+                sourceHeight: rpcResult.sourceHeight,
+                sourceWidth: rpcResult.sourceWidth,
+                status: "ready",
+                url: appendCacheBustQuery(directVaultUrl, cacheBustToken),
+                width: rpcResult.sourceWidth ?? rpcResult.width,
+            };
+        }
+    }
+    return convertRpcResolutionToClientResult(rpcResult, globalObject);
+}
+
+/**
+ * Converts a base64 RPC `ThumbnailResolution` into a `ThumbnailClientResult` with a `release()` hook.
+ * @param {ThumbnailResolution} rpcResult Validated RPC payload.
+ * @param {StratomiconGlobalObject} globalObject Runtime globals.
+ * @returns {ThumbnailClientResult}
+ */
+function convertRpcResolutionToClientResult(rpcResult, globalObject) {
+    if (rpcResult.status === "unsupported") {
+        return {
+            animated: rpcResult.animated,
+            mimeType: rpcResult.mimeType,
+            status: "unsupported",
+        };
+    }
+    const created = createImageUrlFromBase64(
+        rpcResult.bytesBase64,
+        rpcResult.contentType,
+        globalObject
+    );
+    return {
+        animated: rpcResult.animated,
+        cacheHit: rpcResult.cacheHit,
+        contentType: rpcResult.contentType,
+        etag: rpcResult.etag,
+        height: rpcResult.height,
+        providerId: rpcResult.providerId,
+        release: created.release,
+        sourceHeight: rpcResult.sourceHeight,
+        sourceWidth: rpcResult.sourceWidth,
+        status: "ready",
+        url: created.url,
+        width: rpcResult.width,
+    };
+}
+
+/**
+ * Maps an HTTP error status code to a fallback thumbnail error code when no custom header is present.
+ * @param {number} status HTTP status code.
+ * @returns {string}
+ */
+function statusToThumbnailErrorCode(status) {
+    if (status === 400) {
+        return "invalid_thumbnail_bucket";
+    }
+    if (status === 403) {
+        return "path_excluded";
+    }
+    if (status === 404) {
+        return "file_not_found";
+    }
+    if (status === 413) {
+        return "thumbnail_too_large";
+    }
+    if (status === 502) {
+        return "thumbnail_os_backend_failed";
+    }
+    if (status === 503) {
+        return "thumbnail_os_backend_unavailable";
+    }
+    if (status === 504) {
+        return "thumbnail_timeout";
+    }
+    return "thumbnail_load_failed";
+}
+
+/**
+ * Throws a typed `aborted` error when `signal` is already aborted.
+ * @param {AbortSignal | null} signal Optional cancellation signal.
+ * @param {string} transportKind Transport identifier.
+ */
+function throwIfAborted(signal, transportKind) {
+    if (signal?.aborted) {
+        throw new TransportError("aborted", "Thumbnail request was aborted.", transportKind);
+    }
+}
+
+/**
+ * Ref-counts a shared `visibilitychange` listener on `documentObject` to restore trimmed images.
+ * @param {Document | null} documentObject Target document.
+ */
+function acquireVisibilityListener(documentObject) {
+    if (!documentObject || typeof documentObject.addEventListener !== "function") {
+        return;
+    }
+    const existing = VISIBILITY_LISTENERS_BY_DOCUMENT.get(documentObject);
+    if (existing) {
+        existing.count += 1;
+        return;
+    }
+    const onVisibilityChange = () => {
+        if (documentObject.visibilityState === "visible") {
+            for (const entry of [...ACTIVE_THUMBNAIL_BINDINGS]) {
+                try {
+                    entry.restoreIfTrimmed();
+                } catch {
+                    // Isolate individual restore errors.
+                }
+            }
+        }
+    };
+    documentObject.addEventListener("visibilitychange", onVisibilityChange);
+    VISIBILITY_LISTENERS_BY_DOCUMENT.set(documentObject, {
+        cleanup() {
+            documentObject.removeEventListener("visibilitychange", onVisibilityChange);
+        },
+        count: 1,
+    });
+}
+
+/**
+ * Releases one reference to the shared `visibilitychange` listener for `documentObject`.
+ * @param {Document | null} documentObject Target document.
+ */
+function releaseVisibilityListener(documentObject) {
+    if (!documentObject) {
+        return;
+    }
+    const existing = VISIBILITY_LISTENERS_BY_DOCUMENT.get(documentObject);
+    if (!existing) {
+        return;
+    }
+    existing.count -= 1;
+    if (existing.count <= 0) {
+        VISIBILITY_LISTENERS_BY_DOCUMENT.delete(documentObject);
+        existing.cleanup();
+    }
+}

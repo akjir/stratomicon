@@ -248,6 +248,199 @@ interface SyncRuleSpec {
     watchExternalChanges: string;
 }
 
+/** Declarative WASM `thumbnail_provider` manifest entry (`STRAT-PLUGIN`). */
+interface ThumbnailProviderSpec {
+    extensions: string[];
+    id: string;
+    mimeTypes: string[];
+    priority: number;
+    supportsSystemFiles: boolean;
+    wasmCommand: string;
+}
+
+/** Discrete thumbnail size bucket (`sm`=64px, `md`=256px, `lg`=512px, `xl`=1024px). */
+type ThumbnailSizeBucket = "lg" | "md" | "sm" | "xl";
+
+/** Target descriptor accepted by `context.thumbnails` and `context.previews`. */
+type ThumbnailTarget =
+    | { kind: "system"; path: string }
+    | { kind: "vault"; relativePath: string };
+
+/** Options accepted by `context.thumbnails.request`. */
+interface ThumbnailRequestOptions {
+    cacheBustToken?: string | number | null;
+    preserveAnimation?: boolean;
+    signal?: AbortSignal | null;
+    size?: ThumbnailSizeBucket;
+    target: ThumbnailTarget;
+}
+
+/** Ready or unsupported wire RPC payload returned by `getVaultThumbnail` / `pluginGetSystemThumbnail`. */
+type ThumbnailResolution =
+    | {
+          animated: boolean;
+          bytesBase64: string;
+          cacheHit: boolean;
+          contentType: string;
+          etag: string;
+          height: number;
+          providerId: string;
+          sourceHeight: number | null;
+          sourceWidth: number | null;
+          status: "ready";
+          width: number;
+      }
+    | {
+          animated: boolean;
+          mimeType: string;
+          status: "unsupported";
+      };
+
+/** Ready or unsupported client result returned by `context.thumbnails.request`. */
+type ThumbnailClientResult =
+    | {
+          animated: boolean;
+          cacheHit: boolean;
+          contentType: string;
+          etag: string;
+          height: number;
+          providerId: string;
+          release: () => void;
+          sourceHeight: number | null;
+          sourceWidth: number | null;
+          status: "ready";
+          url: string;
+          width: number;
+      }
+    | {
+          animated: boolean;
+          mimeType: string;
+          status: "unsupported";
+      };
+
+/** Desktop capability-token response returned by `pluginResolveSystemThumbnailToken`. */
+type ResolvedSystemThumbnailToken =
+    | {
+          animated: boolean;
+          cacheHit: boolean;
+          contentType: string;
+          etag: string;
+          height: number;
+          providerId: string;
+          sourceHeight: number | null;
+          sourceWidth: number | null;
+          status: "ready";
+          token: string;
+          width: number;
+      }
+    | {
+          animated: boolean;
+          mimeType: string;
+          status: "unsupported";
+      }
+    | {
+          relativePath: string;
+          status: "vault_file";
+      };
+
+/** Observable disk usage statistics across both segregated thumbnail cache partitions. */
+interface ThumbnailCacheStats {
+    maxCacheBytes: number;
+    systemBytes: number;
+    systemEntries: number;
+    totalBytes: number;
+    totalEntries: number;
+    vaultBytes: number;
+    vaultEntries: number;
+}
+
+/** Summary returned by `clearThumbnailCache`. */
+interface ThumbnailClearReport {
+    removedBytes: number;
+    removedEntries: number;
+}
+
+/** Semantic category of a Tier B structured `FilePreview`. */
+type FilePreviewKind =
+    | "archive"
+    | "audio"
+    | "binary"
+    | "document"
+    | "folder"
+    | "image"
+    | "pdf"
+    | "text"
+    | "video";
+
+/** One metadata chip attached to a Tier B `FilePreview`. */
+interface PreviewMetadataItem {
+    key: string;
+    label: string;
+    value: string;
+}
+
+/** Structured pure-data Tier B preview returned by `context.previews.inspect`. */
+interface FilePreview {
+    animated: boolean;
+    coverRelativePath: string | null;
+    excerptLines: string[];
+    fileName: string;
+    height: number | null;
+    kind: FilePreviewKind;
+    metadata: PreviewMetadataItem[];
+    mimeType: string;
+    sizeBytes: number;
+    thumbnailSupported: boolean;
+    title: string;
+    width: number | null;
+}
+
+/** Options accepted by `context.thumbnails.bindImage`. */
+interface ThumbnailBindImageOptions {
+    cacheBustToken?: string | number | null;
+    lazy?: boolean;
+    onError?: (error: unknown) => void;
+    onLoaded?: (meta: {
+        animated: boolean;
+        cacheHit: boolean;
+        contentType: string;
+        etag: string;
+        height: number;
+        providerId: string;
+        sourceHeight: number | null;
+        sourceWidth: number | null;
+        url: string;
+        width: number;
+    }) => void;
+    onUnsupported?: (info: { animated: boolean; mimeType: string }) => void;
+    preserveAnimation?: boolean;
+    signal?: AbortSignal | null;
+    size?: ThumbnailSizeBucket;
+    target: ThumbnailTarget;
+}
+
+/** Lifecycle controller returned by `context.thumbnails.bindImage`. */
+interface ThumbnailImageBinding {
+    dispose: () => void;
+    reload: (nextOptions?: Partial<ThumbnailBindImageOptions>) => void;
+    restoreIfTrimmed: () => void;
+    trimMemory: () => void;
+}
+
+/** Central capability-scoped thumbnail API exposed at `context.thumbnails`. */
+interface PluginThumbnailsApi {
+    bindImage: (
+        imageElement: HTMLImageElement,
+        options: ThumbnailBindImageOptions
+    ) => ThumbnailImageBinding;
+    request: (options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>;
+}
+
+/** Central capability-scoped Tier B structured preview API exposed at `context.previews`. */
+interface PluginPreviewsApi {
+    inspect: (request: { target: ThumbnailTarget } | ThumbnailTarget) => Promise<FilePreview>;
+}
+
 /** Effective resolved sync rules returned for a vault file path. */
 interface ResolvedSyncRules {
     pluginId: string | null;

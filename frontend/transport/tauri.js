@@ -29,7 +29,9 @@ import {
     bindSharedRpcMethods,
     resolvePluginAssetUrl,
     resolveSystemFileUrl,
+    resolveSystemThumbnailUrl,
     resolveVaultFileUrl,
+    resolveVaultThumbnailUrl,
 } from "./shared.js";
 import {
     subscribeTauriCoreEvents,
@@ -151,8 +153,14 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         resolveSystemFileUrl(token) {
             return resolveSystemFileUrl(`${protocolOrigin}/system-file`, token);
         },
+        resolveSystemThumbnailUrl(token) {
+            return resolveSystemThumbnailUrl(`${protocolOrigin}/thumb/system`, token);
+        },
         resolveVaultFileUrl(relativePath) {
             return resolveVaultFileUrl(`${protocolOrigin}/vault`, relativePath);
+        },
+        resolveVaultThumbnailUrl(bucket, relativePath) {
+            return resolveVaultThumbnailUrl(`${protocolOrigin}/thumb/vault`, bucket, relativePath);
         },
         async saveFile(options = {}) {
             const payload = await invoke("save_file", {
@@ -218,6 +226,7 @@ function createTauriCoreExecutors(invoke) {
         beginChangeGroup: (args) => invoke("begin_change_group", args),
         cancelChangeGroup: (args) => invoke("cancel_change_group", args),
         clearLogs: () => invoke("clear_logs"),
+        clearThumbnailCache: () => invoke("clear_thumbnail_cache"),
         clearWorkspaceState: () => invoke("clear_workspace_state"),
         closeVault: () => invoke("close_vault"),
         configureWebdavSync: (args) => invoke("configure_webdav_sync", args),
@@ -247,10 +256,13 @@ function createTauriCoreExecutors(invoke) {
         getSyncConflict: (args) => invoke("get_sync_conflict", args),
         getSyncRulesFor: (args) => invoke("get_sync_rules_for", args),
         getSyncStatus: () => invoke("get_sync_status"),
+        getThumbnailCacheStats: () => invoke("get_thumbnail_cache_stats"),
         getVaultSnapshot: () => invoke("get_vault_snapshot"),
+        getVaultThumbnail: (args) => invoke("get_vault_thumbnail", args),
         getWebdavSyncConfig: () => invoke("get_webdav_sync_config"),
         getWorkspaceState: () => invoke("get_workspace_state"),
         insertBlockAfter: (args) => invoke("insert_block_after", args),
+        inspectVaultFilePreview: (args) => invoke("inspect_vault_file_preview", args),
         invokePluginCommand: (args) => invoke("invoke_plugin_command", args),
         listDocumentHistory: (args) => invoke("list_document_history", args),
         listEntities: (args) => invoke("list_entities", args),
@@ -285,7 +297,9 @@ function createTauriCoreExecutors(invoke) {
         pluginGetLogs: (args) => invoke("plugin_get_logs", args),
         pluginGetLogsSince: (args) => invoke("plugin_get_logs_since", args),
         pluginGetSyncRulesFor: (args) => invoke("plugin_get_sync_rules_for", args),
+        pluginGetVaultThumbnail: (args) => invoke("plugin_get_vault_thumbnail", args),
         pluginGetWorkspaceState: (args) => invoke("plugin_get_workspace_state", args),
+        pluginInspectVaultFilePreview: (args) => invoke("plugin_inspect_vault_file_preview", args),
         pluginListLogFiles: (args) => invoke("plugin_list_log_files", args),
         pluginLogBatch: (args) => invoke("plugin_log_batch", args),
         pluginLogEvent: (args) => invoke("plugin_log_event", args),

@@ -253,7 +253,12 @@ sync_android_source_overlay() {
 
     mkdir -p "$main_dir" "$kotlin_dir"
     cp "${ANDROID_OVERLAY_DIR}/AndroidManifest.xml" "${main_dir}/AndroidManifest.xml"
-    cp "${ANDROID_OVERLAY_DIR}/MainActivity.kt" "${kotlin_dir}/MainActivity.kt"
+    local kt_file
+    for kt_file in "${ANDROID_OVERLAY_DIR}"/*.kt; do
+        if [[ -f "$kt_file" ]]; then
+            cp "$kt_file" "${kotlin_dir}/$(basename "$kt_file")"
+        fi
+    done
 
     if [[ -d "${ANDROID_OVERLAY_DIR}/res" ]]; then
         cp -R "${ANDROID_OVERLAY_DIR}/res/." "${main_dir}/res/"

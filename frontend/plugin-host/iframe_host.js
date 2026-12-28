@@ -49,6 +49,10 @@ import {
     loadPluginModuleGraph,
     resolveContainedPluginModulePath,
 } from "./sandbox_modules.js";
+import {
+    createSandboxThumbnailRpcHandler,
+    createScopedPluginPreviewsApi,
+} from "./thumbnails.js";
 
 const DEFAULT_BEFORE_CLOSE_TIMEOUT_MS = 2_000;
 const DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS = 15_000;
@@ -151,6 +155,10 @@ export function mountSandboxedPluginIframe(container, options) {
         options.scopedSystemFs !== undefined
             ? options.scopedSystemFs
             : createScopedPluginSystemFsApi(options.transport, plugin);
+    const scopedPreviews =
+        options.scopedPreviews ?? createScopedPluginPreviewsApi(options.transport, plugin);
+    const scopedThumbnailRpc =
+        options.scopedThumbnailRpc ?? createSandboxThumbnailRpcHandler(options.transport, plugin);
 
     const frameDocument = buildSandboxFrameDocument();
     const initialElements = buildSandboxHostElements(documentObject, {
@@ -317,8 +325,10 @@ export function mountSandboxedPluginIframe(container, options) {
             scopedConfig,
             scopedFiles,
             scopedLog,
+            scopedPreviews,
             scopedState: options.scopedState ?? null,
             scopedSystemFs,
+            scopedThumbnailRpc,
             scopedTransport,
             sendEvent: (eventName, payload) =>
                 sessionId === sessionGeneration ? sendEvent(eventName, payload) : false,

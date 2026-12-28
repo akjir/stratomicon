@@ -99,6 +99,7 @@ mod tests {
 
     fn materialize_probe_path(route_template: &str) -> String {
         route_template
+            .replace("{bucket}", "md")
             .replace("{entity_id}", "0000000000")
             .replace("{plugin_id}", "missing-plugin")
             .replace("{*asset_path}", "ui/index.js")

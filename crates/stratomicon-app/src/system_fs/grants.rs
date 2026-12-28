@@ -358,6 +358,42 @@ pub(crate) fn validate_open_system_path(raw_path: &str) -> Result<std::path::Pat
     }
 }
 
+/// Opens a regular non-symlink desktop file and verifies its pinned `(device, inode)` on Unix.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsInvalidPath`] when the file is missing, symlinked, swapped, or not regular.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn open_verified_pinned_regular_file(
+    canonical_path: &Path,
+    #[cfg(unix)] expected_device: u64,
+    #[cfg(unix)] expected_inode: u64,
+) -> Result<(File, Metadata), IpcError> {
+    let file = open_verified_regular_file(canonical_path)?;
+    let metadata = file.metadata().map_sysfs_io()?;
+    #[cfg(unix)]
+    if metadata.dev() != expected_device || metadata.ino() != expected_inode {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Ok((file, metadata))
+}
+
+/// Verifies `path` is a real non-symlink directory and returns its canonical path.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when `path` is a symlink, not a directory, missing, or unreadable.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn verify_non_symlink_directory(path: &Path) -> Result<PathBuf, IpcError> {
+    let _verified = super::shared::open_verified_directory(path)?;
+    let canonical = fs::canonicalize(path).map_sysfs_io()?;
+    let canonical_meta = fs::symlink_metadata(&canonical).map_sysfs_io()?;
+    if !canonical_meta.is_dir() || canonical_meta.file_type().is_symlink() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Ok(canonical)
+}
+
 /// Evaluates conditional `HEAD` headers (`304`, `206`, `416`, `200`) for one verified grant
 /// without reading body bytes.
 ///

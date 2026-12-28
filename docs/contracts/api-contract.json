@@ -39,6 +39,14 @@
       "httpPath": "/api/files/raw/{*relative_path}",
       "id": "vault_file_raw",
       "tauriBinding": "stratomicon-plugin://vault/{*relative_path}"
+    },
+    {
+      "description": "Conditional ETag (304) and sanitized PNG vault thumbnail delivery with metadata headers and strict failure status codes.",
+      "frontendMethod": "resolveVaultThumbnailUrl",
+      "httpMethod": "GET",
+      "httpPath": "/api/thumbnails/vault/{bucket}/{*relative_path}",
+      "id": "vault_thumbnail_raw",
+      "tauriBinding": "stratomicon-plugin://thumb/vault/{bucket}/{*relative_path}"
     }
   ],
   "commands": [
@@ -218,6 +226,43 @@
         },
         "tauri": {
           "command": "clear_logs",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "clear_thumbnail_cache"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "clearThumbnailCache",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "clear_thumbnail_cache",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ThumbnailClearReportDto",
+      "securityBoundary": "runtime_maintenance",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/thumbnails/clear"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "clear_thumbnail_cache",
           "enabled": true
         }
       }
@@ -1489,6 +1534,42 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_thumbnail_cache_stats"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getThumbnailCacheStats",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_thumbnail_cache_stats",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ThumbnailCacheStatsDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/thumbnails/stats"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_thumbnail_cache_stats",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "vault",
       "coreBridge": {
         "exposed": true,
@@ -1523,6 +1604,55 @@
         },
         "tauri": {
           "command": "get_vault_snapshot",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_vault_thumbnail"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_thumbnail_bucket",
+        "io_error",
+        "path_excluded",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "thumbnail_invalid_output",
+        "thumbnail_os_backend_failed",
+        "thumbnail_os_backend_unavailable",
+        "thumbnail_provider_failed",
+        "thumbnail_timeout",
+        "thumbnail_too_large",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getVaultThumbnail",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_vault_thumbnail",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string, size: string }",
+      "responseType": "ThumbnailResolutionDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/thumbnails/vault"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_vault_thumbnail",
           "enabled": true
         }
       }
@@ -1655,6 +1785,52 @@
         },
         "tauri": {
           "command": "insert_block_after",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "inspect_vault_file_preview"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "path_excluded",
+        "preview_unavailable",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "inspectVaultFilePreview",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "inspect_vault_file_preview",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "FilePreviewDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/previews/vault"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "relativePath"
+          ],
+          "toolName": "get_file_preview"
+        },
+        "tauri": {
+          "command": "inspect_vault_file_preview",
           "enabled": true
         }
       }
@@ -3313,6 +3489,108 @@
       }
     },
     {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_thumbnail_bucket",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_unavailable",
+        "thumbnail_invalid_output",
+        "thumbnail_os_backend_failed",
+        "thumbnail_os_backend_unavailable",
+        "thumbnail_provider_failed",
+        "thumbnail_timeout",
+        "thumbnail_too_large"
+      ],
+      "frontend": {
+        "method": "pluginGetSystemThumbnail",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_get_system_thumbnail",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, size: string, preserveAnimation?: boolean }",
+      "responseType": "ThumbnailResolutionDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_system_thumbnail",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_vault_thumbnail"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "invalid_thumbnail_bucket",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "thumbnail_invalid_output",
+        "thumbnail_os_backend_failed",
+        "thumbnail_os_backend_unavailable",
+        "thumbnail_provider_failed",
+        "thumbnail_timeout",
+        "thumbnail_too_large",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginGetVaultThumbnail",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_get_vault_thumbnail",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string, size: string }",
+      "responseType": "ThumbnailResolutionDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/thumbnails/vault"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_vault_thumbnail",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "workspace",
       "coreBridge": {
         "exposed": true,
@@ -3397,6 +3675,95 @@
         },
         "tauri": {
           "command": "plugin_import_vault_file",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "file_not_found",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "preview_unavailable",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginInspectSystemFilePreview",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_inspect_system_file_preview",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string }",
+      "responseType": "FilePreviewDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_inspect_system_file_preview",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_inspect_vault_file_preview"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "preview_unavailable",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginInspectVaultFilePreview",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "plugin_inspect_vault_file_preview",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string }",
+      "responseType": "FilePreviewDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/previews/vault"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_inspect_vault_file_preview",
           "enabled": true
         }
       }
@@ -3875,6 +4242,56 @@
         },
         "tauri": {
           "command": "plugin_resolve_system_file_open",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "file_not_found",
+        "invalid_thumbnail_bucket",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_unavailable",
+        "thumbnail_invalid_output",
+        "thumbnail_os_backend_failed",
+        "thumbnail_os_backend_unavailable",
+        "thumbnail_provider_failed",
+        "thumbnail_timeout",
+        "thumbnail_too_large"
+      ],
+      "frontend": {
+        "method": "pluginResolveSystemThumbnailToken",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_resolve_system_thumbnail_token",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, size: string, preserveAnimation?: boolean }",
+      "responseType": "ResolvedSystemThumbnailTokenDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_resolve_system_thumbnail_token",
           "enabled": true
         }
       }
@@ -7749,6 +8166,12 @@
       "source": "app"
     },
     {
+      "code": "invalid_thumbnail_bucket",
+      "description": "Requested thumbnail size bucket was not one of sm, md, lg, or xl.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
       "code": "invalid_tool_arguments",
       "description": "MCP tool arguments failed declared JSON Schema validation.",
       "httpStatus": 400,
@@ -8073,6 +8496,12 @@
       "source": "plugin"
     },
     {
+      "code": "preview_unavailable",
+      "description": "Tier B structured preview could not be produced for the requested target.",
+      "httpStatus": 422,
+      "source": "core"
+    },
+    {
       "code": "raw_text_file_too_large",
       "description": "Raw text file exceeded the maximum editable byte limit.",
       "httpStatus": 413,
@@ -8262,6 +8691,48 @@
       "code": "target_path_is_file",
       "description": "Target folder path collides with an existing regular file.",
       "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "thumbnail_invalid_output",
+      "description": "OS thumbnail backend or plugin WASM provider emitted corrupt, oversized, or non-PNG bytes.",
+      "httpStatus": 502,
+      "source": "core"
+    },
+    {
+      "code": "thumbnail_os_backend_failed",
+      "description": "Operating system thumbnail backend failed while rendering the requested file.",
+      "httpStatus": 502,
+      "source": "core"
+    },
+    {
+      "code": "thumbnail_os_backend_unavailable",
+      "description": "Operating system thumbnail backend is unavailable or has no configured thumbnailers.",
+      "httpStatus": 503,
+      "source": "core"
+    },
+    {
+      "code": "thumbnail_provider_failed",
+      "description": "Plugin WASM thumbnail_provider trapped or returned an operational error.",
+      "httpStatus": 502,
+      "source": "core"
+    },
+    {
+      "code": "thumbnail_timeout",
+      "description": "Thumbnail generation exceeded its bounded wall-clock timeout.",
+      "httpStatus": 504,
+      "source": "core"
+    },
+    {
+      "code": "thumbnail_too_large",
+      "description": "Source file exceeded the configured maximum byte size for thumbnail generation.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "thumbnail_unsupported_type",
+      "description": "Neither active plugin providers nor the OS thumbnail backend support this file type.",
+      "httpStatus": 422,
       "source": "core"
     },
     {

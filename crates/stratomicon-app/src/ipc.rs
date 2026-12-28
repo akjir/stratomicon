@@ -12,7 +12,10 @@ use stratomicon_core::{
     MutationSource, PluginPermission, RuntimeMode, SystemFileDispatch, VaultContainmentCheck,
     DEFAULT_SERVER_BIND_ADDRESS,
 };
-use stratomicon_protocol::{ConditionalBinaryResponse, CoreBridge};
+use stratomicon_protocol::{
+    ConditionalBinaryResponse, ConditionalThumbnailResponse, CoreBridge, FilePreviewDto,
+    ThumbnailResolutionDto,
+};
 
 use crate::dto::{
     PluginDescriptorDto, ResolvedSystemFileOpenDto, RuntimeStatusDto, ServerStatusDto,
@@ -20,6 +23,9 @@ use crate::dto::{
 };
 use crate::server_manager::EmbeddedServerManager;
 use crate::system_fs::{self, JobLease, SystemFsRuntime};
+use crate::thumbnails_system::{
+    self, ResolvedSystemThumbnailTokenDto, SystemThumbnailGrantRegistry,
+};
 use crate::window_state::WindowStateTracker;
 
 pub use crate::error::IpcError;
@@ -31,6 +37,7 @@ pub struct AppState {
     bridge: CoreBridge,
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
+    thumbnail_grants: Arc<SystemThumbnailGrantRegistry>,
     window_close_flush_started: Arc<AtomicBool>,
     window_frame_native: Arc<AtomicBool>,
     window_state: Arc<WindowStateTracker>,
@@ -42,12 +49,14 @@ impl AppState {
     pub fn new(mode: RuntimeMode) -> Self {
         let bridge = CoreBridge::new(mode, MutationSource::Ui);
         let system_fs = Arc::new(SystemFsRuntime::new());
-        subscribe_system_fs_revocations(&bridge, &system_fs);
+        let thumbnail_grants = Arc::new(SystemThumbnailGrantRegistry::new());
+        subscribe_system_fs_revocations(&bridge, &system_fs, &thumbnail_grants);
         Self {
             allow_window_close: Arc::new(AtomicBool::new(false)),
             bridge,
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
+            thumbnail_grants,
             window_close_flush_started: Arc::new(AtomicBool::new(false)),
             window_frame_native: Arc::new(AtomicBool::new(cfg!(target_os = "android"))),
             window_state: Arc::new(WindowStateTracker::new()),
@@ -341,6 +350,83 @@ impl AppState {
         self.system_fs.revoke_grant_token(token)
     }
 
+    /// Resolves a desktop system file thumbnail into base64 PNG (or bounded animated) bytes for
+    /// sandboxed iframe RPC (`system_fs:read`, desktop-only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when permission is denied, path is unsafe/excluded, or generation fails.
+    pub fn plugin_get_system_thumbnail(
+        &self,
+        plugin_id: &str,
+        raw_path: &str,
+        bucket_name: &str,
+        preserve_animation: bool,
+    ) -> Result<ThumbnailResolutionDto, IpcError> {
+        thumbnails_system::plugin_get_system_thumbnail(
+            &self.bridge,
+            plugin_id,
+            raw_path,
+            bucket_name,
+            preserve_animation,
+        )
+    }
+
+    /// Builds a pure-data Tier B structured preview for a validated desktop file or directory
+    /// (`system_fs:read`, desktop-only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when permission is denied, path is unsafe/excluded, or reading fails.
+    pub fn plugin_inspect_system_file_preview(
+        &self,
+        plugin_id: &str,
+        raw_path: &str,
+    ) -> Result<FilePreviewDto, IpcError> {
+        thumbnails_system::plugin_inspect_system_file_preview(&self.bridge, plugin_id, raw_path)
+    }
+
+    /// Generates/caches a desktop system file thumbnail and mints a bounded capability token for
+    /// `stratomicon-plugin://thumb/system/<token>` (`system_fs:read`, desktop-only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when permission is denied, path is unsafe/excluded, or generation fails.
+    pub fn plugin_resolve_system_thumbnail_token(
+        &self,
+        plugin_id: &str,
+        raw_path: &str,
+        bucket_name: &str,
+        preserve_animation: bool,
+    ) -> Result<ResolvedSystemThumbnailTokenDto, IpcError> {
+        thumbnails_system::plugin_resolve_system_thumbnail_token(
+            &self.bridge,
+            &self.thumbnail_grants,
+            plugin_id,
+            raw_path,
+            bucket_name,
+            preserve_animation,
+        )
+    }
+
+    /// Reads conditional bytes for `stratomicon-plugin://thumb/system/<token>` verifying grant validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the token is invalid, revoked, unauthorized, or generation fails.
+    pub(crate) fn read_system_thumbnail_grant_conditional(
+        &self,
+        token: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalThumbnailResponse, IpcError> {
+        thumbnails_system::read_system_thumbnail_grant_conditional(
+            &self.bridge,
+            &self.thumbnail_grants,
+            token,
+            if_none_match,
+        )
+    }
+
     /// Cancels an active desktop System-FS job owned by `plugin_id`, requiring any active
     /// `system_fs:*` permission (`system_fs:read`, `system_fs:write`, or `system_fs:trash`).
     ///
@@ -438,6 +524,7 @@ impl AppState {
         self.system_fs.unwatch_all_for_plugins(&revoked_plugin_ids);
         self.system_fs.cancel_jobs_for_descriptors(&descriptors);
         self.system_fs.revoke_grants_for_descriptors(&descriptors);
+        self.thumbnail_grants.revoke_for_descriptors(&descriptors);
         Ok(descriptors)
     }
 
@@ -463,6 +550,7 @@ impl AppState {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
             self.system_fs.cancel_all_jobs_for_plugin(&descriptor.id);
             self.system_fs.revoke_grants_for_plugin(&descriptor.id);
+            self.thumbnail_grants.revoke_for_caller(&descriptor.id);
         }
         Ok(descriptor)
     }
@@ -488,6 +576,7 @@ impl AppState {
         {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
             self.system_fs.revoke_grants_for_caller(&descriptor.id);
+            self.thumbnail_grants.revoke_for_caller(&descriptor.id);
         }
         self.system_fs.cancel_unauthorized_jobs_for_plugin(
             &descriptor.id,
@@ -709,6 +798,7 @@ impl AppState {
 fn handle_system_fs_revocation_event(
     envelope: &CoreEventEnvelope,
     runtime: &Arc<SystemFsRuntime>,
+    thumbnail_grants: &Arc<SystemThumbnailGrantRegistry>,
     weak_core: &std::sync::Weak<Mutex<stratomicon_core::CoreApi>>,
 ) {
     match &envelope.event {
@@ -716,9 +806,11 @@ fn handle_system_fs_revocation_event(
             runtime.unwatch_all();
             runtime.cancel_all_jobs();
             runtime.revoke_all_grants();
+            thumbnail_grants.revoke_all();
         }
         CoreEvent::VaultOpened { .. } => {
             runtime.revoke_all_grants();
+            thumbnail_grants.revoke_all();
         }
         #[cfg(not(target_os = "android"))]
         CoreEvent::PluginsChanged => {
@@ -745,12 +837,19 @@ fn handle_system_fs_revocation_event(
 }
 
 /// Subscribes `system_fs` to core plugin and vault-close events without creating reference cycles.
-fn subscribe_system_fs_revocations(bridge: &CoreBridge, system_fs: &Arc<SystemFsRuntime>) {
+fn subscribe_system_fs_revocations(
+    bridge: &CoreBridge,
+    system_fs: &Arc<SystemFsRuntime>,
+    thumbnail_grants: &Arc<SystemThumbnailGrantRegistry>,
+) {
     let weak_system_fs = Arc::downgrade(system_fs);
+    let weak_thumbnail_grants = Arc::downgrade(thumbnail_grants);
     let weak_core = Arc::downgrade(&bridge.shared_core());
     let callback = Arc::new(move |envelope: &CoreEventEnvelope| {
-        if let Some(runtime) = weak_system_fs.upgrade() {
-            handle_system_fs_revocation_event(envelope, &runtime, &weak_core);
+        if let (Some(runtime), Some(grants)) =
+            (weak_system_fs.upgrade(), weak_thumbnail_grants.upgrade())
+        {
+            handle_system_fs_revocation_event(envelope, &runtime, &grants, &weak_core);
         }
     });
     let _ = bridge.subscribe_events(callback);

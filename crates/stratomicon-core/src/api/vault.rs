@@ -218,6 +218,7 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when the open vault's `SQLite` index fails to run memory trim pragmas.
     pub fn trim_memory(&mut self) -> Result<MemoryTrimReport, CoreError> {
+        self.thumbnails.shutdown_idle_workers();
         self.vault_session.trim_memory(
             &mut self.plugins,
             &mut self.events,

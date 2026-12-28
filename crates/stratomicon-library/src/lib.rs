@@ -19,6 +19,7 @@ pub mod path;
 pub mod path_exclusion;
 pub mod semver;
 pub mod sha256;
+pub mod thumbnail;
 pub mod time;
 pub mod uri;
 
@@ -66,6 +67,14 @@ pub use crate::sha256::{
     constant_time_eq_bytes, encode_hex_lower, is_valid_sha256_hex, sha256_bytes, sha256_hex,
     CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
     SHA256_DIGEST_BYTES, SHA256_HEX_LEN,
+};
+pub use crate::thumbnail::{
+    compute_thumbnail_cache_key, crc32_ieee, encode_posix_file_uri_bytes, inspect_image_header,
+    is_animated_image_bytes, is_potentially_animated_mime, md5_hex_lower,
+    read_png_freedesktop_metadata, sanitize_png_thumbnail, FreedesktopThumbnailMeta,
+    ImageHeaderInfo, SanitizedPng, ThumbnailBucket, ThumbnailFormatError,
+    MAX_STANDARD_THUMBNAIL_BYTES, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_OUTPUT_EDGE_PX,
+    MAX_THUMBNAIL_PNG_CHUNKS, THUMBNAIL_CACHE_KEY_DOMAIN,
 };
 pub use crate::time::{
     civil_from_days, days_from_civil, is_valid_nom_date, parse_utc_date_days,

@@ -26,6 +26,11 @@ import {
     createScopedPluginTransport,
 } from "../plugin-host/sandbox.js";
 import { purgePluginStylesheets } from "../plugin-host/style_registry.js";
+import {
+    createScopedPluginPreviewsApi,
+    createScopedPluginThumbnailsApi,
+    trimAllThumbnailBindings,
+} from "../plugin-host/thumbnails.js";
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
 import { createShellDeclarativeViewsManager } from "./declarative_views.js";
 import {
@@ -330,6 +335,7 @@ export function createShellPluginManager(context) {
         enqueuePluginPass("reconcile", plugins, reconcileOptions);
 
     const trimAllPluginRuntimes = () => {
+        trimAllThumbnailBindings();
         trimLazyPluginRuntimes();
         for (const handle of state.loadedPlugins.values()) {
             if (typeof handle.trimMemory === "function") {
@@ -663,6 +669,7 @@ async function loadSingleUiPlugin(
                     importPluginModule,
                     log: createPluginLogApi(scopedTransport, plugin.id),
                     plugin: cloneFrozenPluginSnapshot(plugin),
+                    previews: createScopedPluginPreviewsApi(state.transport, plugin),
                     shell: createShellApiForPlugin(
                         plugin,
                         registrationDisposers,
@@ -677,6 +684,9 @@ async function loadSingleUiPlugin(
                           )
                         : undefined,
                     systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
+                    thumbnails: createScopedPluginThumbnailsApi(state.transport, plugin, {
+                        globalObject,
+                    }),
                     transport: scopedTransport,
                     ui: STRATOMICON_UI,
                 });

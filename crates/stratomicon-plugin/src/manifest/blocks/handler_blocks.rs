@@ -16,8 +16,9 @@ use crate::manifest::blocks::args::{
 };
 use crate::manifest::types::{
     BlockHandlerSpec, EntityHandlerSpec, FileHandlerMode, FileHandlerSpec, LinkHandlerSpec,
-    LinkTargetKind, DEFAULT_HANDLER_PRIORITY, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
-    MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_HANDLER_TARGETS,
+    LinkTargetKind, ThumbnailProviderSpec, DEFAULT_HANDLER_PRIORITY,
+    MAX_MANIFEST_FILE_HANDLER_EXTENSIONS, MAX_MANIFEST_FILE_HANDLER_MIME_TYPES,
+    MAX_MANIFEST_HANDLER_TARGETS,
 };
 use crate::manifest::validate;
 
@@ -95,6 +96,28 @@ impl LinkHandlerAccumulator {
             priority: DEFAULT_HANDLER_PRIORITY,
             targets: Vec::new(),
             window_slot: None,
+        }
+    }
+}
+
+/// Internal accumulator populated while decoding a `thumbnail_provider` Top-Level Block.
+struct ThumbnailProviderAccumulator {
+    extensions: Vec<String>,
+    mime_types: Vec<String>,
+    priority: u32,
+    supports_system_files: bool,
+    wasm_command: Option<String>,
+}
+
+impl ThumbnailProviderAccumulator {
+    /// Creates an empty [`ThumbnailProviderAccumulator`] with canonical defaults.
+    const fn new() -> Self {
+        Self {
+            extensions: Vec::new(),
+            mime_types: Vec::new(),
+            priority: DEFAULT_HANDLER_PRIORITY,
+            supports_system_files: false,
+            wasm_command: None,
         }
     }
 }
@@ -210,6 +233,40 @@ pub(crate) fn parse_link_handler_block(block: &BlockNode) -> Result<LinkHandlerS
         priority: accumulator.priority,
         targets: accumulator.targets,
         window_slot,
+    })
+}
+
+/// Parses a `thumbnail_provider` Top-Level Block (`STRAT-PLUGIN 0.5.0-draft`).
+pub(crate) fn parse_thumbnail_provider_block(
+    block: &BlockNode,
+) -> Result<ThumbnailProviderSpec, PluginError> {
+    args::ensure_no_sub_blocks(block)?;
+    let mut seen_mask: u16 = 0;
+    let mut accumulator = ThumbnailProviderAccumulator::new();
+
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        apply_thumbnail_provider_field(&mut accumulator, &mut seen_mask, field)?;
+    }
+
+    if accumulator.extensions.is_empty() && accumulator.mime_types.is_empty() {
+        return Err(PluginError::ManifestMissingField {
+            field: "extensions",
+        });
+    }
+    let wasm_command = accumulator
+        .wasm_command
+        .ok_or(PluginError::ManifestMissingField {
+            field: "wasm_command",
+        })?;
+    Ok(ThumbnailProviderSpec {
+        extensions: accumulator.extensions,
+        mime_types: accumulator.mime_types,
+        priority: accumulator.priority,
+        supports_system_files: accumulator.supports_system_files,
+        wasm_command,
     })
 }
 
@@ -344,6 +401,48 @@ fn apply_link_handler_field(
                 return Err(PluginError::ManifestInvalidValue { line });
             }
             accumulator.window_slot = Some(raw.to_owned());
+        }
+        other => {
+            return Err(PluginError::ManifestUnexpectedDirective {
+                directive: other.to_owned(),
+                line,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Applies one direct field inside a `thumbnail_provider` block to `accumulator`.
+fn apply_thumbnail_provider_field(
+    accumulator: &mut ThumbnailProviderAccumulator,
+    seen_mask: &mut u16,
+    field: &FieldNode,
+) -> Result<(), PluginError> {
+    let line = field.location().line;
+    match field.name.as_str() {
+        "extensions" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_0, "extensions", line)?;
+            accumulator.extensions = parse_extensions_field(field)?;
+        }
+        "mime_types" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_1, "mime_types", line)?;
+            accumulator.mime_types = parse_mime_types_field(field)?;
+        }
+        "priority" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_2, "priority", line)?;
+            accumulator.priority = args::parse_u32_argument(field)?;
+        }
+        "supports_system_files" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_3, "supports_system_files", line)?;
+            accumulator.supports_system_files = args::parse_bool_argument(field)?;
+        }
+        "wasm_command" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_4, "wasm_command", line)?;
+            let raw = args::single_bare_argument(field)?;
+            if !is_valid_lowercase_identifier(raw) {
+                return Err(PluginError::InvalidCommandName);
+            }
+            accumulator.wasm_command = Some(raw.to_owned());
         }
         other => {
             return Err(PluginError::ManifestUnexpectedDirective {

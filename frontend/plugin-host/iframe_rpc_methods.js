@@ -97,8 +97,10 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         scopedConfig,
         scopedFiles = null,
         scopedLog,
+        scopedPreviews = null,
         scopedState = null,
         scopedSystemFs = null,
+        scopedThumbnailRpc = null,
         scopedTransport,
         sendEvent = null,
         sharedCommandState = null,
@@ -303,6 +305,18 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
 
     attachFilesRpcMethods(table, scopedFiles);
     attachSystemFsRpcMethods(table, scopedSystemFs, pluginId);
+    table.set("previews.inspect", (params) => {
+        if (typeof scopedPreviews?.inspect !== "function") {
+            throw bridgeError("transport_unavailable", "File preview inspection is unavailable.");
+        }
+        return scopedPreviews.inspect(isPlainObject(params) ? params : {});
+    });
+    table.set("thumbnails.request", (params) => {
+        if (typeof scopedThumbnailRpc !== "function") {
+            throw bridgeError("transport_unavailable", "Thumbnail service is unavailable.");
+        }
+        return scopedThumbnailRpc(isPlainObject(params) ? params : {});
+    });
     const dispatchCommandRun = (commandId) => {
         if (typeof sendEvent === "function") {
             sendEvent("shell:command-run", { commandId });

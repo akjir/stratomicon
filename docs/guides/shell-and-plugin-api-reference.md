@@ -38,6 +38,8 @@ Passed frozen (`Object.freeze`) to `activate(context)` in both Core plugins (`fr
 | `log` | `Readonly<PluginLogApi>` | Yes | Yes | Structured diagnostic logger stamped `PLUGIN:<plugin_id>` (Section 6.4). |
 | `state` | `Readonly<PluginStateApi>` | Yes | Yes | Disposable per-vault UI session state keyed by `windowId` (Section 6.5). |
 | `systemFs` | `Readonly<SystemFsHostApi>` | Yes | Yes | Desktop OS filesystem/launcher API gated by declared + hash-pinned host permissions (Section 6.6). |
+| `thumbnails` | `Readonly<PluginThumbnailsApi>` | Yes | Yes | Central OS-docked + WASM-extensible visual thumbnail loader (`request`, `bindImage`, `trimMemory`; Section 6.7). |
+| `previews` | `Readonly<PluginPreviewsApi>` | Yes | Yes | Central pure-data Tier B file and folder preview inspector (`inspect`; Section 6.7). |
 | `signal` | `AbortSignal` | Yes | Yes | Per-activation `AbortSignal`, aborted synchronously before `dispose()` on unload or reload. Pass to all plugin-wide listeners and check after every `await`. |
 | `documentObject` | `Document` | Host `document` | Iframe `document` | DOM document factory target; always pass to `context.ui.*` builders. |
 | `globalObject` | `Window` / `globalThis` | Host `window` | Iframe `window` | Window global for timers, `ResizeObserver`, and `getComputedStyle`. |
@@ -231,7 +233,7 @@ Every `plugin*` and `invokePluginCommand` call ignores any caller-supplied `plug
 | Permission / Origin Gate | Methods Available |
 | :--- | :--- |
 | **None (Active plugin)** | `kind`, `getActiveSchema()`, `pluginLogEvent(...)`, `pluginLogBatch(...)`, `pluginGetWorkspaceState()`, `pluginSaveWorkspaceState(...)`, `pluginClearWorkspaceState(...)`, `call(command, args)` (dispatched through 42-command allowlist below); Core also gets `hasEventStream` and `resolvePluginAssetUrl(_ignored, assetPath)`. |
-| **`file:read`** | `getChangeGroup(id)`, `getEntity(entityId)`, `getHistorySnapshot(entryId)`, `getLinkGraph(req?)`, `listDocumentHistory(req?)`, `listEntities(filter?)`, `listEntitiesPage(filter?)`, `listFolders()`, `listVaultFiles()`, `listVaultFilesPage(filter?)`, `openVaultFile(relativePath, mimeType?)`, `queryVault(query?)`, `readVaultFileBase64(relativePath)`, `validateRawNom(rawSource, relativePath?)`. Core also gets `openFileExternally(relativePath)`, `revealFileInExplorer(relativePath)`, and `resolveVaultFileUrl(relativePath)`. |
+| **`file:read`** | `getChangeGroup(id)`, `getEntity(entityId)`, `getHistorySnapshot(entryId)`, `getLinkGraph(req?)`, `listDocumentHistory(req?)`, `listEntities(filter?)`, `listEntitiesPage(filter?)`, `listFolders()`, `listVaultFiles()`, `listVaultFilesPage(filter?)`, `openVaultFile(relativePath, mimeType?)`, `pluginGetVaultThumbnail(_ignored, relativePath, size?)`, `pluginInspectVaultFilePreview(_ignored, relativePath)`, `queryVault(query?)`, `readVaultFileBase64(relativePath)`, `validateRawNom(rawSource, relativePath?)`. Core also gets `openFileExternally(relativePath)`, `revealFileInExplorer(relativePath)`, `resolveVaultFileUrl(relativePath)`, `resolveVaultThumbnailUrl(bucket, relativePath)`, and `resolveSystemThumbnailUrl(token)`. |
 | **`file:read` + `os:launch` (declared & hash-pinned) + interactive + `userActivation`** | External `openFileExternally(relativePath)` and `call("open_file_externally", ...)`. |
 | **`file:write`** | `appendBlock(req)`, `beginChangeGroup(req)`, `cancelChangeGroup(id, reason?)`, `createBinaryVaultFile(path, bytesBase64)`, `createEntity(req)`, `createFolder(path)`, `createRawTextFile(path, content?)`, `deleteBlock(req)`, `deleteEntity(id, expectedRev?, changeGroupId?)`, `finishChangeGroup(id)`, `insertBlockAfter(req)`, `moveBlock(req)`, `moveEntity(id, newPath, expectedRev?, changeGroupId?)`, `removeEntityField(req)`, `restoreDocumentVersion(req)`, `saveEntity(file, expectedRev, changeGroupId?)`, `saveRawNom(id, raw, expectedRev, changeGroupId?)`, `saveRawNomFile(path, raw, expectedRev)`, `saveRawTextFile(path, content, expectedRev)`, `setEntityField(req)`, `updateBlock(req)`, plus `pluginCopyVaultFile`, `pluginCreateBinaryVaultFile`, `pluginCreateRawTextFile`, `pluginDeleteFolder`, `pluginDeleteVaultFile`, `pluginMoveFolder`, `pluginMoveVaultFile`, `pluginRenameFolder` (and Core-only Tauri IPC `pluginImportVaultFile`). |
 | **`config:read` / `config:write`** | `pluginGetConfig(_ignored, scope, key?)`, `pluginSetConfigOption(_ignored, key, value, scope?)`, `pluginRemoveConfigOption(_ignored, key, scope?)`. |
@@ -286,13 +288,132 @@ Desktop Tauri IPC only (`cfg(not(target_os = "android"))`; omitted on HTTP/MCP/A
 | **`system_fs:trash`** | `trashEntries(paths)`, `listTrash()`, `restoreTrashEntries(ids)`, `emptyTrash()`. |
 | **`os:launch`** | `listOpenWithApps(path)`, `openWithApp(path, appId?)`, `openTerminal(directoryPath)`. |
 
+### 6.7 Central Thumbnails (`context.thumbnails`) and Tier B Previews (`context.previews`)
+
+Stratomicon provides one central, security-hardened visual thumbnail and structured file preview service shared by all Core plugins (`app-gallery`, `app-images`, `app-docs`), External sandboxed iframe plugins, `.nom` handlers, file handlers, and desktop `Files` plugins (`ADR-0004`, `STRAT-PLUGIN-026`).
+
+#### 6.7.1 `context.thumbnails` (`PluginThumbnailsApi`)
+
+| Member | Signature | Behavior and Invariants |
+| :--- | :--- | :--- |
+| `request` | `(options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>` | Resolves a single visual thumbnail for `options.target` (`{ kind: "vault", relativePath }` or desktop `{ kind: "system", path }`) at discrete bucket `options.size` (`"sm" = 128px`, `"md" = 256px` default, `"lg" = 512px`, `"xl" = 1024px`). Accepts optional `preserveAnimation?: boolean` (default `false`), `signal?: AbortSignal`, and `cacheBustToken?: string \| number \| null`. Returns frozen `{ status: "ready", url, width, height, sourceWidth, sourceHeight, contentType, animated, cacheHit, etag, providerId, release() }` or `{ status: "unsupported", animated, mimeType }`. Callers MUST call `result.release()` when done (revokes owned `blob:` URLs in sandboxed iframes or base64 fallback). |
+| `bindImage` | `(imageElement: HTMLImageElement, options: ThumbnailBindOptions) => ThumbnailImageBinding` | Managed leak-safe `<img>` controller: observes viewport visibility via `IntersectionObserver` (`rootMargin: "200px"`, disable with `lazy: false`), sets `data-thumbnail-state` (`"loading" \| "ready" \| "unsupported" \| "error"`), `data-thumbnail-animated` (`"true" \| "false"`), `data-thumbnail-provider`, and `data-thumbnail-error-code`, invokes optional `onLoaded`, `onUnsupported`, and `onError`, cancels stale loads monotonically, and integrates with `trimPluginMemory()` and `document.visibilitychange` automatic restore. Returns `{ dispose(), reload(nextOptions?), trimMemory(), restore() }`. |
+| `trimMemory` | `() => void` | Immediately detaches active managed thumbnail `<img>` sources and revokes owned `blob:` URLs for this plugin, preserving targets for automatic restore when visible again. |
+
+**Permission Gates and Transport Delivery:**
+- **Vault target (`{ kind: "vault", relativePath }`):** Requires manifest `file:read`; enforces `core.excluded_paths` fail-closed (`path_excluded`) and `vault_epoch`. Core plugins load direct cached URLs (`stratomicon-plugin://localhost/thumb/vault/<bucket>/<path>` on Tauri or `/api/thumbnails/vault/<bucket>/<path>` on HTTP, with `HEAD` metadata/error probing); External iframes (`connect-src 'none'`) receive bounded base64 payloads over `plugin-bridge/1` `"thumbnails.request"` and materialize local `blob:` URLs revoked automatically on teardown.
+- **Desktop `system` target (`{ kind: "system", path }`):** Desktop Tauri IPC only (`cfg(not(target_os = "android"))`). Requires declared AND hash-pinned approved `system_fs:read`. Rejects traversal, NUL/control/BiDi characters, and symlinks. Core plugins mint a single-file capability token (`plugin_resolve_system_thumbnail_token`, bounded `512`-entry LRU registry, revoked automatically on plugin disable, permission revoke, or vault change) and load `stratomicon-plugin://localhost/thumb/system/<token>` (`Cache-Control: no-store`, WebView-only CORS). External iframes receive bounded base64 PNG or animated raster payloads over `plugin-bridge/1` `"thumbnails.request"` (`plugin_get_system_thumbnail`) materialized as local `blob:` URLs.
+- **Animated Format Preservation (`preserveAnimation: true`):** Multi-frame `image/gif`, animated `image/webp`, and `image/apng`/`image/png` (`acTL` `num_frames > 1`) set `animated: true`. When `preserveAnimation: true` and the source file fits within bounded size limits (`<= 8 MiB` for RPC/iframe passthrough), the host delivers the validated native animated raster stream so animations play natively. `image/svg+xml`, HTML, and XHTML are **never** passed through as animated rasters (`animated: false`).
+- **Strict Error Contract (No Silent Fallback):** Operational errors propagate strictly as `TransportError` (and on `bindImage` via `onError(error)` + `data-thumbnail-error-code`):
+
+| Error Code | HTTP Status | Meaning and Recommended UI Handling |
+| :--- | :---: | :--- |
+| `status: "unsupported"` / `thumbnail_unsupported_type` | `422` | File type has no active WASM provider or OS thumbnailer. Render a clean static file-type icon (not an error banner). |
+| `thumbnail_os_backend_unavailable` | `503` | OS thumbnail backend is unavailable or has no configured thumbnailers. Surface diagnostic error badge/tooltip. |
+| `thumbnail_os_backend_failed` | `502` | OS thumbnailer exited non-zero or returned an error. Surface diagnostic error state (never fall back to raw file bytes). |
+| `thumbnail_provider_failed` | `502` | Matched plugin WASM `thumbnail_provider` trapped or failed. Surface diagnostic error state. |
+| `thumbnail_timeout` | `504` | Thumbnail rendering exceeded wall-clock timeout. Surface timeout state with manual retry action. |
+| `thumbnail_invalid_output` | `502` | Backend or provider produced corrupt, oversized (`> 2 MiB`), or non-PNG bytes. Surface error state. |
+| `thumbnail_too_large` | `413` | Source file exceeds `thumbnails.max_source_file_mb` (default `50 MB`). Display file-size badge / static icon. |
+| `invalid_thumbnail_bucket` | `400` | Caller passed a size outside `"sm" \| "md" \| "lg" \| "xl"`. Programming error. |
+| `path_excluded` | `403` | Vault path matches `core.excluded_paths` (zero existence oracle). |
+| `system_fs_unavailable` / `host_permission_approval_required` | N/A | Desktop `system` target requested on HTTP/Android or without approved `system_fs:read`. |
+
+#### 6.7.2 `context.previews` (`PluginPreviewsApi`)
+
+`await context.previews.inspect({ target })` returns a pure-data, bounded `FilePreview` DTO (`Promise<FilePreview>`) without invoking external OS thumbnailers or WASM:
+
+- **Vault targets** require `file:read` (enforcing `core.excluded_paths`); **desktop `system` targets** require declared + approved `system_fs:read` (Tauri desktop only).
+- **Returned `FilePreview` fields:**
+  - `kind: "nom_entity" | "text" | "image" | "pdf" | "audio" | "video" | "archive" | "folder" | "binary"`
+  - `mimeType: string`, `sizeBytes: number`, `modifiedAtMs: number | null`, `thumbnailSupported: boolean`, `animated: boolean`
+  - Optional dimensions: `width: number | null`, `height: number | null` (parsed directly from bounded image headers)
+  - Optional text fields (`kind === "text"`): `encoding: string | null`, `lineCount: number | null`, `textExcerpt: string | null` (bounded UTF-8 slice), `truncated: boolean`
+  - Optional `.nom` summary (`kind === "nom_entity"`): `nomSummary: { blockCount, directive, entityId, excerpt, tags, title } | null`
+  - Optional folder summary (`kind === "folder"`): `folderSummary: { childDirectoryCount, childFileCount, sampleNames, truncated } | null`
+
+#### 6.7.3 Authoring a Custom WASM `thumbnail_provider` Plugin
+
+Any plugin can extend Stratomicon's thumbnail pipeline for custom or domain-specific formats (for example `.kra`, `.psd`, `.stl`, `.epub`, `.blend`) by declaring `wasm` + `thumbnail_provider` in `plugin.nom`:
+
+```text
+    permissions wasm:execute
+
+    wasm wasm-main 2026-12-28T00:00:00Z {
+        path "thumb_provider.wasm"
+        mode required
+        commands render_thumbnail
+    }
+
+    thumbnail_provider tp-custom 2026-12-28T00:00:00Z {
+        extensions ".psd" ".kra"
+        mime_types "image/vnd.adobe.photoshop"
+        wasm_command render_thumbnail
+        priority 150
+        supports_system_files true
+    }
+```
+
+Inside `render_thumbnail`, the WASM guest reads the single file via ABI v2 `stratomicon_host::{file_size, read_file_slice}` (bounded to `48 MiB` RAM and `120M` fuel) and returns either `{ "status": "unsupported" }`, `{ "status": "ready", "format": "png", "bytesBase64": "...", "width": w, "height": h }`, or `{ "status": "ready", "format": "rgba8", "rgbaBase64": "...", "width": w, "height": h }` (automatically PNG-encoded and verified by the host).
+
+#### 6.7.4 Implementing a Desktop `Files` Plugin with Thumbnails and Previews
+
+A desktop `Files` plugin browsing both vault folders and OS directories via `context.systemFs` can integrate directly against this API without writing any image decoder, cache, or OS thumbnailer bridge:
+
+1. **Manifest (`plugin.nom`):** Declare `permissions file:read file:write system_fs:read system_fs:write system_fs:trash os:launch clipboard:read clipboard:write` and a `window_mode multi` `ui_slot` (`region window`).
+2. **Choose target discriminator per active root:**
+   - Inside a vault view: `const target = { kind: "vault", relativePath: entry.relativePath };`
+   - Inside a desktop filesystem view (`context.systemFs.listDirectory`): `const target = { kind: "system", path: entry.path };`
+3. **Bind virtualized grid or list cards with `context.thumbnails.bindImage`:**
+
+```js
+function mountFileTileThumbnail(context, cardImageElement, entry, densityBucket) {
+    const target =
+        entry.scope === "vault"
+            ? { kind: "vault", relativePath: entry.relativePath }
+            : { kind: "system", path: entry.path };
+
+    return context.thumbnails.bindImage(cardImageElement, {
+        cacheBustToken: entry.modifiedAtMs ?? null,
+        lazy: true,
+        preserveAnimation: true,
+        size: densityBucket, // "sm" (list), "md" (grid), "lg" (large grid), "xl" (quick preview)
+        target,
+        onLoaded({ animated, providerId }) {
+            cardImageElement.hidden = false;
+            cardImageElement.title = animated ? `Animated (${providerId})` : providerId;
+        },
+        onUnsupported() {
+            // Clean unsupported format (422): hide <img> and display monochrome filetype icon.
+            cardImageElement.hidden = true;
+        },
+        onError(error) {
+            // Strict operational failure (502/503/504/413): surface explicit error badge.
+            cardImageElement.hidden = true;
+            context.log.warn("files.thumbnail_failed", {
+                code: error?.code ?? "unknown",
+                path: entry.name,
+            });
+        },
+    });
+}
+```
+
+4. **Drive the Right Inspector / Quick-Preview drawer with `context.previews.inspect`:**
+   - On selection change, abort any previous `AbortController`, call `const preview = await context.previews.inspect({ target })`, check `if (signal.aborted) return;`, and render the structured pane by `preview.kind` (`.nom` title/tags/excerpt, syntax-safe monospace `preview.textExcerpt`, folder child counts + sample names, or media dimensions + high-res `"lg"` / `"xl"` `bindImage` preview when `preview.thumbnailSupported` is `true`).
+5. **Open files through authoritative Shell routing:**
+   - Vault files: `await context.shell.openVaultFile(entry.relativePath, { siblings })`.
+   - Desktop files: `const handled = await context.shell.openSystemFile(entry.path, { mimeType: entry.mimeType });`; if `handled` is `false` (`"none"` or unsupported viewer), offer or invoke `await context.systemFs.openWithApp(entry.path)` (requires `os:launch` + user gesture).
+6. **Memory and teardown hygiene:**
+   - Dispose each `ThumbnailImageBinding` when a virtualized row recycles (`binding.dispose()`), call `context.thumbnails.trimMemory()` inside `trimPluginMemory()` and hidden-tile handlers, and rely on `context.signal` / `windowContext.signal` abort guards after every `await`.
+
 ## 7. `.nom` Entity/Block Handlers and File Handlers
 
 Handler-only Web Component plugins omit `ui_slot` blocks and load lazily with `?v=<sha12>` only when a matching entity, block, or file extension opens.
 
 ### `.nom` Handler Custom Element Contract (`NomHandlerViewContext`)
 - **Lifecycle methods on element:** `setPluginContext(context)` (or `.pluginContext` property setter), `updateNomContext(nextNomContext)` (for incremental updates without remounting), and `disconnectedCallback()` (invoked once cleanly by host/browser without double invocation). Modules exporting `.nom` components implement `registerNomComponents(globalObject)`; heavy runtimes may also export module-level `disposePluginRuntime()` and `trimPluginMemory()`.
-- **Context fields:** Frozen `{ clipboard, config, handler, log, pluginId, resolveAssetUrl, signal, transport, ui, nom }` (`clipboard` exposes permission-gated `ShellClipboardApi` when available; `resolveAssetUrl` returns `null` in external sandboxes where `frame-src 'none'` applies).
+- **Context fields:** Frozen `{ clipboard, config, handler, log, pluginId, previews, resolveAssetUrl, signal, thumbnails, transport, ui, nom }` (`clipboard` exposes permission-gated `ShellClipboardApi` when available; `thumbnails` and `previews` expose the central scoped thumbnail/preview APIs; `resolveAssetUrl` returns `null` in external sandboxes where `frame-src 'none'` applies).
 - **`context.nom` data and callbacks:**
   - Data: `activeSchema`, `block`, `blockIndex`, `blockRule`, `detail`, `diagnostics`, `editingTarget`, `entityRule`, `file`, `focusHint`, `headingNumberLabel`, `isEditing`, `readOnly`, `theme`, `vaultEpoch`.
   - **Least-privilege redaction (`nom_block`):** For external block handlers (`surface === "nom_block"`), the host omits `file` and redacts `detail` to `{ entityDirective, entityId, revision, title }` so block handlers without `file:read` cannot inspect sibling blocks or full `rawNom`.
@@ -300,7 +421,7 @@ Handler-only Web Component plugins omit `ui_slot` blocks and load lazily with `?
 
 ### Non-`.nom` File Handler Contract (`PluginFileHostContext`)
 - **Lifecycle methods on element:** `setPluginContext(context)` (or `.pluginContext` setter) and `disconnectedCallback()`.
-- **Context fields:** Frozen `{ config, file: { fileName, relativePath, sizeBytes }, handler, hasWasm, log, pluginId, signal, syncRules, transport, ui, wasmEnabled }`, plus `openExternally()` in External sandboxes (requires `file:read`, `os:launch`, interactive focus, and active user gesture).
+- **Context fields:** Frozen `{ config, file: { fileName, relativePath, sizeBytes }, handler, hasWasm, log, pluginId, previews, signal, syncRules, thumbnails, transport, ui, wasmEnabled }`, plus `openExternally()` in External sandboxes (requires `file:read`, `os:launch`, interactive focus, and active user gesture).
 
 ## 8. Shell Event Bus and `CoreEvent` Delivery (`shell.on`)
 
@@ -359,6 +480,6 @@ Core plugins subscribe directly to the host event bus. External plugins receive 
 | Forbidden object keys | `__proto__`, `constructor`, `prototype` |
 
 ### 9.2 Rust Plugin Host Security Invariants (`stratomicon-plugin`, `stratomicon-core`, `stratomicon-app`, `stratomicon-server`)
-- **Active-Document Sandbox CSP, Static `/sandbox` Loader, `/system-file/<token>` Capability Grants & `/vault/*` CORS Isolation:** Both Tauri `stratomicon-plugin://` (`crates/stratomicon-app/src/protocol.rs`) and `axum` HTTP (`crates/stratomicon-server/src/http/{binary,files,plugins}.rs`) emit `Content-Security-Policy: sandbox; default-src 'none'` on `text/html`, `image/svg+xml`, and `application/xhtml+xml` across all `/vault/*`, `/system-file/*`, `/api/files/raw/*`, and plugin assets (exempting only `--frontend-dir` static hosting). On Tauri, exact `/sandbox` (`GET`/`HEAD` only, `405` otherwise, `400` on trailing segments, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, zero `Access-Control-Allow-Origin`) serves the immutable external-plugin sandbox loader with a runtime-computed SHA-256 CSP digest so `tauri.conf.json` `script-src` requires zero relaxation. `/system-file/<token>` serves single-file read-only desktop capability grants minted by `plugin_resolve_system_file_open` (`Cache-Control: no-store`, bounded `MAX_SYSTEM_FILE_GRANTS = 64` LRU registry, Unix `(dev, ino)` swap detection, synchronous caller/target/epoch re-verification, immediate revocation on disable/permission revoke/vault switch). `/vault/*` and `/system-file/*` CORS (including `OPTIONS` preflights) are restricted strictly to Tauri WebView origins (excluding `stratomicon-plugin://` origins). `HEAD` and `416` responses short-circuit without reading asset/file payloads.
+- **Active-Document Sandbox CSP, Static `/sandbox` Loader, `/system-file/<token>` & `/thumb/*` Capability Grants, and `/vault/*` CORS Isolation:** Both Tauri `stratomicon-plugin://` (`crates/stratomicon-app/src/protocol.rs`) and `axum` HTTP (`crates/stratomicon-server/src/http/{binary,files,plugins,thumbnails}.rs`) emit `Content-Security-Policy: sandbox; default-src 'none'` on `text/html`, `image/svg+xml`, and `application/xhtml+xml` across all `/vault/*`, `/system-file/*`, `/api/files/raw/*`, and plugin assets (exempting only `--frontend-dir` static hosting). On Tauri, exact `/sandbox` (`GET`/`HEAD` only, `405` otherwise, `400` on trailing segments, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, zero `Access-Control-Allow-Origin`) serves the immutable external-plugin sandbox loader with a runtime-computed SHA-256 CSP digest so `tauri.conf.json` `script-src` requires zero relaxation. `/system-file/<token>` serves single-file read-only desktop capability grants minted by `plugin_resolve_system_file_open` (`Cache-Control: no-store`, bounded `MAX_SYSTEM_FILE_GRANTS = 64` LRU registry, Unix `(dev, ino)` swap detection, synchronous caller/target/epoch re-verification, immediate revocation on disable/permission revoke/vault switch). `/thumb/vault/<bucket>/<path>` and `/thumb/system/<token>` serve sanitized PNG thumbnails (and safe animated rasters when `preserveAnimation: true`, never SVG) with `X-Content-Type-Options: nosniff`, `X-Stratomicon-Error-Code`, `X-Stratomicon-Thumbnail-*` expose-headers, bounded `512`-entry LRU system thumbnail capability grants, and WebView-only CORS. `/vault/*`, `/system-file/*`, and `/thumb/*` CORS (including `OPTIONS` preflights) are restricted strictly to Tauri WebView origins (excluding `stratomicon-plugin://` origins). `HEAD` and `416` responses short-circuit without reading asset/file payloads.
 - **Fault-Tolerant Policy & Ruleset Isolation:** Disabling external plugins (`set_allow_external_plugins(false)`) never scans malformed external packages on disk; `open_vault` isolates broken external plugin candidates per package (`load_external_plugins_dir_resilient`, logging warnings instead of aborting vault open); unreadable external rulesets fall back to Core-only rulesets instead of clearing `CompiledRegistry`; `device` `config.nom` persistence applies targeted updates so `vault_local` overrides never leak across vaults.
 - **WASM ABI v2 Hardening:** `apply_wasm_config_mutations` enforces `MAX_WASM_CONFIG_MUTATIONS_PER_CALL = 64`; WASM log records cap fields at `24` with `O(1)` container summaries; `commit_plugin_command` verifies constant-time `package_sha256` against the live registry via zero-clone `verify_command_executable`; `OpenedScopedFile::open` verifies segment-by-segment non-symlink walk and canonical vault-root containment (`WasmFileInput::ContainedFile`).

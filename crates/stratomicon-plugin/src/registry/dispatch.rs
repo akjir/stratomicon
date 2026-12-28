@@ -13,7 +13,7 @@ use stratomicon_library::constant_time_eq_bytes;
 use crate::error::PluginError;
 use crate::manifest::types::{
     BlockHandlerSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec, LinkTargetKind,
-    PluginOrigin, PluginPermission,
+    PluginOrigin, PluginPermission, ThumbnailProviderSpec,
 };
 use crate::registry::types::{
     load_wasm_bytes_for_plan, PluginDescriptor, PreparedWasmInvocation, RegisteredPlugin,
@@ -24,8 +24,9 @@ use crate::routing::link::{self, LinkHandlerCandidate, LinkHandlerMatchRef, Reso
 use crate::routing::nom::{
     self, BlockHandlerMatchRef, EntityHandlerMatchRef, ResolvedBlockHandler, ResolvedEntityHandler,
 };
+use crate::routing::thumbnail::{self, ResolvedThumbnailProvider, ThumbnailProviderMatchRef};
 use crate::security::{
-    self, PluginLifecycleState, PluginStatus, PluginTrustPolicy, WasmAccessState,
+    self, PluginLifecycleState, PluginStatus, PluginTrustPolicy, WasmAccessState, WasmSandboxLimits,
 };
 use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext, SyncRuleSpec};
 use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey, WasmPluginInfo};
@@ -133,6 +134,7 @@ pub(crate) fn describe_plugin_with_active_set(
         rulesets: entry.manifest.rulesets.clone(),
         status,
         sync: entry.manifest.sync,
+        thumbnail_providers: entry.manifest.thumbnail_providers.clone(),
         trust_requirement: profile.trust_requirement,
         ui: entry.manifest.ui.clone(),
         ui_slots: entry.manifest.ui_slots.clone(),
@@ -296,6 +298,44 @@ pub(crate) fn prepare_command(
     plugin_id: &str,
     command: &str,
 ) -> Result<PreparedWasmInvocation, PluginError> {
+    prepare_command_with_limits(
+        plugins,
+        policy,
+        engine,
+        plugin_id,
+        command,
+        *policy.sandbox_limits(),
+    )
+}
+
+/// Validates policy, permissions, and command membership and builds an off-lock
+/// [`PreparedWasmInvocation`] constrained by thumbnail sandbox bounds.
+pub(crate) fn prepare_thumbnail_provider_command(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    engine: &Arc<dyn WasmEngine>,
+    plugin_id: &str,
+    command: &str,
+) -> Result<PreparedWasmInvocation, PluginError> {
+    prepare_command_with_limits(
+        plugins,
+        policy,
+        engine,
+        plugin_id,
+        command,
+        WasmSandboxLimits::for_thumbnail(),
+    )
+}
+
+/// Shared off-lock WASM command preparation helper applying caller-selected [`WasmSandboxLimits`].
+fn prepare_command_with_limits(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    engine: &Arc<dyn WasmEngine>,
+    plugin_id: &str,
+    command: &str,
+    limits: WasmSandboxLimits,
+) -> Result<PreparedWasmInvocation, PluginError> {
     let entry = require_active_plugin(plugins, policy, plugin_id)?;
     let wasm_spec = entry
         .manifest
@@ -316,7 +356,7 @@ pub(crate) fn prepare_command(
         command: command.to_owned(),
         engine: Arc::clone(engine),
         inline_wasm_bytes: entry.inline_wasm_bytes.as_ref().map(Arc::clone),
-        limits: *policy.sandbox_limits(),
+        limits,
         origin: entry.origin,
         package_sha256: entry.package_sha256.clone(),
         package_source: entry.package_source.clone(),
@@ -631,6 +671,57 @@ pub(crate) fn resolve_link_handler_for_plugin(
         &entry.manifest,
         entry.origin,
         handler,
+    ))
+}
+
+/// Resolves the highest-precedence active, WASM-executable `thumbnail_provider` matching
+/// `file_name` or `mime_type` (skipping providers without `supports_system_files` for desktop
+/// out-of-vault system files and skipping unapproved external WASM plugins).
+#[must_use]
+pub(crate) fn resolve_thumbnail_provider(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    file_name: &str,
+    mime_type: Option<&str>,
+    is_system_file: bool,
+) -> Option<ResolvedThumbnailProvider> {
+    if file::has_nom_extension(file_name) {
+        return None;
+    }
+    let extension = file::extract_lowercase_extension(file_name);
+    let normalized_mime = file::normalize_mime_type(mime_type);
+
+    let mut best_match: Option<(&RegisteredPlugin, &ThumbnailProviderSpec)> = None;
+    for entry in plugins.values() {
+        if entry.manifest.thumbnail_providers.is_empty() {
+            continue;
+        }
+        let Some(provider) = thumbnail::find_best_thumbnail_provider(
+            &entry.manifest.thumbnail_providers,
+            extension.as_deref(),
+            normalized_mime.as_deref(),
+            is_system_file,
+        ) else {
+            continue;
+        };
+        if !is_entry_active(plugins, policy, entry) {
+            continue;
+        }
+        let lifecycle = evaluate_plugin_lifecycle(policy, entry);
+        if !lifecycle.wasm_access.is_executable() {
+            continue;
+        }
+        best_match = Some(select_higher_thumbnail_provider(
+            best_match,
+            (entry, provider),
+        ));
+    }
+    let (winner, provider) = best_match?;
+    Some(thumbnail::build_resolved_thumbnail_provider(
+        &winner.manifest,
+        winner.origin,
+        winner.package_sha256.as_deref(),
+        provider,
     ))
 }
 
@@ -954,6 +1045,31 @@ fn select_higher_precedence_match<'a>(
         plugin_id: &best.0.manifest.id,
     };
     if file::is_higher_precedence(candidate_ref, best_ref) {
+        candidate
+    } else {
+        best
+    }
+}
+
+/// Compares two matching `(plugin, thumbnail_provider)` candidates using deterministic precedence order.
+fn select_higher_thumbnail_provider<'a>(
+    current: Option<(&'a RegisteredPlugin, &'a ThumbnailProviderSpec)>,
+    candidate: (&'a RegisteredPlugin, &'a ThumbnailProviderSpec),
+) -> (&'a RegisteredPlugin, &'a ThumbnailProviderSpec) {
+    let Some(best) = current else {
+        return candidate;
+    };
+    let candidate_ref = ThumbnailProviderMatchRef {
+        origin: candidate.0.origin,
+        plugin_id: &candidate.0.manifest.id,
+        provider: candidate.1,
+    };
+    let best_ref = ThumbnailProviderMatchRef {
+        origin: best.0.origin,
+        plugin_id: &best.0.manifest.id,
+        provider: best.1,
+    };
+    if thumbnail::is_higher_precedence(candidate_ref, best_ref) {
         candidate
     } else {
         best

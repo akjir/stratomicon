@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! HTTP routes for central vault thumbnails, cache management, and Tier B structured file previews.
+//!
+//! Desktop `system_fs` thumbnails and previews are intentionally excluded from the HTTP server
+//! transport boundary and remain desktop Tauri IPC capabilities only.
+
+use std::borrow::Cow;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::header::{
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use stratomicon_core::{CoreError, ThumbnailArtifact};
+use stratomicon_protocol::ConditionalThumbnailResponse;
+
+use crate::error::ServerError;
+use crate::security;
+use crate::state::{run_blocking, ServerState};
+
+use super::binary;
+use super::middleware::{self, BoundedJson, RelativePathBody};
+
+/// Header reporting structured wire error codes even on bodyless `HEAD` thumbnail probes.
+const ERROR_CODE_HEADER: HeaderName = HeaderName::from_static("x-stratomicon-error-code");
+
+/// Security header disabling MIME type sniffing on served thumbnail binaries.
+const NOSNIFF_HEADER: HeaderName = HeaderName::from_static("x-content-type-options");
+
+/// Header reporting whether the underlying source image is a multi-frame animated format.
+const THUMB_ANIMATED_HEADER: HeaderName =
+    HeaderName::from_static("x-stratomicon-thumbnail-animated");
+
+/// Header reporting whether the thumbnail response was satisfied directly from disk cache.
+const THUMB_CACHE_HIT_HEADER: HeaderName =
+    HeaderName::from_static("x-stratomicon-thumbnail-cache-hit");
+
+/// Header reporting the rendered thumbnail height in pixels.
+const THUMB_HEIGHT_HEADER: HeaderName = HeaderName::from_static("x-stratomicon-thumbnail-height");
+
+/// Header reporting the identifier of the winning thumbnail provider (`plugin:*` or `os:*`).
+const THUMB_PROVIDER_HEADER: HeaderName =
+    HeaderName::from_static("x-stratomicon-thumbnail-provider");
+
+/// Header reporting the optional natural source height in pixels.
+const THUMB_SOURCE_HEIGHT_HEADER: HeaderName =
+    HeaderName::from_static("x-stratomicon-thumbnail-source-height");
+
+/// Header reporting the optional natural source width in pixels.
+const THUMB_SOURCE_WIDTH_HEADER: HeaderName =
+    HeaderName::from_static("x-stratomicon-thumbnail-source-width");
+
+/// Header reporting the rendered thumbnail width in pixels.
+const THUMB_WIDTH_HEADER: HeaderName = HeaderName::from_static("x-stratomicon-thumbnail-width");
+
+/// Request wrapper for `POST /api/plugins/previews/vault`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginPreviewVaultFileBody {
+    plugin_id: String,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/thumbnails/vault`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginVaultThumbnailBody {
+    plugin_id: String,
+    relative_path: String,
+    size: String,
+}
+
+/// Request wrapper for `POST /api/thumbnails/vault`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultThumbnailBody {
+    relative_path: String,
+    size: String,
+}
+
+/// Builds the sub-router for central vault thumbnail and Tier B file preview HTTP endpoints.
+pub(super) fn router() -> Router<ServerState> {
+    Router::new()
+        .route(
+            "/api/previews/vault",
+            post(handle_inspect_vault_file_preview),
+        )
+        .route(
+            "/api/plugins/previews/vault",
+            post(handle_plugin_inspect_vault_file_preview),
+        )
+        .route(
+            "/api/plugins/thumbnails/vault",
+            post(handle_plugin_get_vault_thumbnail),
+        )
+        .route("/api/thumbnails/clear", post(handle_clear_thumbnail_cache))
+        .route(
+            "/api/thumbnails/stats",
+            get(handle_get_thumbnail_cache_stats),
+        )
+        .route("/api/thumbnails/vault", post(handle_get_vault_thumbnail))
+        .route(
+            "/api/thumbnails/vault/{bucket}/{*relative_path}",
+            get(handle_raw_vault_thumbnail),
+        )
+}
+
+/// Handles `POST /api/thumbnails/clear`.
+async fn handle_clear_thumbnail_cache(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let report = run_blocking(move || Ok(state.core().clear_thumbnail_cache()?)).await?;
+    middleware::log_debug("transport", "Handled POST /api/thumbnails/clear.");
+    Ok(Json(report).into_response())
+}
+
+/// Handles `GET /api/thumbnails/stats`.
+async fn handle_get_thumbnail_cache_stats(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let cache_stats = run_blocking(move || Ok(state.core().get_thumbnail_cache_stats()?)).await?;
+    middleware::log_debug("transport", "Handled GET /api/thumbnails/stats.");
+    Ok(Json(cache_stats).into_response())
+}
+
+/// Handles `POST /api/thumbnails/vault`.
+async fn handle_get_vault_thumbnail(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<VaultThumbnailBody>,
+) -> Result<Response, ServerError> {
+    let resolved = run_blocking(move || {
+        Ok(state
+            .core()
+            .get_vault_thumbnail(&payload.relative_path, &payload.size)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/thumbnails/vault.");
+    Ok(Json(resolved).into_response())
+}
+
+/// Handles `POST /api/previews/vault`.
+async fn handle_inspect_vault_file_preview(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<RelativePathBody>,
+) -> Result<Response, ServerError> {
+    let preview = run_blocking(move || {
+        Ok(state
+            .core()
+            .inspect_vault_file_preview(&payload.relative_path)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/previews/vault.");
+    Ok(Json(preview).into_response())
+}
+
+/// Handles `POST /api/plugins/thumbnails/vault`, enforcing plugin `file:read` permission.
+async fn handle_plugin_get_vault_thumbnail(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginVaultThumbnailBody>,
+) -> Result<Response, ServerError> {
+    let resolved = run_blocking(move || {
+        Ok(state.core().plugin_get_vault_thumbnail(
+            &payload.plugin_id,
+            &payload.relative_path,
+            &payload.size,
+        )?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/plugins/thumbnails/vault.");
+    Ok(Json(resolved).into_response())
+}
+
+/// Handles `POST /api/plugins/previews/vault`, enforcing plugin `file:read` permission.
+async fn handle_plugin_inspect_vault_file_preview(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginPreviewVaultFileBody>,
+) -> Result<Response, ServerError> {
+    let preview = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_inspect_vault_file_preview(&payload.plugin_id, &payload.relative_path)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/plugins/previews/vault.");
+    Ok(Json(preview).into_response())
+}
+
+/// Handles `GET` and `HEAD /api/thumbnails/vault/{bucket}/{*relative_path}` with strong `ETag`
+/// (`304 Not Modified`), `image/png`, `nosniff`, metadata headers, and strict error propagation.
+async fn handle_raw_vault_thumbnail(
+    State(state): State<ServerState>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, ServerError> {
+    let remainder = uri
+        .path()
+        .strip_prefix("/api/thumbnails/vault/")
+        .ok_or(ServerError::InvalidPathSegment)?;
+    let (bucket_segment, raw_relative) = remainder
+        .split_once('/')
+        .ok_or(ServerError::InvalidPathSegment)?;
+    let bucket_name = bucket_segment.to_owned();
+    let relative_path = security::percent_decode_relative_path(raw_relative)?;
+    let if_none_match = binary::extract_if_none_match_header(&headers).map(Cow::into_owned);
+    let is_head = method == Method::HEAD;
+
+    let outcome = match run_blocking(move || {
+        Ok(state.core().resolve_vault_thumbnail_conditional(
+            &relative_path,
+            &bucket_name,
+            if_none_match.as_deref(),
+        )?)
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return Ok(build_thumbnail_error_response(error, None)),
+    };
+    middleware::log_debug("transport", "Handled GET /api/thumbnails/vault.");
+
+    match outcome {
+        ConditionalThumbnailResponse::NotModified { etag } => {
+            let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
+            let response_headers = not_modified.headers_mut();
+            response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Ok(etag_value) = HeaderValue::from_str(&etag) {
+                response_headers.insert(ETAG, etag_value);
+            }
+            Ok(not_modified)
+        }
+        ConditionalThumbnailResponse::Ready(artifact) => {
+            Ok(build_thumbnail_png_response(artifact, is_head))
+        }
+        ConditionalThumbnailResponse::Unsupported { animated, .. } => {
+            Ok(build_thumbnail_error_response(
+                ServerError::Core(CoreError::ThumbnailUnsupportedType),
+                Some(animated),
+            ))
+        }
+    }
+}
+
+/// Attaches `X-Stratomicon-Error-Code` (and optional animated hint) to a thumbnail HTTP error so
+/// bodyless `HEAD` probes preserve exact backend failure codes across HTTP and Tauri parity.
+fn build_thumbnail_error_response(error: ServerError, animated: Option<bool>) -> Response {
+    let error_code = error.code();
+    let mut response = error.into_response();
+    let headers = response.headers_mut();
+    headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+    if let Ok(code_value) = HeaderValue::from_str(error_code) {
+        headers.insert(ERROR_CODE_HEADER, code_value);
+    }
+    if let Some(is_animated) = animated {
+        headers.insert(
+            THUMB_ANIMATED_HEADER,
+            HeaderValue::from_static(if is_animated { "true" } else { "false" }),
+        );
+    }
+    response
+}
+
+/// Builds a `200 OK` sanitized PNG thumbnail response carrying structured thumbnail metadata headers.
+fn build_thumbnail_png_response(artifact: ThumbnailArtifact, is_head: bool) -> Response {
+    let body_length = artifact.bytes.len().to_string();
+    let mut response = if is_head {
+        StatusCode::OK.into_response()
+    } else {
+        (StatusCode::OK, Body::from(artifact.bytes)).into_response()
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(artifact.content_type),
+    );
+    headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(length_value) = HeaderValue::from_str(&body_length) {
+        headers.insert(CONTENT_LENGTH, length_value);
+    }
+    if let Ok(etag_value) = HeaderValue::from_str(&artifact.etag) {
+        headers.insert(ETAG, etag_value);
+    }
+    headers.insert(
+        THUMB_ANIMATED_HEADER,
+        HeaderValue::from_static(if artifact.animated { "true" } else { "false" }),
+    );
+    headers.insert(
+        THUMB_CACHE_HIT_HEADER,
+        HeaderValue::from_static(if artifact.cache_hit { "true" } else { "false" }),
+    );
+    if let Ok(width_value) = HeaderValue::from_str(&artifact.width.to_string()) {
+        headers.insert(THUMB_WIDTH_HEADER, width_value);
+    }
+    if let Ok(height_value) = HeaderValue::from_str(&artifact.height.to_string()) {
+        headers.insert(THUMB_HEIGHT_HEADER, height_value);
+    }
+    if let Some(source_width) = artifact.source_width {
+        if let Ok(value) = HeaderValue::from_str(&source_width.to_string()) {
+            headers.insert(THUMB_SOURCE_WIDTH_HEADER, value);
+        }
+    }
+    if let Some(source_height) = artifact.source_height {
+        if let Ok(value) = HeaderValue::from_str(&source_height.to_string()) {
+            headers.insert(THUMB_SOURCE_HEIGHT_HEADER, value);
+        }
+    }
+    if let Ok(provider_value) = HeaderValue::from_str(&artifact.provider_id) {
+        headers.insert(THUMB_PROVIDER_HEADER, provider_value);
+    }
+    response
+}

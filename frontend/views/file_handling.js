@@ -8,6 +8,7 @@
  */
 
 import { createShellIcon } from "../shared/icons.js";
+import { createThumbnailSettingsSection } from "./thumbnail_settings.js";
 import {
     createVaultExclusionsSection,
     normalizeVaultExclusionList,
@@ -53,6 +54,12 @@ export function createSettingsFileHandlingController(context) {
         renderFileHandlingOverview(elements.fileHandlingListContainer, state.fileHandlers, {
             hasActiveVault: Boolean(state.hasActiveVault),
             linkHandlers: state.linkHandlers,
+            onClearThumbnailCache: () => {
+                void handleClearThumbnailCache();
+            },
+            onSaveThumbnailLimits: (limits) => {
+                void handleSaveThumbnailLimits(limits);
+            },
             onSaveVaultExcludedPaths: (patterns) => {
                 void handleSaveVaultExcludedPaths(patterns);
             },
@@ -66,6 +73,12 @@ export function createSettingsFileHandlingController(context) {
                 void handleSelectLinkHandler(target, nextHandler);
             },
             searchQuery: state.fileHandlingSearchQuery,
+            thumbnailCacheClearing: Boolean(state.thumbnailCacheClearing),
+            thumbnailLimitsError: state.thumbnailLimitsError ?? null,
+            thumbnailLimitsSaving: Boolean(state.thumbnailLimitsSaving),
+            thumbnailMaxCacheMb: state.thumbnailMaxCacheMb,
+            thumbnailMaxSourceFileMb: state.thumbnailMaxSourceFileMb,
+            thumbnailStats: state.thumbnailStats ?? null,
             vaultContextKey: state.vaultContextKey ?? null,
             vaultExcludedPaths: Array.isArray(state.vaultExcludedPaths)
                 ? state.vaultExcludedPaths
@@ -105,13 +118,17 @@ export function createSettingsFileHandlingController(context) {
         }
         const canListFiles = typeof state.transport.listFileHandlers === "function";
         const canListLinks = typeof state.transport.listLinkHandlers === "function";
-        if (!canListFiles && !canListLinks) {
+        const canReadThumbStats = typeof state.transport.getThumbnailCacheStats === "function";
+        if (!canListFiles && !canListLinks && !canReadThumbStats) {
             return state.fileHandlers;
         }
         try {
-            const [nextHandlers, nextLinkHandlers] = await Promise.all([
+            const [nextHandlers, nextLinkHandlers, nextThumbStats] = await Promise.all([
                 canListFiles ? state.transport.listFileHandlers() : Promise.resolve(null),
                 canListLinks ? state.transport.listLinkHandlers() : Promise.resolve(null),
+                canReadThumbStats
+                    ? state.transport.getThumbnailCacheStats().catch(() => null)
+                    : Promise.resolve(null),
             ]);
             if (state.disposed) {
                 return state.fileHandlers;
@@ -123,6 +140,9 @@ export function createSettingsFileHandlingController(context) {
                 state.linkHandlers = nextLinkHandlers;
                 onLinkHandlersSync?.(state.linkHandlers);
             }
+            if (nextThumbStats !== null) {
+                state.thumbnailStats = nextThumbStats;
+            }
             renderFileHandlers();
         } catch (error) {
             if (!state.disposed) {
@@ -130,6 +150,86 @@ export function createSettingsFileHandlingController(context) {
             }
         }
         return state.fileHandlers;
+    };
+
+    const handleClearThumbnailCache = async () => {
+        if (
+            state.disposed ||
+            !state.transport ||
+            typeof state.transport.clearThumbnailCache !== "function"
+        ) {
+            return;
+        }
+        state.thumbnailCacheClearing = true;
+        state.thumbnailLimitsError = null;
+        renderFileHandlers();
+        try {
+            const report = await state.transport.clearThumbnailCache();
+            if (state.disposed) {
+                return;
+            }
+            if (typeof state.transport.getThumbnailCacheStats === "function") {
+                state.thumbnailStats = await state.transport
+                    .getThumbnailCacheStats()
+                    .catch(() => state.thumbnailStats);
+            }
+            state.thumbnailCacheClearing = false;
+            renderFileHandlers();
+            const count = report?.removedEntries ?? 0;
+            onNotify(
+                count === 0
+                    ? "Thumbnail cache is already empty."
+                    : `Cleared ${count} cached ${count === 1 ? "thumbnail" : "thumbnails"}.`,
+                "info"
+            );
+        } catch (error) {
+            if (state.disposed) {
+                return;
+            }
+            state.thumbnailCacheClearing = false;
+            state.thumbnailLimitsError = formatError(error);
+            renderFileHandlers();
+            onNotify(state.thumbnailLimitsError, "error");
+        }
+    };
+
+    const handleSaveThumbnailLimits = async ({ maxCacheMb, maxSourceFileMb }) => {
+        if (
+            state.disposed ||
+            !state.transport ||
+            typeof state.transport.setConfigOption !== "function"
+        ) {
+            return;
+        }
+        state.thumbnailLimitsSaving = true;
+        state.thumbnailLimitsError = null;
+        renderFileHandlers();
+        try {
+            const scope = { kind: "module", name: "thumbnails" };
+            await state.transport.setConfigOption(scope, "max_cache_mb", maxCacheMb);
+            await state.transport.setConfigOption(scope, "max_source_file_mb", maxSourceFileMb);
+            if (state.disposed) {
+                return;
+            }
+            state.thumbnailMaxCacheMb = maxCacheMb;
+            state.thumbnailMaxSourceFileMb = maxSourceFileMb;
+            if (typeof state.transport.getThumbnailCacheStats === "function") {
+                state.thumbnailStats = await state.transport
+                    .getThumbnailCacheStats()
+                    .catch(() => state.thumbnailStats);
+            }
+            state.thumbnailLimitsSaving = false;
+            renderFileHandlers();
+            onNotify("Saved thumbnail cache limits.", "info");
+        } catch (error) {
+            if (state.disposed) {
+                return;
+            }
+            state.thumbnailLimitsSaving = false;
+            state.thumbnailLimitsError = formatError(error);
+            renderFileHandlers();
+            onNotify(state.thumbnailLimitsError, "error");
+        }
     };
 
     const handleSaveVaultExcludedPaths = async (patterns) => {
@@ -258,16 +358,24 @@ export function createSettingsFileHandlingController(context) {
  * @param {{
  *   hasActiveVault?: boolean,
  *   linkHandlers?: Array<LinkHandlerPreference>,
+ *   onClearThumbnailCache?: () => void,
+ *   onSaveThumbnailLimits?: (limits: { maxCacheMb: number, maxSourceFileMb: number }) => void,
  *   onSaveVaultExcludedPaths?: (patterns: Array<string>) => void,
  *   onSearchChange?: (query: string) => void,
  *   onSelectHandler?: (extension: string, handler: string) => void,
  *   onSelectLinkHandler?: (target: LinkTargetKind, handler: string) => void,
  *   searchQuery?: string,
+ *   thumbnailCacheClearing?: boolean,
+ *   thumbnailLimitsError?: string | null,
+ *   thumbnailLimitsSaving?: boolean,
+ *   thumbnailMaxCacheMb?: number,
+ *   thumbnailMaxSourceFileMb?: number,
+ *   thumbnailStats?: ThumbnailCacheStats | null,
  *   vaultContextKey?: string | null,
  *   vaultExcludedPaths?: Array<string>,
  *   vaultExcludedPathsError?: string | null,
  *   vaultExcludedPathsSaving?: boolean,
- * }} [options] Interaction callbacks, link preferences, exclusion rules, and query state.
+ * }} [options] Interaction callbacks, link preferences, thumbnail controls, exclusion rules, and query state.
  */
 export function renderFileHandlingOverview(container, entries, options = {}) {
     const documentObject = container.ownerDocument;
@@ -286,6 +394,18 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         typeof options.onSaveVaultExcludedPaths === "function" ||
         Array.isArray(options.vaultExcludedPaths) ||
         typeof options.hasActiveVault === "boolean";
+    const thumbnailSnapshot = {
+        clearing: Boolean(options.thumbnailCacheClearing),
+        errorMessage: options.thumbnailLimitsError ?? null,
+        maxCacheMb: options.thumbnailMaxCacheMb,
+        maxSourceFileMb: options.thumbnailMaxSourceFileMb,
+        saving: Boolean(options.thumbnailLimitsSaving),
+        stats: options.thumbnailStats ?? null,
+    };
+    const showThumbnailsSection =
+        typeof options.onClearThumbnailCache === "function" ||
+        typeof options.onSaveThumbnailLimits === "function" ||
+        options.thumbnailStats !== undefined;
     const existing = MOUNT_STATE_BY_CONTAINER.get(container) ?? null;
 
     if (existing !== null && existing.fileSection.parentNode === container) {
@@ -306,6 +426,10 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         existing.exclusionsSection.element.hidden = !showExclusionsSection;
         if (showExclusionsSection) {
             existing.exclusionsSection.sync(exclusionSnapshot);
+        }
+        existing.thumbnailsSection.element.hidden = !showThumbnailsSection;
+        if (showThumbnailsSection) {
+            existing.thumbnailsSection.sync(thumbnailSnapshot);
         }
         renderFileHandlingRows(existing.rowList, existing.currentEntries, existing.currentQuery);
         return;
@@ -347,6 +471,17 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     });
     exclusionsSection.element.hidden = !showExclusionsSection;
     fragment.appendChild(exclusionsSection.element);
+
+    const thumbnailsSection = createThumbnailSettingsSection(documentObject, {
+        onClearCache: () => {
+            mountState.currentOptions?.onClearThumbnailCache?.();
+        },
+        onSaveLimits: (limits) => {
+            mountState.currentOptions?.onSaveThumbnailLimits?.(limits);
+        },
+    });
+    thumbnailsSection.element.hidden = !showThumbnailsSection;
+    fragment.appendChild(thumbnailsSection.element);
 
     const fileSection = documentObject.createElement("section");
     fileSection.className = "file-handling-section";
@@ -400,6 +535,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         panel,
         rowList,
         searchInput,
+        thumbnailsSection,
     };
 
     linkRowList.addEventListener("change", (event) => {
@@ -451,6 +587,9 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     syncLinkHandlingSection(linkSection, linkRowList, mountState.currentLinkEntries);
     if (showExclusionsSection) {
         exclusionsSection.sync(exclusionSnapshot);
+    }
+    if (showThumbnailsSection) {
+        thumbnailsSection.sync(thumbnailSnapshot);
     }
     renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
     container.replaceChildren(fragment);

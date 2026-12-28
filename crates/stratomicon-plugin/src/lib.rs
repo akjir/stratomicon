@@ -25,17 +25,17 @@ pub use crate::manifest::{
     parse_plugin_manifest, validate_manifest_runtime_path, validate_vault_seed_target_path,
     BlockHandlerSpec, ConfigSectionSpec, ConfigTierPolicy, EntityHandlerSpec, FileHandlerMode,
     FileHandlerSpec, LinkHandlerSpec, LinkTargetKind, PluginManifest, PluginOrigin,
-    PluginPermission, RulesetDeclSpec, SlotPlacement, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
-    ViewDeclSpec, WasmDependencyMode, WasmMode, WasmSpec, WindowCapability, WindowMode,
-    DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, DEFAULT_WINDOW_MIN_HEIGHT,
+    PluginPermission, RulesetDeclSpec, SlotPlacement, ThumbnailProviderSpec, UiRegion, UiSlotSpec,
+    UiSpec, VaultSeedSpec, ViewDeclSpec, WasmDependencyMode, WasmMode, WasmSpec, WindowCapability,
+    WindowMode, DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, DEFAULT_WINDOW_MIN_HEIGHT,
     DEFAULT_WINDOW_MIN_WIDTH, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
     MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES,
     MAX_MANIFEST_DEPTH, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
     MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_RULESETS,
-    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
-    MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES, MAX_WINDOW_MIN_HEIGHT,
-    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
-    PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_THUMBNAIL_PROVIDERS, MAX_MANIFEST_UI_SLOTS,
+    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
+    MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH,
+    PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 pub use crate::package::{
     compute_directory_package_sha256, has_nomp_extension, ConditionalPluginAssetRead,
@@ -58,6 +58,7 @@ pub use crate::routing::classifier::{
 pub use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 pub use crate::routing::link::{LinkHandlerCandidate, ResolvedLinkHandler, KNOWN_LINK_TARGETS};
 pub use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
+pub use crate::routing::thumbnail::ResolvedThumbnailProvider;
 pub use crate::security::{
     classify_risk, classify_risk_metadata, classify_trust_profile, PluginCodeAuditability,
     PluginExecutionModel, PluginIsolationLevel, PluginLifecycleState, PluginStatus,
@@ -82,9 +83,9 @@ pub use crate::views::{
     MAX_VIEW_VALUE_BYTES, VIEW_SPEC_VERSION,
 };
 pub use crate::wasm_runtime::{
-    default_wasm_engine, NoopWasmEngine, WasmEngine, WasmFileInput, WasmInvocationRequest,
-    WasmInvocationResponse, WasmModuleCacheKey, WasmModuleLoader, WasmPluginInfo,
-    DEFAULT_MAX_CACHED_WASM_MODULES, HOST_FILE_SIZE_IMPORT, HOST_IMPORT_MODULE,
+    default_wasm_engine, encode_rgba_to_png, NoopWasmEngine, WasmEngine, WasmFileInput,
+    WasmInvocationRequest, WasmInvocationResponse, WasmModuleCacheKey, WasmModuleLoader,
+    WasmPluginInfo, DEFAULT_MAX_CACHED_WASM_MODULES, HOST_FILE_SIZE_IMPORT, HOST_IMPORT_MODULE,
     HOST_READ_FILE_SLICE_IMPORT, MAX_WASM_FILE_SLICE_BYTES, WASM_ABI_VERSION,
 };
 

@@ -12,13 +12,13 @@ use crate::error::PluginError;
 use crate::manifest::blocks;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
-    PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec,
-    VaultSeedSpec, ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
-    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES,
-    MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
-    MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
-    PLUGIN_SPEC_VERSION,
+    PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, ThumbnailProviderSpec,
+    UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS,
+    MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS,
+    MAX_MANIFEST_DEPENDENCIES, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
+    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_NAME_SCALARS,
+    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_THUMBNAIL_PROVIDERS,
+    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, PLUGIN_SPEC_VERSION,
 };
 use crate::manifest::validate;
 use crate::sync_contract::SyncRuleSpec;
@@ -58,6 +58,7 @@ struct ManifestBuilder {
     rulesets: Vec<RulesetDeclSpec>,
     seen_fields: u16,
     sync: Option<SyncRuleSpec>,
+    thumbnail_providers: Vec<ThumbnailProviderSpec>,
     ui: Option<UiSpec>,
     ui_slots: Vec<UiSlotSpec>,
     vault_seeds: Vec<VaultSeedSpec>,
@@ -89,6 +90,7 @@ impl ManifestBuilder {
             rulesets: Vec::new(),
             seen_fields: 0,
             sync: None,
+            thumbnail_providers: Vec::new(),
             ui: None,
             ui_slots: Vec::new(),
             vault_seeds: Vec::new(),
@@ -236,6 +238,11 @@ impl ManifestBuilder {
                     blocks::parse_link_handler_block(block)
                 })
             }
+            "thumbnail_provider" => push_bounded_block(
+                &mut self.thumbnail_providers,
+                MAX_MANIFEST_THUMBNAIL_PROVIDERS,
+                || blocks::parse_thumbnail_provider_block(block),
+            ),
             "entity_handler" => push_bounded_block(
                 &mut self.entity_handlers,
                 MAX_MANIFEST_ENTITY_HANDLERS,
@@ -308,6 +315,7 @@ impl ManifestBuilder {
             requires: self.requires,
             rulesets: self.rulesets,
             sync: self.sync,
+            thumbnail_providers: self.thumbnail_providers,
             ui: self.ui,
             ui_slots: self.ui_slots,
             vault_seeds: self.vault_seeds,

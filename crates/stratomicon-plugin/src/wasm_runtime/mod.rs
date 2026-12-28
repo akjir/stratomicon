@@ -13,6 +13,7 @@ mod abi;
 mod cache;
 #[cfg(feature = "wasm-runtime")]
 mod host_fs;
+mod png_encode;
 #[cfg(feature = "wasm-runtime")]
 mod wasmi_engine;
 
@@ -24,6 +25,7 @@ pub use self::abi::{
     HOST_FILE_SIZE_IMPORT, HOST_IMPORT_MODULE, HOST_READ_FILE_SLICE_IMPORT,
     MAX_WASM_FILE_SLICE_BYTES, WASM_ABI_VERSION,
 };
+pub use self::png_encode::encode_rgba_to_png;
 #[cfg(feature = "wasm-runtime")]
 pub use self::wasmi_engine::WasmiEngine;
 

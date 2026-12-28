@@ -7,16 +7,19 @@
 //! - `/plugins/<plugin_id>/<asset_path>` -> read-only plugin UI JS/CSS assets contained in plugin root
 //! - `/sandbox` -> immutable static HTML loader for isolated external UI plugin iframes
 //! - `/system-file/<grant_token>` -> read-only host-brokered single-file system grants
+//! - `/thumb/system/<grant_token>` -> read-only host-brokered desktop system file thumbnails
+//! - `/thumb/vault/<bucket>/<relative_vault_path>` -> sanitized PNG thumbnails for vault files
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+use stratomicon_core::{CoreError, ThumbnailArtifact};
 use stratomicon_library::{
     encode_base64, has_unsafe_relative_path_pattern, is_valid_http_field_value, is_valid_plugin_id,
     is_valid_strong_etag, percent_decode_utf8, sha256_bytes, trim_http_ows, PercentDecodeError,
 };
-use stratomicon_protocol::ConditionalBinaryResponse;
+use stratomicon_protocol::{ConditionalBinaryResponse, ConditionalThumbnailResponse};
 use tauri::http::header::{IF_NONE_MATCH, IF_RANGE, ORIGIN, RANGE};
 use tauri::http::{HeaderMap, Method as HttpMethod, Response as HttpResponse};
 
@@ -39,6 +42,9 @@ const CORS_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
 
 /// Response headers exposed across `stratomicon-plugin://` CORS boundaries.
 const CORS_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length";
+
+/// Response headers exposed on `/thumb/*` custom-protocol responses (metadata and strict error codes).
+const CORS_THUMBNAIL_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length, X-Stratomicon-Error-Code, X-Stratomicon-Thumbnail-Animated, X-Stratomicon-Thumbnail-Width, X-Stratomicon-Thumbnail-Height, X-Stratomicon-Thumbnail-Source-Width, X-Stratomicon-Thumbnail-Source-Height, X-Stratomicon-Thumbnail-Provider, X-Stratomicon-Thumbnail-Cache-Hit";
 
 /// Maximum combined UTF-8 bytes accepted across all `If-None-Match` header lines.
 const MAX_IF_NONE_MATCH_BYTES: usize = 8 * 1024;
@@ -113,8 +119,20 @@ pub enum PluginProtocolRoute {
         /// Exact 44-character Base62 grant token.
         token: String,
     },
+    /// Read-only host-brokered out-of-vault desktop file thumbnail addressed by a capability token.
+    SystemThumbnail {
+        /// Exact 44-character Base62 grant token.
+        token: String,
+    },
     /// Read-only file inside the currently open vault.
     VaultFile {
+        /// Normalized relative path inside the active vault.
+        relative_path: String,
+    },
+    /// Sanitized PNG thumbnail for a non-`.nom` file inside the currently open vault.
+    VaultThumbnail {
+        /// Requested discrete thumbnail size bucket (`sm`, `md`, `lg`, `xl`).
+        bucket: String,
         /// Normalized relative path inside the active vault.
         relative_path: String,
     },
@@ -182,6 +200,39 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
             Ok(PluginProtocolRoute::SystemFile {
                 token: remainder.to_owned(),
             })
+        }
+        "thumb" => {
+            let Some((domain_prefix, tail)) = remainder.split_once('/') else {
+                return Err("Thumbnail route must specify domain and target.");
+            };
+            match domain_prefix {
+                "system" => {
+                    if !is_valid_grant_token(tail) {
+                        return Err("System thumbnail grant token is invalid.");
+                    }
+                    Ok(PluginProtocolRoute::SystemThumbnail {
+                        token: tail.to_owned(),
+                    })
+                }
+                "vault" => {
+                    let Some((raw_bucket, raw_relative)) = tail.split_once('/') else {
+                        return Err("Vault thumbnail route must specify bucket and relative path.");
+                    };
+                    let bucket = percent_decode_path(raw_bucket)?;
+                    let relative_path = percent_decode_path(raw_relative)?;
+                    if bucket.is_empty()
+                        || relative_path.is_empty()
+                        || has_unsafe_relative_path_pattern(&relative_path)
+                    {
+                        return Err("Vault thumbnail path is invalid.");
+                    }
+                    Ok(PluginProtocolRoute::VaultThumbnail {
+                        bucket,
+                        relative_path,
+                    })
+                }
+                _ => Err("Unsupported thumbnail route domain."),
+            }
         }
         "vault" => {
             let relative_path = percent_decode_path(remainder)?;
@@ -298,6 +349,35 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
                     range_header,
                 )
             }
+        }
+        PluginProtocolRoute::SystemThumbnail { token } => {
+            let thumb_result =
+                state.read_system_thumbnail_grant_conditional(&token, if_none_match.as_deref());
+            return build_thumbnail_protocol_response(
+                thumb_result,
+                allowed_origin,
+                "no-store",
+                is_head,
+            );
+        }
+        PluginProtocolRoute::VaultThumbnail {
+            bucket,
+            relative_path,
+        } => {
+            let thumb_result = state
+                .core()
+                .resolve_vault_thumbnail_conditional(
+                    &relative_path,
+                    &bucket,
+                    if_none_match.as_deref(),
+                )
+                .map_err(IpcError::from);
+            return build_thumbnail_protocol_response(
+                thumb_result,
+                allowed_origin,
+                "no-cache",
+                is_head,
+            );
         }
         PluginProtocolRoute::VaultFile { relative_path } => {
             // Vault files emit only weak ETags (`W/"..."`) and no `Last-Modified`; per RFC 9110
@@ -784,9 +864,144 @@ fn resolve_allowed_origin_for_route(
     match parsed_route {
         Ok(PluginProtocolRoute::PluginAsset { .. }) => allowed_plugin_protocol_origin(raw_origin),
         Ok(PluginProtocolRoute::SandboxHost) => None,
-        Ok(PluginProtocolRoute::SystemFile { .. } | PluginProtocolRoute::VaultFile { .. })
+        Ok(
+            PluginProtocolRoute::SystemFile { .. }
+            | PluginProtocolRoute::SystemThumbnail { .. }
+            | PluginProtocolRoute::VaultFile { .. }
+            | PluginProtocolRoute::VaultThumbnail { .. },
+        )
         | Err(_) => allowed_vault_protocol_origin(raw_origin),
     }
+}
+
+/// Projects a conditional thumbnail lookup into a `200`, `304`, `422`, or strict error response.
+fn build_thumbnail_protocol_response(
+    result: Result<ConditionalThumbnailResponse, IpcError>,
+    allowed_origin: Option<&'static str>,
+    cache_control: &'static str,
+    is_head: bool,
+) -> HttpResponse<Vec<u8>> {
+    match result {
+        Ok(ConditionalThumbnailResponse::NotModified { etag }) => {
+            let mut builder = HttpResponse::builder()
+                .status(304)
+                .header("Cache-Control", cache_control)
+                .header("ETag", etag)
+                .header(
+                    "Access-Control-Expose-Headers",
+                    CORS_THUMBNAIL_EXPOSE_HEADERS,
+                )
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
+                .body(Vec::new())
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+        }
+        Ok(ConditionalThumbnailResponse::Ready(artifact)) => {
+            build_ready_thumbnail_http_response(artifact, allowed_origin, cache_control, is_head)
+        }
+        Ok(ConditionalThumbnailResponse::Unsupported { animated, .. }) => {
+            let error = IpcError::Core(CoreError::ThumbnailUnsupportedType);
+            build_thumbnail_error_http_response(&error, allowed_origin, is_head, Some(animated))
+        }
+        Err(error) => build_thumbnail_error_http_response(&error, allowed_origin, is_head, None),
+    }
+}
+
+/// Builds a sanitized thumbnail error response carrying `X-Stratomicon-Error-Code` even on `HEAD`.
+fn build_thumbnail_error_http_response(
+    error: &IpcError,
+    allowed_origin: Option<&'static str>,
+    is_head: bool,
+    animated: Option<bool>,
+) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(status_code_for_ipc_error(error))
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header(
+            "Access-Control-Expose-Headers",
+            CORS_THUMBNAIL_EXPOSE_HEADERS,
+        )
+        .header("X-Content-Type-Options", "nosniff")
+        .header("X-Stratomicon-Error-Code", error.code())
+        .header("Vary", "Origin");
+    if let Some(is_animated) = animated {
+        builder = builder.header(
+            "X-Stratomicon-Thumbnail-Animated",
+            if is_animated { "true" } else { "false" },
+        );
+    }
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    let body = if is_head {
+        Vec::new()
+    } else {
+        error.sanitized_message().as_bytes().to_vec()
+    };
+    builder
+        .body(body)
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+}
+
+/// Builds a `200 OK` thumbnail response carrying structured metadata headers and strict `nosniff`.
+fn build_ready_thumbnail_http_response(
+    artifact: ThumbnailArtifact,
+    allowed_origin: Option<&'static str>,
+    cache_control: &'static str,
+    is_head: bool,
+) -> HttpResponse<Vec<u8>> {
+    let content_length = artifact.bytes.len().to_string();
+    let mut builder = HttpResponse::builder()
+        .status(200)
+        .header("Content-Type", artifact.content_type)
+        .header("Content-Length", content_length)
+        .header("Cache-Control", cache_control)
+        .header("ETag", artifact.etag)
+        .header(
+            "Access-Control-Expose-Headers",
+            CORS_THUMBNAIL_EXPOSE_HEADERS,
+        )
+        .header("X-Content-Type-Options", "nosniff")
+        .header(
+            "X-Stratomicon-Thumbnail-Animated",
+            if artifact.animated { "true" } else { "false" },
+        )
+        .header(
+            "X-Stratomicon-Thumbnail-Cache-Hit",
+            if artifact.cache_hit { "true" } else { "false" },
+        )
+        .header("X-Stratomicon-Thumbnail-Width", artifact.width.to_string())
+        .header(
+            "X-Stratomicon-Thumbnail-Height",
+            artifact.height.to_string(),
+        )
+        .header("X-Stratomicon-Thumbnail-Provider", artifact.provider_id)
+        .header("Vary", "Origin");
+    if let Some(source_width) = artifact.source_width {
+        builder = builder.header(
+            "X-Stratomicon-Thumbnail-Source-Width",
+            source_width.to_string(),
+        );
+    }
+    if let Some(source_height) = artifact.source_height {
+        builder = builder.header(
+            "X-Stratomicon-Thumbnail-Source-Height",
+            source_height.to_string(),
+        );
+    }
+    if is_active_document_mime(artifact.content_type) {
+        builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
+    }
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    builder
+        .body(if is_head { Vec::new() } else { artifact.bytes })
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Returns the lazily initialized immutable HTML document and SHA-256 CSP header for `/sandbox`.
@@ -823,12 +1038,21 @@ fn status_code_for_ipc_error(error: &IpcError) -> u16 {
         | "plugin_not_found"
         | "system_fs_not_found" => 404,
         "stale_vault_epoch" => 409,
-        "binary_file_too_large" | "plugin_asset_too_large" | "raw_text_file_too_large" => 413,
+        "binary_file_too_large"
+        | "plugin_asset_too_large"
+        | "raw_text_file_too_large"
+        | "thumbnail_too_large" => 413,
+        "preview_unavailable" | "thumbnail_unsupported_type" => 422,
         "invalid_plugin_relative_path"
         | "invalid_relative_vault_path"
+        | "invalid_thumbnail_bucket"
         | "system_fs_invalid_path"
         | "vault_not_open" => 400,
-        "system_fs_unavailable" => 503,
+        "thumbnail_invalid_output"
+        | "thumbnail_os_backend_failed"
+        | "thumbnail_provider_failed" => 502,
+        "system_fs_unavailable" | "thumbnail_os_backend_unavailable" => 503,
+        "thumbnail_timeout" => 504,
         _ => 500,
     }
 }

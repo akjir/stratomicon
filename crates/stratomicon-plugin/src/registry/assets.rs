@@ -554,6 +554,7 @@ mod tests {
                 requires: Vec::new(),
                 rulesets,
                 sync: None,
+                thumbnail_providers: Vec::new(),
                 ui: None,
                 ui_slots: Vec::new(),
                 vault_seeds: Vec::new(),

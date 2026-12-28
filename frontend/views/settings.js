@@ -90,6 +90,14 @@ export function createShellSettingsController(options) {
         searchQuery: "",
         /** @type {ServerStatus | null} */
         serverStatus: null,
+        thumbnailCacheClearing: false,
+        /** @type {string | null} */
+        thumbnailLimitsError: null,
+        thumbnailLimitsSaving: false,
+        thumbnailMaxCacheMb: 128,
+        thumbnailMaxSourceFileMb: 50,
+        /** @type {ThumbnailCacheStats | null} */
+        thumbnailStats: null,
         /** @type {StratomiconTransport | null} */
         transport: null,
         /** @type {string | null} */
@@ -437,6 +445,32 @@ export function createShellSettingsController(options) {
         setTheme(theme) {
             if (!state.disposed && elements.settingsThemeSelect) {
                 elements.settingsThemeSelect.value = normalizeThemeOption(theme);
+            }
+        },
+        setThumbnailLimits(limits) {
+            if (state.disposed || !limits || typeof limits !== "object") {
+                return;
+            }
+            let changed = false;
+            if (
+                typeof limits.maxCacheMb === "number" &&
+                Number.isFinite(limits.maxCacheMb) &&
+                limits.maxCacheMb !== state.thumbnailMaxCacheMb
+            ) {
+                state.thumbnailMaxCacheMb = limits.maxCacheMb;
+                changed = true;
+            }
+            if (
+                typeof limits.maxSourceFileMb === "number" &&
+                Number.isFinite(limits.maxSourceFileMb) &&
+                limits.maxSourceFileMb !== state.thumbnailMaxSourceFileMb
+            ) {
+                state.thumbnailMaxSourceFileMb = limits.maxSourceFileMb;
+                changed = true;
+            }
+            if (changed) {
+                state.thumbnailLimitsError = null;
+                fileHandlingPane.renderFileHandlers();
             }
         },
         setTransport(transport) {

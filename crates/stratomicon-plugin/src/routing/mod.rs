@@ -8,3 +8,4 @@ pub(crate) mod classifier;
 pub(crate) mod file;
 pub(crate) mod link;
 pub(crate) mod nom;
+pub(crate) mod thumbnail;

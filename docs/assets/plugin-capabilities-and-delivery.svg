@@ -96,7 +96,7 @@
     <line x1="14" y1="28" x2="346" y2="28" class="divider" />
     <text x="14" y="45" class="mono">requires &lt;id...&gt; | perms: file/config/sync/wasm</text>
     <text x="14" y="61" class="mono-amber">host-pinned: system_fs:read|write|trash os:launch</text>
-    <text x="14" y="76" class="mono">config_section { section, tier_policy }</text>
+    <text x="14" y="76" class="mono">config_section | thumbnail_provider</text>
     <text x="14" y="91" class="mono-amber">wasm { path, mode: optional|required, commands }</text>
   </g>
 
@@ -154,7 +154,7 @@
     <text x="14" y="92" class="label-muted">• Fuel cap + 16 MiB linear RAM cap</text>
     <text x="14" y="107" class="label-muted">• stratomicon_host file_size +</text>
     <text x="14" y="122" class="label-muted">  read_file_slice (&lt;= 64 KiB contained)</text>
-    <text x="14" y="137" class="label-muted">• Sync hooks + &lt;= 64 config edits</text>
+    <text x="14" y="137" class="label-muted">• Sync hooks + thumbnail_provider (48 MiB)</text>
     <text x="14" y="158" class="mono-amber">External: hash-pinned user approval</text>
     <text x="14" y="173" class="label-muted">SHA-256 verified before commit</text>
   </g>
@@ -286,7 +286,7 @@
     <text x="12" y="21" class="title-sm">5. Vault Data &amp; Files</text>
     <rect x="174" y="7" width="80" height="18" rx="9" class="pill-blue" />
     <text x="214" y="19" text-anchor="middle" class="badge-txt-blue">Perm-Gated</text>
-    <text x="12" y="36" class="mono">context.transport &amp; context.files</text>
+    <text x="12" y="36" class="mono">transport, files, thumbnails, previews</text>
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="60" class="label-md">Always (Active Plugin):</text>
     <text x="12" y="75" class="mono">getActiveSchema() / call(42 allowlist)</text>
@@ -294,7 +294,7 @@
     <text x="12" y="109" class="mono">getEntity / getLinkGraph / queryVault</text>
     <text x="12" y="124" class="mono">listVaultFiles(Page) / listFolders</text>
     <text x="12" y="139" class="mono">openVaultFile / readVaultFileBase64</text>
-    <text x="12" y="154" class="mono">validateRawNom / DocumentHistory</text>
+    <text x="12" y="154" class="mono">thumbnails.{request,bindImage} / previews</text>
     <text x="12" y="173" class="label-md">Permission file:write (OCC pipeline):</text>
     <text x="12" y="188" class="mono">create/save/move/deleteEntity, RawNom</text>
     <text x="12" y="203" class="mono">append/insert/update/move/deleteBlock</text>
