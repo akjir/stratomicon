@@ -46,6 +46,8 @@ pub struct LogDeltaSnapshotDto {
     pub buffer_bytes: usize,
     /// Total `[CRASH]` entries across all buffered lines.
     pub crash_count: usize,
+    /// Total failed local log disk write, flush, or directory operations in the active stream.
+    pub disk_write_errors: u64,
     /// Total plugin log events dropped by per-plugin rate limits in the current stream.
     pub dropped_rate_limited_count: u64,
     /// True when diagnostic logging is currently enabled in `config.nom`.
@@ -58,6 +60,8 @@ pub struct LogDeltaSnapshotDto {
     pub header_summary: String,
     /// True when plugin log messages are currently accepted.
     pub include_plugins: bool,
+    /// Sanitized detail for the most recent local log disk write failure, when present.
+    pub last_write_error: Option<String>,
     /// Latest monotonic line sequence present in the active buffer (`0` when empty).
     pub latest_seq: u64,
     /// Appended diagnostic lines since `from_seq`, or the full buffer when `reset` is true.
@@ -93,12 +97,14 @@ impl From<LogDeltaSnapshot> for LogDeltaSnapshotDto {
             active_file_path: delta.active_file_path,
             buffer_bytes: delta.buffer_bytes,
             crash_count: delta.crash_count,
+            disk_write_errors: delta.disk_write_errors,
             dropped_rate_limited_count: delta.dropped_rate_limited_count,
             enabled: delta.enabled,
             error_count: delta.error_count,
             from_seq: delta.from_seq,
             header_summary: delta.header_summary,
             include_plugins: delta.include_plugins,
+            last_write_error: delta.last_write_error,
             latest_seq: delta.latest_seq,
             lines: delta.lines.into_iter().map(LogLineEntryDto::from).collect(),
             max_file_bytes: delta.max_file_bytes,
@@ -243,6 +249,10 @@ pub struct LogMetadataDto {
     pub minimum_level: &'static str,
     /// Target platform slug (`linux`, `windows`, `android`).
     pub platform: String,
+    /// Active core runtime mode (`local_vault`, ...).
+    pub runtime_mode: String,
+    /// Short unique session identifier written to `@meta`.
+    pub session_id: String,
     /// UTC ISO-8601 session start timestamp.
     pub session_start_utc: String,
     /// Sanitized active vault identifier slug.
@@ -256,6 +266,8 @@ impl From<LogMetadata> for LogMetadataDto {
             include_plugins: metadata.include_plugins,
             minimum_level: metadata.minimum_level.as_str(),
             platform: metadata.platform,
+            runtime_mode: metadata.runtime_mode,
+            session_id: metadata.session_id,
             session_start_utc: metadata.session_start_utc,
             vault_id: metadata.vault_id,
         }
@@ -282,6 +294,8 @@ pub struct LogSnapshotDto {
     pub buffer_bytes: usize,
     /// Total `[CRASH]` entries across all buffered lines.
     pub crash_count: usize,
+    /// Total failed local log disk write, flush, or directory operations in the active stream.
+    pub disk_write_errors: u64,
     /// Total plugin log events dropped by per-plugin rate limits in the current stream.
     pub dropped_rate_limited_count: u64,
     /// True when diagnostic logging is currently enabled in `config.nom`.
@@ -292,6 +306,8 @@ pub struct LogSnapshotDto {
     pub header_summary: String,
     /// True when plugin log messages are currently accepted.
     pub include_plugins: bool,
+    /// Sanitized detail for the most recent local log disk write failure, when present.
+    pub last_write_error: Option<String>,
     /// Latest monotonic line sequence present in the active buffer (`0` when empty).
     pub latest_seq: u64,
     /// Ordered buffered diagnostic lines.
@@ -325,11 +341,13 @@ impl From<LogSnapshot> for LogSnapshotDto {
             active_file_path: snapshot.active_file_path,
             buffer_bytes: snapshot.buffer_bytes,
             crash_count: snapshot.crash_count,
+            disk_write_errors: snapshot.disk_write_errors,
             dropped_rate_limited_count: snapshot.dropped_rate_limited_count,
             enabled: snapshot.enabled,
             error_count: snapshot.error_count,
             header_summary: snapshot.header_summary,
             include_plugins: snapshot.include_plugins,
+            last_write_error: snapshot.last_write_error,
             latest_seq: snapshot.latest_seq,
             lines: snapshot
                 .lines

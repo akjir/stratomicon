@@ -56,7 +56,9 @@ export async function activate(context) {
     const viewerController = createLogViewerController({
         documentObject,
         getIndexHealth: () => runtime.getIndexHealth(),
+        getKnownPlugins: () => runtime.getKnownPlugins(),
         getLockTelemetry: () => runtime.getLockTelemetry(),
+        getLoggingConfiguration: () => runtime.getLoggingConfiguration(),
         getRetainedFiles: () => runtime.getRetainedFiles(),
         getSelectedFileName: () => runtime.getSelectedFileName(),
         getSnapshot: () => runtime.getActiveSnapshot(),
@@ -64,6 +66,7 @@ export async function activate(context) {
         globalObject,
         isRevealSupported: () => runtime.isRevealSupported(),
         onClearLogs: () => runtime.handleClearLogs(),
+        onInsertMarker: (label) => runtime.handleInsertMarker(label),
         onMounted: () => runtime.handleViewerMounted(),
         onRebuildIndex: () => runtime.handleRebuildIndex(),
         onRefresh: () => runtime.handleViewerRefresh(),
@@ -77,6 +80,12 @@ export async function activate(context) {
             }
         },
         onUnmounted: () => runtime.handleViewerUnmounted(),
+        onUpdateCaptureLevel: (level) =>
+            runtime.handleUpdateLoggingOption(
+                "level",
+                level,
+                "Updated diagnostic log capture level in config.nom."
+            ),
         shell,
     });
 
@@ -88,6 +97,10 @@ export async function activate(context) {
         onActivateSettings: () => {
             void runtime.refreshSettingsStatus();
         },
+        onAlertsMounted: () => runtime.handleAlertsMounted(),
+        onAlertsUnmounted: () => runtime.handleAlertsUnmounted(),
+        onCopyDiagnosticReport: () => viewerController.copyDiagnosticReport(),
+        onInsertMarker: () => runtime.handleInsertMarker(),
         onOpenErrorAlerts: () => {
             if (runtime.isDisposed()) {
                 return;

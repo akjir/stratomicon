@@ -39,10 +39,10 @@ Authoritative version inventory for all Rust crates and bundled or example plugi
 | `stratomicon-library` | `0.16.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
 | `stratomicon-plugin` | `0.19.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.12.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
-| `stratomicon-core` | `0.32.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
-| `stratomicon-protocol` | `0.19.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
+| `stratomicon-core` | `0.33.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-protocol` | `0.20.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.19.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.39.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.40.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.11.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
@@ -51,7 +51,7 @@ Authoritative version inventory for all Rust crates and bundled or example plugi
 | `app-gallery` | Gallery | `0.7.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Link graph | `0.2.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-images` | Images | `0.20.0` | `core` | `false` | [`plugins/core/app-images/plugin.nom`](../plugins/core/app-images/plugin.nom) |
-| `app-log` | Diagnostic logs | `0.11.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
+| `app-log` | Diagnostic logs | `0.12.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
 | `app-pdf` | PDF viewer | `0.15.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
 | `app-sync` | Sync | `0.1.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
 | `app-table` | Tables | `0.2.0` | `core` | `false` | [`plugins/core/app-table/plugin.nom`](../plugins/core/app-table/plugin.nom) |

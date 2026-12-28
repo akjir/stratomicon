@@ -27,15 +27,17 @@ const VIRTUAL_WINDOW_THRESHOLD = 80;
 
 /**
  * Returns the CSS class string styling a single log line row by severity, header status,
- * selection state, and line-wrap mode.
+ * marker highlight, selection state, and line-wrap mode.
  * @param {{ isHeader?: boolean, level?: string | null }} entry Parsed log line entry.
- * @param {{ selected?: boolean, wrapLines?: boolean }} [options] Optional presentation flags.
+ * @param {{ isMarker?: boolean, selected?: boolean, wrapLines?: boolean }} [options] Optional presentation flags.
  * @returns {string}
  */
 export function classifyRowClassName(entry, options = {}) {
     let baseClass = "log-line-row";
     if (entry.isHeader) {
         baseClass = "log-line-row log-line-header";
+    } else if (options.isMarker) {
+        baseClass = "log-line-row log-line-marker";
     } else {
         switch (entry.level) {
             case "crash":
@@ -418,15 +420,20 @@ function createLogRowElement(documentObject, entry, index, consoleState, nowMs) 
     const row = documentObject.createElement("div");
     const rowKey = computeLogLineKey(entry);
     const selected = Boolean(consoleState.selectedLineKey && rowKey === consoleState.selectedLineKey);
-    row.className = classifyRowClassName(entry, {
-        selected,
-        wrapLines: Boolean(consoleState.wrapLines),
-    });
+    const parsed = parseLogEntry(entry);
+    const isMarker = !parsed.isHeader && parsed.event === "diagnostic.marker";
+    row.className = classifyRowClassName(
+        { isHeader: parsed.isHeader, level: parsed.level },
+        {
+            isMarker,
+            selected,
+            wrapLines: Boolean(consoleState.wrapLines),
+        }
+    );
     row.dataset.lineIndex = String(index);
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", String(selected));
 
-    const parsed = parseLogEntry(entry);
     if (parsed.isHeader || !parsed.hasCanonicalPrefix || !parsed.timestampUtc || !parsed.level || !parsed.sourceLabel) {
         row.textContent = entry.text;
         return row;

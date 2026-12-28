@@ -180,7 +180,15 @@ impl PluginService {
             "plugins.core.loaded",
             None,
             |fields| {
+                let loaded_ids: Vec<String> = self
+                    .registry
+                    .list_plugins()
+                    .into_iter()
+                    .filter(|descriptor| descriptor.origin == PluginOrigin::Core)
+                    .map(|descriptor| descriptor.id)
+                    .collect();
                 fields.insert("count".to_owned(), count.to_string());
+                fields.insert("plugins".to_owned(), loaded_ids.join(","));
             },
         );
         sink.emit(CoreEvent::PluginsChanged);
@@ -244,6 +252,21 @@ impl PluginService {
                 },
             );
         }
+        let summary_level = if report.loaded_count > 0 || !report.skipped.is_empty() {
+            LogLevel::Info
+        } else {
+            LogLevel::Debug
+        };
+        sink.record_log_lazy(
+            summary_level,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugins.external.loaded",
+            None,
+            |fields| {
+                fields.insert("count".to_owned(), report.loaded_count.to_string());
+                fields.insert("skipped_count".to_owned(), report.skipped.len().to_string());
+            },
+        );
         Ok(report.loaded_count)
     }
 
@@ -384,7 +407,13 @@ impl PluginService {
         let _ = self.sync_policy_from_config(config);
         let effective_allowed = self.registry.policy().allow_external_plugins();
         self.sync_active_rulesets(open_vault, sink);
-        record_plugin_policy_log(sink, "plugins.external.policy", None, effective_allowed);
+        record_plugin_policy_log(
+            sink,
+            "plugins.external.policy",
+            None,
+            "allow_external",
+            effective_allowed,
+        );
         sink.emit(CoreEvent::PluginsChanged);
         Ok(self.registry.list_plugins())
     }
@@ -435,7 +464,13 @@ impl PluginService {
         if self.active_ruleset_signatures() != previous_rulesets {
             self.sync_active_rulesets(open_vault, sink);
         }
-        record_plugin_policy_log(sink, "plugins.wasm.policy", None, effective_enabled);
+        record_plugin_policy_log(
+            sink,
+            "plugins.wasm.policy",
+            None,
+            "enabled",
+            effective_enabled,
+        );
         sink.emit(CoreEvent::PluginsChanged);
         Ok(self.registry.list_plugins())
     }
@@ -490,7 +525,13 @@ impl PluginService {
         if self.active_ruleset_signatures() != previous_rulesets {
             self.sync_active_rulesets(open_vault, sink);
         }
-        record_plugin_policy_log(sink, "plugin.enabled", Some(plugin_id), descriptor.enabled);
+        record_plugin_policy_log(
+            sink,
+            "plugin.enabled",
+            Some(plugin_id),
+            "enabled",
+            descriptor.enabled,
+        );
         sink.emit(CoreEvent::PluginsChanged);
         Ok(descriptor)
     }
@@ -598,6 +639,7 @@ impl PluginService {
             sink,
             "plugin.wasm.approval",
             Some(plugin_id),
+            "approved",
             descriptor.wasm_approved,
         );
         sink.emit(CoreEvent::PluginsChanged);
@@ -887,7 +929,17 @@ impl PluginService {
             IndexHealthStatus::Current | IndexHealthStatus::Dirty => {}
         }
         match index.rebuild_from_vault_directory(files.root_directory(), self.rulesets.as_ref()) {
-            Ok((_stats, health_change)) => {
+            Ok((stats, health_change)) => {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.ruleset_rebuilt",
+                    None,
+                    |fields| {
+                        fields.insert("entities".to_owned(), stats.entity_count.to_string());
+                        fields.insert("blocks".to_owned(), stats.block_count.to_string());
+                    },
+                );
                 if let Some(health) = health_change {
                     sink.emit(CoreEvent::IndexHealthChanged { health });
                 }
@@ -923,12 +975,24 @@ impl PluginService {
         sink: &mut EventLogSink<'_>,
     ) {
         *self.registry.policy_mut() = previous_policy;
-        if !self.sync_policy_from_config(config) {
+        let policy_changed = self.sync_policy_from_config(config);
+        let should_resync = policy_changed
+            && (always_resync_rulesets
+                || previous_rulesets
+                    .is_some_and(|previous| self.active_ruleset_signatures() != previous));
+        sink.record_log_lazy(
+            LogLevel::Warn,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugin.policy.rollback",
+            None,
+            |fields| {
+                fields.insert("policy_changed".to_owned(), policy_changed.to_string());
+                fields.insert("resynced_rulesets".to_owned(), should_resync.to_string());
+            },
+        );
+        if !policy_changed {
             return;
         }
-        let should_resync = always_resync_rulesets
-            || previous_rulesets
-                .is_some_and(|previous| self.active_ruleset_signatures() != previous);
         if should_resync {
             self.sync_active_rulesets(open_vault, sink);
         }
@@ -977,7 +1041,8 @@ fn record_plugin_policy_log(
     sink: &mut EventLogSink<'_>,
     event: &str,
     plugin_id: Option<&str>,
-    enabled: bool,
+    field_key: &str,
+    value: bool,
 ) {
     sink.record_log_lazy(
         LogLevel::Info,
@@ -988,7 +1053,7 @@ fn record_plugin_policy_log(
             if let Some(id) = plugin_id {
                 fields.insert("plugin_id".to_owned(), id.to_owned());
             }
-            fields.insert("enabled".to_owned(), enabled.to_string());
+            fields.insert(field_key.to_owned(), value.to_string());
         },
     );
 }

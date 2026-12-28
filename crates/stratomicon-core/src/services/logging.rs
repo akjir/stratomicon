@@ -16,8 +16,9 @@ use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::logging::{
     LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogFilterGate,
     LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem, PluginLogBatchEntry,
-    MAX_PLUGIN_LOG_BATCH_SIZE,
+    SessionStartContext, MAX_PLUGIN_LOG_BATCH_SIZE,
 };
+use crate::runtime::RuntimeMode;
 
 use super::telemetry::EventLogSink;
 
@@ -38,12 +39,13 @@ pub(crate) struct LogService {
 }
 
 impl LogService {
-    /// Creates an isolated logging service with default disabled filters and no explicit directory.
+    /// Creates an isolated logging service tagged with `runtime_mode`, default disabled filters,
+    /// and no explicit directory.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_runtime_mode(runtime_mode: RuntimeMode) -> Self {
         Self {
             has_explicit_log_directory: false,
-            store: LogStore::new(),
+            store: LogStore::with_runtime_mode(runtime_mode),
         }
     }
 
@@ -86,6 +88,12 @@ impl LogService {
     /// Flushes and closes the cached active log file handle without disabling logging.
     pub(crate) fn flush_and_close_active_file(&mut self) {
         self.store.flush_and_close_active_file();
+    }
+
+    /// Returns true when diagnostic logging is currently enabled.
+    #[must_use]
+    pub(crate) const fn is_enabled(&self) -> bool {
+        self.store.is_enabled()
     }
 
     /// Records a structured host or core subsystem diagnostic event.
@@ -407,6 +415,16 @@ impl LogService {
 
     /// Synchronizes [`LogStore`] settings from `section "logging"` in `document`.
     pub(crate) fn sync_from_config(&mut self, document: &ConfigDocument) {
+        self.sync_from_config_with_context(document, None);
+    }
+
+    /// Synchronizes [`LogStore`] settings from `section "logging"` in `document` while attaching
+    /// optional runtime state context to the initial `session.start` entry.
+    pub(crate) fn sync_from_config_with_context(
+        &mut self,
+        document: &ConfigDocument,
+        session_context: Option<SessionStartContext>,
+    ) {
         let enabled = document
             .get_module_bool("logging", "enabled")
             .unwrap_or(false);
@@ -417,8 +435,12 @@ impl LogService {
             .get_module_str("logging", "level")
             .and_then(LogLevel::from_str_name)
             .unwrap_or(LogLevel::Info);
-        self.store
-            .configure_from_settings(enabled, level, include_plugins);
+        self.store.configure_from_settings_with_context(
+            enabled,
+            level,
+            include_plugins,
+            session_context,
+        );
     }
 }
 

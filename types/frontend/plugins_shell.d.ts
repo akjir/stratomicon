@@ -263,6 +263,8 @@ interface LogMetadata {
     includePlugins: boolean;
     minimumLevel: string;
     platform: string;
+    runtimeMode?: string;
+    sessionId?: string;
     sessionStartUtc: string;
     vaultId: string;
 }
@@ -315,11 +317,13 @@ interface LogSnapshot {
     activeFilePath: string | null;
     bufferBytes?: number;
     crashCount?: number;
+    diskWriteErrors?: number;
     droppedRateLimitedCount?: number;
     enabled: boolean;
     errorCount: number;
     headerSummary: string;
     includePlugins: boolean;
+    lastWriteError?: string | null;
     latestSeq?: number;
     lines: LogLineEntry[];
     maxFileBytes?: number;
@@ -331,6 +335,7 @@ interface LogSnapshot {
     rateLimitedPlugins?: Record<string, number>;
     revision: number;
     totalEntries: number;
+    truncated?: boolean;
     warningCount: number;
 }
 
@@ -344,6 +349,7 @@ interface LogDeltaSnapshot extends LogSnapshot {
 interface CoreEvent {
     blockCount?: number | null;
     changeKind?: string;
+    crashCount?: number;
     entityDirective?: string;
     entityId?: string;
     errorCount?: number;

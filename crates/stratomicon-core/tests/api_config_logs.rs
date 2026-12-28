@@ -10,14 +10,16 @@ use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use stratomicon_core::{
     ConfigScope, ConfigTier, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist,
-    EventReplay, LogLevel, LogSubsystem, PluginError, PluginLogBatchEntry, PluginStatus,
-    RuntimeMode,
+    CreateEntityRequest, EventReplay, HistoryDocumentTarget, LogLevel, LogSubsystem,
+    MutationSource, NomUtcTimestamp, PluginError, PluginLogBatchEntry, PluginStatus, PutCondition,
+    RuntimeMode, SimulatedClock, SimulatedRemote, SyncRemote, TestWebDavConnectionRequest,
 };
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -1798,4 +1800,338 @@ fn plugin_config_vault_local_tier_isolates_per_vault_survives_workspace_reset_an
     );
 
     let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn core_domain_logging_covers_mutations_reconcile_config_plugins_history_and_sync() {
+    let temp_root = common::unique_temp_vault("workstream2-domain-logs");
+    let config_path = temp_root.join("config.nom");
+    let vault_dir = temp_root.join("vault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("configure config path");
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .set_config_option(logging_scope.clone(), "enabled", ConfigValue::Bool(true))
+        .expect("enable logging");
+    let _ = core
+        .set_config_option(
+            logging_scope,
+            "level",
+            ConfigValue::String("debug".to_owned()),
+        )
+        .expect("set debug level");
+
+    // 1. vault.open includes vault_id, vault_epoch, duration_ms
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let after_open = core.get_log_snapshot();
+    assert!(
+        after_open.lines.iter().any(|line| {
+            line.event.as_deref() == Some("vault.open")
+                && line.fields.contains_key("vault_id")
+                && line.fields.contains_key("vault_epoch")
+                && line.fields.contains_key("duration_ms")
+        }),
+        "vault.open must log vault_id, vault_epoch, and duration_ms"
+    );
+
+    // 2. Stage 1 rejection logs mutation.rejected
+    let invalid_create = core.create_entity(&CreateEntityRequest {
+        blocks: Vec::new(),
+        directive: "deleted".to_owned(),
+        fields: Vec::new(),
+        relative_path: Some("Bad.nom".to_owned()),
+        title: String::new(),
+    });
+    assert!(matches!(invalid_create, Err(CoreError::InvalidIdentifier)));
+
+    // 3. Entity create, save with path, OCC conflict, NoOp move suppression, real move with old_path/new_path
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            relative_path: Some("Notes/Alpha.nom".to_owned()),
+            title: String::new(),
+        })
+        .expect("create Alpha.nom");
+    let saved = core
+        .save_entity(&created.file, &created.revision)
+        .expect("save Alpha.nom");
+    let stale_rev = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let occ_err = core.save_entity(&saved.file, stale_rev);
+    assert!(matches!(occ_err, Err(CoreError::RevisionConflict { .. })));
+
+    let entity_id = saved.file.entity.id.clone();
+    let _ = core
+        .move_entity(&entity_id, "Notes/Alpha.nom", None)
+        .expect("noop move");
+    let after_noop = core.get_log_snapshot();
+    assert!(
+        after_noop
+            .lines
+            .iter()
+            .all(|line| line.event.as_deref() != Some("entity.move")),
+        "NoOp entity.move must not emit an entity.move log line"
+    );
+    let _ = core
+        .move_entity(&entity_id, "Notes/Beta.nom", None)
+        .expect("real move");
+
+    // 4. Raw text file create/save logs
+    let created_txt = core
+        .create_raw_text_file("Notes/plain.txt", "hello")
+        .expect("create plain.txt");
+    let _ = core
+        .save_raw_text_file("Notes/plain.txt", "hello world", &created_txt.revision)
+        .expect("save plain.txt");
+
+    // 5. External reconcile valid + invalid .nom logs
+    fs::write(vault_dir.join("Notes/corrupt.nom"), "not valid nom")
+        .expect("write corrupt external nom");
+    let _ = core
+        .reconcile_external_file_change("Notes/corrupt.nom", MutationSource::FileWatcher)
+        .expect("reconcile corrupt nom");
+    let valid_ext = "NOM 1.0.0\n\ndocument 9rEcOnCl01 2026-12-06T00:00:00Z {\n}\n";
+    fs::write(vault_dir.join("Notes/external.nom"), valid_ext).expect("write valid external nom");
+    let _ = core
+        .reconcile_external_file_change("Notes/external.nom", MutationSource::FileWatcher)
+        .expect("reconcile valid external nom");
+
+    // 6. History purge includes entity_id/path
+    let _ = core
+        .purge_document_history(&HistoryDocumentTarget {
+            entity_id: Some(entity_id.clone()),
+            relative_path: Some("Notes/Beta.nom".to_owned()),
+        })
+        .expect("purge document history");
+
+    // 7. Config option set/removed logs scope+key without leaking option values
+    let editor_scope = ConfigScope::module("editor").expect("editor scope");
+    let _ = core
+        .set_config_option(editor_scope.clone(), "tab_width", ConfigValue::Integer(2))
+        .expect("set editor tab_width");
+    let _ = core
+        .remove_config_option(&editor_scope, "tab_width")
+        .expect("remove editor tab_width");
+    let app_scope = ConfigScope::module("app").expect("app scope");
+    let marker_theme = "custom-never-log-value-9182";
+    let _ = core
+        .set_config_option(
+            app_scope,
+            "theme",
+            ConfigValue::String(marker_theme.to_owned()),
+        )
+        .expect("set app theme");
+
+    // 8. Plugin policy log uses specific key (allow_external)
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+
+    // 9. Sync cycle logs unified sync.cycle.completed (no duplicate sync.cycle.complete),
+    //    sync.write at DEBUG, sync.conflict.detected at WARN, and sync.conflict.cleared at INFO
+    let now_utc = NomUtcTimestamp::parse_strict("2026-12-10T10:00:00Z").expect("valid utc");
+    let clock = Arc::new(SimulatedClock::new(now_utc));
+    let remote = SimulatedRemote::new(clock);
+    let _ = remote
+        .put_object(
+            "Notes/RemoteBad.nom",
+            b"invalid remote nom",
+            PutCondition::IfNoneMatch,
+        )
+        .expect("put corrupt remote file");
+    let _ = remote
+        .put_object(
+            "Notes/RemoteGood.nom",
+            b"NOM 1.0.0\n\ndocument 9rEmOtE001 2026-12-10T10:00:00Z {\n}\n",
+            PutCondition::IfNoneMatch,
+        )
+        .expect("put valid remote file");
+    let summary = core
+        .trigger_sync_with_remote(&remote, "manual")
+        .expect("sync cycle with remote");
+    assert_eq!(summary.conflicts.len(), 1);
+    let conflict_id = summary.conflicts[0].conflict_id.clone();
+    assert!(core
+        .clear_sync_conflict(&conflict_id)
+        .expect("clear sync conflict"));
+
+    // 10. Direct CoreApi::test_webdav_connection logs sync.webdav.connection_test (CoreApi/CoreBridge parity)
+    let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let closed_port = closed_listener.local_addr().expect("local addr").port();
+    drop(closed_listener);
+    let probe = core
+        .test_webdav_connection(&TestWebDavConnectionRequest {
+            allow_insecure_local_http: Some(true),
+            base_path: Some("vault".to_owned()),
+            bearer_token: None,
+            password: None,
+            url: Some(format!("http://127.0.0.1:{closed_port}/dav")),
+            username: None,
+        })
+        .expect("direct CoreApi connection probe returns structured failure");
+    assert!(!probe.ok);
+
+    let snapshot = core.get_log_snapshot();
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("mutation.rejected")
+                && line.level == Some(LogLevel::Warn)
+                && line.fields.get("stage").map(String::as_str) == Some("prepare")
+                && line.fields.get("error_code").map(String::as_str) == Some("invalid_identifier")
+        }),
+        "Stage 1 rejection must log WARN mutation.rejected"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("entity.save")
+                && line.fields.get("path").map(String::as_str) == Some("Notes/Alpha.nom")
+        }),
+        "entity.save must include path field"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("mutation.occ_conflict")
+                && line.level == Some(LogLevel::Warn)
+                && line.fields.get("target").map(String::as_str) == Some("Notes/Alpha.nom")
+                && line.fields.get("error_code").map(String::as_str) == Some("revision_conflict")
+        }),
+        "Stage 2 OCC conflict must log WARN mutation.occ_conflict"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("entity.move")
+                && line.fields.get("old_path").map(String::as_str) == Some("Notes/Alpha.nom")
+                && line.fields.get("new_path").map(String::as_str) == Some("Notes/Beta.nom")
+        }),
+        "real entity.move must log old_path and new_path"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("vault_file.create_raw_text")
+                && line.fields.get("path").map(String::as_str) == Some("Notes/plain.txt")
+        }),
+        "create_raw_text_file must log vault_file.create_raw_text"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("vault_file.save_raw_text")
+                && line.fields.get("path").map(String::as_str) == Some("Notes/plain.txt")
+        }),
+        "save_raw_text_file must log vault_file.save_raw_text"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("reconcile.nom_invalidated")
+                && line.level == Some(LogLevel::Warn)
+                && line.fields.get("path").map(String::as_str) == Some("Notes/corrupt.nom")
+        }),
+        "reconcile invalidating corrupt .nom must log WARN reconcile.nom_invalidated"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("reconcile.applied")
+                && line.level == Some(LogLevel::Debug)
+                && line.fields.get("path").map(String::as_str) == Some("Notes/external.nom")
+        }),
+        "reconcile applying valid external change must log DEBUG reconcile.applied"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("history.purge_document")
+                && line.fields.get("entity_id").map(String::as_str) == Some(entity_id.as_str())
+                && line.fields.get("path").map(String::as_str) == Some("Notes/Beta.nom")
+        }),
+        "history.purge_document must log entity_id and path"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("config.option.set")
+                && line.fields.get("scope").map(String::as_str) == Some("module:app")
+                && line.fields.get("key").map(String::as_str) == Some("theme")
+        }),
+        "set_config_option must log config.option.set with scope and key"
+    );
+    assert!(
+        snapshot
+            .lines
+            .iter()
+            .all(|line| !line.text.contains(marker_theme)),
+        "config.option.set must never log raw option values"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("config.option.removed")
+                && line.fields.get("scope").map(String::as_str) == Some("module:editor")
+                && line.fields.get("key").map(String::as_str) == Some("tab_width")
+        }),
+        "remove_config_option must log config.option.removed"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("plugins.external.policy")
+                && line.fields.get("allow_external").map(String::as_str) == Some("true")
+        }),
+        "plugins.external.policy must use allow_external field"
+    );
+    assert!(
+        snapshot
+            .lines
+            .iter()
+            .all(|line| line.event.as_deref() != Some("sync.cycle.complete")),
+        "duplicate sync.cycle.complete must be removed in favor of unified sync.cycle.completed"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("sync.cycle.completed")
+                && line.level == Some(LogLevel::Warn)
+                && line.fields.contains_key("run_id")
+                && line.fields.contains_key("duration_ms")
+                && line.fields.get("conflict_count").map(String::as_str) == Some("1")
+                && line.fields.contains_key("pulled_count")
+                && line.fields.contains_key("pushed_count")
+                && line.fields.contains_key("deferred_local_occ_count")
+        }),
+        "sync.cycle.completed must emit unified metrics at WARN when conflicts exist"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("sync.write")
+                && line.level == Some(LogLevel::Debug)
+                && line.fields.get("path").map(String::as_str) == Some("Notes/RemoteGood.nom")
+        }),
+        "sync.write must log at DEBUG level"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("sync.conflict.detected")
+                && line.level == Some(LogLevel::Warn)
+                && line.fields.get("conflict_id").map(String::as_str) == Some(conflict_id.as_str())
+        }),
+        "sync.conflict.detected must log at WARN with conflict_id"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("sync.conflict.cleared")
+                && line.fields.get("conflict_id").map(String::as_str) == Some(conflict_id.as_str())
+        }),
+        "clear_sync_conflict must log sync.conflict.cleared"
+    );
+    assert!(
+        snapshot.lines.iter().any(|line| {
+            line.event.as_deref() == Some("sync.webdav.connection_test")
+                && line.level == Some(LogLevel::Warn)
+                && line.fields.get("ok").map(String::as_str) == Some("false")
+                && line.fields.contains_key("duration_ms")
+        }),
+        "direct CoreApi::test_webdav_connection must log sync.webdav.connection_test"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
 }

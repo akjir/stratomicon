@@ -43,6 +43,30 @@ const MIN_AUTH_TOKEN_BYTES: usize = 6;
 /// Redaction placeholder replacing sensitive credential and token substrings.
 const REDACTED_MARKER: &str = "[REDACTED]";
 
+/// Lowercase identifier prefixes that represent safe boolean predicates rather than secret values.
+const SAFE_SECRET_KEY_PREFIXES: &[&str] = &["allow", "has", "is", "require", "supports", "use"];
+
+/// Lowercase identifier suffixes that represent safe metadata rather than secret values.
+const SAFE_SECRET_KEY_SUFFIXES: &[&str] = &[
+    "bytes",
+    "cleared",
+    "code",
+    "configured",
+    "count",
+    "enabled",
+    "expired",
+    "hash",
+    "kind",
+    "len",
+    "length",
+    "mode",
+    "present",
+    "required",
+    "sha256",
+    "status",
+    "valid",
+];
+
 /// Lowercase field keys whose values are unconditionally redacted.
 const SECRET_FIELD_KEYS: &[&str] = &[
     "api_key",
@@ -58,9 +82,21 @@ const SECRET_FIELD_KEYS: &[&str] = &[
     "token",
 ];
 
-/// ASCII prefixes introducing secret key-value assignments inside free text.
-const SECRET_KV_PREFIXES: &[&str] = &[
-    "api_key",
+/// Lowercase two-segment secret key suffixes (for example `x_api_key`, `signing_key`).
+const SECRET_KEY_SUFFIX_PAIRS: &[(&str, &str)] = &[
+    ("access", "key"),
+    ("api", "key"),
+    ("auth", "header"),
+    ("auth", "key"),
+    ("basic", "auth"),
+    ("bearer", "auth"),
+    ("private", "key"),
+    ("secret", "key"),
+    ("signing", "key"),
+];
+
+/// Lowercase single-segment secret identifiers matched at the start or end of composite keys.
+const SECRET_KEY_SEGMENTS: &[&str] = &[
     "apikey",
     "authorization",
     "cookie",
@@ -68,7 +104,6 @@ const SECRET_KV_PREFIXES: &[&str] = &[
     "credentials",
     "passwd",
     "password",
-    "private_key",
     "secret",
     "token",
 ];
@@ -153,6 +188,15 @@ pub(super) fn build_formatted_log_entry(input: &LogEntryFormatInput<'_>) -> LogL
         if safe_key.is_empty() {
             continue;
         }
+        if sanitized_message.is_none() && safe_key == "message" {
+            let cleaned_message = sanitize_bounded_log_value(value, MAX_LOG_MESSAGE_BYTES, secrets);
+            line.push_str(if has_payload { " " } else { " | " });
+            has_payload = true;
+            line.push_str("message=");
+            line.push_str(&quote_cleaned_value(&cleaned_message, true));
+            sanitized_message = Some(cleaned_message);
+            continue;
+        }
         line.push_str(if has_payload { " " } else { " | " });
         has_payload = true;
         line.push_str(&safe_key);
@@ -194,6 +238,8 @@ pub(super) fn format_log_file_name(utc_date: &str, platform: &str, vault_id: &st
 pub(super) fn format_meta_header_lines(metadata: &LogMetadata, file_name: &str) -> Vec<String> {
     let safe_version = format_field_value(&metadata.app_version, &[], false);
     let safe_platform = format_field_value(&metadata.platform, &[], false);
+    let safe_mode = format_field_value(&metadata.runtime_mode, &[], false);
+    let safe_session = format_field_value(&metadata.session_id, &[], false);
     let safe_vault = format_field_value(&metadata.vault_id, &[], false);
     let safe_file = format_field_value(file_name, &[], false);
     let safe_start = format_field_value(&metadata.session_start_utc, &[], false);
@@ -201,10 +247,10 @@ pub(super) fn format_meta_header_lines(metadata: &LogMetadata, file_name: &str) 
     vec![
         LOG_HEADER_START_BANNER.to_owned(),
         format!(
-            "@meta format=1 file={safe_file} app_version={safe_version} platform={safe_platform}"
+            "@meta format=1 file={safe_file} app_version={safe_version} platform={safe_platform} mode={safe_mode}"
         ),
         format!(
-            "@meta vault={safe_vault} min_level={} include_plugins={} session_start={safe_start}",
+            "@meta session={safe_session} vault={safe_vault} min_level={} include_plugins={} session_start={safe_start}",
             metadata.minimum_level.label(),
             metadata.include_plugins
         ),
@@ -259,6 +305,22 @@ pub(super) fn parse_log_line_entry(line: &str, seq: u64) -> LogLineEntry {
         text: line.to_owned(),
         timestamp_utc,
     }
+}
+
+/// Sanitizes a structured field key into safe ASCII identifier characters up to
+/// [`MAX_LOG_FIELD_KEY_BYTES`], filtering non-identifier bytes before enforcing length caps.
+#[must_use]
+pub(crate) fn sanitize_field_key(raw_key: &str) -> String {
+    let mut key = String::with_capacity(raw_key.len().min(MAX_LOG_FIELD_KEY_BYTES));
+    for byte in raw_key.trim().bytes() {
+        if key.len() >= MAX_LOG_FIELD_KEY_BYTES {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
+            key.push(char::from(byte));
+        }
+    }
+    key
 }
 
 /// Redacts registered secrets, control/ANSI/`BiDi` characters, credentials, tokens, and URL
@@ -450,11 +512,64 @@ const fn is_rfc3986_scheme_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
-/// Returns true when `key` identifies a sensitive secret field name.
+/// Returns true when `key` identifies an exact or composite sensitive secret field name
+/// (such as `password`, `access_token`, `webdav_password`, `client_secret`, `x_api_key`,
+/// or `signing_key`) while preserving safe boolean/counter keys (`has_credentials`, `token_count`).
 fn is_secret_field_key(key: &str) -> bool {
-    SECRET_FIELD_KEYS
+    if SECRET_FIELD_KEYS
         .iter()
         .any(|secret_key| key.eq_ignore_ascii_case(secret_key))
+    {
+        return true;
+    }
+
+    let mut first_segment: Option<&str> = None;
+    let mut prev_segment: Option<&str> = None;
+    let mut last_segment: Option<&str> = None;
+    let mut segment_count = 0usize;
+
+    for segment in key.split(|character: char| !character.is_ascii_alphanumeric()) {
+        if segment.is_empty() {
+            continue;
+        }
+        if first_segment.is_none() {
+            first_segment = Some(segment);
+        }
+        prev_segment = last_segment;
+        last_segment = Some(segment);
+        segment_count += 1;
+    }
+
+    let (Some(first), Some(last)) = (first_segment, last_segment) else {
+        return false;
+    };
+    if segment_count < 2 {
+        return false;
+    }
+    if SAFE_SECRET_KEY_PREFIXES
+        .iter()
+        .any(|prefix| first.eq_ignore_ascii_case(prefix))
+    {
+        return false;
+    }
+    if SAFE_SECRET_KEY_SUFFIXES
+        .iter()
+        .any(|suffix| last.eq_ignore_ascii_case(suffix))
+    {
+        return false;
+    }
+    if SECRET_KEY_SEGMENTS
+        .iter()
+        .any(|segment| last.eq_ignore_ascii_case(segment) || first.eq_ignore_ascii_case(segment))
+    {
+        return true;
+    }
+    if let Some(previous) = prev_segment {
+        return SECRET_KEY_SUFFIX_PAIRS.iter().any(|(left, right)| {
+            previous.eq_ignore_ascii_case(left) && last.eq_ignore_ascii_case(right)
+        });
+    }
+    false
 }
 
 /// Returns true when `byte` terminates an unquoted bearer/basic token or secret value inside free text.
@@ -760,26 +875,40 @@ fn match_quoted_secret_value(
     }
 }
 
-/// Attempts to match and redact `password=...`, `password="..."`, `token: '...'`, JSON `"password": "val"`,
-/// `cookie=...`, `private_key=...`, and `authorization:...` at `cursor`.
+/// Attempts to match and redact `password=...`, `access_token=...`, `webdav_password="..."`,
+/// `token: '...'`, JSON `"client_secret": "val"`, `cookie=...`, `private_key=...`, and
+/// `authorization:...` at `cursor`.
 fn match_secret_kv(input: &str, cursor: usize, output: &mut String) -> Option<usize> {
     let bytes = input.as_bytes();
     if !is_word_boundary(bytes, cursor) {
         return None;
     }
-    let tail_bytes = bytes.get(cursor..)?;
-    let matched_key = SECRET_KV_PREFIXES.iter().find(|prefix| {
-        let prefix_bytes = prefix.as_bytes();
-        tail_bytes.len() > prefix_bytes.len()
-            && tail_bytes
-                .get(..prefix_bytes.len())
-                .is_some_and(|slice| slice.eq_ignore_ascii_case(prefix_bytes))
-            && !tail_bytes
-                .get(prefix_bytes.len())
-                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
-    })?;
+    let first_byte = *bytes.get(cursor)?;
+    if !first_byte.is_ascii_alphabetic() {
+        return None;
+    }
 
-    let mut scan_index = cursor + matched_key.len();
+    let key_limit = cursor
+        .saturating_add(MAX_LOG_FIELD_KEY_BYTES)
+        .min(bytes.len());
+    let mut key_end = cursor;
+    while key_end < key_limit {
+        let byte = bytes[key_end];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            key_end += 1;
+        } else {
+            break;
+        }
+    }
+    while key_end > cursor && bytes[key_end - 1] == b'-' {
+        key_end -= 1;
+    }
+    let matched_key = input.get(cursor..key_end)?;
+    if matched_key.len() < 5 || !is_secret_field_key(matched_key) {
+        return None;
+    }
+
+    let mut scan_index = key_end;
     // Consume matching closing quote on JSON/quoted or backslash-escaped keys (`"password":`, `\"password\":`).
     if cursor > 0 && matches!(bytes[cursor - 1], b'"' | b'\'') {
         let quote_byte = bytes[cursor - 1];
@@ -1256,20 +1385,6 @@ fn sanitize_event_token(raw_event: &str, secrets: &[String]) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-/// Sanitizes a structured field key into safe ASCII identifier characters.
-fn sanitize_field_key(raw_key: &str) -> String {
-    let mut key = String::with_capacity(raw_key.len().min(MAX_LOG_FIELD_KEY_BYTES));
-    for byte in raw_key.trim().bytes() {
-        if key.len() >= MAX_LOG_FIELD_KEY_BYTES {
-            break;
-        }
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
-            key.push(char::from(byte));
-        }
-    }
-    key
 }
 
 /// Redacts raw secrets, collapses control/ANSI/`BiDi` characters, re-runs secret redaction, and
@@ -1919,5 +2034,96 @@ mod tests {
             "Bearer [REDACTED] trailing text",
             "trailing prose after redacted auth token must remain intact"
         );
+    }
+
+    #[test]
+    fn sanitize_redacts_composite_secret_keys_while_preserving_safe_metadata_keys() {
+        let mut fields = BTreeMap::new();
+        fields.insert("access_token".to_owned(), "tok_live_12345".to_owned());
+        fields.insert("refresh_token".to_owned(), "ref_live_67890".to_owned());
+        fields.insert("webdav_password".to_owned(), "dav_pass_999".to_owned());
+        fields.insert("client_secret".to_owned(), "cli_sec_abc".to_owned());
+        fields.insert("session_cookie".to_owned(), "sid=xyz".to_owned());
+        fields.insert("x_api_key".to_owned(), "k_secret_42".to_owned());
+        fields.insert("signing_key".to_owned(), "sig_secret_77".to_owned());
+        fields.insert("has_credentials".to_owned(), "true".to_owned());
+        fields.insert("auth_enabled".to_owned(), "false".to_owned());
+        fields.insert("credentials_cleared".to_owned(), "true".to_owned());
+        fields.insert("token_count".to_owned(), "3".to_owned());
+
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "sync.auth_check",
+            fields: &fields,
+            level: LogLevel::Info,
+            message: Some(
+                "access_token=free_tok_1 webdav_password=\"free_pass_2\" client_secret='free_sec_3' has_credentials=true",
+            ),
+            secrets: &[],
+            seq: 1,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            timestamp_iso: "2026-12-28T10:00:00.000Z",
+        });
+
+        for leaked in [
+            "tok_live_12345",
+            "ref_live_67890",
+            "dav_pass_999",
+            "cli_sec_abc",
+            "sid=xyz",
+            "k_secret_42",
+            "sig_secret_77",
+            "free_tok_1",
+            "free_pass_2",
+            "free_sec_3",
+        ] {
+            assert!(
+                !entry.text.contains(leaked),
+                "composite secret leaked `{leaked}` in `{}`",
+                entry.text
+            );
+        }
+        assert_eq!(
+            entry.fields.get("has_credentials").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            entry.fields.get("auth_enabled").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            entry.fields.get("credentials_cleared").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            entry.fields.get("token_count").map(String::as_str),
+            Some("3")
+        );
+        assert!(
+            entry.text.contains("has_credentials=true"),
+            "safe boolean predicate must stay readable in message: {}",
+            entry.text
+        );
+    }
+
+    #[test]
+    fn message_field_round_trips_symmetrically_between_memory_and_disk_parse() {
+        let mut fields = BTreeMap::new();
+        fields.insert("alpha".to_owned(), "1".to_owned());
+        fields.insert("message".to_owned(), "promoted from field".to_owned());
+
+        let entry = build_formatted_log_entry(&LogEntryFormatInput {
+            event: "core.roundtrip",
+            fields: &fields,
+            level: LogLevel::Info,
+            message: None,
+            secrets: &[],
+            seq: 7,
+            source: &LogSource::CoreSubsystem(LogSubsystem::Core),
+            timestamp_iso: "2026-12-28T10:00:00.000Z",
+        });
+        let reparsed = parse_log_line_entry(&entry.text, 7);
+        assert_eq!(entry.message.as_deref(), Some("promoted from field"));
+        assert!(!entry.fields.contains_key("message"));
+        assert_eq!(entry, reparsed);
     }
 }

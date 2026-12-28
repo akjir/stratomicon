@@ -16,6 +16,7 @@ use crate::config::{
 };
 use crate::error::CoreError;
 use crate::events::CoreEvent;
+use crate::logging::{LogLevel, LogSource, LogSubsystem, SessionStartContext};
 use crate::services::EventLogSink;
 use crate::sync::webdav_config::WebDavConfig;
 
@@ -47,7 +48,9 @@ impl CoreApi {
             self.thumbnails
                 .set_cache_root(parent.join("caches").join("thumbnails"));
         }
-        self.logging.sync_from_config(self.config.document());
+        let session_context = self.build_log_session_start_context_if_enabling();
+        self.logging
+            .sync_from_config_with_context(self.config.document(), session_context);
         let restore_enabled = self.config.is_workspace_state_enabled();
         let vault_epoch = self.vault_session.vault_epoch();
         {
@@ -218,6 +221,13 @@ impl CoreApi {
             vec![key.to_owned()],
             previous_webdav,
         );
+        self.record_config_option_change_log(
+            "config.option.removed",
+            scope,
+            key,
+            tier,
+            Some(plugin_id),
+        );
         Ok(section)
     }
 
@@ -268,6 +278,13 @@ impl CoreApi {
             vec![key.to_owned()],
             previous_webdav,
         );
+        self.record_config_option_change_log(
+            "config.option.set",
+            scope,
+            key,
+            tier,
+            Some(plugin_id),
+        );
         Ok(section)
     }
 
@@ -288,6 +305,7 @@ impl CoreApi {
             vec![key.to_owned()],
             previous_webdav,
         );
+        self.record_config_option_change_log("config.option.removed", scope, key, None, None);
         Ok(if ribbon_pruned {
             self.config.snapshot()
         } else {
@@ -307,6 +325,22 @@ impl CoreApi {
             ConfigScope::Module("global".to_owned()),
             Vec::new(),
             previous_webdav,
+        );
+        let vault_epoch = self.vault_session.vault_epoch();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "config.raw.saved",
+            None,
+            |fields| {
+                fields.insert("bytes".to_owned(), raw_source.len().to_string());
+            },
         );
         Ok(if ribbon_pruned {
             self.config.snapshot()
@@ -328,8 +362,20 @@ impl CoreApi {
     ) -> Result<ConfigSnapshot, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.config.set_option(&scope, key, value)?;
+        let logged_scope = (self.logging.is_enabled()
+            && !matches!(&scope, ConfigScope::Module(name) if name == "logging"))
+        .then(|| scope.clone());
         let ribbon_pruned =
             self.apply_post_config_mutation_effects(scope, vec![key.to_owned()], previous_webdav);
+        if let Some(ref changed_scope) = logged_scope {
+            self.record_config_option_change_log(
+                "config.option.set",
+                changed_scope,
+                key,
+                None,
+                None,
+            );
+        }
         Ok(if ribbon_pruned {
             self.config.snapshot()
         } else {
@@ -382,7 +428,9 @@ impl CoreApi {
             self.workspace
                 .clear_when_disabled(restore_enabled, &mut sink);
         }
-        self.logging.sync_from_config(self.config.document());
+        let session_context = self.build_log_session_start_context_if_enabling();
+        self.logging
+            .sync_from_config_with_context(self.config.document(), session_context);
         let affects_plugins_scope =
             matches!(&scope, ConfigScope::Module(name) if name == "plugins") || keys.is_empty();
         let (plugins_changed, newly_inactive) = if affects_plugins_scope {
@@ -429,5 +477,78 @@ impl CoreApi {
             sink.emit(CoreEvent::PluginsChanged);
         }
         ribbon_pruned
+    }
+
+    /// Builds a lightweight runtime summary only when diagnostic logging is transitioning
+    /// from disabled to enabled, preserving zero allocations on normal config writes.
+    fn build_log_session_start_context_if_enabling(&self) -> Option<SessionStartContext> {
+        let will_enable = self
+            .config
+            .document()
+            .get_module_bool("logging", "enabled")
+            .unwrap_or(false);
+        if !will_enable || self.logging.is_enabled() {
+            return None;
+        }
+        let open_vault = self.vault_session.open_vault_ref().ok();
+        let registry = self.plugins.registry();
+        let active_plugins = registry
+            .list_plugins()
+            .iter()
+            .filter(|descriptor| registry.is_plugin_active(&descriptor.id))
+            .count();
+        Some(SessionStartContext {
+            active_plugins,
+            index_status: open_vault.map(|vault| vault.index().health_status().as_str()),
+            vault_epoch: self.vault_session.vault_epoch(),
+            vault_open: open_vault.is_some(),
+        })
+    }
+
+    /// Records a value-free audit log entry for configuration option updates outside `module:logging`
+    /// (which already emits `session.start` / `session.config_changed` directly from `LogStore`).
+    fn record_config_option_change_log(
+        &mut self,
+        event: &str,
+        scope: &ConfigScope,
+        key: &str,
+        tier: Option<ConfigTier>,
+        plugin_id: Option<&str>,
+    ) {
+        if matches!(scope, ConfigScope::Module(name) if name == "logging") {
+            return;
+        }
+        let vault_epoch = self.vault_session.vault_epoch();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            event,
+            None,
+            |fields| {
+                let scope_label = match scope {
+                    ConfigScope::Module(name) => format!("module:{name}"),
+                    ConfigScope::Plugin(id) => format!("plugin:{id}"),
+                };
+                fields.insert("scope".to_owned(), scope_label);
+                fields.insert("key".to_owned(), key.to_owned());
+                if let Some(explicit_tier) = tier {
+                    let tier_name = match explicit_tier {
+                        ConfigTier::Device => "device",
+                        ConfigTier::VaultLocal => "vault_local",
+                        ConfigTier::VaultShared => "vault_shared",
+                    };
+                    fields.insert("tier".to_owned(), tier_name.to_owned());
+                }
+                if let Some(caller_id) = plugin_id {
+                    fields.insert("plugin_id".to_owned(), caller_id.to_owned());
+                }
+            },
+        );
     }
 }

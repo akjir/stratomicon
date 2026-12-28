@@ -93,7 +93,7 @@ pub use self::webdav_config::{
     MAX_WEBDAV_URL_BYTES, MAX_WEBDAV_USERNAME_BYTES, MIN_WEBDAV_CONNECT_TIMEOUT_MS,
     MIN_WEBDAV_REQUEST_TIMEOUT_MS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
 };
-pub use self::webdav_remote::{normalize_webdav_etag, WebDavRemote};
+pub use self::webdav_remote::{normalize_webdav_etag, WebDavRemote, WebDavRetryDiagnostic};
 pub use self::webdav_xml::{
     parse_http_or_iso_timestamp, parse_propfind_multistatus, DavPropfindEntry,
     MAX_PROPFIND_XML_BYTES,

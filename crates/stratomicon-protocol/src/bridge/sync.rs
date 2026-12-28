@@ -5,8 +5,8 @@
 //! and conflict inspection/resolution methods on [`CoreBridge`].
 
 use stratomicon_core::{
-    ConfigureWebDavSyncRequest, CoreApi, CoreError, ResolveSyncConflictRequest, SyncCoreAccess,
-    SyncEngine, SyncError, TestWebDavConnectionRequest,
+    ConfigureWebDavSyncRequest, CoreApi, CoreError, LogLevel, LogSubsystem,
+    ResolveSyncConflictRequest, SyncCoreAccess, SyncEngine, SyncError, TestWebDavConnectionRequest,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -124,9 +124,51 @@ impl CoreBridge {
         let remote = self.mutate_core("test_webdav_connection", |api| {
             api.prepare_webdav_connection_test(&request)
         })?;
-        Ok(WebDavConnectionTestResultDto::from(
-            remote.test_connection(),
-        ))
+        let result = remote.test_connection();
+        for retry in remote.take_retry_diagnostics() {
+            let _ = self.log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Sync,
+                "sync.webdav.retry",
+                None,
+                |fields| {
+                    fields.insert("method".to_owned(), retry.method);
+                    fields.insert("attempt".to_owned(), retry.attempt.to_string());
+                    fields.insert("delay_ms".to_owned(), retry.delay_ms.to_string());
+                    fields.insert("reason".to_owned(), retry.reason);
+                    if let Some(status) = retry.status {
+                        fields.insert("status".to_owned(), status.to_string());
+                    }
+                },
+            );
+        }
+        let level = if result.ok {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        let detail = (!result.ok).then_some(result.message.as_str());
+        let _ = self.log_event_lazy(
+            level,
+            LogSubsystem::Sync,
+            "sync.webdav.connection_test",
+            detail,
+            |fields| {
+                fields.insert("ok".to_owned(), result.ok.to_string());
+                fields.insert("duration_ms".to_owned(), result.latency_ms.to_string());
+                fields.insert(
+                    "base_collection_exists".to_owned(),
+                    result.base_collection_exists.to_string(),
+                );
+                if let Some(status) = result.http_status {
+                    fields.insert("status".to_owned(), status.to_string());
+                }
+                if let Some(ref error_code) = result.error_code {
+                    fields.insert("error_code".to_owned(), error_code.clone());
+                }
+            },
+        );
+        Ok(WebDavConnectionTestResultDto::from(result))
     }
 
     /// Executes one full synchronization cycle against the configured `WebDAV` remote for the

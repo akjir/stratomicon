@@ -48,6 +48,7 @@ impl<'a> EventLogSink<'a> {
         }
         let counts = self.logger.summary_counts();
         self.emit(CoreEvent::LogsUpdated {
+            crash_count: counts.crash_count,
             error_count: counts.error_count,
             revision: counts.revision,
             total_entries: counts.total_entries,

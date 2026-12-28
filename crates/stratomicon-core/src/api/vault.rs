@@ -4,7 +4,6 @@
 //! Thin [`CoreApi`] facade delegating vault lifecycle, registry management, and runtime status
 //! methods to [`crate::services::VaultSession`].
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::api::{CoreApi, RuntimeStatus};
@@ -140,14 +139,14 @@ impl CoreApi {
         })?;
         if let Err(sync_error) = self.sync_credentials.clear(vault_id) {
             let core_error = sync_error.into_core_error();
-            let mut fields = BTreeMap::new();
-            fields.insert("error_code".to_owned(), core_error.code().to_owned());
-            fields.insert("vault_id".to_owned(), vault_id.to_owned());
-            self.record_sync_log(
+            self.record_sync_log_lazy(
                 LogLevel::Warn,
                 "sync.credentials.cleanup_failed",
-                None,
-                &fields,
+                Some(core_error.public_message()),
+                |fields| {
+                    fields.insert("error_code".to_owned(), core_error.code().to_owned());
+                    fields.insert("vault_id".to_owned(), vault_id.to_owned());
+                },
             );
         }
         if let Some((previous_key, previous_config)) = previous_webdav {

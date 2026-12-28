@@ -119,6 +119,7 @@ impl WorkspaceService {
             return Err(CoreError::VaultNotOpen);
         }
         let cleared = self.store.clear_active()?;
+        let vault_id = self.store.active_vault_id();
         sink.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -126,6 +127,9 @@ impl WorkspaceService {
             None,
             |fields| {
                 fields.insert("cleared".to_owned(), cleared.to_string());
+                if let Some(id) = vault_id {
+                    fields.insert("vault_id".to_owned(), id.to_owned());
+                }
             },
         );
         Ok(cleared)
@@ -141,13 +145,17 @@ impl WorkspaceService {
             return;
         }
         if let Err(error) = self.store.clear_active() {
+            let vault_id = self.store.active_vault_id();
             sink.record_log_lazy(
                 LogLevel::Warn,
                 &LogSource::CoreSubsystem(LogSubsystem::Core),
                 "workspace_state.clear_failed",
-                None,
+                Some(error.public_message()),
                 |fields| {
                     fields.insert("error_code".to_owned(), error.code().to_owned());
+                    if let Some(id) = vault_id {
+                        fields.insert("vault_id".to_owned(), id.to_owned());
+                    }
                 },
             );
         }
@@ -247,9 +255,19 @@ impl WorkspaceService {
             return Ok(false);
         }
         let max_bytes = workspace_state_quota_for_plugin(plugins, plugin_id);
-        let bytes_written = self
-            .store
-            .save_plugin(plugin_id, version, data, max_bytes)?;
+        let bytes_written = match self.store.save_plugin(plugin_id, version, data, max_bytes) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log_workspace_save_failure(
+                    sink,
+                    "plugin",
+                    Some(plugin_id),
+                    self.store.active_vault_id(),
+                    &error,
+                );
+                return Err(error);
+            }
+        };
         sink.record_log_lazy(
             LogLevel::Debug,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -284,7 +302,19 @@ impl WorkspaceService {
         if !self.store.is_attached() || !access.restore_enabled {
             return Ok(false);
         }
-        let bytes_written = self.store.save_shell(version, data)?;
+        let bytes_written = match self.store.save_shell(version, data) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log_workspace_save_failure(
+                    sink,
+                    "shell",
+                    None,
+                    self.store.active_vault_id(),
+                    &error,
+                );
+                return Err(error);
+            }
+        };
         sink.record_log_lazy(
             LogLevel::Debug,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -327,9 +357,22 @@ impl WorkspaceService {
             });
             validated_plugins.insert(plugin_id.clone(), mapped);
         }
-        let bytes_written = self
+        let bytes_written = match self
             .store
-            .save_batch(update.shell.as_ref(), &validated_plugins)?;
+            .save_batch(update.shell.as_ref(), &validated_plugins)
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log_workspace_save_failure(
+                    sink,
+                    "batch",
+                    None,
+                    self.store.active_vault_id(),
+                    &error,
+                );
+                return Err(error);
+            }
+        };
         sink.record_log_lazy(
             LogLevel::Debug,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
@@ -345,6 +388,32 @@ impl WorkspaceService {
         );
         Ok(true)
     }
+}
+
+/// Logs a sanitized warning when persisting disposable per-vault workspace state fails.
+fn log_workspace_save_failure(
+    sink: &mut EventLogSink<'_>,
+    slice: &str,
+    plugin_id: Option<&str>,
+    vault_id: Option<&str>,
+    error: &CoreError,
+) {
+    sink.record_log_lazy(
+        LogLevel::Warn,
+        &LogSource::CoreSubsystem(LogSubsystem::Core),
+        "workspace_state.save_failed",
+        Some(error.public_message()),
+        |fields| {
+            fields.insert("slice".to_owned(), slice.to_owned());
+            fields.insert("error_code".to_owned(), error.code().to_owned());
+            if let Some(id) = plugin_id {
+                fields.insert("plugin_id".to_owned(), id.to_owned());
+            }
+            if let Some(id) = vault_id {
+                fields.insert("vault_id".to_owned(), id.to_owned());
+            }
+        },
+    );
 }
 
 /// Verifies that a vault is currently open and matches `expected_vault_epoch` when supplied.

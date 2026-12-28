@@ -1876,7 +1876,11 @@ test("app-log 0.10.0 supports structured search queries, incremental deltas, ret
         deltaCalls.push({ pluginId, sinceSeq });
         return {
             ...initialSnapshot,
-            appendedLines: [
+            crashCount: 1,
+            errorCount: 1,
+            fromSeq: sinceSeq,
+            latestSeq: 3,
+            lines: [
                 {
                     event: "plugin.crash_test",
                     fields: { detail: "boom" },
@@ -1889,9 +1893,6 @@ test("app-log 0.10.0 supports structured search queries, incremental deltas, ret
                     timestampUtc: "2026-12-26T10:00:02.000Z",
                 },
             ],
-            crashCount: 1,
-            errorCount: 1,
-            latestSeq: 3,
             reset: false,
             revision: 11,
             totalEntries: 3,
@@ -2089,6 +2090,363 @@ test("app-log 0.10.0 supports structured search queries, incremental deltas, ret
         unmountTopBar();
         assert.equal(typeof handle.trimMemory, "function");
         handle.trimMemory();
+    } finally {
+        handle.dispose();
+    }
+});
+
+test("app-log renders padded Rust [INFO ]/[WARN ] structured cells, merges canonical delta.lines without double-fetch on reset, and hydrates startup alerts", async () => {
+    const loggingCfg = { enabled: true, include_plugins: true, level: "info" };
+    const initialSnapshot = {
+        activeFileName: "stratomicon_2026-12-28_linux_vault1.log",
+        activeFilePath: "/tmp/logs/stratomicon_2026-12-28_linux_vault1.log",
+        bufferBytes: 420,
+        crashCount: 1,
+        diskWriteErrors: 2,
+        droppedRateLimitedCount: 0,
+        enabled: true,
+        errorCount: 2,
+        headerSummary: "stratomicon_2026-12-28_linux_vault1.log · v0.32.0 (linux) · vault1 · INFO",
+        includePlugins: true,
+        lastWriteError: "Permission denied writing local log file.",
+        latestSeq: 2,
+        lines: [
+            {
+                event: "session.start",
+                fields: { level: "INFO", mode: "local_vault", session: "a1b2c3d4" },
+                isHeader: false,
+                level: "info",
+                message: null,
+                seq: 1,
+                sourceLabel: "CORE",
+                text: "2026-12-28T10:00:00.000Z [INFO ] [CORE     ] session.start | level=INFO mode=local_vault session=a1b2c3d4",
+                timestampUtc: "2026-12-28T10:00:00.000Z",
+            },
+            {
+                event: "sync.retry",
+                fields: { duration_ms: "350", error_code: "sync_locked" },
+                isHeader: false,
+                level: "warn",
+                message: "Retrying WebDAV 423",
+                seq: 2,
+                sourceLabel: "SYNC",
+                text: "2026-12-28T10:00:01.000Z [WARN ] [SYNC     ] sync.retry | message=\"Retrying WebDAV 423\" duration_ms=350 error_code=sync_locked",
+                timestampUtc: "2026-12-28T10:00:01.000Z",
+            },
+        ],
+        maxFileBytes: 2097152,
+        maxLines: 5000,
+        metadata: {
+            appVersion: "0.32.0",
+            includePlugins: true,
+            minimumLevel: "info",
+            platform: "linux",
+            runtimeMode: "local_vault",
+            sessionId: "a1b2c3d4",
+            sessionStartUtc: "2026-12-28T10:00:00.000Z",
+            vaultId: "vault1",
+        },
+        minimumLevel: "info",
+        pluginSources: [],
+        prunedCount: 0,
+        rateLimitedPlugins: {},
+        revision: 5,
+        totalEntries: 2,
+        warningCount: 1,
+    };
+
+    let fullFetchCount = 0;
+    let deltaStep = 0;
+    const configWrites = [];
+    const loggedPluginEntries = [];
+    const registeredCommands = [];
+    const copiedTexts = [];
+    let topBarSpec = null;
+
+    const harness = createDirectPluginTestHarness({
+        configGet: async (scope) => {
+            if (scope?.kind === "plugin" && scope?.name === "app-log") {
+                return { confirm_clear: false, timestamp_mode: "local", wrap_lines: false };
+            }
+            return { ...loggingCfg };
+        },
+        configSetOption: async (key, value, scope) => {
+            configWrites.push({ key, scope, value });
+            loggingCfg[key] = value;
+            return { ...loggingCfg };
+        },
+        pluginGetLogs: async () => {
+            fullFetchCount += 1;
+            return initialSnapshot;
+        },
+    });
+    harness.shell.copyText = async (text) => {
+        copiedTexts.push(text);
+        return true;
+    };
+    harness.shell.registerTopBarStatusItem = (spec) => {
+        topBarSpec = spec;
+        return () => {
+            if (topBarSpec === spec) {
+                topBarSpec = null;
+            }
+        };
+    };
+    harness.shell.registerCommand = (spec) => {
+        registeredCommands.push(spec);
+        return () => {};
+    };
+    harness.context.log = {
+        batch: async () => ({ droppedCount: 0, recordedCount: 0 }),
+        debug: async () => ({ recorded: false }),
+        error: async () => ({ recorded: false }),
+        event: async () => ({ recorded: false }),
+        info: async (event, fields = {}, message = null) => {
+            loggedPluginEntries.push({ event, fields, level: "info", message });
+            return { recorded: true };
+        },
+        warn: async () => ({ recorded: false }),
+        withContext: () => harness.context.log,
+    };
+    harness.context.transport.pluginGetLogsSince = async (_pluginId, afterSeq) => {
+        deltaStep += 1;
+        if (deltaStep === 1) {
+            assert.equal(afterSeq, 2);
+            return {
+                ...initialSnapshot,
+                crashCount: 1,
+                errorCount: 2,
+                fromSeq: 2,
+                latestSeq: 4,
+                lines: [
+                    {
+                        event: "diagnostic.marker",
+                        fields: { marker: "1" },
+                        isHeader: false,
+                        level: "info",
+                        message: "Marker #1",
+                        seq: 3,
+                        sourceLabel: "PLUGIN:app-log",
+                        text: "2026-12-28T10:00:02.000Z [INFO ] [PLUGIN:app-log] diagnostic.marker | message=\"Marker #1\" marker=1",
+                        timestampUtc: "2026-12-28T10:00:02.000Z",
+                    },
+                    {
+                        event: "mcp.tool.error",
+                        fields: { duration_ms: "620", error_code: "revision_conflict", tool: "save_entity" },
+                        isHeader: false,
+                        level: "error",
+                        message: "OCC conflict",
+                        seq: 4,
+                        sourceLabel: "MCP",
+                        text: "2026-12-28T10:00:03.000Z [ERROR] [MCP      ] mcp.tool.error | message=\"OCC conflict\" duration_ms=620 error_code=revision_conflict tool=save_entity",
+                        timestampUtc: "2026-12-28T10:00:03.000Z",
+                    },
+                ],
+                pluginSources: ["app-log"],
+                reset: false,
+                revision: 6,
+                totalEntries: 4,
+                warningCount: 1,
+            };
+        }
+        return {
+            ...initialSnapshot,
+            crashCount: 0,
+            errorCount: 0,
+            fromSeq: 0,
+            latestSeq: 5,
+            lines: [
+                {
+                    event: "core.after_reset",
+                    fields: {},
+                    isHeader: false,
+                    level: "info",
+                    message: null,
+                    seq: 5,
+                    sourceLabel: "CORE",
+                    text: "2026-12-28T10:00:04.000Z [INFO ] [CORE     ] core.after_reset",
+                    timestampUtc: "2026-12-28T10:00:04.000Z",
+                },
+            ],
+            reset: true,
+            revision: 7,
+            totalEntries: 1,
+            warningCount: 0,
+        };
+    };
+    harness.context.transport.pluginReadLogFile = async (_pluginId, fileName) => ({
+        crashCount: 0,
+        errorCount: 0,
+        fileName,
+        lines: [
+            {
+                event: "archive.tail",
+                fields: {},
+                isHeader: false,
+                level: "info",
+                message: null,
+                seq: 1,
+                sourceLabel: "CORE",
+                text: "2026-12-27T23:59:59.000Z [INFO ] [CORE     ] archive.tail",
+                timestampUtc: "2026-12-27T23:59:59.000Z",
+            },
+        ],
+        pluginSources: [],
+        sizeBytes: 3000000,
+        totalEntries: 1,
+        truncated: true,
+        warningCount: 0,
+    });
+    harness.context.transport.pluginListLogFiles = async () => [
+        {
+            dateUtc: "2026-12-27",
+            fileName: "stratomicon_2026-12-27_linux_vault1.log",
+            isActive: false,
+            platform: "linux",
+            sizeBytes: 3000000,
+            vaultSlug: "vault1",
+        },
+    ];
+
+    const handle = await appLogPlugin.activate(harness.context);
+    try {
+        await flushMicrotasks();
+
+        // Top Bar alert pill hydrates existing startup crash count even while viewer is closed.
+        assert.ok(topBarSpec !== null, "Top Bar alert pill spec must register");
+        const topBarContainer = harness.doc.createElement("div");
+        harness.doc.body.appendChild(topBarContainer);
+        const unmountTopBar = topBarSpec.mount(topBarContainer);
+        await flushMicrotasks();
+        const alertPill = topBarContainer.querySelector("#log-alerts-status-button");
+        assert.equal(alertPill.hidden, false, "startup alerts must surface before opening viewer");
+        assert.equal(alertPill.textContent, "1 crash");
+
+        // Command Palette actions registered.
+        assert.ok(
+            registeredCommands.some((cmd) => cmd.id === "app-log:insert-marker"),
+            "app-log must register insert-marker command"
+        );
+        assert.ok(
+            registeredCommands.some((cmd) => cmd.id === "app-log:copy-report"),
+            "app-log must register copy-report command"
+        );
+
+        // Mount viewer and verify padded [INFO ] and [WARN ] rows render structured cells (not raw text).
+        const container = harness.doc.createElement("div");
+        harness.doc.body.appendChild(container);
+        const mockShell = createMockWindowShell(harness.doc);
+        const unmountViewer = harness.getWindowTypeSpec().mount({
+            container,
+            signal: harness.abortController.signal,
+            windowId: "win-log-padded",
+            windowShell: mockShell.windowShell,
+            workspaceId: 1,
+        });
+        await flushMicrotasks();
+
+        const rows = container.querySelectorAll(".log-line-row");
+        assert.equal(rows.length, 2);
+        assert.ok(
+            rows[0].querySelector(".log-cell-level") !== null,
+            "padded [INFO ] row must render structured .log-cell-level cell"
+        );
+        assert.equal(rows[0].querySelector(".log-cell-source").textContent, "[CORE]");
+        assert.ok(
+            rows[1].querySelector(".log-cell-level") !== null,
+            "padded [WARN ] row must render structured .log-cell-level cell"
+        );
+        assert.equal(rows[1].querySelector(".log-cell-source").textContent, "[SYNC]");
+
+        // Capture level selector in toolbar updates logging.level directly.
+        const captureLevelSelect = container.querySelector("#log-viewer-capture-level-select");
+        assert.ok(captureLevelSelect !== null, "capture level selector must exist in toolbar");
+        captureLevelSelect.value = "debug";
+        captureLevelSelect.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.ok(
+            configWrites.some((entry) => entry.key === "level" && entry.value === "debug"),
+            "capture level selector must persist logging.level"
+        );
+
+        // Marker button records a diagnostic.marker log entry.
+        const markerButton = container.querySelector("#log-viewer-marker-button");
+        assert.ok(markerButton !== null, "marker button must exist in toolbar");
+        markerButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(loggedPluginEntries.length, 1);
+        assert.equal(loggedPluginEntries[0].event, "diagnostic.marker");
+
+        // Incremental delta merges canonical delta.lines (including marker row and MCP error row).
+        const fullFetchesBeforeDelta = fullFetchCount;
+        container.querySelector("#log-viewer-refresh-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const afterDeltaText = container.querySelector("#log-viewer-console").textContent;
+        assert.ok(afterDeltaText.includes("diagnostic.marker"), "delta.lines must append marker row");
+        assert.ok(afterDeltaText.includes("mcp.tool.error"), "delta.lines must append MCP error row");
+        assert.ok(
+            container.querySelector(".log-line-marker") !== null,
+            "diagnostic.marker row must carry .log-line-marker styling class"
+        );
+
+        // Field key=value filter + min_ms filter + Since last marker filter work cleanly.
+        mockShell.windowShell.setDrawerOpen("left", true);
+        const searchInput = mockShell.drawerContainers.left.querySelector("#log-viewer-search-input");
+        searchInput.value = "error_code=revision_conflict min_ms:500";
+        searchInput.dispatchEvent({ type: "input" });
+        assert.equal(container.querySelectorAll(".log-line-row").length, 1);
+        assert.ok(container.querySelector("#log-viewer-console").textContent.includes("mcp.tool.error"));
+
+        searchInput.value = "";
+        searchInput.dispatchEvent({ type: "input" });
+        const timeWindowSelect = mockShell.drawerContainers.left.querySelector("#log-viewer-time-window-select");
+        assert.ok(timeWindowSelect !== null, "time window filter must exist in Left drawer");
+        timeWindowSelect.value = "since_marker";
+        timeWindowSelect.dispatchEvent({ type: "change" });
+        const sinceMarkerRows = container.querySelectorAll(".log-line-row");
+        assert.equal(sinceMarkerRows.length, 2, "since_marker must keep marker and subsequent entries only");
+        timeWindowSelect.value = "all";
+        timeWindowSelect.dispatchEvent({ type: "change" });
+
+        // Diagnostics drawer shows session ID, disk write errors, last write error, and error breakdown.
+        mockShell.windowShell.setDrawerOpen("right", true);
+        await flushMicrotasks();
+        const diagText = mockShell.drawerContainers.right.textContent;
+        assert.ok(diagText.includes("a1b2c3d4"), "Diagnostics drawer must display session_id");
+        assert.ok(diagText.includes("Permission denied"), "Diagnostics drawer must show lastWriteError");
+        assert.ok(diagText.includes("mcp.tool.error"), "Diagnostics drawer must show top failure breakdown");
+
+        // Command Palette copy-report copies a sanitized diagnostic summary.
+        const copyReportCmd = registeredCommands.find((cmd) => cmd.id === "app-log:copy-report");
+        await copyReportCmd.run();
+        assert.ok(copiedTexts.length > 0, "copy-report command must copy diagnostic report");
+        assert.ok(
+            copiedTexts[copiedTexts.length - 1].includes("a1b2c3d4"),
+            "diagnostic report must include session metadata"
+        );
+
+        // Delta with reset=true uses delta.lines directly without firing another pluginGetLogs call.
+        container.querySelector("#log-viewer-refresh-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            fullFetchCount,
+            fullFetchesBeforeDelta,
+            "delta.reset=true must apply delta.lines directly without redundant pluginGetLogs RPC"
+        );
+        assert.ok(container.querySelector("#log-viewer-console").textContent.includes("core.after_reset"));
+
+        // Truncated retained archive surfaces a clear truncation indicator.
+        const fileSelect = container.querySelector("#log-viewer-file-select");
+        fileSelect.value = "stratomicon_2026-12-27_linux_vault1.log";
+        fileSelect.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.ok(
+            container.querySelector("#log-viewer-metadata-summary").textContent.includes("Truncated"),
+            "truncated archive must surface clear Truncated indicator"
+        );
+
+        unmountViewer();
+        unmountTopBar();
     } finally {
         handle.dispose();
     }

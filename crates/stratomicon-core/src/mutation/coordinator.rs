@@ -241,16 +241,64 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         PublishFn: FnOnce(&mut EventLogSink<'_>, &Output),
     {
         // Stage 1: Prepare & Validate (read-only; zero disk, index, or event side effects).
-        let prepared = prepare(self.files, self.index, self.rulesets)?;
+        let prepared = match prepare(self.files, self.index, self.rulesets) {
+            Ok(prepared) => prepared,
+            Err(stage1_error) => {
+                let mut sink = EventLogSink::new(
+                    self.events,
+                    self.logger,
+                    self.vault_epoch,
+                    self.origin.event_source(),
+                );
+                log_mutation_stage_failure(
+                    &mut sink,
+                    &MutationStageFailure {
+                        error: &stage1_error,
+                        event_name: "mutation.rejected",
+                        kind,
+                        level: LogLevel::Warn,
+                        origin: self.origin,
+                        stage: "prepare",
+                        target_path: None,
+                    },
+                );
+                return Err(stage1_error);
+            }
+        };
 
         // Stage 2: Revision Check (strict optimistic-concurrency verification before disk writes).
-        self.revision_guard.verify(
+        if let Err(stage2_error) = self.revision_guard.verify(
             kind,
             self.origin,
             &prepared.target_path,
             revision_check,
             &prepared.observed_revision,
-        )?;
+        ) {
+            let event_name = if matches!(stage2_error, CoreError::RevisionConflict { .. }) {
+                "mutation.occ_conflict"
+            } else {
+                "mutation.rejected"
+            };
+            let mut sink = EventLogSink::new(
+                self.events,
+                self.logger,
+                self.vault_epoch,
+                self.origin.event_source(),
+            );
+            log_mutation_stage_failure(
+                &mut sink,
+                &MutationStageFailure {
+                    error: &stage2_error,
+                    event_name,
+                    kind,
+                    level: LogLevel::Warn,
+                    origin: self.origin,
+                    stage: "revision_check",
+                    target_path: Some(&prepared.target_path),
+                },
+            );
+            return Err(stage2_error);
+        }
 
         // Crash-safe pre-Stage-3 bracket: durably mark affected paths before disk commit.
         let pending_token =
@@ -270,6 +318,24 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             Err(stage3_error) => {
                 self.index_observer
                     .on_disk_commit_aborted(self.index.health_tracker_mut(), pending_token);
+                let mut sink = EventLogSink::new(
+                    self.events,
+                    self.logger,
+                    self.vault_epoch,
+                    self.origin.event_source(),
+                );
+                log_mutation_stage_failure(
+                    &mut sink,
+                    &MutationStageFailure {
+                        error: &stage3_error,
+                        event_name: "mutation.persist_failed",
+                        kind,
+                        level: LogLevel::Error,
+                        origin: self.origin,
+                        stage: "persist",
+                        target_path: Some(&prepared.target_path),
+                    },
+                );
                 return Err(stage3_error);
             }
         };
@@ -370,19 +436,23 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             &error,
                         );
                         self.index.sync_read_pool_state();
+                        let snapshot = changed
+                            .clone()
+                            .unwrap_or_else(|| self.index.health_snapshot());
+                        let mut sink = EventLogSink::new(
+                            self.events,
+                            self.logger,
+                            self.vault_epoch,
+                            self.origin.event_source(),
+                        );
+                        log_stage4_index_failure(
+                            &mut sink,
+                            &prepared.target_path,
+                            kind,
+                            &error,
+                            &snapshot,
+                        );
                         if let Some(health) = changed {
-                            let mut sink = EventLogSink::new(
-                                self.events,
-                                self.logger,
-                                self.vault_epoch,
-                                self.origin.event_source(),
-                            );
-                            log_stage4_index_failure(
-                                &mut sink,
-                                &prepared.target_path,
-                                &error,
-                                &health,
-                            );
                             sink.emit(CoreEvent::IndexHealthChanged { health });
                         }
                     }
@@ -405,7 +475,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         }
         if let Some(error) = stage4_error.as_ref() {
             let snapshot = self.index.health_snapshot();
-            log_stage4_index_failure(&mut sink, &prepared.target_path, error, &snapshot);
+            log_stage4_index_failure(&mut sink, &prepared.target_path, kind, error, &snapshot);
         }
         publish(&mut sink, &output);
         if let Some(health) = health_change {
@@ -424,7 +494,37 @@ fn log_history_capture_failure(sink: &mut EventLogSink<'_>, target_path: &str, e
         Some(error.public_message()),
         |fields| {
             fields.insert("target".to_owned(), target_path.to_owned());
-            fields.insert("code".to_owned(), error.code().to_owned());
+            fields.insert("error_code".to_owned(), error.code().to_owned());
+        },
+    );
+}
+
+/// Borrowed context describing a Stage 1, Stage 2, or Stage 3 mutation pipeline failure.
+struct MutationStageFailure<'a> {
+    error: &'a CoreError,
+    event_name: &'a str,
+    kind: MutationKind,
+    level: LogLevel,
+    origin: MutationOrigin,
+    stage: &'a str,
+    target_path: Option<&'a str>,
+}
+
+/// Logs a sanitized warning or error when Stage 1, Stage 2, or Stage 3 aborts a mutation.
+fn log_mutation_stage_failure(sink: &mut EventLogSink<'_>, failure: &MutationStageFailure<'_>) {
+    sink.record_log_lazy(
+        failure.level,
+        &LogSource::CoreSubsystem(LogSubsystem::Core),
+        failure.event_name,
+        Some(failure.error.public_message()),
+        |fields| {
+            fields.insert("stage".to_owned(), failure.stage.to_owned());
+            fields.insert("kind".to_owned(), failure.kind.as_str().to_owned());
+            fields.insert("origin".to_owned(), failure.origin.as_str().to_owned());
+            fields.insert("error_code".to_owned(), failure.error.code().to_owned());
+            if let Some(target) = failure.target_path {
+                fields.insert("target".to_owned(), target.to_owned());
+            }
         },
     );
 }
@@ -433,6 +533,7 @@ fn log_history_capture_failure(sink: &mut EventLogSink<'_>, target_path: &str, e
 fn log_stage4_index_failure(
     sink: &mut EventLogSink<'_>,
     target_path: &str,
+    kind: MutationKind,
     error: &CoreError,
     health: &IndexHealthSnapshot,
 ) {
@@ -440,10 +541,11 @@ fn log_stage4_index_failure(
         LogLevel::Error,
         &LogSource::CoreSubsystem(LogSubsystem::Index),
         "index.stage4_update_failed",
-        None,
+        Some(error.public_message()),
         |fields| {
             fields.insert("target".to_owned(), target_path.to_owned());
-            fields.insert("code".to_owned(), error.code().to_owned());
+            fields.insert("kind".to_owned(), kind.as_str().to_owned());
+            fields.insert("error_code".to_owned(), error.code().to_owned());
             fields.insert("index_status".to_owned(), health.status.as_str().to_owned());
             fields.insert(
                 "dirty_count".to_owned(),
@@ -3819,6 +3921,67 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         .expect("fallback entity-id snapshot must still normalize same-inode case alias");
         assert_eq!(restored.relative_path, "Notes/CaseTarget.nom");
         assert_eq!(restored.entity_id.as_deref(), Some(entity_id.as_str()));
+
+        let _ = fs::remove_dir_all(&vault_directory);
+    }
+
+    #[test]
+    fn stage_four_failed_logs_index_failure_even_when_index_is_already_dirty() {
+        let vault_directory = unique_temp_vault("stage4-failed-already-dirty");
+        let rulesets = CompiledRegistry::empty();
+        let (mut open_vault, _) =
+            OpenVault::open(vault_directory.to_str().expect("utf8"), &[], &rulesets)
+                .expect("open vault");
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+        logger.configure_from_settings(true, crate::logging::LogLevel::Debug, true);
+
+        // Pre-dirty the index so a subsequent Stage4Outcome::Failed produces no health transition.
+        let prior_token = open_vault
+            .index_mut()
+            .health_tracker_mut()
+            .mark_pending_commit(&DirtyLedgerScope::SinglePath("AlreadyDirty.nom".to_owned()));
+        let _ = open_vault
+            .index_mut()
+            .health_tracker_mut()
+            .record_commit_index_failure(prior_token, false, "prior error".to_owned());
+        assert_eq!(open_vault.index().health_status(), IndexHealthStatus::Dirty);
+
+        let mut coordinator = MutationCoordinator::new(
+            &mut open_vault,
+            &rulesets,
+            &mut events,
+            &mut logger,
+            1,
+            MutationOrigin::external_reconciliation(MutationSource::FileWatcher),
+        );
+        let outcome: Result<crate::nom::IndexStats, CoreError> = coordinator
+            .run_five_stage_pipeline(
+                MutationKind::ExternalReconciliation,
+                &RevisionCheck::ExternalReconciliation,
+                |_files, _index, _rulesets| {
+                    Ok(PreparedStage::new(
+                        "SecondFail.nom".to_owned(),
+                        ObservedRevision::absent(),
+                        (),
+                    )
+                    .with_dirty_scope(DirtyLedgerScope::SinglePath("SecondFail.nom".to_owned())))
+                },
+                |_files, ()| Ok(PersistedStage::no_disk_commit(())),
+                |_files, _index, _rulesets, ()| Stage4Outcome::Failed(CoreError::IndexDegraded),
+                |_sink, _output| {},
+            );
+        assert!(matches!(outcome, Err(CoreError::IndexDegraded)));
+
+        let snapshot = logger.snapshot();
+        assert!(
+            snapshot.lines.iter().any(|line| {
+                line.event.as_deref() == Some("index.stage4_update_failed")
+                    && line.fields.get("target").map(String::as_str) == Some("SecondFail.nom")
+                    && line.fields.get("error_code").map(String::as_str) == Some("index_degraded")
+            }),
+            "Stage4Outcome::Failed must log index.stage4_update_failed even when already Dirty"
+        );
 
         let _ = fs::remove_dir_all(&vault_directory);
     }

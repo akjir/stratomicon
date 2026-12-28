@@ -17,6 +17,7 @@ use crate::error::CoreError;
 use crate::events::{CoreEvent, ExternalFileReconcileOutcome, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
 use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::FileStore;
@@ -65,9 +66,15 @@ struct ReconciledEntityDelta {
     title: String,
 }
 
+/// Metadata recorded when external reconciliation invalidates an unreadable or duplicate `.nom` file.
+struct InvalidatedNomInfo {
+    evicted_entity_id: Option<String>,
+}
+
 /// Internal Stage 4 result pairing the public reconciliation outcome with observed delta metadata.
 struct ReconciledExternalOutput {
     entity_delta: Option<ReconciledEntityDelta>,
+    invalidated_nom: Option<InvalidatedNomInfo>,
     outcome: ExternalFileReconcileOutcome,
     replaced_entity: Option<(String, String)>,
     revision: Option<String>,
@@ -103,6 +110,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 PreparedExternalReconcile::Unchanged => {
                     Stage4Outcome::Synced(ReconciledExternalOutput {
                         entity_delta: None,
+                        invalidated_nom: None,
                         outcome: ExternalFileReconcileOutcome::Unchanged,
                         replaced_entity: None,
                         revision: None,
@@ -114,6 +122,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 } => match index.delete_entity(&entity_id) {
                     Ok(()) => Stage4Outcome::Synced(ReconciledExternalOutput {
                         entity_delta: None,
+                        invalidated_nom: None,
                         outcome: ExternalFileReconcileOutcome::EntityDeleted {
                             entity_id,
                             relative_path,
@@ -128,13 +137,16 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     relative_path,
                     revision,
                 } => {
-                    if let Some(id) = existing_id {
-                        if let Err(error) = index.delete_entity(&id) {
+                    if let Some(ref id) = existing_id {
+                        if let Err(error) = index.delete_entity(id) {
                             return Stage4Outcome::Failed(error);
                         }
                     }
                     Stage4Outcome::Synced(ReconciledExternalOutput {
                         entity_delta: None,
+                        invalidated_nom: Some(InvalidatedNomInfo {
+                            evicted_entity_id: existing_id,
+                        }),
                         outcome: ExternalFileReconcileOutcome::FileChanged {
                             change_kind: VaultFileChangeKind::Modified,
                             relative_path,
@@ -148,6 +160,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     relative_path,
                 } => Stage4Outcome::Synced(ReconciledExternalOutput {
                     entity_delta: None,
+                    invalidated_nom: None,
                     outcome: ExternalFileReconcileOutcome::FileChanged {
                         change_kind,
                         relative_path,
@@ -205,6 +218,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     };
                     Stage4Outcome::Synced(ReconciledExternalOutput {
                         entity_delta: Some(entity_delta),
+                        invalidated_nom: None,
                         outcome,
                         replaced_entity,
                         revision: Some(revision),
@@ -218,12 +232,41 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         relative_path: replaced_path.clone(),
                     });
                 }
+                if let Some(invalidated) = &reconciled.invalidated_nom {
+                    if let ExternalFileReconcileOutcome::FileChanged { relative_path, .. } =
+                        &reconciled.outcome
+                    {
+                        sink.record_log_lazy(
+                            LogLevel::Warn,
+                            &LogSource::CoreSubsystem(LogSubsystem::Nom),
+                            "reconcile.nom_invalidated",
+                            None,
+                            |fields| {
+                                fields.insert("path".to_owned(), relative_path.clone());
+                                if let Some(id) = &invalidated.evicted_entity_id {
+                                    fields.insert("evicted_entity_id".to_owned(), id.clone());
+                                }
+                            },
+                        );
+                    }
+                }
                 match &reconciled.outcome {
                     ExternalFileReconcileOutcome::EntityCreated {
                         entity_directive,
                         entity_id,
                         relative_path,
                     } => {
+                        sink.record_log_lazy(
+                            LogLevel::Debug,
+                            &LogSource::CoreSubsystem(LogSubsystem::Index),
+                            "reconcile.applied",
+                            None,
+                            |fields| {
+                                fields.insert("path".to_owned(), relative_path.clone());
+                                fields.insert("outcome".to_owned(), "entity_created".to_owned());
+                                fields.insert("entity_id".to_owned(), entity_id.clone());
+                            },
+                        );
                         let delta = reconciled.entity_delta.as_ref();
                         sink.emit(CoreEvent::EntityCreated {
                             block_count: delta.and_then(|item| item.block_count),
@@ -239,6 +282,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         entity_id,
                         relative_path,
                     } => {
+                        sink.record_log_lazy(
+                            LogLevel::Debug,
+                            &LogSource::CoreSubsystem(LogSubsystem::Index),
+                            "reconcile.applied",
+                            None,
+                            |fields| {
+                                fields.insert("path".to_owned(), relative_path.clone());
+                                fields.insert("outcome".to_owned(), "entity_deleted".to_owned());
+                                fields.insert("entity_id".to_owned(), entity_id.clone());
+                            },
+                        );
                         sink.emit(CoreEvent::EntityDeleted {
                             entity_id: entity_id.clone(),
                             relative_path: relative_path.clone(),
@@ -249,6 +303,18 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         new_relative_path,
                         old_relative_path,
                     } => {
+                        sink.record_log_lazy(
+                            LogLevel::Debug,
+                            &LogSource::CoreSubsystem(LogSubsystem::Index),
+                            "reconcile.applied",
+                            None,
+                            |fields| {
+                                fields.insert("path".to_owned(), new_relative_path.clone());
+                                fields.insert("old_path".to_owned(), old_relative_path.clone());
+                                fields.insert("outcome".to_owned(), "entity_moved".to_owned());
+                                fields.insert("entity_id".to_owned(), entity_id.clone());
+                            },
+                        );
                         let title = reconciled
                             .entity_delta
                             .as_ref()
@@ -264,6 +330,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         entity_id,
                         relative_path,
                     } => {
+                        sink.record_log_lazy(
+                            LogLevel::Debug,
+                            &LogSource::CoreSubsystem(LogSubsystem::Index),
+                            "reconcile.applied",
+                            None,
+                            |fields| {
+                                fields.insert("path".to_owned(), relative_path.clone());
+                                fields.insert("outcome".to_owned(), "entity_updated".to_owned());
+                                fields.insert("entity_id".to_owned(), entity_id.clone());
+                            },
+                        );
                         let delta = reconciled.entity_delta.as_ref();
                         sink.emit(CoreEvent::EntityUpdated {
                             block_count: delta.and_then(|item| item.block_count),
@@ -280,6 +357,26 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         change_kind,
                         relative_path,
                     } => {
+                        if reconciled.invalidated_nom.is_none() {
+                            sink.record_log_lazy(
+                                LogLevel::Debug,
+                                &LogSource::CoreSubsystem(LogSubsystem::Index),
+                                "reconcile.applied",
+                                None,
+                                |fields| {
+                                    fields.insert("path".to_owned(), relative_path.clone());
+                                    fields.insert(
+                                        "outcome".to_owned(),
+                                        match change_kind {
+                                            VaultFileChangeKind::Created => "file_created",
+                                            VaultFileChangeKind::Deleted => "file_deleted",
+                                            VaultFileChangeKind::Modified => "file_modified",
+                                        }
+                                        .to_owned(),
+                                    );
+                                },
+                            );
+                        }
                         sink.emit(CoreEvent::VaultFileChanged {
                             change_kind: *change_kind,
                             relative_path: relative_path.clone(),

@@ -130,6 +130,8 @@ pub enum CoreEvent {
     LogsCleared,
     /// A diagnostic log entry was recorded into the active log stream.
     LogsUpdated {
+        /// Current count of `[CRASH]` entries.
+        crash_count: usize,
         /// Current count of `[ERROR]` and `[CRASH]` entries.
         error_count: usize,
         /// Monotonic log revision counter.
@@ -692,6 +694,7 @@ mod tests {
             (CoreEvent::LogsCleared, "logs_cleared"),
             (
                 CoreEvent::LogsUpdated {
+                    crash_count: 0,
                     error_count: 0,
                     revision: 1,
                     total_entries: 1,

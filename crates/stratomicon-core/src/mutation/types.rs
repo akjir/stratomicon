@@ -38,6 +38,22 @@ pub(crate) enum MutationKind {
     SyncWrite,
 }
 
+impl MutationKind {
+    /// Returns a compact `snake_case` diagnostic label for structured logging.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExternalReconciliation => "external_reconciliation",
+            Self::HistoryRestore => "history_restore",
+            Self::RawNomEdit => "raw_nom_edit",
+            Self::RawTextEdit => "raw_text_edit",
+            Self::StructuralPathOperation => "structural_path",
+            Self::StructuredNom => "structured_nom",
+            Self::SyncWrite => "sync_write",
+        }
+    }
+}
+
 /// Identifies the initiating caller category entering [`super::coordinator::MutationCoordinator`].
 ///
 /// Separates direct user/API calls, MCP invocations, permission-checked plugin writes, sync
@@ -92,6 +108,19 @@ impl MutationOrigin {
     #[must_use]
     pub(crate) const fn restore(source: MutationSource) -> Self {
         Self::Restore(source)
+    }
+
+    /// Returns a compact `snake_case` diagnostic label for structured logging.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExternalReconciliation(_) => "external_reconciliation",
+            Self::InternalApi(_) => "internal_api",
+            Self::Mcp => "mcp",
+            Self::Plugin { .. } => "plugin",
+            Self::Restore(_) => "restore",
+            Self::Sync => "sync",
+        }
     }
 
     /// Returns the public wire [`MutationSource`] stamped on emitted [`crate::events::CoreEventEnvelope`]s.

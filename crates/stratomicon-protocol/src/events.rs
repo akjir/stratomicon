@@ -148,6 +148,8 @@ pub enum CoreEventDto {
     /// Diagnostic log buffer recorded a new entry.
     #[serde(rename_all = "camelCase")]
     LogsUpdated {
+        /// Current `[CRASH]` count.
+        crash_count: usize,
         /// Current `[ERROR]` + `[CRASH]` count.
         error_count: usize,
         /// Monotonic log revision counter.
@@ -306,7 +308,13 @@ impl From<CoreEvent> for CoreEventDto {
                 FolderCreated { relative_path },
                 FolderDeleted { relative_path },
                 FolderRenamed { new_relative_path, old_relative_path },
-                LogsUpdated { error_count, revision, total_entries, warning_count },
+                LogsUpdated {
+                    crash_count,
+                    error_count,
+                    revision,
+                    total_entries,
+                    warning_count,
+                },
                 ResyncRequired { reason },
                 SyncCompleted {
                     conflict_count,

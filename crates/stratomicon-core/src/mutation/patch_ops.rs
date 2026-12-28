@@ -255,6 +255,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     None,
                     |fields| {
                         fields.insert("id".to_owned(), result.entity_id.clone());
+                        fields.insert("path".to_owned(), result.relative_path.clone());
                         fields.insert("operation".to_owned(), result.operation.clone());
                         fields.insert("source".to_owned(), source_label.to_owned());
                         fields.insert("blocks".to_owned(), result.block_count.to_string());

@@ -27,15 +27,18 @@ const POLL_INTERVAL_MS = 2000;
  * }} ViewerSyncHandle
  * @typedef {{
  *   alertCounts: LogAlertCounts,
+ *   alertPillMounted: boolean,
  *   configRequestGeneration: number,
  *   diagnosticsRequestGeneration: number,
  *   disposed: boolean,
  *   filesRequestGeneration: number,
  *   historicalSnapshot: LogSnapshot | null,
  *   indexHealth: IndexHealthSnapshot | null,
+ *   knownPlugins: Array<PluginDescriptor>,
  *   lockTelemetry: LockTelemetrySnapshot | null,
  *   loggingConfiguration: LoggingConfiguration,
  *   loggingEnabled: boolean,
+ *   markerSequence: number,
  *   pendingSelfClearEvents: number,
  *   pollTimerId: ReturnType<typeof setInterval> | null,
  *   preferencesLoaded: boolean,
@@ -84,15 +87,18 @@ export function createAppLogRuntime(options) {
         signal: options.context.signal ?? null,
         state: {
             alertCounts: { crashCount: 0, errorCount: 0, warningCount: 0 },
+            alertPillMounted: false,
             configRequestGeneration: 0,
             diagnosticsRequestGeneration: 0,
             disposed: false,
             filesRequestGeneration: 0,
             historicalSnapshot: null,
             indexHealth: null,
+            knownPlugins: [],
             lockTelemetry: null,
             loggingConfiguration: { enabled: false, includePlugins: true, level: "info" },
             loggingEnabled: false,
+            markerSequence: 0,
             pendingSelfClearEvents: 0,
             pollTimerId: null,
             preferencesLoaded: false,
@@ -134,13 +140,19 @@ export function createAppLogRuntime(options) {
                 : runtime.state.snapshot,
         getAlertCounts: () => runtime.state.alertCounts,
         getIndexHealth: () => runtime.state.indexHealth,
+        getKnownPlugins: () => runtime.state.knownPlugins,
         getLiveSnapshot: () => runtime.state.snapshot,
         getLockTelemetry: () => runtime.state.lockTelemetry,
         getLoggingConfiguration: () => runtime.state.loggingConfiguration,
         getRetainedFiles: () => runtime.state.retainedFiles,
         getSelectedFileName: () => runtime.state.selectedFileName,
         getViewerPreferences: () => runtime.state.viewerPreferences,
+        handleAlertsMounted: () => handleAlertsMounted(runtime),
+        handleAlertsUnmounted: () => {
+            runtime.state.alertPillMounted = false;
+        },
         handleClearLogs: () => handleClearLogs(runtime),
+        handleInsertMarker: (label) => handleInsertMarker(runtime, label),
         handleRebuildIndex: () => handleRebuildIndex(runtime),
         handleRefreshDiagnostics: () => loadDiagnostics(runtime),
         handleResetLockTelemetry: () => handleResetLockTelemetry(runtime),
@@ -246,6 +258,98 @@ function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
         if (refreshViewer) {
             scheduleLogRefresh(runtime);
         }
+    } else if (runtime.state.alertPillMounted && runtime.state.snapshot === null) {
+        void hydrateAlertCounts(runtime);
+    }
+}
+
+function handleAlertsMounted(runtime) {
+    if (isRuntimeDisposed(runtime)) {
+        return;
+    }
+    runtime.state.alertPillMounted = true;
+    if (runtime.state.loggingEnabled && runtime.state.snapshot === null) {
+        void hydrateAlertCounts(runtime);
+    }
+}
+
+async function hydrateAlertCounts(runtime) {
+    if (
+        isRuntimeDisposed(runtime) ||
+        !runtime.state.loggingEnabled ||
+        runtime.state.snapshot !== null ||
+        runtime.viewerController?.isMounted() ||
+        typeof runtime.transport?.pluginGetLogs !== "function"
+    ) {
+        return;
+    }
+    const requestGeneration = runtime.state.snapshotRequestGeneration;
+    try {
+        const snapshot = await runtime.transport.pluginGetLogs(runtime.pluginId);
+        if (
+            isRuntimeDisposed(runtime) ||
+            !runtime.state.loggingEnabled ||
+            runtime.state.snapshot !== null ||
+            runtime.viewerController?.isMounted() ||
+            requestGeneration !== runtime.state.snapshotRequestGeneration
+        ) {
+            return;
+        }
+        updateAlertCountsFromSnapshot(runtime, snapshot);
+    } catch {
+        // Non-fatal: startup alert hydration is best-effort.
+    }
+}
+
+async function handleInsertMarker(runtime, customLabel = null) {
+    if (isRuntimeDisposed(runtime)) {
+        return false;
+    }
+    if (!runtime.state.loggingEnabled) {
+        runtime.shell.notify("Enable diagnostic logging before inserting a marker.", "info");
+        return false;
+    }
+    if (!runtime.state.loggingConfiguration.includePlugins) {
+        runtime.shell.notify(
+            "Enable Include plugin logs in Settings to record diagnostic markers.",
+            "warn"
+        );
+        return false;
+    }
+    const logApi = runtime.context.log;
+    if (typeof logApi?.info !== "function") {
+        return false;
+    }
+    runtime.state.markerSequence += 1;
+    const markerIndex = runtime.state.markerSequence;
+    const trimmedLabel = typeof customLabel === "string" ? customLabel.trim() : "";
+    const message = trimmedLabel.length > 0 ? trimmedLabel : `Marker #${markerIndex}`;
+    try {
+        const result = await logApi.info(
+            "diagnostic.marker",
+            { marker: String(markerIndex) },
+            message
+        );
+        if (isRuntimeDisposed(runtime)) {
+            return false;
+        }
+        if (result?.recorded) {
+            if (runtime.viewerController?.isMounted() && runtime.state.selectedFileName === null) {
+                scheduleLogRefresh(runtime);
+            }
+            runtime.shell.notify(`Inserted diagnostic marker: ${message}.`, "success");
+            return true;
+        }
+        runtime.shell.notify(
+            "Marker was filtered out by the active minimum log level.",
+            "info"
+        );
+        return false;
+    } catch (error) {
+        if (!isRuntimeDisposed(runtime)) {
+            runtime.shell.notify(formatLogError(error), "error");
+        }
+        return false;
     }
 }
 
@@ -765,13 +869,7 @@ async function refreshSnapshot(runtime, refreshOptions = {}) {
                 return null;
             }
             if (delta.reset) {
-                snapshot = await runtime.transport.pluginGetLogs(runtime.pluginId);
-                if (
-                    isRuntimeDisposed(runtime) ||
-                    requestGeneration !== runtime.state.snapshotRequestGeneration
-                ) {
-                    return null;
-                }
+                snapshot = buildSnapshotFromDeltaReset(delta);
             } else {
                 snapshot = mergeLogDelta(previousSnapshot, delta);
             }
@@ -1010,8 +1108,10 @@ async function syncKnownPlugins(runtime) {
         if (isRuntimeDisposed(runtime)) {
             return false;
         }
+        const pluginList = Array.isArray(descriptors) ? descriptors : [];
+        runtime.state.knownPlugins = pluginList;
         const pluginIds = [];
-        for (const descriptor of descriptors ?? []) {
+        for (const descriptor of pluginList) {
             if (typeof descriptor?.id === "string" && descriptor.id.length > 0) {
                 pluginIds.push(descriptor.id);
             }
@@ -1051,11 +1151,13 @@ function buildHistoricalSnapshot(content) {
         activeFilePath: content.filePath ?? null,
         bufferBytes: content.sizeBytes,
         crashCount: content.crashCount ?? 0,
+        diskWriteErrors: 0,
         droppedRateLimitedCount: 0,
         enabled: true,
         errorCount: content.errorCount ?? 0,
         headerSummary: content.headerSummary || `Archive: ${content.fileName}`,
         includePlugins: true,
+        lastWriteError: null,
         latestSeq: 0,
         lines: Array.isArray(content.lines) ? content.lines : [],
         maxFileBytes: 0,
@@ -1065,6 +1167,8 @@ function buildHistoricalSnapshot(content) {
             includePlugins: true,
             minimumLevel: "debug",
             platform: "",
+            runtimeMode: "",
+            sessionId: "",
             sessionStartUtc: "",
             vaultId: "",
         },
@@ -1074,21 +1178,57 @@ function buildHistoricalSnapshot(content) {
         rateLimitedPlugins: {},
         revision: 0,
         totalEntries: content.totalEntries ?? 0,
+        truncated: Boolean(content.truncated),
         warningCount: content.warningCount ?? 0,
     };
 }
 
+function buildSnapshotFromDeltaReset(delta) {
+    return {
+        activeFileName: delta.activeFileName,
+        activeFilePath: delta.activeFilePath ?? null,
+        bufferBytes: delta.bufferBytes ?? 0,
+        crashCount: delta.crashCount ?? 0,
+        diskWriteErrors: delta.diskWriteErrors ?? 0,
+        droppedRateLimitedCount: delta.droppedRateLimitedCount ?? 0,
+        enabled: Boolean(delta.enabled),
+        errorCount: delta.errorCount ?? 0,
+        headerSummary: delta.headerSummary,
+        includePlugins: Boolean(delta.includePlugins),
+        lastWriteError: delta.lastWriteError ?? null,
+        latestSeq: delta.latestSeq ?? 0,
+        lines: Array.isArray(delta.lines) ? delta.lines : [],
+        maxFileBytes: delta.maxFileBytes ?? 2 * 1024 * 1024,
+        maxLines: delta.maxLines ?? 5000,
+        metadata: delta.metadata,
+        minimumLevel: delta.minimumLevel,
+        pluginSources: Array.isArray(delta.pluginSources) ? delta.pluginSources : [],
+        prunedCount: delta.prunedCount ?? 0,
+        rateLimitedPlugins: delta.rateLimitedPlugins ?? {},
+        revision: delta.revision,
+        totalEntries: delta.totalEntries,
+        warningCount: delta.warningCount,
+    };
+}
+
 function mergeLogDelta(previousSnapshot, delta) {
-    const appended = Array.isArray(delta.appendedLines) ? delta.appendedLines : [];
+    const appended = Array.isArray(delta.lines) ? delta.lines : [];
     const maxLines =
         typeof delta.maxLines === "number" && delta.maxLines > 0
             ? delta.maxLines
-            : previousSnapshot.maxLines ?? 2000;
+            : previousSnapshot.maxLines ?? 5000;
     let combinedLines = previousSnapshot.lines;
     if (appended.length > 0) {
-        combinedLines = previousSnapshot.lines.concat(appended);
-        if (maxLines > 0 && combinedLines.length > maxLines) {
-            combinedLines = combinedLines.slice(combinedLines.length - maxLines);
+        const previousLatestSeq =
+            typeof previousSnapshot.latestSeq === "number" ? previousSnapshot.latestSeq : 0;
+        const freshLines = appended.filter(
+            (entry) => !(typeof entry?.seq === "number" && entry.seq > 0 && entry.seq <= previousLatestSeq)
+        );
+        if (freshLines.length > 0) {
+            combinedLines = previousSnapshot.lines.concat(freshLines);
+            if (maxLines > 0 && combinedLines.length > maxLines) {
+                combinedLines = combinedLines.slice(combinedLines.length - maxLines);
+            }
         }
     }
     return {
@@ -1100,16 +1240,22 @@ function mergeLogDelta(previousSnapshot, delta) {
                 : previousSnapshot.activeFilePath,
         bufferBytes: delta.bufferBytes ?? previousSnapshot.bufferBytes,
         crashCount: delta.crashCount ?? previousSnapshot.crashCount,
+        diskWriteErrors: delta.diskWriteErrors ?? previousSnapshot.diskWriteErrors ?? 0,
         droppedRateLimitedCount:
             delta.droppedRateLimitedCount ?? previousSnapshot.droppedRateLimitedCount,
         enabled: delta.enabled ?? previousSnapshot.enabled,
         errorCount: delta.errorCount ?? previousSnapshot.errorCount,
         headerSummary: delta.headerSummary || previousSnapshot.headerSummary,
         includePlugins: delta.includePlugins ?? previousSnapshot.includePlugins,
+        lastWriteError:
+            delta.lastWriteError !== undefined
+                ? delta.lastWriteError
+                : (previousSnapshot.lastWriteError ?? null),
         latestSeq: delta.latestSeq ?? previousSnapshot.latestSeq,
         lines: combinedLines,
         maxFileBytes: delta.maxFileBytes ?? previousSnapshot.maxFileBytes,
         maxLines: delta.maxLines ?? previousSnapshot.maxLines,
+        metadata: delta.metadata ?? previousSnapshot.metadata,
         minimumLevel: delta.minimumLevel || previousSnapshot.minimumLevel,
         pluginSources:
             Array.isArray(delta.pluginSources) && delta.pluginSources.length > 0

@@ -814,6 +814,7 @@ mod tests {
         assert_eq!(failed_event.0, "sync_auth_failed");
         assert!(!failed_event.1.contains(secret_pass));
         assert!(!failed_event.1.contains("Basic "));
+        drop(events);
 
         let logs = core.get_log_snapshot();
         for entry in &logs.lines {
@@ -833,6 +834,13 @@ mod tests {
             .expect("test connection");
         assert!(!probe.ok);
         assert!(!probe.message.contains("TransientBearerToken!777"));
+        for entry in &core.get_log_snapshot().lines {
+            assert!(
+                !entry.text.contains("TransientBearerToken!777"),
+                "transient bearer token leaked into LogStore line: {}",
+                entry.text
+            );
+        }
     }
 
     fn collect_all_files_under(root: &Path) -> Vec<(String, String)> {

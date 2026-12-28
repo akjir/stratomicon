@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,9 @@ const MAX_COLLECTION_DEPTH: usize = 64;
 /// Maximum total collections visited during a single `PROPFIND` `Depth: 1` BFS traversal.
 const MAX_REMOTE_COLLECTIONS: usize = 50_000;
 
+/// Maximum bounded transient retry diagnostic records retained per [`WebDavRemote`] instance.
+const MAX_RECORDED_WEBDAV_RETRIES: usize = 64;
+
 /// Maximum backoff sleep duration honored from a server `Retry-After` header (`5` seconds).
 const MAX_RETRY_AFTER_MS: u64 = 5_000;
 
@@ -64,6 +68,21 @@ const PROPFIND_REQUEST_BODY: &[u8] = concat!(
 /// User-Agent header sent on outbound `WebDAV` requests.
 const WEBDAV_USER_AGENT: &str = concat!("Stratomicon/", env!("CARGO_PKG_VERSION"));
 
+/// Sanitized telemetry record emitted when [`WebDavRemote`] sleeps and retries a transient error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebDavRetryDiagnostic {
+    /// One-based retry attempt index.
+    pub attempt: usize,
+    /// Backoff delay in milliseconds before retrying.
+    pub delay_ms: u64,
+    /// HTTP/WebDAV method name (`PROPFIND`, `GET`, `PUT`, `DELETE`, `MKCOL`, `HEAD`, `OPTIONS`).
+    pub method: String,
+    /// Short non-secret classification (`http_423`, `http_429`, `http_503`, `transport_timeout`, etc.).
+    pub reason: String,
+    /// HTTP status code when the retry was triggered by a transient HTTP response.
+    pub status: Option<u16>,
+}
+
 /// Production RFC 4918 `WebDAV` implementation of [`SyncRemote`].
 pub struct WebDavRemote {
     agent: Agent,
@@ -71,6 +90,7 @@ pub struct WebDavRemote {
     config: WebDavConfig,
     endpoint: ValidatedWebDavEndpoint,
     redaction_tokens: Vec<String>,
+    retry_events: Mutex<Vec<WebDavRetryDiagnostic>>,
 }
 
 impl WebDavRemote {
@@ -122,6 +142,7 @@ impl WebDavRemote {
             config,
             endpoint,
             redaction_tokens,
+            retry_events: Mutex::new(Vec::new()),
         })
     }
 
@@ -129,6 +150,40 @@ impl WebDavRemote {
     #[must_use]
     pub const fn endpoint(&self) -> &ValidatedWebDavEndpoint {
         &self.endpoint
+    }
+
+    /// Drains bounded transient retry diagnostics captured during off-lock HTTP operations.
+    #[must_use]
+    pub fn take_retry_diagnostics(&self) -> Vec<WebDavRetryDiagnostic> {
+        match self.retry_events.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+
+    /// Records one bounded transient retry diagnostic off-lock (no-op once capped).
+    fn record_retry_diagnostic(
+        &self,
+        method: &str,
+        attempt: usize,
+        delay_ms: u64,
+        status: Option<u16>,
+        reason: &str,
+    ) {
+        let mut guard = match self.retry_events.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= MAX_RECORDED_WEBDAV_RETRIES {
+            return;
+        }
+        guard.push(WebDavRetryDiagnostic {
+            attempt,
+            delay_ms,
+            method: method.to_owned(),
+            reason: reason.to_owned(),
+            status,
+        });
     }
 
     /// Returns secret redaction tokens bound to this remote client for error/event scrubbing.
@@ -464,6 +519,18 @@ impl WebDavRemote {
                     let is_transient_status = matches!(status, 423 | 429 | 503);
                     if is_transient_status && attempt + 1 < total_attempts {
                         let delay = compute_retry_delay_ms(&response, base_delay_ms, attempt);
+                        let reason = match status {
+                            423 => "http_423_locked",
+                            429 => "http_429_rate_limited",
+                            _ => "http_503_unavailable",
+                        };
+                        self.record_retry_diagnostic(
+                            method_str,
+                            attempt + 1,
+                            delay,
+                            Some(status),
+                            reason,
+                        );
                         thread::sleep(Duration::from_millis(delay));
                         continue;
                     }
@@ -473,6 +540,12 @@ impl WebDavRemote {
                     let retryable = allow_transport_retry && is_transient_ureq_error(&error);
                     if retryable && attempt + 1 < total_attempts {
                         let delay = exponential_backoff_ms(base_delay_ms, attempt);
+                        let reason = match &error {
+                            UreqError::Timeout(_) => "transport_timeout",
+                            UreqError::Io(_) => "transport_io",
+                            _ => "transport_transient",
+                        };
+                        self.record_retry_diagnostic(method_str, attempt + 1, delay, None, reason);
                         thread::sleep(Duration::from_millis(delay));
                         continue;
                     }

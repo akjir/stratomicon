@@ -8,9 +8,10 @@ mod sanitize;
 mod store;
 mod types;
 
-pub(crate) use self::sanitize::sanitize_log_text;
+pub(crate) use self::sanitize::{sanitize_field_key, sanitize_log_text};
 pub use self::store::LogFilterGate;
 pub(crate) use self::store::LogStore;
+pub(crate) use self::types::SessionStartContext;
 pub use self::types::{
     LogBatchRecordResult, LogDeltaSnapshot, LogFileContent, LogFileSummary, LogLevel, LogLineEntry,
     LogMetadata, LogSnapshot, LogSource, LogSubsystem, PluginLogBatchEntry, MAX_LOG_FIELD_COUNT,

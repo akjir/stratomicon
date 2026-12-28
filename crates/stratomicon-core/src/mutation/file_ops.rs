@@ -48,6 +48,7 @@ enum PreparedCopyFile {
     },
     NomRaw {
         raw_source: String,
+        source: RelativeVaultPath,
         target: RelativeVaultPath,
     },
     NomValid {
@@ -55,6 +56,7 @@ enum PreparedCopyFile {
         entity_id: String,
         formatted: String,
         parsed: Box<FileNode>,
+        source: RelativeVaultPath,
         target: RelativeVaultPath,
         target_nom: RelativeNomPath,
     },
@@ -70,12 +72,14 @@ enum PersistedCopyFile {
     NomRaw {
         entry: VaultFileEntry,
         revision: String,
+        source_path: String,
     },
     NomValid {
         directive: String,
         entity_id: String,
         parsed: Box<FileNode>,
         revision: String,
+        source_path: String,
         stat: FileStatSignature,
         target_absolute: PathBuf,
         target_nom: RelativeNomPath,
@@ -93,10 +97,11 @@ struct CopiedEntityMeta {
 
 /// Completed Stage 4 output for copying a vault file.
 struct CopiedFileOutput {
+    copy_kind: &'static str,
     created_entity: Option<CopiedEntityMeta>,
     entry: VaultFileEntry,
-    non_nom_source: Option<String>,
     revision: String,
+    source_path: String,
 }
 
 impl WithIndexStatus for CopiedFileOutput {
@@ -556,6 +561,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                                 entity_id,
                                 formatted,
                                 parsed: Box::new(parsed),
+                                source,
                                 target,
                                 target_nom,
                             },
@@ -566,7 +572,11 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     return Ok(PreparedStage::new(
                         target_path,
                         observed,
-                        PreparedCopyFile::NomRaw { raw_source, target },
+                        PreparedCopyFile::NomRaw {
+                            raw_source,
+                            source,
+                            target,
+                        },
                     ));
                 }
 
@@ -597,6 +607,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     entity_id,
                     formatted,
                     parsed,
+                    source,
                     target,
                     target_nom,
                 } => {
@@ -608,12 +619,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         entity_id,
                         parsed,
                         revision,
+                        source_path: source.as_str().to_owned(),
                         stat,
                         target_absolute,
                         target_nom,
                     }))
                 }
-                PreparedCopyFile::NomRaw { raw_source, target } => {
+                PreparedCopyFile::NomRaw {
+                    raw_source,
+                    source,
+                    target,
+                } => {
                     let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
                     let _ = files.write_nom_atomically_new(&target_absolute, &raw_source)?;
                     let revision = Revision::from_bytes(raw_source.as_bytes()).into_string();
@@ -622,6 +638,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     Ok(PersistedStage::committed(PersistedCopyFile::NomRaw {
                         entry,
                         revision,
+                        source_path: source.as_str().to_owned(),
                     }))
                 }
                 PreparedCopyFile::Binary {
@@ -647,6 +664,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     entity_id,
                     parsed,
                     revision,
+                    source_path,
                     stat,
                     target_absolute,
                     target_nom,
@@ -661,6 +679,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         Err(error) => return Stage4Outcome::Failed(error),
                     };
                     let output = CopiedFileOutput {
+                        copy_kind: "nom",
                         created_entity: Some(CopiedEntityMeta {
                             block_count: parsed.entity.blocks.len(),
                             entity_directive: directive,
@@ -669,8 +688,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             title: target_nom.title().to_owned(),
                         }),
                         entry,
-                        non_nom_source: None,
                         revision,
+                        source_path,
                     };
                     match index.upsert_entity(
                         &target_nom,
@@ -683,26 +702,44 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         Err(error) => Stage4Outcome::CommittedWithIndexError { error, output },
                     }
                 }
-                PersistedCopyFile::NomRaw { entry, revision } => {
-                    Stage4Outcome::Synced(CopiedFileOutput {
-                        created_entity: None,
-                        entry,
-                        non_nom_source: None,
-                        revision,
-                    })
-                }
+                PersistedCopyFile::NomRaw {
+                    entry,
+                    revision,
+                    source_path,
+                } => Stage4Outcome::Synced(CopiedFileOutput {
+                    copy_kind: "nom_raw",
+                    created_entity: None,
+                    entry,
+                    revision,
+                    source_path,
+                }),
                 PersistedCopyFile::Binary {
                     entry,
                     revision,
                     source_path,
                 } => Stage4Outcome::Synced(CopiedFileOutput {
+                    copy_kind: "binary",
                     created_entity: None,
                     entry,
-                    non_nom_source: Some(source_path),
                     revision,
+                    source_path,
                 }),
             },
             |sink, output| {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault_file.copy",
+                    None,
+                    |fields| {
+                        fields.insert("source_path".to_owned(), output.source_path.clone());
+                        fields.insert("target_path".to_owned(), output.entry.relative_path.clone());
+                        fields.insert("kind".to_owned(), output.copy_kind.to_owned());
+                        if let Some(created_entity) = &output.created_entity {
+                            fields.insert("entity_id".to_owned(), created_entity.entity_id.clone());
+                        }
+                    },
+                );
                 if let Some(created_entity) = &output.created_entity {
                     sink.emit(CoreEvent::EntityCreated {
                         block_count: Some(created_entity.block_count),
@@ -714,21 +751,6 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         title: created_entity.title.clone(),
                     });
                     return;
-                }
-                if let Some(source_path) = &output.non_nom_source {
-                    sink.record_log_lazy(
-                        LogLevel::Info,
-                        &LogSource::CoreSubsystem(LogSubsystem::Core),
-                        "vault_file.copy",
-                        None,
-                        |fields| {
-                            fields.insert("source_path".to_owned(), source_path.clone());
-                            fields.insert(
-                                "target_path".to_owned(),
-                                output.entry.relative_path.clone(),
-                            );
-                        },
-                    );
                 }
                 sink.emit(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Created,
@@ -877,6 +899,16 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
             |_files, _index, _rulesets, detail| Stage4Outcome::Synced(detail),
             |sink, detail| {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault_file.create_raw_text",
+                    None,
+                    |fields| {
+                        fields.insert("path".to_owned(), detail.relative_path.clone());
+                        fields.insert("bytes".to_owned(), detail.size_bytes.to_string());
+                    },
+                );
                 sink.emit(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Created,
                     relative_path: detail.relative_path.clone(),
@@ -1429,6 +1461,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     return;
                 }
                 if let Some(detail) = &moved.entity {
+                    sink.record_log_lazy(
+                        LogLevel::Info,
+                        &LogSource::CoreSubsystem(LogSubsystem::Nom),
+                        "entity.move",
+                        None,
+                        |fields| {
+                            fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                            fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
+                            fields.insert("new_path".to_owned(), detail.relative_path.clone());
+                        },
+                    );
                     sink.emit(CoreEvent::EntityMoved {
                         entity_id: detail.file.entity.id.clone(),
                         new_relative_path: detail.relative_path.clone(),
@@ -1437,18 +1480,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     });
                     return;
                 }
-                if !moved.is_nom {
-                    sink.record_log_lazy(
-                        LogLevel::Info,
-                        &LogSource::CoreSubsystem(LogSubsystem::Core),
-                        "vault_file.move",
-                        None,
-                        |fields| {
-                            fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
-                            fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
-                        },
-                    );
-                }
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault_file.move",
+                    None,
+                    |fields| {
+                        fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
+                        fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
+                        fields.insert("is_nom".to_owned(), moved.is_nom.to_string());
+                    },
+                );
                 sink.emit(CoreEvent::VaultFileMoved {
                     new_relative_path: moved.new_relative_path.clone(),
                     old_relative_path: moved.old_relative_path.clone(),
@@ -1612,6 +1654,16 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
             |_files, _index, _rulesets, detail| Stage4Outcome::Synced(detail),
             |sink, detail| {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault_file.save_raw_text",
+                    None,
+                    |fields| {
+                        fields.insert("path".to_owned(), detail.relative_path.clone());
+                        fields.insert("bytes".to_owned(), detail.size_bytes.to_string());
+                    },
+                );
                 sink.emit(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Modified,
                     relative_path: detail.relative_path.clone(),

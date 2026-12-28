@@ -198,7 +198,7 @@ Every committed mutation tags its event envelope with a `MutationSource`:
   - `index_rebuilt`: `{ stats }`
   - `config_changed`: `{ scope, keys }` (`scope` is `{ kind: "module" | "plugin", name: string }`; `keys` is `string[]`, empty when raw `config.nom` is replaced)
   - `plugins_changed`: `{}`
-  - `logs_updated`: `{ revision, totalEntries, warningCount, errorCount }`
+  - `logs_updated`: `{ revision, totalEntries, warningCount, errorCount, crashCount }`
   - `logs_cleared`: `{}`
   - `resync_required`: `{ reason }` (emitted on replay gap, stream lag, client sequence gap, or SSE reconnect; canonical `reason` values: `"event_buffer_lagged"`, `"sequence_ahead_of_core"`, `"stream_lagged"`, `"sequence_gap"`, `"sse_reconnected"`)
   - `sync_started`: `{ trigger }` (emitted with `source: "sync"` when a synchronization cycle begins, for example `"manual"` or `"interval"`)

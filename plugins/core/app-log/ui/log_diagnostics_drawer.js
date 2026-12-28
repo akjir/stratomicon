@@ -6,12 +6,13 @@
  * SQLite index health with rebuild action, and CoreBridge lock latency/contention metrics.
  */
 
-import { formatByteSize } from "./log_filter_model.js";
+import { formatByteSize, summarizeLogBreakdown } from "./log_filter_model.js";
 
 const MAX_DISPLAYED_LOCK_OPERATIONS = 8;
 
 /**
  * @typedef {{
+ *   breakdownBody: HTMLDivElement,
  *   indexBody: HTMLDivElement,
  *   indexRebuildButton: HTMLButtonElement,
  *   indexRefreshButton: HTMLButtonElement,
@@ -45,6 +46,10 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
     revealFolderButton.hidden = true;
     runtimeCard.actions.appendChild(revealFolderButton);
 
+    const breakdownCard = buildDiagnosticSection(documentObject, {
+        title: "Error and warning breakdown",
+    });
+
     const indexCard = buildDiagnosticSection(documentObject, {
         title: "SQLite index health",
     });
@@ -77,8 +82,9 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
     lockResetButton.textContent = "Reset";
     lockCard.actions.append(lockRefreshButton, lockResetButton);
 
-    root.append(runtimeCard.section, indexCard.section, lockCard.section);
+    root.append(runtimeCard.section, breakdownCard.section, indexCard.section, lockCard.section);
     return {
+        breakdownBody: breakdownCard.body,
         indexBody: indexCard.body,
         indexRebuildButton,
         indexRefreshButton,
@@ -92,10 +98,18 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
 }
 
 /**
- * Renders logger runtime stats, SQLite index health, and lock telemetry into the Diagnostics drawer.
+ * Renders logger runtime stats, error breakdown, SQLite index health, and lock telemetry into the Diagnostics drawer.
  * @param {Document} documentObject DOM factory.
  * @param {LogDiagnosticsDrawerElements} elements Mounted drawer elements.
- * @param {{ indexHealth: IndexHealthSnapshot | null, lockTelemetry: LockTelemetrySnapshot | null, retainedFileCount: number, revealSupported: boolean, snapshot: LogSnapshot | null }} data Latest diagnostic data.
+ * @param {{
+ *   indexHealth: IndexHealthSnapshot | null,
+ *   lockTelemetry: LockTelemetrySnapshot | null,
+ *   onFilterEvent?: (eventName: string) => void,
+ *   onFilterSource?: (sourceLabel: string) => void,
+ *   retainedFileCount: number,
+ *   revealSupported: boolean,
+ *   snapshot: LogSnapshot | null,
+ * }} data Latest diagnostic data.
  */
 export function renderLogDiagnosticsDrawer(documentObject, elements, data) {
     elements.revealFolderButton.hidden = !data.revealSupported;
@@ -104,6 +118,13 @@ export function renderLogDiagnosticsDrawer(documentObject, elements, data) {
         elements.runtimeBody,
         data.snapshot,
         data.retainedFileCount
+    );
+    renderBreakdownSection(
+        documentObject,
+        elements.breakdownBody,
+        data.snapshot,
+        data.onFilterSource,
+        data.onFilterEvent
     );
     renderIndexHealthSection(documentObject, elements.indexBody, data.indexHealth);
     renderLockTelemetrySection(documentObject, elements.lockBody, data.lockTelemetry);
@@ -310,6 +331,106 @@ function renderLockTelemetrySection(documentObject, container, telemetry) {
 }
 
 /**
+ * Populates the interactive error and warning breakdown by source and recurring event name.
+ * @param {Document} documentObject DOM factory.
+ * @param {HTMLElement} container Section body.
+ * @param {LogSnapshot | null} snapshot Active diagnostic log snapshot.
+ * @param {((sourceLabel: string) => void) | undefined} onFilterSource Source filter callback.
+ * @param {((eventName: string) => void) | undefined} onFilterEvent Event filter callback.
+ */
+function renderBreakdownSection(
+    documentObject,
+    container,
+    snapshot,
+    onFilterSource,
+    onFilterEvent
+) {
+    const breakdown = summarizeLogBreakdown(snapshot);
+    if (breakdown.sources.length === 0 && breakdown.events.length === 0) {
+        const note = documentObject.createElement("p");
+        note.className = "muted-note log-diag-empty";
+        note.textContent = "No warnings, errors, or crashes recorded in the current view.";
+        container.replaceChildren(note);
+        return;
+    }
+
+    const fragment = documentObject.createDocumentFragment();
+    if (breakdown.sources.length > 0) {
+        const subhead = documentObject.createElement("div");
+        subhead.className = "log-diag-subhead";
+        subhead.textContent = "By source (click to filter)";
+        fragment.appendChild(subhead);
+
+        const list = documentObject.createElement("div");
+        list.className = "log-diag-ops-list";
+        for (const item of breakdown.sources) {
+            const button = documentObject.createElement("button");
+            button.type = "button";
+            button.className = "log-diag-op-row log-diag-clickable-row";
+            button.title = `Filter logs by source ${item.source}`;
+
+            const name = documentObject.createElement("span");
+            name.className = "log-diag-op-name";
+            name.textContent = item.source;
+
+            const stats = documentObject.createElement("span");
+            stats.className =
+                item.errors > 0 ? "log-diag-op-stats log-diag-tone-error" : "log-diag-op-stats log-diag-tone-warn";
+            const parts = [];
+            if (item.crashes > 0) {
+                parts.push(`${item.crashes}c`);
+            }
+            if (item.errors > 0) {
+                parts.push(`${item.errors}e`);
+            }
+            if (item.warnings > 0) {
+                parts.push(`${item.warnings}w`);
+            }
+            stats.textContent = parts.join(" · ");
+            button.append(name, stats);
+            if (typeof onFilterSource === "function") {
+                button.addEventListener("click", () => onFilterSource(item.source));
+            }
+            list.appendChild(button);
+        }
+        fragment.appendChild(list);
+    }
+
+    if (breakdown.events.length > 0) {
+        const subhead = documentObject.createElement("div");
+        subhead.className = "log-diag-subhead";
+        subhead.textContent = "Top failure events (click to filter)";
+        fragment.appendChild(subhead);
+
+        const list = documentObject.createElement("div");
+        list.className = "log-diag-ops-list";
+        for (const item of breakdown.events) {
+            const button = documentObject.createElement("button");
+            button.type = "button";
+            button.className = "log-diag-op-row log-diag-clickable-row";
+            button.title = `Filter logs by event ${item.event}`;
+
+            const name = documentObject.createElement("span");
+            name.className = "log-diag-op-name";
+            name.textContent = item.event;
+
+            const stats = documentObject.createElement("span");
+            stats.className =
+                item.errors > 0 ? "log-diag-op-stats log-diag-tone-error" : "log-diag-op-stats log-diag-tone-warn";
+            stats.textContent = `${item.count}x`;
+            button.append(name, stats);
+            if (typeof onFilterEvent === "function") {
+                button.addEventListener("click", () => onFilterEvent(item.event));
+            }
+            list.appendChild(button);
+        }
+        fragment.appendChild(list);
+    }
+
+    container.replaceChildren(fragment);
+}
+
+/**
  * Populates the Logger runtime buffer and rate-limit statistics section.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} container Section body.
@@ -329,6 +450,7 @@ function renderLoggerRuntimeSection(documentObject, container, snapshot, retaine
     const maxBytes = snapshot.maxFileBytes ?? 0;
     const maxLines = snapshot.maxLines ?? 0;
     const droppedCount = snapshot.droppedRateLimitedCount ?? 0;
+    const diskWriteErrors = snapshot.diskWriteErrors ?? 0;
     const bufferLabel =
         maxBytes > 0
             ? `${formatByteSize(snapshot.bufferBytes ?? 0)} / ${formatByteSize(maxBytes)}`
@@ -339,11 +461,29 @@ function renderLoggerRuntimeSection(documentObject, container, snapshot, retaine
             : String(snapshot.totalEntries ?? 0);
 
     fragment.append(
-        createMetricRow(documentObject, "Active file", snapshot.activeFileName || "Live buffer"),
+        createMetricRow(documentObject, "Active file", snapshot.activeFileName || "Live buffer")
+    );
+    if (snapshot.metadata?.sessionId) {
+        fragment.append(
+            createMetricRow(documentObject, "Session ID", snapshot.metadata.sessionId)
+        );
+    }
+    if (snapshot.metadata?.runtimeMode) {
+        fragment.append(
+            createMetricRow(documentObject, "Runtime mode", snapshot.metadata.runtimeMode)
+        );
+    }
+    fragment.append(
         createMetricRow(documentObject, "Retained files", String(retainedFileCount)),
         createMetricRow(documentObject, "Buffer size", bufferLabel),
         createMetricRow(documentObject, "Buffered entries", linesLabel),
         createMetricRow(documentObject, "Pruned entries", String(snapshot.prunedCount ?? 0)),
+        createMetricRow(
+            documentObject,
+            "Disk write errors",
+            String(diskWriteErrors),
+            diskWriteErrors > 0 ? "log-diag-tone-error" : ""
+        ),
         createMetricRow(
             documentObject,
             "Rate-limited drops",
@@ -351,6 +491,12 @@ function renderLoggerRuntimeSection(documentObject, container, snapshot, retaine
             droppedCount > 0 ? "log-diag-tone-warn" : ""
         )
     );
+    if (snapshot.lastWriteError) {
+        const errorNote = documentObject.createElement("p");
+        errorNote.className = "log-diag-inline-error";
+        errorNote.textContent = snapshot.lastWriteError;
+        fragment.appendChild(errorNote);
+    }
 
     const rateLimitedEntries = Object.entries(snapshot.rateLimitedPlugins ?? {});
     if (rateLimitedEntries.length > 0) {

@@ -335,12 +335,28 @@ export function normalizeLogSnapshot(payload, transportKind) {
     );
     const rawPluginSources = /** @type {Array<unknown>} */ (record.pluginSources);
     const rateLimitedPlugins = normalizeRateLimitedPluginsMap(record.rateLimitedPlugins);
+    const rawMetadata = /** @type {Record<string, unknown>} */ (record.metadata);
+    /** @type {LogMetadata} */
+    const metadata = {
+        appVersion: typeof rawMetadata.appVersion === "string" ? rawMetadata.appVersion : "",
+        includePlugins: Boolean(rawMetadata.includePlugins),
+        minimumLevel: typeof rawMetadata.minimumLevel === "string" ? rawMetadata.minimumLevel : "info",
+        platform: typeof rawMetadata.platform === "string" ? rawMetadata.platform : "",
+        runtimeMode: typeof rawMetadata.runtimeMode === "string" ? rawMetadata.runtimeMode : "local_vault",
+        sessionId: typeof rawMetadata.sessionId === "string" ? rawMetadata.sessionId : "",
+        sessionStartUtc:
+            typeof rawMetadata.sessionStartUtc === "string" ? rawMetadata.sessionStartUtc : "",
+        vaultId: typeof rawMetadata.vaultId === "string" ? rawMetadata.vaultId : "",
+    };
 
     return {
         activeFileName: /** @type {string} */ (record.activeFileName),
         activeFilePath: /** @type {string | null} */ (record.activeFilePath ?? null),
         bufferBytes: Number.isFinite(record.bufferBytes) ? /** @type {number} */ (record.bufferBytes) : 0,
         crashCount: Number.isFinite(record.crashCount) ? /** @type {number} */ (record.crashCount) : 0,
+        diskWriteErrors: Number.isFinite(record.diskWriteErrors)
+            ? /** @type {number} */ (record.diskWriteErrors)
+            : 0,
         droppedRateLimitedCount: Number.isFinite(record.droppedRateLimitedCount)
             ? /** @type {number} */ (record.droppedRateLimitedCount)
             : 0,
@@ -348,13 +364,14 @@ export function normalizeLogSnapshot(payload, transportKind) {
         errorCount: /** @type {number} */ (record.errorCount),
         headerSummary: /** @type {string} */ (record.headerSummary),
         includePlugins: /** @type {boolean} */ (record.includePlugins),
+        lastWriteError: typeof record.lastWriteError === "string" ? record.lastWriteError : null,
         latestSeq: Number.isFinite(record.latestSeq) ? /** @type {number} */ (record.latestSeq) : 0,
         lines,
         maxFileBytes: Number.isFinite(record.maxFileBytes)
             ? /** @type {number} */ (record.maxFileBytes)
             : 2 * 1024 * 1024,
         maxLines: Number.isFinite(record.maxLines) ? /** @type {number} */ (record.maxLines) : 5000,
-        metadata: /** @type {LogMetadata} */ (record.metadata),
+        metadata,
         minimumLevel: /** @type {string} */ (record.minimumLevel),
         pluginSources: /** @type {Array<string>} */ (
             rawPluginSources.filter((entry) => typeof entry === "string")

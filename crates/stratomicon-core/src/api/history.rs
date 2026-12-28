@@ -110,7 +110,7 @@ impl CoreApi {
 
         let vault_epoch = self.vault_session.vault_epoch();
         let active_source = self.active_source;
-        let result = {
+        let (result, logged_path) = {
             let open_vault = self.vault_session.open_vault_mut()?;
             if let Some(path) = normalized_path.as_deref() {
                 open_vault.files().ensure_file_not_excluded(path)?;
@@ -127,11 +127,12 @@ impl CoreApi {
                     .map(|path| path.as_str().to_owned()),
                 (None, None) => None,
             };
-            open_vault.history_mut().purge_document_with_exclusions(
+            let purged = open_vault.history_mut().purge_document_with_exclusions(
                 normalized_entity_id.as_deref(),
                 expanded_path.as_deref(),
                 &exclusions,
-            )?
+            )?;
+            (purged, expanded_path)
         };
         let mut sink = EventLogSink::new(
             &mut self.events,
@@ -145,6 +146,12 @@ impl CoreApi {
             "history.purge_document",
             None,
             |fields| {
+                if let Some(entity_id) = &normalized_entity_id {
+                    fields.insert("entity_id".to_owned(), entity_id.clone());
+                }
+                if let Some(path) = &logged_path {
+                    fields.insert("path".to_owned(), path.clone());
+                }
                 fields.insert(
                     "deleted_entries".to_owned(),
                     result.deleted_entries.to_string(),

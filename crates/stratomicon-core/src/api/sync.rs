@@ -28,6 +28,7 @@ use crate::mutation::{MutationOrigin, SyncWriteOutcome};
 use crate::nom::EntityDetail;
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::services::EventLogSink;
 use crate::storage::files::MAX_VAULT_BINARY_BYTES;
 use crate::sync::conflict::{ConflictKind, SyncConflictReport, SyncStatusSnapshot};
 use crate::sync::error::SyncError;
@@ -117,7 +118,12 @@ impl CoreApi {
         };
         if removed {
             let remaining_ids = self.visible_sync_conflict_ids()?;
+            let remaining_count = remaining_ids.len();
             self.emit_sync_conflicts_changed(remaining_ids);
+            self.record_sync_log_lazy(LogLevel::Info, "sync.conflict.cleared", None, |fields| {
+                fields.insert("conflict_id".to_owned(), conflict_id.to_owned());
+                fields.insert("remaining_count".to_owned(), remaining_count.to_string());
+            });
         }
         Ok(removed)
     }
@@ -315,6 +321,29 @@ impl CoreApi {
         &mut self,
         request: &ResolveSyncConflictRequest,
     ) -> Result<SyncConflictResolutionResult, CoreError> {
+        match self.resolve_sync_conflict_inner(request) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.record_sync_log_lazy(
+                    LogLevel::Warn,
+                    "sync.conflict.resolve_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("conflict_id".to_owned(), request.conflict_id.clone());
+                        fields.insert("strategy".to_owned(), request.strategy.as_str().to_owned());
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                    },
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Executes conflict resolution validation, OCC checks, strategy mutation, baseline updates, and store cleanup.
+    fn resolve_sync_conflict_inner(
+        &mut self,
+        request: &ResolveSyncConflictRequest,
+    ) -> Result<SyncConflictResolutionResult, CoreError> {
         if !is_valid_conflict_id(&request.conflict_id) {
             return Err(CoreError::SyncConflictInvalidInput);
         }
@@ -433,14 +462,14 @@ impl CoreApi {
         let remaining_conflict_count = remaining_ids.len();
         self.emit_sync_conflicts_changed(remaining_ids);
 
-        let mut log_fields = BTreeMap::new();
-        log_fields.insert("conflict_id".to_owned(), request.conflict_id.clone());
-        log_fields.insert("strategy".to_owned(), request.strategy.as_str().to_owned());
-        log_fields.insert("path".to_owned(), outcome.effective_path.clone());
-        if let Some(ref copy_path) = outcome.conflict_copy_path {
-            log_fields.insert("conflict_copy_path".to_owned(), copy_path.clone());
-        }
-        self.record_sync_log(LogLevel::Info, "sync.conflict.resolved", None, &log_fields);
+        self.record_sync_log_lazy(LogLevel::Info, "sync.conflict.resolved", None, |fields| {
+            fields.insert("conflict_id".to_owned(), request.conflict_id.clone());
+            fields.insert("strategy".to_owned(), request.strategy.as_str().to_owned());
+            fields.insert("path".to_owned(), outcome.effective_path.clone());
+            if let Some(ref copy_path) = outcome.conflict_copy_path {
+                fields.insert("conflict_copy_path".to_owned(), copy_path.clone());
+            }
+        });
 
         Ok(SyncConflictResolutionResult {
             conflict_copy_path: outcome.conflict_copy_path,
@@ -524,33 +553,31 @@ impl CoreApi {
         );
     }
 
-    /// Records a structured diagnostic log entry under [`LogSubsystem::Sync`].
-    pub(crate) fn record_sync_log(
+    /// Records a structured diagnostic log entry under [`LogSubsystem::Sync`] lazily with zero
+    /// allocations when diagnostic logging is disabled or filtered below `level`.
+    pub(crate) fn record_sync_log_lazy<F>(
         &mut self,
         level: LogLevel,
         event: &str,
         detail: Option<&str>,
-        fields: &BTreeMap<String, String>,
-    ) {
-        let source = LogSource::CoreSubsystem(LogSubsystem::Sync);
-        let recorded = self
-            .logging
-            .store_mut()
-            .record(level, &source, event, fields, detail);
-        if recorded {
-            let summary = self.logging.store_mut().summary_counts();
-            let vault_epoch = self.vault_session.vault_epoch();
-            self.events.emit_and_notify(
-                vault_epoch,
-                MutationSource::Sync,
-                CoreEvent::LogsUpdated {
-                    error_count: summary.error_count,
-                    revision: summary.revision,
-                    total_entries: summary.total_entries,
-                    warning_count: summary.warning_count,
-                },
-            );
-        }
+        build_fields: F,
+    ) where
+        F: FnOnce(&mut BTreeMap<String, String>),
+    {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            MutationSource::Sync,
+        );
+        let _ = sink.record_log_lazy(
+            level,
+            &LogSource::CoreSubsystem(LogSubsystem::Sync),
+            event,
+            detail,
+            build_fields,
+        );
     }
 
     /// Emits [`CoreEvent::SyncConflictsChanged`] with visible conflict IDs when a vault has
@@ -1487,11 +1514,11 @@ impl CoreApi {
                 .save_baseline_state_reporting_gc_warning(&baseline)
                 .map_err(SyncError::into_core_error)?;
             if let Some(warning) = gc_warning {
-                self.record_sync_log(
+                self.record_sync_log_lazy(
                     LogLevel::Warn,
                     "sync.store.blob_gc_skipped",
                     Some(&warning),
-                    &BTreeMap::new(),
+                    |_| {},
                 );
             }
         }

@@ -517,7 +517,7 @@ fn emit_sync_stage5_events(
 ) {
     let outcome = &event_output.outcome;
     sink.record_log_lazy(
-        LogLevel::Info,
+        LogLevel::Debug,
         &LogSource::CoreSubsystem(LogSubsystem::Sync),
         "sync.write",
         None,

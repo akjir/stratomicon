@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
-use stratomicon_library::{constant_time_eq_bytes, truncate_utf8, NomUtcTimestamp};
+use stratomicon_library::{constant_time_eq_bytes, NomUtcTimestamp};
 use stratomicon_plugin::{ActivePluginRuleset, PluginOrigin, PluginPermission};
 use stratomicon_ruleset::{
     compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin, MAX_ACTIVE_RULESETS,
@@ -19,13 +19,10 @@ use crate::config::{
     StoredPluginPolicy,
 };
 use crate::error::CoreError;
-use crate::logging::{LogLevel, LogSource, LogStore};
+use crate::logging::{sanitize_field_key, LogLevel, LogSource, LogStore};
 
 /// Maximum structured fields accepted from one WASM log entry (mirrors `logging::types::MAX_LOG_FIELD_COUNT`).
 const MAX_WASM_LOG_FIELD_COUNT: usize = 24;
-
-/// Maximum UTF-8 byte length retained per WASM log field key before logger sanitization.
-const MAX_WASM_LOG_FIELD_KEY_BYTES: usize = 64;
 
 /// Specifies the exact targeted policy mutation to persist into `device` `config.nom` without
 /// copying `vault_local` overrides or erasing unrelated `device` entries.
@@ -305,7 +302,7 @@ pub(super) fn record_single_wasm_log_entry(
     let mut fields = BTreeMap::new();
     if let Some(raw_fields) = object.get("fields").and_then(JsonValue::as_object) {
         for (key, value) in raw_fields.iter().take(MAX_WASM_LOG_FIELD_COUNT) {
-            let bounded_key = truncate_utf8(key.trim(), MAX_WASM_LOG_FIELD_KEY_BYTES).to_owned();
+            let bounded_key = sanitize_field_key(key);
             if !bounded_key.is_empty() {
                 fields.insert(bounded_key, stringify_json_scalar(value));
             }
@@ -455,6 +452,55 @@ mod tests {
             !line.text.contains("myse"),
             "URL password prefix straddling 512-byte boundary leaked unredacted: {}",
             line.text
+        );
+    }
+
+    #[test]
+    fn record_single_wasm_log_entry_sanitizes_padded_secret_keys_before_truncation() {
+        let mut logger = LogStore::new();
+        logger.configure_from_settings(true, LogLevel::Debug, true);
+
+        let padded_key = format!("{}password", "!".repeat(60));
+        let mut fields = JsonMap::new();
+        fields.insert(padded_key, json!("hunter2_wasm_secret"));
+        fields.insert("access_token".to_owned(), json!("wasm_tok_98765"));
+
+        let entry = json!({
+            "level": "warn",
+            "event": "wasm.padded_secret_key",
+            "fields": fields,
+        });
+        let source = LogSource::Plugin("demo".to_owned());
+        assert!(record_single_wasm_log_entry(
+            &mut logger,
+            &source,
+            &entry,
+            false
+        ));
+
+        let snapshot = logger.snapshot();
+        let line = snapshot
+            .lines
+            .iter()
+            .find(|row| row.text.contains("wasm.padded_secret_key"))
+            .expect("recorded wasm log line");
+        assert!(
+            !line.text.contains("hunter2_wasm_secret"),
+            "padded WASM secret key leaked value: {}",
+            line.text
+        );
+        assert!(
+            !line.text.contains("wasm_tok_98765"),
+            "composite WASM secret key leaked value: {}",
+            line.text
+        );
+        assert_eq!(
+            line.fields.get("password").map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            line.fields.get("access_token").map(String::as_str),
+            Some("[REDACTED]")
         );
     }
 }

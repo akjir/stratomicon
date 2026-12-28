@@ -82,6 +82,8 @@ pub struct LogDeltaSnapshot {
     pub buffer_bytes: usize,
     /// Total `[CRASH]` entries across all buffered lines.
     pub crash_count: usize,
+    /// Total failed local log file write, flush, or directory operations in the active stream.
+    pub disk_write_errors: u64,
     /// Total plugin log events dropped by per-plugin rate limits in the current stream.
     pub dropped_rate_limited_count: u64,
     /// True when diagnostic logging is currently enabled in `config.nom`.
@@ -94,6 +96,8 @@ pub struct LogDeltaSnapshot {
     pub header_summary: String,
     /// True when plugin log messages are currently accepted.
     pub include_plugins: bool,
+    /// Sanitized diagnostic detail for the most recent local log disk write failure, when present.
+    pub last_write_error: Option<String>,
     /// Latest monotonic line sequence present in the active buffer (`0` when empty).
     pub latest_seq: u64,
     /// Appended diagnostic lines since `from_seq`, or the complete buffer when `reset` is true.
@@ -281,6 +285,10 @@ pub struct LogMetadata {
     pub minimum_level: LogLevel,
     /// Target operating system slug (`linux`, `windows`, `android`).
     pub platform: String,
+    /// Active core runtime mode (`local_vault`, ...).
+    pub runtime_mode: String,
+    /// Short unique session identifier distinguishing restarts within one daily log file.
+    pub session_id: String,
     /// UTC ISO-8601 session start timestamp.
     pub session_start_utc: String,
     /// Sanitized active vault identifier slug.
@@ -298,6 +306,8 @@ pub struct LogSnapshot {
     pub buffer_bytes: usize,
     /// Total `[CRASH]` entries across all buffered lines.
     pub crash_count: usize,
+    /// Total failed local log file write, flush, or directory operations in the active stream.
+    pub disk_write_errors: u64,
     /// Total plugin log events dropped by per-plugin rate limits in the current stream.
     pub dropped_rate_limited_count: u64,
     /// True when diagnostic logging is currently enabled in `config.nom`.
@@ -308,6 +318,8 @@ pub struct LogSnapshot {
     pub header_summary: String,
     /// True when plugin log messages are currently accepted.
     pub include_plugins: bool,
+    /// Sanitized diagnostic detail for the most recent local log disk write failure, when present.
+    pub last_write_error: Option<String>,
     /// Latest monotonic line sequence present in the active buffer (`0` when empty).
     pub latest_seq: u64,
     /// Ordered buffered diagnostic lines including `@meta` headers.
@@ -457,6 +469,8 @@ pub struct PluginLogBatchEntry {
 /// Compact zero-allocation counters describing the active [`super::LogStore`] buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LogSummaryCounts {
+    /// Count of `[CRASH]` entries.
+    pub crash_count: usize,
     /// Count of `[ERROR]` and `[CRASH]` entries.
     pub error_count: usize,
     /// Monotonic log revision counter.
@@ -465,6 +479,19 @@ pub(crate) struct LogSummaryCounts {
     pub total_entries: usize,
     /// Count of `[WARN]` entries.
     pub warning_count: usize,
+}
+
+/// Optional core runtime context attached to `session.start` entries when logging activates.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SessionStartContext {
+    /// Number of currently active loaded plugins.
+    pub active_plugins: usize,
+    /// Active vault index health status when a vault is open.
+    pub index_status: Option<&'static str>,
+    /// Current monotonic vault lifecycle epoch.
+    pub vault_epoch: u64,
+    /// True when a vault is currently open.
+    pub vault_open: bool,
 }
 
 /// Zero-allocation counter contribution computed for one buffered diagnostic log line.

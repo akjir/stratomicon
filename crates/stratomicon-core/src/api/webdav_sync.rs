@@ -9,7 +9,7 @@
 //! webdav_remote}` modules (never `sync::engine`, `sync::orchestrator`, or `sync::mod`) to keep
 //! `stratomicon-core`'s internal module DAG strictly acyclic.
 
-use std::collections::BTreeMap;
+use std::time::Instant;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
@@ -25,7 +25,7 @@ use crate::sync::webdav_config::{
     ConfigureWebDavSyncRequest, TestWebDavConnectionRequest, WebDavConfig,
     WebDavConnectionTestResult, WebDavSyncConfigSnapshot,
 };
-use crate::sync::webdav_remote::WebDavRemote;
+use crate::sync::webdav_remote::{WebDavRemote, WebDavRetryDiagnostic};
 
 /// Summary metrics forwarded from `sync::orchestrator` to emit [`CoreEvent::SyncCompleted`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,22 +148,22 @@ impl CoreApi {
         }
 
         let snapshot = self.get_webdav_sync_config()?;
-        let mut fields = BTreeMap::new();
-        fields.insert("configured".to_owned(), snapshot.configured.to_string());
-        fields.insert("enabled".to_owned(), snapshot.enabled.to_string());
-        fields.insert(
-            "has_credentials".to_owned(),
-            snapshot.has_credentials.to_string(),
-        );
-        fields.insert(
-            "sync_mode".to_owned(),
-            snapshot.sync_mode.as_str().to_owned(),
-        );
-        fields.insert(
-            "sync_interval_seconds".to_owned(),
-            snapshot.sync_interval_seconds.to_string(),
-        );
-        self.record_sync_log(LogLevel::Info, "sync.webdav.configured", None, &fields);
+        self.record_sync_log_lazy(LogLevel::Info, "sync.webdav.configured", None, |fields| {
+            fields.insert("configured".to_owned(), snapshot.configured.to_string());
+            fields.insert("enabled".to_owned(), snapshot.enabled.to_string());
+            fields.insert(
+                "has_credentials".to_owned(),
+                snapshot.has_credentials.to_string(),
+            );
+            fields.insert(
+                "sync_mode".to_owned(),
+                snapshot.sync_mode.as_str().to_owned(),
+            );
+            fields.insert(
+                "sync_interval_seconds".to_owned(),
+                snapshot.sync_interval_seconds.to_string(),
+            );
+        });
         Ok(snapshot)
     }
 
@@ -284,7 +284,30 @@ impl CoreApi {
         request: &TestWebDavConnectionRequest,
     ) -> Result<WebDavConnectionTestResult, CoreError> {
         let remote = self.prepare_webdav_connection_test(request)?;
-        Ok(remote.test_connection())
+        let result = remote.test_connection();
+        let retries = remote.take_retry_diagnostics();
+        self.record_webdav_retry_diagnostics(&retries);
+        let level = if result.ok {
+            LogLevel::Info
+        } else {
+            LogLevel::Warn
+        };
+        let detail = (!result.ok).then_some(result.message.as_str());
+        self.record_sync_log_lazy(level, "sync.webdav.connection_test", detail, |fields| {
+            fields.insert("ok".to_owned(), result.ok.to_string());
+            fields.insert("duration_ms".to_owned(), result.latency_ms.to_string());
+            fields.insert(
+                "base_collection_exists".to_owned(),
+                result.base_collection_exists.to_string(),
+            );
+            if let Some(status) = result.http_status {
+                fields.insert("status".to_owned(), status.to_string());
+            }
+            if let Some(ref error_code) = result.error_code {
+                fields.insert("error_code".to_owned(), error_code.clone());
+            }
+        });
+        Ok(result)
     }
 
     /// Returns a stable vault credential lookup key (`vault_id` when registered, else normalized vault path).
@@ -309,16 +332,19 @@ impl CoreApi {
         }
         self.sync_run_seq = self.sync_run_seq.wrapping_add(1);
         let run_id = self.sync_run_seq;
-        self.active_sync_run_id = Some(run_id);
-        self.sync_in_progress = true;
         let normalized_trigger = if trigger.trim().is_empty() {
             "manual".to_owned()
         } else {
             trigger.trim().to_owned()
         };
-        let mut fields = BTreeMap::new();
-        fields.insert("trigger".to_owned(), normalized_trigger.clone());
-        self.record_sync_log(LogLevel::Info, "sync.cycle.started", None, &fields);
+        self.active_sync_run_id = Some(run_id);
+        self.active_sync_started_at = Some(Instant::now());
+        self.active_sync_trigger = Some(normalized_trigger.clone());
+        self.sync_in_progress = true;
+        self.record_sync_log_lazy(LogLevel::Info, "sync.cycle.started", None, |fields| {
+            fields.insert("run_id".to_owned(), run_id.to_string());
+            fields.insert("trigger".to_owned(), normalized_trigger.clone());
+        });
         let vault_epoch = self.vault_session.vault_epoch();
         self.events.emit_and_notify(
             vault_epoch,
@@ -358,7 +384,7 @@ impl CoreApi {
     /// Clears stored `WebDAV` credentials for the active vault whenever a configuration mutation
     /// or vault-local detachment removes or changes the effective `WebDAV` endpoint origin.
     pub(crate) fn clear_webdav_credentials_if_origin_changed(
-        &self,
+        &mut self,
         previous: Option<(String, WebDavConfig)>,
     ) {
         let Some((previous_key, previous_config)) = previous else {
@@ -378,11 +404,57 @@ impl CoreApi {
                 next_config.allow_insecure_local_http,
             );
         if origin_changed {
-            let _ = self.sync_credentials.clear(&previous_key);
+            let mut purged_any = false;
+            match self.sync_credentials.clear(&previous_key) {
+                Ok(cleared) => {
+                    purged_any |= cleared;
+                }
+                Err(sync_error) => {
+                    let core_error = sync_error.into_core_error();
+                    self.record_sync_log_lazy(
+                        LogLevel::Warn,
+                        "sync.credentials.cleanup_failed",
+                        Some(core_error.public_message()),
+                        |fields| {
+                            fields.insert("error_code".to_owned(), core_error.code().to_owned());
+                            fields.insert("reason".to_owned(), "origin_changed".to_owned());
+                        },
+                    );
+                }
+            }
             if let Ok(next_key) = self.active_vault_credential_key() {
                 if next_key != previous_key {
-                    let _ = self.sync_credentials.clear(&next_key);
+                    match self.sync_credentials.clear(&next_key) {
+                        Ok(cleared) => {
+                            purged_any |= cleared;
+                        }
+                        Err(sync_error) => {
+                            let core_error = sync_error.into_core_error();
+                            self.record_sync_log_lazy(
+                                LogLevel::Warn,
+                                "sync.credentials.cleanup_failed",
+                                Some(core_error.public_message()),
+                                |fields| {
+                                    fields.insert(
+                                        "error_code".to_owned(),
+                                        core_error.code().to_owned(),
+                                    );
+                                    fields.insert("reason".to_owned(), "origin_changed".to_owned());
+                                },
+                            );
+                        }
+                    }
                 }
+            }
+            if purged_any {
+                self.record_sync_log_lazy(
+                    LogLevel::Info,
+                    "sync.credentials.purged",
+                    None,
+                    |fields| {
+                        fields.insert("reason".to_owned(), "origin_changed".to_owned());
+                    },
+                );
             }
         }
     }
@@ -412,18 +484,32 @@ impl CoreApi {
     /// Finalizes a failed sync run, persists the sanitized last error, logs it, and emits
     /// [`CoreEvent::SyncFailed`].
     pub(crate) fn finish_sync_run_failure(&mut self, error: &CoreError, extra_secrets: &[String]) {
-        self.active_sync_run_id = None;
+        let run_id = self.active_sync_run_id.take();
+        let duration_ms = self
+            .active_sync_started_at
+            .take()
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let trigger = self.active_sync_trigger.take();
         self.sync_in_progress = false;
         let sanitized_message = sanitize_webdav_error_text(&error.to_string(), extra_secrets);
         self.sync_last_error = Some(sanitized_message.clone());
 
-        let mut fields = BTreeMap::new();
-        fields.insert("error_code".to_owned(), error.code().to_owned());
-        self.record_sync_log(
+        self.record_sync_log_lazy(
             LogLevel::Error,
             "sync.cycle.failed",
             Some(&sanitized_message),
-            &fields,
+            |fields| {
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+                if let Some(id) = run_id {
+                    fields.insert("run_id".to_owned(), id.to_string());
+                }
+                if let Some(ref trigger_label) = trigger {
+                    fields.insert("trigger".to_owned(), trigger_label.clone());
+                }
+                if let Some(elapsed) = duration_ms {
+                    fields.insert("duration_ms".to_owned(), elapsed.to_string());
+                }
+            },
         );
         let vault_epoch = self.vault_session.vault_epoch();
         self.events.emit_and_notify(
@@ -439,7 +525,12 @@ impl CoreApi {
     /// Finalizes a completed sync run, clears `sync_last_error`, emits [`CoreEvent::SyncConflictsDetected`]
     /// when conflicts exist, and emits [`CoreEvent::SyncCompleted`].
     pub(crate) fn finish_sync_run_success(&mut self, mut notice: SyncCompletedNotice) {
-        self.active_sync_run_id = None;
+        let run_id = self.active_sync_run_id.take();
+        let duration_ms = self
+            .active_sync_started_at
+            .take()
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let trigger = self.active_sync_trigger.take();
         self.sync_in_progress = false;
         self.sync_last_error = None;
         notice.conflict_ids.sort_unstable();
@@ -458,12 +549,46 @@ impl CoreApi {
             );
         }
 
-        let mut fields = BTreeMap::new();
-        fields.insert("conflict_count".to_owned(), conflict_count.to_string());
-        fields.insert("merged_count".to_owned(), notice.merged_count.to_string());
-        fields.insert("pulled_count".to_owned(), notice.pulled_count.to_string());
-        fields.insert("pushed_count".to_owned(), notice.pushed_count.to_string());
-        self.record_sync_log(LogLevel::Info, "sync.cycle.completed", None, &fields);
+        let level = if conflict_count > 0 {
+            LogLevel::Warn
+        } else {
+            LogLevel::Info
+        };
+        self.record_sync_log_lazy(level, "sync.cycle.completed", None, |fields| {
+            if let Some(id) = run_id {
+                fields.insert("run_id".to_owned(), id.to_string());
+            }
+            if let Some(ref trigger_label) = trigger {
+                fields.insert("trigger".to_owned(), trigger_label.clone());
+            }
+            if let Some(elapsed) = duration_ms {
+                fields.insert("duration_ms".to_owned(), elapsed.to_string());
+            }
+            fields.insert("conflict_count".to_owned(), conflict_count.to_string());
+            fields.insert(
+                "deferred_local_occ_count".to_owned(),
+                notice.deferred_local_occ_count.to_string(),
+            );
+            fields.insert(
+                "deleted_local_count".to_owned(),
+                notice.deleted_local_count.to_string(),
+            );
+            fields.insert(
+                "deleted_remote_count".to_owned(),
+                notice.deleted_remote_count.to_string(),
+            );
+            fields.insert("merged_count".to_owned(), notice.merged_count.to_string());
+            fields.insert(
+                "moved_local_count".to_owned(),
+                notice.moved_local_count.to_string(),
+            );
+            fields.insert(
+                "moved_remote_count".to_owned(),
+                notice.moved_remote_count.to_string(),
+            );
+            fields.insert("pulled_count".to_owned(), notice.pulled_count.to_string());
+            fields.insert("pushed_count".to_owned(), notice.pushed_count.to_string());
+        });
 
         self.events.emit_and_notify(
             vault_epoch,
@@ -481,6 +606,24 @@ impl CoreApi {
                 pushed_count: notice.pushed_count,
             },
         );
+    }
+
+    /// Records drained transient `WebDAV` retry warnings under [`crate::logging::LogSubsystem::Sync`].
+    pub(crate) fn record_webdav_retry_diagnostics(
+        &mut self,
+        diagnostics: &[WebDavRetryDiagnostic],
+    ) {
+        for retry in diagnostics {
+            self.record_sync_log_lazy(LogLevel::Warn, "sync.webdav.retry", None, |fields| {
+                fields.insert("method".to_owned(), retry.method.clone());
+                fields.insert("attempt".to_owned(), retry.attempt.to_string());
+                fields.insert("delay_ms".to_owned(), retry.delay_ms.to_string());
+                fields.insert("reason".to_owned(), retry.reason.clone());
+                if let Some(status) = retry.status {
+                    fields.insert("status".to_owned(), status.to_string());
+                }
+            });
+        }
     }
 
     /// Returns `true` when `run_id` identifies the currently active synchronization run.

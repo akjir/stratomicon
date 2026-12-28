@@ -4,11 +4,12 @@
 //! Plugin loading, trust policy, asset reading, and WASM execution on [`CoreBridge`].
 
 use std::path::Path;
+use std::time::Instant;
 
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
-    ConditionalPluginAssetRead, CoreError, CorePluginLoadReport, CorePluginWhitelist, PluginError,
-    PluginPermission, ResolvedPluginAsset, MAX_PLUGIN_ASSET_BYTES,
+    ConditionalPluginAssetRead, CoreError, CorePluginLoadReport, CorePluginWhitelist, LogLevel,
+    LogSubsystem, PluginError, PluginPermission, ResolvedPluginAsset, MAX_PLUGIN_ASSET_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -126,14 +127,48 @@ impl CoreBridge {
         command: &str,
         payload: &JsonValue,
     ) -> Result<JsonValue, CoreBridgeError> {
-        let prepared = self.read_core("prepare_plugin_command", |core| {
-            core.prepare_plugin_command(plugin_id, command, payload)
-        })?;
-        let response = prepared.execute()?;
-        self.mutate_core("commit_plugin_command", |api| {
-            api.commit_plugin_command(&prepared, &response)
-        })?;
-        Ok(response)
+        let started = Instant::now();
+        let outcome = (|| -> Result<JsonValue, CoreBridgeError> {
+            let prepared = self.read_core("prepare_plugin_command", |core| {
+                core.prepare_plugin_command(plugin_id, command, payload)
+            })?;
+            let response = prepared.execute()?;
+            self.mutate_core("commit_plugin_command", |api| {
+                api.commit_plugin_command(&prepared, &response)
+            })?;
+            Ok(response)
+        })();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &outcome {
+            Ok(_) => {
+                let _ = self.log_event_lazy(
+                    LogLevel::Debug,
+                    LogSubsystem::Plugin,
+                    "plugin.command.completed",
+                    None,
+                    |fields| {
+                        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                        fields.insert("command".to_owned(), command.to_owned());
+                        fields.insert("duration_ms".to_owned(), duration_ms.to_string());
+                    },
+                );
+            }
+            Err(error) => {
+                let _ = self.log_event_lazy(
+                    LogLevel::Warn,
+                    LogSubsystem::Plugin,
+                    "plugin.command.failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                        fields.insert("command".to_owned(), command.to_owned());
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                        fields.insert("duration_ms".to_owned(), duration_ms.to_string());
+                    },
+                );
+            }
+        }
+        outcome
     }
 
     /// Lists all loaded plugins with origin, risk classification, and approval status.

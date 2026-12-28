@@ -12,6 +12,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use crate::api::webdav_sync::SyncCompletedNotice;
 use crate::api::CoreApi;
 use crate::error::CoreError;
+use crate::logging::LogLevel;
 use crate::sync::engine::{SyncCycleSummary, SyncEngine};
 use crate::sync::error::SyncError;
 use crate::sync::remote::SyncRemote;
@@ -83,9 +84,26 @@ impl CoreApi {
         prepared: &PreparedSyncRun,
         summary: &SyncCycleSummary,
     ) -> Result<(), CoreError> {
-        if self.vault_epoch() != prepared.vault_epoch || !self.is_active_sync_run(prepared.run_id) {
+        let retries = prepared.remote.take_retry_diagnostics();
+        let current_epoch = self.vault_epoch();
+        if current_epoch != prepared.vault_epoch || !self.is_active_sync_run(prepared.run_id) {
+            self.record_sync_log_lazy(
+                LogLevel::Warn,
+                "sync.cycle.discarded_stale",
+                None,
+                |fields| {
+                    fields.insert("run_id".to_owned(), prepared.run_id.to_string());
+                    fields.insert(
+                        "prepared_epoch".to_owned(),
+                        prepared.vault_epoch.to_string(),
+                    );
+                    fields.insert("current_epoch".to_owned(), current_epoch.to_string());
+                    fields.insert("outcome".to_owned(), "success".to_owned());
+                },
+            );
             return Err(CoreError::StaleVaultEpoch);
         }
+        self.record_webdav_retry_diagnostics(&retries);
         let conflict_ids = self.persisted_or_summary_conflict_ids(summary);
         let notice = build_sync_completed_notice(summary, conflict_ids, self.now_utc().to_string());
         self.finish_sync_run_success(notice);
@@ -96,8 +114,26 @@ impl CoreApi {
     /// clearing `sync_in_progress` and emitting sanitized `SyncFailed` when `vault_epoch` and active
     /// `run_id` still match.
     pub fn commit_sync_run_failure(&mut self, prepared: &PreparedSyncRun, error: &CoreError) {
-        if self.vault_epoch() == prepared.vault_epoch && self.is_active_sync_run(prepared.run_id) {
+        let retries = prepared.remote.take_retry_diagnostics();
+        let current_epoch = self.vault_epoch();
+        if current_epoch == prepared.vault_epoch && self.is_active_sync_run(prepared.run_id) {
+            self.record_webdav_retry_diagnostics(&retries);
             self.finish_sync_run_failure(error, prepared.remote.redaction_tokens());
+        } else {
+            self.record_sync_log_lazy(
+                LogLevel::Warn,
+                "sync.cycle.discarded_stale",
+                None,
+                |fields| {
+                    fields.insert("run_id".to_owned(), prepared.run_id.to_string());
+                    fields.insert(
+                        "prepared_epoch".to_owned(),
+                        prepared.vault_epoch.to_string(),
+                    );
+                    fields.insert("current_epoch".to_owned(), current_epoch.to_string());
+                    fields.insert("outcome".to_owned(), "failure".to_owned());
+                },
+            );
         }
     }
 
@@ -119,6 +155,7 @@ impl CoreApi {
             &remote,
             "manual",
             remote.redaction_tokens(),
+            Some(&remote),
         )
     }
 
@@ -133,7 +170,7 @@ impl CoreApi {
         remote: &dyn SyncRemote,
         trigger: &str,
     ) -> Result<SyncCycleSummary, CoreError> {
-        self.execute_sync_with_secrets(&SyncEngine::new(), remote, trigger, &[])
+        self.execute_sync_with_secrets(&SyncEngine::new(), remote, trigger, &[], None)
     }
 
     /// Runs one full synchronization cycle using an explicit [`SyncEngine`] (for example with
@@ -148,7 +185,7 @@ impl CoreApi {
         remote: &dyn SyncRemote,
         trigger: &str,
     ) -> Result<SyncCycleSummary, CoreError> {
-        self.execute_sync_with_secrets(engine, remote, trigger, &[])
+        self.execute_sync_with_secrets(engine, remote, trigger, &[], None)
     }
 
     /// Executes one guarded sync cycle and emits terminal success or sanitized failure events.
@@ -158,9 +195,15 @@ impl CoreApi {
         remote: &dyn SyncRemote,
         trigger: &str,
         extra_secrets: &[String],
+        webdav_remote: Option<&WebDavRemote>,
     ) -> Result<SyncCycleSummary, CoreError> {
         let _ = self.begin_sync_run(trigger)?;
-        match engine.sync_once(self, remote) {
+        let outcome = engine.sync_once(self, remote);
+        if let Some(dav_remote) = webdav_remote {
+            let retries = dav_remote.take_retry_diagnostics();
+            self.record_webdav_retry_diagnostics(&retries);
+        }
+        match outcome {
             Ok(summary) => {
                 let conflict_ids = self.persisted_or_summary_conflict_ids(&summary);
                 let notice =

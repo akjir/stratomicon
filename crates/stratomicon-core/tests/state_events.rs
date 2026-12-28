@@ -579,34 +579,53 @@ fn logs_updated_event_reports_accurate_warning_and_error_counts() {
         &empty_fields,
         Some("Sample error"),
     ));
+    assert!(core.log_event(
+        LogLevel::Crash,
+        LogSubsystem::Core,
+        "test.crash",
+        &empty_fields,
+        Some("Sample crash"),
+    ));
 
     let events = observed.lock().expect("lock observed").clone();
     let log_events: Vec<_> = events
         .iter()
         .filter_map(|envelope| match envelope.event {
             CoreEvent::LogsUpdated {
+                crash_count,
                 error_count,
                 revision,
                 total_entries,
                 warning_count,
-            } => Some((error_count, revision, total_entries, warning_count)),
+            } => Some((
+                crash_count,
+                error_count,
+                revision,
+                total_entries,
+                warning_count,
+            )),
             _ => None,
         })
         .collect();
     assert_eq!(
         log_events.len(),
-        2,
+        3,
         "must emit one LogsUpdated per log entry"
     );
     assert!(
-        log_events[0].3 >= 1,
-        "LogsUpdated after LogLevel::Warn must report warning_count >= 1, got {:?}",
+        log_events[0].4 >= 1 && log_events[0].0 == 0,
+        "LogsUpdated after LogLevel::Warn must report warning_count >= 1 and crash_count == 0, got {:?}",
         log_events[0]
     );
     assert!(
-        log_events[1].0 >= 1 && log_events[1].3 >= 1,
-        "LogsUpdated after LogLevel::Error must report error_count >= 1 and warning_count >= 1, got {:?}",
+        log_events[1].1 >= 1 && log_events[1].4 >= 1 && log_events[1].0 == 0,
+        "LogsUpdated after LogLevel::Error must report error_count >= 1, warning_count >= 1, crash_count == 0, got {:?}",
         log_events[1]
+    );
+    assert!(
+        log_events[2].0 >= 1 && log_events[2].1 >= 2,
+        "LogsUpdated after LogLevel::Crash must report crash_count >= 1 and error_count >= 2, got {:?}",
+        log_events[2]
     );
 }
 

@@ -13,12 +13,14 @@ import {
 } from "./log_diagnostics_drawer.js";
 import {
     CORE_SUBSYSTEMS,
+    buildDiagnosticReport,
     buildFilterPillsSignature,
     captureLogFilterState,
     collectFilteredLines,
     createInitialFilterState,
     findErrorIndices,
     formatByteSize,
+    formatDiagnosticReportMarkdown,
     formatLogError,
     formatLogLinesAsJson,
     formatLogLinesForExport,
@@ -79,6 +81,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   selectedPlugins: Set<string>,
  *   selectedSubsystems: Set<string>,
  *   surfaceElements: LogSurfaceElements | null,
+ *   timeWindow: "15m" | "1m" | "5m" | "all" | "since_marker",
  *   timestampMode: "local" | "relative" | "utc",
  *   unseenWhilePausedCount: number,
  *   viewportMounted: boolean,
@@ -93,7 +96,9 @@ const SEARCH_DEBOUNCE_MS = 100;
  * @param {{
  *   documentObject: Document,
  *   getIndexHealth?: () => IndexHealthSnapshot | null,
+ *   getKnownPlugins?: () => ReadonlyArray<PluginDescriptor>,
  *   getLockTelemetry?: () => LockTelemetrySnapshot | null,
+ *   getLoggingConfiguration?: () => { enabled: boolean, includePlugins: boolean, level: string },
  *   getRetainedFiles?: () => ReadonlyArray<LogFileSummary>,
  *   getSelectedFileName?: () => string | null,
  *   getSnapshot: () => LogSnapshot | null,
@@ -101,6 +106,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   globalObject: StratomiconGlobalObject,
  *   isRevealSupported?: () => boolean,
  *   onClearLogs: () => Promise<void> | void,
+ *   onInsertMarker?: (label?: string | null) => Promise<boolean> | void,
  *   onMounted: () => void,
  *   onRebuildIndex?: () => Promise<void> | void,
  *   onRefresh: () => void,
@@ -110,6 +116,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   onSelectFile?: (fileName: string | null) => Promise<void> | void,
  *   onStateChanged?: () => void,
  *   onUnmounted: () => void,
+ *   onUpdateCaptureLevel?: (level: string) => Promise<void> | void,
  *   shell: Readonly<ShellPluginApi>,
  * }} options Controller dependencies.
  */
@@ -210,15 +217,23 @@ export function createLogViewerController(options) {
         detail.filterEventButton.disabled = !parsed.event;
 
         renderDetailChips(options.documentObject, detail.chipsRow, parsed);
-        renderDetailFields(options.documentObject, detail, parsed, (fieldValue) => {
-            void copyTextToClipboard(
-                options.globalObject,
-                options.shell,
-                viewerState,
-                fieldValue,
-                "Copied field value to clipboard."
-            );
-        });
+        renderDetailFields(
+            options.documentObject,
+            detail,
+            parsed,
+            (fieldValue) => {
+                void copyTextToClipboard(
+                    options.globalObject,
+                    options.shell,
+                    viewerState,
+                    fieldValue,
+                    "Copied field value to clipboard."
+                );
+            },
+            (fieldKey, fieldValue) => {
+                applyFilterByField(fieldKey, fieldValue);
+            }
+        );
     };
 
     const clearSelection = () => {
@@ -345,6 +360,8 @@ export function createLogViewerController(options) {
         renderLogDiagnosticsDrawer(options.documentObject, diag, {
             indexHealth: options.getIndexHealth?.() ?? null,
             lockTelemetry: options.getLockTelemetry?.() ?? null,
+            onFilterEvent: (eventName) => applyFilterByEvent(eventName),
+            onFilterSource: (sourceLabel) => applyFilterBySource(sourceLabel, false),
             retainedFileCount: (options.getRetainedFiles?.() ?? []).length,
             revealSupported: Boolean(options.isRevealSupported?.()),
             snapshot: options.getSnapshot(),
@@ -357,6 +374,7 @@ export function createLogViewerController(options) {
             return;
         }
         filters.levelSelect.value = viewerState.minimumLevel;
+        filters.timeWindowSelect.value = viewerState.timeWindow;
         if (filters.searchInput.value !== viewerState.searchText) {
             filters.searchInput.value = viewerState.searchText;
         }
@@ -451,6 +469,38 @@ export function createLogViewerController(options) {
         notifyStateChanged();
     };
 
+    const applyFilterByField = (fieldKey, fieldValue) => {
+        if (!fieldKey || !fieldValue) {
+            return;
+        }
+        const escapedValue = /\s/.test(fieldValue)
+            ? `"${fieldValue.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+            : fieldValue;
+        viewerState.searchText = `${fieldKey}=${escapedValue}`;
+        render();
+        notifyStateChanged();
+    };
+
+    const copyDiagnosticReport = async () => {
+        flushSearchDebounce();
+        const snapshot = options.getSnapshot();
+        const reportMarkdown = formatDiagnosticReportMarkdown({
+            filteredLines: viewerState.viewportMounted ? viewerState.filteredLines : snapshot?.lines ?? [],
+            indexHealth: options.getIndexHealth?.() ?? null,
+            lockTelemetry: options.getLockTelemetry?.() ?? null,
+            platformCapabilities: options.shell.getPlatformCapabilities?.() ?? null,
+            plugins: options.getKnownPlugins?.() ?? [],
+            retainedFileCount: (options.getRetainedFiles?.() ?? []).length,
+            snapshot,
+        });
+        await copyTextToClipboardUnmountedSafe(
+            options.globalObject,
+            options.shell,
+            reportMarkdown,
+            "Copied sanitized diagnostic report summary to clipboard."
+        );
+    };
+
     const render = () => {
         const surface = viewerState.surfaceElements;
         if (!surface) {
@@ -459,6 +509,7 @@ export function createLogViewerController(options) {
         syncPreferencesFromRuntime();
         const snapshot = options.getSnapshot();
         const selectedFileName = options.getSelectedFileName?.() ?? null;
+        const loggingConfig = options.getLoggingConfiguration?.();
 
         if (!selectedFileName) {
             const totalEntries = snapshot?.totalEntries ?? 0;
@@ -474,11 +525,21 @@ export function createLogViewerController(options) {
         const filteredLines = collectFilteredLines(viewerState, snapshot);
         const errorIndices = findErrorIndices(filteredLines);
 
-        surface.metadataSummary.textContent =
-            snapshot?.headerSummary ?? "Diagnostic logging is initializing.";
+        const baseSummary = snapshot?.headerSummary ?? "Diagnostic logging is initializing.";
+        const isTruncatedArchive = Boolean(snapshot?.truncated);
+        surface.metadataSummary.textContent = isTruncatedArchive
+            ? `${baseSummary} · [Truncated: showing newest window]`
+            : baseSummary;
+        surface.metadataSummary.className = isTruncatedArchive
+            ? "log-metadata-summary log-metadata-truncated"
+            : "log-metadata-summary";
         surface.metadataSummary.title = snapshot?.activeFilePath ?? snapshot?.activeFileName ?? "";
         surface.statsCounter.textContent = formatLogStatsCounter(snapshot, filteredLines.length);
         surface.revealFolderButton.hidden = !options.isRevealSupported?.();
+        surface.captureLevelSelect.value =
+            loggingConfig?.level ?? snapshot?.minimumLevel ?? "info";
+        surface.captureLevelSelect.disabled = selectedFileName !== null;
+        surface.markerButton.disabled = selectedFileName !== null;
         surface.prevErrorButton.disabled = errorIndices.length === 0;
         surface.nextErrorButton.disabled = errorIndices.length === 0;
         syncFollowPill(selectedFileName);
@@ -508,6 +569,7 @@ export function createLogViewerController(options) {
         viewerState.selectedLineKey = null;
         viewerState.selectedSubsystems = new Set(CORE_SUBSYSTEMS);
         viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
+        viewerState.timeWindow = "all";
         viewerState.lastPillsSignature = "";
         viewerState.unseenWhilePausedCount = 0;
         if (viewerState.viewportMounted) {
@@ -526,6 +588,7 @@ export function createLogViewerController(options) {
         viewerState.minimumLevel = parsed.minimumLevel;
         viewerState.searchText = parsed.searchText;
         viewerState.selectedSubsystems = new Set(parsed.selectedSubsystems);
+        viewerState.timeWindow = parsed.timeWindow;
         if (parsed.selectedPlugins === null) {
             viewerState.hasCustomPluginSelection = false;
             viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
@@ -893,6 +956,7 @@ export function createLogViewerController(options) {
     return {
         applyFilterState,
         clearSelection,
+        copyDiagnosticReport,
         getFilterState: () => captureLogFilterState(viewerState),
         isMounted: () => viewerState.viewportMounted,
         mount,
@@ -919,6 +983,14 @@ function bindViewerFilterListeners(params) {
 
     registerDomListener(disposers, elements.levelSelect, "change", () => {
         viewerState.minimumLevel = elements.levelSelect.value || "debug";
+        render();
+        notifyStateChanged();
+    });
+    registerDomListener(disposers, elements.timeWindowSelect, "change", () => {
+        viewerState.timeWindow =
+            /** @type {"15m" | "1m" | "5m" | "all" | "since_marker"} */ (
+                elements.timeWindowSelect.value || "all"
+            );
         render();
         notifyStateChanged();
     });
@@ -1013,9 +1085,16 @@ function bindViewerToolbarListeners(params) {
         );
         syncFollowPill(null);
     });
+    registerDomListener(disposers, elements.captureLevelSelect, "change", () => {
+        const nextLevel = elements.captureLevelSelect.value || "info";
+        void options.onUpdateCaptureLevel?.(nextLevel);
+    });
     registerDomListener(disposers, elements.fileSelect, "change", () => {
         const selectedValue = elements.fileSelect.value || null;
         void options.onSelectFile?.(selectedValue);
+    });
+    registerDomListener(disposers, elements.markerButton, "click", () => {
+        void options.onInsertMarker?.();
     });
     registerDomListener(disposers, elements.prevErrorButton, "click", () => {
         jumpToError(-1);
@@ -1091,6 +1170,10 @@ async function copyTextToClipboard(globalObject, shell, viewerState, text, succe
     if (!viewerState.viewportMounted) {
         return;
     }
+    await copyTextToClipboardUnmountedSafe(globalObject, shell, text, successMessage);
+}
+
+async function copyTextToClipboardUnmountedSafe(globalObject, shell, text, successMessage) {
     if (typeof text !== "string" || text.length === 0) {
         shell.notify("No diagnostic log entries to copy.", "info");
         return;
@@ -1101,9 +1184,6 @@ async function copyTextToClipboard(globalObject, shell, viewerState, text, succe
             copied = Boolean(await shell.copyText(text));
         } catch {
             copied = false;
-        }
-        if (!viewerState.viewportMounted) {
-            return;
         }
         shell.notify(
             copied ? successMessage : "Could not copy diagnostic logs to clipboard.",
@@ -1118,13 +1198,9 @@ async function copyTextToClipboard(globalObject, shell, viewerState, text, succe
     }
     try {
         await clipboard.writeText(text);
-        if (viewerState.viewportMounted) {
-            shell.notify(successMessage, "success");
-        }
+        shell.notify(successMessage, "success");
     } catch (error) {
-        if (viewerState.viewportMounted) {
-            shell.notify(formatLogError(error), "error");
-        }
+        shell.notify(formatLogError(error), "error");
     }
 }
 
@@ -1207,6 +1283,13 @@ function handleViewerKeydown(params) {
             options.globalObject
         );
         syncFollowPill(options.getSelectedFileName?.() ?? null);
+        return;
+    }
+    if (key.toLowerCase() === "m" && !isMod && !event.altKey) {
+        if (!options.getSelectedFileName?.()) {
+            event.preventDefault?.();
+            void options.onInsertMarker?.();
+        }
         return;
     }
     if (key.toLowerCase() === "f" && !isMod && !event.altKey) {
@@ -1298,7 +1381,7 @@ function renderDetailChips(documentObject, container, parsed) {
     container.hidden = chips.length === 0;
 }
 
-function renderDetailFields(documentObject, detail, parsed, onCopyFieldValue) {
+function renderDetailFields(documentObject, detail, parsed, onCopyFieldValue, onFilterField) {
     const entries = Object.entries(parsed.fields ?? {});
     if (entries.length === 0) {
         detail.fieldsSection.hidden = true;
@@ -1321,7 +1404,14 @@ function renderDetailFields(documentObject, detail, parsed, onCopyFieldValue) {
         valueButton.textContent = value;
         valueButton.addEventListener("click", () => onCopyFieldValue(value));
 
-        row.append(keySpan, valueButton);
+        const filterButton = documentObject.createElement("button");
+        filterButton.type = "button";
+        filterButton.className = "btn btn-subtle btn-xs log-detail-field-filter";
+        filterButton.title = `Filter logs by ${key}=${value}`;
+        filterButton.textContent = "Filter";
+        filterButton.addEventListener("click", () => onFilterField(key, value));
+
+        row.append(keySpan, valueButton, filterButton);
         fragment.appendChild(row);
     }
     detail.fieldsList.replaceChildren(fragment);
@@ -1406,6 +1496,36 @@ function resolveRowEntryFromEvent(event, viewerState) {
 function triggerLogExportMenu(options, viewerState, anchorButton) {
     const snapshot = options.getSnapshot();
     const baseName = (snapshot?.activeFileName || "stratomicon.log").replace(/\.log$/i, "");
+    const buildReportInput = () => ({
+        filteredLines: viewerState.filteredLines,
+        indexHealth: options.getIndexHealth?.() ?? null,
+        lockTelemetry: options.getLockTelemetry?.() ?? null,
+        platformCapabilities: options.shell.getPlatformCapabilities?.() ?? null,
+        plugins: options.getKnownPlugins?.() ?? [],
+        retainedFileCount: (options.getRetainedFiles?.() ?? []).length,
+        snapshot,
+    });
+    const exportDiagnosticReportJson = () => {
+        const reportJson = JSON.stringify(buildDiagnosticReport(buildReportInput()), null, 2);
+        downloadOrCopyExport(
+            options,
+            viewerState,
+            reportJson,
+            `${baseName}-diagnostic-report.json`,
+            "application/json",
+            "Copied sanitized diagnostic report JSON to clipboard."
+        );
+    };
+    const copyDiagnosticSummaryMd = () => {
+        const markdown = formatDiagnosticReportMarkdown(buildReportInput());
+        void copyTextToClipboard(
+            options.globalObject,
+            options.shell,
+            viewerState,
+            markdown,
+            "Copied sanitized diagnostic report summary to clipboard."
+        );
+    };
     const exportFilteredJson = () => {
         downloadOrCopyExport(
             options,
@@ -1448,11 +1568,14 @@ function triggerLogExportMenu(options, viewerState, anchorButton) {
     };
 
     if (typeof options.shell.showContextMenu !== "function") {
-        exportFilteredJson();
+        exportDiagnosticReportJson();
         return;
     }
     const rect = anchorButton.getBoundingClientRect?.() ?? { bottom: 0, left: 0 };
     options.shell.showContextMenu(Number(rect.left) || 0, Number(rect.bottom) || 0, [
+        { label: "Export diagnostic report (.json)", onSelect: exportDiagnosticReportJson },
+        { label: "Copy diagnostic summary (.md)", onSelect: copyDiagnosticSummaryMd },
+        { type: "separator" },
         { label: "Export filtered (.log)", onSelect: exportFilteredPlain },
         { label: "Export filtered (.json)", onSelect: exportFilteredJson },
         { type: "separator" },

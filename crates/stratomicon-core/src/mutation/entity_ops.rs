@@ -483,6 +483,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     None,
                     |fields| {
                         fields.insert("id".to_owned(), entity_id_owned.clone());
+                        fields.insert("path".to_owned(), output.relative_path.clone());
                         fields.insert("entities".to_owned(), output.stats.entity_count.to_string());
                     },
                 );
@@ -711,6 +712,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     None,
                     |fields| {
                         fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                        fields.insert("path".to_owned(), detail.relative_path.clone());
                         fields.insert("source".to_owned(), source_label.to_owned());
                         fields.insert(
                             "blocks".to_owned(),
@@ -904,6 +906,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     None,
                     |fields| {
                         fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                        fields.insert("path".to_owned(), detail.relative_path.clone());
                         fields.insert("bytes".to_owned(), raw_len.to_string());
                     },
                 );
@@ -1525,17 +1528,19 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             },
             |sink, output| {
-                sink.record_log_lazy(
-                    LogLevel::Info,
-                    &LogSource::CoreSubsystem(LogSubsystem::Nom),
-                    "entity.move",
-                    None,
-                    |fields| {
-                        fields.insert("id".to_owned(), output.detail.file.entity.id.clone());
-                        fields.insert("path".to_owned(), output.detail.relative_path.clone());
-                    },
-                );
                 if output.old_relative_path != output.detail.relative_path {
+                    sink.record_log_lazy(
+                        LogLevel::Info,
+                        &LogSource::CoreSubsystem(LogSubsystem::Nom),
+                        "entity.move",
+                        None,
+                        |fields| {
+                            fields.insert("id".to_owned(), output.detail.file.entity.id.clone());
+                            fields.insert("old_path".to_owned(), output.old_relative_path.clone());
+                            fields
+                                .insert("new_path".to_owned(), output.detail.relative_path.clone());
+                        },
+                    );
                     sink.emit(CoreEvent::EntityMoved {
                         entity_id: output.detail.file.entity.id.clone(),
                         new_relative_path: output.detail.relative_path.clone(),

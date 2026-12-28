@@ -7,6 +7,21 @@
  * structured Event detail drawer).
  */
 
+const CAPTURE_LEVEL_OPTIONS = Object.freeze([
+    ["debug", "Capture: Debug"],
+    ["info", "Capture: Info"],
+    ["warn", "Capture: Warn"],
+    ["error", "Capture: Error"],
+]);
+
+const TIME_WINDOW_OPTIONS = Object.freeze([
+    ["all", "All time"],
+    ["1m", "Last 1 min"],
+    ["5m", "Last 5 min"],
+    ["15m", "Last 15 min"],
+    ["since_marker", "Since last marker"],
+]);
+
 const VIEWER_LEVEL_OPTIONS = Object.freeze([
     ["debug", "Debug"],
     ["info", "Info"],
@@ -17,6 +32,7 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
 
 /**
  * @typedef {{
+ *   captureLevelSelect: HTMLSelectElement,
  *   clearButton: HTMLButtonElement,
  *   consoleBody: HTMLDivElement,
  *   copyAllButton: HTMLButtonElement,
@@ -24,6 +40,7 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
  *   exportButton: HTMLButtonElement,
  *   fileSelect: HTMLSelectElement,
  *   followPillButton: HTMLButtonElement,
+ *   markerButton: HTMLButtonElement,
  *   metadataSummary: HTMLSpanElement,
  *   nextErrorButton: HTMLButtonElement,
  *   prevErrorButton: HTMLButtonElement,
@@ -48,6 +65,7 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
  *   subsystemPills: HTMLDivElement,
  *   subsystemsAllButton: HTMLButtonElement,
  *   subsystemsNoneButton: HTMLButtonElement,
+ *   timeWindowSelect: HTMLSelectElement,
  * }} LogFilterDrawerElements
  */
 
@@ -85,6 +103,7 @@ export function buildLogViewerSurfaceDom(documentObject, shell) {
     root.append(toolbarParts.toolbar, metadataParts.metadataStrip, consoleParts.consolePanel);
 
     return {
+        captureLevelSelect: toolbarParts.captureLevelSelect,
         clearButton: toolbarParts.clearButton,
         consoleBody: consoleParts.consoleBody,
         copyAllButton: toolbarParts.copyAllButton,
@@ -92,6 +111,7 @@ export function buildLogViewerSurfaceDom(documentObject, shell) {
         exportButton: toolbarParts.exportButton,
         fileSelect: toolbarParts.fileSelect,
         followPillButton: toolbarParts.followPillButton,
+        markerButton: toolbarParts.markerButton,
         metadataSummary: metadataParts.metadataSummary,
         nextErrorButton: toolbarParts.nextErrorButton,
         prevErrorButton: toolbarParts.prevErrorButton,
@@ -129,6 +149,22 @@ export function buildLogFilterDrawerDom(documentObject) {
         levelSelect.appendChild(option);
     }
 
+    const timeWindowLabel = documentObject.createElement("label");
+    timeWindowLabel.className = "log-filter-label";
+    timeWindowLabel.setAttribute("for", "log-viewer-time-window-select");
+    timeWindowLabel.textContent = "Time window";
+
+    const timeWindowSelect = documentObject.createElement("select");
+    timeWindowSelect.className = "select-input";
+    timeWindowSelect.id = "log-viewer-time-window-select";
+    timeWindowSelect.setAttribute("aria-label", "Time window");
+    for (const [value, text] of TIME_WINDOW_OPTIONS) {
+        const option = documentObject.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        timeWindowSelect.appendChild(option);
+    }
+
     const searchHeader = documentObject.createElement("div");
     searchHeader.className = "log-pill-header";
 
@@ -150,12 +186,13 @@ export function buildLogFilterDrawerDom(documentObject) {
     searchInput.className = "text-input";
     searchInput.id = "log-viewer-search-input";
     searchInput.type = "search";
-    searchInput.placeholder = "Filter event:, source:, level:, -exclude";
+    searchInput.placeholder = "Filter event:, source:, key=val, min_ms:200, -exclude";
     searchInput.setAttribute("aria-label", "Filter log text");
 
     const searchHint = documentObject.createElement("p");
     searchHint.className = "muted-note log-search-hint";
-    searchHint.textContent = "Supports event:<name>, source:<tag>, level:<lvl>, -exclude";
+    searchHint.textContent =
+        "Supports event:<name>, source:<tag>, level:<lvl>, key=val, min_ms:<N>, -exclude";
 
     const subsystemSection = buildPillFilterSection(documentObject, {
         allButtonId: "log-filter-subsystems-all",
@@ -182,6 +219,8 @@ export function buildLogFilterDrawerDom(documentObject) {
     root.append(
         levelLabel,
         levelSelect,
+        timeWindowLabel,
+        timeWindowSelect,
         searchHeader,
         searchInput,
         searchHint,
@@ -202,6 +241,7 @@ export function buildLogFilterDrawerDom(documentObject) {
         subsystemPills: subsystemSection.pillsContainer,
         subsystemsAllButton: subsystemSection.allButton,
         subsystemsNoneButton: subsystemSection.noneButton,
+        timeWindowSelect,
     };
 }
 
@@ -421,6 +461,18 @@ function buildLogViewerToolbar(documentObject, shell) {
     followPillButton.title = "Toggle live auto-follow (F)";
     followPillButton.textContent = "Live";
 
+    const captureLevelSelect = documentObject.createElement("select");
+    captureLevelSelect.className = "select-input log-capture-select";
+    captureLevelSelect.id = "log-viewer-capture-level-select";
+    captureLevelSelect.setAttribute("aria-label", "Capture log level");
+    captureLevelSelect.title = "Minimum severity captured into config.nom and daily log files";
+    for (const [value, text] of CAPTURE_LEVEL_OPTIONS) {
+        const option = documentObject.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        captureLevelSelect.appendChild(option);
+    }
+
     const fileSelect = documentObject.createElement("select");
     fileSelect.className = "select-input log-file-select";
     fileSelect.id = "log-viewer-file-select";
@@ -445,11 +497,23 @@ function buildLogViewerToolbar(documentObject, shell) {
         title: "Jump to next error or crash",
     });
 
-    streamGroup.append(followPillButton, fileSelect, prevErrorButton, nextErrorButton);
+    streamGroup.append(
+        followPillButton,
+        captureLevelSelect,
+        fileSelect,
+        prevErrorButton,
+        nextErrorButton
+    );
 
     const actions = documentObject.createElement("div");
     actions.className = "log-viewer-actions";
 
+    const markerButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        id: "log-viewer-marker-button",
+        label: "Marker",
+        title: "Insert a diagnostic marker into the live log stream (M)",
+    });
     const refreshButton = createToolbarButton(documentObject, shell, {
         className: "btn btn-subtle btn-xs",
         icon: "refresh",
@@ -471,7 +535,7 @@ function buildLogViewerToolbar(documentObject, shell) {
         icon: "download",
         id: "log-viewer-export-button",
         label: "Export",
-        title: "Export filtered or complete logs as .log or JSON",
+        title: "Export logs or a sanitized diagnostic report",
     });
     const revealFolderButton = createToolbarButton(documentObject, shell, {
         className: "btn btn-subtle btn-xs",
@@ -493,6 +557,7 @@ function buildLogViewerToolbar(documentObject, shell) {
         label: "Clear log",
     });
     actions.append(
+        markerButton,
         refreshButton,
         copyFilteredButton,
         copyAllButton,
@@ -505,12 +570,14 @@ function buildLogViewerToolbar(documentObject, shell) {
     toolbar.append(streamGroup, actions);
 
     return {
+        captureLevelSelect,
         clearButton,
         copyAllButton,
         copyFilteredButton,
         exportButton,
         fileSelect,
         followPillButton,
+        markerButton,
         nextErrorButton,
         prevErrorButton,
         refreshButton,

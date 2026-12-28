@@ -8,10 +8,11 @@ use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{
     CoreEvent, EventCallback, EventReplay, EventSubscriptionId, ExternalFileReconcileOutcome,
-    MutationSource,
+    MutationSource, MAX_EVENT_SUBSCRIBERS,
 };
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::mutation::MutationOrigin;
-use crate::services::DocumentService;
+use crate::services::{DocumentService, EventLogSink};
 
 /// Stack-local RAII guard restoring [`CoreApi::active_source`] on normal return or panic unwind.
 struct ActiveSourceGuard<'a> {
@@ -82,7 +83,32 @@ impl CoreApi {
         &mut self,
         callback: EventCallback,
     ) -> Result<EventSubscriptionId, CoreError> {
-        self.events.subscribe(callback)
+        match self.events.subscribe(callback) {
+            Ok(id) => Ok(id),
+            Err(error) => {
+                let vault_epoch = self.vault_session.vault_epoch();
+                let mut sink = EventLogSink::new(
+                    &mut self.events,
+                    self.logging.store_mut(),
+                    vault_epoch,
+                    self.active_source,
+                );
+                sink.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "events.subscriber_limit_reached",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                        fields.insert(
+                            "max_subscribers".to_owned(),
+                            MAX_EVENT_SUBSCRIBERS.to_string(),
+                        );
+                    },
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Removes a previously registered event subscriber, returning `true` if found.

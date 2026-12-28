@@ -17,23 +17,34 @@ mod workspace_state;
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
     CoreApi, CoreError, CoreReadHandle, CoreReadSession, EventCallback, EventSubscriptionId,
-    LogFilterGate, LogLevel, McpEnabledGate, MutationSource, RuntimeMode,
+    LogFilterGate, LogLevel, LogSubsystem, McpEnabledGate, MutationSource, RuntimeMode,
 };
 
 use crate::telemetry::{
     duration_to_ns, LockAccessKind, LockTelemetryRecorder, LockTelemetrySnapshotDto,
 };
 
+/// Minimum cooldown in milliseconds between consecutive `transport.bridge.slow_lock` warnings.
+const SLOW_LOCK_LOG_COOLDOWN_MS: u64 = 1_000;
+
+/// Mutex hold duration threshold in nanoseconds (`150 ms`) above which a slow-lock warning is emitted.
+const SLOW_LOCK_HOLD_THRESHOLD_NS: u64 = 150_000_000;
+
+/// Mutex wait duration threshold in nanoseconds (`25 ms`) above which a slow-lock warning is emitted.
+const SLOW_LOCK_WAIT_THRESHOLD_NS: u64 = 25_000_000;
+
 /// Shared transport-agnostic adapter delegating synchronized DTO operations to [`CoreApi`].
 #[derive(Clone)]
 pub struct CoreBridge {
     core: Arc<Mutex<CoreApi>>,
     index_rebuild_lock: Arc<Mutex<()>>,
+    last_slow_lock_log_ms: Arc<AtomicU64>,
     log_filter_gate: Arc<OnceLock<LogFilterGate>>,
     mcp_enabled_gate: Arc<OnceLock<McpEnabledGate>>,
     read_handle: Arc<OnceLock<CoreReadHandle>>,
@@ -58,6 +69,7 @@ impl CoreBridge {
         Self {
             core: Arc::new(Mutex::new(api)),
             index_rebuild_lock: Arc::new(Mutex::new(())),
+            last_slow_lock_log_ms: Arc::new(AtomicU64::new(0)),
             log_filter_gate: gate_cell,
             mcp_enabled_gate: mcp_cell,
             read_handle: read_cell,
@@ -73,6 +85,7 @@ impl CoreBridge {
         Self {
             core,
             index_rebuild_lock: Arc::new(Mutex::new(())),
+            last_slow_lock_log_ms: Arc::new(AtomicU64::new(0)),
             log_filter_gate: Arc::new(OnceLock::new()),
             mcp_enabled_gate: Arc::new(OnceLock::new()),
             read_handle: Arc::new(OnceLock::new()),
@@ -94,6 +107,7 @@ impl CoreBridge {
         Self {
             core,
             index_rebuild_lock: Arc::new(Mutex::new(())),
+            last_slow_lock_log_ms: Arc::new(AtomicU64::new(0)),
             log_filter_gate: gate_cell,
             mcp_enabled_gate: Arc::new(OnceLock::new()),
             read_handle: Arc::new(OnceLock::new()),
@@ -192,6 +206,7 @@ impl CoreBridge {
         Self {
             core: Arc::clone(&self.core),
             index_rebuild_lock: Arc::clone(&self.index_rebuild_lock),
+            last_slow_lock_log_ms: Arc::clone(&self.last_slow_lock_log_ms),
             log_filter_gate: Arc::clone(&self.log_filter_gate),
             mcp_enabled_gate: Arc::clone(&self.mcp_enabled_gate),
             read_handle: Arc::clone(&self.read_handle),
@@ -271,6 +286,7 @@ impl CoreBridge {
         let hold_ns = duration_to_ns(acquired.elapsed());
         self.telemetry
             .record(operation_name, LockAccessKind::Write, wait_ns, hold_ns);
+        self.maybe_log_slow_lock(operation_name, LockAccessKind::Write, wait_ns, hold_ns);
         Ok(outcome?)
     }
 
@@ -290,7 +306,60 @@ impl CoreBridge {
         let hold_ns = duration_to_ns(acquired.elapsed());
         self.telemetry
             .record(operation_name, LockAccessKind::Read, wait_ns, hold_ns);
+        self.maybe_log_slow_lock(operation_name, LockAccessKind::Read, wait_ns, hold_ns);
         Ok(outcome?)
+    }
+
+    /// Emits a cooldown-throttled `WARN` log when a non-logging `CoreApi` mutex wait or hold
+    /// exceeds slow-lock thresholds, short-circuiting lock-free when logging is disabled.
+    fn maybe_log_slow_lock(
+        &self,
+        operation_name: &'static str,
+        access_kind: LockAccessKind,
+        wait_ns: u64,
+        hold_ns: u64,
+    ) {
+        if wait_ns < SLOW_LOCK_WAIT_THRESHOLD_NS && hold_ns < SLOW_LOCK_HOLD_THRESHOLD_NS {
+            return;
+        }
+        if is_logging_bridge_operation(operation_name) || !self.should_log_core(LogLevel::Warn) {
+            return;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+            });
+        let previous_ms = self.last_slow_lock_log_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(previous_ms) < SLOW_LOCK_LOG_COOLDOWN_MS {
+            return;
+        }
+        if self
+            .last_slow_lock_log_ms
+            .compare_exchange(previous_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let wait_millis = wait_ns / 1_000_000;
+        let hold_millis = hold_ns / 1_000_000;
+        let access_label = match access_kind {
+            LockAccessKind::ParallelRead => "parallel_read",
+            LockAccessKind::Read => "read",
+            LockAccessKind::Write => "write",
+        };
+        let _ = self.log_event_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Transport,
+            "transport.bridge.slow_lock",
+            None,
+            |fields| {
+                fields.insert("operation".to_owned(), operation_name.to_owned());
+                fields.insert("access_kind".to_owned(), access_label.to_owned());
+                fields.insert("wait_ms".to_owned(), wait_millis.to_string());
+                fields.insert("hold_ms".to_owned(), hold_millis.to_string());
+            },
+        );
     }
 
     /// Executes a decoupled read operation in parallel via [`CoreReadHandle`] without acquiring
@@ -318,6 +387,22 @@ impl CoreBridge {
         }
         self.read_core(operation_name, fallback_operation)
     }
+}
+
+/// Returns `true` for bridge operations that read or write logs, preventing recursive slow-lock logging.
+fn is_logging_bridge_operation(operation_name: &str) -> bool {
+    operation_name.starts_with("log_")
+        || operation_name.starts_with("plugin_log")
+        || operation_name.starts_with("plugin_get_log")
+        || matches!(
+            operation_name,
+            "clear_logs"
+                | "get_logs"
+                | "plugin_clear_logs"
+                | "plugin_list_log_files"
+                | "plugin_read_log_file"
+                | "plugin_resolve_log_directory"
+        )
 }
 
 /// Error returned when acquiring the shared [`CoreApi`] lock fails or a core operation errors.

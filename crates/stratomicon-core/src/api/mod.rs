@@ -24,6 +24,7 @@ pub(crate) mod webdav_sync;
 mod workspace_state;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::WasmEngine;
@@ -52,6 +53,8 @@ use crate::thumbnails::ThumbnailRuntime;
 pub struct CoreApi {
     active_source: MutationSource,
     active_sync_run_id: Option<u64>,
+    active_sync_started_at: Option<Instant>,
+    active_sync_trigger: Option<String>,
     change_groups: ChangeGroupService,
     clock: Arc<dyn SyncClock>,
     config: ConfigService,
@@ -82,11 +85,13 @@ impl CoreApi {
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
+            active_sync_started_at: None,
+            active_sync_trigger: None,
             change_groups: ChangeGroupService::new(),
             clock,
             config: ConfigService::new(),
             events: EventBus::new(),
-            logging: LogService::new(),
+            logging: LogService::with_runtime_mode(mode),
             plugins: PluginService::new(read_handle.clone()),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
@@ -110,11 +115,13 @@ impl CoreApi {
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
+            active_sync_started_at: None,
+            active_sync_trigger: None,
             change_groups: ChangeGroupService::new(),
             clock,
             config: ConfigService::new(),
             events: EventBus::new(),
-            logging: LogService::new(),
+            logging: LogService::with_runtime_mode(mode),
             plugins: PluginService::with_wasm_engine(read_handle.clone(), wasm_engine),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
@@ -194,6 +201,8 @@ impl CoreApi {
         let result = operation(&mut self.vault_session, &mut deps);
         if self.vault_session.vault_epoch() != epoch_before {
             self.active_sync_run_id = None;
+            self.active_sync_started_at = None;
+            self.active_sync_trigger = None;
             self.sync_in_progress = false;
             self.sync_last_error = None;
         }

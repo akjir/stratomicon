@@ -4,7 +4,11 @@
 //! Off-lock central thumbnail resolution, cache management, and Tier B structured file previews
 //! on [`CoreBridge`].
 
-use stratomicon_core::{if_none_match_matches, CoreError, ThumbnailResolution};
+use std::time::Instant;
+
+use stratomicon_core::{
+    if_none_match_matches, CoreError, LogLevel, LogSubsystem, ThumbnailResolution,
+};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::thumbnails::{
@@ -23,6 +27,23 @@ impl CoreBridge {
             Ok(core.thumbnail_runtime())
         })?;
         let report = runtime.clear_all()?;
+        let _ = self.log_event_lazy(
+            LogLevel::Info,
+            LogSubsystem::Core,
+            "thumbnail.cache.cleared",
+            None,
+            |fields| {
+                fields.insert(
+                    "deleted_files".to_owned(),
+                    report.removed_entries.to_string(),
+                );
+                fields.insert(
+                    "reclaimed_bytes".to_owned(),
+                    report.removed_bytes.to_string(),
+                );
+                fields.insert("scope".to_owned(), "all".to_owned());
+            },
+        );
         Ok(ThumbnailClearReportDto::from(report))
     }
 
@@ -174,20 +195,43 @@ impl CoreBridge {
         bucket_name: &str,
         caller_plugin_id: Option<&str>,
     ) -> Result<ThumbnailResolution, CoreBridgeError> {
-        let bucket = parse_thumbnail_bucket(bucket_name)?;
-        let (job, runtime) = self.read_core("prepare_vault_thumbnail", |core| {
-            let prepared = core.prepare_vault_thumbnail(relative_path, bucket, caller_plugin_id)?;
-            Ok((prepared, core.thumbnail_runtime()))
-        })?;
-        let resolution = runtime.execute_job(&job)?;
-        let current_epoch =
-            self.read_core(
-                "verify_thumbnail_vault_epoch",
-                |core| Ok(core.vault_epoch()),
-            )?;
-        if current_epoch != job.vault_epoch {
-            return Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch));
+        let started = Instant::now();
+        let outcome = (|| -> Result<ThumbnailResolution, CoreBridgeError> {
+            let bucket = parse_thumbnail_bucket(bucket_name)?;
+            let (job, runtime) = self.read_core("prepare_vault_thumbnail", |core| {
+                let prepared =
+                    core.prepare_vault_thumbnail(relative_path, bucket, caller_plugin_id)?;
+                Ok((prepared, core.thumbnail_runtime()))
+            })?;
+            let resolution = runtime.execute_job(&job)?;
+            let current_epoch =
+                self.read_core(
+                    "verify_thumbnail_vault_epoch",
+                    |core| Ok(core.vault_epoch()),
+                )?;
+            if current_epoch != job.vault_epoch {
+                return Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch));
+            }
+            Ok(resolution)
+        })();
+        if let Err(ref error) = outcome {
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = self.log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Core,
+                "thumbnail.failed",
+                Some(error.public_message()),
+                |fields| {
+                    fields.insert("domain".to_owned(), "vault".to_owned());
+                    fields.insert("bucket".to_owned(), bucket_name.to_owned());
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                    fields.insert("duration_ms".to_owned(), duration_ms.to_string());
+                    if let Some(plugin_id) = caller_plugin_id {
+                        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                    }
+                },
+            );
         }
-        Ok(resolution)
+        outcome
     }
 }

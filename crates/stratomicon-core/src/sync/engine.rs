@@ -407,7 +407,16 @@ impl SyncEngine {
             // referenced before baseline.json persistence runs unified blob GC across both files.
             persist_cycle_conflicts(core, &cleanly_synced, &summary, false)?;
             persist_baseline_with_gc_warning(core, &baseline_state)?;
-            record_cycle_summary_log(core, &summary);
+            for deferred_path in summary.deferred_local_occ.iter().take(16) {
+                core.record_sync_log_lazy(
+                    LogLevel::Warn,
+                    "sync.local_occ_deferred",
+                    None,
+                    |fields| {
+                        fields.insert("path".to_owned(), deferred_path.clone());
+                    },
+                );
+            }
             Ok(())
         })?;
 
@@ -864,8 +873,24 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
         remote: Option<&[u8]>,
     ) -> Result<(), SyncError> {
         if self.summary.conflicts.len() < MAX_STORED_SYNC_CONFLICTS {
-            self.core_access
-                .with_core(|core| core.sync_store()?.write_conflict_blobs(base, local, remote))?;
+            self.core_access.with_core(|core| {
+                core.sync_store()?
+                    .write_conflict_blobs(base, local, remote)?;
+                core.record_sync_log_lazy(
+                    LogLevel::Warn,
+                    "sync.conflict.detected",
+                    None,
+                    |fields| {
+                        fields.insert("conflict_id".to_owned(), report.conflict_id.clone());
+                        fields.insert("kind".to_owned(), report.kind.as_str().to_owned());
+                        fields.insert("path".to_owned(), report.relative_path.clone());
+                        if let Some(ref entity_id) = report.entity_id {
+                            fields.insert("entity_id".to_owned(), entity_id.clone());
+                        }
+                    },
+                );
+                Ok(())
+            })?;
             self.summary.conflicts.push(report);
         }
         Ok(())
@@ -4446,31 +4471,31 @@ impl<A: SyncCoreAccess> SyncCycleRunner<'_, A> {
                     ) {
                         Ok(_) => Ok(Ok(())),
                         Err(retry_error) => {
-                            let mut fields = BTreeMap::new();
-                            fields.insert("from".to_owned(), current_path.to_owned());
-                            fields.insert("to".to_owned(), restore_path.to_owned());
                             let detail =
                                 format!("Failed to unwind remote move cycle member: {retry_error}");
-                            core.record_sync_log(
+                            core.record_sync_log_lazy(
                                 LogLevel::Warn,
                                 "sync.move_cycle.rollback_failed",
                                 Some(&detail),
-                                &fields,
+                                |fields| {
+                                    fields.insert("from".to_owned(), current_path.to_owned());
+                                    fields.insert("to".to_owned(), restore_path.to_owned());
+                                },
                             );
                             Ok(Err(retry_error))
                         }
                     }
                 }
                 Err(error) => {
-                    let mut fields = BTreeMap::new();
-                    fields.insert("from".to_owned(), current_path.to_owned());
-                    fields.insert("to".to_owned(), restore_path.to_owned());
                     let detail = format!("Failed to unwind remote move cycle member: {error}");
-                    core.record_sync_log(
+                    core.record_sync_log_lazy(
                         LogLevel::Warn,
                         "sync.move_cycle.rollback_failed",
                         Some(&detail),
-                        &fields,
+                        |fields| {
+                            fields.insert("from".to_owned(), current_path.to_owned());
+                            fields.insert("to".to_owned(), restore_path.to_owned());
+                        },
                     );
                     Ok(Err(error))
                 }
@@ -6374,11 +6399,11 @@ fn persist_baseline_with_gc_warning(
         .sync_store()?
         .save_baseline_state_reporting_gc_warning(baseline_state)?
     {
-        core.record_sync_log(
+        core.record_sync_log_lazy(
             LogLevel::Warn,
             "sync.store.blob_gc_skipped",
             Some(&warning),
-            &BTreeMap::new(),
+            |_| {},
         );
     }
     Ok(())
@@ -6418,11 +6443,11 @@ fn persist_cycle_conflicts(
                 .sync_store()?
                 .save_conflict_map_reporting_gc_warning(&next)?
             {
-                core.record_sync_log(
+                core.record_sync_log_lazy(
                     LogLevel::Warn,
                     "sync.store.blob_gc_skipped",
                     Some(&warning),
-                    &BTreeMap::new(),
+                    |_| {},
                 );
             }
         } else {
@@ -6521,35 +6546,16 @@ fn resolve_baseline_entry_entity_id(
         .map(|node| node.entity.id)
 }
 
-/// Records a structured `LogSubsystem::Sync` summary line for the completed synchronization cycle.
-fn record_cycle_summary_log(core: &mut CoreApi, summary: &SyncCycleSummary) {
-    let mut fields = BTreeMap::new();
-    fields.insert("pushed".to_owned(), summary.pushed.len().to_string());
-    fields.insert("pulled".to_owned(), summary.pulled.len().to_string());
-    fields.insert("merged".to_owned(), summary.merged.len().to_string());
-    fields.insert("conflicts".to_owned(), summary.conflicts.len().to_string());
-    fields.insert(
-        "deferred_occ".to_owned(),
-        summary.deferred_local_occ.len().to_string(),
-    );
-    let level = if summary.conflicts.is_empty() {
-        LogLevel::Info
-    } else {
-        LogLevel::Warn
-    };
-    core.record_sync_log(level, "sync.cycle.complete", None, &fields);
-}
-
 /// Logs a warning when best-effort persistence of partial sync progress after a mid-cycle error fails.
 fn record_partial_persist_warning(core: &mut CoreApi, target: &str, error: &SyncError) {
-    let mut fields = BTreeMap::new();
-    fields.insert("target".to_owned(), target.to_owned());
     let detail = format!("Failed to persist partial sync {target} after mid-cycle error: {error}");
-    core.record_sync_log(
+    core.record_sync_log_lazy(
         LogLevel::Warn,
         "sync.cycle.partial_persist_failed",
         Some(&detail),
-        &fields,
+        |fields| {
+            fields.insert("target".to_owned(), target.to_owned());
+        },
     );
 }
 

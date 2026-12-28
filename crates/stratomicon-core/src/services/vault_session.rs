@@ -4,10 +4,11 @@
 //! Single-vault lifecycle coordinator ([`VaultSession`]) managing vault open/close teardown,
 //! epoch progression, known-vault registry operations, off-lock index rebuilds, and memory trim.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use stratomicon_library::is_valid_entity_id;
 
@@ -77,19 +78,21 @@ pub(crate) struct VaultSession {
     in_flight_rebuilds: BTreeSet<u64>,
     next_rebuild_id: u64,
     read_handle: CoreReadHandle,
+    rebuild_started_at: BTreeMap<u64, Instant>,
     session: CoreSession,
 }
 
 impl VaultSession {
     /// Creates a closed vault session in the specified runtime mode.
     #[must_use]
-    pub(crate) const fn new(mode: RuntimeMode, read_handle: CoreReadHandle) -> Self {
+    pub(crate) fn new(mode: RuntimeMode, read_handle: CoreReadHandle) -> Self {
         Self {
             active: None,
             committed_rebuild_watermark: 0,
             in_flight_rebuilds: BTreeSet::new(),
             next_rebuild_id: 0,
             read_handle,
+            rebuild_started_at: BTreeMap::new(),
             session: CoreSession::new(mode),
         }
     }
@@ -124,9 +127,20 @@ impl VaultSession {
         };
         self.next_rebuild_id = next_rebuild_id;
         self.in_flight_rebuilds.insert(next_rebuild_id);
+        self.rebuild_started_at
+            .insert(next_rebuild_id, Instant::now());
+        let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
+        sink.record_log_lazy(
+            LogLevel::Debug,
+            &LogSource::CoreSubsystem(LogSubsystem::Index),
+            "index.rebuild_started",
+            None,
+            |fields| {
+                fields.insert("rebuild_id".to_owned(), next_rebuild_id.to_string());
+                fields.insert("vault_epoch".to_owned(), vault_epoch.to_string());
+            },
+        );
         if let Some(health) = transition {
-            let mut sink =
-                EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
             sink.emit(CoreEvent::IndexHealthChanged { health });
         }
         Ok(prepared)
@@ -162,6 +176,7 @@ impl VaultSession {
         }
         self.active = None;
         self.in_flight_rebuilds.clear();
+        self.rebuild_started_at.clear();
         self.committed_rebuild_watermark = 0;
         deps.config.detach_vault_local();
         let policy_changed = deps.plugins.sync_policy_from_config(deps.config);
@@ -194,7 +209,10 @@ impl VaultSession {
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "vault.close",
             None,
-            |_| {},
+            |fields| {
+                fields.insert("vault".to_owned(), vault_basename_label(&previous_path));
+                fields.insert("vault_epoch".to_owned(), outgoing_epoch.to_string());
+            },
         );
         sink.emit(CoreEvent::VaultClosed {
             previous_vault_path: previous_path,
@@ -219,7 +237,26 @@ impl VaultSession {
         active_source: MutationSource,
     ) -> Result<IndexStats, CoreError> {
         let vault_epoch = self.session.vault_epoch();
+        let rebuild_id = built.rebuild_id();
+        let duration_ms = rebuild_id
+            .and_then(|token| self.rebuild_started_at.remove(&token))
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         if vault_epoch != built.vault_epoch() {
+            let mut sink =
+                EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
+            sink.record_log_lazy(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Index),
+                "index.rebuild_discarded_stale",
+                None,
+                |fields| {
+                    fields.insert("vault_epoch".to_owned(), vault_epoch.to_string());
+                    fields.insert("prepared_epoch".to_owned(), built.vault_epoch().to_string());
+                    if let Some(token) = rebuild_id {
+                        fields.insert("rebuild_id".to_owned(), token.to_string());
+                    }
+                },
+            );
             return Err(CoreError::StaleVaultEpoch);
         }
         let content_changed = events.content_revision() != built.content_revision();
@@ -227,7 +264,6 @@ impl VaultSession {
             vault.files().exclusions().fingerprint() != built.exclusion_fingerprint()
         });
         let needs_catchup_sync = content_changed || exclusions_changed;
-        let rebuild_id = built.rebuild_id();
         if let Some(token) = rebuild_id {
             if token <= self.committed_rebuild_watermark && !needs_catchup_sync {
                 if let Some(vault) = self.active.as_ref() {
@@ -262,6 +298,7 @@ impl VaultSession {
                 Ok((mut stats, health_change)) => {
                     stats.index_status = index.health_status();
                     self.in_flight_rebuilds.clear();
+                    self.rebuild_started_at.clear();
                     self.committed_rebuild_watermark = self.next_rebuild_id;
                     Ok((stats, health_change))
                 }
@@ -297,6 +334,13 @@ impl VaultSession {
                         fields.insert("entities".to_owned(), stats.entity_count.to_string());
                         fields.insert("blocks".to_owned(), stats.block_count.to_string());
                         fields.insert("links".to_owned(), stats.link_count.to_string());
+                        fields.insert("catchup_sync".to_owned(), needs_catchup_sync.to_string());
+                        if let Some(token) = rebuild_id {
+                            fields.insert("rebuild_id".to_owned(), token.to_string());
+                        }
+                        if let Some(elapsed) = duration_ms {
+                            fields.insert("duration_ms".to_owned(), elapsed.to_string());
+                        }
                     },
                 );
                 if let Some(health) = health_change {
@@ -308,6 +352,9 @@ impl VaultSession {
                 Ok(stats)
             }
             Err((error, health_change)) => {
+                let degraded = health_change
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.status == IndexHealthStatus::Degraded);
                 sink.record_log_lazy(
                     LogLevel::Error,
                     &LogSource::CoreSubsystem(LogSubsystem::Index),
@@ -315,6 +362,14 @@ impl VaultSession {
                     Some(error.public_message()),
                     |fields| {
                         fields.insert("error_code".to_owned(), error.code().to_owned());
+                        fields.insert("vault_epoch".to_owned(), vault_epoch.to_string());
+                        fields.insert("degraded".to_owned(), degraded.to_string());
+                        if let Some(token) = rebuild_id {
+                            fields.insert("rebuild_id".to_owned(), token.to_string());
+                        }
+                        if let Some(elapsed) = duration_ms {
+                            fields.insert("duration_ms".to_owned(), elapsed.to_string());
+                        }
                     },
                 );
                 if let Some(health) = health_change {
@@ -375,6 +430,9 @@ impl VaultSession {
             }
         };
 
+        let duration_ms = rebuild_id
+            .and_then(|token| self.rebuild_started_at.remove(&token))
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let transition = if should_degrade {
             self.active
                 .as_mut()
@@ -390,6 +448,14 @@ impl VaultSession {
             Some(error.public_message()),
             |fields| {
                 fields.insert("error_code".to_owned(), error.code().to_owned());
+                fields.insert("vault_epoch".to_owned(), vault_epoch.to_string());
+                fields.insert("degraded".to_owned(), should_degrade.to_string());
+                if let Some(token) = rebuild_id {
+                    fields.insert("rebuild_id".to_owned(), token.to_string());
+                }
+                if let Some(elapsed) = duration_ms {
+                    fields.insert("duration_ms".to_owned(), elapsed.to_string());
+                }
             },
         );
         if let Some(health) = transition {
@@ -429,6 +495,21 @@ impl VaultSession {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 remove_created_vault_dir_if_present(&target_fs_path);
+                let mut sink = EventLogSink::new(
+                    deps.events,
+                    deps.logging.store_mut(),
+                    self.session.vault_epoch(),
+                    deps.active_source,
+                );
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault.create_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                    },
+                );
                 return Err(error);
             }
         };
@@ -537,6 +618,7 @@ impl VaultSession {
         seed_if_empty: bool,
         deps: &mut VaultLifecycleDeps<'_>,
     ) -> Result<VaultSnapshot, CoreError> {
+        let started = Instant::now();
         let validated = VaultPath::parse(raw_path)?;
         let planned = registry::plan_vault_registration(deps.config.store(), validated.as_str())?;
         let _ = self.close_vault(deps);
@@ -553,36 +635,83 @@ impl VaultSession {
             .and_then(Path::parent)
             .unwrap_or(internal_dir.as_path());
         deps.logging.configure_default_directory_under(log_root);
-        let _ = deps
+        let mut stream_switched = deps
             .logging
             .set_vault_context_with_id(Some(validated.as_str()), Some(planned.id.as_str()));
         deps.logging.sync_from_config(deps.config.document());
 
-        let (snapshot, external_count, recovery) =
-            self.mount_vault_subsystems(&validated, Some(&planned.id), seed_if_empty, deps)?;
+        let (snapshot, external_count, recovery, mount_stream_switched) = match self
+            .mount_vault_subsystems(&validated, Some(&planned.id), seed_if_empty, deps)
+        {
+            Ok(mounted) => mounted,
+            Err(error) => {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let mut sink = EventLogSink::new(
+                    deps.events,
+                    deps.logging.store_mut(),
+                    self.session.vault_epoch(),
+                    deps.active_source,
+                );
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault.open_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                        fields.insert("duration_ms".to_owned(), elapsed_ms.to_string());
+                    },
+                );
+                return Err(error);
+            }
+        };
+        stream_switched |= mount_stream_switched;
 
         let registered =
             match registry::commit_planned_vault_registration(deps.config.store_mut(), &planned) {
                 Ok(entry) => entry,
                 Err(error) => {
                     self.rollback_mounted_vault(deps);
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let mut sink = EventLogSink::new(
+                        deps.events,
+                        deps.logging.store_mut(),
+                        self.session.vault_epoch(),
+                        deps.active_source,
+                    );
+                    sink.record_log_lazy(
+                        LogLevel::Error,
+                        &LogSource::CoreSubsystem(LogSubsystem::Core),
+                        "vault.open_failed",
+                        Some(error.public_message()),
+                        |fields| {
+                            fields.insert("error_code".to_owned(), error.code().to_owned());
+                            fields.insert("duration_ms".to_owned(), elapsed_ms.to_string());
+                        },
+                    );
                     return Err(error);
                 }
             };
 
         let open_epoch = self.session.vault_epoch();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut sink = EventLogSink::new(
             deps.events,
             deps.logging.store_mut(),
             open_epoch,
             deps.active_source,
         );
-        sink.record_log_lazy(
+        let recorded_open = sink.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "vault.open",
             None,
             |fields| {
+                fields.insert("vault_id".to_owned(), registered.id.clone());
+                fields.insert("vault_epoch".to_owned(), open_epoch.to_string());
+                fields.insert("seed_if_empty".to_owned(), seed_if_empty.to_string());
+                fields.insert("duration_ms".to_owned(), duration_ms.to_string());
                 fields.insert(
                     "entities".to_owned(),
                     snapshot.stats.entity_count.to_string(),
@@ -595,6 +724,9 @@ impl VaultSession {
                 );
             },
         );
+        if stream_switched && !recorded_open {
+            sink.emit_log_update_if_recorded(true);
+        }
         sink.emit(CoreEvent::VaultOpened {
             stats: snapshot.stats.clone(),
             vault_id: Some(registered.id),
@@ -683,6 +815,7 @@ impl VaultSession {
         logging: &mut LogService,
         active_source: MutationSource,
     ) -> Result<IndexRepairReport, CoreError> {
+        let started = Instant::now();
         let vault_epoch = self.session.vault_epoch();
         let mut transitions = Vec::new();
         let result = {
@@ -693,6 +826,7 @@ impl VaultSession {
                     transitions.push(snapshot.clone());
                 })
         };
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let mut sink = EventLogSink::new(events, logging.store_mut(), vault_epoch, active_source);
         for health in transitions {
@@ -702,6 +836,7 @@ impl VaultSession {
             Ok(report) => {
                 if report.health.status == IndexHealthStatus::Current {
                     self.in_flight_rebuilds.clear();
+                    self.rebuild_started_at.clear();
                     self.committed_rebuild_watermark = self.next_rebuild_id;
                 }
                 sink.record_log_lazy(
@@ -719,6 +854,7 @@ impl VaultSession {
                             "repaired_paths".to_owned(),
                             report.repaired_paths.len().to_string(),
                         );
+                        fields.insert("duration_ms".to_owned(), duration_ms.to_string());
                     },
                 );
                 if report.action == IndexRepairAction::FullRebuild {
@@ -737,6 +873,7 @@ impl VaultSession {
                     |fields| {
                         fields.insert("error_code".to_owned(), error.code().to_owned());
                         fields.insert("force_rebuild".to_owned(), force_rebuild.to_string());
+                        fields.insert("duration_ms".to_owned(), duration_ms.to_string());
                     },
                 );
                 Err(error)
@@ -791,6 +928,15 @@ impl VaultSession {
             sink.emit(CoreEvent::PluginsChanged);
         }
         cleanup_removed_vault_local_storage(deps.config, vault_id, &mut sink);
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "vault.removed",
+            None,
+            |fields| {
+                fields.insert("vault_id".to_owned(), vault_id.to_owned());
+            },
+        );
         sink.emit(CoreEvent::VaultRegistryChanged);
         Ok(snapshot)
     }
@@ -904,6 +1050,16 @@ impl VaultSession {
         let (files, index, _history) = vault.parts_mut();
         match index.health_status() {
             IndexHealthStatus::Degraded => {
+                sink.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.sync_deferred",
+                    None,
+                    |fields| {
+                        fields.insert("reason".to_owned(), "degraded".to_owned());
+                        fields.insert("patterns".to_owned(), pattern_count.to_string());
+                    },
+                );
                 sink.emit(CoreEvent::IndexRebuilt {
                     stats: IndexStats {
                         index_status: IndexHealthStatus::Degraded,
@@ -913,6 +1069,16 @@ impl VaultSession {
                 return true;
             }
             IndexHealthStatus::Rebuilding => {
+                sink.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "index.sync_deferred",
+                    None,
+                    |fields| {
+                        fields.insert("reason".to_owned(), "rebuilding".to_owned());
+                        fields.insert("patterns".to_owned(), pattern_count.to_string());
+                    },
+                );
                 if let Some(health) = index.mark_full_rebuild_required_during_rebuild() {
                     sink.emit(CoreEvent::IndexHealthChanged { health });
                 }
@@ -1073,11 +1239,10 @@ impl VaultSession {
 
         deps.logging.flush_and_close_active_file();
         if let Err(move_error) = registry::move_directory_with_fallback(&source_dir, &target_dir) {
-            match &active_relocation {
-                ActiveVaultRelocation::ExactActive => {
-                    let _ =
-                        self.reopen_moved_active_vault(&entry.path, Some(entry.id.clone()), deps);
-                }
+            let rolled_back = match &active_relocation {
+                ActiveVaultRelocation::ExactActive => self
+                    .reopen_moved_active_vault(&entry.path, Some(entry.id.clone()), deps)
+                    .is_ok(),
                 ActiveVaultRelocation::CanonicalAlias {
                     original_path,
                     original_vault_id,
@@ -1086,15 +1251,29 @@ impl VaultSession {
                     original_path,
                     original_vault_id,
                     ..
-                } => {
-                    let _ = self.reopen_moved_active_vault(
-                        original_path,
-                        original_vault_id.clone(),
-                        deps,
-                    );
-                }
-                ActiveVaultRelocation::NotAffected => {}
-            }
+                } => self
+                    .reopen_moved_active_vault(original_path, original_vault_id.clone(), deps)
+                    .is_ok(),
+                ActiveVaultRelocation::NotAffected => true,
+            };
+            let mut sink = EventLogSink::new(
+                deps.events,
+                deps.logging.store_mut(),
+                self.session.vault_epoch(),
+                deps.active_source,
+            );
+            sink.record_log_lazy(
+                LogLevel::Error,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "vault.relocate_failed",
+                Some(move_error.public_message()),
+                |fields| {
+                    fields.insert("vault_id".to_owned(), entry.id.clone());
+                    fields.insert("action".to_owned(), log_event_name.to_owned());
+                    fields.insert("error_code".to_owned(), move_error.code().to_owned());
+                    fields.insert("rolled_back".to_owned(), rolled_back.to_string());
+                },
+            );
             return Err(move_error);
         }
 
@@ -1165,6 +1344,8 @@ impl VaultSession {
             None,
             |fields| {
                 fields.insert("vault_id".to_owned(), updated_entry.id.clone());
+                fields.insert("active_affected".to_owned(), active_affected.to_string());
+                fields.insert("reopened".to_owned(), snapshot.is_some().to_string());
             },
         );
         sink.emit(CoreEvent::VaultRegistryChanged);
@@ -1185,7 +1366,7 @@ impl VaultSession {
         vault_id: Option<&str>,
         seed_if_empty: bool,
         deps: &mut VaultLifecycleDeps<'_>,
-    ) -> Result<(VaultSnapshot, usize, StartupRecoveryOutcome), CoreError> {
+    ) -> Result<(VaultSnapshot, usize, StartupRecoveryOutcome, bool), CoreError> {
         let external_plugins_dir = PathBuf::from(validated.as_str())
             .join(INTERNAL_METADATA_DIRECTORY)
             .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
@@ -1265,13 +1446,14 @@ impl VaultSession {
             }
         };
         let opened_vault_path = opened.files().vault_path().clone();
-        let _ = deps
+        let stream_switched = deps
             .logging
             .set_vault_context_with_id(Some(opened_vault_path.as_str()), vault_id);
         let files_arc = opened.files_arc();
         let read_pool_arc = opened.index().read_pool_arc();
         self.active = Some(opened);
         self.in_flight_rebuilds.clear();
+        self.rebuild_started_at.clear();
         self.committed_rebuild_watermark = 0;
 
         if let Some(id) = vault_id {
@@ -1295,7 +1477,7 @@ impl VaultSession {
         self.session.mark_vault_open(opened_vault_path);
         self.read_handle
             .publish_active_vault(self.session.vault_epoch(), files_arc, read_pool_arc);
-        Ok((snapshot, external_count, recovery))
+        Ok((snapshot, external_count, recovery, stream_switched))
     }
 
     /// Reopens a relocated active vault and refreshes session, logger, `vault_shared`, `vault_local`, and plugins.
@@ -1318,19 +1500,41 @@ impl VaultSession {
             .and_then(Path::parent)
             .unwrap_or(internal_dir.as_path());
         deps.logging.configure_default_directory_under(log_root);
-        let _ = deps
+        let mut stream_switched = deps
             .logging
             .set_vault_context_with_id(Some(validated.as_str()), vault_id.as_deref());
 
-        let (snapshot, _, recovery) =
+        let (snapshot, external_count, recovery, mount_stream_switched) =
             self.mount_vault_subsystems(&validated, vault_id.as_deref(), false, deps)?;
+        stream_switched |= mount_stream_switched;
 
+        let open_epoch = self.session.vault_epoch();
         let mut sink = EventLogSink::new(
             deps.events,
             deps.logging.store_mut(),
-            self.session.vault_epoch(),
+            open_epoch,
             deps.active_source,
         );
+        let recorded_reopen = sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "vault.reopen",
+            None,
+            |fields| {
+                if let Some(id) = vault_id.as_deref() {
+                    fields.insert("vault_id".to_owned(), id.to_owned());
+                }
+                fields.insert("vault_epoch".to_owned(), open_epoch.to_string());
+                fields.insert(
+                    "entities".to_owned(),
+                    snapshot.stats.entity_count.to_string(),
+                );
+                fields.insert("external_plugins".to_owned(), external_count.to_string());
+            },
+        );
+        if stream_switched && !recorded_reopen {
+            sink.emit_log_update_if_recorded(true);
+        }
         sink.emit(CoreEvent::VaultOpened {
             stats: snapshot.stats.clone(),
             vault_id,
@@ -1347,6 +1551,7 @@ impl VaultSession {
         self.read_handle.clear_active_vault();
         self.active = None;
         self.in_flight_rebuilds.clear();
+        self.rebuild_started_at.clear();
         self.committed_rebuild_watermark = 0;
         deps.workspace.detach_vault();
         self.session.mark_vault_closed();
@@ -1563,6 +1768,15 @@ fn resolve_vault_local_dir(config: &ConfigService, vault_id: &str) -> Option<Pat
         SubdirVerification::Missing | SubdirVerification::Valid(_) => Some(local_dir),
         SubdirVerification::Rejected => None,
     }
+}
+
+/// Extracts a privacy-safe directory leaf label from a normalized vault path for diagnostic logs.
+fn vault_basename_label(vault_path: &str) -> String {
+    Path::new(vault_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "vault".to_owned())
 }
 
 /// Cleans up partial external plugin, `vault_local`, ruleset, and logger state after a failed vault open.

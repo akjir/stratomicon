@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,8 +23,8 @@ use stratomicon_protocol::{
     build_server_status, ActiveSchemaDto, ConfigScopeDto, ConflictKindDto, CoreBridge,
     CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
     DeletionResolutionDto, ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto,
-    SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto, WorkspaceStateBatchUpdateDto,
-    WorkspaceStatePayloadDto,
+    SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto, TestWebDavConnectionRequestDto,
+    WorkspaceStateBatchUpdateDto, WorkspaceStatePayloadDto,
 };
 
 #[test]
@@ -423,6 +423,7 @@ fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
         CoreEvent::IndexRebuilt { stats },
         CoreEvent::LogsCleared,
         CoreEvent::LogsUpdated {
+            crash_count: 1,
             error_count: 1,
             revision: 9,
             total_entries: 12,
@@ -944,4 +945,103 @@ fn save_entity_rejects_unsupported_nom_version_without_overwriting_file() {
 
     let _ = bridge.close_vault();
     let _ = fs::remove_dir_all(&vault_directory);
+}
+
+#[test]
+fn core_bridge_logs_plugin_command_failures_thumbnail_operations_and_webdav_probe() {
+    let temp_root = unique_test_dir("bridge-workstream2-logs").expect("create temp root");
+    let vault_dir = temp_root.join("vault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+    let logging_scope = ConfigScopeDto {
+        kind: "module".to_owned(),
+        name: "logging".to_owned(),
+        tier: None,
+    };
+    let _ = bridge
+        .set_config_option(logging_scope.clone(), "enabled", &json!(true))
+        .expect("enable logging");
+    let _ = bridge
+        .set_config_option(logging_scope, "level", &json!("debug"))
+        .expect("set debug level");
+    let _ = bridge
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    // 1. invoke_plugin_command failure logs WARN plugin.command.failed
+    let cmd_err = bridge.invoke_plugin_command("missing-plugin", "noop", &json!({}));
+    assert!(cmd_err.is_err());
+
+    // 2. clear_thumbnail_cache logs INFO thumbnail.cache.cleared
+    let _ = bridge
+        .clear_thumbnail_cache()
+        .expect("clear thumbnail cache");
+
+    // 3. get_vault_thumbnail failure logs WARN thumbnail.failed
+    let thumb_err = bridge.get_vault_thumbnail("missing.png", "small");
+    assert!(thumb_err.is_err());
+
+    // 4. test_webdav_connection logs sync.webdav.connection_test
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let closed_port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    let probe = bridge
+        .test_webdav_connection(TestWebDavConnectionRequestDto {
+            allow_insecure_local_http: Some(true),
+            base_path: Some("vault".to_owned()),
+            bearer_token: None,
+            password: None,
+            url: Some(format!("http://127.0.0.1:{closed_port}/dav")),
+            username: None,
+        })
+        .expect("probe returns structured failure result");
+    assert!(!probe.ok);
+
+    let logs = bridge.get_logs().expect("read bridge logs");
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("plugin.command.failed")
+                && line.level == Some("warn")
+                && line.fields.get("plugin_id").map(String::as_str) == Some("missing-plugin")
+                && line.fields.get("command").map(String::as_str) == Some("noop")
+                && line.fields.contains_key("error_code")
+                && line.fields.contains_key("duration_ms")
+        }),
+        "invoke_plugin_command failure must log WARN plugin.command.failed"
+    );
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("thumbnail.cache.cleared")
+                && line.level == Some("info")
+                && line.fields.contains_key("deleted_files")
+                && line.fields.contains_key("reclaimed_bytes")
+                && line.fields.get("scope").map(String::as_str) == Some("all")
+        }),
+        "clear_thumbnail_cache must log INFO thumbnail.cache.cleared"
+    );
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("thumbnail.failed")
+                && line.level == Some("warn")
+                && line.fields.get("domain").map(String::as_str) == Some("vault")
+                && line.fields.get("bucket").map(String::as_str) == Some("small")
+                && line.fields.contains_key("error_code")
+                && line.fields.contains_key("duration_ms")
+        }),
+        "get_vault_thumbnail failure must log WARN thumbnail.failed"
+    );
+    assert!(
+        logs.lines.iter().any(|line| {
+            line.event.as_deref() == Some("sync.webdav.connection_test")
+                && line.level == Some("warn")
+                && line.fields.get("ok").map(String::as_str) == Some("false")
+                && line.fields.contains_key("duration_ms")
+                && line.fields.contains_key("error_code")
+        }),
+        "test_webdav_connection must log sync.webdav.connection_test"
+    );
+
+    let _ = bridge.close_vault();
+    let _ = fs::remove_dir_all(&temp_root);
 }

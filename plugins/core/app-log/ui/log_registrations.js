@@ -19,6 +19,10 @@ export const APP_LOG_WINDOW_TYPE_ID = "app-log:log-viewer";
  *   getAlertCounts: () => { crashCount: number, errorCount: number, warningCount: number },
  *   isLoggingEnabled: () => boolean,
  *   onActivateSettings: () => void,
+ *   onAlertsMounted?: () => void,
+ *   onAlertsUnmounted?: () => void,
+ *   onCopyDiagnosticReport?: () => Promise<void> | void,
+ *   onInsertMarker?: () => Promise<boolean> | void,
  *   onOpenErrorAlerts: () => void,
  *   settingsController: { mount: (container: HTMLElement) => () => void },
  *   viewerController: {
@@ -110,7 +114,9 @@ export function registerAppLogSlots(options) {
                     container.replaceChildren(button);
                     alertPillButton = button;
                     syncAlertPill();
+                    options.onAlertsMounted?.();
                     return () => {
+                        options.onAlertsUnmounted?.();
                         button.removeEventListener("click", handleClick);
                         if (alertPillButton === button) {
                             alertPillButton = null;
@@ -141,6 +147,52 @@ export function registerAppLogSlots(options) {
             windowMode: "single",
         })
     );
+
+    if (typeof shell.registerCommand === "function") {
+        slotDisposers.push(
+            shell.registerCommand({
+                category: "Diagnostics",
+                id: "app-log:open",
+                keywords: ["logs", "console", "diagnostics", "errors"],
+                run: () => {
+                    if (options.isLoggingEnabled()) {
+                        shell.spawnWindow(windowTypeId);
+                    } else {
+                        shell.notify(
+                            "Diagnostic logging is disabled. Enable it in Settings -> Diagnostics.",
+                            "info"
+                        );
+                    }
+                },
+                title: "Open diagnostic logs",
+            }),
+            shell.registerCommand({
+                category: "Diagnostics",
+                id: "app-log:insert-marker",
+                keywords: ["log", "marker", "reproduce", "divider"],
+                run: () => {
+                    void options.onInsertMarker?.();
+                },
+                title: "Insert diagnostic marker",
+            }),
+            shell.registerCommand({
+                category: "Diagnostics",
+                id: "app-log:copy-report",
+                keywords: ["log", "report", "support", "bundle", "diagnostics"],
+                run: () => {
+                    if (options.isLoggingEnabled()) {
+                        return options.onCopyDiagnosticReport?.();
+                    }
+                    shell.notify(
+                        "Diagnostic logging is disabled. Enable it in Settings -> Diagnostics.",
+                        "info"
+                    );
+                    return undefined;
+                },
+                title: "Copy diagnostic report",
+            })
+        );
+    }
 
     if (typeof context.state?.registerProvider === "function") {
         slotDisposers.push(

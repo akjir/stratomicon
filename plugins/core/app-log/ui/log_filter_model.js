@@ -19,9 +19,14 @@ export const CORE_SUBSYSTEMS = Object.freeze([
 ]);
 
 const ALLOWED_SUBSYSTEM_SET = new Set(CORE_SUBSYSTEMS);
+const ALLOWED_TIME_WINDOWS = new Set(["15m", "1m", "5m", "all", "since_marker"]);
 const ALLOWED_TIMESTAMP_MODES = new Set(["local", "relative", "utc"]);
 const CANONICAL_LINE_PATTERN =
-    /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(DEBUG|INFO|WARN|ERROR|CRASH)\]\s+\[([^\]]+)\]\s*(.*)$/;
+    /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\s+\[(DEBUG|INFO|WARN|ERROR|CRASH)\s*\]\s+\[([^\]]+)\]\s*(.*)$/;
+const DIAGNOSTIC_MARKER_EVENT = "diagnostic.marker";
+const DURATION_FIELD_KEYS = Object.freeze(["duration_ms", "hold_ms", "wait_ms"]);
+const FIELD_KEY_PATTERN = /^[a-zA-Z0-9_.-]+$/;
+const FORBIDDEN_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const LEVEL_RANK = new Map([
     ["debug", 0],
     ["info", 1],
@@ -30,8 +35,18 @@ const LEVEL_RANK = new Map([
     ["crash", 4],
 ]);
 const LOG_VIEWER_STATE_VERSION = 1;
+const MAX_BREAKDOWN_ITEMS = 8;
 const MAX_LOG_FILTER_PLUGINS = 128;
 const MAX_LOG_FILTER_SEARCH_LENGTH = 512;
+const TIME_WINDOW_MS = Object.freeze({
+    "15m": 15 * 60 * 1000,
+    "1m": 60 * 1000,
+    "5m": 5 * 60 * 1000,
+});
+
+/**
+ * @typedef {"15m" | "1m" | "5m" | "all" | "since_marker"} LogTimeWindow
+ */
 
 /**
  * @typedef {{
@@ -48,13 +63,16 @@ const MAX_LOG_FILTER_SEARCH_LENGTH = 512;
  *   seq: number,
  *   sourceLabel: string | null,
  *   text: string,
+ *   timestampMs: number | null,
  *   timestampUtc: string | null,
  * }} ParsedLogEntry
  */
 
 /**
  * @typedef {{
- *   kind: "event" | "level" | "source" | "text",
+ *   fieldKey?: string,
+ *   kind: "event" | "field" | "level" | "min_ms" | "source" | "text",
+ *   minMs?: number,
  *   negated: boolean,
  *   value: string,
  * }} SearchQueryToken
@@ -88,7 +106,15 @@ const MAX_LOG_FILTER_SEARCH_LENGTH = 512;
  *   searchText: string,
  *   selectedPlugins: Set<string>,
  *   selectedSubsystems: Set<string>,
+ *   timeWindow: LogTimeWindow,
  * }} LogFilterState
+ */
+
+/**
+ * @typedef {{
+ *   events: Array<{ count: number, errors: number, event: string, warnings: number }>,
+ *   sources: Array<{ crashes: number, errors: number, source: string, total: number, warnings: number }>,
+ * }} LogBreakdownSummary
  */
 
 /** @type {WeakMap<object, ParsedLogEntry>} */
@@ -115,6 +141,129 @@ export function areAllKnownPluginsSelected(filterState) {
 }
 
 /**
+ * Builds a sanitized structured diagnostic report bundling runtime metadata, logger health,
+ * SQLite index health, CoreBridge lock telemetry, active plugin states, error breakdown, and
+ * filtered log entries without exposing full local filesystem vault paths or credentials.
+ * @param {{
+ *   filteredLines?: readonly LogLineEntry[] | null,
+ *   indexHealth?: IndexHealthSnapshot | null,
+ *   lockTelemetry?: LockTelemetrySnapshot | null,
+ *   platformCapabilities?: PlatformCapabilities | null,
+ *   plugins?: readonly PluginDescriptor[] | null,
+ *   retainedFileCount?: number,
+ *   snapshot?: LogSnapshot | null,
+ * }} input Diagnostic data sources.
+ * @returns {Record<string, unknown>}
+ */
+export function buildDiagnosticReport(input) {
+    const snapshot = input.snapshot ?? null;
+    const filteredLines = Array.isArray(input.filteredLines)
+        ? input.filteredLines
+        : (snapshot?.lines ?? []);
+    const entries = [];
+    for (const entry of filteredLines) {
+        const parsed = parseLogEntry(entry);
+        entries.push({
+            event: parsed.event,
+            fields: parsed.fields,
+            isHeader: parsed.isHeader,
+            level: parsed.level,
+            message: parsed.message,
+            raw: parsed.text,
+            seq: parsed.seq,
+            source: parsed.sourceLabel,
+            timestampUtc: parsed.timestampUtc,
+        });
+    }
+    const plugins = Array.isArray(input.plugins)
+        ? input.plugins.map((plugin) => ({
+              active: Boolean(plugin.active),
+              id: plugin.id,
+              origin: plugin.origin,
+              required: Boolean(plugin.required),
+              status: plugin.status,
+              version: plugin.version ?? null,
+              wasmMode: plugin.wasmMode ?? "none",
+          }))
+        : [];
+    const breakdown = summarizeLogBreakdown(snapshot);
+
+    return {
+        breakdown,
+        entries,
+        exportedAtUtc: new Date().toISOString(),
+        formatVersion: 1,
+        indexHealth: input.indexHealth
+            ? {
+                  dirtyPathCount: Array.isArray(input.indexHealth.dirtyPaths)
+                      ? input.indexHealth.dirtyPaths.length
+                      : 0,
+                  lastError: input.indexHealth.lastError ?? null,
+                  recoveryRequired: Boolean(input.indexHealth.recoveryRequired),
+                  revision: input.indexHealth.revision ?? 0,
+                  status: input.indexHealth.status,
+              }
+            : null,
+        lockTelemetry: input.lockTelemetry
+            ? {
+                  overall: input.lockTelemetry.overall,
+                  parallelReadsCount: input.lockTelemetry.parallelReads?.count ?? 0,
+                  slowOperations: Array.isArray(input.lockTelemetry.operations)
+                      ? [...input.lockTelemetry.operations]
+                            .sort(
+                                (left, right) =>
+                                    right.p95WaitMs + right.p95HoldMs - (left.p95WaitMs + left.p95HoldMs)
+                            )
+                            .slice(0, MAX_BREAKDOWN_ITEMS)
+                      : [],
+                  writesCount: input.lockTelemetry.writes?.count ?? 0,
+              }
+            : null,
+        logger: snapshot
+            ? {
+                  activeFileName: snapshot.activeFileName,
+                  bufferBytes: snapshot.bufferBytes ?? 0,
+                  crashCount: snapshot.crashCount ?? 0,
+                  diskWriteErrors: snapshot.diskWriteErrors ?? 0,
+                  droppedRateLimitedCount: snapshot.droppedRateLimitedCount ?? 0,
+                  enabled: Boolean(snapshot.enabled),
+                  errorCount: snapshot.errorCount ?? 0,
+                  includePlugins: Boolean(snapshot.includePlugins),
+                  lastWriteError: snapshot.lastWriteError ?? null,
+                  maxFileBytes: snapshot.maxFileBytes ?? 0,
+                  maxLines: snapshot.maxLines ?? 0,
+                  metadata: {
+                      appVersion: snapshot.metadata?.appVersion ?? "",
+                      platform: snapshot.metadata?.platform ?? "",
+                      runtimeMode: snapshot.metadata?.runtimeMode ?? "local_vault",
+                      sessionId: snapshot.metadata?.sessionId ?? "",
+                      sessionStartUtc: snapshot.metadata?.sessionStartUtc ?? "",
+                      vaultId: snapshot.metadata?.vaultId ?? "",
+                  },
+                  minimumLevel: snapshot.minimumLevel,
+                  prunedCount: snapshot.prunedCount ?? 0,
+                  rateLimitedPlugins: snapshot.rateLimitedPlugins ?? {},
+                  retainedFileCount: input.retainedFileCount ?? 0,
+                  totalEntries: snapshot.totalEntries ?? 0,
+                  truncated: Boolean(snapshot.truncated),
+                  warningCount: snapshot.warningCount ?? 0,
+              }
+            : null,
+        platform: input.platformCapabilities
+            ? {
+                  externalOpenSupported: Boolean(input.platformCapabilities.externalOpenSupported),
+                  platform: input.platformCapabilities.platform,
+                  revealInExplorerSupported: Boolean(
+                      input.platformCapabilities.revealInExplorerSupported
+                  ),
+              }
+            : null,
+        plugins,
+        totalExportedEntries: entries.length,
+    };
+}
+
+/**
  * Computes a deterministic signature for filter pill state so redundant DOM rebuilds are skipped.
  * @param {Pick<LogFilterState, "selectedPlugins" | "selectedSubsystems">} filterState Active viewer filter state.
  * @param {readonly string[]} sortedPlugins Sorted known plugin identifiers.
@@ -128,10 +277,13 @@ export function buildFilterPillsSignature(filterState, sortedPlugins) {
 
 /**
  * Produces a normalized, bounded plain-object snapshot of the viewer's persisted filter state.
- * @param {Pick<LogFilterState, "autoFollow" | "caseSensitive" | "hasCustomPluginSelection" | "minimumLevel" | "searchText" | "selectedPlugins" | "selectedSubsystems">} filterState Active viewer filter state.
- * @returns {{ autoFollow: boolean, caseSensitive: boolean, minimumLevel: string, searchText: string, selectedPlugins: Array<string> | null, selectedSubsystems: Array<string> }}
+ * @param {Pick<LogFilterState, "autoFollow" | "caseSensitive" | "hasCustomPluginSelection" | "minimumLevel" | "searchText" | "selectedPlugins" | "selectedSubsystems" | "timeWindow">} filterState Active viewer filter state.
+ * @returns {{ autoFollow: boolean, caseSensitive: boolean, minimumLevel: string, searchText: string, selectedPlugins: Array<string> | null, selectedSubsystems: Array<string>, timeWindow: LogTimeWindow }}
  */
 export function captureLogFilterState(filterState) {
+    const timeWindow = ALLOWED_TIME_WINDOWS.has(filterState.timeWindow)
+        ? filterState.timeWindow
+        : "all";
     return {
         autoFollow: Boolean(filterState.autoFollow),
         caseSensitive: Boolean(filterState.caseSensitive),
@@ -141,29 +293,45 @@ export function captureLogFilterState(filterState) {
             ? [...filterState.selectedPlugins].sort().slice(0, MAX_LOG_FILTER_PLUGINS)
             : null,
         selectedSubsystems: [...filterState.selectedSubsystems].sort(),
+        timeWindow,
     };
 }
 
 /**
- * Filters snapshot log lines against the active viewer severity, source, and structured search criteria.
- * @param {Pick<LogFilterState, "caseSensitive" | "hasCustomPluginSelection" | "knownPluginIds" | "minimumLevel" | "searchText" | "selectedPlugins" | "selectedSubsystems">} filterState Active viewer filter state.
+ * Filters snapshot log lines against active severity, source, time-window, and structured search criteria.
+ * @param {Pick<LogFilterState, "caseSensitive" | "hasCustomPluginSelection" | "knownPluginIds" | "minimumLevel" | "searchText" | "selectedPlugins" | "selectedSubsystems" | "timeWindow">} filterState Active viewer filter state.
  * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest diagnostic log snapshot.
+ * @param {number} [nowMs] Optional reference epoch milliseconds for relative time windows.
  * @returns {Array<LogLineEntry>}
  */
-export function collectFilteredLines(filterState, snapshot) {
+export function collectFilteredLines(filterState, snapshot, nowMs = Date.now()) {
     const allLines = snapshot?.lines ?? [];
     const minimumRank = LEVEL_RANK.get(filterState.minimumLevel) ?? 0;
     const parsedQuery = parseSearchQuery(filterState.searchText, Boolean(filterState.caseSensitive));
     const allSubsystemsSelected = filterState.selectedSubsystems.size === CORE_SUBSYSTEMS.length;
     const allPluginsSelected = areAllKnownPluginsSelected(filterState);
-    const results = [];
+    const timeWindow = ALLOWED_TIME_WINDOWS.has(filterState.timeWindow)
+        ? filterState.timeWindow
+        : "all";
 
-    for (const entry of allLines) {
+    let startIndex = 0;
+    let minTimestampMs = null;
+    if (timeWindow === "since_marker") {
+        startIndex = findLastMarkerIndex(allLines);
+    } else if (timeWindow === "1m" || timeWindow === "5m" || timeWindow === "15m") {
+        const referenceMs = resolveLatestTimestampMs(allLines) ?? nowMs;
+        minTimestampMs = referenceMs - TIME_WINDOW_MS[timeWindow];
+    }
+
+    const results = [];
+    for (let index = startIndex; index < allLines.length; index += 1) {
+        const entry = allLines[index];
         if (
             matchesLogLine(entry, {
                 allPluginsSelected,
                 allSubsystemsSelected,
                 minRank: minimumRank,
+                minTimestampMs,
                 normalizedQuery: filterState.searchText.trim().toLowerCase(),
                 parsedQuery,
                 selectedPlugins: filterState.selectedPlugins,
@@ -193,6 +361,7 @@ export function createInitialFilterState() {
         searchText: "",
         selectedPlugins: new Set(),
         selectedSubsystems: new Set(CORE_SUBSYSTEMS),
+        timeWindow: "all",
     };
 }
 
@@ -230,6 +399,74 @@ export function formatByteSize(bytes) {
         return `${(value / 1024).toFixed(1)} KB`;
     }
     return `${(value / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Formats a sanitized Markdown diagnostic summary suitable for pasting into bug reports.
+ * @param {{
+ *   filteredLines?: readonly LogLineEntry[] | null,
+ *   indexHealth?: IndexHealthSnapshot | null,
+ *   lockTelemetry?: LockTelemetrySnapshot | null,
+ *   platformCapabilities?: PlatformCapabilities | null,
+ *   plugins?: readonly PluginDescriptor[] | null,
+ *   retainedFileCount?: number,
+ *   snapshot?: LogSnapshot | null,
+ * }} input Diagnostic data sources.
+ * @returns {string}
+ */
+export function formatDiagnosticReportMarkdown(input) {
+    const snapshot = input.snapshot ?? null;
+    const filteredLines = Array.isArray(input.filteredLines)
+        ? input.filteredLines
+        : (snapshot?.lines ?? []);
+    const breakdown = summarizeLogBreakdown(snapshot);
+    const meta = snapshot?.metadata;
+    const sections = [
+        "# Stratomicon Diagnostic Report",
+        "",
+        `- Exported UTC: ${new Date().toISOString()}`,
+        `- App version: ${meta?.appVersion || "unknown"} (${meta?.platform || input.platformCapabilities?.platform || "unknown"})`,
+        `- Runtime mode: ${meta?.runtimeMode || "local_vault"} · Session: ${meta?.sessionId || "n/a"}`,
+        `- Vault slug: ${meta?.vaultId || "app"} · Active file: ${snapshot?.activeFileName || "none"}`,
+        `- Capture level: ${snapshot?.minimumLevel || "unknown"} · Include plugins: ${Boolean(snapshot?.includePlugins)}`,
+        `- Counts: ${snapshot?.totalEntries ?? 0} entries, ${snapshot?.warningCount ?? 0} warnings, ${snapshot?.errorCount ?? 0} errors, ${snapshot?.crashCount ?? 0} crashes`,
+        `- Buffer: ${formatByteSize(snapshot?.bufferBytes ?? 0)} / ${formatByteSize(snapshot?.maxFileBytes ?? 0)} · Pruned: ${snapshot?.prunedCount ?? 0} · Disk write errors: ${snapshot?.diskWriteErrors ?? 0}`,
+    ];
+    if (snapshot?.lastWriteError) {
+        sections.push(`- Last disk write error: ${snapshot.lastWriteError}`);
+    }
+    if (input.indexHealth) {
+        sections.push(
+            `- SQLite index: ${input.indexHealth.status} (rev ${input.indexHealth.revision ?? 0}, dirty ${Array.isArray(input.indexHealth.dirtyPaths) ? input.indexHealth.dirtyPaths.length : 0}, recovery=${Boolean(input.indexHealth.recoveryRequired)})`
+        );
+    }
+    if (input.lockTelemetry?.overall) {
+        const overall = input.lockTelemetry.overall;
+        sections.push(
+            `- CoreBridge locks: ${overall.count} ops (wait p95=${overall.p95WaitMs.toFixed(2)}ms, hold p95=${overall.p95HoldMs.toFixed(2)}ms, waits>20ms=${overall.waitOver20msCount})`
+        );
+    }
+    if (Array.isArray(input.plugins) && input.plugins.length > 0) {
+        const pluginTokens = input.plugins.map(
+            (plugin) => `${plugin.id}@${plugin.version ?? "?"}[${plugin.status}]`
+        );
+        sections.push(`- Plugins (${input.plugins.length}): ${pluginTokens.join(", ")}`);
+    }
+    if (breakdown.events.length > 0) {
+        sections.push("", "## Top Warning/Error Events");
+        for (const item of breakdown.events) {
+            sections.push(`- ${item.event}: ${item.errors} errors, ${item.warnings} warnings`);
+        }
+    }
+    const tail = filteredLines.slice(-100);
+    if (tail.length > 0) {
+        sections.push("", `## Recent Filtered Logs (${tail.length} of ${filteredLines.length})`, "```text");
+        for (const entry of tail) {
+            sections.push(entry.text);
+        }
+        sections.push("```");
+    }
+    return sections.join("\n");
 }
 
 /**
@@ -366,9 +603,9 @@ export function formatLogTimestamp(timestampUtc, mode = "utc", nowMs = Date.now(
 }
 
 /**
- * Evaluates whether a single log line matches active severity, source, and text/structured filters.
+ * Evaluates whether a single log line matches active severity, source, time-window, and text/structured filters.
  * @param {{ event?: string | null, fields?: Record<string, string>, isHeader?: boolean, level?: string | null, message?: string | null, seq?: number, sourceLabel?: string | null, text: string, timestampUtc?: string | null }} entry Log line.
- * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, minRank: number, normalizedQuery?: string, parsedQuery?: ParsedSearchQuery, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
+ * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, minRank: number, minTimestampMs?: number | null, normalizedQuery?: string, parsedQuery?: ParsedSearchQuery, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
  * @returns {boolean}
  */
 export function matchesLogLine(entry, criteria) {
@@ -377,12 +614,23 @@ export function matchesLogLine(entry, criteria) {
         criteria.parsedQuery ?? parseSearchQuery(criteria.normalizedQuery ?? "", false);
     const hasQuery = parsedQuery.tokens.length > 0;
     const minimumRank = criteria.minRank ?? 0;
+    const minTimestampMs =
+        typeof criteria.minTimestampMs === "number" && Number.isFinite(criteria.minTimestampMs)
+            ? criteria.minTimestampMs
+            : null;
 
     if (parsed.isHeader) {
+        if (minTimestampMs !== null) {
+            return false;
+        }
         if (hasQuery) {
             return matchesParsedQuery(parsed, parsedQuery);
         }
         return minimumRank === 0 && criteria.allSubsystemsSelected && criteria.allPluginsSelected;
+    }
+
+    if (minTimestampMs !== null && parsed.timestampMs !== null && parsed.timestampMs < minTimestampMs) {
+        return false;
     }
 
     const lineRank = LEVEL_RANK.get(parsed.level ?? "info") ?? 1;
@@ -538,6 +786,79 @@ export function registerKnownPluginIds(filterState, pluginIds) {
 }
 
 /**
+ * Summarizes warning, error, and crash counts by source and recurring event name in `O(N)`.
+ * @param {{ lines?: readonly LogLineEntry[] } | null | undefined} snapshot Active diagnostic log snapshot.
+ * @returns {LogBreakdownSummary}
+ */
+export function summarizeLogBreakdown(snapshot) {
+    const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
+    /** @type {Map<string, { crashes: number, errors: number, source: string, total: number, warnings: number }>} */
+    const bySource = new Map();
+    /** @type {Map<string, { count: number, errors: number, event: string, warnings: number }>} */
+    const byEvent = new Map();
+
+    for (const entry of lines) {
+        const parsed = parseLogEntry(entry);
+        if (parsed.isHeader) {
+            continue;
+        }
+        const level = parsed.level;
+        if (level !== "warn" && level !== "error" && level !== "crash") {
+            continue;
+        }
+        const sourceKey = parsed.sourceLabel || "UNKNOWN";
+        let sourceBucket = bySource.get(sourceKey);
+        if (!sourceBucket) {
+            sourceBucket = { crashes: 0, errors: 0, source: sourceKey, total: 0, warnings: 0 };
+            bySource.set(sourceKey, sourceBucket);
+        }
+        sourceBucket.total += 1;
+        if (level === "warn") {
+            sourceBucket.warnings += 1;
+        } else if (level === "crash") {
+            sourceBucket.crashes += 1;
+            sourceBucket.errors += 1;
+        } else {
+            sourceBucket.errors += 1;
+        }
+
+        if (parsed.event) {
+            let eventBucket = byEvent.get(parsed.event);
+            if (!eventBucket) {
+                eventBucket = { count: 0, errors: 0, event: parsed.event, warnings: 0 };
+                byEvent.set(parsed.event, eventBucket);
+            }
+            eventBucket.count += 1;
+            if (level === "warn") {
+                eventBucket.warnings += 1;
+            } else {
+                eventBucket.errors += 1;
+            }
+        }
+    }
+
+    const sources = [...bySource.values()]
+        .sort(
+            (left, right) =>
+                right.crashes - left.crashes ||
+                right.errors - left.errors ||
+                right.warnings - left.warnings ||
+                left.source.localeCompare(right.source)
+        )
+        .slice(0, MAX_BREAKDOWN_ITEMS);
+    const events = [...byEvent.values()]
+        .sort(
+            (left, right) =>
+                right.errors - left.errors ||
+                right.count - left.count ||
+                left.event.localeCompare(right.event)
+        )
+        .slice(0, MAX_BREAKDOWN_ITEMS);
+
+    return { events, sources };
+}
+
+/**
  * Toggles membership of `value` inside `targetSet`.
  * @param {Set<string>} targetSet Mutable selection set.
  * @param {string} value Token to toggle.
@@ -553,7 +874,7 @@ export function toggleSetEntry(targetSet, value) {
 /**
  * Validates and normalizes persisted `app-log` filter state, returning `null` on invalid data.
  * @param {{ data: unknown, version: number } | null | undefined} saved Persisted state envelope entry.
- * @returns {{ autoFollow: boolean, caseSensitive: boolean, minimumLevel: string, searchText: string, selectedPlugins: Array<string> | null, selectedSubsystems: Array<string> } | null}
+ * @returns {{ autoFollow: boolean, caseSensitive: boolean, minimumLevel: string, searchText: string, selectedPlugins: Array<string> | null, selectedSubsystems: Array<string>, timeWindow: LogTimeWindow } | null}
  */
 export function validateLogViewerFilterState(saved) {
     if (
@@ -586,6 +907,10 @@ export function validateLogViewerFilterState(saved) {
     if (!selectedPluginsResult.valid) {
         return null;
     }
+    const rawTimeWindow = typeof raw.timeWindow === "string" ? raw.timeWindow : "all";
+    const timeWindow = /** @type {LogTimeWindow} */ (
+        ALLOWED_TIME_WINDOWS.has(rawTimeWindow) ? rawTimeWindow : "all"
+    );
     return {
         autoFollow: raw.autoFollow !== false,
         caseSensitive: raw.caseSensitive === true,
@@ -596,6 +921,7 @@ export function validateLogViewerFilterState(saved) {
                 : "",
         selectedPlugins: selectedPluginsResult.value,
         selectedSubsystems,
+        timeWindow,
     };
 }
 
@@ -606,25 +932,29 @@ export function validateLogViewerFilterState(saved) {
  */
 function buildParsedLogEntry(entry) {
     const rawText = typeof entry?.text === "string" ? entry.text : "";
-    const isHeader = Boolean(entry?.isHeader) || rawText.startsWith("# ");
+    const isHeader =
+        Boolean(entry?.isHeader) ||
+        rawText.startsWith("===") ||
+        rawText.startsWith("@meta ");
     const seq = typeof entry?.seq === "number" && Number.isFinite(entry.seq) ? entry.seq : 0;
     const canonicalMatch = isHeader ? null : CANONICAL_LINE_PATTERN.exec(rawText);
-    const hasCanonicalPrefix = canonicalMatch !== null;
 
-    let timestampUtc =
+    const timestampUtc =
         typeof entry?.timestampUtc === "string" && entry.timestampUtc.length > 0
             ? entry.timestampUtc
             : (canonicalMatch?.[1] ?? null);
-    let level =
+    const level =
         typeof entry?.level === "string" && entry.level.length > 0
-            ? entry.level.toLowerCase()
+            ? entry.level.trim().toLowerCase()
             : canonicalMatch
-              ? canonicalMatch[2].toLowerCase()
+              ? canonicalMatch[2].trim().toLowerCase()
               : null;
-    let sourceLabel =
-        typeof entry?.sourceLabel === "string" && entry.sourceLabel.length > 0
-            ? entry.sourceLabel
-            : (canonicalMatch?.[3] ?? null);
+    const sourceLabel =
+        typeof entry?.sourceLabel === "string" && entry.sourceLabel.trim().length > 0
+            ? entry.sourceLabel.trim()
+            : canonicalMatch
+              ? canonicalMatch[3].trim()
+              : null;
 
     let event = typeof entry?.event === "string" && entry.event.length > 0 ? entry.event : null;
     let message =
@@ -646,6 +976,11 @@ function buildParsedLogEntry(entry) {
         }
     }
 
+    const parsedMs = timestampUtc ? Date.parse(timestampUtc) : Number.NaN;
+    const hasCanonicalPrefix =
+        canonicalMatch !== null ||
+        (!isHeader && timestampUtc !== null && level !== null && sourceLabel !== null);
+
     return {
         event,
         fields,
@@ -656,10 +991,11 @@ function buildParsedLogEntry(entry) {
         lowerSource: (sourceLabel ?? "").toLowerCase(),
         lowerText: rawText.toLowerCase(),
         message,
-        rawBody: canonicalMatch ? canonicalMatch[4].trimStart() : null,
+        rawBody: canonicalMatch ? canonicalMatch[4].trimStart() : formatStructuredBodyFallback(event, message, fields),
         seq,
         sourceLabel,
         text: rawText,
+        timestampMs: Number.isFinite(parsedMs) ? parsedMs : null,
         timestampUtc,
     };
 }
@@ -698,7 +1034,28 @@ function classifySearchToken(rawToken, negated, caseSensitive) {
                     value: rawValue.toLowerCase(),
                 };
             }
+            if (prefix === "min_ms" || prefix === "slow_ms") {
+                const parsedMs = Number(rawValue);
+                if (Number.isFinite(parsedMs) && parsedMs >= 0) {
+                    return {
+                        kind: "min_ms",
+                        minMs: parsedMs,
+                        negated,
+                        value: rawValue,
+                    };
+                }
+            }
+            if (prefix === "field" || prefix === "f") {
+                const fieldClause = parseFieldEqualsClause(rawValue, negated, caseSensitive);
+                if (fieldClause !== null) {
+                    return fieldClause;
+                }
+            }
         }
+    }
+    const bareFieldClause = parseFieldEqualsClause(rawToken, negated, caseSensitive);
+    if (bareFieldClause !== null) {
+        return bareFieldClause;
     }
     const value = stripWrappingQuotes(rawToken);
     if (value.length === 0) {
@@ -709,6 +1066,42 @@ function classifySearchToken(rawToken, negated, caseSensitive) {
         negated,
         value: caseSensitive ? value : value.toLowerCase(),
     };
+}
+
+/**
+ * Returns the index of the latest `diagnostic.marker` entry in `lines`, or `0` when none exists.
+ * @param {readonly LogLineEntry[]} lines Ordered log lines.
+ * @returns {number}
+ */
+function findLastMarkerIndex(lines) {
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const parsed = parseLogEntry(lines[index]);
+        if (!parsed.isHeader && parsed.event === DIAGNOSTIC_MARKER_EVENT) {
+            return index;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Synthesizes a concise body display string when structured fields exist without a canonical raw prefix.
+ * @param {string | null} event Event token.
+ * @param {string | null} message Optional message.
+ * @param {Record<string, string>} fields Structured key-value fields.
+ * @returns {string | null}
+ */
+function formatStructuredBodyFallback(event, message, fields) {
+    if (!event) {
+        return null;
+    }
+    const parts = [];
+    if (message) {
+        parts.push(`message="${message}"`);
+    }
+    for (const [key, value] of Object.entries(fields)) {
+        parts.push(`${key}=${value}`);
+    }
+    return parts.length > 0 ? `${event} | ${parts.join(" ")}` : event;
 }
 
 /**
@@ -726,8 +1119,17 @@ function matchesParsedQuery(parsed, query) {
                 matched = haystack.includes(token.value);
                 break;
             }
+            case "field": {
+                matched = matchesFieldToken(parsed.fields, token.fieldKey ?? "", token.value, query.caseSensitive);
+                break;
+            }
             case "level": {
                 matched = (parsed.level ?? "") === token.value;
+                break;
+            }
+            case "min_ms": {
+                const duration = resolveEntryDurationMs(parsed.fields);
+                matched = duration !== null && duration >= (token.minMs ?? 0);
                 break;
             }
             case "source": {
@@ -751,7 +1153,34 @@ function matchesParsedQuery(parsed, query) {
 }
 
 /**
- * Parses `<event> [message] [key=value ...]` from the body portion of a canonical log line.
+ * Checks whether a parsed entry's `fields` map matches a `key=value` filter token.
+ * @param {Record<string, string>} fields Entry field map.
+ * @param {string} targetKey Normalized key.
+ * @param {string} targetValue Normalized substring value.
+ * @param {boolean} caseSensitive True when matching preserves case.
+ * @returns {boolean}
+ */
+function matchesFieldToken(fields, targetKey, targetValue, caseSensitive) {
+    if (!fields || targetKey.length === 0) {
+        return false;
+    }
+    for (const [key, value] of Object.entries(fields)) {
+        const keyMatches = caseSensitive
+            ? key === targetKey
+            : key.toLowerCase() === targetKey;
+        if (!keyMatches) {
+            continue;
+        }
+        const candidateValue = caseSensitive ? String(value) : String(value).toLowerCase();
+        if (candidateValue.includes(targetValue)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Parses `<event>[ | ][message] [key=value ...]` from the body portion of a canonical log line.
  * @param {string} rawBody Trailing portion after `[SOURCE] `.
  * @returns {{ event: string | null, fields: Record<string, string>, message: string | null }}
  */
@@ -760,32 +1189,108 @@ function parseCanonicalBody(rawBody) {
     if (trimmed.length === 0) {
         return { event: null, fields: {}, message: null };
     }
-    const tokens = tokenizeBodyPreservingQuotes(trimmed);
-    if (tokens.length === 0) {
+    const pipeIndex = trimmed.indexOf(" | ");
+    const eventPart = pipeIndex >= 0 ? trimmed.slice(0, pipeIndex).trim() : null;
+    const payloadPart = pipeIndex >= 0 ? trimmed.slice(pipeIndex + 3).trim() : trimmed;
+    const tokens = tokenizeBodyPreservingQuotes(payloadPart);
+    if (eventPart === null && tokens.length === 0) {
         return { event: null, fields: {}, message: null };
     }
-    const event = tokens[0];
+    const event = eventPart !== null ? eventPart : tokens[0];
+    const startIndex = eventPart !== null ? 0 : 1;
     /** @type {Record<string, string>} */
     const fields = {};
     /** @type {Array<string>} */
     const messageTokens = [];
-    for (let index = 1; index < tokens.length; index += 1) {
+    /** @type {string | null} */
+    let explicitMessage = null;
+    for (let index = startIndex; index < tokens.length; index += 1) {
         const token = tokens[index];
         const eqIndex = token.indexOf("=");
         if (eqIndex > 0) {
             const key = token.slice(0, eqIndex);
-            if (/^[a-zA-Z0-9_.-]+$/.test(key) && key !== "__proto__" && key !== "constructor") {
-                fields[key] = stripWrappingQuotes(token.slice(eqIndex + 1));
+            if (FIELD_KEY_PATTERN.test(key) && !FORBIDDEN_FIELD_KEYS.has(key)) {
+                const value = stripWrappingQuotes(token.slice(eqIndex + 1));
+                if (key === "message" && explicitMessage === null) {
+                    explicitMessage = value;
+                } else {
+                    fields[key] = value;
+                }
                 continue;
             }
         }
         messageTokens.push(stripWrappingQuotes(token));
     }
     return {
-        event,
+        event: event || null,
         fields,
-        message: messageTokens.length > 0 ? messageTokens.join(" ") : null,
+        message: explicitMessage ?? (messageTokens.length > 0 ? messageTokens.join(" ") : null),
     };
+}
+
+/**
+ * Parses a `key=value` structured field clause when `key` is a valid non-prototype identifier.
+ * @param {string} rawClause Raw `key=value` token.
+ * @param {boolean} negated True when prefixed with `-`.
+ * @param {boolean} caseSensitive True when matching preserves case.
+ * @returns {SearchQueryToken | null}
+ */
+function parseFieldEqualsClause(rawClause, negated, caseSensitive) {
+    const eqIndex = rawClause.indexOf("=");
+    if (eqIndex <= 0) {
+        return null;
+    }
+    const rawKey = rawClause.slice(0, eqIndex).trim();
+    const rawValue = stripWrappingQuotes(rawClause.slice(eqIndex + 1));
+    if (
+        rawKey.length === 0 ||
+        rawValue.length === 0 ||
+        !FIELD_KEY_PATTERN.test(rawKey) ||
+        FORBIDDEN_FIELD_KEYS.has(rawKey)
+    ) {
+        return null;
+    }
+    return {
+        fieldKey: caseSensitive ? rawKey : rawKey.toLowerCase(),
+        kind: "field",
+        negated,
+        value: caseSensitive ? rawValue : rawValue.toLowerCase(),
+    };
+}
+
+/**
+ * Extracts the largest numeric millisecond latency field (`duration_ms`, `hold_ms`, `wait_ms`).
+ * @param {Record<string, string>} fields Entry fields map.
+ * @returns {number | null}
+ */
+function resolveEntryDurationMs(fields) {
+    let best = null;
+    for (const key of DURATION_FIELD_KEYS) {
+        const raw = fields[key];
+        if (typeof raw !== "string" || raw.length === 0) {
+            continue;
+        }
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 0 && (best === null || parsed > best)) {
+            best = parsed;
+        }
+    }
+    return best;
+}
+
+/**
+ * Finds the latest valid UTC timestamp millisecond value in `lines`, or `null` when none exist.
+ * @param {readonly LogLineEntry[]} lines Ordered log lines.
+ * @returns {number | null}
+ */
+function resolveLatestTimestampMs(lines) {
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const parsed = parseLogEntry(lines[index]);
+        if (!parsed.isHeader && parsed.timestampMs !== null) {
+            return parsed.timestampMs;
+        }
+    }
+    return null;
 }
 
 /**

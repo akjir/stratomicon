@@ -334,7 +334,7 @@ impl ChangeGroupService {
                 record.previewed_count = record.previewed_count.saturating_add(1);
             }
         }
-        record.entries.push(ChangeGroupEntry {
+        let entry = ChangeGroupEntry {
             after_revision: sanitize_and_bound_optional_text(
                 step.after_revision,
                 MAX_CHANGE_GROUP_ENTRY_REVISION_BYTES,
@@ -378,7 +378,28 @@ impl ChangeGroupService {
             ),
             step_index,
             timestamp: NomUtcTimestamp::now(),
-        });
+        };
+        if entry.outcome == ChangeGroupStepOutcome::Failed {
+            sink.record_log_lazy(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "change_group.step_failed",
+                entry.error_message.as_deref(),
+                |fields| {
+                    fields.insert("id".to_owned(), record.change_group_id.clone());
+                    fields.insert("step".to_owned(), step_index.to_string());
+                    fields.insert("operation".to_owned(), entry.operation.clone());
+                    fields.insert("entity_id".to_owned(), entry.entity_id.clone());
+                    if let Some(ref path) = entry.relative_path {
+                        fields.insert("path".to_owned(), path.clone());
+                    }
+                    if let Some(ref error_code) = entry.error_code {
+                        fields.insert("error_code".to_owned(), error_code.clone());
+                    }
+                },
+            );
+        }
+        record.entries.push(entry);
         emit_change_group_updated(sink, record);
     }
 

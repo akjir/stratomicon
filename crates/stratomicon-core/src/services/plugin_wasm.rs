@@ -106,17 +106,25 @@ impl PluginService {
         config: &mut ConfigService,
         sink: &mut EventLogSink<'_>,
     ) -> Result<(), CoreError> {
-        if current_vault_epoch != prepared.vault_epoch() {
-            return Err(CoreError::StaleVaultEpoch);
-        }
         let plugin_id = prepared.plugin_id();
-        self.registry().verify_command_executable(
-            plugin_id,
-            prepared.command(),
-            prepared.package_sha256(),
-        )?;
-        self.apply_wasm_config_mutations(plugin_id, response, config, sink)?;
-        self.apply_wasm_log_entries(plugin_id, response, sink);
+        if current_vault_epoch != prepared.vault_epoch() {
+            let error = CoreError::StaleVaultEpoch;
+            record_plugin_command_commit_failure(sink, plugin_id, prepared.command(), &error);
+            return Err(error);
+        }
+        if let Err(error) = self
+            .registry()
+            .verify_command_executable(plugin_id, prepared.command(), prepared.package_sha256())
+            .map_err(CoreError::from)
+        {
+            record_plugin_command_commit_failure(sink, plugin_id, prepared.command(), &error);
+            return Err(error);
+        }
+        if let Err(error) = self.apply_wasm_config_mutations(plugin_id, response, config, sink) {
+            record_plugin_command_commit_failure(sink, plugin_id, prepared.command(), &error);
+            return Err(error);
+        }
+        let guest_logs = self.apply_wasm_log_entries(plugin_id, response, sink);
         sink.record_log_lazy(
             LogLevel::Debug,
             &LogSource::CoreSubsystem(LogSubsystem::Plugin),
@@ -125,6 +133,7 @@ impl PluginService {
             |fields| {
                 fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
                 fields.insert("command".to_owned(), prepared.command().to_owned());
+                fields.insert("guest_logs".to_owned(), guest_logs.to_string());
             },
         );
         Ok(())
@@ -249,40 +258,43 @@ impl PluginService {
         )
     }
 
-    /// Records optional structured `"logs"` entries emitted by a WASM guest under `PLUGIN:<plugin_id>`.
+    /// Records optional structured `"logs"` entries emitted by a WASM guest under `PLUGIN:<plugin_id>`,
+    /// returning the number of guest entries accepted by the log store.
     fn apply_wasm_log_entries(
         &self,
         plugin_id: &str,
         response: &JsonValue,
         sink: &mut EventLogSink<'_>,
-    ) {
+    ) -> usize {
         let should_process = {
             let logger = sink.logger_mut();
             logger.is_enabled() && logger.includes_plugins()
         };
         if !should_process {
-            return;
+            return 0;
         }
         let Some(entries) = response
             .as_object()
             .and_then(|object| object.get("logs"))
             .and_then(JsonValue::as_array)
         else {
-            return;
+            return 0;
         };
         let allow_crash_level = self.registry().is_core_plugin(plugin_id);
         let source = LogSource::Plugin(plugin_id.to_owned());
-        let mut recorded_any = false;
+        let mut recorded_count: usize = 0;
         let store_updated = {
             let logger = sink.logger_mut();
             let revision_before = logger.summary_counts().revision;
             for entry in entries.iter().take(MAX_WASM_LOG_ENTRIES_PER_CALL) {
-                recorded_any |=
-                    record_single_wasm_log_entry(logger, &source, entry, allow_crash_level);
+                if record_single_wasm_log_entry(logger, &source, entry, allow_crash_level) {
+                    recorded_count = recorded_count.saturating_add(1);
+                }
             }
             logger.summary_counts().revision != revision_before
         };
-        sink.emit_log_update_if_recorded(recorded_any || store_updated);
+        sink.emit_log_update_if_recorded(recorded_count > 0 || store_updated);
+        recorded_count
     }
 
     /// Enriches a command payload with config (`config:read`) and binds an optional vault file (`file:read`).
@@ -337,4 +349,24 @@ impl PluginService {
             },
         ))
     }
+}
+
+/// Logs a sanitized warning when committing an off-lock WASM command fails policy, epoch, or config checks.
+fn record_plugin_command_commit_failure(
+    sink: &mut EventLogSink<'_>,
+    plugin_id: &str,
+    command: &str,
+    error: &CoreError,
+) {
+    sink.record_log_lazy(
+        LogLevel::Warn,
+        &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+        "plugin.command.commit_failed",
+        Some(error.public_message()),
+        |fields| {
+            fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+            fields.insert("command".to_owned(), command.to_owned());
+            fields.insert("error_code".to_owned(), error.code().to_owned());
+        },
+    );
 }
