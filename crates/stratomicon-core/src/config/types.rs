@@ -135,6 +135,7 @@ impl ConfigDocument {
             "tab_width".to_owned(),
             ConfigValue::Integer(i64::try_from(DEFAULT_EDITOR_TAB_WIDTH).unwrap_or(4)),
         );
+        editor.insert("word_wrap".to_owned(), ConfigValue::Bool(false));
         sections.insert(ConfigScope::Module("editor".to_owned()), editor);
 
         let mut history = BTreeMap::new();
@@ -1183,6 +1184,7 @@ mod tests {
             Some(&JsonValue::Bool(true))
         );
         assert_eq!(section_json.get("tab_width"), Some(&JsonValue::from(4)));
+        assert_eq!(section_json.get("word_wrap"), Some(&JsonValue::Bool(false)));
         assert_eq!(
             section_json,
             config_section_to_json(&document.get_section(&editor_scope))

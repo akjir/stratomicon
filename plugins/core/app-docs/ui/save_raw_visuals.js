@@ -18,6 +18,7 @@ import {
     syncRawLineNumbers,
 } from "./raw_editor.js";
 import { formatRawNomText, resolvePreservedCursorOffset } from "./raw_editor_editing.js";
+import { measureWrappedLineRows, syncRawEditorWrapMode } from "./raw_editor_wrap.js";
 import {
     clearRawValidationTimer,
     getActiveNomRelativePath,
@@ -126,7 +127,10 @@ export function jumpToRawError(runtime, paneId) {
     if (pane === null) {
         return false;
     }
-    const jumped = jumpToRawDiagnostic(pane.viewport, pane.activeNomDiagnostic);
+    const visualRowCounts = runtime.state.editorConfig.wordWrap
+        ? pane.rawLineNumbersCache.visualRowCounts ?? null
+        : null;
+    const jumped = jumpToRawDiagnostic(pane.viewport, pane.activeNomDiagnostic, visualRowCounts);
     if (jumped) {
         refreshRawMetrics(runtime, pane.paneId);
     }
@@ -151,9 +155,19 @@ export function refreshRawMetrics(runtime, paneId) {
     const cache = pane.rawLineNumbersCache;
     const diagnostic = pane.activeNomDiagnostic;
     const gutterCount = viewport.rawLineNumbersList?.childNodes?.length ?? 0;
+    const wordWrap = Boolean(runtime.state.editorConfig.wordWrap);
+    const tabWidth = runtime.state.editorConfig.tabWidth;
+    const currentWidthPx = wordWrap && Number.isFinite(textarea.clientWidth) ? textarea.clientWidth : 0;
+    const expectsWrappedLayout = wordWrap && currentWidthPx > 0;
+    const wrapLayoutUnchanged =
+        Boolean(cache.wasWrapped) === expectsWrappedLayout &&
+        (!expectsWrappedLayout ||
+            (pane.rawWrapMeasureCache?.measureWidthPx === currentWidthPx &&
+                pane.rawWrapMeasureCache?.tabWidth === tabWidth));
     const textUnchanged = cache.lastText === text;
     if (
         textUnchanged &&
+        wrapLayoutUnchanged &&
         cache.lastCursorOffset === cursorOffset &&
         cache.lastSelectionEnd === selectionEnd &&
         cache.lineCount === gutterCount &&
@@ -171,6 +185,7 @@ export function refreshRawMetrics(runtime, paneId) {
     if (!textUnchanged || !viewport.rawByteCount.textContent) {
         viewport.rawByteCount.textContent = formatByteCount(text);
     }
+    const visualRowCounts = resolvePaneVisualRowCounts(runtime, pane, text);
     syncRawLineNumbers(
         runtime.documentObject,
         viewport,
@@ -178,7 +193,8 @@ export function refreshRawMetrics(runtime, paneId) {
         diagnostic,
         cache,
         metrics.line,
-        metrics.lineCount
+        metrics.lineCount,
+        visualRowCounts
     );
     cache.lastText = text;
     cache.lastCursorOffset = cursorOffset;
@@ -346,11 +362,16 @@ export function syncRawEditorVisuals(runtime, options = {}, paneId) {
     const text = viewport.rawNomEditor.value ?? "";
     const diagnostic = pane.activeNomDiagnostic;
     const dirty = isRawDirty(runtime, pane.paneId);
+    const wordWrap = Boolean(state.editorConfig.wordWrap);
 
     syncRawEditorTabSize(viewport, state.editorConfig.tabWidth);
+    syncRawEditorWrapMode(viewport, wordWrap);
+    syncRawWrapResizeObserver(runtime, pane, wordWrap);
     const layer2Notice = buildRawLayer2Notice(pane);
     syncRawErrorOverlay(viewport, diagnostic, null, layer2Notice);
+    let visualRowCounts = wordWrap ? pane.rawLineNumbersCache.visualRowCounts ?? null : null;
     if (!options.skipLineNumbers) {
+        visualRowCounts = resolvePaneVisualRowCounts(runtime, pane, text);
         const cursorOffset = Number.isFinite(viewport.rawNomEditor.selectionStart)
             ? viewport.rawNomEditor.selectionStart
             : 0;
@@ -362,18 +383,103 @@ export function syncRawEditorVisuals(runtime, options = {}, paneId) {
             diagnostic,
             pane.rawLineNumbersCache,
             metrics.line,
-            metrics.lineCount
+            metrics.lineCount,
+            visualRowCounts
         );
+        pane.rawLineNumbersCache.lastText = text;
         pane.rawLineNumbersCache.lastDiagnostic = diagnostic ?? null;
     }
-    syncRawErrorHighlight(documentObject, viewport, text, diagnostic);
+    syncRawErrorHighlight(documentObject, viewport, text, diagnostic, visualRowCounts);
 
     const rawLocked = isRawModeLocked(pane, dirty);
     updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
     syncRawToolbarControls(viewport, pane, state.editorConfig, dirty, rawLocked);
 
     if (options.scrollToError && diagnostic !== null) {
-        scrollRawErrorIntoView(viewport, diagnostic);
+        scrollRawErrorIntoView(viewport, diagnostic, visualRowCounts);
+    }
+}
+
+/**
+ * Measures wrapped visual row counts for `pane` when word wrap is enabled, returning `null` otherwise.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {string} text Current raw `.nom` text.
+ * @returns {Array<number> | null}
+ */
+function resolvePaneVisualRowCounts(runtime, pane, text) {
+    if (!runtime.state.editorConfig.wordWrap || !pane.viewport) {
+        return null;
+    }
+    const tabWidth = runtime.state.editorConfig.tabWidth;
+    syncRawEditorTabSize(pane.viewport, tabWidth);
+    syncRawEditorWrapMode(pane.viewport, true);
+    return measureWrappedLineRows(
+        runtime.documentObject,
+        pane.viewport,
+        text,
+        tabWidth,
+        pane.rawWrapMeasureCache
+    );
+}
+
+/**
+ * Attaches or disconnects the lazy per-pane width observer for wrapped Raw `.nom` line measurement.
+ * Keeps zero observer overhead while word wrap is disabled.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {boolean} wordWrap Whether word wrap is currently enabled.
+ */
+function syncRawWrapResizeObserver(runtime, pane, wordWrap) {
+    if (!wordWrap) {
+        if (pane.rawWrapResizeObserver !== null && pane.rawWrapResizeObserver !== undefined) {
+            pane.rawWrapResizeObserver.disconnect();
+            pane.rawWrapResizeObserver = null;
+        }
+        return;
+    }
+    if (pane.rawWrapResizeObserver !== null && pane.rawWrapResizeObserver !== undefined) {
+        return;
+    }
+    const textarea = pane.viewport?.rawNomEditor ?? null;
+    if (!textarea) {
+        return;
+    }
+    const handleResize = () => {
+        if (
+            runtime.disposed ||
+            pane.viewport === null ||
+            !pane.rawMode ||
+            !runtime.state.editorConfig.wordWrap
+        ) {
+            return;
+        }
+        const currentWidth = Number.isFinite(textarea.clientWidth) ? textarea.clientWidth : 0;
+        if (currentWidth <= 0 || currentWidth === pane.rawWrapMeasureCache?.measureWidthPx) {
+            return;
+        }
+        syncRawEditorVisuals(runtime, {}, pane.paneId);
+    };
+    const { globalObject } = runtime;
+    const ResizeObserverConstructor =
+        typeof globalObject?.ResizeObserver === "function" ? globalObject.ResizeObserver : null;
+    if (ResizeObserverConstructor !== null) {
+        const observer = new ResizeObserverConstructor(handleResize);
+        observer.observe(textarea);
+        pane.rawWrapResizeObserver = {
+            disconnect() {
+                observer.disconnect();
+            },
+        };
+        return;
+    }
+    if (typeof globalObject?.addEventListener === "function") {
+        globalObject.addEventListener("resize", handleResize);
+        pane.rawWrapResizeObserver = {
+            disconnect() {
+                globalObject.removeEventListener?.("resize", handleResize);
+            },
+        };
     }
 }
 
@@ -455,7 +561,7 @@ async function runLiveRawValidation(runtime, pane, requestSeq) {
  */
 function syncRawToolbarControls(viewport, pane, editorConfig, dirty, rawLocked) {
     const readOnly = !pane.editMode;
-    const { autoFormat, tabWidth } = editorConfig;
+    const { autoFormat, tabWidth, wordWrap } = editorConfig;
 
     if (viewport.rawEditActions) {
         viewport.rawEditActions.hidden = readOnly;
@@ -479,6 +585,12 @@ function syncRawToolbarControls(viewport, pane, editorConfig, dirty, rawLocked) 
     if (viewport.rawDirtyBadge) {
         viewport.rawDirtyBadge.textContent = dirty ? "Unsaved" : "Saved";
         viewport.rawDirtyBadge.classList?.toggle("raw-dirty-pill-unsaved", dirty);
+    }
+    if (viewport.rawWrapButton) {
+        const wrapEnabled = Boolean(wordWrap);
+        viewport.rawWrapButton.textContent = wrapEnabled ? "Wrap: On" : "Wrap: Off";
+        viewport.rawWrapButton.setAttribute("aria-pressed", String(wrapEnabled));
+        viewport.rawWrapButton.classList?.toggle("raw-wrap-button-active", wrapEnabled);
     }
     if (viewport.rawIndentButton) {
         viewport.rawIndentButton.textContent =

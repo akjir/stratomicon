@@ -24,13 +24,24 @@ test("normalizeEditorConfig and normalizeTabWidth enforce safe defaults and 1..8
     assert.equal(MAX_EDITOR_TAB_WIDTH, 8);
     assert.deepEqual(normalizeEditorConfig(null), DEFAULT_EDITOR_CONFIG);
     assert.deepEqual(normalizeEditorConfig({}), DEFAULT_EDITOR_CONFIG);
+    assert.equal(DEFAULT_EDITOR_CONFIG.wordWrap, false);
     assert.deepEqual(
-        normalizeEditorConfig({ auto_format: false, auto_indent: false, tab_width: 2 }),
-        { autoFormat: false, autoIndent: false, tabWidth: 2 }
+        normalizeEditorConfig({
+            auto_format: false,
+            auto_indent: false,
+            tab_width: 2,
+            word_wrap: true,
+        }),
+        { autoFormat: false, autoIndent: false, tabWidth: 2, wordWrap: true }
     );
     assert.deepEqual(
-        normalizeEditorConfig({ autoFormat: true, autoIndent: false, tabWidth: 6 }),
-        { autoFormat: true, autoIndent: false, tabWidth: 6 }
+        normalizeEditorConfig({
+            autoFormat: true,
+            autoIndent: false,
+            tabWidth: 6,
+            wordWrap: true,
+        }),
+        { autoFormat: true, autoIndent: false, tabWidth: 6, wordWrap: true }
     );
     assert.equal(normalizeTabWidth(0), 4);
     assert.equal(normalizeTabWidth(-3), 4);

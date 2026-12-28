@@ -922,6 +922,7 @@ export function createFakeTransport(transportOptions = {}) {
                 auto_format: true,
                 auto_indent: true,
                 tab_width: 4,
+                word_wrap: false,
                 ...(transportOptions.editorConfig ?? {}),
             },
             history: {

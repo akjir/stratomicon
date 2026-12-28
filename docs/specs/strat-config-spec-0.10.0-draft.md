@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directive:** `config`
 
-This specification defines the **Stratomicon Configuration (`STRAT-CONFIG 0.10.0-draft`)** Layer 2 entity format, three-tier storage and precedence model (`device`, `vault_shared`, `vault_local`), Core module sections (including `global.theme` values `dark`, `light`, and `system`; per-vault `core.excluded_paths` vault exclusion rules; per-vault `local_only` `app.restore_workspace_state`; `device_only` `app.reduced_motion`, `app.ribbon_order`, `app.ui_density`, `app.window_frame`, `app.window_header_mode`, and `link-handling`), plugin configuration ownership (including optional explicit `vault_local` plugin config tier targeting subject to manifest `tier_policy`) and `STRAT-RULESET` schema integration, manifest-declared Core module writers (`config_modules`), least-privilege capability-gated plugin access control, resource bounds and anti-DoS quotas, secret hygiene, atomic sparse persistence, and a deterministic `NOM Sync 1.0.0` block-internal merge extension. This revision is purely additive over `STRAT-CONFIG 0.9.0`: on-disk files remain backward-compatible with `config_spec 0.8.0` and default omitted `core.excluded_paths` to empty, `global.theme` to `dark`, `app.reduced_motion` to `system`, `app.restore_workspace_state` to `true`, `app.ribbon_order` to empty, `app.ui_density` to `comfortable`, and `app.window_header_mode` to `pinned`.
+This specification defines the **Stratomicon Configuration (`STRAT-CONFIG 0.10.0-draft`)** Layer 2 entity format, three-tier storage and precedence model (`device`, `vault_shared`, `vault_local`), Core module sections (including `global.theme` values `dark`, `light`, and `system`; per-vault `core.excluded_paths` vault exclusion rules; per-vault `local_only` `app.restore_workspace_state`; `device_only` `app.reduced_motion`, `app.ribbon_order`, `app.ui_density`, `app.window_frame`, `app.window_header_mode`, and `link-handling`), plugin configuration ownership (including optional explicit `vault_local` plugin config tier targeting subject to manifest `tier_policy`) and `STRAT-RULESET` schema integration, manifest-declared Core module writers (`config_modules`), least-privilege capability-gated plugin access control, resource bounds and anti-DoS quotas, secret hygiene, atomic sparse persistence, and a deterministic `NOM Sync 1.0.0` block-internal merge extension. This revision is purely additive over `STRAT-CONFIG 0.9.0`: on-disk files remain backward-compatible with `config_spec 0.8.0` and default omitted `core.excluded_paths` to empty, `editor.word_wrap` to `false`, `global.theme` to `dark`, `app.reduced_motion` to `system`, `app.restore_workspace_state` to `true`, `app.ribbon_order` to empty, `app.ui_density` to `comfortable`, and `app.window_header_mode` to `pinned`.
 
 Base lexical syntax, four-level structural framing, identifier generation, canonical addressing, base bounds, and canonical byte serialization are defined in [NOM Base 1.0.0](nom-base-spec-1.0.0.md). Synchronization revision rules and six-step reconciliation are defined in [NOM Sync 1.0.0](nom-sync-spec-1.0.0.md). Declarative schema compilation and read-only validation are defined in [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md). Plugin packaging, manifest delivery, OS keychain credential storage, WebDAV transport engine options beyond `NOM Sync` tombstone retention, and UI widget layouts are outside this specification and belong to companion specifications.
 
@@ -240,6 +240,7 @@ Every built-in Core module section below defines its canonical fields, types, co
 - `auto_format` (`bool`, default `true`): When `true`, saving valid `.nom` source in Raw Edit mode canonicalizes indentation using `tab_width` spaces while preserving `#` comments and quoted content. When `false`, valid raw `.nom` writes verbatim. Invalid raw `.nom` saves always write exact raw bytes.
 - `auto_indent` (`bool`, default `true`): Enables brace-aware `Enter` indentation and automatic `}` outdent in Raw Edit mode.
 - `tab_width` (`int`, `range 1 8`, default `4`): Number of spaces inserted by `Tab`, removed by `Shift+Tab`, and used by raw formatting. On write, values outside `1..=8` fail validation (`ConfigValidationFailed`). On hand-edited load, out-of-range values emit `ValueOutOfRange` (`Error`) in `ValidationReport` and fall back deterministically to default `4` per `STRAT-CONFIG-014`.
+- `word_wrap` (`bool`, default `false`): Enables soft word wrapping in Raw `.nom` view and edit modes with gutter continuation markers and full logical-line active highlight.
 
 #### 5. `file-handling` (`device_only`)
 
@@ -365,7 +366,7 @@ Plugins MUST NEVER access `config.nom` files directly on disk. Every configurati
    - Required for any plugin to read configuration via `plugin_get_config_option`, `plugin_get_config_block`, or WASM guest `"config"` snapshot injection.
    - **Least-Privilege External Read Scope:** An **External** plugin holding `config:read` MUST ONLY be permitted to read:
      1. Its own `<plugin_id>::*` block(s) (resolved `EffectiveConfig` or explicit tier view);
-     2. The safe public host sections: `global` (`language`, `theme`) and `editor` (`auto_format`, `auto_indent`, `tab_width`).
+     2. The safe public host sections: `global` (`language`, `theme`) and `editor` (`auto_format`, `auto_indent`, `tab_width`, `word_wrap`).
    - Attempts by an **External** plugin to read `app`, `core`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`, or any other plugin's `<other_id>::*` scope MUST fail with `ConfigScopeForbidden`.
    - WASM guest payload injection (`"config"`) for External plugins MUST include ONLY that plugin's own resolved `<plugin_id>::*` scopes plus the read-only `global` and `editor` slices.
    - **Verified Core Plugin Read Scope:** Verified first-party **Core** plugins (`origin == Core`, verified against the host Core SHA-256 whitelist) holding `config:read` MAY read Core module sections required by first-party UI surfaces (`app`, `global`, `core`, `editor`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`) and their own `<plugin_id>::*` scopes.
@@ -892,6 +893,14 @@ ruleset 2cFgHjKlMn 2026-12-05T12:00:00Z {
                 default 4
             }
         }
+        field word_wrap {
+            name word_wrap
+            cardinality 0 1
+            arg 1 {
+                type bool
+                default false
+            }
+        }
     }
 
     block_rule blk-file-handling 2026-12-05T12:00:00Z {
@@ -1165,6 +1174,7 @@ Upgrading from `STRAT-CONFIG 0.9.0` to `STRAT-CONFIG 0.10.0` is purely additive 
 
 1. **Unchanged On-Disk Schema Header:** Config files across all tiers retain `config_spec 0.8.0`. Existing `config.nom` files authored under `0.8.0` or `0.9.0` load cleanly without errors or file mutation.
 2. **Additive Defaults, Sections, and Plugin Tier Targeting:**
+   - `editor.word_wrap` (`portable`, `bool`) defaults to `false` when omitted.
    - `global.theme` adds enum member `system` alongside `dark` and `light`; omitted `global.theme` continues to resolve to `dark`.
    - `app.ui_density` (`device_only`, enum `comfortable` | `compact`) defaults to `comfortable` when omitted.
    - `app.reduced_motion` (`device_only`, enum `system` | `reduce` | `no-preference`) defaults to `system` when omitted.

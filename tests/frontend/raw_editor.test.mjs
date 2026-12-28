@@ -12,10 +12,21 @@ import {
     parseFallbackDiagnosticFromError,
     resolveLineHighlightSegments,
     scrollRawErrorIntoView,
+    syncRawActiveLineHighlight,
     syncRawEditorScroll,
     syncRawErrorHighlight,
     syncRawLineNumbers,
 } from "../../plugins/core/app-docs/ui/raw_editor.js";
+import {
+    RAW_WRAP_CONTINUATION_GLYPH,
+    computeVisualLineHeightPx,
+    computeVisualLineTopPx,
+    createRawWrapMeasureCache,
+    measureWrappedLineRows,
+    resetRawWrapMeasureCache,
+    syncRawEditorWrapMode,
+    visualRowCountsEqual,
+} from "../../plugins/core/app-docs/ui/raw_editor_wrap.js";
 import {
     WELCOME_ENTITY_ID,
     createFakeTransport,
@@ -1019,4 +1030,419 @@ test("computeUtf8ByteLength matches TextEncoder and syncRawLineNumbers updates g
     assert.equal(rawLineNumbersList.childNodes[1], line2Node);
     assert.equal(line2Node.classList.contains("raw-line-number-error"), false);
     assert.equal(line2Node.getAttribute("data-error-line"), null);
+});
+
+test("raw_editor_wrap computes visual row offsets, measures wrapped rows in batches, and renders gutter continuation markers + active band", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const dom = buildRawEditorDom(documentObject);
+
+    // 1. Pure visual-row geometry helpers
+    const rowCounts = [1, 3, 1, 2];
+    assert.equal(computeVisualLineTopPx(1, rowCounts), 0);
+    assert.equal(computeVisualLineTopPx(2, rowCounts), 21);
+    assert.equal(computeVisualLineTopPx(3, rowCounts), 84);
+    assert.equal(computeVisualLineTopPx(4, rowCounts), 105);
+    assert.equal(computeVisualLineHeightPx(2, rowCounts), 63);
+    assert.equal(computeVisualLineHeightPx(3, rowCounts), 21);
+    assert.equal(computeVisualLineTopPx(3, null), 42);
+    assert.equal(visualRowCountsEqual([1, 3, 1], [1, 3, 1]), true);
+    assert.equal(visualRowCountsEqual([1, 3, 1], [1, 2, 1]), false);
+
+    // 2. Wrap mode toggles frame class, textarea wrap attr, and clears stale horizontal scroll
+    dom.rawNomEditor.scrollLeft = 45;
+    syncRawEditorWrapMode(dom, true);
+    assert.equal(dom.rawEditorFrame.classList.contains("raw-editor-frame-wrap"), true);
+    assert.equal(dom.rawNomEditor.getAttribute("wrap"), "soft");
+    assert.equal(dom.rawNomEditor.scrollLeft, 0);
+
+    // 3. Batched mirror measurement uses fast-path for short ASCII lines and caches long lines per width/tabWidth
+    dom.rawNomEditor.clientWidth = 240;
+    let measureCalls = 0;
+    const originalReplaceChildren = dom.rawWrapMeasure.replaceChildren.bind(dom.rawWrapMeasure);
+    dom.rawWrapMeasure.replaceChildren = (...nodes) => {
+        originalReplaceChildren(...nodes);
+        for (const child of dom.rawWrapMeasure.childNodes) {
+            if (child.className === "raw-wrap-measure-probe") {
+                child.offsetWidth = 80; // 8px per char -> ~23 safe fast-path columns
+            } else if (child.className === "raw-wrap-measure-line") {
+                measureCalls += 1;
+                const rows = Math.max(1, Math.ceil((child.textContent ?? "").length / 26));
+                child.offsetHeight = rows * RAW_EDITOR_LINE_HEIGHT_PX;
+            }
+        }
+    };
+    const measureCache = createRawWrapMeasureCache();
+    const wrappedSample = [
+        "NOM 1.0.0",
+        '    body "Long prose sentence that wraps cleanly onto three visual rows inside a narrow pane"',
+        "}",
+        '    body "Second wrapped line with forty-eight chars total"',
+    ].join("\n");
+    const measured = measureWrappedLineRows(documentObject, dom, wrappedSample, 4, measureCache);
+    assert.deepEqual(measured, [1, 4, 1, 3]);
+    assert.equal(measureCalls, 2, "only lines exceeding the fast-path column threshold should be DOM-measured");
+    assert.equal(dom.rawWrapMeasure.childNodes.length, 0, "measure host must clear probe nodes after batch");
+    assert.equal(dom.rawEditorFrame.style.getPropertyValue("--raw-wrap-content-width"), "240px");
+
+    // Second call with identical width/tabWidth hits line cache with zero DOM measurements
+    measureCalls = 0;
+    const cachedMeasured = measureWrappedLineRows(documentObject, dom, wrappedSample, 4, measureCache);
+    assert.deepEqual(cachedMeasured, [1, 4, 1, 3]);
+    assert.equal(measureCalls, 0);
+
+    // 4. Gutter renders primary line number + (rows - 1) continuation `↪` markers and full active-line band
+    const cache = { activeLine: 0, errorEndLine: 0, errorStartLine: 0, lineCount: 0 };
+    syncRawLineNumbers(documentObject, dom, wrappedSample, null, cache, 2, 4, measured);
+    const line1Cell = dom.rawLineNumbersList.childNodes[0];
+    const line2Cell = dom.rawLineNumbersList.childNodes[1];
+    assert.equal(line1Cell.classList.contains("raw-line-number-wrapped"), false);
+    assert.equal(line1Cell.textContent, "1");
+    assert.equal(line2Cell.classList.contains("raw-line-number-wrapped"), true);
+    assert.equal(line2Cell.classList.contains("raw-line-number-active"), true);
+    assert.equal(line2Cell.getAttribute("data-wrap-rows"), "4");
+    assert.equal(line2Cell.style.height, `${4 * RAW_EDITOR_LINE_HEIGHT_PX}px`);
+    assert.equal(line2Cell.querySelector(".raw-line-number-primary")?.textContent, "2");
+    const continuationNodes = line2Cell.querySelectorAll(".raw-line-number-continuation");
+    assert.equal(continuationNodes.length, 3);
+    assert.equal(continuationNodes[0].textContent, RAW_WRAP_CONTINUATION_GLYPH);
+
+    // Active-line highlight band covers all 4 visual rows of line 2 and syncs on scroll
+    assert.equal(dom.rawActiveLineHighlight.hidden, false);
+    assert.equal(
+        dom.rawActiveLineHighlight.classList.contains("raw-active-line-highlight-wrapped"),
+        true
+    );
+    assert.equal(dom.rawActiveLineHighlight.style.height, `${4 * RAW_EDITOR_LINE_HEIGHT_PX}px`);
+    assert.equal(dom.rawActiveLineHighlight.dataset.topPx, "21");
+    dom.rawNomEditor.scrollTop = 10;
+    syncRawEditorScroll(dom);
+    assert.equal(dom.rawActiveLineHighlight.style.transform, "translateY(11px)");
+
+    // 5. Error highlight spacer and error scroll account for cumulative wrapped rows above line 4
+    const line4Diag = {
+        code: "nom_unexpected_token",
+        endColumn: 10,
+        endLine: 4,
+        endOffset: 120,
+        message: "Error on line 4",
+        startColumn: 5,
+        startLine: 4,
+        startOffset: 115,
+    };
+    syncRawErrorHighlight(documentObject, dom, wrappedSample, line4Diag, measured);
+    assert.equal(
+        dom.rawEditorHighlights.querySelector(".raw-highlight-spacer")?.style.height,
+        `${(1 + 4 + 1) * RAW_EDITOR_LINE_HEIGHT_PX}px`
+    );
+    dom.rawNomEditor.clientHeight = 80;
+    dom.rawNomEditor.scrollTop = 0;
+    scrollRawErrorIntoView(dom, line4Diag, measured);
+    assert.equal(
+        dom.rawNomEditor.scrollTop,
+        (1 + 4 + 1) * RAW_EDITOR_LINE_HEIGHT_PX - RAW_EDITOR_LINE_HEIGHT_PX * 2
+    );
+
+    // 6. Disabling wrap resets gutter cells cleanly back to single-row plain text nodes
+    syncRawEditorWrapMode(dom, false);
+    syncRawLineNumbers(documentObject, dom, wrappedSample, null, cache, 2, 4, null);
+    assert.equal(dom.rawEditorFrame.classList.contains("raw-editor-frame-wrap"), false);
+    assert.equal(dom.rawNomEditor.getAttribute("wrap"), "off");
+    assert.equal(dom.rawLineNumbersList.childNodes[1].classList.contains("raw-line-number-wrapped"), false);
+    assert.equal(dom.rawLineNumbersList.childNodes[1].textContent, "2");
+    assert.equal(dom.rawLineNumbersList.childNodes[1].style.height, "");
+    syncRawActiveLineHighlight(dom, 0, null);
+    assert.equal(dom.rawActiveLineHighlight.hidden, true);
+});
+
+test("Raw word wrap defaults off, toggles via toolbar pill, Alt+Z (including Read-only), and Settings -> Editor", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        autoSaveDebounceMs: 20,
+        documentObject,
+        globalObject: createTestGlobal(),
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+
+    // Switch directly to Read-only Raw view (no Edit mode yet)
+    documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const wrapButton = documentObject.getElementById("raw-wrap-button");
+    const rawFrame = documentObject.getElementById("raw-editor-frame");
+    const rawEditor = documentObject.getElementById("raw-nom-editor");
+
+    assert.equal(wrapButton.textContent, "Wrap: Off");
+    assert.equal(wrapButton.getAttribute("aria-pressed"), "false");
+    assert.equal(rawFrame.classList.contains("raw-editor-frame-wrap"), false);
+    assert.equal(rawEditor.getAttribute("wrap"), "off");
+
+    // Clicking toolbar pill enables word wrap and persists `editor.word_wrap = true`
+    wrapButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(wrapButton.textContent, "Wrap: On");
+    assert.equal(wrapButton.getAttribute("aria-pressed"), "true");
+    assert.equal(wrapButton.classList.contains("raw-wrap-button-active"), true);
+    assert.equal(rawFrame.classList.contains("raw-editor-frame-wrap"), true);
+    assert.equal(rawEditor.getAttribute("wrap"), "soft");
+
+    // Pressing Alt+Z inside Read-only Raw editor toggles wrap back off and prevents default
+    let altZPrevented = false;
+    rawEditor.dispatchEvent({
+        altKey: true,
+        ctrlKey: false,
+        defaultPrevented: false,
+        isComposing: false,
+        key: "z",
+        metaKey: false,
+        preventDefault() {
+            altZPrevented = true;
+            this.defaultPrevented = true;
+        },
+        shiftKey: false,
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(altZPrevented, true, "Alt+Z inside Raw editor must preventDefault to avoid tile layout undo");
+    assert.equal(wrapButton.textContent, "Wrap: Off");
+    assert.equal(rawFrame.classList.contains("raw-editor-frame-wrap"), false);
+
+    // Toggling via Settings -> Editor checkbox updates mounted Raw editor and persists config
+    const { buildEditorSettingsDom, createEditorSettingsController } = await import(
+        "../../plugins/core/app-docs/ui/editor_settings_view.js"
+    );
+    const settingsHost = documentObject.createElement("div");
+    let capturedUpdate = null;
+    const settingsController = createEditorSettingsController({
+        documentObject,
+        getEditorConfig: () => ({ autoFormat: true, autoIndent: true, tabWidth: 4, wordWrap: false }),
+        onUpdateOption: async (key, value) => {
+            capturedUpdate = { key, value };
+        },
+    });
+    const unmountSettings = settingsController.mount(settingsHost);
+    t.after(() => unmountSettings());
+    const wordWrapCheckbox = settingsHost.querySelector("#settings-editor-word-wrap");
+    assert.ok(wordWrapCheckbox, "Editor settings must render word wrap checkbox");
+    assert.equal(wordWrapCheckbox.checked, false);
+    wordWrapCheckbox.checked = true;
+    wordWrapCheckbox.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.deepEqual(capturedUpdate, { key: "word_wrap", value: true });
+    assert.ok(buildEditorSettingsDom(documentObject).wordWrapCheckbox);
+});
+
+test("Raw word wrap lazily attaches a ResizeObserver, re-measures on width change, and disconnects on disable or dispose", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    /** @type {Array<{ callback: () => void, disconnected: boolean, targets: Array<unknown> }>} */
+    const observers = [];
+    class FakeResizeObserver {
+        constructor(callback) {
+            this.record = { callback, disconnected: false, targets: [] };
+            observers.push(this.record);
+        }
+        observe(target) {
+            this.record.targets.push(target);
+        }
+        disconnect() {
+            this.record.disconnected = true;
+        }
+    }
+    const app = mountApp({
+        autoSaveDebounceMs: 20,
+        documentObject,
+        globalObject: { ...createTestGlobal(), ResizeObserver: FakeResizeObserver },
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+    documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const rawEditor = documentObject.getElementById("raw-nom-editor");
+    const rawWrapMeasure = documentObject.getElementById("raw-wrap-measure");
+    const rawFrame = documentObject.getElementById("raw-editor-frame");
+    const wrapButton = documentObject.getElementById("raw-wrap-button");
+
+    assert.equal(
+        observers.some((entry) => entry.targets.includes(rawEditor)),
+        false,
+        "word wrap disabled must not attach a ResizeObserver to #raw-nom-editor"
+    );
+
+    const originalReplaceChildren = rawWrapMeasure.replaceChildren.bind(rawWrapMeasure);
+    rawWrapMeasure.replaceChildren = (...nodes) => {
+        originalReplaceChildren(...nodes);
+        const charsPerRow = Math.max(8, Math.floor((rawEditor.clientWidth - 18) / 8));
+        for (const child of rawWrapMeasure.childNodes) {
+            if (child.className === "raw-wrap-measure-probe") {
+                child.offsetWidth = 80;
+            } else if (child.className === "raw-wrap-measure-line") {
+                const rows = Math.max(1, Math.ceil((child.textContent ?? "").length / charsPerRow));
+                child.offsetHeight = rows * RAW_EDITOR_LINE_HEIGHT_PX;
+            }
+        }
+    };
+
+    rawEditor.clientWidth = 420;
+    wrapButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const wrapObserver = observers.find((entry) => entry.targets.includes(rawEditor));
+    assert.ok(wrapObserver, "enabling word wrap must observe #raw-nom-editor");
+    assert.equal(wrapObserver.disconnected, false);
+    assert.equal(rawFrame.style.getPropertyValue("--raw-wrap-content-width"), "420px");
+
+    // Narrowing the tile triggers ResizeObserver re-measurement
+    rawEditor.clientWidth = 220;
+    wrapObserver.callback();
+    assert.equal(rawFrame.style.getPropertyValue("--raw-wrap-content-width"), "220px");
+
+    // Toggling word wrap off disconnects the observer immediately
+    wrapButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(wrapObserver.disconnected, true);
+});
+
+test("wrapped gutter diff preserves surviving DOM nodes across line insertions/deletions and enforces strict wrap cache bounds", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const dom = buildRawEditorDom(documentObject);
+    const cache = { activeLine: 0, errorEndLine: 0, errorStartLine: 0, lineCount: 0 };
+
+    // 1. Initial wrapped render with 3 lines (line 2 wraps to 3 rows)
+    syncRawLineNumbers(documentObject, dom, "a\nb\nc", null, cache, 2, 3, [1, 3, 1]);
+    const line1Node = dom.rawLineNumbersList.childNodes[0];
+    const line2Node = dom.rawLineNumbersList.childNodes[1];
+    const line3Node = dom.rawLineNumbersList.childNodes[2];
+    assert.equal(line2Node.getAttribute("data-wrap-rows"), "3");
+
+    // 2. Appending 1 line while wrapped MUST preserve existing DOM node identities 1..3
+    syncRawLineNumbers(documentObject, dom, "a\nb\nc\nd", null, cache, 4, 4, [1, 2, 1, 3]);
+    assert.equal(dom.rawLineNumbersList.childNodes.length, 4);
+    assert.equal(dom.rawLineNumbersList.childNodes[0], line1Node);
+    assert.equal(dom.rawLineNumbersList.childNodes[1], line2Node);
+    assert.equal(dom.rawLineNumbersList.childNodes[2], line3Node);
+    assert.equal(line2Node.getAttribute("data-wrap-rows"), "2");
+    assert.equal(dom.rawLineNumbersList.childNodes[3].getAttribute("data-wrap-rows"), "3");
+
+    // 3. Deleting 2 lines while wrapped MUST preserve surviving DOM nodes 1..2
+    syncRawLineNumbers(documentObject, dom, "a\nb", null, cache, 1, 2, [1, 2]);
+    assert.equal(dom.rawLineNumbersList.childNodes.length, 2);
+    assert.equal(dom.rawLineNumbersList.childNodes[0], line1Node);
+    assert.equal(dom.rawLineNumbersList.childNodes[1], line2Node);
+
+    // 4. Strict cache bound: measuring > 2048 unique long lines never exceeds 2048 cached entries
+    dom.rawNomEditor.clientWidth = 200;
+    const originalReplaceChildren = dom.rawWrapMeasure.replaceChildren.bind(dom.rawWrapMeasure);
+    dom.rawWrapMeasure.replaceChildren = (...nodes) => {
+        originalReplaceChildren(...nodes);
+        for (const child of dom.rawWrapMeasure.childNodes) {
+            if (child.className === "raw-wrap-measure-probe") {
+                child.offsetWidth = 80;
+            } else if (child.className === "raw-wrap-measure-line") {
+                child.offsetHeight = 2 * RAW_EDITOR_LINE_HEIGHT_PX;
+            }
+        }
+    };
+    const hugeLines = [];
+    for (let index = 0; index < 2_200; index += 1) {
+        hugeLines.push(`long-unique-line-${index}-padding-beyond-fast-path-threshold`);
+    }
+    const measureCache = createRawWrapMeasureCache();
+    const measured = measureWrappedLineRows(
+        documentObject,
+        dom,
+        hugeLines.join("\n"),
+        4,
+        measureCache
+    );
+    assert.equal(measured.length, 2_200);
+    assert.equal(measureCache.lineRowsByText.size, 2_048);
+
+    // 5. resetPaneRuntimeState clears wrap cache, disconnects observer, and hides active line band
+    const { createWorkspacePaneRuntime, resetPaneRuntimeState } = await import(
+        "../../plugins/core/app-docs/ui/workspace_pane_state.js"
+    );
+    const pane = createWorkspacePaneRuntime("win-1");
+    pane.viewport = dom;
+    pane.rawWrapMeasureCache = measureCache;
+    let observerDisconnected = false;
+    pane.rawWrapResizeObserver = {
+        disconnect() {
+            observerDisconnected = true;
+        },
+    };
+    syncRawActiveLineHighlight(dom, 2, [1, 2]);
+    assert.equal(dom.rawActiveLineHighlight.hidden, false);
+    resetPaneRuntimeState(pane);
+    assert.equal(observerDisconnected, true);
+    assert.equal(pane.rawWrapResizeObserver, null);
+    assert.equal(pane.rawWrapMeasureCache.lineRowsByText.size, 0);
+    assert.equal(pane.rawLineNumbersCache.wasWrapped, false);
+    assert.equal(pane.rawLineNumbersCache.visualRowCounts, null);
+    assert.equal(dom.rawActiveLineHighlight.hidden, true);
+    resetRawWrapMeasureCache(null);
+});
+
+test("rapid double toggleRawWordWrap updates optimistically and ignores out-of-order stale setOption responses", async () => {
+    const { toggleRawWordWrap } = await import(
+        "../../plugins/core/app-docs/ui/save_entity_lifecycle.js"
+    );
+    /** @type {Array<{ resolve: (val: unknown) => void, value: boolean }>} */
+    const pendingWrites = [];
+    let syncedVisualsCount = 0;
+    const runtime = {
+        configApi: {
+            setOption(_key, value) {
+                return new Promise((resolve) => {
+                    pendingWrites.push({ resolve, value });
+                });
+            },
+        },
+        disposed: false,
+        editorSettings: { sync() {} },
+        getMountedPanes: () => [{ paneId: "p1" }],
+        state: {
+            editorConfig: { autoFormat: true, autoIndent: true, tabWidth: 4, wordWrap: false },
+            vaultGeneration: 1,
+            wordWrapToggleSeq: 0,
+        },
+    };
+    const controllers = {
+        save: {
+            setNotice() {},
+            syncRawEditorVisuals() {
+                syncedVisualsCount += 1;
+            },
+        },
+    };
+
+    // Rapid double toggle: false -> true -> false before first IPC resolves
+    const firstPromise = toggleRawWordWrap(runtime, controllers);
+    assert.equal(runtime.state.editorConfig.wordWrap, true);
+    const secondPromise = toggleRawWordWrap(runtime, controllers);
+    assert.equal(runtime.state.editorConfig.wordWrap, false);
+    assert.deepEqual(
+        pendingWrites.map((entry) => entry.value),
+        [true, false]
+    );
+
+    // Resolve the FIRST (stale) write AFTER the second toggle -> must NOT flip state back to true!
+    pendingWrites[0].resolve({ auto_format: true, auto_indent: true, tab_width: 4, word_wrap: true });
+    await firstPromise;
+    assert.equal(
+        runtime.state.editorConfig.wordWrap,
+        false,
+        "stale out-of-order setOption response must not revert a newer toggle"
+    );
+
+    pendingWrites[1].resolve({ auto_format: true, auto_indent: true, tab_width: 4, word_wrap: false });
+    await secondPromise;
+    assert.equal(runtime.state.editorConfig.wordWrap, false);
+    assert.ok(syncedVisualsCount >= 2);
 });

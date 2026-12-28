@@ -85,6 +85,7 @@ export function createWorkspaceRuntime(context) {
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 0,
+            wordWrapToggleSeq: 0,
             workspace: createWorkspaceState(),
         })
     );
@@ -306,6 +307,8 @@ export function disposeWorkspaceRuntime(runtime, controllers, disposers) {
         pane.blockDragController = null;
         pane.fileDragController?.dispose();
         pane.fileDragController = null;
+        pane.rawWrapResizeObserver?.disconnect?.();
+        pane.rawWrapResizeObserver = null;
         for (const disposeListener of pane.disposers) {
             disposeListener();
         }

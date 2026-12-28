@@ -12,6 +12,7 @@ export const DEFAULT_EDITOR_CONFIG = Object.freeze({
     autoFormat: true,
     autoIndent: true,
     tabWidth: DEFAULT_EDITOR_TAB_WIDTH,
+    wordWrap: false,
 });
 
 /**
@@ -19,6 +20,7 @@ export const DEFAULT_EDITOR_CONFIG = Object.freeze({
  *   autoFormat: boolean,
  *   autoIndent: boolean,
  *   tabWidth: number,
+ *   wordWrap: boolean,
  * }} EditorConfig
  */
 
@@ -210,10 +212,17 @@ export function normalizeEditorConfig(rawSection) {
               : DEFAULT_EDITOR_CONFIG.autoIndent;
     const rawTabWidth =
         rawSection.tab_width !== undefined ? rawSection.tab_width : rawSection.tabWidth;
+    const rawWordWrap =
+        typeof rawSection.word_wrap === "boolean"
+            ? rawSection.word_wrap
+            : typeof rawSection.wordWrap === "boolean"
+              ? rawSection.wordWrap
+              : DEFAULT_EDITOR_CONFIG.wordWrap;
     return {
         autoFormat: rawAutoFormat,
         autoIndent: rawAutoIndent,
         tabWidth: normalizeTabWidth(rawTabWidth),
+        wordWrap: rawWordWrap,
     };
 }
 

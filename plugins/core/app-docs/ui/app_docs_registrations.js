@@ -1350,7 +1350,7 @@ async function openDefaultViewInPane(runtime, controllers, pane) {
  * Persists one `section "editor"` setting in `config.nom` and notifies listeners.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {string} key Option key (`tab_width`, `auto_format`, or `auto_indent`).
+ * @param {string} key Option key (`tab_width`, `auto_format`, `auto_indent`, or `word_wrap`).
  * @param {boolean | number} value Normalized option value.
  * @param {string} successMessage Toast notice shown on success.
  * @returns {Promise<void>}

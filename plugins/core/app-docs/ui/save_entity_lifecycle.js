@@ -249,6 +249,61 @@ export async function refreshHistoryConfig(runtime) {
 }
 
 /**
+ * Toggles `editor.word_wrap` in `config.nom` (or locally when `configApi` is absent) and updates all mounted Raw editors.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {Promise<void>}
+ */
+export async function toggleRawWordWrap(runtime, controllers) {
+    const nextWordWrap = !Boolean(runtime.state.editorConfig.wordWrap);
+    const toggleSeq = (runtime.state.wordWrapToggleSeq ?? 0) + 1;
+    runtime.state.wordWrapToggleSeq = toggleSeq;
+    applyEditorConfig(runtime, controllers, {
+        ...runtime.state.editorConfig,
+        wordWrap: nextWordWrap,
+    });
+    const { configApi } = runtime;
+    if (typeof configApi?.setOption !== "function") {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    try {
+        const updatedSection = await configApi.setOption("word_wrap", nextWordWrap, {
+            kind: "module",
+            name: "editor",
+        });
+        if (
+            runtime.disposed ||
+            runtime.state.vaultGeneration !== capturedGeneration ||
+            runtime.state.wordWrapToggleSeq !== toggleSeq
+        ) {
+            return;
+        }
+        if (updatedSection && typeof updatedSection === "object") {
+            applyEditorConfig(
+                runtime,
+                controllers,
+                /** @type {Record<string, unknown>} */ (updatedSection)
+            );
+        }
+    } catch (error) {
+        if (
+            runtime.disposed ||
+            runtime.state.vaultGeneration !== capturedGeneration ||
+            runtime.state.wordWrapToggleSeq !== toggleSeq
+        ) {
+            return;
+        }
+        const message =
+            error instanceof Error && error.message.length > 0
+                ? error.message
+                : "Could not save word wrap setting.";
+        controllers.save.setNotice(message, "error");
+        await refreshEditorConfig(runtime, controllers);
+    }
+}
+
+/**
  * Updates sibling open windows when multiple windows show the same `.nom` entity saved in `sourcePane`.
  * Clean sibling windows refresh immediately; dirty sibling windows surface an external-change banner.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.

@@ -2519,6 +2519,18 @@ body.is-dragging-block {
     background: var(--surface-hover);
 }
 
+.raw-wrap-button-active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+}
+
+.raw-wrap-button-active:hover {
+    border-color: var(--accent);
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
 .raw-metric-tabular {
     font-variant-numeric: tabular-nums;
 }
@@ -2750,19 +2762,59 @@ body.is-dragging-block {
 
 .raw-line-number {
     height: 21px;
-    padding: 0 3px;
+    padding: 0 6px 0 4px;
     border-radius: 3px;
+}
+
+.raw-line-number-wrapped {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    background: color-mix(in srgb, var(--accent) 5%, transparent);
+    box-shadow: inset -2px 0 0 color-mix(in srgb, var(--accent) 36%, var(--border));
+}
+
+.raw-line-number-row {
+    display: block;
+    height: 21px;
+    line-height: 21px;
+}
+
+.raw-line-number-continuation {
+    font-size: 11px;
+    color: var(--text-muted);
+    opacity: 0.62;
 }
 
 .raw-line-number-active {
     color: var(--text);
     font-weight: 600;
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.raw-line-number-active.raw-line-number-wrapped {
+    background: var(--accent-soft);
+    box-shadow: inset -2px 0 0 var(--accent);
+}
+
+.raw-line-number-active .raw-line-number-continuation {
+    color: var(--accent);
+    opacity: 0.9;
 }
 
 .raw-line-number-error {
     color: var(--danger);
     background: var(--danger-soft);
     font-weight: 700;
+}
+
+.raw-line-number-error.raw-line-number-wrapped {
+    box-shadow: inset -2px 0 0 var(--danger);
+}
+
+.raw-line-number-error .raw-line-number-continuation {
+    color: var(--danger);
+    opacity: 0.85;
 }
 
 .raw-editor-stage {
@@ -2782,7 +2834,60 @@ body.is-dragging-block {
     z-index: 0;
 }
 
+.raw-active-line-highlight {
+    position: absolute;
+    top: 7px;
+    left: 0;
+    right: 0;
+    z-index: 0;
+    height: 21px;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    will-change: transform;
+}
+
+.raw-active-line-highlight-wrapped {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    box-shadow:
+        inset 2px 0 0 color-mix(in srgb, var(--accent) 45%, transparent),
+        inset 0 1px 0 color-mix(in srgb, var(--accent) 16%, transparent),
+        inset 0 -1px 0 color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.raw-wrap-measure {
+    position: absolute;
+    top: 0;
+    left: 0;
+    box-sizing: border-box;
+    width: var(--raw-wrap-content-width, 100%);
+    padding: 0 9px;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: -1;
+    direction: ltr;
+    unicode-bidi: isolate;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 21px;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: normal;
+    tab-size: var(--raw-tab-size, 4);
+}
+
+.raw-wrap-measure-line {
+    min-height: 21px;
+}
+
+.raw-wrap-measure-probe {
+    display: inline-block;
+    white-space: pre;
+}
+
 .raw-editor-highlights {
+    position: relative;
+    z-index: 1;
+    box-sizing: border-box;
     width: max-content;
     min-width: 100%;
     padding: 7px 9px;
@@ -2833,6 +2938,22 @@ body.is-dragging-block {
 .raw-editor-frame .raw-nom-editor:focus {
     border: none;
     box-shadow: none;
+}
+
+.raw-editor-frame-wrap .raw-editor-highlights {
+    width: var(--raw-wrap-content-width, 100%);
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: normal;
+}
+
+.raw-editor-frame-wrap .raw-nom-editor {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: normal;
+    overflow-x: hidden;
+    overflow-y: auto;
 }
 
 /* Editor & Version History settings controls */

@@ -12,6 +12,7 @@ import {
     refreshHistoryConfig,
     runCoalescedCatalogResync,
     syncSiblingPaneAfterEntitySave,
+    toggleRawWordWrap,
 } from "./save_entity_lifecycle.js";
 import {
     clearAutoSaveTimer,
@@ -109,6 +110,7 @@ export function createSaveController(runtime, controllers) {
             syncRawEditorVisuals(runtime, options, paneId),
         syncSiblingPaneAfterEntitySave: (sourcePane, savedDetail) =>
             syncSiblingPaneAfterEntitySave(runtime, controllers, sourcePane, savedDetail),
+        toggleRawWordWrap: () => toggleRawWordWrap(runtime, controllers),
         waitForInFlightSave: () => waitForInFlightSave(runtime),
     };
 }

@@ -7,8 +7,15 @@
  */
 
 import { normalizeTabWidth } from "./raw_editor_editing.js";
+import {
+    RAW_EDITOR_LINE_HEIGHT_PX,
+    RAW_WRAP_CONTINUATION_GLYPH,
+    computeVisualLineHeightPx,
+    computeVisualLineTopPx,
+    visualRowCountsEqual,
+} from "./raw_editor_wrap.js";
 
-export const RAW_EDITOR_LINE_HEIGHT_PX = 21;
+export { RAW_EDITOR_LINE_HEIGHT_PX } from "./raw_editor_wrap.js";
 
 const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
 
@@ -18,6 +25,8 @@ const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
  *   errorEndLine: number,
  *   errorStartLine: number,
  *   lineCount: number,
+ *   visualRowCounts?: Array<number> | null,
+ *   wasWrapped?: boolean,
  * }} RawLineNumbersCache
  */
 
@@ -36,6 +45,7 @@ const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
  * @param {Document} documentObject DOM document factory.
  * @param {string} [idPrefix] Optional DOM ID prefix for secondary split panes (`""` or `"right-"`).
  * @returns {{
+ *   rawActiveLineHighlight: HTMLDivElement,
  *   rawAutoFormatIndicator: HTMLSpanElement,
  *   rawEditorBackdrop: HTMLDivElement,
  *   rawEditorBody: HTMLDivElement,
@@ -53,6 +63,7 @@ const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
  *   rawNote: HTMLSpanElement,
  *   rawStatusDot: HTMLSpanElement,
  *   rawStatusStrip: HTMLDivElement,
+ *   rawWrapMeasure: HTMLDivElement,
  * }}
  */
 export function buildRawEditorDom(documentObject, idPrefix = "") {
@@ -88,10 +99,21 @@ export function buildRawEditorDom(documentObject, idPrefix = "") {
     rawEditorBackdrop.id = elementId("raw-editor-backdrop");
     rawEditorBackdrop.setAttribute("aria-hidden", "true");
 
+    const rawActiveLineHighlight = documentObject.createElement("div");
+    rawActiveLineHighlight.className = "raw-active-line-highlight";
+    rawActiveLineHighlight.id = elementId("raw-active-line-highlight");
+    rawActiveLineHighlight.hidden = true;
+    rawEditorBackdrop.appendChild(rawActiveLineHighlight);
+
     const rawEditorHighlights = documentObject.createElement("div");
     rawEditorHighlights.className = "raw-editor-highlights";
     rawEditorHighlights.id = elementId("raw-editor-highlights");
     rawEditorBackdrop.appendChild(rawEditorHighlights);
+
+    const rawWrapMeasure = documentObject.createElement("div");
+    rawWrapMeasure.className = "raw-wrap-measure";
+    rawWrapMeasure.id = elementId("raw-wrap-measure");
+    rawWrapMeasure.setAttribute("aria-hidden", "true");
 
     const rawNomEditor = documentObject.createElement("textarea");
     rawNomEditor.id = elementId("raw-nom-editor");
@@ -102,6 +124,7 @@ export function buildRawEditorDom(documentObject, idPrefix = "") {
     rawNomEditor.setAttribute("aria-invalid", "false");
 
     rawEditorStage.appendChild(rawEditorBackdrop);
+    rawEditorStage.appendChild(rawWrapMeasure);
     rawEditorStage.appendChild(rawNomEditor);
     rawEditorBody.appendChild(rawLineNumbers);
     rawEditorBody.appendChild(rawEditorStage);
@@ -109,6 +132,7 @@ export function buildRawEditorDom(documentObject, idPrefix = "") {
     rawEditorFrame.appendChild(rawEditorBody);
 
     return {
+        rawActiveLineHighlight,
         rawAutoFormatIndicator: topBarParts.rawAutoFormatIndicator,
         rawEditorBackdrop,
         rawEditorBody,
@@ -126,6 +150,7 @@ export function buildRawEditorDom(documentObject, idPrefix = "") {
         rawNote: topBarParts.rawNote,
         rawStatusDot: topBarParts.rawStatusDot,
         rawStatusStrip: topBarParts.rawStatusStrip,
+        rawWrapMeasure,
     };
 }
 
@@ -169,9 +194,10 @@ export function isRawModeLocked(state, isDirty = false) {
  * Focuses the Raw `.nom` textarea, selects the active diagnostic span, and scrolls it into view.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
  * @param {NomDiagnostic | null | undefined} diagnostic Active diagnostic, if any.
+ * @param {Array<number> | null | undefined} [visualRowCounts] Optional per-line visual row counts when wrap is enabled.
  * @returns {boolean}
  */
-export function jumpToRawDiagnostic(viewport, diagnostic) {
+export function jumpToRawDiagnostic(viewport, diagnostic, visualRowCounts = null) {
     const textarea = viewport?.rawNomEditor ?? null;
     if (!textarea || !diagnostic) {
         return false;
@@ -185,7 +211,7 @@ export function jumpToRawDiagnostic(viewport, diagnostic) {
     if (typeof textarea.setSelectionRange === "function") {
         textarea.setSelectionRange(startOffset, endOffset);
     }
-    scrollRawErrorIntoView(viewport, diagnostic);
+    scrollRawErrorIntoView(viewport, diagnostic, visualRowCounts);
     return true;
 }
 
@@ -268,20 +294,21 @@ export function resolveLineHighlightSegments(text, diagnostic) {
  * Scrolls the Raw `.nom` textarea so the diagnostic's starting line is clearly visible.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
  * @param {NomDiagnostic | null | undefined} diagnostic Active diagnostic, if any.
+ * @param {Array<number> | null | undefined} [visualRowCounts] Optional per-line visual row counts when wrap is enabled.
  */
-export function scrollRawErrorIntoView(viewport, diagnostic) {
+export function scrollRawErrorIntoView(viewport, diagnostic, visualRowCounts = null) {
     const textarea = viewport?.rawNomEditor ?? null;
     if (!textarea || !diagnostic) {
         return;
     }
     const targetLine = Math.max(1, Math.floor(Number(diagnostic.startLine) || 1));
-    const lineTopPx = (targetLine - 1) * RAW_EDITOR_LINE_HEIGHT_PX;
+    const lineTopPx = computeVisualLineTopPx(targetLine, visualRowCounts);
+    const lineHeightPx = computeVisualLineHeightPx(targetLine, visualRowCounts);
     const viewportHeight = Number.isFinite(textarea.clientHeight) ? textarea.clientHeight : 0;
     const currentTop = Number.isFinite(textarea.scrollTop) ? textarea.scrollTop : 0;
     const marginPx = RAW_EDITOR_LINE_HEIGHT_PX * 2;
     const isAboveView = lineTopPx < currentTop;
-    const isBelowView =
-        viewportHeight > 0 && lineTopPx + RAW_EDITOR_LINE_HEIGHT_PX > currentTop + viewportHeight;
+    const isBelowView = viewportHeight > 0 && lineTopPx + lineHeightPx > currentTop + viewportHeight;
     if (isAboveView || isBelowView) {
         const desiredTop = Math.max(0, lineTopPx - marginPx);
         textarea.scrollTop = desiredTop;
@@ -290,7 +317,46 @@ export function scrollRawErrorIntoView(viewport, diagnostic) {
 }
 
 /**
- * Synchronizes line-number gutter and highlight-overlay transforms with the Raw `.nom` textarea scroll offsets.
+ * Synchronizes the full logical-line active highlight band inside `.raw-editor-backdrop`
+ * so single and soft-wrapped active logical lines remain visually grouped across all visual rows.
+ * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
+ * @param {number} activeLine One-based active caret line number (`0` when unfocused/omitted).
+ * @param {Array<number> | null | undefined} [visualRowCounts] Optional per-line visual row counts when wrap is enabled.
+ */
+export function syncRawActiveLineHighlight(viewport, activeLine, visualRowCounts = null) {
+    const band = viewport?.rawActiveLineHighlight ?? null;
+    if (!band) {
+        return;
+    }
+    const normalizedLine =
+        Number.isFinite(activeLine) && activeLine >= 1 ? Math.floor(activeLine) : 0;
+    if (normalizedLine === 0) {
+        band.hidden = true;
+        band.classList?.remove("raw-active-line-highlight-wrapped");
+        if (band.dataset) {
+            band.dataset.activeLine = "0";
+            band.dataset.topPx = "0";
+            band.dataset.wrapRows = "1";
+        }
+        return;
+    }
+    const topPx = computeVisualLineTopPx(normalizedLine, visualRowCounts);
+    const heightPx = computeVisualLineHeightPx(normalizedLine, visualRowCounts);
+    const rows = Math.max(1, Math.round(heightPx / RAW_EDITOR_LINE_HEIGHT_PX));
+    band.hidden = false;
+    if (band.style) {
+        band.style.height = `${heightPx}px`;
+    }
+    band.classList?.toggle("raw-active-line-highlight-wrapped", rows > 1);
+    if (band.dataset) {
+        band.dataset.activeLine = String(normalizedLine);
+        band.dataset.topPx = String(topPx);
+        band.dataset.wrapRows = String(rows);
+    }
+}
+
+/**
+ * Synchronizes line-number gutter, active-line band, and highlight-overlay transforms with the Raw `.nom` textarea scroll offsets.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
  */
 export function syncRawEditorScroll(viewport) {
@@ -302,6 +368,11 @@ export function syncRawEditorScroll(viewport) {
     const scrollLeft = Number.isFinite(textarea.scrollLeft) ? textarea.scrollLeft : 0;
     if (viewport.rawLineNumbersList?.style) {
         viewport.rawLineNumbersList.style.transform = `translateY(${-scrollTop}px)`;
+    }
+    if (viewport.rawActiveLineHighlight?.style && !viewport.rawActiveLineHighlight.hidden) {
+        const activeTopPx = Number(viewport.rawActiveLineHighlight.dataset?.topPx ?? 0);
+        const offsetPx = Number.isFinite(activeTopPx) ? activeTopPx - scrollTop : -scrollTop;
+        viewport.rawActiveLineHighlight.style.transform = `translateY(${offsetPx}px)`;
     }
     if (viewport.rawEditorHighlights?.style) {
         viewport.rawEditorHighlights.style.transform = `translate(${-scrollLeft}px, ${-scrollTop}px)`;
@@ -397,8 +468,15 @@ export function syncRawErrorOverlay(
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
  * @param {string} text Current raw `.nom` editor text.
  * @param {NomDiagnostic | null | undefined} diagnostic Active `.nom` diagnostic or `null`.
+ * @param {Array<number> | null | undefined} [visualRowCounts] Optional per-line visual row counts when wrap is enabled.
  */
-export function syncRawErrorHighlight(documentObject, viewport, text, diagnostic) {
+export function syncRawErrorHighlight(
+    documentObject,
+    viewport,
+    text,
+    diagnostic,
+    visualRowCounts = null
+) {
     if (!viewport?.rawEditorHighlights || !viewport.rawNomEditor) {
         return;
     }
@@ -417,7 +495,7 @@ export function syncRawErrorHighlight(documentObject, viewport, text, diagnostic
     if (resolved.startLine > 1) {
         const spacer = documentObject.createElement("div");
         spacer.className = "raw-highlight-spacer";
-        spacer.style.height = `${(resolved.startLine - 1) * RAW_EDITOR_LINE_HEIGHT_PX}px`;
+        spacer.style.height = `${computeVisualLineTopPx(resolved.startLine, visualRowCounts)}px`;
         fragment.appendChild(spacer);
     }
 
@@ -444,9 +522,9 @@ export function syncRawErrorHighlight(documentObject, viewport, text, diagnostic
 }
 
 /**
- * Updates the synchronized Raw `.nom` line-number gutter, marking active and error lines.
+ * Updates the synchronized Raw `.nom` line-number gutter, wrapped continuation markers, and active/error states.
  * Uses incremental append/remove and range diffs when the gutter is already mounted, avoiding
- * full `lineCount` DOM rebuilds on single-line edits.
+ * full `lineCount` DOM rebuilds on single-line edits or caret movements.
  * @param {Document} documentObject DOM document factory.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
  * @param {string} text Current raw `.nom` editor text.
@@ -454,6 +532,7 @@ export function syncRawErrorHighlight(documentObject, viewport, text, diagnostic
  * @param {RawLineNumbersCache | null | undefined} [cache] Optional mutable cache avoiding redundant rebuilds.
  * @param {number} [activeLine] Optional one-based active caret line number (`0` when unfocused/omitted).
  * @param {number | null} [precomputedLineCount] Optional precomputed line count from a single-pass scan.
+ * @param {Array<number> | null | undefined} [visualRowCounts] Optional per-line visual row counts when wrap is enabled.
  */
 export function syncRawLineNumbers(
     documentObject,
@@ -462,7 +541,8 @@ export function syncRawLineNumbers(
     diagnostic,
     cache = null,
     activeLine = 0,
-    precomputedLineCount = null
+    precomputedLineCount = null,
+    visualRowCounts = null
 ) {
     if (!viewport?.rawLineNumbersList) {
         return;
@@ -472,6 +552,8 @@ export function syncRawLineNumbers(
         Number.isSafeInteger(precomputedLineCount) && precomputedLineCount >= 1
             ? precomputedLineCount
             : computeLineCount(text);
+    const isWrapped = Array.isArray(visualRowCounts) && visualRowCounts.length > 0;
+    const effectiveRowCounts = isWrapped ? visualRowCounts : null;
     const errorStartLine = diagnostic
         ? clampPositiveInteger(diagnostic.startLine, 1, lineCount)
         : 0;
@@ -483,6 +565,9 @@ export function syncRawLineNumbers(
             ? Math.floor(activeLine)
             : 0;
     const currentChildCount = listElement.childNodes?.length ?? 0;
+    const previousWrapped = Boolean(cache?.wasWrapped);
+
+    syncRawActiveLineHighlight(viewport, normalizedActiveLine, effectiveRowCounts);
 
     if (
         cache !== null &&
@@ -490,6 +575,8 @@ export function syncRawLineNumbers(
         cache.lineCount === lineCount &&
         cache.errorStartLine === errorStartLine &&
         cache.errorEndLine === errorEndLine &&
+        previousWrapped === isWrapped &&
+        (!isWrapped || visualRowCountsEqual(cache.visualRowCounts, effectiveRowCounts)) &&
         currentChildCount === lineCount
     ) {
         updateActiveLineClass(listElement, cache.activeLine ?? 0, normalizedActiveLine);
@@ -501,6 +588,99 @@ export function syncRawLineNumbers(
     if (
         cache !== null &&
         cache !== undefined &&
+        isWrapped &&
+        previousWrapped &&
+        currentChildCount > 0 &&
+        cache.lineCount === currentChildCount
+    ) {
+        const previousActiveLine = cache.activeLine ?? 0;
+        if (previousActiveLine >= 1 && previousActiveLine <= currentChildCount) {
+            /** @type {HTMLElement | undefined} */ (
+                listElement.childNodes[previousActiveLine - 1]
+            )?.classList?.remove("raw-line-number-active");
+        }
+        if (lineCount < currentChildCount) {
+            for (let count = currentChildCount; count > lineCount; count -= 1) {
+                const tailNode = listElement.childNodes[listElement.childNodes.length - 1];
+                if (tailNode) {
+                    listElement.removeChild(tailNode);
+                }
+            }
+        }
+        const survivingCount = Math.min(currentChildCount, lineCount);
+        updateErrorLineRange(
+            listElement,
+            survivingCount,
+            cache.errorStartLine ?? 0,
+            cache.errorEndLine ?? 0,
+            errorStartLine,
+            errorEndLine
+        );
+        const previousRows = cache.visualRowCounts ?? null;
+        for (let lineNumber = 1; lineNumber <= survivingCount; lineNumber += 1) {
+            const nextRows = resolveLineVisualRows(effectiveRowCounts, lineNumber);
+            const prevRows = resolveLineVisualRows(previousRows, lineNumber);
+            if (nextRows !== prevRows) {
+                const node = /** @type {HTMLElement | undefined} */ (
+                    listElement.childNodes[lineNumber - 1]
+                );
+                if (node) {
+                    applyLineNumberWrapState(documentObject, node, lineNumber, nextRows);
+                }
+            }
+        }
+        if (lineCount > currentChildCount) {
+            const delta = lineCount - currentChildCount;
+            if (delta === 1) {
+                listElement.appendChild(
+                    createLineNumberNode(
+                        documentObject,
+                        lineCount,
+                        normalizedActiveLine,
+                        errorStartLine,
+                        errorEndLine,
+                        resolveLineVisualRows(effectiveRowCounts, lineCount)
+                    )
+                );
+            } else {
+                const fragment = documentObject.createDocumentFragment();
+                for (let lineNumber = currentChildCount + 1; lineNumber <= lineCount; lineNumber += 1) {
+                    fragment.appendChild(
+                        createLineNumberNode(
+                            documentObject,
+                            lineNumber,
+                            normalizedActiveLine,
+                            errorStartLine,
+                            errorEndLine,
+                            resolveLineVisualRows(effectiveRowCounts, lineNumber)
+                        )
+                    );
+                }
+                listElement.appendChild(fragment);
+            }
+        }
+        if (normalizedActiveLine >= 1 && normalizedActiveLine <= survivingCount) {
+            /** @type {HTMLElement | undefined} */ (
+                listElement.childNodes[normalizedActiveLine - 1]
+            )?.classList?.add("raw-line-number-active");
+        }
+        cache.activeLine = normalizedActiveLine;
+        cache.lineCount = lineCount;
+        cache.errorStartLine = errorStartLine;
+        cache.errorEndLine = errorEndLine;
+        cache.visualRowCounts = effectiveRowCounts ? effectiveRowCounts.slice() : null;
+        if (viewport.rawLineNumbers?.dataset) {
+            viewport.rawLineNumbers.dataset.lineCount = String(lineCount);
+        }
+        syncRawEditorScroll(viewport);
+        return;
+    }
+
+    if (
+        cache !== null &&
+        cache !== undefined &&
+        !isWrapped &&
+        !previousWrapped &&
         currentChildCount > 0 &&
         cache.lineCount === currentChildCount
     ) {
@@ -538,7 +718,8 @@ export function syncRawLineNumbers(
                         lineCount,
                         normalizedActiveLine,
                         errorStartLine,
-                        errorEndLine
+                        errorEndLine,
+                        1
                     )
                 );
             } else {
@@ -550,7 +731,8 @@ export function syncRawLineNumbers(
                             lineNumber,
                             normalizedActiveLine,
                             errorStartLine,
-                            errorEndLine
+                            errorEndLine,
+                            1
                         )
                     );
                 }
@@ -566,6 +748,8 @@ export function syncRawLineNumbers(
         cache.lineCount = lineCount;
         cache.errorStartLine = errorStartLine;
         cache.errorEndLine = errorEndLine;
+        cache.visualRowCounts = null;
+        cache.wasWrapped = false;
         if (viewport.rawLineNumbers?.dataset) {
             viewport.rawLineNumbers.dataset.lineCount = String(lineCount);
         }
@@ -578,6 +762,8 @@ export function syncRawLineNumbers(
         cache.lineCount = lineCount;
         cache.errorStartLine = errorStartLine;
         cache.errorEndLine = errorEndLine;
+        cache.visualRowCounts = effectiveRowCounts ? effectiveRowCounts.slice() : null;
+        cache.wasWrapped = isWrapped;
     }
 
     const fragment = documentObject.createDocumentFragment();
@@ -588,7 +774,8 @@ export function syncRawLineNumbers(
                 lineNumber,
                 normalizedActiveLine,
                 errorStartLine,
-                errorEndLine
+                errorEndLine,
+                isWrapped ? resolveLineVisualRows(effectiveRowCounts, lineNumber) : 1
             )
         );
     }
@@ -748,12 +935,51 @@ function countLeadingSpaces(lineText) {
 }
 
 /**
+ * Updates one `.raw-line-number` gutter cell to match `visualRows` (`1` plain row, or `>= 2` rows
+ * with a primary line number and `↪` continuation markers linked by the vertical rail).
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} lineElement Target gutter cell.
+ * @param {number} lineNumber One-based logical line number.
+ * @param {number} visualRows Visual row span (`>= 1`).
+ */
+function applyLineNumberWrapState(documentObject, lineElement, lineNumber, visualRows) {
+    const rows = Number.isFinite(visualRows) && visualRows > 1 ? Math.floor(visualRows) : 1;
+    if (rows === 1) {
+        lineElement.classList?.remove("raw-line-number-wrapped");
+        lineElement.removeAttribute?.("data-wrap-rows");
+        if (lineElement.style) {
+            lineElement.style.height = "";
+        }
+        lineElement.textContent = String(lineNumber);
+        return;
+    }
+    lineElement.classList?.add("raw-line-number-wrapped");
+    lineElement.setAttribute?.("data-wrap-rows", String(rows));
+    if (lineElement.style) {
+        lineElement.style.height = `${rows * RAW_EDITOR_LINE_HEIGHT_PX}px`;
+    }
+    const primaryRow = documentObject.createElement("span");
+    primaryRow.className = "raw-line-number-row raw-line-number-primary";
+    primaryRow.textContent = String(lineNumber);
+    const children = [primaryRow];
+    for (let rowIndex = 1; rowIndex < rows; rowIndex += 1) {
+        const continuationRow = documentObject.createElement("span");
+        continuationRow.className = "raw-line-number-row raw-line-number-continuation";
+        continuationRow.setAttribute("aria-hidden", "true");
+        continuationRow.textContent = RAW_WRAP_CONTINUATION_GLYPH;
+        children.push(continuationRow);
+    }
+    lineElement.replaceChildren(...children);
+}
+
+/**
  * Creates a single `.raw-line-number` gutter `<div>` for `lineNumber`.
  * @param {Document} documentObject DOM document factory.
  * @param {number} lineNumber One-based line number.
  * @param {number} activeLine One-based active caret line number (`0` if none).
  * @param {number} errorStartLine Inclusive diagnostic start line (`0` if none).
  * @param {number} errorEndLine Inclusive diagnostic end line (`0` if none).
+ * @param {number} [visualRows] Visual row span (`1` when unwrapped).
  * @returns {HTMLDivElement}
  */
 function createLineNumberNode(
@@ -761,7 +987,8 @@ function createLineNumberNode(
     lineNumber,
     activeLine,
     errorStartLine,
-    errorEndLine
+    errorEndLine,
+    visualRows = 1
 ) {
     const lineElement = documentObject.createElement("div");
     const isErrorLine =
@@ -779,7 +1006,7 @@ function createLineNumberNode(
     if (isErrorLine) {
         lineElement.setAttribute("data-error-line", "true");
     }
-    lineElement.textContent = String(lineNumber);
+    applyLineNumberWrapState(documentObject, lineElement, lineNumber, visualRows);
     return lineElement;
 }
 
@@ -805,6 +1032,20 @@ function extractSingleLine(text, targetLine) {
     const rawLine = nextNewline === -1 ? source.slice(lineStart) : source.slice(lineStart, nextNewline);
     const lineText = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     return { lineStartOffset: lineStart, lineText };
+}
+
+/**
+ * Resolves the positive visual row count for 1-based `lineNumber` from `visualRowCounts`.
+ * @param {Array<number> | null | undefined} visualRowCounts Optional per-line visual row counts.
+ * @param {number} lineNumber One-based logical line number.
+ * @returns {number}
+ */
+function resolveLineVisualRows(visualRowCounts, lineNumber) {
+    if (!Array.isArray(visualRowCounts) || lineNumber < 1 || lineNumber > visualRowCounts.length) {
+        return 1;
+    }
+    const rawRows = visualRowCounts[lineNumber - 1];
+    return Number.isFinite(rawRows) && rawRows >= 1 ? Math.floor(rawRows) : 1;
 }
 
 /**

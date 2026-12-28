@@ -13,6 +13,10 @@ import {
     applyRawEnterEdit,
     applyRawTabEdit,
 } from "./raw_editor_editing.js";
+import {
+    computeVisualLineHeightPx,
+    computeVisualLineTopPx,
+} from "./raw_editor_wrap.js";
 import { syncAutoSizeTextareas } from "./views.js";
 import { computeCursorLineColumn, focusAndPlaceCaret } from "./workspace_helpers.js";
 import { getActiveWindowView } from "./workspace_model.js";
@@ -388,6 +392,14 @@ function bindRawEditorListeners(runtime, controllers, pane) {
         pane.disposers
     );
     addListener(
+        viewport.rawWrapButton,
+        "click",
+        () => {
+            void controllers.save.toggleRawWordWrap?.();
+        },
+        pane.disposers
+    );
+    addListener(
         viewport.rawIndentButton,
         "click",
         () => {
@@ -430,6 +442,10 @@ function bindRawEditorListeners(runtime, controllers, pane) {
     addListener(viewport.rawNomEditor, "keyup", refreshMetrics, pane.disposers);
     addListener(viewport.rawNomEditor, "click", refreshMetrics, pane.disposers);
     addListener(viewport.rawNomEditor, "select", refreshMetrics, pane.disposers);
+    pane.disposers.push(() => {
+        pane.rawWrapResizeObserver?.disconnect?.();
+        pane.rawWrapResizeObserver = null;
+    });
     runtime.autocomplete?.registerField?.(
         viewport.rawNomEditor,
         (nextValue) => {
@@ -470,13 +486,20 @@ function applyRawKeyboardEdit(runtime, controllers, pane, edit, keepCaretVisible
     }
     textarea.scrollTop = previousScrollTop;
     textarea.scrollLeft = previousScrollLeft;
-    if (keepCaretVisible) {
-        ensureRawCaretVisible(viewport, edit.nextText, edit.selectionStart);
-    }
     if (edit.changed) {
         syncRawInputToDocument(runtime, controllers, pane, textarea.value);
     }
     controllers.save.refreshRawMetrics(pane.paneId);
+    if (keepCaretVisible) {
+        ensureRawCaretVisible(
+            viewport,
+            edit.nextText,
+            edit.selectionStart,
+            runtime.state.editorConfig.wordWrap
+                ? pane.rawLineNumbersCache.visualRowCounts ?? null
+                : null
+        );
+    }
     controllers.save.syncRawEditorVisuals({ skipLineNumbers: true }, pane.paneId);
     controllers.save.scheduleRawValidation(pane.paneId);
     controllers.navigation.syncWindowShellMeta(pane.paneId);
@@ -487,16 +510,17 @@ function applyRawKeyboardEdit(runtime, controllers, pane, edit, keepCaretVisible
  * @param {Record<string, any>} viewport Viewport DOM references.
  * @param {string} text Updated raw `.nom` source text.
  * @param {number} caretOffset Updated caret offset.
+ * @param {Array<number> | null} [visualRowCounts] Optional per-line visual row counts when wrap is enabled.
  */
-function ensureRawCaretVisible(viewport, text, caretOffset) {
+function ensureRawCaretVisible(viewport, text, caretOffset, visualRowCounts = null) {
     const textarea = viewport.rawNomEditor;
     const viewportHeight = Number.isFinite(textarea.clientHeight) ? textarea.clientHeight : 0;
     if (viewportHeight <= 0) {
         return;
     }
     const caretLine = computeCursorLineColumn(text, caretOffset).line;
-    const lineTopPx = (caretLine - 1) * RAW_EDITOR_LINE_HEIGHT_PX;
-    const lineBottomPx = lineTopPx + RAW_EDITOR_LINE_HEIGHT_PX;
+    const lineTopPx = computeVisualLineTopPx(caretLine, visualRowCounts);
+    const lineBottomPx = lineTopPx + computeVisualLineHeightPx(caretLine, visualRowCounts);
     const currentTop = Number.isFinite(textarea.scrollTop) ? textarea.scrollTop : 0;
     if (lineTopPx < currentTop) {
         textarea.scrollTop = lineTopPx;
@@ -510,7 +534,8 @@ function ensureRawCaretVisible(viewport, text, caretOffset) {
 }
 
 /**
- * Handles `Tab`, `Shift+Tab`, smart `Enter`, closing-brace outdent, and `Shift+Alt+F` inside a window's Raw editor.
+ * Handles `Alt+Z` word-wrap toggle (in both Read-only and Edit mode) plus `Tab`, `Shift+Tab`,
+ * smart `Enter`, closing-brace outdent, and `Shift+Alt+F` inside a window's Raw editor.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Mounted window runtime.
@@ -519,14 +544,22 @@ function ensureRawCaretVisible(viewport, text, caretOffset) {
 function handleRawEditorKeydown(runtime, controllers, pane, event) {
     const { state } = runtime;
     const viewport = pane.viewport;
+    if (!viewport || !pane.rawMode || event.defaultPrevented || event.isComposing) {
+        return;
+    }
+    const key = String(event.key ?? "");
     if (
-        !viewport ||
-        !pane.editMode ||
-        !pane.rawMode ||
-        viewport.rawNomEditor.readOnly ||
-        event.defaultPrevented ||
-        event.isComposing
+        key.toLowerCase() === "z" &&
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey
     ) {
+        event.preventDefault();
+        void controllers.save.toggleRawWordWrap?.();
+        return;
+    }
+    if (!pane.editMode || viewport.rawNomEditor.readOnly) {
         return;
     }
     const textarea = viewport.rawNomEditor;
@@ -535,7 +568,6 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
     const selectionEnd = Number.isFinite(textarea.selectionEnd)
         ? textarea.selectionEnd
         : selectionStart;
-    const key = String(event.key ?? "");
 
     if (
         key.toLowerCase() === "f" &&

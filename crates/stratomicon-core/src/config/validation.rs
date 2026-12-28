@@ -451,7 +451,7 @@ pub(super) fn validate_core_option_value(
     match (normalized, key) {
         ("app", "restore_workspace_state")
         | ("core", "seed_starter_vault")
-        | ("editor", "auto_format" | "auto_indent")
+        | ("editor", "auto_format" | "auto_indent" | "word_wrap")
         | ("history", "enabled")
         | ("logging", "enabled" | "include_plugins")
         | ("plugins", "allow_external" | "wasm_enabled")
@@ -1223,5 +1223,29 @@ mod tests {
             validate_option_entry(&app_scope, "ribbon_order", &ConfigValue::Bool(true)),
             Err(CoreError::ConfigInvalidValue { .. })
         ));
+    }
+
+    #[test]
+    fn editor_word_wrap_accepts_booleans_and_rejects_other_types() {
+        let editor_scope = ConfigScope::module("editor").expect("editor scope");
+        assert!(
+            validate_option_entry(&editor_scope, "word_wrap", &ConfigValue::Bool(false)).is_ok()
+        );
+        assert!(
+            validate_option_entry(&editor_scope, "word_wrap", &ConfigValue::Bool(true)).is_ok()
+        );
+        for invalid in [
+            ConfigValue::Integer(1),
+            ConfigValue::String("true".to_owned()),
+            ConfigValue::StringList(vec!["true".to_owned()]),
+        ] {
+            assert!(
+                matches!(
+                    validate_option_entry(&editor_scope, "word_wrap", &invalid),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "editor.word_wrap must reject non-boolean value {invalid:?}"
+            );
+        }
     }
 }

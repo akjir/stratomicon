@@ -192,11 +192,15 @@
  *     lastSelectionEnd?: number,
  *     lastText?: string | null,
  *     lineCount: number,
+ *     visualRowCounts?: Array<number> | null,
+ *     wasWrapped?: boolean,
  *   },
  *   rawMode: boolean,
  *   rawTextEditor: { getContent: () => string, isDirty: () => boolean, markSaved: (savedContent: string, savedSizeBytes?: number) => void, textarea: HTMLTextAreaElement } | null,
  *   rawValidationSeq: number,
  *   rawValidationTimerId: ReturnType<typeof setTimeout> | null,
+ *   rawWrapMeasureCache?: import("./raw_editor_wrap.js").RawWrapMeasureCache,
+ *   rawWrapResizeObserver?: { disconnect: () => void } | null,
  *   renamingFilePath: string | null,
  *   renamingFolderPath: string | null,
  *   renderedDisplayEntityId?: string | null,
@@ -377,6 +381,7 @@
  *   vaultFiles: Array<VaultFileEntry>,
  *   vaultFolders: Array<string>,
  *   vaultGeneration: number,
+ *   wordWrapToggleSeq?: number,
  *   workspace: WorkspaceWindowState,
  * }} AppBaseState
  */
@@ -594,6 +599,7 @@
  *   setNotice: (message: string, tone?: string, undoFile?: NomFile | null, paneId?: string) => void,
  *   syncRawEditorVisuals: (options?: { scrollToError?: boolean, skipLineNumbers?: boolean }, paneId?: string) => void,
  *   syncSiblingPaneAfterEntitySave: (sourcePane: AppBasePaneRuntime, savedDetail: EntityDetail) => void,
+ *   toggleRawWordWrap?: () => Promise<void>,
  *   waitForInFlightSave: () => Promise<void>,
  * }} AppBaseSaveController
  */

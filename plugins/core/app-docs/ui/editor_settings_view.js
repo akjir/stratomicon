@@ -24,6 +24,7 @@ const WORKSPACE_SHORTCUT_ROWS = Object.freeze([
     ["Tab / Shift+Tab", "Indent or outdent in Raw edit mode"],
     ["Ctrl+S", "Save Raw .nom or plain text buffer"],
     ["Shift+Alt+F", "Format and indent Raw .nom source in place"],
+    ["Alt+Z", "Toggle word wrap while focused in the Raw .nom editor"],
     ["Enter", "Auto-indent new lines and expand brace blocks in Raw mode"],
 ]);
 
@@ -44,6 +45,7 @@ const MAX_HISTORY_TOTAL_MIB = 2048;
  *   historyMaxEntriesInput: HTMLInputElement,
  *   historyMaxTotalMbInput: HTMLInputElement,
  *   tabWidthSelect: HTMLSelectElement,
+ *   wordWrapCheckbox: HTMLInputElement,
  * }}
  */
 export function buildEditorSettingsDom(documentObject) {
@@ -64,6 +66,14 @@ export function buildEditorSettingsDom(documentObject) {
         description:
             "Match line indentation on Enter, indent after opening braces, and outdent closing braces in Raw Edit mode (saved in config.nom).",
         title: "Smart auto-indent",
+    });
+    const wordWrapRow = buildCheckboxSettingsRow(documentObject, {
+        checkboxId: "settings-editor-word-wrap",
+        checkboxLabel: "Enabled",
+        checked: false,
+        description:
+            "Wrap long lines inside the Raw .nom editor with gutter continuation markers (saved in config.nom).",
+        title: "Word wrap in Raw editor",
     });
 
     const historyHeading = documentObject.createElement("h3");
@@ -109,6 +119,7 @@ export function buildEditorSettingsDom(documentObject) {
         tabWidthRow.row,
         autoFormatRow.row,
         autoIndentRow.row,
+        wordWrapRow.row,
         historyHeading,
         historyEnabledRow.row,
         historyMaxEntriesRow.row,
@@ -125,6 +136,7 @@ export function buildEditorSettingsDom(documentObject) {
         historyMaxEntriesInput: historyMaxEntriesRow.input,
         historyMaxTotalMbInput: historyMaxTotalMbRow.input,
         tabWidthSelect: tabWidthRow.tabWidthSelect,
+        wordWrapCheckbox: wordWrapRow.checkbox,
     };
 }
 
@@ -170,6 +182,7 @@ export function createEditorSettingsController(options) {
         settingsElements.tabWidthSelect.value = String(editorConfig.tabWidth);
         settingsElements.autoFormatCheckbox.checked = Boolean(editorConfig.autoFormat);
         settingsElements.autoIndentCheckbox.checked = Boolean(editorConfig.autoIndent);
+        settingsElements.wordWrapCheckbox.checked = Boolean(editorConfig.wordWrap);
         syncHistoryConfig();
     };
 
@@ -225,6 +238,16 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
             autoIndent
                 ? "Enabled smart auto-indent in config.nom."
                 : "Disabled smart auto-indent in config.nom."
+        );
+    });
+    registerDomListener(disposers, elements.wordWrapCheckbox, "change", () => {
+        const wordWrap = Boolean(elements.wordWrapCheckbox.checked);
+        void callbacks.onUpdateOption(
+            "word_wrap",
+            wordWrap,
+            wordWrap
+                ? "Enabled word wrap in Raw editor in config.nom."
+                : "Disabled word wrap in Raw editor in config.nom."
         );
     });
     registerDomListener(disposers, elements.historyEnabledCheckbox, "change", () => {

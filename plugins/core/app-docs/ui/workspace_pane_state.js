@@ -5,6 +5,8 @@
  * Per-window runtime state factory, reset, and folder-rename path rewrite helpers for `app-docs`.
  */
 
+import { syncRawActiveLineHighlight } from "./raw_editor.js";
+import { createRawWrapMeasureCache, resetRawWrapMeasureCache } from "./raw_editor_wrap.js";
 import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
 
 /**
@@ -104,11 +106,15 @@ export function createWorkspacePaneRuntime(paneId, windowShell = null) {
             lastSelectionEnd: -1,
             lastText: null,
             lineCount: 0,
+            visualRowCounts: null,
+            wasWrapped: false,
         },
         rawMode: false,
         rawTextEditor: null,
         rawValidationSeq: 0,
         rawValidationTimerId: null,
+        rawWrapMeasureCache: createRawWrapMeasureCache(),
+        rawWrapResizeObserver: null,
         renamingFilePath: null,
         renamingFolderPath: null,
         renderedDisplayEntityId: null,
@@ -224,9 +230,15 @@ export function resetPaneRuntimeState(pane) {
         lastSelectionEnd: -1,
         lastText: null,
         lineCount: 0,
+        visualRowCounts: null,
+        wasWrapped: false,
     };
     pane.rawMode = false;
     pane.rawTextEditor = null;
+    resetRawWrapMeasureCache(pane.rawWrapMeasureCache);
+    pane.rawWrapResizeObserver?.disconnect?.();
+    pane.rawWrapResizeObserver = null;
+    syncRawActiveLineHighlight(pane.viewport, 0, null);
     pane.renamingFilePath = null;
     pane.renamingFolderPath = null;
     pane.renderedDisplayEntityId = null;

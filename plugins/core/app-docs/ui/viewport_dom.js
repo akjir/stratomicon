@@ -314,6 +314,15 @@ export function buildViewportRawPane(documentObject, elementId, idPrefix) {
 
     const rawMetrics = documentObject.createElement("div");
     rawMetrics.className = "inline-group raw-toolbar-right";
+    const rawWrapButton = buildTextButton(
+        documentObject,
+        "Wrap: Off",
+        "pill raw-metric-button raw-wrap-button",
+        "button",
+        elementId("raw-wrap-button")
+    );
+    rawWrapButton.setAttribute("aria-pressed", "false");
+    rawWrapButton.title = "Toggle word wrap in Raw .nom editor (Alt+Z)";
     const rawIndentButton = buildTextButton(
         documentObject,
         "Spaces: 4",
@@ -330,7 +339,7 @@ export function buildViewportRawPane(documentObject, elementId, idPrefix) {
     rawByteCount.className = "pill raw-metric-tabular";
     rawByteCount.id = elementId("raw-byte-count");
     rawByteCount.textContent = "0 B";
-    rawMetrics.append(rawIndentButton, rawCursorPosition, rawByteCount);
+    rawMetrics.append(rawWrapButton, rawIndentButton, rawCursorPosition, rawByteCount);
 
     rawToolbar.append(rawToolbarLeft, rawMetrics);
     rawPane.appendChild(rawToolbar);
@@ -339,6 +348,7 @@ export function buildViewportRawPane(documentObject, elementId, idPrefix) {
     rawPane.appendChild(rawEditorElements.rawEditorFrame);
 
     return {
+        rawActiveLineHighlight: rawEditorElements.rawActiveLineHighlight,
         rawAutoFormatIndicator: rawEditorElements.rawAutoFormatIndicator,
         rawByteCount,
         rawCursorPosition,
@@ -366,6 +376,8 @@ export function buildViewportRawPane(documentObject, elementId, idPrefix) {
         rawSaveButton,
         rawStatusDot: rawEditorElements.rawStatusDot,
         rawStatusStrip: rawEditorElements.rawStatusStrip,
+        rawWrapButton,
+        rawWrapMeasure: rawEditorElements.rawWrapMeasure,
     };
 }
 
