@@ -1,6 +1,6 @@
 ---
 name: wt-merge
-description: Lists, automatically rebases on conflict, squash-merges, version-bumps, fully verifies, commits, and cleans up local wt/<slug> worktrees into main (rolling back main cleanly to HEAD on failure), or discards them safely. Triggered by /wt-merge [list | <slug> [push] | discard <slug>].
+description: Lists, automatically rebases on conflict, squash-merges, version-bumps, fully verifies (auto-repairing non-fundamental failures in the worktree), commits, and cleans up local wt/<slug> worktrees into main (rolling back main cleanly to HEAD on failure), or discards them safely. Triggered by /wt-merge [list | <slug> [push] | discard <slug>].
 ---
 
 # Worktree Merge and Cleanup Workflow (`/wt-merge`)
@@ -11,7 +11,7 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
 - Never push any `wt/<slug>` branch to any remote.
 - Never touch or delete branches outside the `wt/` prefix (enforced by `scripts/wt.sh`).
 - Keep the primary `main` checkout clean between merges; never leave ad-hoc uncommitted edits (such as `/learn` skill or doc tweaks) on `main` while `wt/*` worktrees are active (when applying `/learn` updates while `wt/*` worktrees exist, check `scripts/wt.sh list` and confirm whether to commit them directly on `main` or place them inside the active `wt/<slug>` worktree).
-- On verification failure or staging-guard failure, restore `main` cleanly back to HEAD via `scripts/wt.sh rollback-main` and keep `wt/<slug>` and its worktree intact for fixes (run `scripts/wt.sh title ready --slug <slug>` to restore `WT: MERGE: <Title>` from `WT: MERGE: RUN: <Title>`; do not clear to base `<Title>` while the worktree remains open).
+- On verification failure or staging-guard failure, immediately restore `main` cleanly back to HEAD via `scripts/wt.sh rollback-main` (never edit production code directly on `main`). For non-fundamental verification failures, repair and commit inside `<worktree>` (`wt/<slug>`) and continue the merge automatically (max `2` passes); stop and ask the user only for fundamental architectural, contract, security, dependency, or UX changes (running `scripts/wt.sh title ready --slug <slug>` to restore `WT: MERGE: <Title>` from `WT: MERGE: RUN: <Title>`; never clear to base `<Title>` while the worktree remains open).
 - **Conversation title lifecycle:** At the start of Mode 3 (`<slug> [push]`), run `scripts/wt.sh title merging --slug <slug>` to set `WT: MERGE: RUN: <Title>` (on the current conversation and any recorded originating `/wt-task` conversation; silent no-op outside Antigravity). On any Mode 3 early abort or `rollback-main` where `wt/<slug>` stays open, restore `WT: MERGE: <Title>` via `scripts/wt.sh title ready --slug <slug>`. When `scripts/wt.sh cleanup <slug>` (Mode 3 Step 6) or `scripts/wt.sh discard <slug>` (Mode 2) succeeds, it automatically strips any leading `WT:`, `WT: MERGE:`, or `WT: MERGE: RUN:` prefix back to `<Title>` (leaving unrelated titles unchanged). If a merge or discard concludes without invoking `cleanup` or `discard` (for example, the branch was already removed), run `scripts/wt.sh title clear`.
 
 ## Mode 1: `list` (or No Arguments)
@@ -54,7 +54,13 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
      ```bash
      timeout 900 scripts/verify.sh
      ```
-   - **On non-zero exit (mandatory clean rollback):** Do **not** commit and do **not** remove the worktree or `wt/<slug>`. Immediately run `scripts/wt.sh rollback-main` to restore `main` cleanly to HEAD (preserving gitignored `build/` and `target/`) and `scripts/wt.sh title ready --slug <slug>` to downgrade `WT: MERGE: RUN:` back to `WT: MERGE:`. When the failure is a stale version-bump assertion, grep the unquoted SemVer string (`X\.Y\.Z`, not `"X\.Y\.Z"`, which misses JSON-escaped literals like `\"version\":\"X.Y.Z\"`) across `crates/` and `plugins/` so all stale mirrors are fixed in one pass. Report the exact verification failure and tell the user `wt/<slug>` remains intact in `../stratomicon-wt/<slug>` for fixes (`/wt-task continue <slug> ...`).
+   - **On non-zero exit (mandatory clean rollback, then bounded auto-repair vs escalation):**
+     1. Do **not** commit on `main` and do **not** remove the worktree or `wt/<slug>`. Immediately run `scripts/wt.sh rollback-main` to restore `main` cleanly to HEAD (preserving gitignored `build/` and `target/`).
+     2. **Fundamental-change escalation guard:** If resolving the failure requires a fundamental architectural, contract, security-boundary, dependency, or UX decision (or if `2` bounded auto-repair passes have already failed), run `scripts/wt.sh title ready --slug <slug>` to downgrade `WT: MERGE: RUN:` back to `WT: MERGE:`, stop without mutating `main`, report the exact verification failure and conflicting choices, and leave `wt/<slug>` intact in `../stratomicon-wt/<slug>`.
+     3. **Non-fundamental auto-repair (max `2` passes, strictly inside `<worktree>`):** If the failure is an unambiguous mechanical or verification issue (for example cross-target Clippy warnings, unused imports, rustdoc warnings, formatting diffs, rule-check wiring, stale version-mirror assertions, or minor merge/test fallout):
+        - For stale version-bump assertions caused by Step 3 (outside `<worktree>`), grep the unquoted SemVer string (`X\.Y\.Z`, not `"X\.Y\.Z"`, which misses JSON-escaped literals like `\"version\":\"X.Y.Z\"`) across `crates/` and `plugins/` so every stale mirror is identified in one pass.
+        - Apply the minimal fix strictly inside `<worktree>` (`../stratomicon-wt/<slug>`), verify the failed gate directly inside `<worktree>` (for example Windows/Linux cross-target Clippy via `cargo clippy --workspace --all-targets --target <cross_target> -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, or the failing test suite), and commit the fix on `wt/<slug>` (preserving the Step 5 staging guard and never applying premature minor version bumps inside `<worktree>`).
+        - Once `<worktree>` is clean, automatically repeat Steps 2 to 4 on `main` (`scripts/wt.sh merge-squash <slug>`, Step 3 version bumps, and full `scripts/verify.sh`) and proceed directly to Steps 5 to 8 without requiring the user to invoke `/wt-task continue` or re-run `/wt-merge`.
 5. **Stage and Commit on `main`:**
    - Run `git add -A`, then inspect `git status --short` and `git diff --cached --stat`.
    - Enforce the exact artifact/secret staging guard from `.agents/skills/commit/SKILL.md` Step 4 (`build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`, `.stratomicon/`, `*.sqlite3`, vault or global `config.nom` outside `plugins/**/rulesets/`, `.env`, private keys, credentials). If violated, immediately run `scripts/wt.sh rollback-main` and `scripts/wt.sh title ready --slug <slug>`, keep `wt/<slug>` intact, and report the offending paths.
@@ -65,4 +71,4 @@ Invoking `/wt-merge <slug>` is the explicit instruction to squash-merge local br
 7. **Push (Only if `push`):**
    - Run `git push origin main` (never push `wt/<slug>`).
 8. **Report:**
-   - Report `git log -n 1 --oneline`, resolved rebase conflicts (if any), bumped versions (if any), cleanup confirmation, `git status -sb`, and `scripts/wt.sh list`.
+   - Report `git log -n 1 --oneline`, resolved rebase conflicts or Step 4 worktree auto-repairs (if any), bumped versions (if any), cleanup confirmation, `git status -sb`, and `scripts/wt.sh list`.
