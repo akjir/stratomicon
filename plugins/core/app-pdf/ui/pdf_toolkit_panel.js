@@ -37,7 +37,14 @@ import { readVaultPdfBytes } from "./pdf_source_loader.js";
  * }} CreatedPdfRecord
  * @typedef {{
  *   error: string | null,
- *   file: { fileName: string, relativePath: string, sizeBytes: number } | null,
+ *   file: {
+ *     displayPath?: string,
+ *     fileName: string,
+ *     grantToken?: string | null,
+ *     relativePath: string,
+ *     sizeBytes: number,
+ *     sourceKind?: "vault" | "system",
+ *   } | null,
  *   loading: boolean,
  *   report: import("./pdf_model.js").PdfInspectionReport | null,
  *   wasmEnabled: boolean,
@@ -71,7 +78,7 @@ export function createPdfToolkitController(options) {
     let busy = false;
     let disposed = false;
     let operationGeneration = 0;
-    let activeFilePath = "";
+    let activeSourceKey = "";
     let lastReportPageCount = -1;
     /** @type {PdfToolkitInputState} */
     let inputState = {
@@ -159,11 +166,11 @@ export function createPdfToolkitController(options) {
     root.append(tabList, statusBox, panelBody, resultsSection);
     container.replaceChildren(root);
 
-    const isStale = (capturedGeneration, capturedEpoch, capturedPath) => {
+    const isStale = (capturedGeneration, capturedEpoch, capturedSourceKey) => {
         if (disposed || options.signal?.aborted || capturedGeneration !== operationGeneration) {
             return true;
         }
-        if (activeFilePath !== capturedPath) {
+        if (activeSourceKey !== capturedSourceKey) {
             return true;
         }
         if (capturedEpoch !== null && typeof options.getVaultEpoch === "function") {
@@ -293,10 +300,17 @@ export function createPdfToolkitController(options) {
     };
 
     const runTransformBatch = async (jobs) => {
-        if (busy || disposed || inputState.file === null || inputState.report === null) {
+        if (
+            busy ||
+            disposed ||
+            inputState.file === null ||
+            inputState.file.sourceKind === "system" ||
+            inputState.report === null
+        ) {
             return;
         }
         const sourcePath = inputState.file.relativePath;
+        const sourceKey = buildToolkitSourceKey(inputState.file);
         if (!inputState.wasmEnabled || !inputState.report.canTransform) {
             setStatus("PDF transform tools are currently unavailable for this file.", "danger");
             return;
@@ -318,7 +332,7 @@ export function createPdfToolkitController(options) {
 
         try {
             const sourceBytes = await readVaultPdfBytes(options.transport, sourcePath, globalObject);
-            if (isStale(capturedGeneration, capturedEpoch, sourcePath)) {
+            if (isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                 return;
             }
             if (sourceBytes === null || sourceBytes.byteLength === 0) {
@@ -350,13 +364,13 @@ export function createPdfToolkitController(options) {
                     pages: job.pages,
                     relativePath: sourcePath,
                 });
-                if (isStale(capturedGeneration, capturedEpoch, sourcePath)) {
+                if (isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                     return;
                 }
                 const assembledBytes = assemblePdfFromPlan(sourceBytes, plan);
                 const bytesBase64 = encodeBytesToBase64(assembledBytes, globalObject);
                 await writeBinaryVaultPdf(options.files, options.transport, targetPath, bytesBase64);
-                if (isStale(capturedGeneration, capturedEpoch, sourcePath)) {
+                if (isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                     return;
                 }
 
@@ -377,7 +391,7 @@ export function createPdfToolkitController(options) {
             setStatus(summaryMessage, "success");
             options.notify?.(summaryMessage, "success");
         } catch (error) {
-            if (!isStale(capturedGeneration, capturedEpoch, sourcePath)) {
+            if (!isStale(capturedGeneration, capturedEpoch, sourceKey)) {
                 const detail = formatToolkitError(error);
                 void options.log?.warn?.("pdf.transform_failed", { reason: detail });
                 setStatus(detail, "danger");
@@ -948,9 +962,21 @@ export function createPdfToolkitController(options) {
         const fragment = documentObject.createDocumentFragment();
         const file = inputState.file;
         const report = inputState.report;
+        const activePath = file?.displayPath || file?.relativePath || "";
 
-        if (file === null || file.relativePath.length === 0) {
+        if (file === null || activePath.length === 0) {
             fragment.appendChild(buildNotice(documentObject, "Open a PDF file to run PDF tools."));
+            panelBody.replaceChildren(fragment);
+            renderResults();
+            return;
+        }
+        if (file.sourceKind === "system") {
+            fragment.appendChild(
+                buildNotice(
+                    documentObject,
+                    "PDF tools are available for vault PDF files. Copy this PDF into the vault to extract, split, rotate, or edit metadata."
+                )
+            );
             panelBody.replaceChildren(fragment);
             renderResults();
             return;
@@ -1022,17 +1048,17 @@ export function createPdfToolkitController(options) {
         if (disposed) {
             return;
         }
-        const nextPath = nextState.file?.relativePath ?? "";
+        const nextSourceKey = buildToolkitSourceKey(nextState.file);
         const nextPageCount = nextState.report?.pageCount ?? -1;
-        const pathChanged = nextPath !== activeFilePath;
+        const sourceChanged = nextSourceKey !== activeSourceKey;
         const reportBecameAvailable =
             nextState.report !== null &&
             (inputState.report === null || nextPageCount !== lastReportPageCount);
 
         inputState = nextState;
 
-        if (pathChanged) {
-            activeFilePath = nextPath;
+        if (sourceChanged) {
+            activeSourceKey = nextSourceKey;
             operationGeneration += 1;
             busy = false;
             createdFiles = [];
@@ -1186,6 +1212,21 @@ function buildTinyButton(documentObject, label, disabled) {
     button.textContent = label;
     button.disabled = disabled;
     return button;
+}
+
+/**
+ * Builds a unique source identity key distinguishing vault paths and ephemeral system-file grants.
+ * @param {PdfToolkitInputState["file"]} file Active file descriptor.
+ * @returns {string}
+ */
+function buildToolkitSourceKey(file) {
+    if (file === null || file === undefined) {
+        return "";
+    }
+    if (file.sourceKind === "system") {
+        return `system:${file.grantToken ?? file.displayPath ?? file.relativePath ?? ""}`;
+    }
+    return `vault:${file.relativePath ?? ""}`;
 }
 
 /**

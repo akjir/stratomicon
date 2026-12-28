@@ -2,15 +2,24 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Managed vault PDF iframe URL resolver, `bytesBase64` Blob fallback, binary byte reader,
- * and `trimPluginMemory` / `visibilitychange` lifecycle registry shared across the
- * multi-window `app-pdf:viewer` Tile Window and the embedded `<stratomicon-pdf-viewer>` fallback.
+ * Managed vault and host-granted system PDF iframe URL resolver, `bytesBase64` Blob fallback,
+ * binary byte reader, and `trimPluginMemory` / `visibilitychange` lifecycle registry shared across
+ * the multi-window `app-pdf:viewer` Tile Window and the embedded `<stratomicon-pdf-viewer>` fallback.
  */
 
 import { PDF_MIME_TYPE, decodeBase64ToBytes } from "./pdf_model.js";
 
 /**
  * @typedef {"lazy" | "workspace"} PdfLoaderScope
+ * @typedef {{
+ *   displayPath?: string,
+ *   fileName?: string,
+ *   fileUrl?: string | null,
+ *   kind: "system",
+ *   mimeType?: string,
+ *   readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
+ * }} SystemPdfLoaderSource
+ * @typedef {{ kind: "vault", relativePath: string } | SystemPdfLoaderSource} ManagedPdfSource
  * @typedef {{
  *   dispose: () => void,
  *   restoreIfTrimmed: () => void,
@@ -45,7 +54,8 @@ export function createManagedPdfLoader(options) {
 
     /** @type {string | null} */
     let activeBlobUrl = null;
-    let currentRelativePath = "";
+    /** @type {ManagedPdfSource | null} */
+    let currentSource = null;
     let disposed = false;
     let generation = 0;
     /** @type {string | number | null} */
@@ -86,9 +96,35 @@ export function createManagedPdfLoader(options) {
         }
     };
 
-    const loadFromBase64Fallback = async (relativePath, loadGeneration) => {
+    const loadErrorMessage = (source) =>
+        source?.kind === "system"
+            ? "Could not load this system PDF."
+            : "Could not load this PDF from the vault.";
+
+    const loadFromBase64Fallback = async (source, loadGeneration) => {
         try {
-            const bytes = await readVaultPdfBytes(options.transport, relativePath, globalObject);
+            let bytes = /** @type {Uint8Array<ArrayBuffer> | null} */ (null);
+            let mimeType = PDF_MIME_TYPE;
+            if (source.kind === "system") {
+                const binaryFile =
+                    typeof source.readBase64 === "function" ? await source.readBase64() : null;
+                const rawBase64 =
+                    typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
+                if (rawBase64 !== null && rawBase64.length > 0) {
+                    bytes = decodeBase64ToBytes(rawBase64, globalObject);
+                }
+                if (typeof binaryFile?.mimeType === "string" && binaryFile.mimeType.length > 0) {
+                    mimeType = binaryFile.mimeType;
+                } else if (typeof source.mimeType === "string" && source.mimeType.length > 0) {
+                    mimeType = source.mimeType;
+                }
+            } else {
+                bytes = await readVaultPdfBytes(
+                    options.transport,
+                    source.relativePath,
+                    globalObject
+                );
+            }
             if (disposed || trimmed || loadGeneration !== generation) {
                 return;
             }
@@ -105,7 +141,7 @@ export function createManagedPdfLoader(options) {
                 return;
             }
             revokeActiveBlobUrl();
-            const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: PDF_MIME_TYPE });
+            const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: mimeType });
             const blobUrl = createObjectURL(blob);
             if (disposed || trimmed || loadGeneration !== generation) {
                 if (typeof urlBridge?.revokeObjectURL === "function") {
@@ -122,49 +158,53 @@ export function createManagedPdfLoader(options) {
             const detail =
                 error instanceof Error && error.message.trim().length > 0
                     ? error.message.trim()
-                    : "Could not load this PDF from the vault.";
+                    : loadErrorMessage(source);
             options.onError?.(detail);
             options.onSourceReady?.(null);
         }
     };
 
     /**
-     * Loads `relativePath`, cancelling any prior in-flight request.
-     * @param {string} relativePath Vault-relative PDF path.
+     * Loads a vault-relative path or host-granted system PDF descriptor, cancelling any prior
+     * in-flight request.
+     * @param {string | SystemPdfLoaderSource | null | undefined} source Vault path or system descriptor.
      * @param {{ cacheBustToken?: string | number | null }} [loadOptions] Optional reload cache token.
      */
-    const load = (relativePath, loadOptions = {}) => {
+    const load = (source, loadOptions = {}) => {
         if (disposed) {
             return;
         }
         generation += 1;
         const loadGeneration = generation;
-        currentRelativePath = String(relativePath ?? "").trim();
+        currentSource = normalizeManagedPdfSource(source);
         lastCacheBustToken = loadOptions.cacheBustToken ?? null;
         trimmed = false;
         detachVisibility();
         revokeActiveBlobUrl();
 
-        if (currentRelativePath.length === 0) {
+        if (currentSource === null) {
             options.onSourceReady?.(null);
             return;
         }
 
-        const directUrl = resolveDirectVaultPdfUrl(
-            options.transport,
-            currentRelativePath,
-            lastCacheBustToken
-        );
+        const directUrl =
+            currentSource.kind === "system"
+                ? appendCacheBustQuery(currentSource.fileUrl, lastCacheBustToken)
+                : resolveDirectVaultPdfUrl(
+                      options.transport,
+                      currentSource.relativePath,
+                      lastCacheBustToken
+                  );
         if (directUrl !== null) {
             options.onSourceReady?.(directUrl);
             return;
         }
 
-        void loadFromBase64Fallback(currentRelativePath, loadGeneration);
+        void loadFromBase64Fallback(currentSource, loadGeneration);
     };
 
     const trimMemory = () => {
-        if (disposed || currentRelativePath.length === 0) {
+        if (disposed || currentSource === null) {
             revokeActiveBlobUrl();
             return;
         }
@@ -180,7 +220,7 @@ export function createManagedPdfLoader(options) {
             return;
         }
         generation += 1;
-        currentRelativePath = "";
+        currentSource = null;
         lastCacheBustToken = null;
         trimmed = false;
         detachVisibility();
@@ -189,10 +229,12 @@ export function createManagedPdfLoader(options) {
     };
 
     const restoreIfTrimmed = () => {
-        if (disposed || !trimmed || currentRelativePath.length === 0) {
+        if (disposed || !trimmed || currentSource === null) {
             return;
         }
-        load(currentRelativePath, { cacheBustToken: lastCacheBustToken });
+        const sourceToRestore =
+            currentSource.kind === "vault" ? currentSource.relativePath : currentSource;
+        load(sourceToRestore, { cacheBustToken: lastCacheBustToken });
     };
 
     const dispose = () => {
@@ -272,6 +314,25 @@ export function resolveDirectVaultPdfUrl(transport, relativePath, cacheBustToken
         return null;
     }
     const baseUrl = transport.resolveVaultFileUrl(relativePath);
+    return appendCacheBustQuery(baseUrl, cacheBustToken);
+}
+
+/**
+ * Reclaims active PDF iframe sources and Blob URLs across all live PDF views.
+ */
+export function trimAllPdfMemory() {
+    for (const entry of [...ACTIVE_MANAGED_LOADERS]) {
+        entry.trimMemory();
+    }
+}
+
+/**
+ * Appends an optional `?v=` cache-busting query parameter to a non-empty trusted PDF URL.
+ * @param {string | null | undefined} baseUrl Trusted PDF URL.
+ * @param {string | number | null} [cacheBustToken] Optional reload cache token.
+ * @returns {string | null}
+ */
+function appendCacheBustQuery(baseUrl, cacheBustToken = null) {
     if (typeof baseUrl !== "string" || baseUrl.length === 0) {
         return null;
     }
@@ -283,12 +344,34 @@ export function resolveDirectVaultPdfUrl(transport, relativePath, cacheBustToken
 }
 
 /**
- * Reclaims active PDF iframe sources and Blob URLs across all live PDF views.
+ * Normalizes a vault-relative path string or host-granted system PDF descriptor.
+ * @param {string | SystemPdfLoaderSource | null | undefined} rawSource Candidate loader source.
+ * @returns {ManagedPdfSource | null}
  */
-export function trimAllPdfMemory() {
-    for (const entry of [...ACTIVE_MANAGED_LOADERS]) {
-        entry.trimMemory();
+function normalizeManagedPdfSource(rawSource) {
+    if (typeof rawSource === "string") {
+        const trimmedPath = rawSource.trim();
+        return trimmedPath.length > 0 ? { kind: "vault", relativePath: trimmedPath } : null;
     }
+    if (rawSource && typeof rawSource === "object" && rawSource.kind === "system") {
+        const fileUrl =
+            typeof rawSource.fileUrl === "string" && rawSource.fileUrl.length > 0
+                ? rawSource.fileUrl
+                : null;
+        const readBase64 = typeof rawSource.readBase64 === "function" ? rawSource.readBase64 : null;
+        if (fileUrl === null && readBase64 === null) {
+            return null;
+        }
+        return {
+            displayPath: typeof rawSource.displayPath === "string" ? rawSource.displayPath : "",
+            fileName: typeof rawSource.fileName === "string" ? rawSource.fileName : "",
+            fileUrl,
+            kind: "system",
+            mimeType: typeof rawSource.mimeType === "string" ? rawSource.mimeType : "",
+            readBase64,
+        };
+    }
+    return null;
 }
 
 /**

@@ -3247,3 +3247,207 @@ test("createShellFileRouter enforces userActivation and approved os:launch for e
     ]);
     assert.equal(notifications.length, 1);
 });
+
+test("shell.openSystemFile routes out-of-vault PDFs into the real app-pdf:viewer plugin and revokes grants on close", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const appPdfModule = await import("../../plugins/core/app-pdf/ui/app-pdf.js");
+    const revokedTokens = [];
+    const grantTokenPdf = "Z".repeat(44);
+    let filesPluginShellApi = null;
+
+    const plugins = [
+        {
+            ...createAppBasePluginDescriptor(),
+            id: "app-docs",
+            ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    capabilities: ["nom_entity_host", "vault_file_host"],
+                    default: true,
+                    id: "documents",
+                    order: 10,
+                    placement: "top",
+                    region: "window",
+                    title: "Documents",
+                    windowMode: "multi",
+                },
+            ],
+        },
+        {
+            active: true,
+            approvedHostPermissions: ["clipboard:write"],
+            enabled: true,
+            fileHandlers: [
+                {
+                    extensions: [".pdf"],
+                    mimeTypes: ["application/pdf"],
+                    mode: "view",
+                    priority: 100,
+                    windowSlot: "viewer",
+                },
+            ],
+            id: "app-pdf",
+            missingDependencies: [],
+            name: "PDF viewer",
+            origin: "core",
+            permissions: [
+                "clipboard:write",
+                "config:read",
+                "config:write",
+                "file:read",
+                "file:write",
+                "sync:rules",
+                "wasm:execute",
+            ],
+            required: false,
+            requires: [],
+            riskLevel: "high",
+            status: "active",
+            ui: { entry: "ui/app-pdf.js", styles: null, tagName: "stratomicon-pdf-viewer" },
+            uiSlots: [
+                {
+                    id: "viewer",
+                    order: 22,
+                    placement: "none",
+                    region: "window",
+                    title: "PDF viewer",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.14.0",
+            wasmEnabled: true,
+            wasmMode: "optional",
+        },
+        {
+            active: true,
+            approvedHostPermissions: ["system_fs:read", "os:launch"],
+            enabled: true,
+            fileHandlers: [],
+            id: "files-core-caller",
+            missingDependencies: [],
+            name: "Files Caller",
+            origin: "core",
+            permissions: ["file:read", "system_fs:read", "os:launch"],
+            required: false,
+            requires: [],
+            riskLevel: "high",
+            status: "active",
+            ui: { entry: "ui/files-caller.js", styles: null, tagName: null },
+            uiSlots: [
+                {
+                    id: "browser",
+                    order: 30,
+                    placement: "top",
+                    region: "window",
+                    title: "Files Caller",
+                    windowMode: "multi",
+                },
+            ],
+            version: "0.1.0",
+        },
+    ];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(plugins);
+        },
+        async pluginResolveSystemFileOpen(_pluginId, absolutePath) {
+            return {
+                displayPath: absolutePath,
+                fileName: "report.pdf",
+                grantToken: grantTokenPdf,
+                kind: "plugin_handled",
+                mimeType: "application/pdf",
+                pluginId: "app-pdf",
+                sizeBytes: 4096,
+                windowSlot: "viewer",
+            };
+        },
+        async readSystemFileGrantBase64() {
+            return {
+                bytesBase64: Buffer.from("%PDF-1.7\n%%EOF\n").toString("base64"),
+                fileName: "report.pdf",
+                mimeType: "application/pdf",
+                sizeBytes: 15,
+            };
+        },
+        resolveSystemFileUrl(token) {
+            return `stratomicon-plugin://localhost/system-file/${token}`;
+        },
+        async revokeSystemFileGrant(token) {
+            revokedTokens.push(token);
+            return true;
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            HTMLElement: MockElement,
+            addEventListener() {},
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            customElements: doc.customElements,
+            document: doc,
+            innerHeight: 860,
+            innerWidth: 1344,
+            navigator: { pdfViewerEnabled: true },
+            removeEventListener() {},
+        },
+        importPluginModule: async (url) => {
+            if (url === "mock-plugin://app-docs/ui/app-docs.js") {
+                return {
+                    activate(ctx) {
+                        ctx.shell.registerWindowType({
+                            capabilities: ["nom_entity_host", "vault_file_host"],
+                            default: true,
+                            id: "app-docs:documents",
+                            mount: () => () => {},
+                            title: "Documents",
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://app-pdf/ui/app-pdf.js") {
+                return appPdfModule;
+            }
+            if (url === "mock-plugin://files-core-caller/ui/files-caller.js") {
+                return {
+                    activate(ctx) {
+                        filesPluginShellApi = ctx.shell;
+                        return { dispose() {} };
+                    },
+                };
+            }
+            throw new Error(`Unexpected module import: ${url}`);
+        },
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+    await flushMicrotasks();
+
+    const opened = await filesPluginShellApi.openSystemFile("/home/stefan/Documents/report.pdf");
+    await flushMicrotasks();
+    assert.equal(opened, true, "real app-pdf:viewer must accept out-of-vault system PDFs");
+    assert.deepEqual(revokedTokens, [], "live system PDF grant must remain active while viewer is open");
+
+    const pdfWindows = filesPluginShellApi
+        .getOpenWindows()
+        .filter((entry) => entry.typeId === "app-pdf:viewer");
+    assert.equal(pdfWindows.length, 1);
+    assert.equal(pdfWindows[0].title, "report.pdf");
+
+    const iframe = doc.querySelector("iframe.app-pdf-frame");
+    assert.equal(
+        iframe?.getAttribute("src"),
+        `stratomicon-plugin://localhost/system-file/${grantTokenPdf}`
+    );
+
+    // Closing the viewer window revokes the single-file host grant cleanly.
+    await filesPluginShellApi.closeWindow(pdfWindows[0].windowId);
+    await flushMicrotasks();
+    assert.deepEqual(revokedTokens, [grantTokenPdf]);
+});

@@ -13,7 +13,13 @@ const MAX_DISPLAYED_PAGE_ROWS = 200;
 /**
  * @typedef {{
  *   error: string | null,
- *   file: { fileName: string, relativePath: string, sizeBytes: number } | null,
+ *   file: {
+ *     displayPath?: string,
+ *     fileName: string,
+ *     relativePath: string,
+ *     sizeBytes: number,
+ *     sourceKind?: "vault" | "system",
+ *   } | null,
  *   loading: boolean,
  *   report: import("./pdf_model.js").PdfInspectionReport | null,
  *   wasmEnabled: boolean,
@@ -83,9 +89,11 @@ export function createPdfInspectorController(options) {
             return;
         }
         currentState = nextState;
-        const hasFile = nextState.file !== null && nextState.file.relativePath.length > 0;
-        refreshButton.disabled = !hasFile || !nextState.wasmEnabled || nextState.loading;
-        copyButton.disabled = !hasFile || nextState.report === null;
+        const isSystemFile = nextState.file?.sourceKind === "system";
+        const activePath = nextState.file?.displayPath || nextState.file?.relativePath || "";
+        const hasFile = nextState.file !== null && activePath.length > 0;
+        refreshButton.disabled = !hasFile || isSystemFile || !nextState.wasmEnabled || nextState.loading;
+        copyButton.disabled = !hasFile || (!isSystemFile && nextState.report === null);
 
         const fragment = documentObject.createDocumentFragment();
         if (!hasFile) {
@@ -97,6 +105,18 @@ export function createPdfInspectorController(options) {
         }
 
         const activeFile = nextState.file;
+        if (isSystemFile) {
+            fragment.appendChild(
+                buildNoteBox(
+                    documentObject,
+                    "Out-of-vault system PDF opened in read-only mode. Structural WASM inspection is available for vault PDF files."
+                )
+            );
+            fragment.appendChild(buildBasicFileSection(documentObject, activeFile));
+            body.replaceChildren(fragment);
+            return;
+        }
+
         if (!nextState.wasmEnabled) {
             fragment.appendChild(
                 buildNoteBox(
@@ -160,7 +180,7 @@ export function createPdfInspectorController(options) {
 export function formatInspectionSummaryText(state) {
     const lines = [];
     if (state.file) {
-        lines.push(`File: ${state.file.relativePath}`);
+        lines.push(`File: ${state.file.displayPath || state.file.relativePath}`);
         lines.push(`Size: ${formatByteSize(state.file.sizeBytes)}`);
     }
     const report = state.report;
@@ -268,7 +288,13 @@ function buildBadgeRow(documentObject, report) {
 /**
  * Renders basic file facts when WASM inspection is disabled or failed.
  * @param {Document} documentObject DOM document factory.
- * @param {{ fileName: string, relativePath: string, sizeBytes: number }} activeFile Active file descriptor.
+ * @param {{
+ *   displayPath?: string,
+ *   fileName: string,
+ *   relativePath: string,
+ *   sizeBytes: number,
+ *   sourceKind?: "vault" | "system",
+ * }} activeFile Active file descriptor.
  * @returns {HTMLElement}
  */
 function buildBasicFileSection(documentObject, activeFile) {
@@ -279,8 +305,9 @@ function buildBasicFileSection(documentObject, activeFile) {
     heading.textContent = "File";
     const list = documentObject.createElement("dl");
     list.className = "app-pdf-dl";
-    appendDefinitionRow(documentObject, list, "Name", activeFile.fileName || activeFile.relativePath);
-    appendDefinitionRow(documentObject, list, "Path", activeFile.relativePath);
+    const resolvedPath = activeFile.displayPath || activeFile.relativePath;
+    appendDefinitionRow(documentObject, list, "Name", activeFile.fileName || resolvedPath);
+    appendDefinitionRow(documentObject, list, "Path", resolvedPath);
     appendDefinitionRow(documentObject, list, "Size", formatByteSize(activeFile.sizeBytes));
     section.append(heading, list);
     return section;

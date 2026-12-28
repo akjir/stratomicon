@@ -504,3 +504,9 @@
         animation-duration: 0.01ms !important;
     }
 }
+
+html[data-motion="reduce"] .app-pdf-viewport-shell *,
+html[data-motion="reduce"] .app-pdf-drawer-panel * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+}

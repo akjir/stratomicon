@@ -4,7 +4,7 @@ plugin 7pDfApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.4.0
     id app-pdf
     name "PDF viewer"
-    version 0.14.0
+    version 0.15.0
     description "Optional core multi-window PDF viewer, WASM metadata inspector, and single-PDF toolkit (extract, remove, split, rotate, reorder, metadata)."
     origin core
     permissions clipboard:write config:read config:write file:read file:write sync:rules wasm:execute

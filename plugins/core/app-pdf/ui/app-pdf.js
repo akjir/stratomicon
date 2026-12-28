@@ -2,11 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Optional Core `app-pdf` (`0.10.0`) plugin entry point for Stratomicon.
+ * Optional Core `app-pdf` plugin entry point for Stratomicon.
  *
  * Provides:
  * - Multi-window `PDF viewer` Tile Window (`app-pdf:viewer`, `window_mode multi`, `placement none`,
- *   no Ribbon icon) with Right `WindowShell` drawers (`Inspector`, `Tools`)
+ *   no Ribbon icon) supporting vault PDFs and read-only host-granted `onOpenSystemFile` PDFs with
+ *   Right `WindowShell` drawers (`Inspector`, `Tools`)
  * - Embedded `<stratomicon-pdf-viewer>` `file_handler` fallback custom element
  * - Unified `trimPluginMemory()` and `disposePluginRuntime()` lifecycle hooks
  */
@@ -87,6 +88,7 @@ export async function activate(context) {
             minHeight: 260,
             minWidth: 360,
             mount: (windowContext) => workspaceController.mount(windowContext),
+            onOpenSystemFile: (payload) => workspaceController.openSystemFile(payload),
             onOpenVaultFile: (payload) => workspaceController.openVaultFile(payload),
             order: 22,
             placement: "none",

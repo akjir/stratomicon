@@ -11,6 +11,7 @@
 import { createPdfInspectorController } from "./pdf_inspector_view.js";
 import {
     APP_PDF_PLUGIN_ID,
+    PDF_MIME_TYPE,
     collectVaultPdfFiles,
     extractFileName,
     extractParentFolder,
@@ -20,6 +21,7 @@ import { createPdfToolkitController } from "./pdf_toolkit_panel.js";
 import { createPdfViewportController } from "./pdf_viewport.js";
 
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
+const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 
 /**
  * @typedef {{
@@ -27,10 +29,14 @@ const EVENT_REFRESH_DEBOUNCE_MS = 120;
  *   disposers: Array<() => void>,
  *   explicitSiblingPaths: Array<string> | null,
  *   fileName: string,
+ *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
  *   inspectorController: ReturnType<typeof createPdfInspectorController> | null,
+ *   isTileHidden: boolean,
  *   lastInspectionState: import("./pdf_viewport.js").PdfViewportInspectionState | null,
  *   relativePath: string | null,
+ *   signal: AbortSignal | null,
  *   sizeBytes: number,
+ *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
  *   toolkitController: ReturnType<typeof createPdfToolkitController> | null,
  *   viewportController: ReturnType<typeof createPdfViewportController> | null,
  *   windowId: string,
@@ -44,11 +50,18 @@ const EVENT_REFRESH_DEBOUNCE_MS = 120;
  *   context: ShellPluginContext,
  *   documentObject: Document,
  *   globalObject: StratomiconGlobalObject,
+ *   hiddenTileTrimDelayMs?: number,
  *   onStateChanged: () => void,
  * }} options Controller dependencies.
  */
 export function createPdfViewerWorkspaceController(options) {
     const { context, documentObject, globalObject, onStateChanged } = options;
+    const hiddenTileTrimDelayMs =
+        typeof options.hiddenTileTrimDelayMs === "number" &&
+        Number.isFinite(options.hiddenTileTrimDelayMs) &&
+        options.hiddenTileTrimDelayMs >= 0
+            ? options.hiddenTileTrimDelayMs
+            : HIDDEN_TILE_TRIM_DELAY_MS;
     const shell = context.shell;
     const transport = context.transport;
 
@@ -83,7 +96,101 @@ export function createPdfViewerWorkspaceController(options) {
         }
     };
 
+    const clearPaneHiddenTrimTimer = (pane) => {
+        if (pane.hiddenTileTrimTimerId !== null) {
+            clearTimeout(pane.hiddenTileTrimTimerId);
+            pane.hiddenTileTrimTimerId = null;
+        }
+    };
+
+    const revokePaneSystemFile = (pane, exceptGrantToken = null) => {
+        const activeSystemFile = pane.systemFile;
+        if (
+            activeSystemFile === null ||
+            (exceptGrantToken !== null && activeSystemFile.grantToken === exceptGrantToken)
+        ) {
+            return;
+        }
+        pane.systemFile = null;
+        if (typeof activeSystemFile.revoke === "function") {
+            void Promise.resolve(activeSystemFile.revoke()).catch(() => {});
+        }
+    };
+
+    const resolvePlatformActionSupport = () => {
+        const platformCaps = shell.getPlatformCapabilities?.() ?? null;
+        return {
+            externalOpenSupported:
+                (typeof transport?.openFileExternally === "function" ||
+                    typeof transport?.call === "function") &&
+                platformCaps?.externalOpenSupported !== false,
+            revealSupported:
+                typeof transport?.revealFileInExplorer === "function" &&
+                platformCaps?.revealInExplorerSupported !== false,
+        };
+    };
+
+    const upsertVaultPdfEntry = (relativePath, fileName, sizeBytes) => {
+        if (typeof relativePath !== "string" || relativePath.length === 0) {
+            return;
+        }
+        if (!allVaultPaths.includes(relativePath)) {
+            allVaultPaths.push(relativePath);
+        }
+        if (!isPdfRelativePath(relativePath)) {
+            return;
+        }
+        const existingIndex = allPdfs.findIndex((entry) => entry.relativePath === relativePath);
+        const resolvedName =
+            typeof fileName === "string" && fileName.length > 0
+                ? fileName
+                : extractFileName(relativePath);
+        const resolvedSize =
+            typeof sizeBytes === "number" && Number.isFinite(sizeBytes) && sizeBytes >= 0
+                ? sizeBytes
+                : 0;
+        if (existingIndex >= 0) {
+            if (resolvedSize > 0 && allPdfs[existingIndex].sizeBytes === 0) {
+                allPdfs[existingIndex] = {
+                    ...allPdfs[existingIndex],
+                    fileName: resolvedName,
+                    sizeBytes: resolvedSize,
+                };
+            }
+            return;
+        }
+        allPdfs.push({
+            entityDirective: null,
+            entityId: null,
+            fileName: resolvedName,
+            isNom: false,
+            relativePath,
+            sizeBytes: resolvedSize,
+        });
+        allPdfs.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+    };
+
     const syncDrawerControllers = (pane, forceEmpty = false) => {
+        const fallbackFile =
+            pane.systemFile !== null
+                ? {
+                      displayPath: pane.systemFile.displayPath,
+                      fileName:
+                          pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath),
+                      grantToken: pane.systemFile.grantToken,
+                      relativePath: pane.systemFile.displayPath,
+                      sizeBytes: pane.systemFile.sizeBytes,
+                      sourceKind: /** @type {"system"} */ ("system"),
+                  }
+                : pane.relativePath !== null
+                  ? {
+                        displayPath: pane.relativePath,
+                        fileName: pane.fileName || extractFileName(pane.relativePath),
+                        relativePath: pane.relativePath,
+                        sizeBytes: pane.sizeBytes,
+                        sourceKind: /** @type {"vault"} */ ("vault"),
+                    }
+                  : null;
         const state = forceEmpty
             ? {
                   error: null,
@@ -94,14 +201,7 @@ export function createPdfViewerWorkspaceController(options) {
               }
             : (pane.lastInspectionState ?? {
                   error: null,
-                  file:
-                      pane.relativePath !== null
-                          ? {
-                                fileName: pane.fileName || extractFileName(pane.relativePath),
-                                relativePath: pane.relativePath,
-                                sizeBytes: pane.sizeBytes,
-                            }
-                          : null,
+                  file: fallbackFile,
                   loading: false,
                   report: null,
                   wasmEnabled,
@@ -159,6 +259,14 @@ export function createPdfViewerWorkspaceController(options) {
     };
 
     const syncWindowHeader = (pane) => {
+        if (pane.systemFile !== null) {
+            const activeName =
+                pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath);
+            pane.windowShell.setTitle(activeName);
+            pane.windowShell.setSubtitle(pane.systemFile.displayPath);
+            pane.windowShell.setHeaderBadge("PDF", "neutral");
+            return;
+        }
         if (pane.relativePath === null) {
             pane.windowShell.setTitle("PDF viewer");
             pane.windowShell.setSubtitle(null);
@@ -249,11 +357,87 @@ export function createPdfViewerWorkspaceController(options) {
         }
     };
 
+    const createViewportForPane = (pane, activeEntry, siblings) => {
+        const host = documentObject.createElement("div");
+        host.className = "app-pdf-viewer-root";
+        pane.container.replaceChildren(host);
+        const { externalOpenSupported, revealSupported } = resolvePlatformActionSupport();
+        pane.viewportController = createPdfViewportController({
+            container: host,
+            documentObject,
+            externalOpenSupported,
+            file: activeEntry,
+            files: context.files,
+            getKnownVaultPaths: () => allVaultPaths,
+            getVaultEpoch: () => shell.getVaultEpoch?.() ?? null,
+            globalObject,
+            inlinePanels: false,
+            loaderScope: "workspace",
+            log: context.log,
+            notify: (message, tone) => shell.notify(message, tone),
+            onCopySummary: (text) => void copySummaryText(text),
+            onInspectionChanged: (nextState) => {
+                pane.lastInspectionState = nextState;
+                syncWindowHeader(pane);
+                syncDrawerControllers(pane);
+            },
+            onNavigateSibling: (nextRelativePath) => {
+                const matched =
+                    allPdfs.find((entry) => entry.relativePath === nextRelativePath) ?? null;
+                pane.relativePath = nextRelativePath;
+                pane.fileName = matched?.fileName ?? extractFileName(nextRelativePath);
+                pane.sizeBytes = matched?.sizeBytes ?? 0;
+                syncWindowView(pane);
+                onStateChanged();
+            },
+            onOpenFileHandlingSettings:
+                typeof shell.openSettings === "function"
+                    ? () => shell.openSettings("file_handling")
+                    : null,
+            onToggleDrawer: (viewId) => {
+                pane.windowShell.activateDrawerView("right", viewId);
+                pane.windowShell.setDrawerOpen("right", true);
+            },
+            revealSupported,
+            siblings,
+            signal: pane.signal ?? context.signal,
+            transport,
+            wasmEnabled,
+        });
+    };
+
     const syncWindowView = (pane, syncOptions = {}) => {
         if (disposed || !openWindows.has(pane.windowId)) {
             return;
         }
         syncWindowHeader(pane);
+
+        if (pane.systemFile !== null) {
+            const systemEntry = {
+                displayPath: pane.systemFile.displayPath,
+                fileName: pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath),
+                fileUrl: pane.systemFile.fileUrl,
+                grantToken: pane.systemFile.grantToken,
+                mimeType: pane.systemFile.mimeType,
+                readBase64: pane.systemFile.readBase64,
+                relativePath: pane.systemFile.displayPath,
+                sizeBytes: pane.systemFile.sizeBytes,
+                sourceKind: /** @type {"system"} */ ("system"),
+            };
+            const targetKey = `system:${systemEntry.grantToken}`;
+            if (pane.viewportController !== null) {
+                pane.viewportController.setSiblings([]);
+                pane.viewportController.setWasmEnabled(wasmEnabled);
+                if (pane.viewportController.getCurrentSourceKey() !== targetKey) {
+                    pane.viewportController.loadFile(systemEntry);
+                } else if (!pane.isTileHidden) {
+                    pane.viewportController.restoreIfTrimmed();
+                }
+                return;
+            }
+            createViewportForPane(pane, systemEntry, []);
+            return;
+        }
 
         if (pane.relativePath === null) {
             renderEmptySurface(
@@ -279,8 +463,8 @@ export function createPdfViewerWorkspaceController(options) {
         if (pane.viewportController !== null) {
             pane.viewportController.setSiblings(siblings);
             pane.viewportController.setWasmEnabled(wasmEnabled);
-            const currentPath = pane.viewportController.getCurrentRelativePath();
-            if (currentPath !== activeEntry.relativePath) {
+            const targetKey = `vault:${activeEntry.relativePath}`;
+            if (pane.viewportController.getCurrentSourceKey() !== targetKey) {
                 pane.viewportController.loadFile(activeEntry);
             } else if (
                 syncOptions.cacheBustToken &&
@@ -288,50 +472,13 @@ export function createPdfViewerWorkspaceController(options) {
                 syncOptions.changedPaths.includes(activeEntry.relativePath)
             ) {
                 pane.viewportController.reload(syncOptions.cacheBustToken);
+            } else if (!pane.isTileHidden) {
+                pane.viewportController.restoreIfTrimmed();
             }
             return;
         }
 
-        const host = documentObject.createElement("div");
-        host.className = "app-pdf-viewer-root";
-        pane.container.replaceChildren(host);
-
-        pane.viewportController = createPdfViewportController({
-            container: host,
-            documentObject,
-            file: activeEntry,
-            files: context.files,
-            getKnownVaultPaths: () => allVaultPaths,
-            getVaultEpoch: () => shell.getVaultEpoch?.() ?? null,
-            globalObject,
-            inlinePanels: false,
-            loaderScope: "workspace",
-            log: context.log,
-            notify: (message, tone) => shell.notify(message, tone),
-            onCopySummary: (text) => void copySummaryText(text),
-            onInspectionChanged: (nextState) => {
-                pane.lastInspectionState = nextState;
-                syncWindowHeader(pane);
-                syncDrawerControllers(pane);
-            },
-            onNavigateSibling: (nextRelativePath) => {
-                const matched =
-                    allPdfs.find((entry) => entry.relativePath === nextRelativePath) ?? null;
-                pane.relativePath = nextRelativePath;
-                pane.fileName = matched?.fileName ?? extractFileName(nextRelativePath);
-                pane.sizeBytes = matched?.sizeBytes ?? 0;
-                syncWindowView(pane);
-                onStateChanged();
-            },
-            onToggleDrawer: (viewId) => {
-                pane.windowShell.activateDrawerView("right", viewId);
-                pane.windowShell.setDrawerOpen("right", true);
-            },
-            siblings,
-            signal: context.signal,
-            transport,
-            wasmEnabled,
-        });
+        createViewportForPane(pane, activeEntry, siblings);
     };
 
     const refreshWasmAvailability = async () => {
@@ -407,7 +554,9 @@ export function createPdfViewerWorkspaceController(options) {
     };
 
     const cleanupPane = (pane) => {
+        clearPaneHiddenTrimTimer(pane);
         disposeViewport(pane);
+        revokePaneSystemFile(pane);
         pane.inspectorController?.dispose();
         pane.inspectorController = null;
         pane.toolkitController?.dispose();
@@ -421,7 +570,8 @@ export function createPdfViewerWorkspaceController(options) {
     };
 
     const mount = (windowContext) => {
-        const { container, launchParams, restoredState, windowId, windowShell } = windowContext;
+        const { container, launchParams, restoredState, signal, windowId, windowShell } =
+            windowContext;
         const saved =
             (restoredState && typeof restoredState === "object" ? restoredState : null) ??
             savedWindowStates.get(windowId) ??
@@ -435,29 +585,45 @@ export function createPdfViewerWorkspaceController(options) {
             wasmEnabled = launchOpened.wasmEnabled;
         }
 
+        const seededSystemFile = isValidSystemFileDescriptor(launch?.systemFile)
+            ? launch.systemFile
+            : null;
         const seededPath =
-            typeof launch?.relativePath === "string" && launch.relativePath.trim().length > 0
-                ? launch.relativePath.trim()
-                : typeof saved?.relativePath === "string" && saved.relativePath.trim().length > 0
-                  ? saved.relativePath.trim()
-                  : null;
-        const explicitSiblingPaths = normalizeSiblingPathList(launch?.siblings ?? saved?.siblings);
+            seededSystemFile !== null
+                ? null
+                : typeof launch?.relativePath === "string" && launch.relativePath.trim().length > 0
+                  ? launch.relativePath.trim()
+                  : typeof saved?.relativePath === "string" && saved.relativePath.trim().length > 0
+                    ? saved.relativePath.trim()
+                    : null;
+        const explicitSiblingPaths =
+            seededSystemFile !== null
+                ? null
+                : normalizeSiblingPathList(launch?.siblings ?? saved?.siblings);
 
         const seededFileName =
-            typeof launch?.fileName === "string" && launch.fileName.length > 0
-                ? launch.fileName
-                : typeof launchOpened?.fileName === "string" && launchOpened.fileName.length > 0
-                  ? launchOpened.fileName
-                  : seededPath !== null
-                    ? extractFileName(seededPath)
-                    : "";
+            seededSystemFile !== null
+                ? seededSystemFile.fileName || extractFileName(seededSystemFile.displayPath)
+                : typeof launch?.fileName === "string" && launch.fileName.length > 0
+                  ? launch.fileName
+                  : typeof launchOpened?.fileName === "string" && launchOpened.fileName.length > 0
+                    ? launchOpened.fileName
+                    : seededPath !== null
+                      ? extractFileName(seededPath)
+                      : "";
         const seededSizeBytes =
-            typeof launch?.sizeBytes === "number" && Number.isFinite(launch.sizeBytes)
-                ? launch.sizeBytes
-                : typeof launchOpened?.sizeBytes === "number" &&
-                    Number.isFinite(launchOpened.sizeBytes)
-                  ? launchOpened.sizeBytes
-                  : 0;
+            seededSystemFile !== null
+                ? seededSystemFile.sizeBytes
+                : typeof launch?.sizeBytes === "number" && Number.isFinite(launch.sizeBytes)
+                  ? launch.sizeBytes
+                  : typeof launchOpened?.sizeBytes === "number" &&
+                      Number.isFinite(launchOpened.sizeBytes)
+                    ? launchOpened.sizeBytes
+                    : 0;
+
+        if (seededSystemFile === null && seededPath !== null && launchOpened !== null) {
+            upsertVaultPdfEntry(seededPath, seededFileName, seededSizeBytes);
+        }
 
         /** @type {PdfViewerWindowRuntime} */
         const pane = {
@@ -465,10 +631,14 @@ export function createPdfViewerWorkspaceController(options) {
             disposers: [],
             explicitSiblingPaths,
             fileName: seededFileName,
+            hiddenTileTrimTimerId: null,
             inspectorController: null,
+            isTileHidden: false,
             lastInspectionState: null,
             relativePath: seededPath,
+            signal: signal ?? null,
             sizeBytes: seededSizeBytes,
+            systemFile: seededSystemFile,
             toolkitController: null,
             viewportController: null,
             windowId,
@@ -505,7 +675,8 @@ export function createPdfViewerWorkspaceController(options) {
                     icon: "edit",
                     id: "tools",
                     mount: (drawerContainer) => {
-                        const hasReveal = typeof transport?.revealFileInExplorer === "function";
+                        const { externalOpenSupported, revealSupported } =
+                            resolvePlatformActionSupport();
                         const toolkit = createPdfToolkitController({
                             container: drawerContainer,
                             documentObject,
@@ -516,14 +687,20 @@ export function createPdfViewerWorkspaceController(options) {
                             log: context.log,
                             notify: (message, tone) => shell.notify(message, tone),
                             onFileCreated: (record) => {
-                                if (!allVaultPaths.includes(record.relativePath)) {
-                                    allVaultPaths.push(record.relativePath);
-                                }
+                                upsertVaultPdfEntry(
+                                    record.relativePath,
+                                    extractFileName(record.relativePath),
+                                    record.sizeBytes
+                                );
                                 scheduleVaultRefresh();
                             },
                             onOpenCreatedFile: (createdPath) => openCreatedVaultPdf(createdPath),
-                            onOpenExternally: (targetPath) => openExternalVaultFile(targetPath),
-                            onRevealFile: hasReveal ? (targetPath) => revealVaultFile(targetPath) : null,
+                            onOpenExternally: externalOpenSupported
+                                ? (targetPath) => openExternalVaultFile(targetPath)
+                                : null,
+                            onRevealFile: revealSupported
+                                ? (targetPath) => revealVaultFile(targetPath)
+                                : null,
                             signal: windowContext.signal,
                             transport,
                         });
@@ -542,15 +719,79 @@ export function createPdfViewerWorkspaceController(options) {
             );
         }
 
+        if (typeof windowShell.registerClipboardTarget === "function") {
+            pane.disposers.push(
+                windowShell.registerClipboardTarget({
+                    onCopy: () => {
+                        if (pane.systemFile !== null || pane.relativePath === null) {
+                            return null;
+                        }
+                        if (
+                            isEditableActiveElement(documentObject, context.ui) ||
+                            getActiveSelectionText(globalObject).length > 0
+                        ) {
+                            return null;
+                        }
+                        const activeName = pane.fileName || extractFileName(pane.relativePath);
+                        return {
+                            dataByType: {
+                                "stratomicon/vault-files": {
+                                    entries: [
+                                        {
+                                            isDir: false,
+                                            mimeType: PDF_MIME_TYPE,
+                                            relativePath: pane.relativePath,
+                                        },
+                                    ],
+                                },
+                                "text/plain": pane.relativePath,
+                            },
+                            effect: "copy",
+                            preview: {
+                                count: 1,
+                                icon: "file-text",
+                                label: activeName,
+                            },
+                            types: ["stratomicon/vault-files", "text/plain"],
+                        };
+                    },
+                })
+            );
+        }
+
         if (typeof windowShell.onCaptureCloseState === "function") {
             pane.disposers.push(
                 windowShell.onCaptureCloseState(() => serializePaneState(pane))
             );
         }
 
+        const onTileVisibility = (event) => {
+            const visible = Boolean(
+                /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible
+            );
+            pane.isTileHidden = !visible;
+            clearPaneHiddenTrimTimer(pane);
+            if (!visible) {
+                pane.hiddenTileTrimTimerId = setTimeout(() => {
+                    pane.hiddenTileTrimTimerId = null;
+                    if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
+                        pane.viewportController?.trimMemory();
+                    }
+                }, hiddenTileTrimDelayMs);
+            } else {
+                pane.viewportController?.restoreIfTrimmed();
+            }
+        };
+        container.addEventListener("stratomicon:tile-visibility", onTileVisibility);
+        pane.disposers.push(() =>
+            container.removeEventListener("stratomicon:tile-visibility", onTileVisibility)
+        );
+
         syncWindowView(pane);
         void refreshWasmAvailability();
-        void refreshVaultPdfs();
+        if (pane.systemFile === null) {
+            void refreshVaultPdfs();
+        }
 
         return () => {
             openWindows.delete(windowId);
@@ -571,6 +812,7 @@ export function createPdfViewerWorkspaceController(options) {
                     savedWindowStates.set(windowId, record);
                     const mountedPane = openWindows.get(windowId);
                     if (mountedPane) {
+                        revokePaneSystemFile(mountedPane);
                         mountedPane.relativePath =
                             typeof record.relativePath === "string" &&
                             record.relativePath.trim().length > 0
@@ -580,9 +822,11 @@ export function createPdfViewerWorkspaceController(options) {
                             mountedPane.relativePath !== null
                                 ? extractFileName(mountedPane.relativePath)
                                 : "";
+                        mountedPane.sizeBytes = 0;
                         mountedPane.explicitSiblingPaths = normalizeSiblingPathList(
                             record.siblings
                         );
+                        mountedPane.lastInspectionState = null;
                         syncWindowView(mountedPane);
                     }
                 }
@@ -630,10 +874,12 @@ export function createPdfViewerWorkspaceController(options) {
             hasLoadedVaultFiles = false;
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
+                revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";
                 pane.sizeBytes = 0;
                 pane.explicitSiblingPaths = null;
+                pane.lastInspectionState = null;
                 syncWindowView(pane);
             }
         },
@@ -720,6 +966,35 @@ export function createPdfViewerWorkspaceController(options) {
             scheduleVaultRefresh();
         },
         mount,
+        openSystemFile(payload) {
+            const windowId = typeof payload?.windowId === "string" ? payload.windowId : "";
+            const nextSystemFile = isValidSystemFileDescriptor(payload?.systemFile)
+                ? payload.systemFile
+                : null;
+            const pane = openWindows.get(windowId);
+            if (!pane || nextSystemFile === null) {
+                return;
+            }
+            const unchangedGrant =
+                pane.systemFile !== null &&
+                pane.systemFile.grantToken === nextSystemFile.grantToken &&
+                pane.viewportController !== null;
+            const hadVaultPath = pane.relativePath !== null;
+            revokePaneSystemFile(pane, nextSystemFile.grantToken);
+            pane.systemFile = nextSystemFile;
+            pane.relativePath = null;
+            pane.fileName =
+                nextSystemFile.fileName || extractFileName(nextSystemFile.displayPath);
+            pane.sizeBytes = nextSystemFile.sizeBytes;
+            pane.explicitSiblingPaths = null;
+            if (!unchangedGrant) {
+                pane.lastInspectionState = null;
+            }
+            syncWindowView(pane);
+            if (hadVaultPath) {
+                onStateChanged();
+            }
+        },
         openVaultFile(payload) {
             const windowId = typeof payload?.windowId === "string" ? payload.windowId : "";
             const normalized =
@@ -728,6 +1003,7 @@ export function createPdfViewerWorkspaceController(options) {
             if (!pane || normalized.length === 0) {
                 return;
             }
+            revokePaneSystemFile(pane);
             const openedFile =
                 payload?.opened && typeof payload.opened === "object"
                     ? /** @type {Record<string, unknown>} */ (payload.opened)
@@ -749,6 +1025,10 @@ export function createPdfViewerWorkspaceController(options) {
                 payload && "siblings" in payload
                     ? normalizeSiblingPathList(payload.siblings)
                     : null;
+            const missingFromCache = !allPdfs.some((entry) => entry.relativePath === normalized);
+            if (missingFromCache) {
+                upsertVaultPdfEntry(normalized, nextFileName, nextSizeBytes);
+            }
             const unchangedPath =
                 pane.relativePath === normalized && pane.viewportController !== null;
             pane.relativePath = normalized;
@@ -759,7 +1039,7 @@ export function createPdfViewerWorkspaceController(options) {
             if (!unchangedPath) {
                 onStateChanged();
             }
-            if (!hasLoadedVaultFiles) {
+            if (!hasLoadedVaultFiles || missingFromCache) {
                 void refreshVaultPdfs();
             }
         },
@@ -768,10 +1048,12 @@ export function createPdfViewerWorkspaceController(options) {
         resetState() {
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
+                revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";
                 pane.sizeBytes = 0;
                 pane.explicitSiblingPaths = null;
+                pane.lastInspectionState = null;
                 syncWindowView(pane);
             }
         },
@@ -795,6 +1077,25 @@ function buildFallbackEntry(relativePath) {
 }
 
 /**
+ * Reads any non-empty trimmed DOM text selection from `globalObject`.
+ * @param {StratomiconGlobalObject | null | undefined} globalObject Host window global.
+ * @returns {string}
+ */
+function getActiveSelectionText(globalObject) {
+    const getSelection = /** @type {{ getSelection?: () => { toString?: () => string } | null } | null | undefined} */ (
+        globalObject
+    )?.getSelection;
+    if (typeof getSelection !== "function") {
+        return "";
+    }
+    try {
+        return String(getSelection.call(globalObject)?.toString?.() ?? "").trim();
+    } catch {
+        return "";
+    }
+}
+
+/**
  * Returns true when any mounted viewer window currently displays `relativePath`.
  * @param {Map<string, PdfViewerWindowRuntime>} openWindows Active viewer panes.
  * @param {string} relativePath Candidate relative path.
@@ -807,6 +1108,47 @@ function hasOpenPaneForPath(openWindows, relativePath) {
         }
     }
     return false;
+}
+
+/**
+ * Returns true when focus currently resides inside an editable text control (such as a drawer input).
+ * @param {Document | null | undefined} documentObject Owning document.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} uiApi Optional frozen UI kit handle.
+ * @returns {boolean}
+ */
+function isEditableActiveElement(documentObject, uiApi) {
+    const activeElement = documentObject?.activeElement ?? null;
+    if (!activeElement) {
+        return false;
+    }
+    if (typeof uiApi?.dom?.isEditableTarget === "function") {
+        return uiApi.dom.isEditableTarget(activeElement);
+    }
+    const tag = typeof activeElement.tagName === "string" ? activeElement.tagName.toUpperCase() : "";
+    return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(/** @type {{ isContentEditable?: boolean }} */ (activeElement).isContentEditable)
+    );
+}
+
+/**
+ * Returns true when `candidate` is a valid host-brokered system PDF descriptor.
+ * @param {unknown} candidate Candidate descriptor.
+ * @returns {candidate is Readonly<ShellSystemFileDescriptor>}
+ */
+function isValidSystemFileDescriptor(candidate) {
+    if (!candidate || typeof candidate !== "object") {
+        return false;
+    }
+    const record = /** @type {Record<string, unknown>} */ (candidate);
+    return (
+        typeof record.grantToken === "string" &&
+        record.grantToken.length > 0 &&
+        typeof record.displayPath === "string" &&
+        record.displayPath.length > 0
+    );
 }
 
 /**
@@ -855,10 +1197,17 @@ function rewriteFolderPathPrefix(candidatePath, oldFolder, newFolder) {
 
 /**
  * Serializes one PDF viewer window's durable state for `workspace_state.json`.
+ * Ephemeral out-of-vault capability grants are excluded from persistence.
  * @param {PdfViewerWindowRuntime} pane Active viewer window runtime.
  * @returns {Record<string, unknown>}
  */
 function serializePaneState(pane) {
+    if (pane.systemFile !== null) {
+        return {
+            relativePath: null,
+            siblings: null,
+        };
+    }
     return {
         relativePath: pane.relativePath,
         siblings: pane.explicitSiblingPaths,

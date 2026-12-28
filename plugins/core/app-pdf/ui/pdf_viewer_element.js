@@ -199,9 +199,11 @@ function mountPdfViewerIntoHost(host, pluginContext) {
     /** @type {Array<VaultFileEntry>} */
     let currentSiblings = [];
 
+    const platformCaps = activeShellHandle?.getPlatformCapabilities?.() ?? null;
     const controller = createPdfViewportController({
         container: host,
         documentObject: host.ownerDocument ?? globalThis.document,
+        externalOpenSupported: platformCaps?.externalOpenSupported !== false,
         file: activeFile,
         files: pluginContext.files ?? null,
         getKnownVaultPaths: () => state.knownVaultPaths,
@@ -213,12 +215,17 @@ function mountPdfViewerIntoHost(host, pluginContext) {
         notify: (message, tone) => activeShellHandle?.notify?.(message, tone),
         onCopySummary: (summaryText) => {
             if (typeof activeShellHandle?.copyText === "function") {
-                void activeShellHandle.copyText(summaryText).then((copied) => {
-                    activeShellHandle?.notify?.(
-                        copied ? "Copied PDF inspection summary." : "Could not copy PDF summary.",
-                        copied ? "success" : "warn"
-                    );
-                });
+                void activeShellHandle
+                    .copyText(summaryText)
+                    .then((copied) => {
+                        activeShellHandle?.notify?.(
+                            copied ? "Copied PDF inspection summary." : "Could not copy PDF summary.",
+                            copied ? "success" : "warn"
+                        );
+                    })
+                    .catch(() => {
+                        activeShellHandle?.notify?.("Could not copy PDF summary.", "warn");
+                    });
             }
         },
         onFileCreated: (record) => {
@@ -249,6 +256,10 @@ function mountPdfViewerIntoHost(host, pluginContext) {
                 });
             }
         },
+        onOpenFileHandlingSettings:
+            typeof activeShellHandle?.openSettings === "function"
+                ? () => activeShellHandle?.openSettings("file_handling")
+                : null,
         onOpenInWindow:
             activeShellHandle &&
             (typeof activeShellHandle.openVaultFile === "function" ||
@@ -263,6 +274,7 @@ function mountPdfViewerIntoHost(host, pluginContext) {
                       }
                   }
                 : null,
+        revealSupported: platformCaps?.revealInExplorerSupported !== false,
         signal,
         transport: pluginContext.transport ?? null,
         wasmEnabled: Boolean(pluginContext.wasmEnabled),

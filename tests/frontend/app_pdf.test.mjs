@@ -35,6 +35,7 @@ import {
     disposeAllPdfLoaders,
 } from "../../plugins/core/app-pdf/ui/pdf_source_loader.js";
 import { createPdfToolkitController } from "../../plugins/core/app-pdf/ui/pdf_toolkit_panel.js";
+import { createPdfViewerWorkspaceController } from "../../plugins/core/app-pdf/ui/pdf_viewer_workspace.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 const SAMPLE_PDF_BYTES = new TextEncoder().encode("%PDF-1.7\n%sample\n%%EOF\n");
@@ -667,4 +668,556 @@ test("app-pdf toolkit keeps range input and page chips synchronized in both dire
     chip2.click();
     const updatedInput = container.querySelector('[data-field="extract-ranges"]');
     assert.equal(updatedInput.value, "1-3");
+});
+
+test("app-pdf:viewer supports host-granted out-of-vault system PDFs, Blob fallback, read-only panels, WebKitGTK fallback, and grant revocation", async (t) => {
+    const doc = createMockDocument();
+    doc.visibilityState = "visible";
+    let registeredWindowType = null;
+    let registeredStateProvider = null;
+    const openedSettingsTabs = [];
+    const copiedTexts = [];
+    const inspectCalls = [];
+    const externalOpenCalls = [];
+    const revealCalls = [];
+    const createdBlobs = [];
+    const revokedBlobs = [];
+    const revokedGrantTokens = [];
+
+    const globalObject = /** @type {any} */ ({
+        Blob: globalThis.Blob,
+        HTMLElement: globalThis.HTMLElement,
+        URL: {
+            createObjectURL(blob) {
+                const url = `blob:sys-pdf-${createdBlobs.length + 1}`;
+                createdBlobs.push({ blob, url });
+                return url;
+            },
+            revokeObjectURL(url) {
+                revokedBlobs.push(url);
+            },
+        },
+        atob: globalThis.atob,
+        btoa: globalThis.btoa,
+        document: doc,
+        navigator: { pdfViewerEnabled: true },
+    });
+
+    const transport = {
+        async invokePluginCommand(_pluginId, command, payload) {
+            inspectCalls.push({ command, payload });
+            return createSampleInspection();
+        },
+        async listPlugins() {
+            return [{ active: true, id: APP_PDF_PLUGIN_ID, wasmEnabled: true }];
+        },
+        async listVaultFiles() {
+            return [
+                {
+                    entityDirective: null,
+                    entityId: null,
+                    fileName: "vault-only.pdf",
+                    isNom: false,
+                    relativePath: "docs/vault-only.pdf",
+                    sizeBytes: 2048,
+                },
+            ];
+        },
+        async openFileExternally(path) {
+            externalOpenCalls.push(path);
+        },
+        async readVaultFileBase64() {
+            return { bytesBase64: SAMPLE_PDF_BASE64, mimeType: "application/pdf" };
+        },
+        resolveVaultFileUrl(relativePath) {
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+        async revealFileInExplorer(path) {
+            revealCalls.push(path);
+        },
+    };
+
+    let stateDirtyCount = 0;
+    const activation = await activate(
+        /** @type {any} */ ({
+            documentObject: doc,
+            files: { async createBinaryVaultFile() {} },
+            globalObject,
+            log: { warn() {} },
+            shell: {
+                async copyText(text) {
+                    copiedTexts.push(text);
+                    return true;
+                },
+                getPlatformCapabilities: () => ({
+                    externalOpenSupported: true,
+                    revealInExplorerSupported: true,
+                }),
+                getVaultEpoch: () => 1,
+                notify() {},
+                on: () => () => {},
+                openSettings(tabId) {
+                    openedSettingsTabs.push(tabId);
+                },
+                openVaultFile: () => Promise.resolve(true),
+                registerWindowType(spec) {
+                    registeredWindowType = spec;
+                    return () => {};
+                },
+            },
+            state: {
+                markDirty() {
+                    stateDirtyCount += 1;
+                },
+                registerProvider(provider) {
+                    registeredStateProvider = provider;
+                    return () => {};
+                },
+            },
+            transport,
+        })
+    );
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    assert.equal(
+        typeof registeredWindowType?.onOpenSystemFile,
+        "function",
+        "app-pdf:viewer must register onOpenSystemFile"
+    );
+
+    let readBase64Calls = 0;
+    const makeSystemGrant = (grantToken, displayPath, fileName, fileUrl) =>
+        Object.freeze({
+            displayPath,
+            fileName,
+            fileUrl,
+            grantToken,
+            mimeType: "application/pdf",
+            async readBase64() {
+                readBase64Calls += 1;
+                return {
+                    bytesBase64: SAMPLE_PDF_BASE64,
+                    fileName,
+                    mimeType: "application/pdf",
+                    sizeBytes: SAMPLE_PDF_BYTES.byteLength,
+                };
+            },
+            async revoke() {
+                revokedGrantTokens.push(grantToken);
+                return true;
+            },
+            sizeBytes: 4096,
+        });
+
+    const firstToken = "P".repeat(44);
+    const firstGrant = makeSystemGrant(
+        firstToken,
+        "/home/stefan/Documents/invoice.pdf",
+        "invoice.pdf",
+        `stratomicon-plugin://localhost/system-file/${firstToken}`
+    );
+
+    const registeredDrawers = [];
+    const registeredClipboardTargets = [];
+    let headerTitle = "";
+    let headerSubtitle = "";
+    let headerBadge = null;
+    const windowContainer = doc.createElement("div");
+    const unmountWindow = registeredWindowType.mount({
+        container: windowContainer,
+        launchParams: { systemFile: firstGrant },
+        signal: new AbortController().signal,
+        windowId: "win-pdf-sys-1",
+        windowShell: {
+            activateDrawerView() {},
+            onCaptureCloseState: () => () => {},
+            registerClipboardTarget(spec) {
+                registeredClipboardTargets.push(spec);
+                return () => {};
+            },
+            registerDrawerView(side, spec) {
+                registeredDrawers.push({ side, spec });
+                return () => {};
+            },
+            setDrawerOpen() {},
+            setHeaderBadge(text, tone) {
+                headerBadge = { text, tone };
+            },
+            setSubtitle(text) {
+                headerSubtitle = text ?? "";
+            },
+            setTitle(text) {
+                headerTitle = text ?? "";
+            },
+        },
+    });
+    t.after(() => unmountWindow());
+
+    // Immediate post-mount onOpenSystemFile with the same grantToken must not revoke it.
+    registeredWindowType.onOpenSystemFile({
+        newWindow: true,
+        systemFile: firstGrant,
+        windowId: "win-pdf-sys-1",
+    });
+    await flushMicrotasks();
+
+    assert.deepEqual(revokedGrantTokens, [], "same grantToken re-delivered after mount must not be revoked");
+    assert.equal(headerTitle, "invoice.pdf");
+    assert.equal(headerSubtitle, "/home/stefan/Documents/invoice.pdf");
+    assert.deepEqual(headerBadge, { text: "PDF", tone: "neutral" });
+    assert.equal(inspectCalls.length, 0, "system PDFs must not invoke vault-only WASM inspect_pdf");
+
+    const frame = windowContainer.querySelector("iframe.app-pdf-frame");
+    assert.ok(frame, "system PDF must render inside iframe when pdfViewerEnabled is true");
+    assert.equal(
+        frame.getAttribute("src"),
+        `stratomicon-plugin://localhost/system-file/${firstToken}`
+    );
+    assert.equal(windowContainer.querySelector('[data-action="open-externally"]').hidden, true);
+    assert.equal(windowContainer.querySelector('[data-action="reveal-pdf"]').hidden, true);
+    assert.ok(windowContainer.textContent.includes("Read-only system file"));
+
+    // Clipboard target must not export out-of-vault system grants as vault-files.
+    assert.equal(registeredClipboardTargets.length, 1);
+    assert.equal(registeredClipboardTargets[0].onCopy(), null);
+
+    // Ephemeral system grant must never be persisted into workspace_state.json.
+    const capturedState = registeredStateProvider?.capture?.();
+    assert.equal(capturedState?.windows?.["win-pdf-sys-1"]?.relativePath ?? null, null);
+
+    // Mount Inspector and Tools drawers: both must display clear read-only guidance.
+    const inspectorContainer = doc.createElement("div");
+    const unmountInspector = registeredDrawers[0].spec.mount(inspectorContainer);
+    t.after(() => unmountInspector());
+    assert.ok(inspectorContainer.textContent.includes("/home/stefan/Documents/invoice.pdf"));
+    assert.equal(
+        inspectorContainer.querySelector('[data-action="refresh-inspection"]').disabled,
+        true
+    );
+    inspectorContainer.querySelector('[data-action="copy-inspection"]').click();
+    await flushMicrotasks();
+    assert.ok(copiedTexts.at(-1)?.includes("/home/stefan/Documents/invoice.pdf"));
+
+    const toolsContainer = doc.createElement("div");
+    const unmountTools = registeredDrawers[1].spec.mount(toolsContainer);
+    t.after(() => unmountTools());
+    assert.ok(toolsContainer.textContent.includes("vault PDF files"));
+    assert.equal(toolsContainer.querySelector('[data-action="extract-pages"]'), null);
+
+    // Switching to a second grant without fileUrl revokes the first grant and uses readBase64() Blob fallback.
+    const secondToken = "Q".repeat(44);
+    const secondGrant = makeSystemGrant(
+        secondToken,
+        "/home/stefan/Documents/handbook.pdf",
+        "handbook.pdf",
+        null
+    );
+    registeredWindowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: secondGrant,
+        windowId: "win-pdf-sys-1",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedGrantTokens, [firstToken]);
+    assert.equal(readBase64Calls, 1);
+    assert.equal(
+        windowContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "blob:sys-pdf-1"
+    );
+
+    // trimPluginMemory blanks iframe and revokes Blob URL while keeping host grant live for visibility restore.
+    doc.visibilityState = "hidden";
+    trimPluginMemory();
+    assert.deepEqual(revokedBlobs, ["blob:sys-pdf-1"]);
+    assert.deepEqual(revokedGrantTokens, [firstToken]);
+    doc.visibilityState = "visible";
+    doc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.equal(
+        windowContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "blob:sys-pdf-2"
+    );
+
+    // WebView without embedded PDF rendering (Linux WebKitGTK / Android) shows read-only fallback + File handling settings button.
+    globalObject.navigator = { pdfViewerEnabled: false };
+    const thirdToken = "R".repeat(44);
+    const thirdGrant = makeSystemGrant(
+        thirdToken,
+        "/home/stefan/Documents/linux.pdf",
+        "linux.pdf",
+        `stratomicon-plugin://localhost/system-file/${thirdToken}`
+    );
+    registeredWindowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: thirdGrant,
+        windowId: "win-pdf-sys-1",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedGrantTokens, [firstToken, secondToken]);
+    assert.equal(windowContainer.querySelector("iframe"), null);
+    assert.equal(windowContainer.querySelector('[data-action="fallback-open-externally"]'), null);
+    assert.equal(windowContainer.querySelector('[data-action="fallback-open-tools"]'), null);
+    const settingsBtn = windowContainer.querySelector('[data-action="fallback-open-file-handling"]');
+    assert.ok(settingsBtn, "read-only system PDF fallback must offer File handling settings action");
+    settingsBtn.click();
+    assert.deepEqual(openedSettingsTabs, ["file_handling"]);
+
+    // Switching pane to a vault file revokes the active system grant and enables vault clipboard copy.
+    globalObject.navigator = { pdfViewerEnabled: true };
+    registeredWindowType.onOpenVaultFile({
+        newWindow: false,
+        opened: { fileName: "vault-only.pdf", sizeBytes: 2048, wasmEnabled: true },
+        relativePath: "docs/vault-only.pdf",
+        windowId: "win-pdf-sys-1",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedGrantTokens, [firstToken, secondToken, thirdToken]);
+    assert.equal(windowContainer.querySelector('[data-action="open-externally"]').hidden, false);
+    assert.equal(windowContainer.querySelector('[data-action="reveal-pdf"]').hidden, false);
+    const copiedVaultItem = registeredClipboardTargets[0].onCopy();
+    assert.equal(copiedVaultItem?.effect, "copy");
+    assert.deepEqual(copiedVaultItem?.dataByType?.["stratomicon/vault-files"]?.entries, [
+        { isDir: false, mimeType: "application/pdf", relativePath: "docs/vault-only.pdf" },
+    ]);
+
+    // Focused editable input inside a drawer must not be hijacked by vault-file clipboard copy.
+    const editableInput = doc.createElement("input");
+    doc.activeElement = editableInput;
+    assert.equal(registeredClipboardTargets[0].onCopy(), null);
+    doc.activeElement = null;
+
+    // Switching back from a vault PDF to a system PDF notifies persisted state and excludes the grant.
+    const fourthToken = "grant-token-4";
+    const dirtyBeforeVaultToSystem = stateDirtyCount;
+    const fourthGrant = Object.freeze({
+        displayPath: "/home/user/Documents/fourth.pdf",
+        fileName: "fourth.pdf",
+        fileUrl: `stratomicon-plugin://localhost/system-file/${fourthToken}`,
+        grantToken: fourthToken,
+        mimeType: "application/pdf",
+        readBase64: async () => ({ bytesBase64: SAMPLE_PDF_BASE64, mimeType: "application/pdf" }),
+        revoke: async () => {
+            revokedGrantTokens.push(fourthToken);
+        },
+        sizeBytes: 1024,
+    });
+    registeredWindowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: fourthGrant,
+        windowId: "win-pdf-sys-1",
+    });
+    await flushMicrotasks();
+    assert.equal(stateDirtyCount, dirtyBeforeVaultToSystem + 1);
+    assert.deepEqual(registeredStateProvider.capture(), {
+        windows: {
+            "win-pdf-sys-1": {
+                relativePath: null,
+                siblings: null,
+            },
+        },
+    });
+    // Re-delivering the identical grantToken preserves inspection state without revoking the grant.
+    registeredWindowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: fourthGrant,
+        windowId: "win-pdf-sys-1",
+    });
+    assert.equal(revokedGrantTokens.includes(fourthToken), false);
+    assert.equal(stateDirtyCount, dirtyBeforeVaultToSystem + 1);
+    // Applying saved state revokes active system grant and clears stale system metadata.
+    registeredStateProvider.restore({
+        data: {
+            windows: {
+                "win-pdf-sys-1": {
+                    relativePath: "docs/vault-only.pdf",
+                    siblings: null,
+                },
+            },
+        },
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedGrantTokens, [firstToken, secondToken, thirdToken, fourthToken]);
+    assert.deepEqual(externalOpenCalls, []);
+    assert.deepEqual(revealCalls, []);
+});
+
+test("app-pdf opens newly created or copied vault PDFs without stale cache not-found race and trims hidden tiles", async (t) => {
+    const doc = createMockDocument();
+    const vaultFiles = [
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "first.pdf",
+            isNom: false,
+            relativePath: "docs/first.pdf",
+            sizeBytes: 1024,
+        },
+    ];
+    let listCalls = 0;
+
+    const transport = {
+        async invokePluginCommand() {
+            return createSampleInspection();
+        },
+        async listPlugins() {
+            return [{ active: true, id: APP_PDF_PLUGIN_ID, wasmEnabled: true }];
+        },
+        async listVaultFiles() {
+            listCalls += 1;
+            return vaultFiles.map((entry) => ({ ...entry }));
+        },
+        async openFileExternally() {},
+        async readVaultFileBase64() {
+            return { bytesBase64: SAMPLE_PDF_BASE64, mimeType: "application/pdf" };
+        },
+        resolveVaultFileUrl(relativePath) {
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+        async revealFileInExplorer() {},
+    };
+
+    const workspace = createPdfViewerWorkspaceController({
+        context: /** @type {any} */ ({
+            files: { async createBinaryVaultFile() {} },
+            log: { warn() {} },
+            shell: {
+                getPlatformCapabilities: () => ({
+                    externalOpenSupported: false,
+                    revealInExplorerSupported: false,
+                }),
+                getVaultEpoch: () => 1,
+                notify() {},
+                openVaultFile: () => Promise.resolve(true),
+            },
+            signal: new AbortController().signal,
+            transport,
+        }),
+        documentObject: doc,
+        globalObject: /** @type {any} */ ({
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            document: doc,
+            navigator: { pdfViewerEnabled: true },
+        }),
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+
+    const makeWinShell = () => ({
+        activateDrawerView() {},
+        onCaptureCloseState: () => () => {},
+        registerClipboardTarget: () => () => {},
+        registerDrawerView: () => () => {},
+        setDrawerOpen() {},
+        setHeaderBadge() {},
+        setSubtitle() {},
+        setTitle() {},
+    });
+
+    const container1 = doc.createElement("div");
+    const unmount1 = workspace.mount({
+        container: container1,
+        launchParams: {
+            opened: { fileName: "first.pdf", sizeBytes: 1024, wasmEnabled: true },
+            relativePath: "docs/first.pdf",
+        },
+        restoredState: null,
+        signal: new AbortController().signal,
+        windowId: "win-1",
+        windowShell: /** @type {any} */ (makeWinShell()),
+    });
+    t.after(() => unmount1());
+    await flushMicrotasks();
+
+    // Platform capabilities gate hides unsupported OS actions cleanly.
+    assert.equal(container1.querySelector('[data-action="open-externally"]').hidden, true);
+    assert.equal(container1.querySelector('[data-action="reveal-pdf"]').hidden, true);
+
+    // Hidden tile trims PDF iframe to about:blank after grace delay and restores on visible.
+    const initialFrame = container1.querySelector("iframe.app-pdf-frame");
+    assert.equal(
+        initialFrame?.getAttribute("src"),
+        "stratomicon-plugin://localhost/vault/docs/first.pdf"
+    );
+    container1.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(initialFrame.getAttribute("src"), "about:blank");
+    assert.equal(container1.querySelector("iframe.app-pdf-frame"), null);
+
+    container1.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        container1.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "stratomicon-plugin://localhost/vault/docs/first.pdf"
+    );
+
+    // Add a brand-new PDF to the vault while hasLoadedVaultFiles is already true and open it immediately.
+    vaultFiles.push({
+        entityDirective: null,
+        entityId: null,
+        fileName: "fresh.pdf",
+        isNom: false,
+        relativePath: "docs/fresh.pdf",
+        sizeBytes: 2048,
+    });
+    const listCallsBefore = listCalls;
+    const container2 = doc.createElement("div");
+    const unmount2 = workspace.mount({
+        container: container2,
+        launchParams: {
+            opened: { fileName: "fresh.pdf", sizeBytes: 2048, wasmEnabled: true },
+            relativePath: "docs/fresh.pdf",
+        },
+        restoredState: null,
+        signal: new AbortController().signal,
+        windowId: "win-2",
+        windowShell: /** @type {any} */ (makeWinShell()),
+    });
+    t.after(() => unmount2());
+
+    // Must render the freshly opened PDF immediately instead of flashing "PDF not found in vault".
+    assert.equal(
+        container2.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "stratomicon-plugin://localhost/vault/docs/fresh.pdf"
+    );
+    assert.equal(container2.textContent.includes("PDF not found in vault"), false);
+    await flushMicrotasks();
+    assert.ok(listCalls > listCallsBefore);
+    assert.equal(
+        container2.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "stratomicon-plugin://localhost/vault/docs/fresh.pdf"
+    );
+
+    // Reusing window 2 for another newly copied PDF via openVaultFile also succeeds and refreshes inventory.
+    vaultFiles.push({
+        entityDirective: null,
+        entityId: null,
+        fileName: "copied.pdf",
+        isNom: false,
+        relativePath: "docs/copied.pdf",
+        sizeBytes: 3072,
+    });
+    workspace.openVaultFile({
+        newWindow: false,
+        opened: { fileName: "copied.pdf", sizeBytes: 3072, wasmEnabled: true },
+        relativePath: "docs/copied.pdf",
+        windowId: "win-2",
+    });
+    assert.equal(
+        container2.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "stratomicon-plugin://localhost/vault/docs/copied.pdf"
+    );
+    await flushMicrotasks();
+    assert.equal(container2.textContent.includes("PDF not found in vault"), false);
+
+    // Deleting the PDF from the vault and refreshing must still report "PDF not found in vault".
+    vaultFiles.splice(
+        vaultFiles.findIndex((entry) => entry.relativePath === "docs/copied.pdf"),
+        1
+    );
+    await workspace.refreshVaultPdfs();
+    assert.ok(container2.textContent.includes("PDF not found in vault: docs/copied.pdf"));
 });

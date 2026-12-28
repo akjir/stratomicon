@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure domain helpers for the optional Core `app-pdf` (`0.10.0`) plugin:
+ * Pure domain helpers for the optional Core `app-pdf` plugin:
  * page-range parsing, removal complement, split specification planning, paper-size formatting,
  * collision-free sibling output path synthesis, Base64 codecs, and inspection normalization.
  */
