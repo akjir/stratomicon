@@ -14,7 +14,8 @@ cd "$ROOT_DIR"
 
 FAST_MODE=false
 FULL_MODE=false
-REQUIRE_TSC=false
+REQUIRE_TSC=true
+ALLOW_MISSING_TSC=false
 REQUIRE_WASM_TARGET=false
 CHECK_APP_NO_DEFAULT_FEATURES=false
 CROSS_MODE=false
@@ -66,7 +67,8 @@ Full & Inner-Loop Modes:
 Modifiers:
   --e2e                 Also run headless Chromium CDP E2E smoke suite (scripts/run-frontend-e2e.mjs).
   --cross               Require cross-OS --all-targets Clippy checks.
-  --require-tsc         Fail instead of skipping when an active tsc binary is unavailable.
+  --require-tsc         Fail when an active tsc binary is unavailable (default).
+  --allow-missing-tsc   Allow skipping static JS type check when tsc is unavailable (non-CI/non-full only).
   --serial              Run Rust and JS/Rules tracks sequentially instead of in parallel.
   --if-dirty            Skip full verification when working tree matches build/.verify-stamp.
   -h, --help            Show this help text and exit.
@@ -95,6 +97,11 @@ while (($# > 0)); do
             ;;
         --require-tsc)
             REQUIRE_TSC=true
+            ALLOW_MISSING_TSC=false
+            ;;
+        --allow-missing-tsc)
+            ALLOW_MISSING_TSC=true
+            REQUIRE_TSC=false
             ;;
         --cross)
             CROSS_MODE=true
@@ -169,6 +176,11 @@ fi
 
 if [[ "$HAS_SCOPED_TARGETS" == "true" && ( "$FULL_MODE" == "true" || "$IF_DIRTY_MODE" == "true" ) ]]; then
     echo "Cannot combine scoped flags (--changed/--crate/--frontend/--plugin) with --full or --if-dirty." >&2
+    exit 2
+fi
+
+if [[ "$ALLOW_MISSING_TSC" == "true" && ( "$FULL_MODE" == "true" || "${CI:-}" == "true" || "${CI:-}" == "1" ) ]]; then
+    echo "Cannot combine --allow-missing-tsc with --full or CI." >&2
     exit 2
 fi
 
@@ -522,6 +534,35 @@ run_frontend_tests() {
     run_with_timeout "$FRONTEND_SUITE_TIMEOUT_SECS" node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${test_files[@]}"
 }
 
+read_pinned_typescript_version() {
+    if [[ ! -f .github/workflows/ci.yml ]]; then
+        return 0
+    fi
+    sed -n 's/.*npm[[:space:]]\{1,\}install[[:space:]]\{1,\}-g[[:space:]]\{1,\}typescript@\([0-9][0-9A-Za-z._-]*\).*/\1/p' .github/workflows/ci.yml | head -n 1 | tr -d '\r'
+}
+
+check_pinned_typescript_version() {
+    local tsc_bin="$1"
+    local expected_version
+    expected_version="$(read_pinned_typescript_version)"
+    if [[ -z "$expected_version" ]]; then
+        return 0
+    fi
+    local actual_version
+    actual_version="$("$tsc_bin" --version | tr -d '\r' | awk '{print $NF}')"
+    if [[ -z "$actual_version" ]]; then
+        echo "Failed to parse TypeScript version from ${tsc_bin} --version." >&2
+        return 1
+    fi
+    if [[ "$actual_version" != "$expected_version" ]]; then
+        if [[ "$FULL_MODE" == "true" || "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+            echo "Active tsc (${actual_version}) does not match pinned .github/workflows/ci.yml (${expected_version})." >&2
+            return 1
+        fi
+        echo "WARNING: Active tsc (${actual_version}) differs from pinned .github/workflows/ci.yml (${expected_version}). Install with: npm install -g typescript@${expected_version}" >&2
+    fi
+}
+
 run_js_typecheck() {
     if [[ ! -f jsconfig.json ]]; then
         echo "Skipping static JS type check (jsconfig.json not found)."
@@ -534,13 +575,21 @@ run_js_typecheck() {
         tsc_bin="tsc.cmd"
     fi
     if [[ -z "$tsc_bin" ]]; then
+        local pinned_version install_hint
+        pinned_version="$(read_pinned_typescript_version)"
+        if [[ -n "$pinned_version" ]]; then
+            install_hint="Install with: npm install -g typescript@${pinned_version}"
+        else
+            install_hint="Install TypeScript globally via npm."
+        fi
         if [[ "$REQUIRE_TSC" == "true" ]]; then
-            echo "Static JS type check requires an active tsc binary (--require-tsc / --full / CI)." >&2
+            echo "Static JS type check requires an active tsc binary. ${install_hint} (or pass --allow-missing-tsc for non-CI local runs)." >&2
             return 1
         fi
-        echo "WARNING: Skipping static JS type check (active tsc binary not available). Install TypeScript or pass --require-tsc to enforce." >&2
+        echo "WARNING: Skipping static JS type check (active tsc binary not available). ${install_hint}" >&2
         return 0
     fi
+    check_pinned_typescript_version "$tsc_bin"
     run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.json
     if [[ -f jsconfig.strict.json ]]; then
         run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.strict.json
@@ -1078,7 +1127,7 @@ run_scoped_verification() {
         [[ -f "$item" ]] && collected_js_tests+=("$item")
     done
 
-    if ((${#unique_frontends[@]} > 0 || ${#collected_js_tests[@]} > 0)); then
+    if ((${#unique_frontends[@]} > 0 || ${#unique_plugins[@]} > 0 || ${#collected_js_tests[@]} > 0)); then
         echo "[scope] Running static JS type check..."
         run_js_typecheck
     fi

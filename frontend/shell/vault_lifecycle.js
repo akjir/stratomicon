@@ -375,6 +375,7 @@ export function createShellVaultLifecycle(context) {
             if (isStale()) {
                 return null;
             }
+            /** @type {VaultSnapshot | null} */
             let refreshedSnapshot = null;
             if (typeof state.transport.getVaultSnapshot === "function") {
                 try {

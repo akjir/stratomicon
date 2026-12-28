@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -185,6 +187,111 @@ class VerifySinceScopedTests(unittest.TestCase):
         )
         self.assertIn("frontend: root", strict_res.stdout)
         strict_cfg.unlink()
+
+    def test_js_typecheck_requires_tsc_by_default_and_checks_pinned_version(self) -> None:
+        """Static JS type check fails without tsc by default, honors --allow-missing-tsc locally, and checks CI-pinned version."""
+        (self.repo_dir / "jsconfig.json").write_text("{}\n", encoding="utf-8", newline="\n")
+        (self.repo_dir / "jsconfig.strict.json").write_text("{}\n", encoding="utf-8", newline="\n")
+        ci_workflow = self.repo_dir / ".github" / "workflows" / "ci.yml"
+        ci_workflow.parent.mkdir(parents=True, exist_ok=True)
+        ci_workflow.write_text(
+            "jobs:\n  verify:\n    steps:\n      - run: npm install -g typescript@7.1.2\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        frontend_entry = self.repo_dir / "frontend" / "app.js"
+        frontend_entry.parent.mkdir(parents=True, exist_ok=True)
+        frontend_entry.write_text("export const ok = true;\n", encoding="utf-8", newline="\n")
+
+        path_entries = os.environ.get("PATH", "").split(os.pathsep)
+        path_without_tsc = os.pathsep.join(
+            entry
+            for entry in path_entries
+            if entry
+            and not (pathlib.Path(entry) / "tsc").is_file()
+            and not (pathlib.Path(entry) / "tsc.cmd").is_file()
+        )
+        local_no_tsc_env = {"CI": "", "PATH": path_without_tsc}
+
+        missing_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env=local_no_tsc_env,
+            check=False,
+        )
+        self.assertEqual(missing_res.returncode, 1)
+        self.assertIn("npm install -g typescript@7.1.2", missing_res.stderr)
+        self.assertIn("--allow-missing-tsc", missing_res.stderr)
+
+        allowed_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed", "--allow-missing-tsc"],
+            cwd=self.repo_dir,
+            env=local_no_tsc_env,
+        )
+        self.assertIn("WARNING: Skipping static JS type check", allowed_res.stderr)
+
+        rejected_full = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--full", "--allow-missing-tsc"],
+            cwd=self.repo_dir,
+            env=local_no_tsc_env,
+            check=False,
+        )
+        self.assertEqual(rejected_full.returncode, 2)
+
+        rejected_ci = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed", "--allow-missing-tsc"],
+            cwd=self.repo_dir,
+            env={"CI": "true", "PATH": path_without_tsc},
+            check=False,
+        )
+        self.assertEqual(rejected_ci.returncode, 2)
+
+        stub_bin = pathlib.Path(tempfile.mkdtemp(prefix="stratomicon-tsc-stub-"))
+        self.addCleanup(shutil.rmtree, stub_bin, True)
+        stub_tsc = stub_bin / "tsc"
+        stub_tsc.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "--version" ]]; then\n'
+            '    echo "Version ${STUB_TSC_VERSION:-7.1.2}"\n'
+            "    exit 0\n"
+            "fi\n"
+            'echo "STUB_TSC_ARGS:$*"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        stub_tsc.chmod(stub_tsc.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        stub_path = f"{stub_bin}{os.pathsep}{path_without_tsc}"
+
+        matched_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"CI": "", "PATH": stub_path, "STUB_TSC_VERSION": "7.1.2"},
+        )
+        self.assertIn("STUB_TSC_ARGS:--noEmit -p jsconfig.json", matched_res.stdout)
+        self.assertIn("STUB_TSC_ARGS:--noEmit -p jsconfig.strict.json", matched_res.stdout)
+        self.assertNotIn("differs from pinned", matched_res.stderr)
+
+        mismatch_local = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"CI": "", "PATH": stub_path, "STUB_TSC_VERSION": "6.9.0"},
+        )
+        self.assertIn(
+            "WARNING: Active tsc (6.9.0) differs from pinned .github/workflows/ci.yml (7.1.2)",
+            mismatch_local.stderr,
+        )
+
+        mismatch_ci = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"CI": "true", "PATH": stub_path, "STUB_TSC_VERSION": "6.9.0"},
+            check=False,
+        )
+        self.assertEqual(mismatch_ci.returncode, 1)
+        self.assertIn(
+            "Active tsc (6.9.0) does not match pinned .github/workflows/ci.yml (7.1.2)",
+            mismatch_ci.stderr,
+        )
 
 
 class ResolveBashExecutableTests(unittest.TestCase):
