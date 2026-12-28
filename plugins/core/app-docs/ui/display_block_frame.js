@@ -53,6 +53,7 @@ const EMPTY_DIAGNOSTICS = Object.freeze([]);
  *   readOnly: boolean,
  *   registerEditingBlockRerender?: (handler: (nextFocusHint: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }) => void,
  *   registerFocusTarget: (element: HTMLElement | null) => void,
+ *   registerMountedBlock?: (controller: { setReadOnly: (nextReadOnly: boolean, nextAllowedBlockRules: Array<BlockRule>, nextHighlightedBlockId: string | null) => void }) => void,
  *   slotContainer: HTMLElement,
  *   viewState: Record<string, any>,
  * }} parameters Block mount context.
@@ -79,6 +80,7 @@ export async function mountDisplayBlockCard(parameters) {
         readOnly,
         registerEditingBlockRerender = null,
         registerFocusTarget,
+        registerMountedBlock = null,
         slotContainer,
         viewState,
     } = parameters;
@@ -106,6 +108,7 @@ export async function mountDisplayBlockCard(parameters) {
         resolvedAllowedBlockRules.length > 0 &&
         typeof callbacks.onOpenInlineBlockPicker === "function";
     const isHighlighted = viewState.highlightedBlockId === block.id;
+    let currentReadOnly = readOnly;
     const card = createBlockCardShell(
         documentObject,
         block,
@@ -148,8 +151,11 @@ export async function mountDisplayBlockCard(parameters) {
         formatSlot = footerBundle.formatSlot;
         card.appendChild(footerBundle.footer);
     } else {
-        if (!readOnly && !isUnsupportedBlock) {
+        if (!isUnsupportedBlock) {
             card.addEventListener("click", () => {
+                if (currentReadOnly) {
+                    return;
+                }
                 if (hasSelectedText(documentObject, viewState.globalObject ?? null)) {
                     return;
                 }
@@ -254,6 +260,33 @@ export async function mountDisplayBlockCard(parameters) {
         slotContainer.replaceChildren(card);
     }
 
+    const syncCardChromeForReadOnly = (
+        nextReadOnly,
+        nextAllowedBlockRules,
+        nextHighlightedBlockId
+    ) => {
+        currentReadOnly = Boolean(nextReadOnly);
+        card.classList.toggle("block-card-readonly", currentReadOnly);
+        card.classList.toggle("block-card-resting", !currentReadOnly);
+        card.classList.toggle("block-card-highlighted", nextHighlightedBlockId === block.id);
+        const nextCanInsert =
+            !currentReadOnly &&
+            Array.isArray(nextAllowedBlockRules) &&
+            nextAllowedBlockRules.length > 0 &&
+            typeof callbacks.onOpenInlineBlockPicker === "function";
+        syncBlockCardGutters(
+            documentObject,
+            card,
+            bodySlot,
+            block,
+            blockIndex,
+            currentReadOnly,
+            nextCanInsert,
+            false,
+            callbacks
+        );
+    };
+
     if (hasBlockHandler && typeof viewState.nomViews?.mountBlockView === "function") {
         const handle = await viewState.nomViews.mountBlockView(
             bodySlot,
@@ -273,6 +306,26 @@ export async function mountDisplayBlockCard(parameters) {
             if (latestTheme !== blockNomContext.theme) {
                 entry.nomContext = { ...entry.nomContext, theme: latestTheme };
                 handle.update?.(entry.nomContext);
+            }
+            if (!isBlockEditing && typeof registerMountedBlock === "function") {
+                registerMountedBlock({
+                    setReadOnly: (nextReadOnly, nextAllowedBlockRules, nextHighlightedBlockId) => {
+                        if (isRenderStale() || card.isConnected === false) {
+                            return;
+                        }
+                        syncCardChromeForReadOnly(
+                            nextReadOnly,
+                            nextAllowedBlockRules,
+                            nextHighlightedBlockId
+                        );
+                        entry.nomContext = {
+                            ...entry.nomContext,
+                            readOnly: Boolean(nextReadOnly),
+                            theme: getCurrentTheme(),
+                        };
+                        handle.update?.(entry.nomContext);
+                    },
+                });
             }
             if (
                 isBlockEditing &&
@@ -328,6 +381,27 @@ export async function mountDisplayBlockCard(parameters) {
             inactiveHandler,
             onOpenPluginSettings: viewState.onOpenPluginSettings ?? null,
         });
+        if (!isBlockEditing && typeof registerMountedBlock === "function") {
+            registerMountedBlock({
+                setReadOnly: (nextReadOnly, nextAllowedBlockRules, nextHighlightedBlockId) => {
+                    if (isRenderStale() || card.isConnected === false) {
+                        return;
+                    }
+                    syncCardChromeForReadOnly(
+                        nextReadOnly,
+                        nextAllowedBlockRules,
+                        nextHighlightedBlockId
+                    );
+                    renderGenericBlockView(bodySlot, {
+                        ...blockNomContext,
+                        inactiveHandler,
+                        onOpenPluginSettings: viewState.onOpenPluginSettings ?? null,
+                        readOnly: Boolean(nextReadOnly),
+                        theme: getCurrentTheme(),
+                    });
+                },
+            });
+        }
         if (isBlockEditing && typeof registerEditingBlockRerender === "function") {
             registerEditingBlockRerender(
                 createInPlaceBlockRerender({
@@ -691,4 +765,74 @@ function filterBlockDiagnostics(diagnostics, entityId, blockId) {
         }
     }
     return matching;
+}
+
+/**
+ * Attaches or removes outer left-drag and right-insert gutters on `card` in place when toggling
+ * Display <-> Edit mode without detaching `bodySlot` or its mounted block Web Component.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} card Enclosing `.block-card` shell.
+ * @param {HTMLElement} bodySlot Mounted `.block-card-body-slot` child.
+ * @param {NomBlock} block Block AST node.
+ * @param {number} blockIndex Zero-based block position.
+ * @param {boolean} readOnly True in Display mode.
+ * @param {boolean} canInsertBlocks True when inline block insertion is permitted.
+ * @param {boolean} isInsertPickerHost True when insert picker is active on this card.
+ * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
+ */
+function syncBlockCardGutters(
+    documentObject,
+    card,
+    bodySlot,
+    block,
+    blockIndex,
+    readOnly,
+    canInsertBlocks,
+    isInsertPickerHost,
+    callbacks
+) {
+    const existingDrag = card.querySelector?.(".block-drag-gutter") ?? null;
+    const existingInsert = card.querySelector?.(".block-insert-gutter") ?? null;
+    const attachBeforeBody = (node) => {
+        if (typeof card.insertBefore === "function" && bodySlot.parentNode === card) {
+            card.insertBefore(node, bodySlot);
+        } else {
+            card.appendChild(node);
+        }
+    };
+
+    const wantsDrag = !readOnly && typeof callbacks.onStartBlockDrag === "function";
+    if (!wantsDrag && existingDrag !== null) {
+        existingDrag.remove();
+    } else if (wantsDrag && existingDrag === null) {
+        attachBeforeBody(
+            buildBlockReorderHandle(documentObject, {
+                blockId: block.id,
+                blockIndex,
+                cardElement: card,
+                onKeyboardMove: (delta) => callbacks.onQuickMoveBlock(blockIndex, delta),
+                onStartDrag: (event, cardElement, sourceIndex) =>
+                    callbacks.onStartBlockDrag(event, cardElement, sourceIndex),
+            })
+        );
+    }
+
+    if (!canInsertBlocks && existingInsert !== null) {
+        existingInsert.remove();
+    } else if (canInsertBlocks && existingInsert === null) {
+        attachBeforeBody(
+            buildBlockInsertHandle(documentObject, {
+                blockId: block.id,
+                blockIndex,
+                isActive: isInsertPickerHost,
+                onOpenPicker: (event) =>
+                    callbacks.onOpenInlineBlockPicker?.(
+                        block.id,
+                        blockIndex,
+                        event?.shiftKey ? "below" : "above",
+                        { allowToggleClose: true }
+                    ),
+            })
+        );
+    }
 }

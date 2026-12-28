@@ -23,6 +23,8 @@
  * }} PluginStylesheetHandle
  */
 
+/** @type {WeakMap<Document, { depth: number, pendingZeroKeys: Set<string> }>} */
+const DOCUMENT_RETENTION_STATES = new WeakMap();
 /** @type {WeakMap<Document, Map<string, ManagedStylesheetEntry>>} */
 const DOCUMENT_STYLESHEET_REFS = new WeakMap();
 const NOOP_STYLESHEET_HANDLE = Object.freeze({ release() {} });
@@ -53,6 +55,7 @@ export function acquirePluginStylesheet(documentObject, pluginId, stylesUrl) {
             documentObject.head.appendChild(entry.link);
         }
         entry.count += 1;
+        DOCUMENT_RETENTION_STATES.get(documentObject)?.pendingZeroKeys.delete(key);
     } else {
         if (hasShellManagedPluginStylesheet(documentObject.head, pluginId, stylesUrl)) {
             return NOOP_STYLESHEET_HANDLE;
@@ -86,6 +89,11 @@ export function acquirePluginStylesheet(documentObject, pluginId, stylesUrl) {
             }
             acquiredEntry.count -= 1;
             if (acquiredEntry.count <= 0) {
+                const retention = DOCUMENT_RETENTION_STATES.get(documentObject);
+                if (retention && retention.depth > 0) {
+                    retention.pendingZeroKeys.add(key);
+                    return;
+                }
                 if (acquiredEntry.link.parentNode) {
                     acquiredEntry.link.parentNode.removeChild(acquiredEntry.link);
                 }
@@ -108,6 +116,7 @@ export function purgePluginStylesheets(documentObject, pluginId) {
     if (!refMap) {
         return;
     }
+    const retention = DOCUMENT_RETENTION_STATES.get(documentObject);
     const keyPrefix = `${pluginId}\0`;
     for (const [key, entry] of [...refMap.entries()]) {
         if (!key.startsWith(keyPrefix)) {
@@ -117,6 +126,47 @@ export function purgePluginStylesheets(documentObject, pluginId) {
             entry.link.parentNode.removeChild(entry.link);
         }
         refMap.delete(key);
+        retention?.pendingZeroKeys.delete(key);
+    }
+}
+
+/**
+ * Retains handler-managed stylesheet `<link>` nodes across a synchronous dispose-and-remount scope
+ * so lazy plugin stylesheets (such as `app-table.css`) are never detached and re-fetched when a
+ * re-render immediately re-acquires them. Any link still at zero references when `callback` exits
+ * is detached synchronously before returning.
+ * @template T
+ * @param {Document | null | undefined} documentObject Target DOM document.
+ * @param {() => T} callback Synchronous re-render callback.
+ * @returns {T}
+ */
+export function withRetainedPluginStylesheets(documentObject, callback) {
+    if (!documentObject || typeof callback !== "function") {
+        return callback();
+    }
+    let retention = DOCUMENT_RETENTION_STATES.get(documentObject);
+    if (!retention) {
+        retention = { depth: 0, pendingZeroKeys: new Set() };
+        DOCUMENT_RETENTION_STATES.set(documentObject, retention);
+    }
+    retention.depth += 1;
+    try {
+        return callback();
+    } finally {
+        retention.depth -= 1;
+        if (retention.depth === 0 && retention.pendingZeroKeys.size > 0) {
+            const refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
+            for (const key of retention.pendingZeroKeys) {
+                const entry = refMap?.get(key) ?? null;
+                if (entry !== null && entry.count <= 0) {
+                    if (entry.link.parentNode) {
+                        entry.link.parentNode.removeChild(entry.link);
+                    }
+                    refMap?.delete(key);
+                }
+            }
+            retention.pendingZeroKeys.clear();
+        }
     }
 }
 

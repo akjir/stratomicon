@@ -1219,3 +1219,79 @@ test("image_source_loader downscales oversized block previews when maxEdgePx is 
         "visible viewer tile must restore image src immediately"
     );
 });
+
+test("stratomicon-image-block preserves mounted <img> on resting readOnly toggle without reloading image", (t) => {
+    const doc = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: doc.customElements,
+        document: doc,
+    };
+    registerNomComponents(globalObject);
+    t.after(() => disposePluginRuntime());
+
+    let resolveUrlCalls = 0;
+    const transport = {
+        resolveVaultFileUrl(relativePath) {
+            resolveUrlCalls += 1;
+            return `stratomicon-plugin://localhost/vault/${relativePath}`;
+        },
+    };
+    const imageBlock = {
+        children: [
+            { arguments: [{ kind: "quoted", value: "assets/hero.png" }], kind: "field", name: "src" },
+            { arguments: [{ kind: "quoted", value: "Hero" }], kind: "field", name: "alt" },
+        ],
+        directive: APP_IMAGES_BLOCK_DIRECTIVE,
+        id: "imgBlk0001",
+    };
+
+    const host = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(host);
+    const baseNom = {
+        block: imageBlock,
+        globalObject,
+        isEditing: false,
+        onRegisterCardChrome() {},
+        readOnly: true,
+        vaultEpoch: 1,
+    };
+    host.setPluginContext({
+        nom: baseNom,
+        signal: new AbortController().signal,
+        transport,
+    });
+
+    const imgBefore = host.querySelector("img.image-block-img");
+    assert.ok(imgBefore, "initial resting image block must render <img>");
+    assert.equal(resolveUrlCalls, 1);
+
+    // Toggling readOnly on the same resting image block must preserve the <img> node and skip reload.
+    host.updateNomContext({ ...baseNom, readOnly: false });
+    assert.equal(
+        host.querySelector("img.image-block-img"),
+        imgBefore,
+        "Display -> Edit on resting image block must keep the exact <img> DOM node"
+    );
+    assert.equal(resolveUrlCalls, 1, "resting readOnly toggle must not re-fetch the image URL");
+
+    host.updateNomContext({ ...baseNom, readOnly: true });
+    assert.equal(host.querySelector("img.image-block-img"), imgBefore);
+    assert.equal(resolveUrlCalls, 1);
+
+    // An empty image block with no src must still update its placeholder text when readOnly toggles.
+    const emptyBlock = { children: [], directive: APP_IMAGES_BLOCK_DIRECTIVE, id: "imgBlk0002" };
+    const emptyHost = doc.createElement("stratomicon-image-block");
+    doc.body.appendChild(emptyHost);
+    emptyHost.setPluginContext({
+        nom: { ...baseNom, block: emptyBlock, readOnly: true },
+        signal: new AbortController().signal,
+        transport,
+    });
+    assert.equal(emptyHost.querySelector(".inline-placeholder")?.textContent, "No image selected");
+    emptyHost.updateNomContext({ ...baseNom, block: emptyBlock, readOnly: false });
+    assert.equal(
+        emptyHost.querySelector(".inline-placeholder")?.textContent,
+        "Click to select an image..."
+    );
+});

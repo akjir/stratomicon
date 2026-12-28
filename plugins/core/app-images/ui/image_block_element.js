@@ -110,7 +110,10 @@ export function registerImageBlockElement(globalObject = globalThis) {
                 ...state.pluginContext,
                 nom: nextNomContext,
             });
-            if (isSameInlineEditSession(state, previousNom, nextNomContext)) {
+            if (
+                isSameInlineEditSession(state, previousNom, nextNomContext) ||
+                isSameRestingImageSession(previousNom, nextNomContext)
+            ) {
                 return;
             }
             renderBlockHost(this, state);
@@ -814,6 +817,29 @@ function isSameInlineEditSession(state, previousNom, nextNom) {
             !nextNom?.readOnly &&
             state.editorBlock === nextNom.block
     );
+}
+
+/**
+ * Returns true when an incoming `.nom` context update keeps the exact same non-empty resting
+ * image block mounted (for example on a Display <-> Edit toggle) so the decoded `<img>` is not
+ * detached and re-fetched.
+ * @param {Readonly<NomHandlerViewContext>} previousNom Previous context.
+ * @param {Readonly<NomHandlerViewContext>} nextNom Incoming context.
+ * @returns {boolean}
+ */
+function isSameRestingImageSession(previousNom, nextNom) {
+    if (
+        !previousNom ||
+        !nextNom ||
+        previousNom.isEditing ||
+        nextNom.isEditing ||
+        !nextNom.block ||
+        previousNom.block !== nextNom.block ||
+        (previousNom.vaultEpoch ?? null) !== (nextNom.vaultEpoch ?? null)
+    ) {
+        return false;
+    }
+    return readImageBlockFields(nextNom.block).src.trim().length > 0;
 }
 
 /**

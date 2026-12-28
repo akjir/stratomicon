@@ -17,6 +17,7 @@ import {
 } from "../../plugins/core/app-docs/ui/nom_ast_helpers.js";
 import {
     CORE_DESIGN_ENTITY_ID,
+    TASK_TEMPLATE_ENTITY_ID,
     WELCOME_ENTITY_ID,
     createDefaultActiveSchema,
     createFakeTransport,
@@ -1174,4 +1175,167 @@ test("handleDisplayAddBlock guards post-await scrollToBlock when saving a zero-f
     await handleDisplayAddBlock(okCase.runtime, okCase.controllers, "divider", null, "win-1");
     assert.equal(okCase.scrolled.length, 1);
     assert.equal(okCase.scrolled[0].paneId, "win-1");
+});
+
+test("Display <-> Edit toggle updates document and template views synchronously in place without detaching mounted DOM nodes", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const { globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport });
+    t.after(() => app.dispose());
+
+    await app.ready;
+    await flushMicrotasks();
+
+    const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+    const displayPane = documentObject.getElementById("display-pane");
+    const displayBlocks = documentObject.getElementById("display-blocks");
+    const headerMetaSlot = documentObject.getElementById("display-header-meta-slot");
+
+    const entityViewBefore = displayBlocks.querySelector("stratomicon-document-view");
+    const blockCardsBefore = displayBlocks.querySelectorAll(".block-card");
+    const blockHostsBefore = blockCardsBefore.map((card) =>
+        card.querySelector(".nom-plugin-mounted-element")
+    );
+    assert.ok(entityViewBefore, "initial document view must be mounted");
+    assert.equal(blockCardsBefore.length, 3, "Welcome document must render 3 block cards");
+    assert.ok(
+        blockHostsBefore.every((host) => host !== null),
+        "each block card must host a mounted Web Component"
+    );
+
+    // Display -> Edit must update synchronously before any microtask flush without detaching nodes.
+    modeToggleButton.dispatchEvent({ type: "click" });
+
+    assert.equal(
+        displayBlocks.querySelector("stratomicon-document-view"),
+        entityViewBefore,
+        "Display -> Edit must preserve the mounted <stratomicon-document-view> node in place"
+    );
+    const blockCardsEdit = displayBlocks.querySelectorAll(".block-card");
+    assert.equal(blockCardsEdit.length, blockCardsBefore.length);
+    for (let index = 0; index < blockCardsBefore.length; index += 1) {
+        assert.equal(
+            blockCardsEdit[index],
+            blockCardsBefore[index],
+            `Display -> Edit must preserve block card #${index} DOM identity`
+        );
+        assert.equal(
+            blockCardsEdit[index].querySelector(".nom-plugin-mounted-element"),
+            blockHostsBefore[index],
+            `Display -> Edit must preserve mounted block Web Component #${index} DOM identity`
+        );
+        assert.equal(blockCardsEdit[index].classList.contains("block-card-resting"), true);
+        assert.equal(blockCardsEdit[index].classList.contains("block-card-readonly"), false);
+    }
+    assert.equal(modeToggleButton.textContent, "Display");
+    assert.equal(displayPane.classList.contains("display-pane-readonly"), false);
+    assert.equal(documentObject.getElementById("display-add-block-bar").hidden, false);
+    assert.equal(displayBlocks.querySelectorAll(".block-reorder-handle").length, 3);
+    assert.equal(displayBlocks.querySelectorAll(".block-insert-handle").length, 3);
+    assert.ok(
+        headerMetaSlot.querySelector(".tag-chip-add"),
+        "Display -> Edit must reveal + Add tag synchronously"
+    );
+    assert.ok(
+        headerMetaSlot.querySelector(".alias-chip-add"),
+        "Display -> Edit must reveal + Add alias synchronously"
+    );
+
+    // Edit -> Display (when no inline editor is open) must also preserve DOM identity synchronously.
+    modeToggleButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    assert.equal(
+        displayBlocks.querySelector("stratomicon-document-view"),
+        entityViewBefore,
+        "Edit -> Display must preserve <stratomicon-document-view> node in place"
+    );
+    for (let index = 0; index < blockCardsBefore.length; index += 1) {
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-card")[index],
+            blockCardsBefore[index],
+            `Edit -> Display must preserve block card #${index} DOM identity`
+        );
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-card")[index].querySelector(".nom-plugin-mounted-element"),
+            blockHostsBefore[index],
+            `Edit -> Display must preserve mounted block Web Component #${index} DOM identity`
+        );
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-card")[index].classList.contains("block-card-readonly"),
+            true
+        );
+    }
+    assert.equal(displayBlocks.querySelectorAll(".block-reorder-handle").length, 0);
+    assert.equal(displayBlocks.querySelectorAll(".block-insert-handle").length, 0);
+    assert.equal(headerMetaSlot.querySelector(".tag-chip-add"), null);
+    assert.equal(headerMetaSlot.querySelector(".alias-chip-add"), null);
+
+    // Re-entering Edit mode must keep inline editing fully clickable on preserved cards.
+    modeToggleButton.dispatchEvent({ type: "click" });
+    blockCardsBefore[1].dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.ok(
+        displayBlocks.querySelector(".block-card-editing"),
+        "clicking a preserved resting block card in Edit mode must open its inline editor"
+    );
+
+    // Template entities must also preserve <stratomicon-template-view> and block nodes while updating template header controls.
+    const templateItem = documentObject
+        .getElementById("document-list")
+        .querySelectorAll(".tree-file-item")
+        .find((button) => button.dataset.entityId === TASK_TEMPLATE_ENTITY_ID);
+    assert.ok(templateItem, "starter template item must exist in document-list");
+    templateItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const templateViewBefore = displayBlocks.querySelector("stratomicon-template-view");
+    const templateCardsBefore = displayBlocks.querySelectorAll(".block-card");
+    const templateHostsBefore = templateCardsBefore.map((card) =>
+        card.querySelector(".nom-plugin-mounted-element")
+    );
+    assert.ok(templateViewBefore, "template view must mount");
+    assert.ok(
+        templateViewBefore.querySelector(".template-target-select"),
+        "template inherits active Edit mode when opened from an Edit pane"
+    );
+
+    // Edit -> Display on template preserves <stratomicon-template-view> and blocks while hiding edit controls.
+    modeToggleButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        displayBlocks.querySelector("stratomicon-template-view"),
+        templateViewBefore,
+        "Edit -> Display on template must preserve <stratomicon-template-view> in place"
+    );
+    assert.equal(
+        templateViewBefore.querySelector(".template-target-select"),
+        null,
+        "template Display mode must hide target select"
+    );
+
+    // Display -> Edit on template updates synchronously in place without detaching nodes.
+    modeToggleButton.dispatchEvent({ type: "click" });
+    assert.equal(
+        displayBlocks.querySelector("stratomicon-template-view"),
+        templateViewBefore,
+        "Display -> Edit on template must preserve <stratomicon-template-view> in place"
+    );
+    assert.ok(
+        templateViewBefore.querySelector(".template-target-select"),
+        "Display -> Edit on template must render target select synchronously"
+    );
+    for (let index = 0; index < templateCardsBefore.length; index += 1) {
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-card")[index],
+            templateCardsBefore[index],
+            `template Display -> Edit must preserve block card #${index}`
+        );
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-card")[index].querySelector(".nom-plugin-mounted-element"),
+            templateHostsBefore[index],
+            `template Display -> Edit must preserve block Web Component #${index}`
+        );
+    }
 });

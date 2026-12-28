@@ -2211,3 +2211,16 @@ test("tile_shell.css styles ribbon drag-and-drop source and insertion indicators
         "mobile bottom ribbon must keep touch-action: none on draggable icon buttons so touch drag is not cancelled"
     );
 });
+
+test("app-docs.css reserves stable scrollbar gutter on .workspace-scroll to avoid horizontal shift on Edit toggle", () => {
+    const appDocsStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+    const scrollBody = extractRuleBody(
+        appDocsStyles,
+        /(?:^|\n)\.workspace-scroll\s*\{([^}]*)\}/,
+        ".workspace-scroll"
+    );
+    assert.ok(
+        scrollBody.includes("scrollbar-gutter: stable;"),
+        ".workspace-scroll must reserve scrollbar-gutter: stable so showing Add block bar never shifts layout"
+    );
+});

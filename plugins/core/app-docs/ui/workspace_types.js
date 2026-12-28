@@ -105,7 +105,7 @@
 /**
  * @typedef {{
  *   activeDetail: EntityDetail | null,
- *   activeDisplayView: { dispose: () => void, rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateTheme?: (nextTheme: string) => void } | null,
+ *   activeDisplayView: { dispose: () => void, rerenderEditingBlock?: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateReadOnly?: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme?: (nextTheme: string) => void } | null,
  *   activeInvalidNom: OpenedInvalidNomFile | null,
  *   activeLayer2Validation: ValidationReport | null,
  *   activeNomDiagnostic: NomDiagnostic | null,
@@ -559,7 +559,7 @@
  *   disposeActiveDisplayView: (paneId?: string | "all") => void,
  *   disposeActivePluginHost: (paneId?: string | "all") => void,
  *   renderActiveVaultFilePane: (paneId?: string) => void,
- *   renderActiveWorkspace: (paneId?: string, optionsObject?: { focusInlineTarget?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
+ *   renderActiveWorkspace: (paneId?: string, optionsObject?: { focusInlineTarget?: boolean, modeToggleOnly?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
  *   syncEntityChrome: (paneId?: string, syncRawText?: boolean) => void,
  *   syncStubTemplateBar?: (paneId?: string) => void,
  *   syncWordCount?: (paneId?: string) => void,

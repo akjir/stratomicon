@@ -30,6 +30,8 @@ import {
 } from "./style_registry.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9]*-[a-z0-9-]+$/;
+/** @type {WeakMap<Function, Map<string, unknown>>} */
+const IMPORTED_CORE_MODULES_BY_IMPORTER = new WeakMap();
 const MAX_CUSTOM_ELEMENT_TAG_CHARS = 128;
 const OBSERVABLE_NOM_EVENT_TOPICS = new Set(["index:rebuilt", "vault:opened"]);
 
@@ -150,22 +152,25 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     };
 
     /** @type {unknown} */
-    let loadedModule = null;
-    try {
-        loadedModule = await importModule(entryUrl);
-    } catch {
-        disposed = true;
-        mountAbortController.abort();
-        releaseStyle();
-        return null;
-    }
+    let loadedModule = getCachedCorePluginModule(importModule, entryUrl);
+    if (loadedModule === undefined) {
+        try {
+            loadedModule = await importModule(entryUrl);
+        } catch {
+            disposed = true;
+            mountAbortController.abort();
+            releaseStyle();
+            return null;
+        }
 
-    if (isStale()) {
-        disposed = true;
-        mountAbortController.abort();
-        disposeUnregisteredLazyModule(loadedModule, match.plugin.id);
-        releaseStyle();
-        return null;
+        if (isStale()) {
+            disposed = true;
+            mountAbortController.abort();
+            disposeUnregisteredLazyModule(loadedModule, match.plugin.id);
+            releaseStyle();
+            return null;
+        }
+        setCachedCorePluginModule(importModule, entryUrl, loadedModule);
     }
 
     registerLazyPluginModule(match.plugin, loadedModule);
@@ -533,6 +538,17 @@ function freezeHandlerSpec(handler) {
 }
 
 /**
+ * Returns a previously resolved Core plugin module for `(importModule, entryUrl)` so repeat mounts
+ * attach registered Core Web Components synchronously without yielding across paint frames.
+ * @param {Function} importModule Dynamic module loader function.
+ * @param {string} entryUrl Resolved cache-busted module URL.
+ * @returns {unknown}
+ */
+function getCachedCorePluginModule(importModule, entryUrl) {
+    return IMPORTED_CORE_MODULES_BY_IMPORTER.get(importModule)?.get(entryUrl);
+}
+
+/**
  * Returns true when `plugin` is active and declares a mountable UI module entrypoint.
  * @param {PluginDescriptor | null | undefined} plugin Candidate plugin descriptor.
  * @returns {boolean}
@@ -714,4 +730,22 @@ function resolveAssetUrl(transport, pluginId, assetPath, packageSha256 = null) {
         transport.resolvePluginAssetUrl(pluginId, assetPath),
         packageSha256
     );
+}
+
+/**
+ * Stores a resolved Core plugin module in the per-importer cache for synchronous repeat mounts.
+ * @param {Function} importModule Dynamic module loader function.
+ * @param {string} entryUrl Resolved cache-busted module URL.
+ * @param {unknown} loadedModule Resolved ES module namespace.
+ */
+function setCachedCorePluginModule(importModule, entryUrl, loadedModule) {
+    if (typeof importModule !== "function" || loadedModule === undefined) {
+        return;
+    }
+    let urlCache = IMPORTED_CORE_MODULES_BY_IMPORTER.get(importModule);
+    if (!urlCache) {
+        urlCache = new Map();
+        IMPORTED_CORE_MODULES_BY_IMPORTER.set(importModule, urlCache);
+    }
+    urlCache.set(entryUrl, loadedModule);
 }

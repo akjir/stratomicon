@@ -28,7 +28,7 @@ import { syncAutoSizeTextareas } from "./views.js";
  * @param {{ activeSchema?: ActiveSchema | null, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, onOpenPluginSettings?: (() => void) | null, readOnly?: boolean, theme?: string, vaultEpoch?: number | null }} viewState Active display UI state.
  * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Interactive inline-edit and persistence callbacks.
- * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null>, rerenderEditingBlock: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateTheme: (nextTheme: string) => void }}
+ * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null>, rerenderEditingBlock: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }, updateReadOnly: (nextReadOnly: boolean, updateOptions?: { detail?: EntityDetail, draftFile?: NomFile, highlightedBlockId?: string | null }) => boolean, updateTheme: (nextTheme: string) => void }}
  */
 export function renderDisplayWorkspace(
     containers,
@@ -44,10 +44,17 @@ export function renderDisplayWorkspace(
     const editingTarget = readOnly ? null : viewState.editingTarget;
     const activeFile = draftFile ?? detail.file;
     const activeEntity = activeFile.entity;
+    const hadInlineTarget = editingTarget !== null;
+    let currentReadOnly = readOnly;
     let currentTheme = viewState.theme ?? "dark";
     let disposed = false;
+    let initialMountSettled = false;
     /** @type {((nextFocusHint: { entryIndex?: number, field?: string } | null) => { focusTarget: HTMLElement | null, handled: boolean }) | null} */
     let activeBlockRerender = null;
+    /** @type {{ handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext } | null} */
+    let entityHandleEntry = null;
+    /** @type {Array<{ setReadOnly: (nextReadOnly: boolean, nextAllowedBlockRules: Array<BlockRule>, nextHighlightedBlockId: string | null) => void }>} */
+    const mountedBlocks = [];
 
     const isRenderStale = () =>
         disposed || (typeof viewState.isStale === "function" && viewState.isStale());
@@ -107,6 +114,8 @@ export function renderDisplayWorkspace(
         }
         disposed = true;
         activeBlockRerender = null;
+        entityHandleEntry = null;
+        mountedBlocks.length = 0;
         for (const entry of mountedHandles) {
             entry.handle.dispose();
         }
@@ -122,6 +131,67 @@ export function renderDisplayWorkspace(
             return { focusTarget: null, handled: false };
         }
         return activeBlockRerender(nextFocusHint);
+    };
+
+    const updateReadOnly = (nextReadOnly, updateOptions = {}) => {
+        const resolvedReadOnly = Boolean(nextReadOnly);
+        if (
+            isRenderStale() ||
+            !initialMountSettled ||
+            hadInlineTarget ||
+            entityHandleEntry === null ||
+            entityHandleEntry.handle.pluginId !== "app-docs" ||
+            headerMetaContainer === null
+        ) {
+            return false;
+        }
+        const nextDetail = updateOptions.detail ?? detail;
+        const nextFile = updateOptions.draftFile ?? activeFile;
+        const nextEntity = nextFile?.entity ?? null;
+        if (
+            nextEntity === null ||
+            nextEntity.id !== activeEntity.id ||
+            nextEntity.directive !== activeEntity.directive ||
+            !hasMatchingBlockOrder(activeEntity.blocks, nextEntity.blocks)
+        ) {
+            return false;
+        }
+        if (resolvedReadOnly === currentReadOnly) {
+            return true;
+        }
+        currentReadOnly = resolvedReadOnly;
+        renderInlineTitle(
+            documentObject,
+            containers.titleContainer,
+            nextDetail,
+            null,
+            null,
+            currentReadOnly,
+            guardedCallbacks,
+            viewState.globalObject ?? null
+        );
+        const nextAllowedBlockRules = !currentReadOnly
+            ? findBlockRulesForEntityNode(viewState.activeSchema, nextEntity)
+            : [];
+        entityHandleEntry.nomContext = {
+            ...entityHandleEntry.nomContext,
+            detail: nextDetail,
+            editingTarget: null,
+            file: nextFile,
+            preserveMountedBlocks: true,
+            readOnly: currentReadOnly,
+            theme: currentTheme,
+        };
+        entityHandleEntry.handle.update?.(entityHandleEntry.nomContext);
+        const nextHighlightedBlockId = updateOptions.highlightedBlockId ?? null;
+        for (const blockController of [...mountedBlocks]) {
+            blockController.setReadOnly(
+                currentReadOnly,
+                nextAllowedBlockRules,
+                nextHighlightedBlockId
+            );
+        }
+        return true;
     };
 
     const updateTheme = (nextTheme) => {
@@ -166,6 +236,9 @@ export function renderDisplayWorkspace(
                 activeBlockRerender = handler;
             },
             registerFocusTarget,
+            registerMountedBlock: (controller) => {
+                mountedBlocks.push(controller);
+            },
             slotContainer,
             viewState,
         });
@@ -248,6 +321,7 @@ export function renderDisplayWorkspace(
                 }
                 if (handle !== null) {
                     const entry = { handle, nomContext: entityNomContext };
+                    entityHandleEntry = entry;
                     mountedHandles.push(entry);
                     if (currentTheme !== entityNomContext.theme) {
                         entry.nomContext = { ...entry.nomContext, theme: currentTheme };
@@ -264,6 +338,7 @@ export function renderDisplayWorkspace(
 
     const ready = awaitAllMounts(pendingMounts).then(() => {
         if (!isRenderStale()) {
+            initialMountSettled = true;
             syncAutoSizeTextareas(containers.blocksContainer);
         }
         return focusTarget;
@@ -274,6 +349,7 @@ export function renderDisplayWorkspace(
         focusTarget,
         ready,
         rerenderEditingBlock,
+        updateReadOnly,
         updateTheme,
     };
 }
@@ -326,4 +402,24 @@ function groupDiagnosticsByBlockId(diagnostics, entityId) {
         list.push(diagnostic);
     }
     return byBlockId;
+}
+
+/**
+ * Returns true when `previousBlocks` and `nextBlocks` contain the exact same ordered block IDs and directives.
+ * @param {Array<NomBlock> | null | undefined} previousBlocks Mounted block list.
+ * @param {Array<NomBlock> | null | undefined} nextBlocks Incoming block list.
+ * @returns {boolean}
+ */
+function hasMatchingBlockOrder(previousBlocks, nextBlocks) {
+    const left = Array.isArray(previousBlocks) ? previousBlocks : [];
+    const right = Array.isArray(nextBlocks) ? nextBlocks : [];
+    if (left.length !== right.length) {
+        return false;
+    }
+    for (let index = 0; index < left.length; index += 1) {
+        if (left[index]?.id !== right[index]?.id || left[index]?.directive !== right[index]?.directive) {
+            return false;
+        }
+    }
+    return true;
 }

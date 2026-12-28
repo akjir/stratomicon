@@ -22,6 +22,7 @@ import {
     resolveInactiveEntityHandler,
 } from "../plugin-host/nom_views.js";
 import { isReservedShellEventTopic } from "../plugin-host/sandbox.js";
+import { withRetainedPluginStylesheets } from "../plugin-host/style_registry.js";
 import { createShellIcon } from "../shared/icons.js";
 import {
     createRibbonActionRegistrar,
@@ -718,6 +719,12 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
                 pluginName: match.plugin.name || match.plugin.id,
                 status: match.plugin.status ?? "disabled",
             });
+        },
+        withRetainedStylesheets(callback) {
+            if (!isAlive() || typeof callback !== "function") {
+                return typeof callback === "function" ? callback() : undefined;
+            }
+            return withRetainedPluginStylesheets(documentObject, callback);
         },
     });
 }

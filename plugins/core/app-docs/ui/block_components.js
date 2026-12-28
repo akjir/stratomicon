@@ -8,7 +8,11 @@
  */
 
 import { disposeCodeBlockHost, renderCodeBlockView } from "./code_block_component.js";
-import { renderDocumentEntityView, renderTemplateEntityView } from "./entity_components.js";
+import {
+    disposeEntityHost,
+    renderDocumentEntityView,
+    renderTemplateEntityView,
+} from "./entity_components.js";
 import { disposeListBlockHost, renderListBlockView } from "./list_block_component.js";
 import {
     renderCalloutBlockView,
@@ -30,8 +34,8 @@ export function registerCoreNomComponents(globalObject = globalThis) {
     }
     /** @type {Array<[string, (host: HTMLElement, context: NomPluginContext) => void, ((host: HTMLElement) => void)?]>} */
     const definitions = [
-        ["stratomicon-document-view", renderDocumentEntityView],
-        ["stratomicon-template-view", renderTemplateEntityView],
+        ["stratomicon-document-view", renderDocumentEntityView, disposeEntityHost],
+        ["stratomicon-template-view", renderTemplateEntityView, disposeEntityHost],
         ["stratomicon-text-block", renderTextBlockView],
         ["stratomicon-heading-block", renderHeadingBlockView],
         ["stratomicon-properties-block", renderPropertiesBlockView],

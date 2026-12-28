@@ -115,6 +115,7 @@ export async function setEditMode(runtime, controllers, nextEditMode, paneId) {
     ) {
         return;
     }
+    const hadInlineTarget = pane.inlineTarget !== null;
     if (!nextEditMode) {
         const capturedGeneration = state.vaultGeneration;
         controllers.save.clearAutoSaveTimer(pane.paneId);
@@ -147,6 +148,7 @@ export async function setEditMode(runtime, controllers, nextEditMode, paneId) {
     pane.editMode = nextEditMode;
     setActiveViewEditMode(state.workspace, nextEditMode, pane.paneId);
     controllers.renderer.renderActiveWorkspace(pane.paneId, {
+        modeToggleOnly: !hadInlineTarget,
         syncRawText: pane.rawMode && !nextEditMode,
     });
     runtime.markSessionStateDirty();

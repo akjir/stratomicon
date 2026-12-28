@@ -460,7 +460,7 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} [paneId] Target window ID (defaults to focused window).
- * @param {{ focusInlineTarget?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }} [optionsObject] Render options.
+ * @param {{ focusInlineTarget?: boolean, modeToggleOnly?: boolean, preserveScroll?: boolean, restoreActiveViewScroll?: boolean, scrollToError?: boolean, syncRawText?: boolean }} [optionsObject] Render options.
  */
 function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {}) {
     const pane = runtime.getPane(paneId);
@@ -485,6 +485,20 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
     const willRenderDisplay =
         !rawLocked && !pane.rawMode && detail !== null && pane.draftFile !== null;
+    if (
+        optionsObject.modeToggleOnly &&
+        willRenderDisplay &&
+        pane.renderedDisplayEntityId === detail.file.entity.id &&
+        typeof pane.activeDisplayView?.updateReadOnly === "function" &&
+        pane.activeDisplayView.updateReadOnly(!pane.editMode, {
+            detail,
+            draftFile: pane.draftFile,
+            highlightedBlockId: pane.highlightedBlockId,
+        })
+    ) {
+        syncInPlaceDisplayModeChrome(runtime, controllers, pane, viewport, detail, rawLocked);
+        return;
+    }
     const isSameEntityDisplay =
         optionsObject.preserveScroll !== false &&
         willRenderDisplay &&
@@ -513,163 +527,170 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         }
     }
 
-    disposeActiveDisplayView(runtime, pane.paneId, {
-        preserveBlocksMinHeight: lockedMinHeight || isSameEntityDisplay || restoreViewScroll,
-    });
-    const syncRawText = optionsObject.syncRawText ?? false;
-    syncEntityChrome(runtime, controllers, pane.paneId, syncRawText, {
-        skipRawChrome: true,
-        skipShellMetaSync: true,
-    });
+    const withRetainedStylesheets =
+        typeof runtime.shell.nomViews?.withRetainedStylesheets === "function"
+            ? runtime.shell.nomViews.withRetainedStylesheets
+            : (callback) => callback();
 
-    if (detail === null && invalidNom === null) {
-        pane.isPreservingDisplayScroll = false;
-        if (viewport.displayBlocks?.style) {
-            viewport.displayBlocks.style.minHeight = "";
-        }
-        syncStubTemplateBar(runtime, controllers, pane);
-        controllers.explorer.syncRightPanelViews(pane.paneId);
-        controllers.explorer.renderFileTree(pane.paneId);
-        controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
-        controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
-        controllers.navigation.syncWindowShellMeta(pane.paneId);
-        return;
-    }
-
-    if (rawLocked && !pane.rawMode) {
-        pane.rawMode = true;
-    }
-
-    viewport.displayPane.hidden = pane.rawMode;
-    viewport.rawPane.hidden = !pane.rawMode;
-    viewport.displayPane.classList.toggle("display-pane-readonly", !pane.editMode);
-    viewport.displayPane.dataset.mode = pane.editMode ? "edit" : "display";
-    viewport.rawPane.dataset.mode = pane.editMode ? "edit" : "display";
-
-    const activeEntity = detail !== null ? (pane.draftFile?.entity ?? detail.file.entity) : null;
-    const allowedBlockRules =
-        activeEntity !== null
-            ? findBlockRulesForEntityNode(state.activeSchema, activeEntity)
-            : [];
-    viewport.addBlockBar.hidden =
-        !pane.editMode || detail === null || allowedBlockRules.length === 0;
-    if (!viewport.addBlockBar.hidden) {
-        syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
-            void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
+    withRetainedStylesheets(() => {
+        disposeActiveDisplayView(runtime, pane.paneId, {
+            preserveBlocksMinHeight: lockedMinHeight || isSameEntityDisplay || restoreViewScroll,
         });
-    }
-    syncStubTemplateBar(runtime, controllers, pane);
+        const syncRawText = optionsObject.syncRawText ?? false;
+        syncEntityChrome(runtime, controllers, pane.paneId, syncRawText, {
+            skipRawChrome: true,
+            skipShellMetaSync: true,
+        });
 
-    syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
-    if (pane.rawMode || syncRawText) {
-        controllers.save.syncRawEditorVisuals(
-            { scrollToError: Boolean(optionsObject.scrollToError) },
-            pane.paneId
-        );
-    } else {
-        updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
-    }
-
-    if (!pane.rawMode && detail !== null && pane.draftFile !== null) {
-        const renderSeq = pane.displayRenderSeq;
-        const isStale = () => runtime.disposed || pane.displayRenderSeq !== renderSeq;
-        const displayHandle = renderDisplayWorkspace(
-            {
-                blocksContainer: viewport.displayBlocks,
-                headerMetaContainer: viewport.displayHeaderMetaSlot,
-                titleContainer: viewport.displayTitleSlot,
-                validationContainer: viewport.displayValidationBanner,
-            },
-            detail,
-            pane.draftFile,
-            {
-                activeSchema: state.activeSchema,
-                createIcon:
-                    typeof runtime.shell.createIcon === "function"
-                        ? runtime.shell.createIcon
-                        : null,
-                draftTitle: pane.draftTitle,
-                editingTarget: pane.editMode ? pane.inlineTarget : null,
-                globalObject: runtime.globalObject,
-                highlightedBlockId: pane.highlightedBlockId,
-                isStale,
-                nomViews: runtime.shell.nomViews ?? null,
-                onOpenPluginSettings:
-                    typeof runtime.shell.openSettings === "function"
-                        ? () => runtime.shell.openSettings("plugins")
-                        : null,
-                readOnly: !pane.editMode,
-                theme:
-                    typeof runtime.shell.getTheme === "function"
-                        ? runtime.shell.getTheme()
-                        : "dark",
-                vaultEpoch:
-                    typeof runtime.shell.getVaultEpoch === "function"
-                        ? runtime.shell.getVaultEpoch()
-                        : null,
-            },
-            state.entityLookup,
-            buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail)
-        );
-        pane.activeDisplayView = displayHandle;
-        pane.displayRenderPromise = displayHandle.ready;
-        pane.renderedDisplayEntityId = detail.file.entity.id;
-        if (optionsObject.focusInlineTarget && displayHandle.focusTarget !== null) {
-            focusAndPlaceCaret(displayHandle.focusTarget, { preventScroll: true });
-        }
-        const finalizeDisplayRender = (resolvedTarget) => {
-            if (isStale()) {
-                return;
-            }
-            if (viewport.displayBlocks?.style && viewport.displayBlocks.style.minHeight) {
+        if (detail === null && invalidNom === null) {
+            pane.isPreservingDisplayScroll = false;
+            if (viewport.displayBlocks?.style) {
                 viewport.displayBlocks.style.minHeight = "";
             }
-            const canScroll =
-                scrollElement !== null && pane.viewport?.workspaceScroll === scrollElement;
-            const shouldRestoreScroll =
-                (isSameEntityDisplay || restoreViewScroll) && savedScrollTop !== null && canScroll;
-            if (shouldRestoreScroll) {
-                scrollElement.scrollTop = savedScrollTop;
+            syncStubTemplateBar(runtime, controllers, pane);
+            controllers.explorer.syncRightPanelViews(pane.paneId);
+            controllers.explorer.renderFileTree(pane.paneId);
+            controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
+            controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
+            controllers.navigation.syncWindowShellMeta(pane.paneId);
+            return;
+        }
+
+        if (rawLocked && !pane.rawMode) {
+            pane.rawMode = true;
+        }
+
+        viewport.displayPane.hidden = pane.rawMode;
+        viewport.rawPane.hidden = !pane.rawMode;
+        viewport.displayPane.classList.toggle("display-pane-readonly", !pane.editMode);
+        viewport.displayPane.dataset.mode = pane.editMode ? "edit" : "display";
+        viewport.rawPane.dataset.mode = pane.editMode ? "edit" : "display";
+
+        const activeEntity = detail !== null ? (pane.draftFile?.entity ?? detail.file.entity) : null;
+        const allowedBlockRules =
+            activeEntity !== null
+                ? findBlockRulesForEntityNode(state.activeSchema, activeEntity)
+                : [];
+        viewport.addBlockBar.hidden =
+            !pane.editMode || detail === null || allowedBlockRules.length === 0;
+        if (!viewport.addBlockBar.hidden) {
+            syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
+                void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
+            });
+        }
+        syncStubTemplateBar(runtime, controllers, pane);
+
+        syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
+        if (pane.rawMode || syncRawText) {
+            controllers.save.syncRawEditorVisuals(
+                { scrollToError: Boolean(optionsObject.scrollToError) },
+                pane.paneId
+            );
+        } else {
+            updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
+        }
+
+        if (!pane.rawMode && detail !== null && pane.draftFile !== null) {
+            const renderSeq = pane.displayRenderSeq;
+            const isStale = () => runtime.disposed || pane.displayRenderSeq !== renderSeq;
+            const displayHandle = renderDisplayWorkspace(
+                {
+                    blocksContainer: viewport.displayBlocks,
+                    headerMetaContainer: viewport.displayHeaderMetaSlot,
+                    titleContainer: viewport.displayTitleSlot,
+                    validationContainer: viewport.displayValidationBanner,
+                },
+                detail,
+                pane.draftFile,
+                {
+                    activeSchema: state.activeSchema,
+                    createIcon:
+                        typeof runtime.shell.createIcon === "function"
+                            ? runtime.shell.createIcon
+                            : null,
+                    draftTitle: pane.draftTitle,
+                    editingTarget: pane.editMode ? pane.inlineTarget : null,
+                    globalObject: runtime.globalObject,
+                    highlightedBlockId: pane.highlightedBlockId,
+                    isStale,
+                    nomViews: runtime.shell.nomViews ?? null,
+                    onOpenPluginSettings:
+                        typeof runtime.shell.openSettings === "function"
+                            ? () => runtime.shell.openSettings("plugins")
+                            : null,
+                    readOnly: !pane.editMode,
+                    theme:
+                        typeof runtime.shell.getTheme === "function"
+                            ? runtime.shell.getTheme()
+                            : "dark",
+                    vaultEpoch:
+                        typeof runtime.shell.getVaultEpoch === "function"
+                            ? runtime.shell.getVaultEpoch()
+                            : null,
+                },
+                state.entityLookup,
+                buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail)
+            );
+            pane.activeDisplayView = displayHandle;
+            pane.displayRenderPromise = displayHandle.ready;
+            pane.renderedDisplayEntityId = detail.file.entity.id;
+            if (optionsObject.focusInlineTarget && displayHandle.focusTarget !== null) {
+                focusAndPlaceCaret(displayHandle.focusTarget, { preventScroll: true });
             }
-            const targetToFocus = optionsObject.focusInlineTarget
-                ? (displayHandle.focusTarget ?? resolvedTarget)
-                : null;
-            if (targetToFocus !== null && targetToFocus.isConnected !== false) {
-                focusInlineTargetPreservingScroll(targetToFocus, scrollElement);
-            }
-            if (
-                canScroll &&
-                (shouldRestoreScroll || targetToFocus !== null) &&
-                Number.isFinite(scrollElement.scrollTop)
-            ) {
-                const activeView = getActiveWindowView(state.workspace, pane.paneId);
-                if (activeView !== null) {
-                    activeView.scrollTop = Math.max(0, Math.round(scrollElement.scrollTop));
+            const finalizeDisplayRender = (resolvedTarget) => {
+                if (isStale()) {
+                    return;
                 }
-            }
-            pane.isPreservingDisplayScroll = false;
-        };
-        void displayHandle.ready.then(finalizeDisplayRender, () => {
-            if (!isStale()) {
                 if (viewport.displayBlocks?.style && viewport.displayBlocks.style.minHeight) {
                     viewport.displayBlocks.style.minHeight = "";
                 }
+                const canScroll =
+                    scrollElement !== null && pane.viewport?.workspaceScroll === scrollElement;
+                const shouldRestoreScroll =
+                    (isSameEntityDisplay || restoreViewScroll) && savedScrollTop !== null && canScroll;
+                if (shouldRestoreScroll) {
+                    scrollElement.scrollTop = savedScrollTop;
+                }
+                const targetToFocus = optionsObject.focusInlineTarget
+                    ? (displayHandle.focusTarget ?? resolvedTarget)
+                    : null;
+                if (targetToFocus !== null && targetToFocus.isConnected !== false) {
+                    focusInlineTargetPreservingScroll(targetToFocus, scrollElement);
+                }
+                if (
+                    canScroll &&
+                    (shouldRestoreScroll || targetToFocus !== null) &&
+                    Number.isFinite(scrollElement.scrollTop)
+                ) {
+                    const activeView = getActiveWindowView(state.workspace, pane.paneId);
+                    if (activeView !== null) {
+                        activeView.scrollTop = Math.max(0, Math.round(scrollElement.scrollTop));
+                    }
+                }
                 pane.isPreservingDisplayScroll = false;
+            };
+            void displayHandle.ready.then(finalizeDisplayRender, () => {
+                if (!isStale()) {
+                    if (viewport.displayBlocks?.style && viewport.displayBlocks.style.minHeight) {
+                        viewport.displayBlocks.style.minHeight = "";
+                    }
+                    pane.isPreservingDisplayScroll = false;
+                }
+            });
+        } else {
+            pane.isPreservingDisplayScroll = false;
+            if (viewport.displayBlocks?.style) {
+                viewport.displayBlocks.style.minHeight = "";
             }
-        });
-    } else {
-        pane.isPreservingDisplayScroll = false;
-        if (viewport.displayBlocks?.style) {
-            viewport.displayBlocks.style.minHeight = "";
         }
-    }
 
-    controllers.explorer.syncRightPanelViews(pane.paneId);
-    controllers.explorer.renderFileTree(pane.paneId);
-    controllers.bookmarksTags?.syncHeaderBookmarkButton(pane.paneId);
-    controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
-    controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
-    controllers.navigation.syncWindowShellMeta(pane.paneId);
+        controllers.explorer.syncRightPanelViews(pane.paneId);
+        controllers.explorer.renderFileTree(pane.paneId);
+        controllers.bookmarksTags?.syncHeaderBookmarkButton(pane.paneId);
+        controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
+        controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
+        controllers.navigation.syncWindowShellMeta(pane.paneId);
+    });
 }
 
 /**
@@ -852,6 +873,44 @@ function measureElementHeightPx(element) {
         }
     }
     return 0;
+}
+
+/**
+ * Synchronizes viewport chrome controls after an in-place Display <-> Edit toggle without tearing
+ * down the mounted entity tree or rebuilding unrelated side drawers.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {Record<string, any>} viewport Viewport DOM references.
+ * @param {EntityDetail} detail Active entity detail.
+ * @param {boolean} rawLocked True when Layer 1 `.nom` errors lock Raw mode.
+ */
+function syncInPlaceDisplayModeChrome(runtime, controllers, pane, viewport, detail, rawLocked) {
+    const { documentObject, state } = runtime;
+    viewport.displayPane.classList.toggle("display-pane-readonly", !pane.editMode);
+    viewport.displayPane.dataset.mode = pane.editMode ? "edit" : "display";
+    viewport.rawPane.dataset.mode = pane.editMode ? "edit" : "display";
+    viewport.docPathButton.disabled = !pane.editMode;
+    viewport.docPathButton.classList.toggle("path-chip-readonly", !pane.editMode);
+    viewport.docPathButton.title = pane.editMode
+        ? "Move or rename .nom file"
+        : detail.relativePath;
+    if (!pane.editMode) {
+        viewport.moveFileForm.hidden = true;
+    }
+
+    const activeEntity = pane.draftFile?.entity ?? detail.file.entity;
+    const allowedBlockRules = findBlockRulesForEntityNode(state.activeSchema, activeEntity);
+    viewport.addBlockBar.hidden = !pane.editMode || allowedBlockRules.length === 0;
+    if (!viewport.addBlockBar.hidden) {
+        syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
+            void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
+        });
+    }
+    syncStubTemplateBar(runtime, controllers, pane);
+    syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
+    updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
+    controllers.navigation.syncWindowShellMeta(pane.paneId);
 }
 
 /**

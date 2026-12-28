@@ -26,6 +26,8 @@ import {
 import { buildUnrecognizedFieldsSection } from "./schema_form_view.js";
 
 const DOCUMENT_KNOWN_FIELDS = new Set(["aliases", "doc_spec", "tags", "template"]);
+/** @type {WeakMap<HTMLElement, { blockIdsKey: string, blocksHost: HTMLElement, entityId: string, templateHeaderSlot: HTMLElement | null }>} */
+const ENTITY_HOST_STATES = new WeakMap();
 const TEMPLATE_KNOWN_FIELDS = new Set([
     "default_folder",
     "description",
@@ -34,6 +36,14 @@ const TEMPLATE_KNOWN_FIELDS = new Set([
     "template_spec",
     "title_pattern",
 ]);
+
+/**
+ * Clears tracked incremental-render DOM state when a document or template custom element unmounts.
+ * @param {HTMLElement} host Custom element host node.
+ */
+export function disposeEntityHost(host) {
+    ENTITY_HOST_STATES.delete(host);
+}
 
 /**
  * Renders the `<stratomicon-document-view>` entity handler (template provenance chip, tags,
@@ -46,7 +56,26 @@ export function renderDocumentEntityView(host, pluginContext) {
     const nom = pluginContext.nom;
     const entity = nom.file?.entity ?? null;
     if (!entity) {
+        ENTITY_HOST_STATES.delete(host);
         host.replaceChildren();
+        return;
+    }
+
+    const blocks = entity.blocks ?? [];
+    const blockIdsKey = computeEntityBlockIdsKey(blocks);
+    const existingState = ENTITY_HOST_STATES.get(host) ?? null;
+    if (
+        nom.preserveMountedBlocks === true &&
+        nom.headerMetaContainer &&
+        existingState !== null &&
+        existingState.entityId === entity.id &&
+        existingState.blockIdsKey === blockIdsKey &&
+        existingState.blocksHost.parentNode === host
+    ) {
+        mountHeaderMetaSlot(documentObject, entity, nom, null, true);
+        if (blocks.length === 0) {
+            syncEmptyBlocksHint(existingState.blocksHost, Boolean(nom.readOnly), "document");
+        }
         return;
     }
 
@@ -72,8 +101,14 @@ export function renderDocumentEntityView(host, pluginContext) {
     blocksHost.className = "blocks-stack";
     fragment.appendChild(blocksHost);
     host.replaceChildren(fragment);
+    ENTITY_HOST_STATES.set(host, {
+        blockIdsKey,
+        blocksHost,
+        entityId: entity.id,
+        templateHeaderSlot: null,
+    });
 
-    mountEntityBlockSlots(documentObject, blocksHost, entity.blocks ?? [], nom, "document");
+    mountEntityBlockSlots(documentObject, blocksHost, blocks, nom, "document");
 }
 
 /**
@@ -87,13 +122,40 @@ export function renderTemplateEntityView(host, pluginContext) {
     const nom = pluginContext.nom;
     const entity = nom.file?.entity ?? null;
     if (!entity) {
+        ENTITY_HOST_STATES.delete(host);
         host.replaceChildren();
+        return;
+    }
+
+    const blocks = entity.blocks ?? [];
+    const blockIdsKey = computeEntityBlockIdsKey(blocks);
+    const existingState = ENTITY_HOST_STATES.get(host) ?? null;
+    if (
+        nom.preserveMountedBlocks === true &&
+        nom.headerMetaContainer &&
+        existingState !== null &&
+        existingState.entityId === entity.id &&
+        existingState.blockIdsKey === blockIdsKey &&
+        existingState.blocksHost.parentNode === host &&
+        existingState.templateHeaderSlot !== null &&
+        existingState.templateHeaderSlot.parentNode === host
+    ) {
+        mountHeaderMetaSlot(documentObject, entity, nom, null, false);
+        existingState.templateHeaderSlot.replaceChildren(
+            buildTemplateHeaderCard(documentObject, entity, nom)
+        );
+        if (blocks.length === 0) {
+            syncEmptyBlocksHint(existingState.blocksHost, Boolean(nom.readOnly), "template");
+        }
         return;
     }
 
     const fragment = documentObject.createDocumentFragment();
     mountHeaderMetaSlot(documentObject, entity, nom, fragment, false);
-    fragment.appendChild(buildTemplateHeaderCard(documentObject, entity, nom));
+    const templateHeaderSlot = documentObject.createElement("div");
+    templateHeaderSlot.className = "template-header-slot";
+    templateHeaderSlot.appendChild(buildTemplateHeaderCard(documentObject, entity, nom));
+    fragment.appendChild(templateHeaderSlot);
 
     const extraSection = buildUnrecognizedFieldsSection(
         documentObject,
@@ -109,8 +171,14 @@ export function renderTemplateEntityView(host, pluginContext) {
     blocksHost.className = "blocks-stack";
     fragment.appendChild(blocksHost);
     host.replaceChildren(fragment);
+    ENTITY_HOST_STATES.set(host, {
+        blockIdsKey,
+        blocksHost,
+        entityId: entity.id,
+        templateHeaderSlot,
+    });
 
-    mountEntityBlockSlots(documentObject, blocksHost, entity.blocks ?? [], nom, "template");
+    mountEntityBlockSlots(documentObject, blocksHost, blocks, nom, "template");
 }
 
 /**
@@ -700,6 +768,15 @@ function buildTemplatePlaceholderBar(documentObject, nom) {
 }
 
 /**
+ * Computes a compact structural signature over ordered Top-Level Block IDs and directives.
+ * @param {Array<NomBlock>} blocks Ordered Top-Level Blocks.
+ * @returns {string}
+ */
+function computeEntityBlockIdsKey(blocks) {
+    return (blocks ?? []).map((block) => `${block.id}:${block.directive}`).join("|");
+}
+
+/**
  * Counts vault entities whose direct `template` field references `templateId`.
  * @param {string} templateId Template entity ID.
  * @param {Array<EntitySummary> | null | undefined} entities Indexed entity summaries.
@@ -814,7 +891,24 @@ function mountHeaderMetaSlot(documentObject, entity, nom, fallbackFragment, incl
         headerMetaSlot.replaceChildren(...sections);
         return;
     }
-    for (const section of sections) {
-        fallbackFragment.appendChild(section);
+    if (fallbackFragment) {
+        for (const section of sections) {
+            fallbackFragment.appendChild(section);
+        }
+    }
+}
+
+/**
+ * Updates the empty-document hint copy in place when toggling Display <-> Edit on a zero-block entity.
+ * @param {HTMLElement} blocksHost Mounted `.blocks-stack` container.
+ * @param {boolean} readOnly True in Display mode.
+ * @param {string} emptyNoun Entity noun (`"document"` or `"template"`).
+ */
+function syncEmptyBlocksHint(blocksHost, readOnly, emptyNoun) {
+    const hint = blocksHost.querySelector?.(".empty-blocks-hint") ?? null;
+    if (hint) {
+        hint.textContent = readOnly
+            ? `This ${emptyNoun} has no building blocks yet.`
+            : `This ${emptyNoun} has no building blocks yet. Add a block below to start writing.`;
     }
 }

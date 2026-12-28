@@ -1219,6 +1219,7 @@ interface NomHandlerViewContext {
     ) => void;
     onStartInlineAliases?: () => void;
     onStartInlineTags?: () => void;
+    preserveMountedBlocks?: boolean;
     readOnly?: boolean;
     registerInlineField?: (
         inputElement: HTMLInputElement | HTMLTextAreaElement,
@@ -1515,6 +1516,7 @@ interface ShellNomViewsApi {
     resolveInactiveEntityHandler?: (
         entityDirective: string
     ) => Readonly<InactiveNomHandlerMatch> | null;
+    withRetainedStylesheets?: <T>(callback: () => T) => T;
 }
 
 /** Mounted plugin custom element contract supporting context injection and teardown. */

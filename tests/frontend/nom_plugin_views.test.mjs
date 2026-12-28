@@ -26,7 +26,10 @@ import {
     resolveInactiveBlockHandler,
     resolveInactiveEntityHandler,
 } from "../../frontend/plugin-host/nom_views.js";
-import { acquirePluginStylesheet } from "../../frontend/plugin-host/style_registry.js";
+import {
+    acquirePluginStylesheet,
+    withRetainedPluginStylesheets,
+} from "../../frontend/plugin-host/style_registry.js";
 import { TransportError } from "../../frontend/transport/normalizers.js";
 import { MockElement, createMockDocument } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
@@ -1437,4 +1440,117 @@ test("nom_views and file_views reject ReDoS/oversized tags, preserve merged cont
         await settleSandboxMessages(20);
         disposeAllLazyPluginRuntimes();
     }
+});
+
+test("mountNomPluginElement mounts cached Core Web Components synchronously and withRetainedPluginStylesheets prevents stylesheet churn", async () => {
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    const plugin = makePlugin("core-sync-fastpath", {
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "sync_card", priority: 100, tagName: "core-sync-card" },
+        ],
+        origin: "core",
+    });
+    const match = resolveBlockHandler([plugin], "document", "sync_card");
+    assert.ok(match);
+
+    let importCalls = 0;
+    const importModule = async () => {
+        importCalls += 1;
+        return {
+            registerNomComponents(scope) {
+                if (scope.customElements.get("core-sync-card")) {
+                    return;
+                }
+                scope.customElements.define(
+                    "core-sync-card",
+                    class CoreSyncCard extends scope.HTMLElement {
+                        setPluginContext(context) {
+                            const span = this.ownerDocument.createElement("span");
+                            span.className = "sync-card-body";
+                            span.textContent = String(context.nom.block?.id ?? "");
+                            this.replaceChildren(span);
+                        }
+                    }
+                );
+            },
+        };
+    };
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    const nomContext = {
+        block: { children: [], directive: "sync_card", id: "blk-sync-1" },
+        readOnly: true,
+    };
+
+    const firstContainer = documentObject.createElement("div");
+    const firstHandle = await mountNomPluginElement(firstContainer, match, nomContext, {
+        globalObject,
+        importModule,
+        isCurrentEpoch: () => true,
+        isPluginActive: () => true,
+        transport,
+    });
+    assert.ok(firstHandle);
+    assert.equal(importCalls, 1);
+
+    const styleLinkBefore = documentObject.head.querySelector('[data-plugin-style="core-sync-fastpath"]');
+    assert.ok(styleLinkBefore, "initial mount must attach stylesheet link");
+
+    // Re-mounting the same Core module inside withRetainedPluginStylesheets must keep the exact
+    // same <link> element attached and populate the replacement container synchronously before await.
+    const secondContainer = documentObject.createElement("div");
+    let secondPromise = null;
+    withRetainedPluginStylesheets(documentObject, () => {
+        firstHandle.dispose();
+        assert.equal(
+            documentObject.head.querySelector('[data-plugin-style="core-sync-fastpath"]'),
+            styleLinkBefore,
+            "retained scope must keep stylesheet attached across synchronous dispose-before-remount"
+        );
+        secondPromise = mountNomPluginElement(secondContainer, match, nomContext, {
+            globalObject,
+            importModule,
+            isCurrentEpoch: () => true,
+            isPluginActive: () => true,
+            transport,
+        });
+        assert.equal(
+            secondContainer.querySelector(".sync-card-body")?.textContent,
+            "blk-sync-1",
+            "cached Core handler must render synchronously before awaiting mountNomPluginElement"
+        );
+    });
+
+    const secondHandle = await secondPromise;
+    assert.ok(secondHandle);
+    assert.equal(importCalls, 1, "cached Core module must not re-invoke importModule");
+    assert.equal(
+        documentObject.head.querySelector('[data-plugin-style="core-sync-fastpath"]'),
+        styleLinkBefore,
+        "retained stylesheet <link> instance must survive synchronous dispose+remount unchanged"
+    );
+
+    // Disposing inside withRetainedPluginStylesheets without re-acquiring must remove <link> at scope exit.
+    withRetainedPluginStylesheets(documentObject, () => {
+        secondHandle.dispose();
+        assert.equal(
+            documentObject.head.querySelector('[data-plugin-style="core-sync-fastpath"]'),
+            styleLinkBefore,
+            "link remains attached until retention scope exits"
+        );
+    });
+    assert.equal(
+        documentObject.head.querySelector('[data-plugin-style="core-sync-fastpath"]'),
+        null,
+        "link with zero refs must be removed synchronously when retention scope exits"
+    );
+    disposeAllLazyPluginRuntimes();
 });
