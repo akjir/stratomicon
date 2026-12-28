@@ -13,8 +13,13 @@ import {
     MockElement,
     createMockDocument,
     createMockDocumentFromIndexHtml,
+    waitForCondition,
 } from "./helpers/mock_dom.mjs";
-import { createSandboxTestHarness } from "./helpers/sandbox_bridge.mjs";
+import {
+    createSandboxTestHarness,
+    settleSandboxMessages,
+    waitForSandboxCondition,
+} from "./helpers/sandbox_bridge.mjs";
 import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
 
 test("MockNode, MockElement, MockClassList, and MockDocument render compact util.inspect summaries", () => {
@@ -139,4 +144,83 @@ test("createSafeTestTimers and createSandboxTestHarness register leak-safe teard
         true,
         "tracked MessageChannel must remain valid until dispose"
     );
+});
+
+test("waitForCondition resolves fast on truthy predicates and exits cleanly at timeout", async (testContext) => {
+    const timers = createSafeTestTimers(testContext);
+    let immediateChecks = 0;
+    const immediateResult = await waitForCondition(() => {
+        immediateChecks += 1;
+        return "ready";
+    });
+    assert.equal(immediateResult, "ready");
+    assert.equal(immediateChecks, 1, "already-true condition must resolve on first check");
+
+    let ready = false;
+    timers.setTimeout(() => {
+        ready = true;
+    }, 20);
+    const startDelayedMs = Date.now();
+    const delayedResult = await waitForCondition(() => ready, { intervalMs: 5, timeoutMs: 1000 });
+    const delayedElapsedMs = Date.now() - startDelayedMs;
+    assert.equal(delayedResult, true, "delayed condition must resolve once true");
+    assert.ok(
+        delayedElapsedMs < 500,
+        `waitForCondition must return promptly after predicate turns true, took ${delayedElapsedMs}ms`
+    );
+
+    const timeoutResult = await waitForCondition(() => false, { intervalMs: 5, timeoutMs: 25 });
+    assert.equal(timeoutResult, false, "unmet condition must return last falsy value at timeout");
+});
+
+test("settleSandboxMessages drains slow multi-hop MessageChannel chains without hanging on idle or unread ports", async (testContext) => {
+    const harness = createSandboxTestHarness({ testContext });
+    const channel = new harness.globalObject.MessageChannel();
+    let finalStageReached = false;
+
+    channel.port1.onmessage = async (event) => {
+        if (event.data === "hop-1") {
+            await new Promise((resolve) => {
+                const timer = setTimeout(resolve, 35);
+                timer.unref?.();
+            });
+            channel.port1.postMessage("hop-2");
+        } else if (event.data === "hop-3") {
+            finalStageReached = true;
+        }
+    };
+    channel.port2.onmessage = (event) => {
+        if (event.data === "hop-2") {
+            channel.port2.postMessage("hop-3");
+        }
+    };
+
+    // Request a delay shorter than the multi-hop chain (10ms < 35ms+); quiescence drain must wait.
+    channel.port2.postMessage("hop-1");
+    await settleSandboxMessages(10);
+    assert.equal(
+        finalStageReached,
+        true,
+        "settleSandboxMessages must drain in-flight async MessageChannel RPC chains past delayMs"
+    );
+
+    // An unread port without an attached onmessage handler must not stall settleSandboxMessages.
+    const orphanChannel = new harness.globalObject.MessageChannel();
+    orphanChannel.port1.postMessage("never-read");
+    const idleStartMs = Date.now();
+    await settleSandboxMessages(10);
+    const idleElapsedMs = Date.now() - idleStartMs;
+    assert.ok(
+        idleElapsedMs < 250,
+        `unread orphan port must not stall settleSandboxMessages, took ${idleElapsedMs}ms`
+    );
+
+    // waitForSandboxCondition resolves immediately when predicate becomes true.
+    let counter = 0;
+    channel.port1.onmessage = () => {
+        counter += 1;
+    };
+    channel.port2.postMessage("tick");
+    const reached = await waitForSandboxCondition(() => counter === 1, { timeoutMs: 1000 });
+    assert.equal(reached, true, "waitForSandboxCondition must observe asynchronous port delivery");
 });

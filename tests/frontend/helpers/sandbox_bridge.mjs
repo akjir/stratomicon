@@ -7,7 +7,21 @@
  */
 
 import { runSandboxBootstrap } from "../../../frontend/plugin-host/sandbox_bootstrap.js";
-import { createMockDocument, MockElement } from "./mock_dom.mjs";
+import { createMockDocument, MockElement, waitForCondition } from "./mock_dom.mjs";
+
+const CI_QUIET_WINDOW_MS = 20;
+const CI_SETTLE_BUDGET_MS = 3000;
+const LOCAL_QUIET_WINDOW_MS = 8;
+const LOCAL_SETTLE_BUDGET_MS = 600;
+const MESSAGE_PORT_ONMESSAGE_DESCRIPTOR =
+    typeof MessagePort === "function"
+        ? Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage")
+        : null;
+
+/** @type {Set<{ closed: boolean, hasListener: boolean, pending: number }>} */
+const trackedPortStates = new Set();
+let activeMicrotaskDispatches = 0;
+let sandboxActivityEpoch = 0;
 
 /**
  * Creates a host-global event bus + iframe sandbox simulator for running `runSandboxBootstrap`
@@ -43,6 +57,12 @@ export function createSandboxTestHarness(options = {}) {
             trackedChannels.add(channel);
             this.port1 = channel.port1;
             this.port2 = channel.port2;
+            const port1State = { closed: false, hasListener: false, pending: 0 };
+            const port2State = { closed: false, hasListener: false, pending: 0 };
+            trackedPortStates.add(port1State);
+            trackedPortStates.add(port2State);
+            instrumentTrackedPort(this.port1, port1State, port2State);
+            instrumentTrackedPort(this.port2, port2State, port1State);
             if (typeof this.port1?.unref === "function") {
                 this.port1.unref();
             }
@@ -162,23 +182,37 @@ export function createSandboxTestHarness(options = {}) {
             location: { hash: `#nonce=${nonce}`, pathname: "/sandbox", search: "" },
             parent: {
                 postMessage(data) {
+                    activeMicrotaskDispatches += 1;
+                    sandboxActivityEpoch += 1;
                     queueMicrotask(() => {
-                        dispatchHostMessage({
-                            data,
-                            origin: "null",
-                            source: frameWindow,
-                        });
+                        try {
+                            dispatchHostMessage({
+                                data,
+                                origin: "null",
+                                source: frameWindow,
+                            });
+                        } finally {
+                            activeMicrotaskDispatches = Math.max(0, activeMicrotaskDispatches - 1);
+                            sandboxActivityEpoch += 1;
+                        }
                     });
                 },
             },
             postMessage(data, _targetOrigin, transferList = []) {
+                activeMicrotaskDispatches += 1;
+                sandboxActivityEpoch += 1;
                 queueMicrotask(() => {
-                    frameWindow.dispatchEvent("message", {
-                        data,
-                        origin: "http://127.0.0.1:3847",
-                        ports: transferList,
-                        source: frameWindow.parent,
-                    });
+                    try {
+                        frameWindow.dispatchEvent("message", {
+                            data,
+                            origin: "http://127.0.0.1:3847",
+                            ports: transferList,
+                            source: frameWindow.parent,
+                        });
+                    } finally {
+                        activeMicrotaskDispatches = Math.max(0, activeMicrotaskDispatches - 1);
+                        sandboxActivityEpoch += 1;
+                    }
                 });
             },
             removeEventListener(type, handler) {
@@ -246,10 +280,145 @@ export function createSandboxTestHarness(options = {}) {
 }
 
 /**
- * Waits briefly for real `MessagePort` asynchronous delivery and microtask queues to drain.
- * @param {number} [delayMs] Delay in milliseconds.
+ * Waits for real `MessagePort` asynchronous delivery and microtask queues to drain to quiescence.
+ * Locally adds zero overhead once idle; under CI CPU contention, continues draining active
+ * in-flight sandbox messages within a bounded budget so multi-hop RPCs do not flake.
+ * @param {number} [delayMs] Minimum delay in milliseconds.
  * @returns {Promise<void>}
  */
 export async function settleSandboxMessages(delayMs = 15) {
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const isCi = isCiEnvironment();
+    const numericDelay = typeof delayMs === "number" && Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 15;
+    const initialDelayMs = isCi ? Math.max(numericDelay, Math.min(numericDelay * 2, 80)) : numericDelay;
+    if (initialDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
+    }
+
+    const quietWindowMs = isCi ? CI_QUIET_WINDOW_MS : LOCAL_QUIET_WINDOW_MS;
+    const deadlineMs = Date.now() + (isCi ? CI_SETTLE_BUDGET_MS : LOCAL_SETTLE_BUDGET_MS);
+    while (true) {
+        const epochBeforeMicrotasks = sandboxActivityEpoch;
+        await Promise.resolve();
+        await Promise.resolve();
+        if (countActiveSandboxInFlight() === 0 && sandboxActivityEpoch === epochBeforeMicrotasks) {
+            return;
+        }
+        if (Date.now() >= deadlineMs) {
+            return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, quietWindowMs));
+    }
+}
+
+/**
+ * Polls a sandbox test condition until it returns a truthy value or times out.
+ * Prefer this over fixed `settleSandboxMessages(ms)` delays before positive assertions.
+ * @template T
+ * @param {() => T | Promise<T>} predicate Condition callback returning a truthy value when ready.
+ * @param {{ intervalMs?: number, timeoutMs?: number }} [options] Optional polling interval and timeout.
+ * @returns {Promise<T>}
+ */
+export async function waitForSandboxCondition(predicate, options = {}) {
+    return waitForCondition(predicate, options);
+}
+
+function countActiveSandboxInFlight() {
+    let total = activeMicrotaskDispatches;
+    for (const portState of trackedPortStates) {
+        if (!portState.closed && portState.hasListener && portState.pending > 0) {
+            total += portState.pending;
+        }
+    }
+    return total;
+}
+
+function instrumentTrackedPort(sourcePort, sourceState, targetState) {
+    if (typeof sourcePort?.postMessage === "function") {
+        const originalPostMessage = sourcePort.postMessage.bind(sourcePort);
+        sourcePort.postMessage = (message, transferList) => {
+            const result =
+                transferList === undefined
+                    ? originalPostMessage(message)
+                    : originalPostMessage(message, transferList);
+            sandboxActivityEpoch += 1;
+            if (!sourceState.closed && !targetState.closed) {
+                targetState.pending += 1;
+            }
+            return result;
+        };
+    }
+
+    if (typeof sourcePort?.close === "function") {
+        const originalClose = sourcePort.close.bind(sourcePort);
+        sourcePort.close = () => {
+            sourceState.closed = true;
+            sourceState.hasListener = false;
+            sourceState.pending = 0;
+            targetState.closed = true;
+            targetState.pending = 0;
+            trackedPortStates.delete(sourceState);
+            trackedPortStates.delete(targetState);
+            return originalClose();
+        };
+    }
+
+    const isNativePort =
+        typeof MessagePort === "function" &&
+        sourcePort instanceof MessagePort &&
+        typeof MESSAGE_PORT_ONMESSAGE_DESCRIPTOR?.set === "function";
+    if (!isNativePort) {
+        return;
+    }
+
+    /** @type {((event: MessageEvent) => unknown) | null} */
+    let assignedHandler = null;
+    Object.defineProperty(sourcePort, "onmessage", {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return assignedHandler;
+        },
+        set(handler) {
+            assignedHandler = typeof handler === "function" ? handler : null;
+            sourceState.hasListener = assignedHandler !== null && !sourceState.closed;
+            if (assignedHandler === null) {
+                MESSAGE_PORT_ONMESSAGE_DESCRIPTOR.set.call(sourcePort, null);
+                return;
+            }
+            const boundHandler = assignedHandler;
+            MESSAGE_PORT_ONMESSAGE_DESCRIPTOR.set.call(sourcePort, (event) => {
+                sandboxActivityEpoch += 1;
+                let settled = false;
+                const finishDelivery = () => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    queueMicrotask(() => {
+                        sourceState.pending = Math.max(0, sourceState.pending - 1);
+                        sandboxActivityEpoch += 1;
+                    });
+                };
+                try {
+                    const outcome = boundHandler.call(sourcePort, event);
+                    if (
+                        outcome !== null &&
+                        (typeof outcome === "object" || typeof outcome === "function") &&
+                        typeof /** @type {any} */ (outcome).then === "function"
+                    ) {
+                        Promise.resolve(outcome).then(finishDelivery, finishDelivery);
+                    } else {
+                        finishDelivery();
+                    }
+                } catch (error) {
+                    finishDelivery();
+                    throw error;
+                }
+            });
+        },
+    });
+}
+
+function isCiEnvironment() {
+    return typeof process !== "undefined" && (process.env?.CI === "true" || process.env?.CI === "1");
 }

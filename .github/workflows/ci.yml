@@ -94,4 +94,6 @@ jobs:
 
       - name: Run verification gates
         shell: bash
+        env:
+          STRATOMICON_NODE_TEST_CONCURRENCY: ${{ runner.os == 'Windows' && '2' || '' }}
         run: ./scripts/verify.sh --full

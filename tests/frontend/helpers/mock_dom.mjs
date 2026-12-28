@@ -1043,6 +1043,41 @@ export function parseTagAttributes(element, rawAttributes) {
 }
 
 /**
+ * Polls a synchronous or asynchronous predicate until it returns a truthy value or `timeoutMs` elapses.
+ * Resolves immediately on the first truthy evaluation so local tests stay fast while CI tolerates
+ * transient CPU contention.
+ * @template T
+ * @param {() => T | Promise<T>} predicate Condition callback returning a truthy value when ready.
+ * @param {{ intervalMs?: number, timeoutMs?: number }} [options] Optional polling interval and timeout.
+ * @returns {Promise<T>}
+ */
+export async function waitForCondition(predicate, options = {}) {
+    const isCi =
+        typeof process !== "undefined" &&
+        (process.env?.CI === "true" || process.env?.CI === "1");
+    const rawTimeout = options.timeoutMs;
+    const timeoutMs =
+        typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 0
+            ? rawTimeout
+            : isCi
+              ? 5000
+              : 1500;
+    const rawInterval = options.intervalMs;
+    const intervalMs =
+        typeof rawInterval === "number" && Number.isFinite(rawInterval) && rawInterval >= 1
+            ? rawInterval
+            : 5;
+    const deadlineMs = Date.now() + timeoutMs;
+    while (true) {
+        const result = await predicate();
+        if (result || Date.now() >= deadlineMs) {
+            return result;
+        }
+        await waitMs(intervalMs);
+    }
+}
+
+/**
  * Waits for the specified number of milliseconds.
  * @param {number} milliseconds Delay duration in milliseconds.
  * @returns {Promise<void>}

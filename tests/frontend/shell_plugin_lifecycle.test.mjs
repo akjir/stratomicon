@@ -17,8 +17,17 @@ import {
 } from "../../frontend/plugin-host/lazy_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler } from "../../frontend/plugin-host/nom_views.js";
 import { createShellPluginManager } from "../../frontend/shell/plugins.js";
-import { createMockDocumentFromIndexHtml, flushMicrotasks, MockElement } from "./helpers/mock_dom.mjs";
-import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
+import {
+    createMockDocumentFromIndexHtml,
+    flushMicrotasks,
+    MockElement,
+    waitForCondition,
+} from "./helpers/mock_dom.mjs";
+import {
+    createSandboxTestHarness,
+    settleSandboxMessages,
+    waitForSandboxCondition,
+} from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and shell slots cleanly while syncing config policy", async () => {
@@ -645,7 +654,11 @@ test("Allow external plugins shows path, gates enablement behind security warnin
             .querySelector('[data-plugin-id="mock-external"]');
         assert.ok(mockTab, "Mock external tab must exist under Plugin options");
         mockTab.dispatchEvent({ type: "click" });
-        await settleSandboxMessages(25);
+        await waitForSandboxCondition(() =>
+            Boolean(
+                harness.frames[0]?.frameDocument?.querySelector('[data-action="mock-external-ping"]')
+            )
+        );
         assert.ok(
             doc
                 .getElementById("settings-plugin-panes")
@@ -657,7 +670,11 @@ test("Allow external plugins shows path, gates enablement behind security warnin
         );
         assert.ok(pingButton, "Mock external settings panel must render ping button inside sandbox");
         pingButton.dispatchEvent({ type: "click" });
-        await settleSandboxMessages(25);
+        await waitForSandboxCondition(
+            () =>
+                pluginConfigStore.get("ping_count") === 1 &&
+                pluginLogCalls.some((entry) => entry.event === "mock_external.ping")
+        );
         assert.equal(pluginConfigStore.get("ping_count"), 1);
         assert.ok(
             pluginLogCalls.some((entry) => entry.event === "mock_external.ping"),
@@ -824,7 +841,7 @@ test("shell host provides AbortSignal, hash-scoped plugin URLs, lazy handler-onl
 
         doc.visibilityState = "hidden";
         doc.dispatchEvent({ type: "visibilitychange" });
-        await new Promise((resolve) => setTimeout(resolve, 90));
+        await waitForCondition(() => trimMemoryCalls >= 1);
         assert.equal(trimMemoryCalls, 1, "staying hidden past debounce must call trimMemory once");
     } finally {
         app.dispose();
@@ -1103,7 +1120,7 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
         // Background visibility hide triggers trimPluginMemory on active lazy runtimes.
         doc.visibilityState = "hidden";
         doc.dispatchEvent({ type: "visibilitychange" });
-        await new Promise((resolve) => setTimeout(resolve, 80));
+        await waitForCondition(() => runtimeTrimCalls >= 1);
         assert.equal(runtimeTrimCalls, 1, "idle hide must invoke trimPluginMemory on lazy plugins");
         doc.visibilityState = "visible";
         doc.dispatchEvent({ type: "visibilitychange" });
@@ -2331,7 +2348,7 @@ test("window blur schedules backend-only trimMemory without blanking visible plu
 
     // Sustained blur triggers backend-only trimMemory without blanking visible plugin UI.
     globalObject.dispatch("blur");
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await waitForCondition(() => backendTrimCalls >= 1);
     assert.equal(backendTrimCalls, 1, "sustained blur must run backend transport.trimMemory()");
     assert.equal(
         pluginTrimCalls,

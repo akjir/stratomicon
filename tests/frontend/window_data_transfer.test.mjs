@@ -29,6 +29,7 @@ import {
 import {
     createSandboxTestHarness,
     settleSandboxMessages,
+    waitForSandboxCondition,
 } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
@@ -600,7 +601,15 @@ test("External-to-External sandboxed iframes exchange files with local coordinat
     })?.windowId;
     const winWs2Target = host.workspaceStore.spawnWindow("ext-files:pane", { workspaceId: 2 })?.windowId;
     assert.ok(winWs1Left && winWs1Right && winWs2Target);
-    await settleSandboxMessages(30);
+    await waitForSandboxCondition(
+        () =>
+            externalWindows.has(winWs1Left) &&
+            externalWindows.has(winWs1Right) &&
+            externalWindows.has(winWs2Target) &&
+            sandboxHarness.frames.some((frame) => frame.initPayload.windowId === winWs1Left) &&
+            sandboxHarness.frames.some((frame) => frame.initPayload.windowId === winWs1Right) &&
+            sandboxHarness.frames.some((frame) => frame.initPayload.windowId === winWs2Target)
+    );
 
     // Assign concrete client rects to mounted iframes and WS 2 Top Bar pill.
     const frameLeft = sandboxHarness.frames.find((frame) => frame.initPayload.windowId === winWs1Left);
@@ -637,7 +646,7 @@ test("External-to-External sandboxed iframes exchange files with local coordinat
 
     // 1. Move across into right iframe (ext-other) at host (700, 200) => left-local (656, 131).
     frameLeft.frameDocument.dispatchEvent(makePointerEvent("pointermove", 656, 131));
-    await settleSandboxMessages(25);
+    await waitForSandboxCondition(() => (receivedOffersByWindow.get(winWs1Right)?.length ?? 0) >= 1);
     const otherOffers = receivedOffersByWindow.get(winWs1Right);
     assert.equal(otherOffers.length >= 1, true, "Expected ext-other to receive hover offer");
     assert.equal("payload" in otherOffers[0], false, "External hover must omit payload");
@@ -651,8 +660,7 @@ test("External-to-External sandboxed iframes exchange files with local coordinat
 
     // 2. Hover WS 2 pill at host (135, 18) => left-local (91, -51) to trigger workspace switch!
     frameLeft.frameDocument.dispatchEvent(makePointerEvent("pointermove", 91, -51));
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    await settleSandboxMessages(20);
+    await waitForSandboxCondition(() => host.workspaceStore.getActiveWorkspaceId() === 2);
     assert.equal(
         host.workspaceStore.getActiveWorkspaceId(),
         2,
@@ -667,7 +675,7 @@ test("External-to-External sandboxed iframes exchange files with local coordinat
 
     // 3. Move over WS 2 ext-files window at host (300, 220) => left-local (256, 151) and drop!
     frameLeft.frameDocument.dispatchEvent(makePointerEvent("pointermove", 256, 151));
-    await settleSandboxMessages(25);
+    await waitForSandboxCondition(() => (receivedOffersByWindow.get(winWs2Target)?.length ?? 0) >= 1);
     const ws2Offers = receivedOffersByWindow.get(winWs2Target);
     assert.equal(ws2Offers.length >= 1, true, "Expected WS 2 ext-files window to receive hover offer");
     assert.deepEqual(ws2Offers[0].samePluginMeta, { sourcePaths: ["/data/projects"] });
@@ -675,7 +683,6 @@ test("External-to-External sandboxed iframes exchange files with local coordinat
     assert.equal(ws2Offers[0].localY, 151);
 
     frameLeft.frameDocument.dispatchEvent(makePointerEvent("pointerup", 256, 151));
-    await settleSandboxMessages(25);
     const transferResult = await dragPromise;
     assert.deepEqual(transferResult, {
         accepted: true,
@@ -773,7 +780,7 @@ test("Core-to-External transfer, hover timeout fail-closed, modal cancel, and un
         documentObject,
         fetchPluginAssetText: sandboxHarness.fetchPluginAssetText,
         globalObject: sandboxHarness.globalObject,
-        hoverProbeTimeoutMs: 35,
+        hoverProbeTimeoutMs: process.env.CI === "true" || process.env.CI === "1" ? 250 : 60,
         importPluginModule: async (url) => {
             const cleanUrl = String(url).split("?")[0];
             for (const [suffix, mod] of coreModules.entries()) {

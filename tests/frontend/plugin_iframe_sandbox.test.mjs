@@ -59,7 +59,11 @@ import {
     flushMicrotasks,
     MockElement,
 } from "./helpers/mock_dom.mjs";
-import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
+import {
+    createSandboxTestHarness,
+    settleSandboxMessages,
+    waitForSandboxCondition,
+} from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("sandbox iframe enforces sandbox=\"allow-scripts\" without allow-same-origin and hash-pinned restrictive CSP", async () => {
@@ -1448,8 +1452,8 @@ test("sandbox bootstrap exposes canonical .skit-* UI kit, light defaults, truste
         // state.markDirty() debounces rapid calls and passes expectedVaultEpoch.
         capturedContext.state.markDirty();
         capturedContext.state.markDirty();
-        await new Promise((resolve) => setTimeout(resolve, 210));
-        await settleSandboxMessages();
+        await waitForSandboxCondition(() => savedStates.length >= 1);
+        await settleSandboxMessages(20);
         assert.equal(savedStates.length, 1, "markDirty must debounce burst into one save");
         assert.equal(savedStates[0].expectedVaultEpoch, 9);
         assert.deepEqual(savedStates[0].data, { cursor: 7 });
@@ -3880,14 +3884,14 @@ test("sandbox iframe updates vaultEpoch on initial vault:opened, routes state th
         sessionStateController.setEnabled(true);
         await settleSandboxMessages();
         await sessionStateController.captureAndFlushAll();
-        await settleSandboxMessages(20);
+        await waitForSandboxCondition(() => savedRecords.length === savesBeforeDisabled + 1);
         assert.equal(
             savedRecords.length,
             savesBeforeDisabled + 1,
             "captureAndFlushAll / session-state:flush must flush external sandbox providers"
         );
         await sessionStateController.resetSavedState();
-        await settleSandboxMessages(20);
+        await waitForSandboxCondition(() => resetCalls === 1);
         assert.equal(resetCalls, 1, "resetSavedState must invoke resetToDefault on external sandbox providers");
 
         // 5. disposeAsync() must await pending handleUnmountStateSave promises (bounded by unmountTimeoutMs) before resolving!
@@ -3897,7 +3901,7 @@ test("sandbox iframe updates vaultEpoch on initial vault:opened, routes state th
         const unmountPromise = unmountWindow().then(() => {
             unmountResolved = true;
         });
-        await settleSandboxMessages(20);
+        await waitForSandboxCondition(() => typeof releaseSlowSave === "function");
         assert.equal(typeof releaseSlowSave, "function", "unmount state.save must be in flight");
         assert.equal(
             unmountResolved,
@@ -7980,7 +7984,7 @@ test("external plugin settings iframe auto-sizes on slot:activate and dynamic co
     // Selecting the settings tab unhides the pane and emits slot:activate.
     currentMeasuredHeight = 460;
     handle.sendEvent("slot:activate", { slotId: "settings" });
-    await settleSandboxMessages(45);
+    await waitForSandboxCondition(() => iframe.style.height === "460px");
     assert.equal(
         iframe.style.height,
         "460px",
@@ -7993,7 +7997,7 @@ test("external plugin settings iframe auto-sizes on slot:activate and dynamic co
     for (const notifyResize of resizeCallbacks) {
         notifyResize();
     }
-    await settleSandboxMessages(45);
+    await waitForSandboxCondition(() => iframe.style.height === "720px");
     assert.equal(
         iframe.style.height,
         "720px",
@@ -8005,14 +8009,14 @@ test("external plugin settings iframe auto-sizes on slot:activate and dynamic co
     for (const notifyResize of resizeCallbacks) {
         notifyResize();
     }
-    await settleSandboxMessages(45);
+    await waitForSandboxCondition(() => iframe.style.height === "2400px");
     assert.equal(iframe.style.height, "2400px", "reported settings height must clamp to 2400px");
 
     currentMeasuredHeight = 40;
     for (const notifyResize of resizeCallbacks) {
         notifyResize();
     }
-    await settleSandboxMessages(45);
+    await waitForSandboxCondition(() => iframe.style.height === "120px");
     assert.equal(iframe.style.height, "120px", "reported settings height must clamp to 120px floor");
 
     await handle.disposeAsync();
