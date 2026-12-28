@@ -19,6 +19,7 @@ import { TransportError } from "../transport/errors.js";
 /** @type {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
 const ACTIVE_THUMBNAIL_BINDINGS = new Set();
 
+const MAX_CACHE_BUST_TOKEN_CHARS = 128;
 const MAX_RPC_ANIMATED_PASSTHROUGH_BYTES = 8 * 1024 * 1024;
 const SAFE_ANIMATED_PASSTHROUGH_MIMES = new Set([
     "image/apng",
@@ -87,6 +88,8 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
     const pluginId = String(plugin?.id ?? "");
     const transportKind = rawTransport?.kind ?? "plugin";
     const globalObject = options.globalObject ?? globalThis;
+    /** @type {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
+    const scopedBindings = new Set();
 
     /**
      * Resolves a single vault or system thumbnail with strict error propagation.
@@ -98,7 +101,7 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
         const size = normalizeBucketSize(requestOptions?.size, transportKind);
         const preserveAnimation = Boolean(requestOptions?.preserveAnimation);
         const signal = requestOptions?.signal ?? null;
-        const cacheBustToken = requestOptions?.cacheBustToken ?? null;
+        const cacheBustToken = normalizeCacheBustToken(requestOptions?.cacheBustToken);
         throwIfAborted(signal, transportKind);
 
         if (target.kind === "system") {
@@ -137,11 +140,26 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
      * @returns {ThumbnailImageBinding}
      */
     const bindImage = (imageElement, bindOptions) =>
-        createThumbnailImageBinding(imageElement, bindOptions, request, globalObject);
+        createThumbnailImageBinding(imageElement, bindOptions, request, globalObject, scopedBindings);
+
+    /**
+     * Trims all active managed thumbnail `<img>` bindings created through this plugin context
+     * and revokes their owned Blob URLs without affecting sibling plugin contexts.
+     */
+    const trimMemory = () => {
+        for (const entry of [...scopedBindings]) {
+            try {
+                entry.trimMemory();
+            } catch {
+                // Isolate individual image binding cleanup errors.
+            }
+        }
+    };
 
     return Object.freeze({
         bindImage,
         request,
+        trimMemory,
     });
 }
 
@@ -161,6 +179,9 @@ export function createSandboxThumbnailRpcHandler(rawTransport, plugin) {
         const target = normalizeTarget(params?.target, transportKind);
         const size = normalizeBucketSize(params?.size, transportKind);
         const preserveAnimation = Boolean(params?.preserveAnimation);
+        // Enforce strict type bounds on optional cacheBustToken at the untrusted RPC boundary;
+        // backend IPC/POST RPCs bypass HTTP caching and key disk entries on `(size_bytes, mtime_ns)`.
+        validateRpcCacheBustToken(params?.cacheBustToken, transportKind);
 
         if (target.kind === "system") {
             requireSystemFsReadPermission(plugin, transportKind);
@@ -271,9 +292,16 @@ function createImageUrlFromBase64(bytesBase64, contentType, globalObject) {
  * @param {ThumbnailBindImageOptions} initialOptions Initial binding options.
  * @param {(options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>} requestThumbnail Request executor.
  * @param {StratomiconGlobalObject} globalObject Runtime globals.
+ * @param {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} scopedBindings Per-context active binding set.
  * @returns {ThumbnailImageBinding}
  */
-function createThumbnailImageBinding(imageElement, initialOptions, requestThumbnail, globalObject) {
+function createThumbnailImageBinding(
+    imageElement,
+    initialOptions,
+    requestThumbnail,
+    globalObject,
+    scopedBindings
+) {
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
     let currentOptions = initialOptions;
     let disposed = false;
@@ -469,6 +497,7 @@ function createThumbnailImageBinding(imageElement, initialOptions, requestThumbn
             abortInFlight();
             clearImage();
             ACTIVE_THUMBNAIL_BINDINGS.delete(registryEntry);
+            scopedBindings.delete(registryEntry);
             releaseVisibilityListener(ownerDocument);
         },
         reload(nextOptions) {
@@ -490,6 +519,7 @@ function createThumbnailImageBinding(imageElement, initialOptions, requestThumbn
     };
 
     ACTIVE_THUMBNAIL_BINDINGS.add(registryEntry);
+    scopedBindings.add(registryEntry);
     acquireVisibilityListener(ownerDocument);
     scheduleLoad();
     return binding;
@@ -625,6 +655,27 @@ function normalizeBucketSize(rawSize, transportKind) {
         );
     }
     return /** @type {ThumbnailSizeBucket} */ (rawSize);
+}
+
+/**
+ * Validates and clamps an optional cache-bust token (`string | number | null`).
+ * @param {unknown} rawToken Candidate revision token.
+ * @returns {string | number | null}
+ */
+function normalizeCacheBustToken(rawToken) {
+    if (typeof rawToken === "number") {
+        return Number.isFinite(rawToken) ? rawToken : null;
+    }
+    if (typeof rawToken === "string") {
+        const trimmed = rawToken.trim();
+        if (trimmed.length === 0) {
+            return null;
+        }
+        return trimmed.length > MAX_CACHE_BUST_TOKEN_CHARS
+            ? trimmed.slice(0, MAX_CACHE_BUST_TOKEN_CHARS)
+            : trimmed;
+    }
+    return null;
 }
 
 /**
@@ -1078,6 +1129,42 @@ function throwIfAborted(signal, transportKind) {
     if (signal?.aborted) {
         throw new TransportError("aborted", "Thumbnail request was aborted.", transportKind);
     }
+}
+
+/**
+ * Enforces strict primitive typing for optional `cacheBustToken` values on untrusted RPC inputs.
+ * @param {unknown} rawToken Candidate revision token from `plugin-bridge/1` RPC params.
+ * @param {string} transportKind Transport identifier.
+ * @returns {string | number | null}
+ */
+function validateRpcCacheBustToken(rawToken, transportKind) {
+    if (rawToken === undefined || rawToken === null || rawToken === "") {
+        return null;
+    }
+    if (typeof rawToken === "number") {
+        if (!Number.isFinite(rawToken)) {
+            throw new TransportError(
+                "invalid_params",
+                "Thumbnail cacheBustToken number must be finite.",
+                transportKind
+            );
+        }
+        return rawToken;
+    }
+    if (typeof rawToken === "string") {
+        const trimmed = rawToken.trim();
+        if (trimmed.length === 0) {
+            return null;
+        }
+        return trimmed.length > MAX_CACHE_BUST_TOKEN_CHARS
+            ? trimmed.slice(0, MAX_CACHE_BUST_TOKEN_CHARS)
+            : trimmed;
+    }
+    throw new TransportError(
+        "invalid_params",
+        "Thumbnail cacheBustToken must be a string, finite number, or null.",
+        transportKind
+    );
 }
 
 /**

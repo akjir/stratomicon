@@ -207,28 +207,11 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
         }
 
         let normalized_mime = request.mime_type.trim().to_ascii_lowercase();
-        let Some(candidates) = catalog.by_mime.get(&normalized_mime) else {
-            return Ok(OsThumbnailOutcome::Unsupported);
-        };
-
         let path_env = env::var_os("PATH");
-        let Some(selected) = candidates.iter().find(|entry| {
-            let program = match entry.try_exec.as_deref() {
-                Some(try_program) if !try_program.is_empty() => Some(try_program.to_owned()),
-                _ => tokenize_thumbnailer_exec(&entry.exec_template)
-                    .into_iter()
-                    .next(),
-            };
-            program
-                .as_deref()
-                .is_some_and(|name| executable_exists(name, path_env.as_deref()))
-        }) else {
-            return Err(CoreError::ThumbnailOsBackendUnavailable {
-                detail: sanitize_single_line_label(
-                    &format!("configured thumbnailer executable for {normalized_mime} is missing"),
-                    MAX_SUBPROCESS_ERROR_BYTES,
-                ),
-            });
+        let Some(selected) =
+            select_thumbnailer_entry(&catalog.by_mime, &normalized_mime, path_env.as_deref())?
+        else {
+            return Ok(OsThumbnailOutcome::Unsupported);
         };
 
         let (program, arguments) = expand_thumbnailer_command(
@@ -540,6 +523,25 @@ fn executable_exists(program: &str, path_env: Option<&OsStr>) -> bool {
     env::split_paths(paths).any(|directory| directory.join(program).is_file())
 }
 
+/// Returns freedesktop `.thumbnailer` fallback MIME aliases for canonical primary MIME types.
+const fn mime_type_freedesktop_aliases(normalized_mime: &str) -> &'static [&'static str] {
+    match normalized_mime.as_bytes() {
+        b"application/postscript" => &["image/x-eps"],
+        b"audio/opus" => &["audio/x-opus+ogg"],
+        b"audio/wav" => &["audio/x-wav", "audio/vnd.wave"],
+        b"image/heic" => &["image/heif"],
+        b"image/heif" => &["image/heic"],
+        b"image/x-eps" => &["application/postscript"],
+        b"image/x-icon" => &["image/vnd.microsoft.icon"],
+        b"video/matroska" => &["video/x-matroska"],
+        b"video/vnd.avi" => &["video/x-msvideo"],
+        b"video/x-m4v" => &["video/mp4"],
+        b"video/x-matroska" => &["video/matroska"],
+        b"video/x-msvideo" => &["video/vnd.avi"],
+        _ => &[],
+    }
+}
+
 /// Spawns `program` with `arguments` directly (zero shell), enforcing `timeout` with kill + reap.
 fn run_thumbnailer_command(
     program: &str,
@@ -660,6 +662,48 @@ fn scan_thumbnailer_directories(directories: &[PathBuf]) -> CachedThumbnailerCat
         entry_count,
         loaded_at: Instant::now(),
     }
+}
+
+/// Selects the highest-precedence installed `.thumbnailer` matching `normalized_mime`, preferring
+/// exact primary MIME matches before checking freedesktop alias fallbacks.
+fn select_thumbnailer_entry<'a>(
+    by_mime: &'a BTreeMap<String, Vec<LinuxThumbnailerEntry>>,
+    normalized_mime: &str,
+    path_env: Option<&OsStr>,
+) -> Result<Option<&'a LinuxThumbnailerEntry>, CoreError> {
+    let mut matched_any = false;
+    let alias_mimes = mime_type_freedesktop_aliases(normalized_mime);
+
+    for candidate_mime in std::iter::once(normalized_mime).chain(alias_mimes.iter().copied()) {
+        let Some(entries) = by_mime.get(candidate_mime) else {
+            continue;
+        };
+        if entries.is_empty() {
+            continue;
+        }
+        matched_any = true;
+        if let Some(selected) = entries.iter().find(|entry| {
+            if let Some(try_program) = entry.try_exec.as_deref().filter(|value| !value.is_empty()) {
+                return executable_exists(try_program, path_env);
+            }
+            tokenize_thumbnailer_exec(&entry.exec_template)
+                .first()
+                .is_some_and(|name| executable_exists(name, path_env))
+        }) {
+            return Ok(Some(selected));
+        }
+    }
+
+    if !matched_any {
+        return Ok(None);
+    }
+
+    Err(CoreError::ThumbnailOsBackendUnavailable {
+        detail: sanitize_single_line_label(
+            &format!("configured thumbnailer executable for {normalized_mime} is missing"),
+            MAX_SUBPROCESS_ERROR_BYTES,
+        ),
+    })
 }
 
 /// Advances [`ExecTokenizerState`] by one character from a freedesktop `Exec=` line.
@@ -840,6 +884,109 @@ MimeType=image/png;image/jpeg;image/webp;
             .generate_thumbnail(&request)
             .expect_err("slow thumbnailer must time out");
         assert_eq!(timeout_error.code(), "thumbnail_timeout");
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_freedesktop_mime_aliases_while_preferring_exact_primary_match() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let workspace = std::env::temp_dir().join(format!(
+            "stratomicon-linux-alias-{}-{nanos}",
+            std::process::id()
+        ));
+        let descriptor_dir = workspace.join("thumbnailers");
+        fs::create_dir_all(&descriptor_dir).expect("create descriptor dir");
+
+        let input_path = workspace.join("sample.heic");
+        let output_path = workspace.join("out.png");
+        let png = stratomicon_plugin::encode_rgba_to_png(2, 2, &[128_u8; 16]).expect("encode png");
+        fs::write(&input_path, &png).expect("write input");
+
+        // Descriptor advertises only freedesktop alias MIMEs (`image/heif`, `video/vnd.avi`,
+        // `video/mp4`, `image/vnd.microsoft.icon`, `audio/x-opus+ogg`, `application/postscript`).
+        fs::write(
+            descriptor_dir.join("alias-copy.thumbnailer"),
+            concat!(
+                "[Thumbnailer Entry]\n",
+                "TryExec=/bin/cp\n",
+                "Exec=/bin/cp -- %i %o\n",
+                "MimeType=image/heif;video/vnd.avi;video/mp4;image/vnd.microsoft.icon;audio/x-opus+ogg;application/postscript;\n",
+            ),
+        )
+        .expect("write alias descriptor");
+
+        let backend = LinuxOsThumbnailBackend::with_directories_for_test(
+            vec![descriptor_dir.clone()],
+            None,
+            Duration::from_secs(3),
+        );
+
+        for (file_name, primary_mime) in [
+            ("sample.heic", "image/heic"),
+            ("clip.avi", "video/x-msvideo"),
+            ("apple.m4v", "video/x-m4v"),
+            ("favicon.ico", "image/x-icon"),
+            ("voice.opus", "audio/opus"),
+            ("vector.eps", "image/x-eps"),
+        ] {
+            let _ = fs::remove_file(&output_path);
+            let request = OsThumbnailRequest {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: input_path.clone(),
+                file_name: file_name.to_owned(),
+                mime_type: primary_mime.to_owned(),
+                mtime_secs: 1,
+                output_path: output_path.clone(),
+                size_bytes: png.len() as u64,
+            };
+            let outcome = backend
+                .generate_thumbnail(&request)
+                .expect("alias-matched thumbnailer must succeed");
+            assert!(
+                matches!(
+                    outcome,
+                    OsThumbnailOutcome::Generated { ref provider_id, .. }
+                        if provider_id == "os:linux:alias-copy"
+                ),
+                "expected alias-copy match for {primary_mime}"
+            );
+        }
+
+        // Adding an exact primary descriptor for `image/heic` must take precedence over `image/heif`.
+        fs::write(
+            descriptor_dir.join("exact-heic.thumbnailer"),
+            "[Thumbnailer Entry]\nTryExec=/bin/cp\nExec=/bin/cp -- %i %o\nMimeType=image/heic;\n",
+        )
+        .expect("write exact heic descriptor");
+        let fresh_backend = LinuxOsThumbnailBackend::with_directories_for_test(
+            vec![descriptor_dir],
+            None,
+            Duration::from_secs(3),
+        );
+        let _ = fs::remove_file(&output_path);
+        let exact_outcome = fresh_backend
+            .generate_thumbnail(&OsThumbnailRequest {
+                bucket: ThumbnailBucket::Sm,
+                canonical_path: input_path,
+                file_name: "sample.heic".to_owned(),
+                mime_type: "image/heic".to_owned(),
+                mtime_secs: 1,
+                output_path,
+                size_bytes: png.len() as u64,
+            })
+            .expect("exact heic descriptor must succeed");
+        assert!(
+            matches!(
+                exact_outcome,
+                OsThumbnailOutcome::Generated { ref provider_id, .. }
+                    if provider_id == "os:linux:exact-heic"
+            ),
+            "exact primary MIME descriptor must take precedence over alias fallback"
+        );
 
         let _ = fs::remove_dir_all(workspace);
     }

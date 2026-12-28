@@ -296,9 +296,9 @@ Stratomicon provides one central, security-hardened visual thumbnail and structu
 
 | Member | Signature | Behavior and Invariants |
 | :--- | :--- | :--- |
-| `request` | `(options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>` | Resolves a single visual thumbnail for `options.target` (`{ kind: "vault", relativePath }` or desktop `{ kind: "system", path }`) at discrete bucket `options.size` (`"sm" = 128px`, `"md" = 256px` default, `"lg" = 512px`, `"xl" = 1024px`). Accepts optional `preserveAnimation?: boolean` (default `false`), `signal?: AbortSignal`, and `cacheBustToken?: string \| number \| null`. Returns frozen `{ status: "ready", url, width, height, sourceWidth, sourceHeight, contentType, animated, cacheHit, etag, providerId, release() }` or `{ status: "unsupported", animated, mimeType }`. Callers MUST call `result.release()` when done (revokes owned `blob:` URLs in sandboxed iframes or base64 fallback). |
-| `bindImage` | `(imageElement: HTMLImageElement, options: ThumbnailBindOptions) => ThumbnailImageBinding` | Managed leak-safe `<img>` controller: observes viewport visibility via `IntersectionObserver` (`rootMargin: "200px"`, disable with `lazy: false`), sets `data-thumbnail-state` (`"loading" \| "ready" \| "unsupported" \| "error"`), `data-thumbnail-animated` (`"true" \| "false"`), `data-thumbnail-provider`, and `data-thumbnail-error-code`, invokes optional `onLoaded`, `onUnsupported`, and `onError`, cancels stale loads monotonically, and integrates with `trimPluginMemory()` and `document.visibilitychange` automatic restore. Returns `{ dispose(), reload(nextOptions?), trimMemory(), restore() }`. |
-| `trimMemory` | `() => void` | Immediately detaches active managed thumbnail `<img>` sources and revokes owned `blob:` URLs for this plugin, preserving targets for automatic restore when visible again. |
+| `request` | `(options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>` | Resolves a single visual thumbnail for `options.target` (`{ kind: "vault", relativePath }` or desktop `{ kind: "system", path }`) at discrete bucket `options.size` (`"sm" = 64px`, `"md" = 256px` default, `"lg" = 512px`, `"xl" = 1024px`). Accepts optional `preserveAnimation?: boolean` (default `false`), `signal?: AbortSignal`, and `cacheBustToken?: string \| number \| null` (forwarded across both direct and sandboxed `"thumbnails.request"` RPCs). Returns `{ status: "ready", url, width, height, sourceWidth, sourceHeight, contentType, animated, cacheHit, etag, providerId, release() }` or `{ status: "unsupported", animated, mimeType }`. Callers MUST call `result.release()` when done (revokes owned `blob:` URLs in sandboxed iframes or base64 fallback). |
+| `bindImage` | `(imageElement: HTMLImageElement, options: ThumbnailBindImageOptions) => ThumbnailImageBinding` | Managed leak-safe `<img>` controller: observes viewport visibility via `IntersectionObserver` (`rootMargin: "200px"`, disable with `lazy: false`), sets `data-thumbnail-state` (`"loading" \| "ready" \| "unsupported" \| "error"`), `data-thumbnail-animated` (`"true" \| "false"`), `data-thumbnail-provider`, and `data-thumbnail-error-code`, invokes optional `onLoaded`, `onUnsupported`, and `onError`, cancels stale loads monotonically, and integrates with `context.thumbnails.trimMemory()`, host `trimAllThumbnailBindings()`, and `document.visibilitychange` automatic restore. Returns `{ dispose(), reload(nextOptions?), restoreIfTrimmed(), trimMemory() }`. |
+| `trimMemory` | `() => void` | Immediately detaches active managed thumbnail `<img>` sources and revokes owned `blob:` URLs bound through this plugin context (without affecting sibling plugins), preserving targets for automatic restore when visible again. |
 
 **Permission Gates and Transport Delivery:**
 - **Vault target (`{ kind: "vault", relativePath }`):** Requires manifest `file:read`; enforces `core.excluded_paths` fail-closed (`path_excluded`) and `vault_epoch`. Core plugins load direct cached URLs (`stratomicon-plugin://localhost/thumb/vault/<bucket>/<path>` on Tauri or `/api/thumbnails/vault/<bucket>/<path>` on HTTP, with `HEAD` metadata/error probing); External iframes (`connect-src 'none'`) receive bounded base64 payloads over `plugin-bridge/1` `"thumbnails.request"` and materialize local `blob:` URLs revoked automatically on teardown.
@@ -313,7 +313,7 @@ Stratomicon provides one central, security-hardened visual thumbnail and structu
 | `thumbnail_os_backend_failed` | `502` | OS thumbnailer exited non-zero or returned an error. Surface diagnostic error state (never fall back to raw file bytes). |
 | `thumbnail_provider_failed` | `502` | Matched plugin WASM `thumbnail_provider` trapped or failed. Surface diagnostic error state. |
 | `thumbnail_timeout` | `504` | Thumbnail rendering exceeded wall-clock timeout. Surface timeout state with manual retry action. |
-| `thumbnail_invalid_output` | `502` | Backend or provider produced corrupt, oversized (`> 2 MiB`), or non-PNG bytes. Surface error state. |
+| `thumbnail_invalid_output` | `502` | Backend or provider produced corrupt, oversized (`> 2 MiB` for `sm`/`md`/`lg`, `> 4 MiB` for `xl`), or non-PNG bytes. Surface error state. |
 | `thumbnail_too_large` | `413` | Source file exceeds `thumbnails.max_source_file_mb` (default `50 MB`). Display file-size badge / static icon. |
 | `invalid_thumbnail_bucket` | `400` | Caller passed a size outside `"sm" \| "md" \| "lg" \| "xl"`. Programming error. |
 | `path_excluded` | `403` | Vault path matches `core.excluded_paths` (zero existence oracle). |
@@ -324,13 +324,13 @@ Stratomicon provides one central, security-hardened visual thumbnail and structu
 `await context.previews.inspect({ target })` returns a pure-data, bounded `FilePreview` DTO (`Promise<FilePreview>`) without invoking external OS thumbnailers or WASM:
 
 - **Vault targets** require `file:read` (enforcing `core.excluded_paths`); **desktop `system` targets** require declared + approved `system_fs:read` (Tauri desktop only).
-- **Returned `FilePreview` fields:**
-  - `kind: "nom_entity" | "text" | "image" | "pdf" | "audio" | "video" | "archive" | "folder" | "binary"`
-  - `mimeType: string`, `sizeBytes: number`, `modifiedAtMs: number | null`, `thumbnailSupported: boolean`, `animated: boolean`
-  - Optional dimensions: `width: number | null`, `height: number | null` (parsed directly from bounded image headers)
-  - Optional text fields (`kind === "text"`): `encoding: string | null`, `lineCount: number | null`, `textExcerpt: string | null` (bounded UTF-8 slice), `truncated: boolean`
-  - Optional `.nom` summary (`kind === "nom_entity"`): `nomSummary: { blockCount, directive, entityId, excerpt, tags, title } | null`
-  - Optional folder summary (`kind === "folder"`): `folderSummary: { childDirectoryCount, childFileCount, sampleNames, truncated } | null`
+- **Returned `FilePreview` fields (`types/frontend/files_system_fs.d.ts`):**
+  - `kind: "archive" | "audio" | "binary" | "document" | "folder" | "image" | "pdf" | "text" | "video"`
+  - `title: string`, `fileName: string`, `mimeType: string`, `sizeBytes: number` (`0` for folders), `thumbnailSupported: boolean`, `animated: boolean`
+  - Optional raster header dimensions: `width: number | null`, `height: number | null` (parsed directly from bounded leading bytes)
+  - Optional vault cover image: `coverRelativePath: string | null` (discovered entity-blindly on `.nom` `document` previews)
+  - `excerptLines: string[]` (up to `16` sanitized single-line document/text lines, or up to `20` sorted sample child/archive entry names for `folder` and `.zip` `archive` previews)
+  - `metadata: PreviewMetadataItem[]` (up to `12` ordered `{ key, label, value }` chips such as `extension`, `size`, `dimensions`, `format`, `animated`, `encoding`, `entries`, `uncompressed`, `directive`, `blocks`, `links`, `backlinks`, `items`, `folders`, `files`)
 
 #### 6.7.3 Authoring a Custom WASM `thumbnail_provider` Plugin
 
@@ -354,7 +354,7 @@ Any plugin can extend Stratomicon's thumbnail pipeline for custom or domain-spec
     }
 ```
 
-Inside `render_thumbnail`, the WASM guest reads the single file via ABI v2 `stratomicon_host::{file_size, read_file_slice}` (bounded to `48 MiB` RAM and `120M` fuel) and returns either `{ "status": "unsupported" }`, `{ "status": "ready", "format": "png", "bytesBase64": "...", "width": w, "height": h }`, or `{ "status": "ready", "format": "rgba8", "rgbaBase64": "...", "width": w, "height": h }` (automatically PNG-encoded and verified by the host).
+Inside `render_thumbnail`, the WASM guest receives `{ "format": "png", "maxEdgePx": number, "mimeType": string }`, reads the single file via ABI v2 `stratomicon_host::{file_size, read_file_slice}` (bounded by `WasmSandboxLimits::for_thumbnail()`: `32 MiB` RAM, `25M` fuel, `32 MiB` file read, `64 KiB` input, `6 MiB` output), and returns either `{ "status": "unsupported" }`, `{ "status": "ok", "format": "png", "bytesBase64": "...", "sourceWidth"?: u32, "sourceHeight"?: u32 }`, or `{ "status": "ok", "format": "rgba", "bytesBase64": "...", "width": u32, "height": u32, "sourceWidth"?: u32, "sourceHeight"?: u32 }` (automatically PNG-encoded and verified by the host).
 
 #### 6.7.4 Implementing a Desktop `Files` Plugin with Thumbnails and Previews
 
@@ -400,7 +400,7 @@ function mountFileTileThumbnail(context, cardImageElement, entry, densityBucket)
 ```
 
 4. **Drive the Right Inspector / Quick-Preview drawer with `context.previews.inspect`:**
-   - On selection change, abort any previous `AbortController`, call `const preview = await context.previews.inspect({ target })`, check `if (signal.aborted) return;`, and render the structured pane by `preview.kind` (`.nom` title/tags/excerpt, syntax-safe monospace `preview.textExcerpt`, folder child counts + sample names, or media dimensions + high-res `"lg"` / `"xl"` `bindImage` preview when `preview.thumbnailSupported` is `true`).
+   - On selection change, abort any previous `AbortController`, call `const preview = await context.previews.inspect({ target })`, check `if (signal.aborted) return;`, and render the structured pane by `preview.kind` (`document` title/metadata chips/`excerptLines`/optional `coverRelativePath`, `text` monospace `excerptLines`, `folder` or `archive` `metadata` counts + `excerptLines` sample names, or media `width`/`height`/`metadata` + high-res `"lg"` / `"xl"` `bindImage` preview when `preview.thumbnailSupported` is `true`).
 5. **Open files through authoritative Shell routing:**
    - Vault files: `await context.shell.openVaultFile(entry.relativePath, { siblings })`.
    - Desktop files: `const handled = await context.shell.openSystemFile(entry.path, { mimeType: entry.mimeType });`; if `handled` is `false` (`"none"` or unsupported viewer), offer or invoke `await context.systemFs.openWithApp(entry.path)` (requires `os:launch` + user gesture).

@@ -956,6 +956,44 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     /** @type {Set<string>} */
     const activeSandboxBlobUrls = new Set();
+    /** @type {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
+    const activeSandboxThumbnailBindings = new Set();
+    /** @type {(() => void) | null} */
+    let sandboxVisibilityCleanup = null;
+
+    const ensureSandboxVisibilityListener = () => {
+        if (
+            sandboxVisibilityCleanup !== null ||
+            typeof documentObject?.addEventListener !== "function"
+        ) {
+            return;
+        }
+        const onVisibilityChange = () => {
+            if (documentObject.visibilityState !== "visible") {
+                return;
+            }
+            for (const entry of [...activeSandboxThumbnailBindings]) {
+                try {
+                    entry.restoreIfTrimmed();
+                } catch {
+                    // Isolate individual sandbox thumbnail restore errors.
+                }
+            }
+        };
+        documentObject.addEventListener("visibilitychange", onVisibilityChange);
+        sandboxVisibilityCleanup = () => {
+            documentObject.removeEventListener?.("visibilitychange", onVisibilityChange);
+        };
+    };
+
+    const releaseSandboxVisibilityListenerIfUnused = () => {
+        if (activeSandboxThumbnailBindings.size === 0 && sandboxVisibilityCleanup !== null) {
+            const cleanup = sandboxVisibilityCleanup;
+            sandboxVisibilityCleanup = null;
+            cleanup();
+        }
+    };
+
     const revokeSandboxBlobUrl = (blobUrl) => {
         if (!activeSandboxBlobUrls.has(blobUrl)) {
             return;
@@ -968,10 +1006,33 @@ export function createSandboxPluginContext(runtimeDeps) {
         }
     };
     mountedCleanups.push(() => {
+        for (const entry of [...activeSandboxThumbnailBindings]) {
+            try {
+                entry.dispose();
+            } catch {
+                // Isolate individual sandbox binding cleanup errors.
+            }
+        }
+        activeSandboxThumbnailBindings.clear();
+        releaseSandboxVisibilityListenerIfUnused();
         for (const blobUrl of [...activeSandboxBlobUrls]) {
             revokeSandboxBlobUrl(blobUrl);
         }
     });
+
+    const normalizeSandboxCacheBustToken = (rawToken) => {
+        if (typeof rawToken === "number") {
+            return Number.isFinite(rawToken) ? rawToken : null;
+        }
+        if (typeof rawToken === "string") {
+            const trimmed = rawToken.trim();
+            if (trimmed.length === 0) {
+                return null;
+            }
+            return trimmed.length > 128 ? trimmed.slice(0, 128) : trimmed;
+        }
+        return null;
+    };
 
     const decodeSandboxBase64 = (rawBase64) => {
         const atobFunction = windowObject?.atob ?? globalThis.atob;
@@ -993,11 +1054,22 @@ export function createSandboxPluginContext(runtimeDeps) {
             /** @type {any} */ (abortError).code = "aborted";
             throw abortError;
         }
-        const response = await sendRpcRequest("thumbnails.request", {
+        const cacheBustToken = normalizeSandboxCacheBustToken(requestOptions?.cacheBustToken);
+        /** @type {Record<string, unknown>} */
+        const rpcParams = {
             preserveAnimation: Boolean(requestOptions?.preserveAnimation),
             size: requestOptions?.size ?? "md",
             target: requestOptions?.target ?? null,
-        });
+        };
+        if (cacheBustToken !== null) {
+            rpcParams.cacheBustToken = cacheBustToken;
+        }
+        const response = await sendRpcRequest("thumbnails.request", rpcParams);
+        if (runtime.disposed) {
+            const unloadedError = new Error("Plugin sandbox is disposed.");
+            /** @type {any} */ (unloadedError).code = "plugin_unloaded";
+            throw unloadedError;
+        }
         if (signal?.aborted) {
             const abortError = new Error("Thumbnail request was aborted.");
             /** @type {any} */ (abortError).code = "aborted";
@@ -1041,6 +1113,14 @@ export function createSandboxPluginContext(runtimeDeps) {
     };
 
     const bindSandboxThumbnailImage = (imageElement, initialOptions) => {
+        if (runtime.disposed) {
+            return {
+                dispose() {},
+                reload() {},
+                restoreIfTrimmed() {},
+                trimMemory() {},
+            };
+        }
         let currentOptions = initialOptions;
         let disposed = false;
         let generation = 0;
@@ -1048,6 +1128,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         let activeRelease = null;
         /** @type {IntersectionObserver | null} */
         let observer = null;
+        let loadScheduled = false;
         let trimmed = false;
 
         const clearRelease = () => {
@@ -1077,6 +1158,7 @@ export function createSandboxPluginContext(runtimeDeps) {
             imageElement.removeAttribute("data-thumbnail-error-code");
             try {
                 const result = await requestSandboxThumbnail({
+                    cacheBustToken: currentOptions?.cacheBustToken ?? null,
                     preserveAnimation: Boolean(currentOptions?.preserveAnimation),
                     signal: currentOptions?.signal ?? null,
                     size: currentOptions?.size ?? "md",
@@ -1128,6 +1210,7 @@ export function createSandboxPluginContext(runtimeDeps) {
             }
             const loadGeneration = ++generation;
             disconnectObserver();
+            loadScheduled = true;
             const ObserverCtor = windowObject?.IntersectionObserver;
             if (
                 currentOptions?.lazy !== false &&
@@ -1153,6 +1236,35 @@ export function createSandboxPluginContext(runtimeDeps) {
             void runLoad(loadGeneration);
         };
 
+        const restoreIfTrimmed = () => {
+            if (!disposed && trimmed) {
+                trimmed = false;
+                if (loadScheduled) {
+                    schedule();
+                }
+            }
+        };
+
+        const trimMemory = () => {
+            if (disposed || trimmed) {
+                return;
+            }
+            trimmed = true;
+            generation += 1;
+            disconnectObserver();
+            clearRelease();
+            imageElement.removeAttribute("src");
+        };
+
+        /** @type {{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }} */
+        const registryEntry = {
+            dispose() {
+                disposeBinding();
+            },
+            restoreIfTrimmed,
+            trimMemory,
+        };
+
         const disposeBinding = () => {
             if (disposed) {
                 return;
@@ -1162,8 +1274,11 @@ export function createSandboxPluginContext(runtimeDeps) {
             disconnectObserver();
             clearRelease();
             imageElement.removeAttribute("src");
+            activeSandboxThumbnailBindings.delete(registryEntry);
+            releaseSandboxVisibilityListenerIfUnused();
         };
-        mountedCleanups.push(disposeBinding);
+        activeSandboxThumbnailBindings.add(registryEntry);
+        ensureSandboxVisibilityListener();
         schedule();
 
         return {
@@ -1178,23 +1293,19 @@ export function createSandboxPluginContext(runtimeDeps) {
                 trimmed = false;
                 schedule();
             },
-            restoreIfTrimmed() {
-                if (!disposed && trimmed) {
-                    trimmed = false;
-                    schedule();
-                }
-            },
-            trimMemory() {
-                if (disposed || trimmed) {
-                    return;
-                }
-                trimmed = true;
-                generation += 1;
-                disconnectObserver();
-                clearRelease();
-                imageElement.removeAttribute("src");
-            },
+            restoreIfTrimmed,
+            trimMemory,
         };
+    };
+
+    const trimSandboxThumbnailsMemory = () => {
+        for (const entry of [...activeSandboxThumbnailBindings]) {
+            try {
+                entry.trimMemory();
+            } catch {
+                // Isolate individual sandbox binding trim errors.
+            }
+        }
     };
 
     const previews = Object.freeze({
@@ -1205,6 +1316,7 @@ export function createSandboxPluginContext(runtimeDeps) {
     const thumbnails = Object.freeze({
         bindImage: bindSandboxThumbnailImage,
         request: requestSandboxThumbnail,
+        trimMemory: trimSandboxThumbnailsMemory,
     });
 
     const sandboxContext = Object.freeze({

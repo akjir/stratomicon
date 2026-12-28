@@ -501,3 +501,74 @@ document 1dEsIgN123 2026-12-28T00:00:00Z {
     assert_eq!(folder_preview.excerpt_lines.len(), 3);
     Ok(())
 }
+
+#[test]
+fn tier_b_file_previews_classify_expanded_media_document_model_and_font_mimes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_guard = TempDirGuard::create("thumb-preview-mimes")?;
+    let vault_dir = vault_guard.path();
+    let media_dir = vault_dir.join("media");
+    fs::create_dir_all(&media_dir)?;
+
+    let binary_stub = [0x00_u8, 0x01, 0x02, 0xFF, 0xFE, 0x00, 0x10, 0x20];
+    let cases = [
+        ("clip.mp4", PreviewKind::Video, "video/mp4", true),
+        ("movie.mkv", PreviewKind::Video, "video/x-matroska", true),
+        ("stream.webm", PreviewKind::Video, "video/webm", true),
+        ("song.mp3", PreviewKind::Audio, "audio/mpeg", true),
+        ("lossless.flac", PreviewKind::Audio, "audio/flac", true),
+        ("voice.opus", PreviewKind::Audio, "audio/opus", true),
+        ("iphone.heic", PreviewKind::Image, "image/heic", true),
+        ("nextgen.jxl", PreviewKind::Image, "image/jxl", true),
+        ("scan.tiff", PreviewKind::Image, "image/tiff", true),
+        (
+            "mockup.psd",
+            PreviewKind::Image,
+            "image/vnd.adobe.photoshop",
+            true,
+        ),
+        ("fast.qoi", PreviewKind::Image, "image/qoi", true),
+        ("book.djvu", PreviewKind::Image, "image/vnd.djvu", true),
+        ("vector.eps", PreviewKind::Image, "image/x-eps", true),
+        (
+            "novel.epub",
+            PreviewKind::Binary,
+            "application/epub+zip",
+            false,
+        ),
+        (
+            "report.docx",
+            PreviewKind::Binary,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            false,
+        ),
+        ("scene.glb", PreviewKind::Binary, "model/gltf-binary", false),
+        ("part.stl", PreviewKind::Binary, "model/stl", false),
+        ("web.woff2", PreviewKind::Binary, "font/woff2", false),
+    ];
+
+    for (file_name, _, _, _) in cases {
+        fs::write(media_dir.join(file_name), binary_stub)?;
+    }
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.open_vault(&vault_dir.to_string_lossy(), false)?;
+
+    for (file_name, expected_kind, expected_mime, expected_thumb_supported) in cases {
+        let relative = format!("media/{file_name}");
+        let preview = core.inspect_vault_file_preview(&relative, None)?;
+        assert_eq!(
+            preview.kind, expected_kind,
+            "unexpected PreviewKind for `{relative}`"
+        );
+        assert_eq!(
+            preview.mime_type, expected_mime,
+            "unexpected mime_type for `{relative}`"
+        );
+        assert_eq!(
+            preview.thumbnail_supported, expected_thumb_supported,
+            "unexpected thumbnail_supported for `{relative}`"
+        );
+    }
+    Ok(())
+}

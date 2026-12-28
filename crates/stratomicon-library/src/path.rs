@@ -6,6 +6,9 @@
 /// Maximum permitted UTF-8 byte length for a single vault folder name segment.
 pub const MAX_FOLDER_NAME_BYTES: usize = 200;
 
+/// Maximum ASCII byte length (including leading `.`) of any known extension in [`mime_type_for_path`].
+const MAX_KNOWN_MIME_EXTENSION_BYTES: usize = 8;
+
 /// Composes the destination relative path when moving `source_relative_path` into `destination_folder`.
 ///
 /// Pass an empty `destination_folder` to target the root directory.
@@ -166,39 +169,86 @@ pub fn join_relative_path(folder_path: &str, file_name: &str) -> String {
 pub fn mime_type_for_path(relative_path: &str) -> &'static str {
     let file_name = extract_relative_file_name(relative_path);
     let (_, extension) = split_file_name_stem_extension(file_name);
-    if extension.eq_ignore_ascii_case(".html") {
-        "text/html; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case(".js") || extension.eq_ignore_ascii_case(".mjs") {
-        "text/javascript; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case(".css") {
-        "text/css; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case(".json") {
-        "application/json; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case(".pdf") {
-        "application/pdf"
-    } else if extension.eq_ignore_ascii_case(".svg") {
-        "image/svg+xml"
-    } else if extension.eq_ignore_ascii_case(".png") {
-        "image/png"
-    } else if extension.eq_ignore_ascii_case(".jpg") || extension.eq_ignore_ascii_case(".jpeg") {
-        "image/jpeg"
-    } else if extension.eq_ignore_ascii_case(".webp") {
-        "image/webp"
-    } else if extension.eq_ignore_ascii_case(".gif") {
-        "image/gif"
-    } else if extension.eq_ignore_ascii_case(".bmp") {
-        "image/bmp"
-    } else if extension.eq_ignore_ascii_case(".avif") {
-        "image/avif"
-    } else if extension.eq_ignore_ascii_case(".ico") {
-        "image/x-icon"
-    } else if extension.eq_ignore_ascii_case(".txt")
-        || extension.eq_ignore_ascii_case(".md")
-        || extension.eq_ignore_ascii_case(".nom")
+    let extension_bytes = extension.as_bytes();
+    if extension_bytes.is_empty()
+        || extension_bytes.len() > MAX_KNOWN_MIME_EXTENSION_BYTES
+        || !extension_bytes.is_ascii()
     {
-        "text/plain; charset=utf-8"
-    } else {
-        "application/octet-stream"
+        return "application/octet-stream";
+    }
+
+    let mut lowered = [0_u8; MAX_KNOWN_MIME_EXTENSION_BYTES];
+    for (slot, &byte) in lowered.iter_mut().zip(extension_bytes.iter()) {
+        *slot = byte.to_ascii_lowercase();
+    }
+
+    match lowered.get(..extension_bytes.len()).unwrap_or_default() {
+        b".css" => "text/css; charset=utf-8",
+        b".html" => "text/html; charset=utf-8",
+        b".js" | b".mjs" => "text/javascript; charset=utf-8",
+        b".json" => "application/json; charset=utf-8",
+        b".md" | b".nom" | b".txt" => "text/plain; charset=utf-8",
+        b".avif" => "image/avif",
+        b".bmp" => "image/bmp",
+        b".dng" => "image/x-adobe-dng",
+        b".exr" => "image/x-exr",
+        b".gif" => "image/gif",
+        b".heic" => "image/heic",
+        b".heif" => "image/heif",
+        b".ico" => "image/x-icon",
+        b".jpeg" | b".jpg" => "image/jpeg",
+        b".jxl" => "image/jxl",
+        b".kra" => "application/x-krita",
+        b".png" => "image/png",
+        b".psd" => "image/vnd.adobe.photoshop",
+        b".qoi" => "image/qoi",
+        b".svg" => "image/svg+xml",
+        b".tga" => "image/x-tga",
+        b".tif" | b".tiff" => "image/tiff",
+        b".webp" => "image/webp",
+        b".xcf" => "image/x-xcf",
+        b".3gp" => "video/3gpp",
+        b".avi" => "video/x-msvideo",
+        b".flv" => "video/x-flv",
+        b".m4v" => "video/x-m4v",
+        b".mkv" => "video/x-matroska",
+        b".mov" => "video/quicktime",
+        b".mp4" => "video/mp4",
+        b".mpeg" | b".mpg" => "video/mpeg",
+        b".ogv" => "video/ogg",
+        b".webm" => "video/webm",
+        b".wmv" => "video/x-ms-wmv",
+        b".aac" => "audio/aac",
+        b".flac" => "audio/flac",
+        b".m4a" => "audio/mp4",
+        b".mp3" => "audio/mpeg",
+        b".ogg" => "audio/ogg",
+        b".opus" => "audio/opus",
+        b".wav" => "audio/wav",
+        b".wma" => "audio/x-ms-wma",
+        b".djvu" => "image/vnd.djvu",
+        b".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        b".eps" => "image/x-eps",
+        b".epub" => "application/epub+zip",
+        b".odp" => "application/vnd.oasis.opendocument.presentation",
+        b".ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        b".odt" => "application/vnd.oasis.opendocument.text",
+        b".pdf" => "application/pdf",
+        b".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        b".ps" => "application/postscript",
+        b".rtf" => "application/rtf",
+        b".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        b".3mf" => "model/3mf",
+        b".blend" => "application/x-blender",
+        b".glb" => "model/gltf-binary",
+        b".gltf" => "model/gltf+json",
+        b".obj" => "model/obj",
+        b".stl" => "model/stl",
+        b".otf" => "font/otf",
+        b".ttf" => "font/ttf",
+        b".woff" => "font/woff",
+        b".woff2" => "font/woff2",
+        _ => "application/octet-stream",
     }
 }
 
@@ -622,6 +672,103 @@ mod tests {
             mime_type_for_path("archive.bin"),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn mime_type_for_path_maps_video_audio_extended_image_document_model_and_font_formats() {
+        let expected_cases = [
+            // Video
+            ("media/clip.mp4", "video/mp4"),
+            ("media/CLIP.MP4", "video/mp4"),
+            ("media/movie.mkv", "video/x-matroska"),
+            ("media/stream.webm", "video/webm"),
+            ("media/camera.mov", "video/quicktime"),
+            ("media/legacy.avi", "video/x-msvideo"),
+            ("media/apple.m4v", "video/x-m4v"),
+            ("media/flash.flv", "video/x-flv"),
+            ("media/windows.wmv", "video/x-ms-wmv"),
+            ("media/disc.mpg", "video/mpeg"),
+            ("media/disc.MPEG", "video/mpeg"),
+            ("media/open.ogv", "video/ogg"),
+            ("media/mobile.3gp", "video/3gpp"),
+            // Audio
+            ("audio/song.mp3", "audio/mpeg"),
+            ("audio/lossless.flac", "audio/flac"),
+            ("audio/vorbis.ogg", "audio/ogg"),
+            ("audio/voice.opus", "audio/opus"),
+            ("audio/sample.wav", "audio/wav"),
+            ("audio/podcast.m4a", "audio/mp4"),
+            ("audio/track.aac", "audio/aac"),
+            ("audio/legacy.wma", "audio/x-ms-wma"),
+            // Extended images
+            ("photos/iphone.heic", "image/heic"),
+            ("photos/IPHONE.HEIF", "image/heif"),
+            ("scans/page.tif", "image/tiff"),
+            ("scans/page.TIFF", "image/tiff"),
+            ("photos/nextgen.jxl", "image/jxl"),
+            ("design/mockup.psd", "image/vnd.adobe.photoshop"),
+            ("design/layers.xcf", "image/x-xcf"),
+            ("art/painting.kra", "application/x-krita"),
+            ("raw/capture.dng", "image/x-adobe-dng"),
+            ("render/hdr.exr", "image/x-exr"),
+            ("textures/sprite.tga", "image/x-tga"),
+            ("textures/fast.qoi", "image/qoi"),
+            // Documents
+            ("books/novel.epub", "application/epub+zip"),
+            (
+                "office/report.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            (
+                "office/budget.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            (
+                "office/slides.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ),
+            (
+                "office/letter.odt",
+                "application/vnd.oasis.opendocument.text",
+            ),
+            (
+                "office/table.ods",
+                "application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            (
+                "office/deck.odp",
+                "application/vnd.oasis.opendocument.presentation",
+            ),
+            ("office/notes.rtf", "application/rtf"),
+            ("scans/book.djvu", "image/vnd.djvu"),
+            ("print/diagram.ps", "application/postscript"),
+            ("print/vector.eps", "image/x-eps"),
+            // 3D models
+            ("models/part.stl", "model/stl"),
+            ("models/mesh.obj", "model/obj"),
+            ("models/scene.glb", "model/gltf-binary"),
+            ("models/scene.gltf", "model/gltf+json"),
+            ("models/print.3mf", "model/3mf"),
+            ("models/project.blend", "application/x-blender"),
+            // Fonts
+            ("fonts/regular.ttf", "font/ttf"),
+            ("fonts/serif.otf", "font/otf"),
+            ("fonts/web.woff", "font/woff"),
+            ("fonts/web.WOFF2", "font/woff2"),
+            // Fallbacks and edge inputs
+            ("README", "application/octet-stream"),
+            (".hidden", "application/octet-stream"),
+            ("file.unknownextlong", "application/octet-stream"),
+            ("unicode/photo.pñg", "application/octet-stream"),
+        ];
+
+        for (path, expected_mime) in expected_cases {
+            assert_eq!(
+                mime_type_for_path(path),
+                expected_mime,
+                "unexpected MIME mapping for `{path}`"
+            );
+        }
     }
 
     #[test]

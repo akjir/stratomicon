@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { mountSandboxedPluginIframe } from "../../frontend/plugin-host/iframe_host.js";
 import { buildRpcMethodTable } from "../../frontend/plugin-host/iframe_rpc_methods.js";
 import { createSandboxPluginContext } from "../../frontend/plugin-host/sandbox_context.js";
 import {
@@ -37,6 +38,11 @@ import {
 } from "../../frontend/transport/shared.js";
 import { renderFileHandlingOverview } from "../../frontend/views/file_handling.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
+import {
+    createSandboxTestHarness,
+    settleSandboxMessages,
+    waitForSandboxCondition,
+} from "./helpers/sandbox_bridge.mjs";
 
 const PNG_1X1_BASE64 =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8l8AAAAASUVORK5CYII=";
@@ -586,4 +592,495 @@ test("preserveAnimation never passes through SVG as raw vault URL even if animat
         "SVG must stay on the sanitized PNG thumbnail route and never pass through raw source URL"
     );
     assert.equal(result.contentType, "image/png");
+});
+
+test("context.thumbnails.trimMemory trims only the owning plugin context and restores on visibilitychange", async (t) => {
+    const doc = createMockDocument();
+    const globalObject = {
+        Blob,
+        URL,
+        atob: globalThis.atob,
+        document: doc,
+        async fetch() {
+            return {
+                headers: new Headers({
+                    "content-type": "image/png",
+                    etag: '"thumb-etag"',
+                    "x-stratomicon-thumbnail-animated": "false",
+                    "x-stratomicon-thumbnail-cache-hit": "true",
+                    "x-stratomicon-thumbnail-height": "64",
+                    "x-stratomicon-thumbnail-provider": "os:linux:glycin",
+                    "x-stratomicon-thumbnail-width": "64",
+                }),
+                ok: true,
+                status: 200,
+            };
+        },
+    };
+    const rawTransport = {
+        kind: "http",
+        resolveVaultThumbnailUrl: (size, path) =>
+            `http://127.0.0.1:3847/api/thumbnails/vault/${size}/${path}`,
+    };
+
+    const pluginAThumbnails = createScopedPluginThumbnailsApi(
+        rawTransport,
+        { id: "plugin-a", origin: "core", permissions: ["file:read"] },
+        { globalObject }
+    );
+    const pluginBThumbnails = createScopedPluginThumbnailsApi(
+        rawTransport,
+        { id: "plugin-b", origin: "core", permissions: ["file:read"] },
+        { globalObject }
+    );
+    assert.equal(typeof pluginAThumbnails.trimMemory, "function");
+
+    const imageA = doc.createElement("img");
+    const imageB = doc.createElement("img");
+    let loadedA = 0;
+    let loadedB = 0;
+    const bindingA = pluginAThumbnails.bindImage(imageA, {
+        lazy: false,
+        onLoaded: () => {
+            loadedA += 1;
+        },
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/a.png" },
+    });
+    const bindingB = pluginBThumbnails.bindImage(imageB, {
+        lazy: false,
+        onLoaded: () => {
+            loadedB += 1;
+        },
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/b.png" },
+    });
+    t.after(() => {
+        bindingA.dispose();
+        bindingB.dispose();
+    });
+
+    await flushMicrotasks();
+    assert.equal(loadedA, 1);
+    assert.equal(loadedB, 1);
+    assert.equal(imageA.src, "http://127.0.0.1:3847/api/thumbnails/vault/sm/assets/a.png");
+    assert.equal(imageB.src, "http://127.0.0.1:3847/api/thumbnails/vault/sm/assets/b.png");
+
+    // Trimming Plugin A must detach only Plugin A's image while leaving Plugin B untouched.
+    pluginAThumbnails.trimMemory();
+    assert.equal(imageA.getAttribute("src"), null);
+    assert.equal(imageB.src, "http://127.0.0.1:3847/api/thumbnails/vault/sm/assets/b.png");
+
+    // Returning document visibility restores only the trimmed binding.
+    doc.visibilityState = "visible";
+    doc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.equal(loadedA, 2);
+    assert.equal(loadedB, 1);
+    assert.equal(imageA.src, "http://127.0.0.1:3847/api/thumbnails/vault/sm/assets/a.png");
+});
+
+test("sandboxed context.thumbnails forwards cacheBustToken, trims active bindings, and restores on visibilitychange", async (t) => {
+    const doc = createMockDocument();
+    const revokedBlobs = [];
+    const observedRpcParams = [];
+    let blobSeq = 0;
+    const sandboxWindow = {
+        Blob,
+        URL: {
+            createObjectURL() {
+                blobSeq += 1;
+                return `blob:sandbox-cache-${blobSeq}`;
+            },
+            revokeObjectURL(url) {
+                revokedBlobs.push(url);
+            },
+        },
+        atob: globalThis.atob,
+        document: doc,
+    };
+
+    const plugin = {
+        id: "ext-gallery",
+        origin: "external",
+        permissions: ["file:read"],
+    };
+    const rawTransport = {
+        kind: "tauri",
+        async pluginGetVaultThumbnail() {
+            return {
+                animated: false,
+                bytesBase64: PNG_1X1_BASE64,
+                cacheHit: false,
+                contentType: "image/png",
+                etag: '"sandbox-etag"',
+                height: 64,
+                providerId: "os:linux:glycin",
+                sourceHeight: 128,
+                sourceWidth: 128,
+                status: "ready",
+                width: 64,
+            };
+        },
+    };
+    const scopedThumbnailRpc = createSandboxThumbnailRpcHandler(rawTransport, plugin);
+    const rpcTable = buildRpcMethodTable(
+        {
+            plugin,
+            scopedConfig: {
+                get: async () => ({}),
+                removeOption: async () => ({}),
+                setOption: async () => ({}),
+            },
+            scopedLog: {
+                batch: async () => ({ droppedCount: 0, recordedCount: 0 }),
+                event: async () => ({}),
+            },
+            scopedPreviews: createScopedPluginPreviewsApi(rawTransport, plugin),
+            scopedThumbnailRpc: async (params) => {
+                observedRpcParams.push(params);
+                return scopedThumbnailRpc(params);
+            },
+            scopedTransport: { call: async () => null },
+        },
+        new Set()
+    );
+
+    const mountedCleanups = [];
+    t.after(() => {
+        for (const cleanup of [...mountedCleanups]) {
+            cleanup();
+        }
+    });
+    const { sandboxContext } = createSandboxPluginContext({
+        activeLocalOverlayServices: new Set(),
+        createWindowController: () => ({}),
+        documentObject: doc,
+        domAndTheme: { dom: {}, helpers: {}, theme: {} },
+        eventListeners: new Map(),
+        flushDirtyStateProviders: () => {},
+        initPayload: { hasShellApi: false, plugin },
+        lifecycleSignal: new AbortController().signal,
+        mountedCleanups,
+        protocol: "plugin-bridge/1",
+        runtime: {
+            activeRestoreWorkspaceState: false,
+            activeSlotId: null,
+            activeSurface: "window",
+            activeTheme: "dark",
+            activeVaultEpoch: 1,
+            activeWindowController: null,
+            activeWindowId: "win-1",
+            activeWorkspaceId: 1,
+            disposed: false,
+            stateDirty: false,
+            stateSaveTimerId: null,
+        },
+        runtimeModules: {
+            createSandboxComponents: () => ({}),
+            createSandboxInteractions: () => ({ pointerDrag: {}, selection: {}, shortcuts: {} }),
+            createSandboxOverlayService: () => ({}),
+        },
+        async sendRpcRequest(method, params) {
+            const handler = rpcTable.get(method);
+            assert.ok(handler, `RPC method ${method} must be registered`);
+            return handler(params ?? {});
+        },
+        slotActionHandlers: [],
+        slotActivateHandlers: [],
+        stateProviders: [],
+        stateSaveDebounceMs: 100,
+        windowObject: sandboxWindow,
+        windowOpenEntityHandlers: [],
+        windowOpenVaultFileHandlers: [],
+    });
+
+    assert.equal(typeof sandboxContext.thumbnails.trimMemory, "function");
+
+    const directResult = await sandboxContext.thumbnails.request({
+        cacheBustToken: 42,
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/cover.png" },
+    });
+    assert.equal(directResult.status, "ready");
+    assert.equal(observedRpcParams[0]?.cacheBustToken, 42);
+    directResult.release();
+
+    const image = doc.createElement("img");
+    let loadedCount = 0;
+    const binding = sandboxContext.thumbnails.bindImage(image, {
+        cacheBustToken: "rev-1",
+        lazy: false,
+        onLoaded: () => {
+            loadedCount += 1;
+        },
+        size: "md",
+        target: { kind: "vault", relativePath: "assets/cover.png" },
+    });
+    await flushMicrotasks();
+    assert.equal(loadedCount, 1);
+    assert.equal(observedRpcParams[1]?.cacheBustToken, "rev-1");
+    assert.equal(image.src, "blob:sandbox-cache-2");
+
+    binding.reload({ cacheBustToken: "rev-2" });
+    await flushMicrotasks();
+    assert.equal(loadedCount, 2);
+    assert.equal(observedRpcParams[2]?.cacheBustToken, "rev-2");
+    assert.equal(image.src, "blob:sandbox-cache-3");
+    assert.ok(revokedBlobs.includes("blob:sandbox-cache-2"));
+
+    // Context-level trimMemory detaches managed sandbox images and revokes their blob URLs.
+    sandboxContext.thumbnails.trimMemory();
+    assert.equal(image.getAttribute("src"), null);
+    assert.ok(revokedBlobs.includes("blob:sandbox-cache-3"));
+
+    // Visibility restore reloads trimmed sandbox bindings cleanly.
+    doc.visibilityState = "visible";
+    doc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.equal(loadedCount, 3);
+    assert.equal(image.src, "blob:sandbox-cache-4");
+});
+
+test("createSandboxTestHarness exercises real blob URL creation and revocation for sandboxed thumbnails", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    let capturedThumb = null;
+    let capturedContext = null;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-blob-thumb": {
+                async activate(context) {
+                    capturedContext = context;
+                    capturedThumb = await context.thumbnails.request({
+                        cacheBustToken: "v-blob",
+                        size: "sm",
+                        target: { kind: "vault", relativePath: "assets/sample.png" },
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const rpcCalls = [];
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "export async function activate() {}",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: {
+            id: "ext-blob-thumb",
+            name: "Blob Thumbnails",
+            origin: "external",
+            permissions: ["file:read"],
+        },
+        scopedThumbnailRpc: async (params) => {
+            rpcCalls.push(params);
+            return {
+                animated: false,
+                bytesBase64: PNG_1X1_BASE64,
+                cacheHit: false,
+                contentType: "image/png",
+                etag: '"blob-etag"',
+                height: 64,
+                providerId: "os:linux:glycin",
+                sourceHeight: 64,
+                sourceWidth: 64,
+                status: "ready",
+                width: 64,
+            };
+        },
+        surface: "viewport",
+    });
+    t.after(() => handle.disposeAsync());
+
+    await handle.ready;
+    await waitForSandboxCondition(() => capturedThumb !== null);
+
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].cacheBustToken, "v-blob");
+    assert.equal(capturedThumb.status, "ready");
+    assert.ok(
+        capturedThumb.url.startsWith("blob:"),
+        `sandbox_bridge must materialize real blob: URLs by default, got ${capturedThumb.url}`
+    );
+
+    const frame = harness.frames[0];
+    assert.ok(frame.createdBlobUrls.includes(capturedThumb.url));
+    assert.equal(frame.revokedBlobUrls.includes(capturedThumb.url), false);
+
+    // Explicitly releasing or unmounting revokes the tracked blob URL.
+    const secondThumb = await capturedContext.thumbnails.request({
+        size: "md",
+        target: { kind: "vault", relativePath: "assets/second.png" },
+    });
+    assert.ok(secondThumb.url.startsWith("blob:"));
+    capturedThumb.release();
+    assert.ok(frame.revokedBlobUrls.includes(capturedThumb.url));
+
+    await handle.disposeAsync();
+    await settleSandboxMessages();
+    assert.ok(
+        frame.revokedBlobUrls.includes(secondThumb.url),
+        "unreleased sandbox thumbnail blob URLs must be revoked on iframe unmount"
+    );
+});
+
+test("sandbox thumbnail RPC validates cacheBustToken types and disposed contexts avoid listener or blob leaks", async () => {
+    const plugin = {
+        id: "ext-guards",
+        origin: "external",
+        permissions: ["file:read"],
+    };
+    const rawTransport = {
+        kind: "tauri",
+        async pluginGetVaultThumbnail() {
+            return {
+                animated: false,
+                bytesBase64: PNG_1X1_BASE64,
+                cacheHit: true,
+                contentType: "image/png",
+                etag: '"guard-etag"',
+                height: 64,
+                providerId: "os:linux:glycin",
+                sourceHeight: 64,
+                sourceWidth: 64,
+                status: "ready",
+                width: 64,
+            };
+        },
+    };
+    const rpcHandler = createSandboxThumbnailRpcHandler(rawTransport, plugin);
+    const validResponse = await rpcHandler({
+        cacheBustToken: "rev-ok",
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/ok.png" },
+    });
+    assert.equal(validResponse.status, "ready");
+
+    for (const invalidToken of [{ nested: 1 }, true, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await assert.rejects(
+            () =>
+                rpcHandler({
+                    cacheBustToken: invalidToken,
+                    size: "sm",
+                    target: { kind: "vault", relativePath: "assets/ok.png" },
+                }),
+            (error) => error instanceof TransportError && error.code === "invalid_params"
+        );
+    }
+
+    const doc = createMockDocument();
+    let visibilityListenerCount = 0;
+    const origAdd = doc.addEventListener.bind(doc);
+    const origRemove = doc.removeEventListener.bind(doc);
+    doc.addEventListener = (type, handler) => {
+        if (type === "visibilitychange") {
+            visibilityListenerCount += 1;
+        }
+        origAdd(type, handler);
+    };
+    doc.removeEventListener = (type, handler) => {
+        if (type === "visibilitychange") {
+            visibilityListenerCount -= 1;
+        }
+        origRemove(type, handler);
+    };
+
+    let createdBlobCount = 0;
+    const runtime = {
+        activeRestoreWorkspaceState: false,
+        activeSlotId: null,
+        activeSurface: "window",
+        activeTheme: "dark",
+        activeVaultEpoch: 1,
+        activeWindowController: null,
+        activeWindowId: "win-1",
+        activeWorkspaceId: 1,
+        disposed: false,
+        stateDirty: false,
+        stateSaveTimerId: null,
+    };
+    let resolveInFlightRpc = null;
+    const { sandboxContext } = createSandboxPluginContext({
+        activeLocalOverlayServices: new Set(),
+        createWindowController: () => ({}),
+        documentObject: doc,
+        domAndTheme: { dom: {}, helpers: {}, theme: {} },
+        eventListeners: new Map(),
+        flushDirtyStateProviders: () => {},
+        initPayload: { hasShellApi: false, plugin },
+        lifecycleSignal: new AbortController().signal,
+        mountedCleanups: [],
+        protocol: "plugin-bridge/1",
+        runtime,
+        runtimeModules: {
+            createSandboxComponents: () => ({}),
+            createSandboxInteractions: () => ({ pointerDrag: {}, selection: {}, shortcuts: {} }),
+            createSandboxOverlayService: () => ({}),
+        },
+        sendRpcRequest: () =>
+            new Promise((resolve) => {
+                resolveInFlightRpc = resolve;
+            }),
+        slotActionHandlers: [],
+        slotActivateHandlers: [],
+        stateProviders: [],
+        stateSaveDebounceMs: 100,
+        windowObject: {
+            Blob,
+            URL: {
+                createObjectURL() {
+                    createdBlobCount += 1;
+                    return `blob:leaked-${createdBlobCount}`;
+                },
+                revokeObjectURL() {},
+            },
+            atob: globalThis.atob,
+            document: doc,
+        },
+        windowOpenEntityHandlers: [],
+        windowOpenVaultFileHandlers: [],
+    });
+
+    const pendingRequest = sandboxContext.thumbnails.request({
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/in-flight.png" },
+    });
+    runtime.disposed = true;
+    resolveInFlightRpc?.({
+        animated: false,
+        bytesBase64: PNG_1X1_BASE64,
+        cacheHit: false,
+        contentType: "image/png",
+        etag: '"late"',
+        height: 64,
+        providerId: "os:linux:glycin",
+        sourceHeight: 64,
+        sourceWidth: 64,
+        status: "ready",
+        width: 64,
+    });
+    await assert.rejects(
+        () => pendingRequest,
+        (error) => error?.code === "plugin_unloaded"
+    );
+    assert.equal(createdBlobCount, 0, "disposed sandbox must not allocate post-unmount blob URLs");
+
+    const lateImage = doc.createElement("img");
+    const lateBinding = sandboxContext.thumbnails.bindImage(lateImage, {
+        lazy: false,
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/late.png" },
+    });
+    assert.equal(
+        visibilityListenerCount,
+        0,
+        "bindImage after disposal must not attach visibilitychange listeners"
+    );
+    lateBinding.dispose();
 });

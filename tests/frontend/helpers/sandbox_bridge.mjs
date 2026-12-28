@@ -36,7 +36,16 @@ let sandboxActivityEpoch = 0;
  * @returns {{
  *   dispose: () => void,
  *   fetchPluginAssetText: (assetUrl: string) => Promise<string>,
- *   frames: Array<{ frameDocument: any, frameWindow: any, iframe: any, initPayload: any, pluginId: string, surface: string }>,
+ *   frames: Array<{
+ *     createdBlobUrls: Array<string>,
+ *     frameDocument: any,
+ *     frameWindow: any,
+ *     iframe: any,
+ *     initPayload: any,
+ *     pluginId: string,
+ *     revokedBlobUrls: Array<string>,
+ *     surface: string,
+ *   }>,
  *   globalObject: Record<string, any>,
  *   hostListenerCount: (type?: string) => number,
  *   onSandboxIframeMounted: (info: { frameDocument: any, iframe: any, initPayload: any, nonce: string }) => void,
@@ -48,6 +57,8 @@ export function createSandboxTestHarness(options = {}) {
     const frames = [];
     /** @type {Set<MessageChannel>} */
     const trackedChannels = new Set();
+    /** @type {Set<string>} */
+    const trackedBlobUrls = new Set();
 
     const baseGlobal = options.baseGlobal ?? {};
     const BaseMessageChannel = baseGlobal.MessageChannel ?? MessageChannel;
@@ -155,14 +166,40 @@ export function createSandboxTestHarness(options = {}) {
 
         /** @type {Map<string, Set<Function>>} */
         const frameListeners = new Map();
+        /** @type {Array<string>} */
+        const createdBlobUrls = [];
+        /** @type {Array<string>} */
+        const revokedBlobUrls = [];
+        const BaseUrl = globalThis.URL;
+        const frameUrlClass =
+            typeof BaseUrl === "function" && typeof BaseUrl.createObjectURL === "function"
+                ? class FrameUrl extends BaseUrl {
+                      static createObjectURL(object) {
+                          const blobUrl = BaseUrl.createObjectURL(object);
+                          createdBlobUrls.push(blobUrl);
+                          trackedBlobUrls.add(blobUrl);
+                          return blobUrl;
+                      }
+
+                      static revokeObjectURL(url) {
+                          revokedBlobUrls.push(url);
+                          trackedBlobUrls.delete(url);
+                          BaseUrl.revokeObjectURL(url);
+                      }
+                  }
+                : undefined;
+
         const frameWindow = {
+            Blob: globalThis.Blob,
             HTMLElement: MockElement,
+            URL: frameUrlClass,
             addEventListener(type, handler) {
                 if (!frameListeners.has(type)) {
                     frameListeners.set(type, new Set());
                 }
                 frameListeners.get(type).add(handler);
             },
+            atob: globalThis.atob,
             customElements: frameDoc.customElements,
             dispatchEvent(type, eventObject) {
                 for (const handler of [...(frameListeners.get(type) ?? [])]) {
@@ -222,11 +259,13 @@ export function createSandboxTestHarness(options = {}) {
 
         iframe.contentWindow = frameWindow;
         frames.push({
+            createdBlobUrls,
             frameDocument: frameDoc,
             frameWindow,
             iframe,
             initPayload,
             pluginId: String(initPayload?.plugin?.id ?? ""),
+            revokedBlobUrls,
             surface: String(initPayload?.surface ?? ""),
         });
 
@@ -262,6 +301,14 @@ export function createSandboxTestHarness(options = {}) {
             }
         }
         trackedChannels.clear();
+        for (const blobUrl of [...trackedBlobUrls]) {
+            try {
+                globalThis.URL?.revokeObjectURL?.(blobUrl);
+            } catch {
+                // Ignore already-revoked object URLs during test teardown.
+            }
+        }
+        trackedBlobUrls.clear();
         hostListeners.clear();
     };
 

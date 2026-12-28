@@ -434,6 +434,7 @@ interface PluginThumbnailsApi {
         options: ThumbnailBindImageOptions
     ) => ThumbnailImageBinding;
     request: (options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>;
+    trimMemory: () => void;
 }
 
 /** Central capability-scoped Tier B structured preview API exposed at `context.previews`. */

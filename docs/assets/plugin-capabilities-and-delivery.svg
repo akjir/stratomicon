@@ -294,7 +294,7 @@
     <text x="12" y="109" class="mono">getEntity / getLinkGraph / queryVault</text>
     <text x="12" y="124" class="mono">listVaultFiles(Page) / listFolders</text>
     <text x="12" y="139" class="mono">openVaultFile / readVaultFileBase64</text>
-    <text x="12" y="154" class="mono">thumbnails.{request,bindImage} / previews</text>
+    <text x="12" y="154" class="mono">thumbnails.{request,bindImage,trimMemory}</text>
     <text x="12" y="173" class="label-md">Permission file:write (OCC pipeline):</text>
     <text x="12" y="188" class="mono">create/save/move/deleteEntity, RawNom</text>
     <text x="12" y="203" class="mono">append/insert/update/move/deleteBlock</text>
