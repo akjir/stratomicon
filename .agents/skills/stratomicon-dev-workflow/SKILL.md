@@ -6,8 +6,8 @@ description: Develops, builds, and tests Stratomicon crates, vanilla frontend, a
 # Stratomicon Development Workflow
 
 Enforce `AGENTS.md`, **`rust-standards`** (`.agents/skills/rust-standards/SKILL.md`) for `.rs`, and **`javascript-standards`** (`.agents/skills/javascript-standards/SKILL.md`) for `.js`/`.mjs`.
-Load on demand: [references/build-and-ipc-invariants.md](references/build-and-ipc-invariants.md) when editing Cargo profiles, dependencies, `build.rs`, `ci.yml`, `scripts/*.py`, `scripts/*.sh`, `commands/*.rs`, `platform_os.rs`, `server/src/state.rs`, or `frontendDist`/type layouts.
-Load on demand: [references/clipboard-and-host-permissions.md](references/clipboard-and-host-permissions.md) when editing clipboard brokers/models, host permissions, sandbox `surfaceContext` bridging, or plugin context menus.
+Load on demand: [references/build-and-ipc-invariants.md](references/build-and-ipc-invariants.md) when editing Cargo profiles, dependencies, `build.rs`, `ci.yml`, `scripts/*.py`, `scripts/*.sh`, `stratomicon-core` JSON sidecar stores, HTTP routes/`api-contract.json`, `commands/*.rs`, `platform_os.rs`, `server/src/state.rs`, or `frontendDist`/type layouts.
+Load on demand: [references/clipboard-and-host-permissions.md](references/clipboard-and-host-permissions.md) when editing clipboard brokers/models, host permissions, sandbox `surfaceContext` bridging, the Action Registry, radial/classic context menus, or built-in Settings tabs.
 
 ## 1. Orientation & Scripts
 - Check `docs/codebase-map.md` first for module locations and vertical-slice checklists; range-read large files (`P-FILE-SIZE`).
