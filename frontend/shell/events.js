@@ -179,6 +179,7 @@ export function createShellEventController(options) {
         settingsController.setExternalPluginsPath(null);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
         settingsController.setVaultExcludedPaths?.([], false, null);
+        settingsController.setVaultWatchEnabled?.(state.vaultWatchEnabled, false);
     };
 
     const runtimeContext = {
@@ -251,6 +252,23 @@ export function createShellEventController(options) {
         void vaultController.refreshVaults();
         void settingsController.refreshPluginsList();
         void settingsController.refreshFileHandlers();
+        if (state.openingVaultPath === null && typeof state.transport?.getConfig === "function") {
+            const capturedWriteState = readConfigWriteState(runtimeContext);
+            const capturedConfigGeneration = nextConfigFetchGeneration();
+            void state.transport
+                .getConfig()
+                .then((config) => {
+                    if (
+                        runtimeState.disposed ||
+                        state.vaultSnapshot !== null ||
+                        getConfigFetchGeneration() !== capturedConfigGeneration
+                    ) {
+                        return;
+                    }
+                    applyConfigSnapshotToShell(config, { capturedWriteState });
+                })
+                .catch(() => {});
+        }
         if (state.openingVaultPath === null) {
             vaultController.openVaultManager();
             notify("Vault closed. Create a new vault or open an existing folder.", "info");
@@ -678,6 +696,13 @@ function applyConfigSnapshot(context, config, applyOptions) {
         ) {
             void sessionStateController?.captureAndFlushAll();
         }
+    }
+    if (typeof appConfiguration?.vault_watch_enabled === "boolean") {
+        state.vaultWatchEnabled = appConfiguration.vault_watch_enabled;
+        settingsController.setVaultWatchEnabled?.(
+            state.vaultWatchEnabled,
+            state.vaultSnapshot !== null
+        );
     }
     const coreConfiguration = config?.modules?.core;
     if (coreConfiguration && typeof coreConfiguration === "object") {

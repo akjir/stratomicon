@@ -143,18 +143,20 @@ pub(super) fn rebuild_connection_from_vault_directory(
 /// Incrementally synchronizes `connection` against `vault_root`, deleting all stale/replaced
 /// entity rows in Pass 1 before inserting freshly parsed batches in Pass 2 so file moves or swaps
 /// (`b.nom -> a.nom` or `a.nom <-> b.nom`) never delete a newly inserted row.
+///
+/// Returns `Ok(true)` when a full rebuild or incremental index update mutated `SQLite`, or
+/// `Ok(false)` when every discovered `.nom` file already matched stored metadata.
 pub(super) fn sync_connection_from_vault_directory(
     connection: &mut Connection,
     vault_root: &Path,
     registry: &CompiledRegistry,
     exclusions: &PathExclusionSet,
-) -> Result<(), CoreError> {
+) -> Result<bool, CoreError> {
     let fingerprint = compute_ruleset_fingerprint(registry);
     let stored_fingerprint = read_meta(connection, RULESET_FINGERPRINT_META_KEY)?;
     if stored_fingerprint.as_deref() != Some(fingerprint.as_str()) {
-        return rebuild_connection_from_vault_directory(
-            connection, vault_root, registry, exclusions,
-        );
+        rebuild_connection_from_vault_directory(connection, vault_root, registry, exclusions)?;
+        return Ok(true);
     }
 
     let stored_exclusion_fingerprint = read_meta(connection, EXCLUSION_FINGERPRINT_META_KEY)?;
@@ -171,7 +173,7 @@ pub(super) fn sync_connection_from_vault_directory(
         && partition.stale_ids.is_empty()
         && !exclusion_fingerprint_changed
     {
-        return Ok(());
+        return Ok(false);
     }
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
@@ -207,7 +209,7 @@ pub(super) fn sync_connection_from_vault_directory(
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
     let _ = connection.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;");
-    Ok(())
+    Ok(true)
 }
 
 /// Deletes a slice of entity IDs inside an open `SQLite` transaction.

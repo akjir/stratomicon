@@ -695,6 +695,24 @@
     text-align: right;
 }
 
+.vault-watcher-settings-toggle-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+}
+
+.vault-watcher-settings-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 14px 10px;
+}
+
+.vault-watcher-settings-error {
+    color: var(--danger);
+}
+
 [data-section="file-handling"] .file-handling-row-list {
     max-height: min(360px, 46vh);
     overflow-y: auto;

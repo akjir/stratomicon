@@ -125,8 +125,9 @@ pub use crate::context_menus::{
 pub use crate::error::CoreError;
 pub use crate::events::{
     CoreEvent, CoreEventEnvelope, EventCallback, EventReplay, EventSubscriptionId,
-    ExternalFileReconcileOutcome, MutationSource, VaultFileChangeKind, MAX_EVENT_SUBSCRIBERS,
-    MAX_RETAINED_EVENTS,
+    ExternalFileReconcileOutcome, ExternalVaultChangeBatch, ExternalVaultReconcileReport,
+    MutationSource, VaultFileChangeKind, VaultWatchTarget, MAX_EVENT_SUBSCRIBERS,
+    MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS, MAX_RETAINED_EVENTS,
 };
 pub use crate::history::{
     is_history_path_excluded, HistoryDocumentTarget, HistoryEntryMeta, HistoryListRequest,

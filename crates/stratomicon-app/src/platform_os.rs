@@ -54,7 +54,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::dto::{
     CAPABILITY_EXTERNAL_OPEN, CAPABILITY_FILE_CHOOSER, CAPABILITY_FOLDER_PICKER,
-    CAPABILITY_IOS_ARCHITECTED_UNTESTED, CAPABILITY_REVEAL_IN_EXPLORER,
+    CAPABILITY_IOS_ARCHITECTED_UNTESTED, CAPABILITY_REVEAL_IN_EXPLORER, CAPABILITY_VAULT_WATCHER,
 };
 use crate::error::IpcError;
 
@@ -1029,6 +1029,7 @@ const fn capabilities_for_platform(platform: &'static str) -> PlatformCapabiliti
                 | CAPABILITY_FOLDER_PICKER
                 | CAPABILITY_IOS_ARCHITECTED_UNTESTED
                 | CAPABILITY_REVEAL_IN_EXPLORER
+                | CAPABILITY_VAULT_WATCHER
         }
         b"android" | b"ios" => {
             CAPABILITY_EXTERNAL_OPEN | CAPABILITY_FILE_CHOOSER | CAPABILITY_IOS_ARCHITECTED_UNTESTED

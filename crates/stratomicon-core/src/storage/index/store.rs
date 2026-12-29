@@ -478,6 +478,25 @@ impl VaultIndex {
             .map_err(wrap_sqlite_error)
     }
 
+    /// Looks up `(entity_id, revision)` associated with a normalized relative `.nom` path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub(crate) fn find_entity_revision_by_path(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, revision FROM entities WHERE relative_path = ?1")
+            .map_err(wrap_sqlite_error)?;
+        statement
+            .query_row(params![relative_path], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(wrap_sqlite_error)
+    }
+
     /// Looks up the current relative `.nom` path for a stable entity ID.
     ///
     /// # Errors
@@ -962,13 +981,30 @@ impl VaultIndex {
         registry: &CompiledRegistry,
         exclusions: &PathExclusionSet,
     ) -> Result<IndexStats, CoreError> {
-        sync_connection_from_vault_directory(
+        let (stats, _) =
+            self.sync_from_vault_directory_reporting_changes(vault_root, registry, exclusions)?;
+        Ok(stats)
+    }
+
+    /// Incrementally synchronizes the disposable `SQLite` cache against `vault_root` honoring
+    /// active vault-level path `exclusions`, returning `(stats, changed)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when directory scanning or `SQLite` synchronization fails.
+    pub(crate) fn sync_from_vault_directory_reporting_changes(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+        exclusions: &PathExclusionSet,
+    ) -> Result<(IndexStats, bool), CoreError> {
+        let changed = sync_connection_from_vault_directory(
             &mut self.connection,
             vault_root,
             registry,
             exclusions,
         )?;
-        self.get_stats()
+        Ok((self.get_stats()?, changed))
     }
 
     /// Releases unused `SQLite` page cache memory and attempts a non-blocking WAL truncate checkpoint.

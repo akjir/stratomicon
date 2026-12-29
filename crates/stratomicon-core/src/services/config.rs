@@ -281,6 +281,15 @@ impl ConfigService {
         self.store.document().history_retention_policy()
     }
 
+    /// Returns whether desktop live vault filesystem watching is enabled (default `true`).
+    #[must_use]
+    pub(crate) fn is_vault_watch_enabled(&self) -> bool {
+        self.store
+            .document()
+            .get_module_bool("app", "vault_watch_enabled")
+            .unwrap_or(true)
+    }
+
     /// Returns whether per-vault workspace state persistence is enabled (default `true`).
     #[must_use]
     pub(crate) fn is_workspace_state_enabled(&self) -> bool {
@@ -822,6 +831,9 @@ impl ConfigService {
     fn targets_vault_local(&self, scope: &ConfigScope, key: &str) -> bool {
         let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
             && key == "restore_workspace_state";
+        let is_vault_local_vault_watch = matches!(scope, ConfigScope::Module(name) if name == "app")
+            && key == "vault_watch_enabled"
+            && self.store.vault_local_id().is_some();
         let is_vault_local_exclusions = matches!(scope, ConfigScope::Module(name) if name == "core")
             && key == "excluded_paths"
             && self.store.vault_local_id().is_some();
@@ -831,6 +843,7 @@ impl ConfigService {
             && key.starts_with("webdav_")
             && self.store.vault_local_id().is_some();
         is_vault_local_restore
+            || is_vault_local_vault_watch
             || is_vault_local_exclusions
             || is_vault_local_history
             || is_vault_local_webdav

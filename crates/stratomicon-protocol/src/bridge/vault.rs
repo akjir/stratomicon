@@ -6,7 +6,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use stratomicon_core::{CoreApi, CoreReadSession};
+use stratomicon_core::{
+    CoreApi, CoreError, CoreReadSession, ExternalVaultChangeBatch, ExternalVaultReconcileReport,
+    MutationSource, VaultWatchTarget,
+};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::vault::{
@@ -156,6 +159,78 @@ impl CoreBridge {
         })
     }
 
+    /// Reconciles a coalesced external filesystem change batch strictly when the active vault
+    /// matches `expected_vault_epoch`, live watching is enabled, and no sync cycle is in flight.
+    ///
+    /// Returns `Ok(None)` when live watching is disabled for the active vault,
+    /// [`CoreError::StaleVaultEpoch`] when the vault closed or switched, and
+    /// [`CoreError::SyncInProgress`] when a `WebDAV` sync cycle is running so the caller can defer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on stale epoch, active sync deferral, lock poisoning, or index failure.
+    pub fn reconcile_external_changes_for_epoch(
+        &self,
+        expected_vault_epoch: u64,
+        batch: &ExternalVaultChangeBatch,
+        source: MutationSource,
+    ) -> Result<Option<ExternalVaultReconcileReport>, CoreBridgeError> {
+        self.mutate_core("reconcile_external_changes", |api| {
+            let Some(target) = api.vault_watch_target() else {
+                return Err(CoreError::StaleVaultEpoch);
+            };
+            if target.vault_epoch != expected_vault_epoch {
+                return Err(CoreError::StaleVaultEpoch);
+            }
+            if !target.watch_enabled {
+                return Ok(None);
+            }
+            if target.sync_in_progress {
+                return Err(CoreError::SyncInProgress);
+            }
+            api.reconcile_external_changes(batch, source).map(Some)
+        })
+    }
+
+    /// Runs an incremental full-vault external rescan strictly when the active vault matches
+    /// `expected_vault_epoch`, live watching is enabled, and no sync cycle is in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on stale epoch, active sync deferral, lock poisoning, or index failure.
+    pub fn reconcile_external_vault_rescan_for_epoch(
+        &self,
+        expected_vault_epoch: u64,
+        source: MutationSource,
+        force_emit_event: bool,
+    ) -> Result<Option<ExternalVaultReconcileReport>, CoreBridgeError> {
+        self.mutate_core("reconcile_external_vault_rescan", |api| {
+            let Some(target) = api.vault_watch_target() else {
+                return Err(CoreError::StaleVaultEpoch);
+            };
+            if target.vault_epoch != expected_vault_epoch {
+                return Err(CoreError::StaleVaultEpoch);
+            }
+            if !target.watch_enabled {
+                return Ok(None);
+            }
+            if target.sync_in_progress {
+                return Err(CoreError::SyncInProgress);
+            }
+            api.reconcile_external_vault_rescan(source, force_emit_event)
+                .map(Some)
+        })
+    }
+
+    /// Returns a lightweight, zero-I/O snapshot of the active vault's filesystem watch target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] when the internal state lock is poisoned.
+    pub fn vault_watch_target(&self) -> Result<Option<VaultWatchTarget>, CoreBridgeError> {
+        self.read_core("vault_watch_target", |core| Ok(core.vault_watch_target()))
+    }
+
     /// Removes a vault entry from the saved vault list without deleting files on disk.
     ///
     /// # Errors
@@ -214,5 +289,161 @@ impl CoreBridge {
     pub fn trim_memory(&self) -> Result<MemoryTrimReportDto, CoreBridgeError> {
         self.mutate_core("trim_memory", CoreApi::trim_memory)
             .map(MemoryTrimReportDto::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_core::{
+        ConfigScope, ConfigValue, ConfigureWebDavSyncRequest, CoreError, ExternalVaultChangeBatch,
+        MutationSource, RuntimeMode, WebDavSyncMode,
+    };
+
+    use super::*;
+
+    static BRIDGE_WATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = BRIDGE_WATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-bridge-watch-{tag}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn external_reconcile_bridge_guards_epoch_toggle_and_active_sync() {
+        let workspace = unique_temp_dir("guards");
+        let config_path = workspace.join("config.nom");
+        let vault_dir = workspace.join("vault");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let _ = bridge
+            .configure_config_path(&config_path)
+            .expect("configure config");
+        assert!(bridge
+            .vault_watch_target()
+            .expect("closed target")
+            .is_none());
+
+        let _ = bridge
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        let target = bridge
+            .vault_watch_target()
+            .expect("open target")
+            .expect("vault is open");
+        assert!(target.watch_enabled);
+        assert!(!target.sync_in_progress);
+
+        // Stale epoch rejects without reconciling.
+        let batch = ExternalVaultChangeBatch {
+            created_folders: Vec::new(),
+            deleted_folders: Vec::new(),
+            file_paths: vec!["Incoming.nom".to_owned()],
+            rescan_vault: false,
+        };
+        assert!(matches!(
+            bridge.reconcile_external_changes_for_epoch(
+                target.vault_epoch.saturating_add(99),
+                &batch,
+                MutationSource::FileWatcher,
+            ),
+            Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch))
+        ));
+
+        // Matching epoch reconciles and indexes newly added external .nom file.
+        fs::write(
+            vault_dir.join("Incoming.nom"),
+            "NOM 1.0.0\n\ndocument 6bRiDgE001 2026-12-29T10:10:00Z {\n}\n",
+        )
+        .expect("write Incoming.nom");
+        let applied = bridge
+            .reconcile_external_changes_for_epoch(
+                target.vault_epoch,
+                &batch,
+                MutationSource::FileWatcher,
+            )
+            .expect("matching epoch reconcile")
+            .expect("watch enabled");
+        assert_eq!(applied.entities_created, 1);
+
+        // While WebDAV sync is in progress, watcher reconciliation defers with SyncInProgress.
+        let prepared_sync = {
+            let mut core = bridge.lock_core().expect("lock core");
+            let _ = core
+                .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                    allow_insecure_local_http: true,
+                    base_path: "vault".to_owned(),
+                    bearer_token: None,
+                    clear_credentials: false,
+                    enabled: true,
+                    password: None,
+                    sync_interval_seconds: 300,
+                    sync_mode: WebDavSyncMode::Manual,
+                    url: "http://127.0.0.1:8080/dav".to_owned(),
+                    username: String::new(),
+                })
+                .expect("configure webdav");
+            core.prepare_sync_run("manual").expect("begin sync run")
+        };
+        assert!(matches!(
+            bridge.reconcile_external_changes_for_epoch(
+                target.vault_epoch,
+                &batch,
+                MutationSource::FileWatcher,
+            ),
+            Err(CoreBridgeError::Core(CoreError::SyncInProgress))
+        ));
+        assert!(matches!(
+            bridge.reconcile_external_vault_rescan_for_epoch(
+                target.vault_epoch,
+                MutationSource::FileWatcher,
+                false,
+            ),
+            Err(CoreBridgeError::Core(CoreError::SyncInProgress))
+        ));
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            core.commit_sync_run_failure(
+                &prepared_sync,
+                &CoreError::SyncRemoteUnavailable {
+                    detail: "test abort".to_owned(),
+                },
+            );
+        }
+
+        // Disabling app.vault_watch_enabled causes Ok(None) without error.
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            let _ = core
+                .set_config_option(
+                    ConfigScope::module("app").expect("app scope"),
+                    "vault_watch_enabled",
+                    ConfigValue::Bool(false),
+                )
+                .expect("disable watch");
+        }
+        assert!(bridge
+            .reconcile_external_changes_for_epoch(
+                target.vault_epoch,
+                &batch,
+                MutationSource::FileWatcher,
+            )
+            .expect("disabled watch")
+            .is_none());
+
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

@@ -18,6 +18,7 @@ mod system_fs;
 #[cfg(target_os = "android")]
 mod thumbnails_android;
 mod thumbnails_system;
+mod vault_watcher;
 mod window_state;
 
 use std::collections::BTreeMap;
@@ -141,14 +142,15 @@ pub fn try_run() -> Result<(), tauri::Error> {
     let app = commands::register_ipc_handlers(builder).build(context)?;
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
-            app_handle
-                .state::<AppState>()
-                .core()
-                .shutdown_thumbnail_workers();
+            let app_state = app_handle.state::<AppState>();
+            app_state.core().shutdown_thumbnail_workers();
             #[cfg(not(target_os = "android"))]
-            app_handle
-                .state::<platform_os::DesktopClipboardState>()
-                .cleanup();
+            {
+                app_state.shutdown_vault_watcher();
+                app_handle
+                    .state::<platform_os::DesktopClipboardState>()
+                    .cleanup();
+            }
         }
     });
     Ok(())
@@ -163,6 +165,11 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             return;
         }
         match event {
+            tauri::WindowEvent::Focused(true) => {
+                window
+                    .state::<AppState>()
+                    .notify_vault_watcher_window_focused();
+            }
             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                 handle_desktop_window_geometry_event(window);
             }

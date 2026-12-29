@@ -39,6 +39,9 @@ pub(crate) const CAPABILITY_IOS_ARCHITECTED_UNTESTED: u8 = 1 << 3;
 /// Capability bit indicating support for revealing vault files and directories in a desktop file explorer.
 pub(crate) const CAPABILITY_REVEAL_IN_EXPLORER: u8 = 1 << 4;
 
+/// Capability bit indicating support for desktop live vault filesystem watching (`Windows` / `Linux`).
+pub(crate) const CAPABILITY_VAULT_WATCHER: u8 = 1 << 5;
+
 /// Serializable file-extension filter group passed from the frontend to native file dialogs.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,7 +110,7 @@ pub struct OsClipboardSnapshotDto {
 ///
 /// Stores capability flags in a compact bitmask (`P-MASK-SAFE`) and serializes flat camelCase JSON
 /// fields (`externalOpenSupported`, `fileChooserSupported`, `folderPickerSupported`,
-/// `iosArchitectedUntested`, `platform`, `revealInExplorerSupported`).
+/// `iosArchitectedUntested`, `platform`, `revealInExplorerSupported`, `vaultWatcherSupported`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlatformCapabilitiesDto {
     flags: u8,
@@ -156,6 +159,12 @@ impl PlatformCapabilitiesDto {
     pub const fn reveal_in_explorer_supported(self) -> bool {
         (self.flags & CAPABILITY_REVEAL_IN_EXPLORER) != 0
     }
+
+    /// Returns true when desktop live vault filesystem watching is supported on this target.
+    #[must_use]
+    pub const fn vault_watcher_supported(self) -> bool {
+        (self.flags & CAPABILITY_VAULT_WATCHER) != 0
+    }
 }
 
 impl Serialize for PlatformCapabilitiesDto {
@@ -163,7 +172,7 @@ impl Serialize for PlatformCapabilitiesDto {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("PlatformCapabilitiesDto", 6)?;
+        let mut state = serializer.serialize_struct("PlatformCapabilitiesDto", 7)?;
         state.serialize_field("externalOpenSupported", &self.external_open_supported())?;
         state.serialize_field("fileChooserSupported", &self.file_chooser_supported())?;
         state.serialize_field("folderPickerSupported", &self.folder_picker_supported())?;
@@ -173,6 +182,7 @@ impl Serialize for PlatformCapabilitiesDto {
             "revealInExplorerSupported",
             &self.reveal_in_explorer_supported(),
         )?;
+        state.serialize_field("vaultWatcherSupported", &self.vault_watcher_supported())?;
         state.end()
     }
 }

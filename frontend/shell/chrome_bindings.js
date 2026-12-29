@@ -185,18 +185,20 @@ export function createWindowChromeController(context) {
         state,
     } = context;
 
-    const syncFolderPickerCapability = () => {
+    const syncPlatformCapabilities = () => {
         const folderPickerSupported =
             state.platformCapabilities !== null
                 ? Boolean(state.platformCapabilities.folderPickerSupported)
                 : Boolean(state.windowState.available);
         getVaultController()?.setFolderPickerAvailable(folderPickerSupported);
+        const vaultWatcherSupported = Boolean(state.platformCapabilities?.vaultWatcherSupported);
+        getSettingsController()?.setVaultWatchSupported?.(vaultWatcherSupported);
     };
 
     const syncWindowChrome = () => {
         syncWindowChromeAttributes(documentObject, state.windowState);
         getSettingsController()?.setWindowState(state.windowState);
-        syncFolderPickerCapability();
+        syncPlatformCapabilities();
         onWindowStateSynced?.();
     };
 
@@ -206,7 +208,7 @@ export function createWindowChromeController(context) {
         }
         if (typeof state.transport?.getPlatformCapabilities !== "function") {
             state.platformCapabilities = null;
-            syncFolderPickerCapability();
+            syncPlatformCapabilities();
             return null;
         }
         try {
@@ -222,7 +224,7 @@ export function createWindowChromeController(context) {
             state.platformCapabilities = null;
         }
         if (!state.disposed) {
-            syncFolderPickerCapability();
+            syncPlatformCapabilities();
         }
         return state.platformCapabilities;
     };

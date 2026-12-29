@@ -687,3 +687,252 @@ fn with_mutation_source_restores_active_source_after_unwinding_panic() {
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+#[test]
+fn external_reconcile_short_circuits_unchanged_nom_and_preserves_moves_folders_and_rescans() {
+    use stratomicon_core::{
+        ConfigScope, ConfigValue, ExternalVaultChangeBatch, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS,
+    };
+
+    let workspace = unique_temp_dir("external-reconcile-batch");
+    let config_path = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_config_path(&config_path)
+        .expect("configure config");
+    assert!(core.vault_watch_target().is_none());
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let initial_target = core.vault_watch_target().expect("open vault watch target");
+    assert!(initial_target.watch_enabled, "watch_enabled defaults true");
+    assert!(!initial_target.sync_in_progress);
+
+    // 1. Revision-gated idempotency: unchanged .nom bytes produce Unchanged and zero new events.
+    let raw_v1 = "NOM 1.0.0\n\ndocument 3iDeMp0t01 2026-12-29T10:00:00Z {\n}\n";
+    let alpha_path = vault_dir.join("Alpha.nom");
+    fs::write(&alpha_path, raw_v1).expect("write Alpha.nom");
+    let created = core
+        .reconcile_external_file_change("Alpha.nom", MutationSource::FileWatcher)
+        .expect("initial create");
+    assert!(matches!(
+        created,
+        ExternalFileReconcileOutcome::EntityCreated { .. }
+    ));
+
+    let seq_after_create = core.current_event_seq();
+    let repeated = core
+        .reconcile_external_file_change("Alpha.nom", MutationSource::FileWatcher)
+        .expect("idempotent repeat");
+    assert_eq!(
+        repeated,
+        ExternalFileReconcileOutcome::Unchanged,
+        "identical on-disk bytes must short-circuit without re-upserting SQLite"
+    );
+    assert_eq!(
+        core.current_event_seq(),
+        seq_after_create,
+        "unchanged .nom reconcile must emit zero redundant CoreEvents"
+    );
+
+    // 2. Move-preserving batch ordering: existing file reconciled before deleted old path -> EntityMoved.
+    let renamed_path = vault_dir.join("Beta.nom");
+    fs::rename(&alpha_path, &renamed_path).expect("rename Alpha -> Beta");
+    let seq_before_move = core.current_event_seq();
+    let move_report = core
+        .reconcile_external_changes(
+            &ExternalVaultChangeBatch {
+                created_folders: Vec::new(),
+                deleted_folders: Vec::new(),
+                file_paths: vec!["Alpha.nom".to_owned(), "Beta.nom".to_owned()],
+                rescan_vault: false,
+            },
+            MutationSource::FileWatcher,
+        )
+        .expect("reconcile external move batch");
+    assert_eq!(move_report.entities_moved, 1);
+    assert_eq!(move_report.entities_deleted, 0);
+    assert_eq!(move_report.unchanged, 1);
+    let move_events = match core.events_since(seq_before_move) {
+        EventReplay::Events(list) => list,
+        EventReplay::ResyncRequired { .. } => Vec::new(),
+    };
+    assert_eq!(
+        move_events.len(),
+        1,
+        "external rename must emit one EntityMoved without spurious EntityDeleted"
+    );
+    assert!(matches!(
+        &move_events[0].event,
+        CoreEvent::EntityMoved {
+            entity_id,
+            old_relative_path,
+            new_relative_path,
+            ..
+        } if entity_id == "3iDeMp0t01"
+            && old_relative_path == "Alpha.nom"
+            && new_relative_path == "Beta.nom"
+    ));
+
+    // 3. External folder create and folder delete with indexed children cleanup.
+    let nested_dir = vault_dir.join("Projects").join("Q4");
+    fs::create_dir_all(&nested_dir).expect("create nested dir");
+    let nested_note = nested_dir.join("Plan.nom");
+    fs::write(
+        &nested_note,
+        "NOM 1.0.0\n\ndocument 4pLaN00001 2026-12-29T10:01:00Z {\n}\n",
+    )
+    .expect("write nested note");
+    let create_folder_report = core
+        .reconcile_external_changes(
+            &ExternalVaultChangeBatch {
+                created_folders: vec!["Projects/Q4".to_owned()],
+                deleted_folders: Vec::new(),
+                file_paths: vec!["Projects/Q4/Plan.nom".to_owned()],
+                rescan_vault: false,
+            },
+            MutationSource::FileWatcher,
+        )
+        .expect("reconcile folder + file create");
+    assert_eq!(create_folder_report.folders_created, 1);
+    assert_eq!(create_folder_report.entities_created, 1);
+
+    fs::remove_dir_all(vault_dir.join("Projects")).expect("remove Projects subtree");
+    let seq_before_folder_del = core.current_event_seq();
+    let delete_folder_report = core
+        .reconcile_external_changes(
+            &ExternalVaultChangeBatch {
+                created_folders: Vec::new(),
+                deleted_folders: vec!["Projects".to_owned()],
+                file_paths: Vec::new(),
+                rescan_vault: false,
+            },
+            MutationSource::FileWatcher,
+        )
+        .expect("reconcile deleted folder");
+    assert_eq!(delete_folder_report.entities_deleted, 1);
+    assert_eq!(delete_folder_report.folders_deleted, 1);
+    assert!(matches!(
+        core.get_entity("4pLaN00001"),
+        Err(CoreError::EntityNotFound)
+    ));
+    let folder_del_events = match core.events_since(seq_before_folder_del) {
+        EventReplay::Events(list) => list,
+        EventReplay::ResyncRequired { .. } => Vec::new(),
+    };
+    assert!(folder_del_events.iter().any(|env| matches!(
+        &env.event,
+        CoreEvent::FolderDeleted { relative_path } if relative_path == "Projects"
+    )));
+
+    // 4. Speculative rescan (force_emit_event = false) emits zero events when unchanged, and
+    // bulk burst exceeding MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS escalates to IndexRebuilt.
+    let seq_before_noop_rescan = core.current_event_seq();
+    let noop_rescan = core
+        .reconcile_external_vault_rescan(MutationSource::FileWatcher, false)
+        .expect("noop rescan");
+    assert!(!noop_rescan.rescan_performed);
+    assert_eq!(core.current_event_seq(), seq_before_noop_rescan);
+
+    fs::write(
+        vault_dir.join("BulkAdded.nom"),
+        "NOM 1.0.0\n\ndocument 5bUlKaDd01 2026-12-29T10:02:00Z {\n}\n",
+    )
+    .expect("write BulkAdded.nom");
+    let overflow_paths: Vec<String> = (0..=MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS)
+        .map(|index| format!("bulk_{index}.nom"))
+        .collect();
+    let seq_before_bulk = core.current_event_seq();
+    let bulk_report = core
+        .reconcile_external_changes(
+            &ExternalVaultChangeBatch {
+                created_folders: Vec::new(),
+                deleted_folders: Vec::new(),
+                file_paths: overflow_paths,
+                rescan_vault: false,
+            },
+            MutationSource::FileWatcher,
+        )
+        .expect("bulk rescan escalation");
+    assert!(bulk_report.rescan_performed);
+    assert!(
+        core.get_entity("5bUlKaDd01").is_ok(),
+        "bulk rescan must index newly discovered .nom files"
+    );
+    let bulk_events = match core.events_since(seq_before_bulk) {
+        EventReplay::Events(list) => list,
+        EventReplay::ResyncRequired { .. } => Vec::new(),
+    };
+    assert_eq!(bulk_events.len(), 1);
+    assert!(matches!(
+        bulk_events[0].event,
+        CoreEvent::IndexRebuilt { .. }
+    ));
+
+    // 5. Nested external folder deletions deduplicate child entity reconciliation.
+    fs::create_dir_all(vault_dir.join("parent").join("child")).expect("create nested dirs");
+    fs::write(
+        vault_dir.join("parent/child/Nested.nom"),
+        "NOM 1.0.0\n\ndocument 6nEsTeD001 2026-12-29T10:15:00Z {\n}\n",
+    )
+    .expect("write Nested.nom");
+    let _ = core
+        .reconcile_external_file_change("parent/child/Nested.nom", MutationSource::FileWatcher)
+        .expect("index Nested.nom");
+    fs::remove_dir_all(vault_dir.join("parent")).expect("remove nested dirs");
+    let nested_delete_report = core
+        .reconcile_external_changes(
+            &ExternalVaultChangeBatch {
+                created_folders: Vec::new(),
+                deleted_folders: vec!["parent".to_owned(), "parent/child".to_owned()],
+                file_paths: Vec::new(),
+                rescan_vault: false,
+            },
+            MutationSource::FileWatcher,
+        )
+        .expect("reconcile nested deleted folders");
+    assert_eq!(
+        nested_delete_report.entities_deleted, 1,
+        "nested folder deletions must count and delete each child entity once"
+    );
+    assert!(core.get_entity("6nEsTeD001").is_err());
+
+    // 6. Non-.nom symlinks pointing outside the vault emit zero events (fail closed as Unchanged).
+    #[cfg(unix)]
+    {
+        let outside_file = workspace.join("outside-secret.txt");
+        fs::write(&outside_file, "outside").expect("write outside file");
+        std::os::unix::fs::symlink(&outside_file, vault_dir.join("escape.txt"))
+            .expect("create non-nom symlink");
+        let seq_before_symlink = core.current_event_seq();
+        let outcome = core
+            .reconcile_external_file_change("escape.txt", MutationSource::FileWatcher)
+            .expect("symlink reconcile fails closed");
+        assert_eq!(outcome, ExternalFileReconcileOutcome::Unchanged);
+        assert_eq!(
+            core.current_event_seq(),
+            seq_before_symlink,
+            "non-.nom symlink must never emit a fake VaultFileChanged event"
+        );
+    }
+
+    // 7. Per-vault app.vault_watch_enabled override persists cleanly in vault_local.
+    let _ = core
+        .set_config_option(
+            ConfigScope::module("app").expect("app scope"),
+            "vault_watch_enabled",
+            ConfigValue::Bool(false),
+        )
+        .expect("disable vault_watch_enabled for active vault");
+    assert!(
+        !core
+            .vault_watch_target()
+            .expect("target after disable")
+            .watch_enabled
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}

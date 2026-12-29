@@ -2396,6 +2396,7 @@ interface ShellHostState {
     transport: StratomiconTransport | null;
     vaultSnapshot: VaultSnapshot | null;
     vaultTransitionGeneration: number;
+    vaultWatchEnabled: boolean;
     windowActiveEntities: Map<string, Readonly<ShellActiveEntityInfo>>;
     windowCloseRequestedUnsubscribe: (() => void) | null;
     windowHeaderMode: "auto" | "pinned";
@@ -2455,6 +2456,8 @@ interface ShellSettingsController {
         hasActiveVault?: boolean,
         vaultKey?: string | null
     ) => void;
+    setVaultWatchEnabled?: (enabled: boolean, hasActiveVault?: boolean) => void;
+    setVaultWatchSupported?: (supported: boolean) => void;
     setWindowHeaderMode?: (mode: "auto" | "pinned") => void;
     setWindowHoverFocus?: (enabled: boolean) => void;
     setWindowState: (windowState: WindowState) => void;

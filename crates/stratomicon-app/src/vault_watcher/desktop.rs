@@ -1,0 +1,1064 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Desktop `notify`-backed live vault filesystem watcher (`Windows` and `Linux`).
+//!
+//! - **Lock ordering:** Never acquires `CoreApi` inside `EventCallback`, `notify` callbacks, or
+//!   while holding `driver_slot` / `inbox`. All `CoreBridge` calls run exclusively on the
+//!   dedicated `stratomicon-vault-watcher` thread after releasing local locks.
+//! - **Windows teardown safety:** `VaultClosing` and `VaultClosed` synchronously detach and drop
+//!   the active [`RecommendedWatcher`] via `driver_slot` before `close_vault` returns so Windows
+//!   vault rename/move/cleanup never hits `ERROR_SHARING_VIOLATION`.
+//! - **Linux `inotify` hygiene:** Attaches `RecursiveMode::NonRecursive` exclusively to verified
+//!   non-hidden, non-excluded, non-symlink directories (skipping `.git/`, `.stratomicon/`, and
+//!   `core.excluded_paths` at the kernel level) up to `MAX_VAULT_WATCH_DIRS`.
+
+use std::collections::VecDeque;
+use std::fs::{self, Metadata};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use notify::{Event, EventKind, RecommendedWatcher};
+#[cfg(not(windows))]
+use notify::{RecursiveMode, Watcher};
+use stratomicon_core::{
+    CoreError, CoreEvent, CoreEventEnvelope, ExternalVaultChangeBatch, LogLevel, LogSubsystem,
+    MutationSource, VaultFileChangeKind, VaultWatchTarget,
+};
+use stratomicon_protocol::{CoreBridge, CoreBridgeError};
+
+use super::normalize_vault_relative_path;
+use super::platform::{
+    collect_known_folders_off_lock, configure_platform_watches, is_symlink_or_reparse_point_local,
+    scan_new_directory_subtree,
+};
+#[cfg(not(windows))]
+use super::platform::{collect_linux_watch_dirs, MAX_VAULT_WATCH_DIRS};
+use super::state::{
+    config_change_affects_watcher, is_same_or_descendant_folder, InboxWaitOutcome, RawFsEvent,
+    SelfEchoRecord, WorkerInbox, WorkerState, MAX_ECHO_RECORDS,
+};
+
+/// Default trailing-edge debounce window coalescing atomic saves and multi-file bursts (`300 ms`).
+const DEFAULT_VAULT_WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// Maximum queued raw OS `notify` events before escalating losslessly to a vault rescan.
+const MAX_RAW_FS_EVENTS: usize = 2_048;
+
+/// Delayed retry backoff for paths that hit a transient OS sharing/lock violation (`250 ms`).
+const TRANSIENT_IO_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Active desktop vault watcher coordinator shared between `AppState`, `CoreApi` event hooks, and
+/// the single background worker thread.
+pub(super) struct DesktopVaultWatcher {
+    bridge: CoreBridge,
+    debounce: Duration,
+    driver_slot: Mutex<Option<RecommendedWatcher>>,
+    inbox: Mutex<WorkerInbox>,
+    inbox_wakeup: Condvar,
+    is_watching_flag: AtomicBool,
+    watched_dirs_count: AtomicUsize,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DesktopVaultWatcher {
+    /// Creates and subscribes a desktop vault watcher with [`DEFAULT_VAULT_WATCH_DEBOUNCE`].
+    pub(super) fn new(bridge: &CoreBridge) -> Arc<Self> {
+        Self::new_with_debounce(bridge, DEFAULT_VAULT_WATCH_DEBOUNCE)
+    }
+
+    /// Creates and subscribes a desktop vault watcher with an explicit trailing-edge debounce.
+    pub(super) fn new_with_debounce(bridge: &CoreBridge, debounce: Duration) -> Arc<Self> {
+        let watcher = Arc::new(Self {
+            bridge: bridge.clone(),
+            debounce,
+            driver_slot: Mutex::new(None),
+            inbox: Mutex::new(WorkerInbox::new()),
+            inbox_wakeup: Condvar::new(),
+            is_watching_flag: AtomicBool::new(false),
+            watched_dirs_count: AtomicUsize::new(0),
+            worker_handle: Mutex::new(None),
+        });
+
+        let weak_self = Arc::downgrade(&watcher);
+        let callback = Arc::new(move |envelope: &CoreEventEnvelope| {
+            if let Some(active) = weak_self.upgrade() {
+                active.handle_core_event(envelope);
+            }
+        });
+        let _ = bridge.subscribe_events(callback);
+
+        // If a vault is already open when the watcher is constructed (for example in tests),
+        // synchronize immediately so watching starts without waiting for a new VaultOpened event.
+        if bridge
+            .vault_watch_target()
+            .ok()
+            .flatten()
+            .is_some_and(|target| target.watch_enabled)
+        {
+            watcher.ensure_worker_started();
+            watcher.signal_target_sync();
+        }
+
+        watcher
+    }
+
+    /// Returns true when an OS filesystem watcher handle is currently attached.
+    #[cfg(test)]
+    pub(super) fn is_watching(&self) -> bool {
+        self.is_watching_flag.load(Ordering::Acquire)
+    }
+
+    /// Requests a focus catch-up check when the main desktop window regains focus.
+    pub(super) fn notify_window_focused(&self) {
+        let Ok(mut guard) = self.inbox.lock() else {
+            return;
+        };
+        if guard.shutdown {
+            return;
+        }
+        guard.window_focused = true;
+        self.inbox_wakeup.notify_one();
+    }
+
+    /// Stops all OS watcher handles immediately and joins the background worker thread.
+    pub(super) fn shutdown(&self) {
+        self.detach_driver_sync();
+        if let Ok(mut guard) = self.inbox.lock() {
+            guard.shutdown = true;
+            self.inbox_wakeup.notify_one();
+        }
+        let handle = self
+            .worker_handle
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(join_handle) = handle {
+            if join_handle.thread().id() != thread::current().id() {
+                let _ = join_handle.join();
+            }
+        }
+    }
+
+    /// Returns the number of OS watched directories currently registered.
+    #[cfg(test)]
+    pub(super) fn watched_dir_count(&self) -> usize {
+        self.watched_dirs_count.load(Ordering::Acquire)
+    }
+
+    /// Synchronously detaches and drops the active OS watcher driver outside all locks.
+    fn detach_driver_sync(&self) {
+        let dropped = self
+            .driver_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        self.is_watching_flag.store(false, Ordering::Release);
+        self.watched_dirs_count.store(0, Ordering::Release);
+        drop(dropped);
+    }
+
+    /// Lazily spawns the background watcher worker thread once when first needed.
+    fn ensure_worker_started(self: &Arc<Self>) {
+        let Ok(mut slot) = self.worker_handle.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        if self.inbox.lock().is_ok_and(|guard| guard.shutdown) {
+            return;
+        }
+        let worker_self = Arc::clone(self);
+        if let Ok(handle) = thread::Builder::new()
+            .name("stratomicon-vault-watcher".to_owned())
+            .spawn(move || worker_self.run_worker_loop())
+        {
+            *slot = Some(handle);
+        }
+    }
+
+    /// Non-blocking `CoreApi` event observer updating lossless lifecycle flags and echo records.
+    ///
+    /// Runs synchronously inside `CoreApi` while `Mutex<CoreApi>` is held; must never re-lock
+    /// `CoreApi` or block on I/O.
+    fn handle_core_event(self: &Arc<Self>, envelope: &CoreEventEnvelope) {
+        let now = Instant::now();
+        match &envelope.event {
+            CoreEvent::VaultClosing { .. } | CoreEvent::VaultClosed { .. } => {
+                // Release OS handles synchronously before close_vault returns so Windows vault
+                // rename/move/cleanup never hits ERROR_SHARING_VIOLATION.
+                self.detach_driver_sync();
+                if let Ok(mut guard) = self.inbox.lock() {
+                    guard.sync_vault_target = true;
+                    guard.raw_fs_events.clear();
+                    guard.overflow_rescan = false;
+                    guard.echo_records.clear();
+                    guard.sync_in_progress_hint = Some(false);
+                    self.inbox_wakeup.notify_one();
+                }
+            }
+            CoreEvent::VaultOpened { .. } => {
+                self.ensure_worker_started();
+                if let Ok(mut guard) = self.inbox.lock() {
+                    guard.sync_vault_target = true;
+                    guard.sync_in_progress_hint = Some(false);
+                    self.inbox_wakeup.notify_one();
+                }
+            }
+            CoreEvent::ConfigChanged { scope, keys } => {
+                if config_change_affects_watcher(scope, keys) {
+                    self.ensure_worker_started();
+                    self.signal_target_sync();
+                }
+            }
+            CoreEvent::SyncStarted { .. } => {
+                if let Ok(mut guard) = self.inbox.lock() {
+                    guard.sync_in_progress_hint = Some(true);
+                    self.inbox_wakeup.notify_one();
+                }
+            }
+            CoreEvent::SyncCompleted { .. } | CoreEvent::SyncFailed { .. } => {
+                if let Ok(mut guard) = self.inbox.lock() {
+                    guard.sync_in_progress_hint = Some(false);
+                    guard.sync_vault_target = true;
+                    self.inbox_wakeup.notify_one();
+                }
+            }
+            other if envelope.source != MutationSource::FileWatcher => {
+                self.record_non_watcher_echo(other, envelope.vault_epoch, now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Enqueues a raw OS `notify` event from the watcher driver callback without locking `CoreApi`.
+    fn push_raw_notify_event(&self, watch_epoch: u64, result: notify::Result<Event>) {
+        let Ok(mut guard) = self.inbox.lock() else {
+            return;
+        };
+        if guard.shutdown {
+            return;
+        }
+        if let Ok(event) = result {
+            if event.need_rescan() || matches!(event.kind, EventKind::Access(_)) {
+                if event.need_rescan() {
+                    guard.overflow_rescan = true;
+                    self.inbox_wakeup.notify_one();
+                }
+                return;
+            }
+            if guard.raw_fs_events.len() >= MAX_RAW_FS_EVENTS {
+                guard.raw_fs_events.clear();
+                guard.overflow_rescan = true;
+            } else {
+                guard.raw_fs_events.push_back(RawFsEvent {
+                    event,
+                    vault_epoch: watch_epoch,
+                });
+            }
+            self.inbox_wakeup.notify_one();
+        } else {
+            guard.overflow_rescan = true;
+            self.inbox_wakeup.notify_one();
+        }
+    }
+
+    /// Records a self-originated non-`FileWatcher` domain event into the bounded echo inbox.
+    fn record_non_watcher_echo(&self, event: &CoreEvent, vault_epoch: u64, now: Instant) {
+        let mut records: Vec<SelfEchoRecord> = Vec::new();
+        match event {
+            CoreEvent::EntityCreated {
+                relative_path,
+                revision,
+                ..
+            }
+            | CoreEvent::EntityUpdated {
+                relative_path,
+                revision,
+                ..
+            } => {
+                records.push(SelfEchoRecord::file(
+                    vault_epoch,
+                    relative_path,
+                    false,
+                    revision.clone(),
+                    now,
+                ));
+            }
+            CoreEvent::EntityDeleted { relative_path, .. } => {
+                records.push(SelfEchoRecord::file(
+                    vault_epoch,
+                    relative_path,
+                    true,
+                    None,
+                    now,
+                ));
+            }
+            CoreEvent::EntityMoved {
+                old_relative_path,
+                new_relative_path,
+                ..
+            }
+            | CoreEvent::VaultFileMoved {
+                old_relative_path,
+                new_relative_path,
+            } => {
+                records.push(SelfEchoRecord::file(
+                    vault_epoch,
+                    old_relative_path,
+                    true,
+                    None,
+                    now,
+                ));
+                records.push(SelfEchoRecord::file(
+                    vault_epoch,
+                    new_relative_path,
+                    false,
+                    None,
+                    now,
+                ));
+            }
+            CoreEvent::VaultFileChanged {
+                change_kind,
+                relative_path,
+                revision,
+            } => {
+                records.push(SelfEchoRecord::file(
+                    vault_epoch,
+                    relative_path,
+                    *change_kind == VaultFileChangeKind::Deleted,
+                    revision.clone(),
+                    now,
+                ));
+            }
+            CoreEvent::FolderCreated { relative_path } => {
+                records.push(SelfEchoRecord::folder(
+                    vault_epoch,
+                    relative_path,
+                    false,
+                    now,
+                ));
+            }
+            CoreEvent::FolderDeleted { relative_path } => {
+                records.push(SelfEchoRecord::folder(
+                    vault_epoch,
+                    relative_path,
+                    true,
+                    now,
+                ));
+            }
+            CoreEvent::FolderRenamed {
+                old_relative_path,
+                new_relative_path,
+            } => {
+                records.push(SelfEchoRecord::folder(
+                    vault_epoch,
+                    old_relative_path,
+                    true,
+                    now,
+                ));
+                records.push(SelfEchoRecord::folder(
+                    vault_epoch,
+                    new_relative_path,
+                    false,
+                    now,
+                ));
+            }
+            _ => return,
+        }
+
+        if let Ok(mut guard) = self.inbox.lock() {
+            if guard.shutdown {
+                return;
+            }
+            for record in records {
+                if guard.echo_records.len() >= MAX_ECHO_RECORDS {
+                    let _ = guard.echo_records.pop_front();
+                }
+                guard.echo_records.push_back(record);
+            }
+        }
+    }
+
+    /// Main background worker loop coalescing OS events, maintaining platform watches, and calling
+    /// epoch-guarded [`CoreBridge`] reconciliation strictly off all local locks.
+    fn run_worker_loop(self: &Arc<Self>) {
+        let mut worker = WorkerState::new();
+        loop {
+            let drained = match self.wait_for_inbox_activity(worker.next_deadline()) {
+                InboxWaitOutcome::Shutdown => break,
+                InboxWaitOutcome::Activity(drained) => drained,
+            };
+
+            let now = Instant::now();
+            worker.apply_echo_records(drained.echo_records, now);
+            if let Some(in_progress) = drained.sync_in_progress_hint {
+                worker.sync_in_progress = in_progress;
+                if !in_progress && !worker.pending.is_empty() {
+                    worker.schedule_flush(now + self.debounce);
+                }
+            }
+
+            if drained.sync_vault_target {
+                self.reconcile_watch_target(&mut worker);
+            }
+
+            if drained.overflow_rescan && worker.active_target.is_some() {
+                worker.pending.rescan_vault = true;
+                worker.needs_focus_catchup = true;
+                worker.schedule_flush(now + self.debounce);
+            }
+
+            if !drained.raw_fs_events.is_empty() {
+                self.ingest_raw_fs_events(&mut worker, drained.raw_fs_events, now);
+            }
+
+            if drained.window_focused {
+                self.handle_window_focused(&mut worker);
+            }
+
+            if worker.should_flush_pending(now) {
+                self.flush_pending_changes(&mut worker, now);
+            }
+
+            if worker.should_flush_retry(now) {
+                self.flush_retry_paths(&mut worker);
+            }
+        }
+        self.detach_driver_sync();
+    }
+
+    /// Reconciles active OS watcher attachment against `CoreBridge::vault_watch_target()`.
+    fn reconcile_watch_target(self: &Arc<Self>, worker: &mut WorkerState) {
+        let Ok(next_target) = self.bridge.vault_watch_target() else {
+            self.detach_driver_sync();
+            worker.reset_for_detach();
+            return;
+        };
+
+        let Some(target) = next_target else {
+            if worker.active_target.is_some() || self.is_watching_flag.load(Ordering::Acquire) {
+                self.detach_driver_sync();
+                worker.reset_for_detach();
+                self.log_watcher_event(LogLevel::Debug, "vault_watcher.stopped", "vault_closed", 0);
+            }
+            return;
+        };
+
+        worker.sync_in_progress = target.sync_in_progress;
+        let previous_epoch = worker.last_seen_epoch;
+        let previous_enabled = worker.last_seen_enabled;
+        worker.last_seen_epoch = Some(target.vault_epoch);
+        worker.last_seen_enabled = Some(target.watch_enabled);
+
+        if !target.watch_enabled {
+            if worker.active_target.is_some() || self.is_watching_flag.load(Ordering::Acquire) {
+                self.detach_driver_sync();
+                worker.reset_for_detach();
+                self.log_watcher_event(
+                    LogLevel::Info,
+                    "vault_watcher.stopped",
+                    "disabled_by_config",
+                    0,
+                );
+            }
+            return;
+        }
+
+        let same_attached_vault = worker.active_target.as_ref().is_some_and(|current| {
+            current.vault_epoch == target.vault_epoch
+                && current.canonical_root == target.canonical_root
+        }) && self.is_watching_flag.load(Ordering::Acquire);
+
+        if same_attached_vault {
+            let exclusions_changed = worker.active_target.as_ref().is_some_and(|current| {
+                current.exclusions.fingerprint() != target.exclusions.fingerprint()
+            });
+            if exclusions_changed {
+                worker.active_target = Some(target.clone());
+                self.refresh_attached_watches_for_exclusions(worker, &target);
+            }
+            return;
+        }
+
+        // Attach a fresh OS watcher for this vault epoch.
+        self.detach_driver_sync();
+        worker.reset_for_detach();
+        let attached = self.attach_os_driver(worker, &target);
+        if attached {
+            worker.active_target = Some(target.clone());
+            // Mirror TierTask's false -> true toggle catch-up in the same vault without noisy events.
+            let re_enabled_same_vault =
+                previous_epoch == Some(target.vault_epoch) && previous_enabled == Some(false);
+            if re_enabled_same_vault {
+                if worker.sync_in_progress {
+                    worker.pending.rescan_vault = true;
+                } else {
+                    let _ = self.bridge.reconcile_external_vault_rescan_for_epoch(
+                        target.vault_epoch,
+                        MutationSource::FileWatcher,
+                        false,
+                    );
+                }
+            }
+        } else {
+            worker.active_target = Some(target);
+            worker.degraded = true;
+            worker.needs_focus_catchup = true;
+        }
+    }
+
+    /// Creates and installs the OS `notify::RecommendedWatcher` for `target`.
+    fn attach_os_driver(
+        self: &Arc<Self>,
+        worker: &mut WorkerState,
+        target: &VaultWatchTarget,
+    ) -> bool {
+        let watch_epoch = target.vault_epoch;
+        let weak_self = Arc::downgrade(self);
+        let Ok(mut driver) = notify::recommended_watcher(move |result: notify::Result<Event>| {
+            if let Some(active) = weak_self.upgrade() {
+                active.push_raw_notify_event(watch_epoch, result);
+            }
+        }) else {
+            self.log_watcher_event(
+                LogLevel::Warn,
+                "vault_watcher.degraded",
+                "driver_init_failed",
+                0,
+            );
+            return false;
+        };
+
+        let configured = configure_platform_watches(&mut driver, target);
+        worker.known_folders = configured.known_folders;
+        #[cfg(not(windows))]
+        {
+            worker.watched_dirs = configured.watched_dirs;
+        }
+        let watched_count = configured.attached_count;
+        let degraded = configured.degraded;
+
+        let previous_driver = self
+            .driver_slot
+            .lock()
+            .ok()
+            .map(|mut slot| slot.replace(driver));
+        drop(previous_driver);
+
+        if watched_count == 0 {
+            self.detach_driver_sync();
+            self.log_watcher_event(
+                LogLevel::Warn,
+                "vault_watcher.degraded",
+                "root_watch_failed",
+                0,
+            );
+            return false;
+        }
+
+        self.watched_dirs_count
+            .store(watched_count, Ordering::Release);
+        self.is_watching_flag.store(true, Ordering::Release);
+        worker.degraded = degraded;
+        if degraded {
+            worker.needs_focus_catchup = true;
+            self.log_watcher_event(
+                LogLevel::Warn,
+                "vault_watcher.degraded",
+                "watch_limit_or_partial_attach",
+                watched_count,
+            );
+        } else {
+            self.log_watcher_event(
+                LogLevel::Info,
+                "vault_watcher.started",
+                if cfg!(windows) {
+                    "windows_recursive"
+                } else {
+                    "linux_selective_non_recursive"
+                },
+                watched_count,
+            );
+        }
+        true
+    }
+
+    /// Updates Linux selective directory watches and `known_folders` when `core.excluded_paths` changes.
+    fn refresh_attached_watches_for_exclusions(
+        &self,
+        worker: &mut WorkerState,
+        target: &VaultWatchTarget,
+    ) {
+        if !self.is_watching_flag.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            worker.known_folders =
+                collect_known_folders_off_lock(&target.canonical_root, &target.exclusions);
+        }
+        #[cfg(not(windows))]
+        {
+            let Ok(mut slot) = self.driver_slot.lock() else {
+                return;
+            };
+            let Some(active_driver) = slot.as_mut() else {
+                return;
+            };
+            let (desired_dirs, known_folders, truncated) =
+                collect_linux_watch_dirs(&target.canonical_root, &target.exclusions);
+            worker.known_folders = known_folders;
+
+            let removed: Vec<PathBuf> = worker
+                .watched_dirs
+                .keys()
+                .filter(|existing| !desired_dirs.contains_key(*existing))
+                .cloned()
+                .collect();
+            for old_dir in removed {
+                let _ = active_driver.unwatch(&old_dir);
+                worker.watched_dirs.remove(&old_dir);
+            }
+
+            let mut attach_failed = false;
+            for (new_dir, relative_folder) in desired_dirs {
+                if worker.watched_dirs.contains_key(&new_dir) {
+                    continue;
+                }
+                if active_driver
+                    .watch(&new_dir, RecursiveMode::NonRecursive)
+                    .is_ok()
+                {
+                    worker.watched_dirs.insert(new_dir, relative_folder);
+                } else {
+                    attach_failed = true;
+                    break;
+                }
+            }
+            let count = worker.watched_dirs.len();
+            self.watched_dirs_count.store(count, Ordering::Release);
+            worker.degraded = truncated || attach_failed;
+            if worker.degraded {
+                worker.needs_focus_catchup = true;
+            }
+        }
+    }
+
+    /// Processes drained raw OS `notify` events, updating directory watches and pending batch state.
+    fn ingest_raw_fs_events(
+        &self,
+        worker: &mut WorkerState,
+        events: VecDeque<RawFsEvent>,
+        now: Instant,
+    ) {
+        let Some(target) = worker.active_target.clone() else {
+            return;
+        };
+        let case_insensitive = cfg!(windows);
+        let mut any_accepted = false;
+
+        for raw in events {
+            if raw.vault_epoch != target.vault_epoch {
+                continue;
+            }
+            if raw.event.need_rescan() {
+                worker.pending.rescan_vault = true;
+                worker.needs_focus_catchup = true;
+                any_accepted = true;
+                continue;
+            }
+
+            for path in &raw.event.paths {
+                let Some(relative_path) =
+                    normalize_vault_relative_path(path, &target.canonical_root, case_insensitive)
+                else {
+                    continue;
+                };
+                if self.ingest_single_event_path(
+                    worker,
+                    &target,
+                    raw.event.kind,
+                    path,
+                    relative_path,
+                    now,
+                ) {
+                    any_accepted = true;
+                }
+            }
+        }
+
+        if any_accepted {
+            worker.schedule_flush(now + self.debounce);
+        }
+    }
+
+    /// Classifies one filtered relative path from an OS `notify` event into folder or file work.
+    fn ingest_single_event_path(
+        &self,
+        worker: &mut WorkerState,
+        target: &VaultWatchTarget,
+        kind: EventKind,
+        absolute_path: &Path,
+        relative_path: String,
+        now: Instant,
+    ) -> bool {
+        if !self.is_watching_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let metadata = fs::symlink_metadata(absolute_path).ok();
+        if metadata
+            .as_ref()
+            .is_some_and(is_symlink_or_reparse_point_local)
+        {
+            return false;
+        }
+        let is_live_dir = metadata.as_ref().is_some_and(Metadata::is_dir);
+        let is_live_file = metadata.as_ref().is_some_and(Metadata::is_file);
+        let is_dir_excluded = target.exclusions.is_dir_excluded(&relative_path);
+        let is_file_excluded = target.exclusions.is_file_excluded(&relative_path);
+
+        if is_live_dir {
+            if is_dir_excluded {
+                return false;
+            }
+            let was_known = worker.known_folders.contains(&relative_path);
+            let is_create_or_rename = matches!(
+                kind,
+                EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+                    | EventKind::Modify(ModifyKind::Name(_))
+            );
+            if !was_known {
+                worker.known_folders.insert(relative_path.clone());
+                self.attach_directory_subtree_for_platform(
+                    worker,
+                    target,
+                    absolute_path,
+                    &relative_path,
+                );
+                if !worker.is_folder_echo_suppressed(target.vault_epoch, &relative_path, false, now)
+                {
+                    worker.pending.created_folders.insert(relative_path);
+                }
+                return true;
+            }
+            if is_create_or_rename {
+                // Known directory moved/replaced in place; ensure subdirs remain watched on Linux.
+                self.attach_directory_subtree_for_platform(
+                    worker,
+                    target,
+                    absolute_path,
+                    &relative_path,
+                );
+            }
+            return false;
+        }
+
+        if metadata.is_none() {
+            let was_known_folder = worker.known_folders.contains(&relative_path);
+            let is_folder_remove =
+                matches!(kind, EventKind::Remove(RemoveKind::Folder)) || was_known_folder;
+            if is_folder_remove {
+                if is_dir_excluded {
+                    return false;
+                }
+                worker
+                    .known_folders
+                    .retain(|entry| !is_same_or_descendant_folder(entry, &relative_path));
+                #[cfg(not(windows))]
+                self.unwatch_linux_removed_subtree(worker, &relative_path);
+                if worker.is_folder_echo_suppressed(target.vault_epoch, &relative_path, true, now) {
+                    return false;
+                }
+                worker.pending.deleted_folders.insert(relative_path);
+                return true;
+            }
+            if is_file_excluded {
+                return false;
+            }
+            worker.pending.record_file_event(relative_path, kind);
+            return true;
+        }
+
+        if is_live_file {
+            if is_file_excluded {
+                return false;
+            }
+            worker.pending.record_file_event(relative_path, kind);
+            return true;
+        }
+
+        false
+    }
+
+    /// Scans a newly observed directory subtree and attaches Linux non-recursive watches per folder.
+    fn attach_directory_subtree_for_platform(
+        &self,
+        worker: &mut WorkerState,
+        target: &VaultWatchTarget,
+        directory_path: &Path,
+        relative_folder: &str,
+    ) {
+        if !self.is_watching_flag.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(not(windows))]
+        let scan =
+            scan_new_directory_subtree(target, directory_path, relative_folder, |abs, rel| {
+                self.attach_single_linux_dir(worker, abs, rel);
+            });
+        #[cfg(windows)]
+        let scan = scan_new_directory_subtree(target, directory_path, relative_folder, |_, _| {});
+
+        for folder in scan.known_folders {
+            worker.known_folders.insert(folder);
+        }
+        for folder in scan.created_folders {
+            worker.pending.created_folders.insert(folder);
+        }
+        if scan.overflowed {
+            worker.pending.rescan_vault = true;
+        }
+        for file_rel in scan.discovered_files {
+            worker
+                .pending
+                .record_file_event(file_rel, EventKind::Create(CreateKind::File));
+        }
+    }
+
+    /// Attaches one Linux `NonRecursive` directory watch when below `MAX_VAULT_WATCH_DIRS`.
+    #[cfg(not(windows))]
+    fn attach_single_linux_dir(
+        &self,
+        worker: &mut WorkerState,
+        absolute_dir: &Path,
+        relative_folder: &str,
+    ) {
+        if worker.watched_dirs.contains_key(absolute_dir) {
+            return;
+        }
+        if worker.watched_dirs.len() >= MAX_VAULT_WATCH_DIRS {
+            worker.degraded = true;
+            worker.needs_focus_catchup = true;
+            return;
+        }
+        let Ok(mut slot) = self.driver_slot.lock() else {
+            return;
+        };
+        let Some(active_driver) = slot.as_mut() else {
+            return;
+        };
+        if active_driver
+            .watch(absolute_dir, RecursiveMode::NonRecursive)
+            .is_ok()
+        {
+            worker
+                .watched_dirs
+                .insert(absolute_dir.to_path_buf(), relative_folder.to_owned());
+            self.watched_dirs_count
+                .store(worker.watched_dirs.len(), Ordering::Release);
+        } else {
+            worker.degraded = true;
+            worker.needs_focus_catchup = true;
+        }
+    }
+
+    /// Unwatches `relative_folder` and its descendants from Linux `inotify` watches.
+    #[cfg(not(windows))]
+    fn unwatch_linux_removed_subtree(&self, worker: &mut WorkerState, relative_folder: &str) {
+        let matching_paths: Vec<PathBuf> = worker
+            .watched_dirs
+            .iter()
+            .filter(|(_, rel)| is_same_or_descendant_folder(rel, relative_folder))
+            .map(|(abs, _)| abs.clone())
+            .collect();
+        if matching_paths.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = self.driver_slot.lock() {
+            if let Some(active_driver) = slot.as_mut() {
+                for abs_path in &matching_paths {
+                    let _ = active_driver.unwatch(abs_path);
+                }
+            }
+        }
+        for abs_path in matching_paths {
+            worker.watched_dirs.remove(&abs_path);
+        }
+        self.watched_dirs_count
+            .store(worker.watched_dirs.len(), Ordering::Release);
+    }
+
+    /// Rebinds a degraded watcher and executes a silent catch-up rescan on desktop window focus.
+    fn handle_window_focused(self: &Arc<Self>, worker: &mut WorkerState) {
+        let Some(target) = worker.active_target.clone() else {
+            return;
+        };
+        if !target.watch_enabled || worker.sync_in_progress {
+            return;
+        }
+        let needs_rebind = worker.degraded || !self.is_watching_flag.load(Ordering::Acquire);
+        if needs_rebind {
+            self.reconcile_watch_target(worker);
+        }
+        if worker.needs_focus_catchup || needs_rebind {
+            worker.needs_focus_catchup = false;
+            match self.bridge.reconcile_external_vault_rescan_for_epoch(
+                target.vault_epoch,
+                MutationSource::FileWatcher,
+                false,
+            ) {
+                Ok(Some(report)) if report.rescan_performed => {
+                    worker.known_folders =
+                        collect_known_folders_off_lock(&target.canonical_root, &target.exclusions);
+                }
+                Err(CoreBridgeError::Core(CoreError::SyncInProgress)) => {
+                    worker.sync_in_progress = true;
+                    worker.needs_focus_catchup = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Flushes the debounced batch into [`CoreBridge`], handling self-echo filtering, transient
+    /// temp-file elision, `SyncInProgress` deferral, and single transient I/O retries.
+    fn flush_pending_changes(&self, worker: &mut WorkerState, now: Instant) {
+        worker.flush_deadline = None;
+        let Some(target) = worker.active_target.clone() else {
+            worker.pending.clear();
+            return;
+        };
+        if worker.sync_in_progress {
+            return;
+        }
+
+        let batch = worker.take_filtered_batch(&target, now);
+        if batch.is_empty() {
+            return;
+        }
+
+        match self.bridge.reconcile_external_changes_for_epoch(
+            target.vault_epoch,
+            &batch,
+            MutationSource::FileWatcher,
+        ) {
+            Ok(Some(report)) => {
+                if report.rescan_performed {
+                    worker.known_folders =
+                        collect_known_folders_off_lock(&target.canonical_root, &target.exclusions);
+                }
+                if !report.retry_paths.is_empty() {
+                    worker.schedule_retry_paths(report.retry_paths, now + TRANSIENT_IO_RETRY_DELAY);
+                }
+            }
+            Ok(None) | Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch)) => {
+                worker.pending.clear();
+            }
+            Err(CoreBridgeError::Core(CoreError::SyncInProgress)) => {
+                worker.sync_in_progress = true;
+                worker.restore_deferred_batch(batch);
+            }
+            Err(_) => {
+                worker.needs_focus_catchup = true;
+            }
+        }
+    }
+
+    /// Performs a single delayed retry for file paths that previously hit a transient OS lock.
+    fn flush_retry_paths(&self, worker: &mut WorkerState) {
+        worker.retry_deadline = None;
+        let retry_paths = std::mem::take(&mut worker.retry_paths);
+        if retry_paths.is_empty() || worker.sync_in_progress {
+            return;
+        }
+        let Some(target) = worker.active_target.clone() else {
+            return;
+        };
+        let batch = ExternalVaultChangeBatch {
+            created_folders: Vec::new(),
+            deleted_folders: Vec::new(),
+            file_paths: retry_paths,
+            rescan_vault: false,
+        };
+        if let Err(CoreBridgeError::Core(CoreError::SyncInProgress)) =
+            self.bridge.reconcile_external_changes_for_epoch(
+                target.vault_epoch,
+                &batch,
+                MutationSource::FileWatcher,
+            )
+        {
+            worker.sync_in_progress = true;
+            worker.restore_deferred_batch(batch);
+        }
+    }
+
+    /// Records a structured diagnostic log entry under [`LogSubsystem::Index`].
+    fn log_watcher_event(&self, level: LogLevel, event: &str, detail: &str, watched_dirs: usize) {
+        let _ = self
+            .bridge
+            .log_event_lazy(level, LogSubsystem::Index, event, None, |fields| {
+                fields.insert("detail".to_owned(), detail.to_owned());
+                fields.insert("watched_dirs".to_owned(), watched_dirs.to_string());
+            });
+    }
+
+    /// Marks `sync_vault_target` pending and wakes the worker thread without locking `CoreApi`.
+    fn signal_target_sync(&self) {
+        if let Ok(mut guard) = self.inbox.lock() {
+            if !guard.shutdown {
+                guard.sync_vault_target = true;
+                self.inbox_wakeup.notify_one();
+            }
+        }
+    }
+
+    /// Waits on the inbox condvar until either new signals arrive or `deadline` expires.
+    fn wait_for_inbox_activity(&self, deadline: Option<Instant>) -> InboxWaitOutcome {
+        let Ok(mut guard) = self.inbox.lock() else {
+            return InboxWaitOutcome::Shutdown;
+        };
+        loop {
+            if guard.shutdown {
+                return InboxWaitOutcome::Shutdown;
+            }
+            if guard.has_activity() {
+                return InboxWaitOutcome::Activity(guard.drain());
+            }
+            if let Some(target_instant) = deadline {
+                let now = Instant::now();
+                if now >= target_instant {
+                    return InboxWaitOutcome::Activity(guard.drain());
+                }
+                let wait_for = target_instant.saturating_duration_since(now);
+                let Ok((next_guard, timeout_result)) =
+                    self.inbox_wakeup.wait_timeout(guard, wait_for)
+                else {
+                    return InboxWaitOutcome::Shutdown;
+                };
+                guard = next_guard;
+                if timeout_result.timed_out() && !guard.shutdown {
+                    return InboxWaitOutcome::Activity(guard.drain());
+                }
+            } else {
+                let Ok(next_guard) = self.inbox_wakeup.wait(guard) else {
+                    return InboxWaitOutcome::Shutdown;
+                };
+                guard = next_guard;
+            }
+        }
+    }
+}
+
+impl Drop for DesktopVaultWatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

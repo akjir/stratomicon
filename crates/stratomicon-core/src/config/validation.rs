@@ -145,7 +145,7 @@ pub(super) fn is_tier_allowed_for_directive(tier: ConfigTier, directive: &str) -
 /// Evaluates the `STRAT-CONFIG-007` field-level tier policy for `(directive, key)`.
 pub(super) fn is_tier_allowed_for_option(tier: ConfigTier, directive: &str, key: &str) -> bool {
     match (directive, key) {
-        ("app", "restore_workspace_state") => {
+        ("app", "restore_workspace_state" | "vault_watch_enabled") => {
             matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal)
         }
         ("app", _) | ("plugins", "wasm_enabled") => tier == ConfigTier::Device,
@@ -508,7 +508,13 @@ pub(super) fn validate_core_option_value(
     let max_tab = i64::try_from(MAX_EDITOR_TAB_WIDTH).unwrap_or(8);
 
     match (normalized, key) {
-        ("app", "radial_marking_mode" | "restore_workspace_state" | "window_hover_focus")
+        (
+            "app",
+            "radial_marking_mode"
+            | "restore_workspace_state"
+            | "vault_watch_enabled"
+            | "window_hover_focus",
+        )
         | ("core", "seed_starter_vault")
         | ("editor", "auto_format" | "auto_indent" | "word_wrap")
         | ("history", "enabled")
@@ -1378,6 +1384,44 @@ mod tests {
                 &ConfigValue::String("true".to_owned()),
             ),
             Err(CoreError::ConfigInvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn app_vault_watch_enabled_validates_bool_and_local_only_tier() {
+        let app_scope = ConfigScope::module("app").expect("app scope");
+        assert!(validate_option_entry(
+            &app_scope,
+            "vault_watch_enabled",
+            &ConfigValue::Bool(false)
+        )
+        .is_ok());
+        assert!(
+            validate_option_entry(&app_scope, "vault_watch_enabled", &ConfigValue::Bool(true))
+                .is_ok()
+        );
+        for invalid in [
+            ConfigValue::Integer(1),
+            ConfigValue::String("true".to_owned()),
+            ConfigValue::StringList(vec!["true".to_owned()]),
+        ] {
+            assert!(
+                matches!(
+                    validate_option_entry(&app_scope, "vault_watch_enabled", &invalid),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "app.vault_watch_enabled must reject non-boolean value {invalid:?}"
+            );
+        }
+        assert!(
+            ensure_tier_allows_option(ConfigTier::Device, "app", "vault_watch_enabled").is_ok()
+        );
+        assert!(
+            ensure_tier_allows_option(ConfigTier::VaultLocal, "app", "vault_watch_enabled").is_ok()
+        );
+        assert!(matches!(
+            ensure_tier_allows_option(ConfigTier::VaultShared, "app", "vault_watch_enabled"),
+            Err(CoreError::ConfigScopeForbidden)
         ));
     }
 

@@ -113,6 +113,7 @@ export function createInitialShellState(documentObject) {
         transport: null,
         vaultSnapshot: null,
         vaultTransitionGeneration: 0,
+        vaultWatchEnabled: true,
         windowActiveEntities: new Map(),
         windowCloseRequestedUnsubscribe: null,
         windowHeaderMode: "pinned",

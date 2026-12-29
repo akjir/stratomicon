@@ -194,7 +194,7 @@
   <text x="938" y="186" class="label-muted">• Direct Tauri IPC (0 UI port)</text>
   <text x="938" y="203" class="label-muted">• stratomicon://core-event push</text>
   <text x="938" y="220" class="label-muted">• stratomicon-plugin:// + /thumb</text>
-  <text x="938" y="237" class="label-muted">• system_fs + Android/OS thumbs</text>
+  <text x="938" y="237" class="label-muted">• system_fs, vault_watcher, thumbs</text>
 
   <!-- Consumer B: stratomicon-server HTTP/SSE -->
   <rect x="926" y="270" width="246" height="114" rx="8" class="card-http" />

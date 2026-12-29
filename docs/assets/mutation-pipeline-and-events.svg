@@ -69,7 +69,7 @@
   <text x="557" y="130" text-anchor="middle" class="mono-amber">WebDAV SyncEngine</text>
 
   <rect x="640" y="108" width="140" height="36" rx="5" class="actor-pill" />
-  <text x="710" y="130" text-anchor="middle" class="mono">External Disk Sync</text>
+  <text x="710" y="130" text-anchor="middle" class="mono">Desktop Vault Watcher</text>
 
   <!-- Parallel Read Bypass -->
   <rect x="814" y="74" width="358" height="84" rx="8" class="stage-blue" />

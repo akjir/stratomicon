@@ -32,6 +32,7 @@ const BROWSER_PLATFORM_CAPABILITIES = Object.freeze({
     iosArchitectedUntested: true,
     platform: "browser",
     revealInExplorerSupported: false,
+    vaultWatcherSupported: false,
 });
 const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canChmod: false,

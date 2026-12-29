@@ -179,7 +179,7 @@ interface WindowState {
     platform: string;
 }
 
-/** Native OS dialog and external opener capabilities DTO. */
+/** Native OS dialog, external opener, and desktop watcher capabilities DTO. */
 interface PlatformCapabilities {
     externalOpenSupported: boolean;
     fileChooserSupported: boolean;
@@ -187,6 +187,7 @@ interface PlatformCapabilities {
     iosArchitectedUntested: boolean;
     platform: string;
     revealInExplorerSupported: boolean;
+    vaultWatcherSupported?: boolean;
 }
 
 /** Registered local vault metadata DTO. */

@@ -7,6 +7,7 @@
 //! classify), Stage 2 (revision check hook), an explicit Stage 3 no-op (never rewriting disk),
 //! Stage 4 (`SQLite` index update), and Stage 5 (`EventBus` publication).
 
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -14,12 +15,16 @@ use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_plugin::has_nom_extension;
 
 use crate::error::CoreError;
-use crate::events::{CoreEvent, ExternalFileReconcileOutcome, VaultFileChangeKind};
+use crate::events::{
+    CoreEvent, ExternalFileReconcileOutcome, ExternalVaultChangeBatch,
+    ExternalVaultReconcileReport, VaultFileChangeKind, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS,
+};
 use crate::fs_util::FileStatSignature;
 use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::nom::IndexStats;
 use crate::revision::Revision;
-use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::FileStore;
 use crate::storage::index::IndexService;
 
@@ -84,7 +89,168 @@ impl WithIndexStatus for ReconciledExternalOutput {
     fn set_index_status(&mut self, _status: IndexHealthStatus) {}
 }
 
+/// Internal Stage 4 result for external folder creation/deletion events.
+struct ReconciledFolderOutput {
+    emitted: bool,
+    relative_path: String,
+}
+
+impl WithIndexStatus for ReconciledFolderOutput {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
+/// Internal Stage 4 result for an incremental full-vault external rescan.
+struct ReconciledVaultRescanOutput {
+    emit_event: bool,
+    index_changed: bool,
+    stats: IndexStats,
+}
+
+impl WithIndexStatus for ReconciledVaultRescanOutput {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
 impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
+    /// Reconciles a coalesced batch of external filesystem changes (folders and files), ordering
+    /// existing files before missing paths so external moves emit [`CoreEvent::EntityMoved`] and
+    /// escalating bursts or large folder deletions cleanly to [`Self::reconcile_external_vault_rescan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `SQLite` index queries or updates fail structurally (for example
+    /// [`CoreError::IndexDegraded`]). Transient per-file OS sharing locks are collected into
+    /// [`ExternalVaultReconcileReport::retry_paths`] so unaffected paths still reconcile.
+    pub(crate) fn reconcile_external_changes(
+        &mut self,
+        batch: &ExternalVaultChangeBatch,
+    ) -> Result<ExternalVaultReconcileReport, CoreError> {
+        if batch.is_empty() {
+            return Ok(ExternalVaultReconcileReport::default());
+        }
+
+        let created_folders: BTreeSet<String> = batch
+            .created_folders
+            .iter()
+            .filter_map(|raw| RelativeFolderPath::parse(raw).ok())
+            .map(|folder| folder.as_str().to_owned())
+            .collect();
+        let mut deleted_folders: BTreeSet<String> = batch
+            .deleted_folders
+            .iter()
+            .filter_map(|raw| RelativeFolderPath::parse(raw).ok())
+            .map(|folder| folder.as_str().to_owned())
+            .collect();
+        let unique_files: BTreeSet<String> = batch
+            .file_paths
+            .iter()
+            .filter_map(|raw| RelativeVaultPath::parse(raw).ok())
+            .map(|path| path.as_str().to_owned())
+            .collect();
+
+        let total_unique = created_folders
+            .len()
+            .saturating_add(deleted_folders.len())
+            .saturating_add(unique_files.len());
+        if batch.rescan_vault || total_unique > MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS {
+            return self.reconcile_external_vault_rescan(true);
+        }
+
+        let mut report = ExternalVaultReconcileReport::default();
+
+        for folder_path in &created_folders {
+            if self.reconcile_external_folder_created(folder_path)? {
+                report.folders_created = report.folders_created.saturating_add(1);
+            }
+        }
+
+        let mut existing_files = Vec::new();
+        let mut missing_files = Vec::new();
+        for relative_path in unique_files {
+            let Ok(validated) = RelativeVaultPath::parse(&relative_path) else {
+                continue;
+            };
+            match self.files().resolve_contained_file(&validated) {
+                Ok(_) => existing_files.push(relative_path),
+                Err(CoreError::PathExcluded) => {
+                    if has_nom_extension(&relative_path) {
+                        missing_files.push(relative_path);
+                    }
+                }
+                Err(CoreError::Io(io_error)) if is_transient_watch_io_error(&io_error) => {
+                    report.retry_paths.push(relative_path);
+                }
+                Err(_) => missing_files.push(relative_path),
+            }
+        }
+
+        // Reconcile existing files first so external moves (`old.nom` -> `new.nom`) update the
+        // existing `entity_id` row and emit `EntityMoved` before `old.nom` is checked for deletion.
+        for relative_path in existing_files {
+            self.apply_batch_file_reconcile(&relative_path, &mut report)?;
+        }
+
+        for relative_path in missing_files {
+            if !has_nom_extension(&relative_path) {
+                if let Ok(folder) = RelativeFolderPath::parse(&relative_path) {
+                    if !self.files().exclusions().is_dir_excluded(folder.as_str()) {
+                        if self.files().resolve_contained_directory(&folder).is_ok() {
+                            // Path is a live directory, never emit a non-.nom file deletion.
+                            continue;
+                        }
+                        if !self
+                            .index()
+                            .list_entity_path_metadata_in_folder(folder.as_str())?
+                            .is_empty()
+                        {
+                            deleted_folders.insert(folder.as_str().to_owned());
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.apply_batch_file_reconcile(&relative_path, &mut report)?;
+        }
+
+        if !deleted_folders.is_empty() {
+            let mut verified_deleted_folders: Vec<(String, Vec<String>)> = Vec::new();
+            let mut seen_child_paths: BTreeSet<String> = BTreeSet::new();
+            let mut total_deleted_entities = 0usize;
+            for folder_str in &deleted_folders {
+                let Ok(folder) = RelativeFolderPath::parse(folder_str) else {
+                    continue;
+                };
+                if self.files().exclusions().is_dir_excluded(folder.as_str()) {
+                    continue;
+                }
+                if self.files().resolve_contained_directory(&folder).is_ok() {
+                    continue;
+                }
+                let children: Vec<String> = self
+                    .index()
+                    .list_entity_path_metadata_in_folder(folder.as_str())?
+                    .into_iter()
+                    .map(|entry| entry.relative_path)
+                    .filter(|child_path| seen_child_paths.insert(child_path.clone()))
+                    .collect();
+                total_deleted_entities = total_deleted_entities.saturating_add(children.len());
+                if total_deleted_entities > MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS {
+                    return self.reconcile_external_vault_rescan(true);
+                }
+                verified_deleted_folders.push((folder.as_str().to_owned(), children));
+            }
+            for (folder_path, child_paths) in verified_deleted_folders {
+                for child_path in child_paths {
+                    self.apply_batch_file_reconcile(&child_path, &mut report)?;
+                }
+                if self.reconcile_external_folder_deleted(&folder_path)? {
+                    report.folders_deleted = report.folders_deleted.saturating_add(1);
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
     /// Reconciles an externally created, modified, moved, or deleted vault file against disk and
     /// `SQLite` through the five-stage pipeline without rewriting the external file back to disk.
     ///
@@ -389,6 +555,249 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         )?;
         Ok(result.outcome)
     }
+
+    /// Runs a parallel incremental `SQLite` rescan against disk and emits [`CoreEvent::IndexRebuilt`]
+    /// when indexed `.nom` files changed or `force_emit_event` is true (for example after an OS
+    /// watcher overflow or bulk non-`.nom` change burst).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the index is degraded or incremental scanning fails.
+    pub(crate) fn reconcile_external_vault_rescan(
+        &mut self,
+        force_emit_event: bool,
+    ) -> Result<ExternalVaultReconcileReport, CoreError> {
+        let check = RevisionCheck::ExternalReconciliation;
+        let output = self.run_five_stage_pipeline(
+            MutationKind::ExternalReconciliation,
+            &check,
+            |_files, index, _rulesets| {
+                if index.is_degraded() {
+                    return Err(CoreError::IndexDegraded);
+                }
+                Ok(PreparedStage::new(
+                    String::new(),
+                    ObservedRevision::UncheckedExisting,
+                    (),
+                ))
+            },
+            |_files, ()| Ok(PersistedStage::no_disk_commit(())),
+            |files, index, rulesets, ()| match index
+                .sync_from_vault_directory_reporting_changes(files.root_directory(), rulesets)
+            {
+                Ok((stats, index_changed)) => Stage4Outcome::Synced(ReconciledVaultRescanOutput {
+                    emit_event: index_changed || force_emit_event,
+                    index_changed,
+                    stats,
+                }),
+                Err(error) => Stage4Outcome::Failed(error),
+            },
+            |sink, reconciled| {
+                if !reconciled.emit_event {
+                    return;
+                }
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "reconcile.vault_rescan",
+                    None,
+                    |fields| {
+                        fields.insert(
+                            "index_changed".to_owned(),
+                            reconciled.index_changed.to_string(),
+                        );
+                        fields.insert(
+                            "entities".to_owned(),
+                            reconciled.stats.entity_count.to_string(),
+                        );
+                    },
+                );
+                sink.emit(CoreEvent::IndexRebuilt {
+                    stats: reconciled.stats.clone(),
+                });
+            },
+        )?;
+        Ok(ExternalVaultReconcileReport {
+            rescan_performed: output.emit_event,
+            ..ExternalVaultReconcileReport::default()
+        })
+    }
+
+    /// Reconciles one file path inside a coalesced batch, recording transient OS I/O locks into
+    /// `report.retry_paths` and skipping invalid/excluded paths without aborting remaining work.
+    fn apply_batch_file_reconcile(
+        &mut self,
+        relative_path: &str,
+        report: &mut ExternalVaultReconcileReport,
+    ) -> Result<(), CoreError> {
+        match self.reconcile_external_file_change(relative_path) {
+            Ok(outcome) => {
+                record_reconcile_outcome(report, &outcome);
+                Ok(())
+            }
+            Err(CoreError::Io(io_error)) if is_transient_watch_io_error(&io_error) => {
+                report.retry_paths.push(relative_path.to_owned());
+                Ok(())
+            }
+            Err(
+                CoreError::InvalidRelativeVaultPath
+                | CoreError::InvalidRelativeNomPath
+                | CoreError::PathExcluded,
+            ) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Emits [`CoreEvent::FolderCreated`] when `relative_folder` resolves to a valid contained,
+    /// non-excluded, non-symlink directory on disk.
+    fn reconcile_external_folder_created(
+        &mut self,
+        relative_folder: &str,
+    ) -> Result<bool, CoreError> {
+        let check = RevisionCheck::ExternalReconciliation;
+        let output = self.run_five_stage_pipeline(
+            MutationKind::ExternalReconciliation,
+            &check,
+            |files, _index, _rulesets| {
+                let Ok(folder) = RelativeFolderPath::parse(relative_folder) else {
+                    return Ok(PreparedStage::new(
+                        String::new(),
+                        ObservedRevision::absent(),
+                        None,
+                    ));
+                };
+                match files.resolve_contained_directory(&folder) {
+                    Ok(canonical) => {
+                        let resolved_relative = files
+                            .canonical_relative_path(&canonical)
+                            .unwrap_or_else(|| folder.as_str().to_owned());
+                        if files.exclusions().is_dir_excluded(&resolved_relative) {
+                            return Ok(PreparedStage::new(
+                                resolved_relative,
+                                ObservedRevision::absent(),
+                                None,
+                            ));
+                        }
+                        Ok(PreparedStage::new(
+                            resolved_relative.clone(),
+                            ObservedRevision::ExistingNonRegular,
+                            Some(resolved_relative),
+                        ))
+                    }
+                    Err(
+                        CoreError::FolderNotFound
+                        | CoreError::InvalidRelativeFolderPath
+                        | CoreError::PathExcluded,
+                    ) => Ok(PreparedStage::new(
+                        folder.as_str().to_owned(),
+                        ObservedRevision::absent(),
+                        None,
+                    )),
+                    Err(error) => Err(error),
+                }
+            },
+            |_files, prepared| Ok(PersistedStage::no_disk_commit(prepared)),
+            |_files, _index, _rulesets, maybe_folder| match maybe_folder {
+                Some(relative_path) => Stage4Outcome::Synced(ReconciledFolderOutput {
+                    emitted: true,
+                    relative_path,
+                }),
+                None => Stage4Outcome::Synced(ReconciledFolderOutput {
+                    emitted: false,
+                    relative_path: String::new(),
+                }),
+            },
+            |sink, reconciled| {
+                if !reconciled.emitted {
+                    return;
+                }
+                sink.record_log_lazy(
+                    LogLevel::Debug,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "reconcile.folder_created",
+                    None,
+                    |fields| {
+                        fields.insert("path".to_owned(), reconciled.relative_path.clone());
+                    },
+                );
+                sink.emit(CoreEvent::FolderCreated {
+                    relative_path: reconciled.relative_path.clone(),
+                });
+            },
+        )?;
+        Ok(output.emitted)
+    }
+
+    /// Emits [`CoreEvent::FolderDeleted`] after verifying `relative_folder` is no longer a live
+    /// contained directory on disk.
+    fn reconcile_external_folder_deleted(
+        &mut self,
+        relative_folder: &str,
+    ) -> Result<bool, CoreError> {
+        let check = RevisionCheck::ExternalReconciliation;
+        let output = self.run_five_stage_pipeline(
+            MutationKind::ExternalReconciliation,
+            &check,
+            |files, _index, _rulesets| {
+                let Ok(folder) = RelativeFolderPath::parse(relative_folder) else {
+                    return Ok(PreparedStage::new(
+                        String::new(),
+                        ObservedRevision::absent(),
+                        None,
+                    ));
+                };
+                if files.exclusions().is_dir_excluded(folder.as_str()) {
+                    return Ok(PreparedStage::new(
+                        folder.as_str().to_owned(),
+                        ObservedRevision::absent(),
+                        None,
+                    ));
+                }
+                if files.resolve_contained_directory(&folder).is_ok() {
+                    return Ok(PreparedStage::new(
+                        folder.as_str().to_owned(),
+                        ObservedRevision::ExistingNonRegular,
+                        None,
+                    ));
+                }
+                let path_string = folder.as_str().to_owned();
+                Ok(PreparedStage::new(
+                    path_string.clone(),
+                    ObservedRevision::absent(),
+                    Some(path_string),
+                ))
+            },
+            |_files, prepared| Ok(PersistedStage::no_disk_commit(prepared)),
+            |_files, _index, _rulesets, maybe_folder| match maybe_folder {
+                Some(relative_path) => Stage4Outcome::Synced(ReconciledFolderOutput {
+                    emitted: true,
+                    relative_path,
+                }),
+                None => Stage4Outcome::Synced(ReconciledFolderOutput {
+                    emitted: false,
+                    relative_path: String::new(),
+                }),
+            },
+            |sink, reconciled| {
+                if !reconciled.emitted {
+                    return;
+                }
+                sink.record_log_lazy(
+                    LogLevel::Debug,
+                    &LogSource::CoreSubsystem(LogSubsystem::Index),
+                    "reconcile.folder_deleted",
+                    None,
+                    |fields| {
+                        fields.insert("path".to_owned(), reconciled.relative_path.clone());
+                    },
+                );
+                sink.emit(CoreEvent::FolderDeleted {
+                    relative_path: reconciled.relative_path.clone(),
+                });
+            },
+        )?;
+        Ok(output.emitted)
+    }
 }
 
 /// Builds a Stage 1 plan for a missing `.nom` file, deleting any indexed row or healing the path.
@@ -454,8 +863,11 @@ fn prepare_external_nom_reconcile(
     };
 
     let stat = FileStore::stat_signature_at(&canonical_file);
-    let (effective_nom, existing_indexed) =
+    let resolved_identity =
         resolve_reconcile_nom_identity(files, index, relative_path, &canonical_file)?;
+    let effective_nom = resolved_identity.effective_path;
+    let existing_indexed = resolved_identity.indexed_identity;
+    let existing_revision = resolved_identity.indexed_revision;
     let path_str = effective_nom.as_str().to_owned();
     let existing_id_at_path = existing_indexed.as_ref().map(|(id, _)| id.clone());
     let invalidate_scope = match &existing_indexed {
@@ -518,6 +930,22 @@ fn prepare_external_nom_reconcile(
 
     let entity_id = file.entity.id.clone();
     let entity_directive = file.entity.directive.clone();
+    if let (Some((existing_id, indexed_path)), Some(stored_revision)) =
+        (&existing_indexed, existing_revision.as_deref())
+    {
+        if existing_id == &entity_id
+            && indexed_path == &path_str
+            && !stored_revision.is_empty()
+            && stored_revision == file_revision.as_str()
+            && !index.has_dirty_path(&path_str)
+        {
+            return Ok(PreparedStage::new(
+                path_str,
+                observed,
+                PreparedExternalReconcile::Unchanged,
+            ));
+        }
+    }
     let previous_path = index.find_relative_path(&entity_id)?;
     if let Some(ref old_path) = previous_path {
         if old_path != &effective_nom
@@ -614,14 +1042,19 @@ fn prepare_external_reconcile(
             VaultFileChangeKind::Modified,
             ObservedRevision::UncheckedExisting,
         ),
-        Err(CoreError::PathExcluded) => {
+        Err(CoreError::FileNotFound) => (VaultFileChangeKind::Deleted, ObservedRevision::absent()),
+        Err(
+            CoreError::PathExcluded
+            | CoreError::InvalidRelativeVaultPath
+            | CoreError::InvalidRelativeNomPath,
+        ) => {
             return Ok(PreparedStage::new(
                 validated.as_str().to_owned(),
                 ObservedRevision::absent(),
                 PreparedExternalReconcile::Unchanged,
             ));
         }
-        Err(_) => (VaultFileChangeKind::Deleted, ObservedRevision::absent()),
+        Err(error) => return Err(error),
     };
     let normalized = validated.as_str().to_owned();
     Ok(PreparedStage::new(
@@ -634,20 +1067,76 @@ fn prepare_external_reconcile(
     ))
 }
 
-/// Derives the effective vault-relative `.nom` path and any indexed `(entity_id, indexed_path)`
-/// occupying the exact same physical file on disk as `canonical_file`.
+/// Resolved canonical relative path and existing `SQLite` identity for one `.nom` file on disk.
+struct ResolvedNomIdentity {
+    effective_path: RelativeNomPath,
+    indexed_identity: Option<(String, String)>,
+    indexed_revision: Option<String>,
+}
+
+/// Returns true when `io_error` represents a transient OS sharing or lock contention error
+/// (for example Windows `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` during external saves).
+fn is_transient_watch_io_error(io_error: &std::io::Error) -> bool {
+    let kind_transient = matches!(
+        io_error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::WouldBlock | ErrorKind::Interrupted
+    );
+    #[cfg(windows)]
+    {
+        kind_transient || matches!(io_error.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        kind_transient
+    }
+}
+
+/// Accumulates one single-file reconciliation outcome into `report`.
+fn record_reconcile_outcome(
+    report: &mut ExternalVaultReconcileReport,
+    outcome: &ExternalFileReconcileOutcome,
+) {
+    match outcome {
+        ExternalFileReconcileOutcome::EntityCreated { .. } => {
+            report.entities_created = report.entities_created.saturating_add(1);
+        }
+        ExternalFileReconcileOutcome::EntityDeleted { .. } => {
+            report.entities_deleted = report.entities_deleted.saturating_add(1);
+        }
+        ExternalFileReconcileOutcome::EntityMoved { .. } => {
+            report.entities_moved = report.entities_moved.saturating_add(1);
+        }
+        ExternalFileReconcileOutcome::EntityUpdated { .. } => {
+            report.entities_updated = report.entities_updated.saturating_add(1);
+        }
+        ExternalFileReconcileOutcome::FileChanged { .. } => {
+            report.files_changed = report.files_changed.saturating_add(1);
+        }
+        ExternalFileReconcileOutcome::Unchanged => {
+            report.unchanged = report.unchanged.saturating_add(1);
+        }
+    }
+}
+
+/// Derives the effective vault-relative `.nom` path, any indexed `(entity_id, indexed_path)`
+/// occupying the exact same physical file on disk as `canonical_file`, and its stored `SQLite`
+/// `sha256:` revision when matched at the exact canonical relative path.
 fn resolve_reconcile_nom_identity(
     files: &FileStore,
     index: &IndexService,
     requested_path: &RelativeNomPath,
     canonical_file: &Path,
-) -> Result<(RelativeNomPath, Option<(String, String)>), CoreError> {
+) -> Result<ResolvedNomIdentity, CoreError> {
     let canonical_relative = files
         .canonical_relative_path(canonical_file)
         .unwrap_or_else(|| requested_path.as_str().to_owned());
-    if let Some(entity_id) = index.find_entity_id_by_path(&canonical_relative)? {
+    if let Some((entity_id, revision)) = index.find_entity_revision_by_path(&canonical_relative)? {
         let effective = RelativeNomPath::parse(&canonical_relative)?;
-        return Ok((effective, Some((entity_id, canonical_relative))));
+        return Ok(ResolvedNomIdentity {
+            effective_path: effective,
+            indexed_identity: Some((entity_id, canonical_relative)),
+            indexed_revision: Some(revision),
+        });
     }
 
     for (candidate_id, candidate_path) in
@@ -668,9 +1157,17 @@ fn resolve_reconcile_nom_identity(
             } else {
                 RelativeNomPath::parse(&canonical_relative)?
             };
-            return Ok((effective, Some((candidate_id, indexed_path_str))));
+            return Ok(ResolvedNomIdentity {
+                effective_path: effective,
+                indexed_identity: Some((candidate_id, indexed_path_str)),
+                indexed_revision: None,
+            });
         }
     }
 
-    Ok((RelativeNomPath::parse(&canonical_relative)?, None))
+    Ok(ResolvedNomIdentity {
+        effective_path: RelativeNomPath::parse(&canonical_relative)?,
+        indexed_identity: None,
+        indexed_revision: None,
+    })
 }

@@ -8,7 +8,8 @@ use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{
     CoreEvent, EventCallback, EventReplay, EventSubscriptionId, ExternalFileReconcileOutcome,
-    MutationSource, MAX_EVENT_SUBSCRIBERS,
+    ExternalVaultChangeBatch, ExternalVaultReconcileReport, MutationSource, VaultWatchTarget,
+    MAX_EVENT_SUBSCRIBERS,
 };
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::mutation::MutationOrigin;
@@ -50,6 +51,31 @@ impl CoreApi {
         self.events.events_since(last_seq)
     }
 
+    /// Reconciles a coalesced external filesystem change batch against disk and `SQLite`, ordering
+    /// existing files before deletions so moves emit [`CoreEvent::EntityMoved`] and escalating large
+    /// bursts cleanly to an incremental vault rescan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open or `SQLite` index synchronization fails.
+    pub fn reconcile_external_changes(
+        &mut self,
+        batch: &ExternalVaultChangeBatch,
+        source: MutationSource,
+    ) -> Result<ExternalVaultReconcileReport, CoreError> {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let open_vault = self.vault_session.open_vault_mut()?;
+        DocumentService::reconcile_external_changes(
+            open_vault,
+            self.plugins.ruleset_registry(),
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            MutationOrigin::external_reconciliation(source),
+            batch,
+        )
+    }
+
     /// Reconciles an externally created, modified, or deleted vault file (from `WebDAV` sync or a
     /// local filesystem watcher) against disk and `SQLite`, emitting matching core domain events.
     ///
@@ -72,6 +98,44 @@ impl CoreApi {
             MutationOrigin::external_reconciliation(source),
             relative_path,
         )
+    }
+
+    /// Runs a parallel incremental `SQLite` rescan against disk and emits [`CoreEvent::IndexRebuilt`]
+    /// when indexed `.nom` files changed or `force_emit_event` is true.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the index is degraded, or scanning fails.
+    pub fn reconcile_external_vault_rescan(
+        &mut self,
+        source: MutationSource,
+        force_emit_event: bool,
+    ) -> Result<ExternalVaultReconcileReport, CoreError> {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let open_vault = self.vault_session.open_vault_mut()?;
+        DocumentService::reconcile_external_vault_rescan(
+            open_vault,
+            self.plugins.ruleset_registry(),
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            MutationOrigin::external_reconciliation(source),
+            force_emit_event,
+        )
+    }
+
+    /// Returns a lightweight, zero-I/O snapshot of the open vault's canonical root, exclusion rules,
+    /// sync state, epoch, and `app.vault_watch_enabled` flag for desktop filesystem watchers.
+    #[must_use]
+    pub fn vault_watch_target(&self) -> Option<VaultWatchTarget> {
+        let open_vault = self.vault_session.optional_open_vault_ref()?;
+        Some(VaultWatchTarget {
+            canonical_root: open_vault.files().canonical_root().to_path_buf(),
+            exclusions: open_vault.files().exclusions_arc(),
+            sync_in_progress: self.sync_in_progress,
+            vault_epoch: self.vault_session.vault_epoch(),
+            watch_enabled: self.config.is_vault_watch_enabled(),
+        })
     }
 
     /// Registers a non-blocking observer callback invoked on every committed domain event.

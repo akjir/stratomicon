@@ -26,6 +26,8 @@ use crate::system_fs::{self, JobLease, SystemFsRuntime};
 use crate::thumbnails_system::{
     self, ResolvedSystemThumbnailTokenDto, SystemThumbnailGrantRegistry,
 };
+#[cfg(not(target_os = "android"))]
+use crate::vault_watcher::VaultWatcherRuntime;
 use crate::window_state::WindowStateTracker;
 
 pub use crate::error::IpcError;
@@ -38,6 +40,8 @@ pub struct AppState {
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
     thumbnail_grants: Arc<SystemThumbnailGrantRegistry>,
+    #[cfg(not(target_os = "android"))]
+    vault_watcher: Arc<VaultWatcherRuntime>,
     window_close_flush_started: Arc<AtomicBool>,
     window_frame_native: Arc<AtomicBool>,
     window_state: Arc<WindowStateTracker>,
@@ -51,12 +55,16 @@ impl AppState {
         let system_fs = Arc::new(SystemFsRuntime::new());
         let thumbnail_grants = Arc::new(SystemThumbnailGrantRegistry::new());
         subscribe_system_fs_revocations(&bridge, &system_fs, &thumbnail_grants);
+        #[cfg(not(target_os = "android"))]
+        let vault_watcher = VaultWatcherRuntime::new(&bridge);
         Self {
             allow_window_close: Arc::new(AtomicBool::new(false)),
             bridge,
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
             thumbnail_grants,
+            #[cfg(not(target_os = "android"))]
+            vault_watcher,
             window_close_flush_started: Arc::new(AtomicBool::new(false)),
             window_frame_native: Arc::new(AtomicBool::new(cfg!(target_os = "android"))),
             window_state: Arc::new(WindowStateTracker::new()),
@@ -860,6 +868,18 @@ impl AppState {
             return Err(error);
         }
         Ok(lease)
+    }
+
+    /// Notifies the desktop live vault watcher that the main window regained OS focus.
+    #[cfg(not(target_os = "android"))]
+    pub fn notify_vault_watcher_window_focused(&self) {
+        self.vault_watcher.notify_window_focused();
+    }
+
+    /// Stops the desktop live vault watcher and releases any OS directory handles.
+    #[cfg(not(target_os = "android"))]
+    pub fn shutdown_vault_watcher(&self) {
+        self.vault_watcher.shutdown();
     }
 
     /// Returns a cloned handle to the desktop window geometry and startup state tracker.

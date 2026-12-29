@@ -424,7 +424,9 @@ export function normalizePlatformCapabilities(payload, transportKind) {
         typeof record.iosArchitectedUntested === "boolean" &&
         typeof record.platform === "string" &&
         record.platform.length > 0 &&
-        typeof record.revealInExplorerSupported === "boolean";
+        typeof record.revealInExplorerSupported === "boolean" &&
+        (record.vaultWatcherSupported === undefined ||
+            typeof record.vaultWatcherSupported === "boolean");
     if (!valid) {
         throw new TransportError("invalid_response", message, transportKind);
     }
@@ -435,6 +437,7 @@ export function normalizePlatformCapabilities(payload, transportKind) {
         iosArchitectedUntested: /** @type {boolean} */ (record.iosArchitectedUntested),
         platform: /** @type {string} */ (record.platform),
         revealInExplorerSupported: /** @type {boolean} */ (record.revealInExplorerSupported),
+        vaultWatcherSupported: Boolean(record.vaultWatcherSupported),
     };
 }
 

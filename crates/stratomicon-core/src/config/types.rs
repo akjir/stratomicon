@@ -110,6 +110,7 @@ impl ConfigDocument {
             "ribbon_order".to_owned(),
             ConfigValue::StringList(Vec::new()),
         );
+        app.insert("vault_watch_enabled".to_owned(), ConfigValue::Bool(true));
         app.insert(
             "window_frame".to_owned(),
             ConfigValue::String("custom".to_owned()),
@@ -1224,6 +1225,7 @@ mod tests {
                 "reduced_motion",
                 "restore_workspace_state",
                 "ribbon_order",
+                "vault_watch_enabled",
                 "window_frame",
                 "window_header_mode",
                 "window_hover_focus",
@@ -1252,6 +1254,10 @@ mod tests {
         assert_eq!(
             app_section.get("ribbon_order"),
             Some(&ConfigValue::StringList(Vec::new()))
+        );
+        assert_eq!(
+            app_section.get("vault_watch_enabled"),
+            Some(&ConfigValue::Bool(true))
         );
         assert_eq!(
             app_section.get("window_frame"),

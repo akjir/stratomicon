@@ -82,7 +82,7 @@
   <text x="854" y="178" class="mono">• config.nom + context_menus.json</text>
   <text x="854" y="194" class="label-muted">  Vault registry, theme, trust, server, radial pies</text>
   <text x="854" y="214" class="mono">• vaults/&lt;vault_id&gt;/config.nom (vault_local)</text>
-  <text x="854" y="230" class="label-muted">  excluded_paths, restore_state, sync.*, bookmarks</text>
+  <text x="854" y="230" class="label-muted">  excluded_paths, restore, watch, bookmarks</text>
   <text x="854" y="250" class="mono-purple">• vaults/&lt;id&gt;/workspace_state + thumbnails/</text>
   <text x="854" y="266" class="label-muted">  Disposable BSP state &amp; LRU thumb cache</text>
   <text x="854" y="286" class="mono-amber">• logs/ (7-day / 5-file) + OS Keychain</text>

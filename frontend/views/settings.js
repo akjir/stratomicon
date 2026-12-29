@@ -116,6 +116,11 @@ export function createShellSettingsController(options) {
         /** @type {string | null} */
         vaultExcludedPathsError: null,
         vaultExcludedPathsSaving: false,
+        vaultWatchEnabled: true,
+        /** @type {string | null} */
+        vaultWatchError: null,
+        vaultWatchSaving: false,
+        vaultWatchSupported: false,
         windowAvailable: false,
     };
 
@@ -464,9 +469,32 @@ export function createShellSettingsController(options) {
                 state.vaultContextKey !== previousVaultKey
             ) {
                 state.vaultExcludedPathsSaving = false;
+                state.vaultWatchSaving = false;
             }
             state.vaultExcludedPathsError = null;
             fileHandlingPane.renderFileHandlers();
+        },
+        setVaultWatchEnabled(enabled, hasActiveVault) {
+            if (state.disposed) {
+                return;
+            }
+            state.vaultWatchEnabled = Boolean(enabled);
+            if (typeof hasActiveVault === "boolean") {
+                state.hasActiveVault = hasActiveVault;
+            }
+            state.vaultWatchSaving = false;
+            state.vaultWatchError = null;
+            fileHandlingPane.renderFileHandlers();
+        },
+        setVaultWatchSupported(supported) {
+            if (state.disposed) {
+                return;
+            }
+            const nextSupported = Boolean(supported);
+            if (nextSupported !== state.vaultWatchSupported) {
+                state.vaultWatchSupported = nextSupported;
+                fileHandlingPane.renderFileHandlers();
+            }
         },
         setTheme(theme) {
             if (!state.disposed && elements.settingsThemeSelect) {

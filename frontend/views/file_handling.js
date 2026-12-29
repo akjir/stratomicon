@@ -13,6 +13,7 @@ import {
     createVaultExclusionsSection,
     normalizeVaultExclusionList,
 } from "./vault_exclusions.js";
+import { createVaultWatcherSettingsSection } from "./vault_watcher_settings.js";
 
 const HANDLER_EXTERNAL = "external";
 const HANDLER_NONE = "none";
@@ -72,6 +73,9 @@ export function createSettingsFileHandlingController(context) {
             onSelectLinkHandler: (target, nextHandler) => {
                 void handleSelectLinkHandler(target, nextHandler);
             },
+            onToggleVaultWatch: (nextEnabled) => {
+                void handleToggleVaultWatch(nextEnabled);
+            },
             searchQuery: state.fileHandlingSearchQuery,
             thumbnailCacheClearing: Boolean(state.thumbnailCacheClearing),
             thumbnailLimitsError: state.thumbnailLimitsError ?? null,
@@ -85,6 +89,10 @@ export function createSettingsFileHandlingController(context) {
                 : [],
             vaultExcludedPathsError: state.vaultExcludedPathsError ?? null,
             vaultExcludedPathsSaving: Boolean(state.vaultExcludedPathsSaving),
+            vaultWatchEnabled: state.vaultWatchEnabled !== false,
+            vaultWatchError: state.vaultWatchError ?? null,
+            vaultWatchSaving: Boolean(state.vaultWatchSaving),
+            vaultWatchSupported: Boolean(state.vaultWatchSupported),
         });
     };
 
@@ -347,6 +355,66 @@ export function createSettingsFileHandlingController(context) {
         }
     };
 
+    const handleToggleVaultWatch = async (nextEnabled) => {
+        if (
+            state.disposed ||
+            !state.vaultWatchSupported ||
+            state.vaultWatchSaving ||
+            !state.transport ||
+            typeof state.transport.setConfigOption !== "function"
+        ) {
+            return;
+        }
+        const previousEnabled = state.vaultWatchEnabled !== false;
+        const targetEnabled = Boolean(nextEnabled);
+        const savedVaultKey = state.vaultContextKey ?? null;
+        const savedHasActiveVault = Boolean(state.hasActiveVault);
+        state.vaultWatchEnabled = targetEnabled;
+        state.vaultWatchSaving = true;
+        state.vaultWatchError = null;
+        renderFileHandlers();
+        try {
+            const snapshot = await state.transport.setConfigOption(
+                { kind: "module", name: "app" },
+                "vault_watch_enabled",
+                targetEnabled
+            );
+            if (
+                state.disposed ||
+                Boolean(state.hasActiveVault) !== savedHasActiveVault ||
+                (state.vaultContextKey ?? null) !== savedVaultKey
+            ) {
+                return;
+            }
+            const persisted =
+                typeof snapshot?.modules?.app?.vault_watch_enabled === "boolean"
+                    ? snapshot.modules.app.vault_watch_enabled
+                    : targetEnabled;
+            state.vaultWatchEnabled = persisted;
+            state.vaultWatchError = null;
+            state.vaultWatchSaving = false;
+            renderFileHandlers();
+            onNotify(
+                persisted ? "Enabled live vault watcher." : "Disabled live vault watcher.",
+                "info"
+            );
+        } catch (error) {
+            if (
+                state.disposed ||
+                Boolean(state.hasActiveVault) !== savedHasActiveVault ||
+                (state.vaultContextKey ?? null) !== savedVaultKey
+            ) {
+                return;
+            }
+            const formatted = formatError(error);
+            state.vaultWatchEnabled = previousEnabled;
+            state.vaultWatchSaving = false;
+            state.vaultWatchError = formatted;
+            renderFileHandlers();
+            onNotify(formatted, "error");
+        }
+    };
+
     return { refreshFileHandlers, refreshLinkHandlers, renderFileHandlers };
 }
 
@@ -364,6 +432,7 @@ export function createSettingsFileHandlingController(context) {
  *   onSearchChange?: (query: string) => void,
  *   onSelectHandler?: (extension: string, handler: string) => void,
  *   onSelectLinkHandler?: (target: LinkTargetKind, handler: string) => void,
+ *   onToggleVaultWatch?: (enabled: boolean) => void,
  *   searchQuery?: string,
  *   thumbnailCacheClearing?: boolean,
  *   thumbnailLimitsError?: string | null,
@@ -375,6 +444,10 @@ export function createSettingsFileHandlingController(context) {
  *   vaultExcludedPaths?: Array<string>,
  *   vaultExcludedPathsError?: string | null,
  *   vaultExcludedPathsSaving?: boolean,
+ *   vaultWatchEnabled?: boolean,
+ *   vaultWatchError?: string | null,
+ *   vaultWatchSaving?: boolean,
+ *   vaultWatchSupported?: boolean,
  * }} [options] Interaction callbacks, link preferences, thumbnail controls, exclusion rules, and query state.
  */
 export function renderFileHandlingOverview(container, entries, options = {}) {
@@ -394,6 +467,13 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         typeof options.onSaveVaultExcludedPaths === "function" ||
         Array.isArray(options.vaultExcludedPaths) ||
         typeof options.hasActiveVault === "boolean";
+    const vaultWatcherSnapshot = {
+        enabled: options.vaultWatchEnabled !== false,
+        errorMessage: options.vaultWatchError ?? null,
+        hasActiveVault: Boolean(options.hasActiveVault),
+        saving: Boolean(options.vaultWatchSaving),
+    };
+    const showVaultWatcherSection = options.vaultWatchSupported === true;
     const thumbnailSnapshot = {
         clearing: Boolean(options.thumbnailCacheClearing),
         errorMessage: options.thumbnailLimitsError ?? null,
@@ -426,6 +506,10 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         existing.exclusionsSection.element.hidden = !showExclusionsSection;
         if (showExclusionsSection) {
             existing.exclusionsSection.sync(exclusionSnapshot);
+        }
+        existing.vaultWatcherSection.element.hidden = !showVaultWatcherSection;
+        if (showVaultWatcherSection) {
+            existing.vaultWatcherSection.sync(vaultWatcherSnapshot);
         }
         existing.thumbnailsSection.element.hidden = !showThumbnailsSection;
         if (showThumbnailsSection) {
@@ -471,6 +555,14 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     });
     exclusionsSection.element.hidden = !showExclusionsSection;
     fragment.appendChild(exclusionsSection.element);
+
+    const vaultWatcherSection = createVaultWatcherSettingsSection(documentObject, {
+        onToggle: (enabled) => {
+            mountState.currentOptions?.onToggleVaultWatch?.(enabled);
+        },
+    });
+    vaultWatcherSection.element.hidden = !showVaultWatcherSection;
+    fragment.appendChild(vaultWatcherSection.element);
 
     const thumbnailsSection = createThumbnailSettingsSection(documentObject, {
         onClearCache: () => {
@@ -536,6 +628,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         rowList,
         searchInput,
         thumbnailsSection,
+        vaultWatcherSection,
     };
 
     linkRowList.addEventListener("change", (event) => {
@@ -587,6 +680,9 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     syncLinkHandlingSection(linkSection, linkRowList, mountState.currentLinkEntries);
     if (showExclusionsSection) {
         exclusionsSection.sync(exclusionSnapshot);
+    }
+    if (showVaultWatcherSection) {
+        vaultWatcherSection.sync(vaultWatcherSnapshot);
     }
     if (showThumbnailsSection) {
         thumbnailsSection.sync(thumbnailSnapshot);

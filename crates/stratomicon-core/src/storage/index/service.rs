@@ -249,6 +249,19 @@ impl IndexService {
         self.require_index()?.find_entity_id_by_path(relative_path)
     }
 
+    /// Looks up `(entity_id, revision)` associated with a normalized relative `.nom` path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn find_entity_revision_by_path(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        self.require_index()?
+            .find_entity_revision_by_path(relative_path)
+    }
+
     /// Looks up the current relative `.nom` path for a stable entity ID.
     ///
     /// # Errors
@@ -316,6 +329,12 @@ impl IndexService {
         let mut stats = self.require_index()?.get_stats()?;
         stats.index_status = self.health.status();
         Ok(stats)
+    }
+
+    /// Returns true when `relative_path` is currently tracked as dirty in the recovery ledger.
+    #[must_use]
+    pub(crate) fn has_dirty_path(&self, relative_path: &str) -> bool {
+        self.health.has_dirty_path(relative_path)
     }
 
     /// Returns true when any pre-existing observable dirty path, dirty prefix, or full-rebuild
@@ -892,12 +911,31 @@ impl IndexService {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> Result<IndexStats, CoreError> {
-        let exclusions = Arc::clone(&self.exclusions);
-        let mut stats = self
-            .require_index_mut()?
-            .sync_from_vault_directory_with_exclusions(vault_root, registry, exclusions.as_ref())?;
-        stats.index_status = self.health.status();
+        let (stats, _) = self.sync_from_vault_directory_reporting_changes(vault_root, registry)?;
         Ok(stats)
+    }
+
+    /// Incrementally synchronizes any files modified since the last index sync, returning
+    /// `(stats, changed)` so external rescan callers can avoid redundant events when unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when scanning or updating `SQLite` fails.
+    pub(crate) fn sync_from_vault_directory_reporting_changes(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+    ) -> Result<(IndexStats, bool), CoreError> {
+        let exclusions = Arc::clone(&self.exclusions);
+        let (mut stats, changed) = self
+            .require_index_mut()?
+            .sync_from_vault_directory_reporting_changes(
+                vault_root,
+                registry,
+                exclusions.as_ref(),
+            )?;
+        stats.index_status = self.health.status();
+        Ok((stats, changed))
     }
 
     /// Releases unused `SQLite` page cache memory, evicts idle read-pool connections, and

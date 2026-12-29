@@ -21,7 +21,9 @@ use stratomicon_ruleset::{validate, CompiledRegistry};
 
 use crate::config::NomFormatOptions;
 use crate::error::CoreError;
-use crate::events::{EventBus, ExternalFileReconcileOutcome};
+use crate::events::{
+    EventBus, ExternalFileReconcileOutcome, ExternalVaultChangeBatch, ExternalVaultReconcileReport,
+};
 use crate::fs_util::{
     canonicalize_contained_regular_file_retrying, format_weak_etag_from_metadata,
     hash_opened_regular_file_bounded, is_symlink_or_reparse_point,
@@ -900,6 +902,25 @@ impl DocumentService {
         coordinator.delete_folder(relative_path, recursive)
     }
 
+    /// Reconciles a coalesced external filesystem batch through [`MutationCoordinator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `SQLite` reconciliation fails structurally.
+    pub(crate) fn reconcile_external_changes(
+        open_vault: &mut OpenVault,
+        rulesets: &CompiledRegistry,
+        events: &mut EventBus,
+        logger: &mut LogStore,
+        vault_epoch: u64,
+        origin: MutationOrigin,
+        batch: &ExternalVaultChangeBatch,
+    ) -> Result<ExternalVaultReconcileReport, CoreError> {
+        let mut coordinator =
+            MutationCoordinator::new(open_vault, rulesets, events, logger, vault_epoch, origin);
+        coordinator.reconcile_external_changes(batch)
+    }
+
     /// Reconciles an externally modified vault file through [`MutationCoordinator`].
     ///
     /// # Errors
@@ -917,6 +938,25 @@ impl DocumentService {
         let mut coordinator =
             MutationCoordinator::new(open_vault, rulesets, events, logger, vault_epoch, origin);
         coordinator.reconcile_external_file_change(relative_path)
+    }
+
+    /// Runs an incremental full-vault external rescan through [`MutationCoordinator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the index is degraded or incremental scanning fails.
+    pub(crate) fn reconcile_external_vault_rescan(
+        open_vault: &mut OpenVault,
+        rulesets: &CompiledRegistry,
+        events: &mut EventBus,
+        logger: &mut LogStore,
+        vault_epoch: u64,
+        origin: MutationOrigin,
+        force_emit_event: bool,
+    ) -> Result<ExternalVaultReconcileReport, CoreError> {
+        let mut coordinator =
+            MutationCoordinator::new(open_vault, rulesets, events, logger, vault_epoch, origin);
+        coordinator.reconcile_external_vault_rescan(force_emit_event)
     }
 }
 

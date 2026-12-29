@@ -288,6 +288,26 @@ impl IndexHealthTracker {
         self.apply_observable_state(IndexHealthStatus::Rebuilding, preserved_error)
     }
 
+    /// Returns true when `relative_path` is tracked as dirty directly, under a dirty folder
+    /// prefix, or while a full rebuild is pending/active.
+    #[must_use]
+    pub(crate) fn has_dirty_path(&self, relative_path: &str) -> bool {
+        if self.ledger.full_rebuild_required
+            || self.ledger.rebuilding
+            || self.ledger.dirty_paths.contains(relative_path)
+            || self.observable_dirty_paths.contains(relative_path)
+        {
+            return true;
+        }
+        let matches_prefix = |prefix: &String| {
+            relative_path
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        self.ledger.dirty_prefixes.iter().any(matches_prefix)
+            || self.observable_dirty_prefixes.iter().any(matches_prefix)
+    }
+
     /// Removes one resolved path from the durable recovery ledger without clearing unrelated entries.
     pub(crate) fn clear_repaired_path(&mut self, relative_path: &str) {
         self.ledger.dirty_paths.remove(relative_path);

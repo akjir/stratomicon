@@ -2388,6 +2388,7 @@ test("OS file/folder pickers, saveFile, platform capabilities, and openFileExter
         iosArchitectedUntested: true,
         platform: "linux",
         revealInExplorerSupported: true,
+        vaultWatcherSupported: true,
     };
     let returnInvalidCapabilities = false;
     const tauriAdapter = createTauriTransport({
@@ -2569,6 +2570,7 @@ test("OS file/folder pickers, saveFile, platform capabilities, and openFileExter
         iosArchitectedUntested: true,
         platform: "browser",
         revealInExplorerSupported: false,
+        vaultWatcherSupported: false,
     });
     assert.equal(await httpAdapter.pickFile({ title: "Choose file" }), null);
     assert.deepEqual(await httpAdapter.pickFiles({ title: "Choose files" }), []);

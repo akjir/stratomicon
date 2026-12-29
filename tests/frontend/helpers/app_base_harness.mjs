@@ -999,6 +999,7 @@ export function createFakeTransport(transportOptions = {}) {
         iosArchitectedUntested: true,
         platform: "linux",
         revealInExplorerSupported: true,
+        vaultWatcherSupported: true,
         ...(transportOptions.platformCapabilities ?? {}),
     };
     let createdCounter = 1;

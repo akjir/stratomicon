@@ -55,6 +55,7 @@ fn platform_capabilities_cover_windows_linux_android_ios_and_unknown_fallback() 
     assert!(!fallback.file_chooser_supported());
     assert!(!fallback.folder_picker_supported());
     assert!(!fallback.reveal_in_explorer_supported());
+    assert!(!fallback.vault_watcher_supported());
     assert!(fallback.ios_architected_untested());
 
     let current = current_platform_capabilities();
@@ -82,6 +83,10 @@ fn platform_capabilities_cover_windows_linux_android_ios_and_unknown_fallback() 
     assert_eq!(
         serialized["revealInExplorerSupported"],
         Value::Bool(current.reveal_in_explorer_supported())
+    );
+    assert_eq!(
+        serialized["vaultWatcherSupported"],
+        Value::Bool(current.vault_watcher_supported())
     );
 }
 

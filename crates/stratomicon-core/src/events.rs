@@ -4,13 +4,19 @@
 //! Bounded, `std`-only domain event bus for `stratomicon-core` state transitions.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use stratomicon_library::PathExclusionSet;
 
 use crate::change_group::ChangeGroupStatus;
 use crate::config::ConfigScope;
 use crate::error::CoreError;
 use crate::index_health::IndexHealthSnapshot;
 use crate::nom::IndexStats;
+
+/// Maximum unique vault-relative paths reconciled individually before escalating to a bulk rescan.
+pub const MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS: usize = 64;
 
 /// Maximum concurrent synchronous event subscribers registered on a single [`crate::CoreApi`].
 pub const MAX_EVENT_SUBSCRIBERS: usize = 64;
@@ -376,6 +382,94 @@ pub enum ExternalFileReconcileOutcome {
     },
     /// The external path did not match any existing file or indexed document.
     Unchanged,
+}
+
+/// Coalesced external filesystem change batch submitted by a desktop vault watcher.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExternalVaultChangeBatch {
+    /// Vault-relative folder paths reported as newly created on disk.
+    pub created_folders: Vec<String>,
+    /// Vault-relative folder paths reported as removed from disk.
+    pub deleted_folders: Vec<String>,
+    /// Vault-relative file (or ambiguous) paths reported as created, modified, moved, or removed.
+    pub file_paths: Vec<String>,
+    /// When `true`, skips per-path reconciliation and runs an incremental vault rescan instead.
+    pub rescan_vault: bool,
+}
+
+impl ExternalVaultChangeBatch {
+    /// Returns true when the batch carries no paths and does not request a full rescan.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.rescan_vault
+            && self.created_folders.is_empty()
+            && self.deleted_folders.is_empty()
+            && self.file_paths.is_empty()
+    }
+
+    /// Returns the total raw path count across folder and file vectors.
+    #[must_use]
+    pub fn total_paths(&self) -> usize {
+        self.created_folders
+            .len()
+            .saturating_add(self.deleted_folders.len())
+            .saturating_add(self.file_paths.len())
+    }
+}
+
+/// Structured summary returned after reconciling a coalesced external filesystem batch or rescan.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExternalVaultReconcileReport {
+    /// Count of `.nom` entities created during reconciliation.
+    pub entities_created: usize,
+    /// Count of `.nom` entities deleted during reconciliation.
+    pub entities_deleted: usize,
+    /// Count of `.nom` entities moved or renamed during reconciliation.
+    pub entities_moved: usize,
+    /// Count of `.nom` entities updated during reconciliation.
+    pub entities_updated: usize,
+    /// Count of non-`.nom` or invalidated `.nom` file-change events emitted.
+    pub files_changed: usize,
+    /// Count of external folder-creation events emitted.
+    pub folders_created: usize,
+    /// Count of external folder-deletion events emitted.
+    pub folders_deleted: usize,
+    /// True when reconciliation escalated to or ran an incremental full-vault rescan.
+    pub rescan_performed: bool,
+    /// Vault-relative file paths that hit a transient OS I/O lock and may be retried once.
+    pub retry_paths: Vec<String>,
+    /// Count of paths whose on-disk state already matched `SQLite` with zero changes emitted.
+    pub unchanged: usize,
+}
+
+impl ExternalVaultReconcileReport {
+    /// Returns true when reconciliation observed at least one state change or completed a rescan.
+    #[must_use]
+    pub const fn has_changes(&self) -> bool {
+        self.entities_created > 0
+            || self.entities_deleted > 0
+            || self.entities_moved > 0
+            || self.entities_updated > 0
+            || self.files_changed > 0
+            || self.folders_created > 0
+            || self.folders_deleted > 0
+            || self.rescan_performed
+    }
+}
+
+/// Lightweight immutable snapshot of the active vault's filesystem watch configuration and state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultWatchTarget {
+    /// Pre-canonicalized on-disk vault root directory.
+    pub canonical_root: PathBuf,
+    /// Compiled vault-level path exclusion rules (`core.excluded_paths`).
+    pub exclusions: Arc<PathExclusionSet>,
+    /// True while a `WebDAV` synchronization cycle is actively running on this vault.
+    pub sync_in_progress: bool,
+    /// Active vault lifecycle epoch counter.
+    pub vault_epoch: u64,
+    /// Effective `app.vault_watch_enabled` flag for the active vault.
+    pub watch_enabled: bool,
 }
 
 /// Identifies the subsystem or transport origin that initiated a committed core mutation.
