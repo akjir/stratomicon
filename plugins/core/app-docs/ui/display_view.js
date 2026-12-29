@@ -10,6 +10,11 @@
 import { mountDisplayBlockCard } from "./display_block_frame.js";
 import { renderInlineTitle, renderValidationBanner } from "./display_header_view.js";
 import { computeHeadingNumbers } from "./editor_model.js";
+import {
+    computeFixedBlockPolicy,
+    getBlockFixedMode,
+    getEntityFixedMode,
+} from "./fixed_blocks_model.js";
 import { findBlockRulesForEntityNode, findEntityRule } from "./nom_ast_helpers.js";
 import { renderGenericEntityView } from "./schema_form_view.js";
 import { syncAutoSizeTextareas } from "./views.js";
@@ -93,6 +98,7 @@ export function renderDisplayWorkspace(
     /** @type {Array<Promise<void>>} */
     const pendingMounts = [];
     const headingNumberMap = computeHeadingNumbers(activeEntity.blocks);
+    const fixedPolicy = computeFixedBlockPolicy(activeEntity);
     const allowedBlockRules = !readOnly
         ? findBlockRulesForEntityNode(viewState.activeSchema, activeEntity)
         : [];
@@ -152,6 +158,7 @@ export function renderDisplayWorkspace(
             nextEntity === null ||
             nextEntity.id !== activeEntity.id ||
             nextEntity.directive !== activeEntity.directive ||
+            getEntityFixedMode(nextEntity) !== getEntityFixedMode(activeEntity) ||
             !hasMatchingBlockOrder(activeEntity.blocks, nextEntity.blocks)
         ) {
             return false;
@@ -227,6 +234,7 @@ export function renderDisplayWorkspace(
             editingTarget,
             entities,
             entityLookup,
+            fixedPolicy,
             getCurrentTheme: () => currentTheme,
             headingNumberMap,
             isRenderStale,
@@ -417,7 +425,11 @@ function hasMatchingBlockOrder(previousBlocks, nextBlocks) {
         return false;
     }
     for (let index = 0; index < left.length; index += 1) {
-        if (left[index]?.id !== right[index]?.id || left[index]?.directive !== right[index]?.directive) {
+        if (
+            left[index]?.id !== right[index]?.id ||
+            left[index]?.directive !== right[index]?.directive ||
+            getBlockFixedMode(left[index]) !== getBlockFixedMode(right[index])
+        ) {
             return false;
         }
     }

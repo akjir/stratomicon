@@ -33,11 +33,13 @@ const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
  * Builds an outer right-gutter `+` handle mirroring `.block-drag-gutter` without shifting block alignment
  * or injecting any text nodes into the enclosing `.block-card`.
  * @param {Document} documentObject DOM document factory.
- * @param {{ blockId: string, blockIndex: number, isActive?: boolean, onOpenPicker: (event: MouseEvent) => void }} options Handle options.
+ * @param {{ allowAbove?: boolean, allowBelow?: boolean, blockId: string, blockIndex: number, isActive?: boolean, onOpenPicker: (event: MouseEvent) => void }} options Handle options.
  * @returns {HTMLDivElement}
  */
 export function buildBlockInsertHandle(documentObject, options) {
     const isActive = Boolean(options.isActive);
+    const allowAbove = options.allowAbove !== false;
+    const allowBelow = options.allowBelow !== false;
     const gutterElement = documentObject.createElement("div");
     gutterElement.className = isActive
         ? "block-insert-gutter block-insert-gutter-active"
@@ -54,7 +56,12 @@ export function buildBlockInsertHandle(documentObject, options) {
     handleButton.className = isActive
         ? "block-insert-handle block-insert-handle-active"
         : "block-insert-handle";
-    handleButton.title = "Insert block above (Shift+Click for below)";
+    handleButton.title =
+        allowAbove && allowBelow
+            ? "Insert block above (Shift+Click for below)"
+            : allowAbove
+              ? "Insert block above"
+              : "Insert block below";
     handleButton.setAttribute("aria-label", "Insert block");
     handleButton.setAttribute("aria-expanded", String(isActive));
     handleButton.setAttribute("data-insert-block-id", options.blockId);
@@ -132,6 +139,8 @@ export function buildBlockInsertPickerEntries(blockRules) {
  * plugin namespace badges. Never carries `.block-card` or `data-block-id`.
  * @param {Document} documentObject DOM document factory.
  * @param {{
+ *   allowAbove?: boolean,
+ *   allowBelow?: boolean,
  *   blockRules: Array<BlockRule>,
  *   insertPosition?: "above" | "below",
  *   onCancel: () => void,
@@ -142,7 +151,17 @@ export function buildBlockInsertPickerEntries(blockRules) {
  * @returns {{ card: HTMLElement, focusTarget: HTMLInputElement }}
  */
 export function buildInlineBlockPickerCard(documentObject, options) {
-    const insertPosition = options.insertPosition === "below" ? "below" : "above";
+    const allowAbove = options.allowAbove !== false;
+    const allowBelow = options.allowBelow !== false;
+    const requestedPosition = options.insertPosition === "below" ? "below" : "above";
+    const insertPosition =
+        requestedPosition === "above"
+            ? allowAbove
+                ? "above"
+                : "below"
+            : allowBelow
+              ? "below"
+              : "above";
     const allEntries = buildBlockInsertPickerEntries(options.blockRules);
     let visibleEntries = allEntries;
     let activeIndex = visibleEntries.length > 0 ? 0 : -1;
@@ -180,7 +199,14 @@ export function buildInlineBlockPickerCard(documentObject, options) {
     });
 
     card.appendChild(
-        buildPickerHeader(documentObject, insertPosition, options.onChangePosition, options.onCancel)
+        buildPickerHeader(
+            documentObject,
+            insertPosition,
+            options.onChangePosition,
+            options.onCancel,
+            allowAbove,
+            allowBelow
+        )
     );
 
     const filterInput = documentObject.createElement("input");
@@ -320,7 +346,14 @@ export function filterBlockInsertPickerEntries(entries, rawQuery) {
  * @param {() => void} onCancel Cancel callback.
  * @returns {HTMLDivElement}
  */
-function buildPickerHeader(documentObject, insertPosition, onChangePosition, onCancel) {
+function buildPickerHeader(
+    documentObject,
+    insertPosition,
+    onChangePosition,
+    onCancel,
+    allowAbove = true,
+    allowBelow = true
+) {
     const header = documentObject.createElement("div");
     header.className = "block-insert-picker-header";
 
@@ -334,7 +367,13 @@ function buildPickerHeader(documentObject, insertPosition, onChangePosition, onC
 
     if (typeof onChangePosition === "function") {
         titleGroup.appendChild(
-            buildPickerPositionToggle(documentObject, insertPosition, onChangePosition)
+            buildPickerPositionToggle(
+                documentObject,
+                insertPosition,
+                onChangePosition,
+                allowAbove,
+                allowBelow
+            )
         );
     }
     header.appendChild(titleGroup);
@@ -411,27 +450,37 @@ function buildPickerOptionButton(documentObject, entry, isActive, onHighlight, o
  * @param {(nextPosition: "above" | "below") => void} onChangePosition Position change callback.
  * @returns {HTMLDivElement}
  */
-function buildPickerPositionToggle(documentObject, activePosition, onChangePosition) {
+function buildPickerPositionToggle(
+    documentObject,
+    activePosition,
+    onChangePosition,
+    allowAbove = true,
+    allowBelow = true
+) {
     const group = documentObject.createElement("div");
     group.className = "block-insert-picker-position";
     group.setAttribute("role", "group");
     group.setAttribute("aria-label", "Insert position");
 
-    /** @type {Array<{ label: string, value: "above" | "below" }>} */
+    /** @type {Array<{ allowed: boolean, label: string, value: "above" | "below" }>} */
     const choices = [
-        { label: "Above", value: "above" },
-        { label: "Below", value: "below" },
+        { allowed: allowAbove, label: "Above", value: "above" },
+        { allowed: allowBelow, label: "Below", value: "below" },
     ];
     for (const choice of choices) {
         const button = documentObject.createElement("button");
         button.type = "button";
         button.className = "block-insert-picker-pos-btn";
         button.textContent = choice.label;
+        button.disabled = !choice.allowed;
+        if (!choice.allowed) {
+            button.title = "Blocked by fixed block";
+        }
         button.setAttribute("aria-pressed", String(choice.value === activePosition));
         button.setAttribute("data-insert-position-choice", choice.value);
         preventMouseDownFocusLoss(button);
         button.addEventListener("click", () => {
-            if (choice.value !== activePosition) {
+            if (choice.allowed && choice.value !== activePosition) {
                 onChangePosition(choice.value);
             }
         });

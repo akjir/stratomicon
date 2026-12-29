@@ -8,6 +8,12 @@
  */
 
 import {
+    cloneHeaderAttributes,
+    computeFixedBlockPolicy,
+    mergeEntityHeaderAttributes,
+    stripFixedAttributeFromBlock,
+} from "./fixed_blocks_model.js";
+import {
     cloneNomAst,
     collectUsedBlockIds,
     getDirectField,
@@ -100,6 +106,20 @@ export function applyTemplateToEntityFile(targetDetail, templateDetail, schema, 
 
     const mode =
         options.mode === "prepend" || options.mode === "replace" ? options.mode : "append";
+    const targetPolicy = computeFixedBlockPolicy(targetEntity);
+    if (targetPolicy.entityFixedAll) {
+        throw new Error(
+            "Document structure is locked (fixed=all). Switch to Raw .nom mode to change layout."
+        );
+    }
+    const existingCount = Array.isArray(targetEntity.blocks) ? targetEntity.blocks.length : 0;
+    if (mode === "replace" && targetPolicy.hasAnyFixedBlock) {
+        throw new Error("Cannot replace blocks while the document contains fixed blocks.");
+    }
+    if (existingCount > 0 && mode !== "replace" && !targetPolicy.hasAllowedGap) {
+        throw new Error("No editable insertion position is available due to fixed block constraints.");
+    }
+
     const mergeTags = options.mergeTags !== false;
     const expandPlaceholders = options.expandPlaceholders !== false;
     const effectiveRelativePath =
@@ -132,14 +152,24 @@ export function applyTemplateToEntityFile(targetDetail, templateDetail, schema, 
             ? /** @type {number} */ (targetRule.maxBlocks)
             : MAX_TEMPLATE_BLOCKS;
 
+    const isFullAdopt = existingBlocks.length === 0 || mode === "replace";
     /** @type {Array<NomBlock>} */
     let combinedBlocks;
     if (mode === "replace") {
         combinedBlocks = clonedBlocks;
-    } else if (mode === "prepend") {
-        combinedBlocks = [...clonedBlocks, ...existingBlocks];
+    } else if (existingBlocks.length === 0) {
+        combinedBlocks = clonedBlocks;
     } else {
-        combinedBlocks = [...existingBlocks, ...clonedBlocks];
+        for (const clonedBlock of clonedBlocks) {
+            stripFixedAttributeFromBlock(clonedBlock, { edgeOnly: true });
+        }
+        const insertGap =
+            mode === "prepend" ? targetPolicy.minAllowedGap : targetPolicy.maxAllowedGap;
+        combinedBlocks = [
+            ...existingBlocks.slice(0, insertGap),
+            ...clonedBlocks,
+            ...existingBlocks.slice(insertGap),
+        ];
     }
     if (combinedBlocks.length > maxBlocks) {
         throw new Error(
@@ -147,6 +177,9 @@ export function applyTemplateToEntityFile(targetDetail, templateDetail, schema, 
         );
     }
     nextFile.entity.blocks = combinedBlocks;
+    mergeEntityHeaderAttributes(nextFile.entity, templateEntity.attributes, {
+        excludeFixed: !isFullAdopt,
+    });
 
     if (mergeTags) {
         const rawTemplateTags = getEntityTags(templateEntity.fields);
@@ -256,6 +289,10 @@ export function buildTemplateFromEntity(sourceDetail, schema, options) {
         blocks.push(cloned);
     }
     request.blocks = blocks;
+    const sourceAttributes = cloneHeaderAttributes(sourceEntity.attributes);
+    if (sourceAttributes !== null) {
+        request.attributes = sourceAttributes;
+    }
     return request;
 }
 
@@ -377,15 +414,22 @@ export function instantiateTemplateWithMeta(
         expansionContext
     );
 
+    const templateAttributes = cloneHeaderAttributes(templateEntity.attributes);
+    /** @type {CreateEntityRequest} */
+    const request = {
+        blocks,
+        directive: targetDirective,
+        fields,
+        relativePath,
+        title: newTitle,
+    };
+    if (templateAttributes !== null) {
+        request.attributes = templateAttributes;
+    }
+
     return {
         cursorBlockId,
-        request: {
-            blocks,
-            directive: targetDirective,
-            fields,
-            relativePath,
-            title: newTitle,
-        },
+        request,
     };
 }
 

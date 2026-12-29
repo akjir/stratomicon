@@ -115,7 +115,7 @@ export function buildMoveFileForm(documentObject, elementId) {
  * empty-stub template bar, and add block bar).
  * @param {Document} documentObject DOM document factory.
  * @param {(baseId: string) => string} elementId Pane-scoped element ID builder.
- * @returns {{ addBlockBar: HTMLDivElement, addBlockButtons: HTMLDivElement, displayBlocks: HTMLDivElement, displayHeaderMetaSlot: HTMLDivElement, displayPane: HTMLDivElement, displayTitleSlot: HTMLDivElement, displayValidationBanner: HTMLDivElement, emptyDocApplyTemplateButton: HTMLButtonElement, stubTemplateBar: HTMLDivElement, stubTemplateLabel: HTMLSpanElement, stubTemplatePicks: HTMLDivElement }}
+ * @returns {{ addBlockBar: HTMLDivElement, addBlockButtons: HTMLDivElement, displayBlocks: HTMLDivElement, displayHeaderMetaSlot: HTMLDivElement, displayPane: HTMLDivElement, displayTitleSlot: HTMLDivElement, displayValidationBanner: HTMLDivElement, emptyDocApplyTemplateButton: HTMLButtonElement, structureLockedNote: HTMLParagraphElement, stubTemplateBar: HTMLDivElement, stubTemplateLabel: HTMLSpanElement, stubTemplatePicks: HTMLDivElement }}
  */
 export function buildViewportDisplayPane(documentObject, elementId) {
     const displayPane = documentObject.createElement("div");
@@ -186,6 +186,13 @@ export function buildViewportDisplayPane(documentObject, elementId) {
     addBlockBar.appendChild(addBlockButtons);
     displayPane.appendChild(addBlockBar);
 
+    const structureLockedNote = documentObject.createElement("p");
+    structureLockedNote.className = "structure-locked-note muted-note";
+    structureLockedNote.id = elementId("display-structure-locked-note");
+    structureLockedNote.setAttribute("role", "status");
+    structureLockedNote.hidden = true;
+    displayPane.appendChild(structureLockedNote);
+
     return {
         addBlockBar,
         addBlockButtons,
@@ -195,6 +202,7 @@ export function buildViewportDisplayPane(documentObject, elementId) {
         displayTitleSlot,
         displayValidationBanner,
         emptyDocApplyTemplateButton,
+        structureLockedNote,
         stubTemplateBar,
         stubTemplateLabel,
         stubTemplatePicks,

@@ -87,6 +87,7 @@ export function buildBlockReorderHandle(documentObject, options) {
 /**
  * @typedef {{
  *   active: boolean,
+ *   allowedGapRange: { max: number, min: number } | null,
  *   blockIndex: number,
  *   captureTarget: HTMLElement | null,
  *   cardElement: HTMLElement,
@@ -108,7 +109,7 @@ export function buildBlockReorderHandle(documentObject, options) {
 /**
  * Creates a leak-free pointer drag controller for vertical block reordering across Display and Edit views.
  * @param {{ documentObject: Document, globalObject?: StratomiconGlobalObject, scrollContainer?: HTMLElement | null }} options Controller options.
- * @returns {{ beginDrag: (event: PointerEvent, dragOptions: { blockIndex: number, cardElement: HTMLElement, containerElement: HTMLElement, onReorder: (sourceIndex: number, destinationIndex: number) => void }) => void, cancel: () => void, dispose: () => void, isDragging: () => boolean }}
+ * @returns {{ beginDrag: (event: PointerEvent, dragOptions: { allowedGapRange?: { max: number, min: number } | null, blockIndex: number, cardElement: HTMLElement, containerElement: HTMLElement, onReorder: (sourceIndex: number, destinationIndex: number) => void }) => void, cancel: () => void, dispose: () => void, isDragging: () => boolean }}
  */
 export function createBlockDragController(options) {
     const documentObject = options.documentObject;
@@ -167,7 +168,8 @@ export function createBlockDragController(options) {
         const dropTarget = resolveBlockDropTarget(
             activeSession.cardMetrics,
             activeSession.blockIndex,
-            pointerY + metricsScrollDelta
+            pointerY + metricsScrollDelta,
+            activeSession.allowedGapRange
         );
         clearDropIndicator(activeSession);
         activeSession.destinationIndex = dropTarget.destinationIndex;
@@ -288,6 +290,7 @@ export function createBlockDragController(options) {
 
             activeSession = {
                 active: false,
+                allowedGapRange: dragOptions.allowedGapRange ?? null,
                 blockIndex: dragOptions.blockIndex,
                 captureTarget,
                 cardElement: dragOptions.cardElement,
@@ -324,13 +327,20 @@ export function createBlockDragController(options) {
 }
 
 /**
- * Resolves the destination index and drop-line placement for dragging `sourceIndex` to `pointerY`.
+ * Resolves the destination index and drop-line placement for dragging `sourceIndex` to `pointerY`,
+ * optionally clamping candidate slots to `allowedGapRange` (`STRAT-DOC-013`).
  * @param {Array<{ height: number, top: number }>} cardMetrics Vertical bounds of all block cards in order.
  * @param {number} sourceIndex Zero-based index of the dragged block.
  * @param {number} pointerY Active viewport Y coordinate of the pointer.
+ * @param {{ max: number, min: number } | null} [allowedGapRange] Optional inclusive allowed insertion gap bounds.
  * @returns {{ changed: boolean, destinationIndex: number, indicatorEdge: "after" | "before" | null, indicatorIndex: number | null }}
  */
-export function resolveBlockDropTarget(cardMetrics, sourceIndex, pointerY) {
+export function resolveBlockDropTarget(
+    cardMetrics,
+    sourceIndex,
+    pointerY,
+    allowedGapRange = null
+) {
     if (
         !Array.isArray(cardMetrics) ||
         cardMetrics.length < 2 ||
@@ -356,6 +366,29 @@ export function resolveBlockDropTarget(cardMetrics, sourceIndex, pointerY) {
         if (pointerY < midpoint) {
             slotIndex = i;
             break;
+        }
+    }
+
+    if (
+        allowedGapRange !== null &&
+        typeof allowedGapRange === "object" &&
+        Number.isInteger(allowedGapRange.min) &&
+        Number.isInteger(allowedGapRange.max)
+    ) {
+        if (allowedGapRange.min > allowedGapRange.max) {
+            return {
+                changed: false,
+                destinationIndex: sourceIndex,
+                indicatorEdge: null,
+                indicatorIndex: null,
+            };
+        }
+        const clampedMin = Math.max(0, Math.min(cardMetrics.length, allowedGapRange.min));
+        const clampedMax = Math.max(0, Math.min(cardMetrics.length, allowedGapRange.max));
+        if (slotIndex < clampedMin) {
+            slotIndex = clampedMin;
+        } else if (slotIndex > clampedMax) {
+            slotIndex = clampedMax;
         }
     }
 

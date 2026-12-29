@@ -6,6 +6,7 @@
  */
 
 import { computeHeadingNumbers } from "./editor_model.js";
+import { computeFixedBlockPolicy, getBlockActionCapabilities } from "./fixed_blocks_model.js";
 import { inlineToDisplayText } from "./inline.js";
 import { formatListBlockDisplayText } from "./list_block_component.js";
 import {
@@ -51,19 +52,24 @@ export function buildBlockMenuItems(blockId, context) {
     }
 
     const targetBlock = activeEntity.blocks[blockIndex];
+    const capabilities = getBlockActionCapabilities(activeEntity, blockIndex);
     const isBlockSupported =
         findBlockRule(state.activeSchema, activeEntity.directive, targetBlock.directive) !== null;
-    const totalBlocks = activeEntity.blocks.length;
     const quickAddDirective = resolveQuickAddBlockDirective(state.activeSchema, activeEntity);
     const hasBlockClipboard = Boolean(
         clipboardInfo?.hasContent &&
             Array.isArray(clipboardInfo.types) &&
             clipboardInfo.types.includes("stratomicon/nom-blocks")
     );
+    const pasteAsInsertIndex = capabilities.canInsertBelow
+        ? blockIndex + 1
+        : capabilities.canInsertAbove
+          ? blockIndex
+          : null;
     const pasteAsItems =
-        typeof actions.resolvePasteAsItems === "function"
+        pasteAsInsertIndex !== null && typeof actions.resolvePasteAsItems === "function"
             ? actions.resolvePasteAsItems({
-                  insertIndex: blockIndex + 1,
+                  insertIndex: pasteAsInsertIndex,
                   paneId,
                   surface: "nom-editor",
               })
@@ -100,6 +106,7 @@ export function buildBlockMenuItems(blockId, context) {
         { type: "separator" },
         {
             actionId: "app-docs:block-cut",
+            disabled: !capabilities.canCut,
             label: "Cut block",
             onSelect: () => actions.cutBlock?.(blockIndex, paneId),
             shortLabel: "Cut block",
@@ -117,12 +124,14 @@ export function buildBlockMenuItems(blockId, context) {
         items.push(
             {
                 actionId: "app-docs:block-paste-above",
+                disabled: !capabilities.canInsertAbove,
                 label: "Paste block above",
                 onSelect: () => actions.pasteBlock?.(blockIndex, paneId),
                 shortLabel: "Paste above",
             },
             {
                 actionId: "app-docs:block-paste-below",
+                disabled: !capabilities.canInsertBelow,
                 label: "Paste block below",
                 onSelect: () => actions.pasteBlock?.(blockIndex + 1, paneId),
                 shortLabel: "Paste below",
@@ -142,14 +151,14 @@ export function buildBlockMenuItems(blockId, context) {
         { type: "separator" },
         {
             actionId: "app-docs:block-move-up",
-            disabled: blockIndex === 0,
+            disabled: !capabilities.canMoveUp,
             label: "Move up",
             onSelect: () => actions.moveBlock(blockIndex, -1, paneId),
             shortLabel: "Move up",
         },
         {
             actionId: "app-docs:block-move-down",
-            disabled: blockIndex === totalBlocks - 1,
+            disabled: !capabilities.canMoveDown,
             label: "Move down",
             onSelect: () => actions.moveBlock(blockIndex, 1, paneId),
             shortLabel: "Move down",
@@ -160,18 +169,20 @@ export function buildBlockMenuItems(blockId, context) {
             items.push(
                 {
                     actionId: "app-docs:block-insert-above",
+                    disabled: !capabilities.canInsertAbove,
                     label: "Insert block above...",
                     onSelect: () => actions.openBlockInsertPicker(blockId, blockIndex, "above", paneId),
                     shortLabel: "Insert above",
                 },
                 {
                     actionId: "app-docs:block-insert-below",
+                    disabled: !capabilities.canInsertBelow,
                     label: "Insert block below...",
                     onSelect: () => actions.openBlockInsertPicker(blockId, blockIndex, "below", paneId),
                     shortLabel: "Insert below",
                 }
             );
-        } else {
+        } else if (capabilities.canInsertBelow) {
             items.push({
                 actionId: "app-docs:block-add-below",
                 label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()} below`,
@@ -180,11 +191,77 @@ export function buildBlockMenuItems(blockId, context) {
             });
         }
     }
+    if (typeof actions.setBlockFixedMode === "function") {
+        if (capabilities.isTemplate) {
+            items.push({
+                actionId: "app-docs:block-fixed-position",
+                children: [
+                    {
+                        actionId: "app-docs:block-fixed-none",
+                        checked: capabilities.fixedMode === null,
+                        label: "Free",
+                        onSelect: () => actions.setBlockFixedMode?.(blockIndex, null, paneId),
+                        shortLabel: "Free",
+                    },
+                    {
+                        actionId: "app-docs:block-fixed-top",
+                        checked: capabilities.fixedMode === "top",
+                        label: "Pin to top",
+                        onSelect: () => actions.setBlockFixedMode?.(blockIndex, "top", paneId),
+                        shortLabel: "Pin top",
+                    },
+                    {
+                        actionId: "app-docs:block-fixed-bottom",
+                        checked: capabilities.fixedMode === "bottom",
+                        label: "Pin to bottom",
+                        onSelect: () => actions.setBlockFixedMode?.(blockIndex, "bottom", paneId),
+                        shortLabel: "Pin bottom",
+                    },
+                    {
+                        actionId: "app-docs:block-fixed-lock",
+                        checked: capabilities.fixedMode === "lock",
+                        label: "Lock in place",
+                        onSelect: () => actions.setBlockFixedMode?.(blockIndex, "lock", paneId),
+                        shortLabel: "Lock",
+                    },
+                ],
+                label: "Fixed position",
+                shortLabel: "Fixed",
+            });
+        } else if (capabilities.canPinFromDocument) {
+            items.push({
+                actionId: "app-docs:block-fix",
+                children: [
+                    {
+                        actionId: "app-docs:block-fixed-top",
+                        label: "Pin to top",
+                        onSelect: () => actions.setBlockFixedMode?.(blockIndex, "top", paneId),
+                        shortLabel: "Pin top",
+                    },
+                    {
+                        actionId: "app-docs:block-fixed-bottom",
+                        label: "Pin to bottom",
+                        onSelect: () => actions.setBlockFixedMode?.(blockIndex, "bottom", paneId),
+                        shortLabel: "Pin bottom",
+                    },
+                    {
+                        actionId: "app-docs:block-fixed-lock",
+                        label: "Lock in place",
+                        onSelect: () => actions.setBlockFixedMode?.(blockIndex, "lock", paneId),
+                        shortLabel: "Lock",
+                    },
+                ],
+                label: "Fix block",
+                shortLabel: "Fix block",
+            });
+        }
+    }
     items.push(
         { type: "separator" },
         {
             actionId: "app-docs:block-remove",
             danger: true,
+            disabled: !capabilities.canDelete,
             label: "Remove block",
             onSelect: () => actions.removeBlock(blockIndex, paneId),
             shortLabel: "Remove",
@@ -540,7 +617,8 @@ export function buildWorkspaceMenuItems(context) {
         items.push({ type: "separator" });
         if (pane.activeDetail !== null && !pane.rawMode) {
             const activeEntity = pane.draftFile?.entity ?? pane.activeDetail.file.entity;
-            if (pane.editMode) {
+            const fixedPolicy = computeFixedBlockPolicy(activeEntity);
+            if (pane.editMode && fixedPolicy.hasAllowedGap) {
                 const quickAddDirective = resolveQuickAddBlockDirective(
                     context.state.activeSchema,
                     activeEntity
@@ -586,8 +664,12 @@ export function buildWorkspaceMenuItems(context) {
             }
             const isEmptyNonTemplate =
                 activeEntity.directive !== "template" && (activeEntity.blocks?.length ?? 0) === 0;
+            const canApplyTemplate =
+                !fixedPolicy.entityFixedAll &&
+                (fixedPolicy.blockCount === 0 || fixedPolicy.hasAllowedGap);
             if (
                 activeEntity.directive !== "template" &&
+                canApplyTemplate &&
                 (pane.editMode || isEmptyNonTemplate) &&
                 typeof actions.applyTemplate === "function"
             ) {

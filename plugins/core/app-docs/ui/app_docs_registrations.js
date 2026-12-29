@@ -323,6 +323,8 @@ export function buildContextMenuActions(runtime, controllers) {
             void controllers.explorer.openSaveAsTemplateDialog?.({ entityId, paneId }),
         saveRawEntity: (paneId) =>
             void controllers.save.saveRawEntity({ fromAutoSave: false }, paneId),
+        setBlockFixedMode: (blockIndex, nextMode, paneId) =>
+            void controllers.inline.handleSetBlockFixedMode(blockIndex, nextMode, paneId),
         setEditMode: (nextEditMode, paneId) =>
             void controllers.navigation.setEditMode(nextEditMode, paneId),
         setRawMode: (nextRawMode, paneId) =>

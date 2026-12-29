@@ -1079,15 +1079,19 @@ export function createFakeTransport(transportOptions = {}) {
             const fallbackStem = (request.title || "Untitled").trim() || "Untitled";
             const relativePath = request.relativePath ?? `${fallbackStem}.nom`;
             recordAncestorFolders(folders, relativePath);
+            const entityNode = {
+                blocks: JSON.parse(JSON.stringify(request.blocks ?? [])),
+                directive: request.directive ?? "document",
+                fields: JSON.parse(JSON.stringify(request.fields ?? [])),
+                id: nextId,
+                modified: "2026-12-06T00:00:00Z",
+            };
+            if (request.attributes && Object.keys(request.attributes).length > 0) {
+                entityNode.attributes = JSON.parse(JSON.stringify(request.attributes));
+            }
             const file = {
                 deleted: [],
-                entity: {
-                    blocks: JSON.parse(JSON.stringify(request.blocks ?? [])),
-                    directive: request.directive ?? "document",
-                    fields: JSON.parse(JSON.stringify(request.fields ?? [])),
-                    id: nextId,
-                    modified: "2026-12-06T00:00:00Z",
-                },
+                entity: entityNode,
                 nomVersion: "1.0.0",
             };
             const detail = {
@@ -1979,6 +1983,14 @@ export function createFakeTransport(transportOptions = {}) {
                       if (idx !== -1) {
                           const target = existing.file.entity.blocks[idx];
                           if (request.changes) {
+                              if (request.changes.attributes && typeof request.changes.attributes === "object") {
+                                  const nextAttrs = JSON.parse(JSON.stringify(request.changes.attributes));
+                                  if (Object.keys(nextAttrs).length > 0) {
+                                      target.attributes = nextAttrs;
+                                  } else {
+                                      delete target.attributes;
+                                  }
+                              }
                               if (Array.isArray(request.changes.children)) {
                                   target.children = JSON.parse(JSON.stringify(request.changes.children));
                               }

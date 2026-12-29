@@ -13,6 +13,17 @@ import {
     moveBlock,
 } from "./editor_model.js";
 import {
+    canDeleteOrCutBlock,
+    canInsertAtGap,
+    canMoveBlockByDelta,
+    canSetBlockFixedMode,
+    computeFixedBlockPolicy,
+    formatBlockFixedLabel,
+    getBlockActionCapabilities,
+    resolveDefaultInsertGap,
+    setBlockFixedMode,
+} from "./fixed_blocks_model.js";
+import {
     cancelInlineEdit,
     clearPendingInlineBlur,
     ensureInlineCommitted,
@@ -70,6 +81,23 @@ export async function handleDisplayAddBlock(
     }
     const originFile = cloneNomFile(pane.activeDetail.file);
     const draft = cloneNomFile(pane.activeDetail.file);
+    const hasExplicitIndex =
+        Number.isSafeInteger(insertAfterIndex) &&
+        insertAfterIndex >= -1 &&
+        insertAfterIndex < draft.entity.blocks.length;
+    const targetGap = hasExplicitIndex
+        ? /** @type {number} */ (insertAfterIndex) + 1
+        : resolveDefaultInsertGap(draft.entity);
+    if (targetGap === null || !canInsertAtGap(draft.entity, targetGap)) {
+        const policy = computeFixedBlockPolicy(draft.entity);
+        controllers.save.setNotice(
+            policy.entityFixedAll
+                ? "Document structure is locked (fixed=all). Switch to Raw .nom mode to change layout."
+                : "Cannot insert a block inside a fixed zone.",
+            "info"
+        );
+        return;
+    }
     const blockRule = resolveBlockRuleForEntity(
         runtime.state.activeSchema,
         draft.entity,
@@ -84,15 +112,7 @@ export async function handleDisplayAddBlock(
                   blockDirective,
                   draft
               );
-    if (
-        Number.isSafeInteger(insertAfterIndex) &&
-        insertAfterIndex >= -1 &&
-        insertAfterIndex < draft.entity.blocks.length
-    ) {
-        draft.entity.blocks.splice(insertAfterIndex + 1, 0, newBlock);
-    } else {
-        draft.entity.blocks.push(newBlock);
-    }
+    draft.entity.blocks.splice(targetGap, 0, newBlock);
     if (isZeroFieldClosedBlockRule(blockRule)) {
         pane.highlightedBlockId = null;
         const label = formatDirectiveLabel(blockDirective).toLowerCase();
@@ -321,6 +341,18 @@ export async function handleOpenInlineBlockPicker(
     if (resolvedIndex === -1) {
         return;
     }
+    const capabilities = getBlockActionCapabilities(activeEntity, resolvedIndex);
+    if (!capabilities.canInsertAbove && !capabilities.canInsertBelow) {
+        return;
+    }
+    const effectivePosition =
+        position === "above"
+            ? capabilities.canInsertAbove
+                ? "above"
+                : "below"
+            : capabilities.canInsertBelow
+              ? "below"
+              : "above";
     if (pane.draftFile === null) {
         pane.draftFile = cloneNomFile(pane.activeDetail.file);
     }
@@ -330,7 +362,7 @@ export async function handleOpenInlineBlockPicker(
     pane.inlineTarget = {
         anchorBlockId: activeEntity.blocks[resolvedIndex].id,
         insertAfterIndex: resolvedIndex,
-        insertPosition: position,
+        insertPosition: effectivePosition,
         kind: "insert_block",
     };
     controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
@@ -358,6 +390,9 @@ export async function handleQuickMoveBlock(runtime, controllers, blockIndex, del
         return;
     }
     if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    if (!canMoveBlockByDelta(pane.activeDetail.file.entity, blockIndex, delta)) {
         return;
     }
     const moved = moveBlock(pane.activeDetail.file.entity.blocks, blockIndex, delta);
@@ -468,6 +503,13 @@ export async function handleQuickRemoveBlock(runtime, controllers, blockIndex, p
     if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
         return;
     }
+    if (!canDeleteOrCutBlock(pane.activeDetail.file.entity, blockIndex)) {
+        controllers.save.setNotice(
+            "Fixed blocks cannot be removed in visual Edit mode. Switch to Raw .nom mode to unlock.",
+            "info"
+        );
+        return;
+    }
     const previousSnapshot = cloneNomFile(pane.activeDetail.file);
     const nextFile = cloneNomFile(pane.activeDetail.file);
     const removed = nextFile.entity.blocks.splice(blockIndex, 1)[0];
@@ -556,7 +598,80 @@ export async function handleSelectInlineBlockPicker(runtime, controllers, blockD
     pane.inlineTarget = null;
     pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
+    const targetGap =
+        insertAfterIndex === null
+            ? resolveDefaultInsertGap(pane.activeDetail.file.entity)
+            : insertAfterIndex + 1;
+    if (targetGap === null || !canInsertAtGap(pane.activeDetail.file.entity, targetGap)) {
+        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        return;
+    }
     await handleDisplayAddBlock(runtime, controllers, blockDirective, insertAfterIndex, pane.paneId);
+}
+
+/**
+ * Sets or clears `block.attributes.fixed` on `blockIndex` in `paneId` per `STRAT-DOC-013` #4
+ * (full control on `template` entities; one-way lock on unfixed blocks in non-`fixed=all` documents).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {number} blockIndex Zero-based Top-Level Block index.
+ * @param {"bottom" | "lock" | "top" | null} nextMode Target fixed mode (`null` to clear on templates).
+ * @param {string} [paneId] Target window ID (defaults to focused window).
+ * @returns {Promise<boolean>}
+ */
+export async function handleSetBlockFixedMode(runtime, controllers, blockIndex, nextMode, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane === null || pane.activeDetail === null || !pane.editMode || pane.rawMode) {
+        return false;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    const activeEditingBlockId =
+        pane.inlineTarget?.kind === "block" ? pane.inlineTarget.blockId : null;
+    if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return false;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return false;
+    }
+    const currentEntity = pane.activeDetail.file.entity;
+    if (!canSetBlockFixedMode(currentEntity, blockIndex, nextMode)) {
+        controllers.save.setNotice(
+            "Fixed constraints on documents can only be changed or removed in Raw .nom mode.",
+            "info"
+        );
+        return false;
+    }
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    const targetBlock = nextFile.entity.blocks[blockIndex];
+    if (!targetBlock) {
+        return false;
+    }
+    if (!setBlockFixedMode(targetBlock, nextMode)) {
+        controllers.save.setNotice(
+            "Block already has the maximum of 16 header attributes.",
+            "error"
+        );
+        return false;
+    }
+    const notice =
+        nextMode === null
+            ? "Cleared fixed block constraint."
+            : `Marked block as ${formatBlockFixedLabel(nextMode).toLowerCase()}.`;
+    const saved = await controllers.save.saveStructuredEntity(nextFile, notice, null, pane.paneId);
+    if (
+        saved &&
+        activeEditingBlockId === targetBlock.id &&
+        isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+    ) {
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
+        pane.document?.updateMetadata({ draftFile: pane.draftFile });
+        pane.inlineOriginFile = cloneNomFile(pane.activeDetail.file);
+        pane.inlineAutoSaved = false;
+        pane.inlineTarget = { blockId: targetBlock.id, focusHint: null, kind: "block" };
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: false });
+    }
+    return Boolean(saved);
 }
 
 /**

@@ -11,6 +11,14 @@
  */
 
 import { cloneNomFile, insertClonedBlocksAt } from "./editor_model.js";
+import {
+    canDeleteOrCutBlock,
+    canInsertAtGap,
+    computeFixedBlockPolicy,
+    isTemplateEntity,
+    resolveDefaultInsertGap,
+    stripFixedAttributeFromBlock,
+} from "./fixed_blocks_model.js";
 import { cloneNomAst, findBlockRule, getBlockDirectFields, getBlockFieldString } from "./nom_ast_helpers.js";
 import { inlineToDisplayText } from "./inline.js";
 import { formatListBlockDisplayText } from "./list_block_component.js";
@@ -123,6 +131,13 @@ export async function copyOrCutBlock(runtime, controllers, blockIndex, effect, p
     const entity = pane.draftFile?.entity ?? pane.activeDetail.file.entity;
     const blocks = entity?.blocks;
     if (!Array.isArray(blocks) || blockIndex < 0 || blockIndex >= blocks.length) {
+        return false;
+    }
+    if (effect === "cut" && !canDeleteOrCutBlock(entity, blockIndex)) {
+        controllers.save.setNotice(
+            "Fixed blocks cannot be cut in visual Edit mode. Use Copy or switch to Raw .nom mode.",
+            "info"
+        );
         return false;
     }
     const sourceBlock = blocks[blockIndex];
@@ -365,11 +380,29 @@ export async function insertBlocksIntoPane(runtime, controllers, paneId, rawBloc
         controllers.save.setNotice("Block type is not allowed in this document.", "warn");
         return false;
     }
+    const activeEntity = pane.activeDetail.file.entity;
     const effectiveIndex =
         typeof insertIndex === "number" && Number.isFinite(insertIndex)
-            ? insertIndex
-            : pane.activeDetail.file.entity.blocks.length;
-    const inserted = insertClonedBlocksAt(pane.activeDetail.file, allowedBlocks, effectiveIndex);
+            ? Math.trunc(insertIndex)
+            : resolveDefaultInsertGap(activeEntity);
+    if (effectiveIndex === null || !canInsertAtGap(activeEntity, effectiveIndex)) {
+        const policy = computeFixedBlockPolicy(activeEntity);
+        controllers.save.setNotice(
+            policy.entityFixedAll
+                ? "Document structure is locked (fixed=all). Switch to Raw .nom mode to change layout."
+                : "Cannot paste blocks inside a fixed zone.",
+            "info"
+        );
+        return false;
+    }
+    const blocksToInsert = isTemplateEntity(activeEntity)
+        ? allowedBlocks
+        : allowedBlocks.map((candidate) => {
+              const copy = cloneNomAst(candidate);
+              stripFixedAttributeFromBlock(copy);
+              return copy;
+          });
+    const inserted = insertClonedBlocksAt(pane.activeDetail.file, blocksToInsert, effectiveIndex);
     if (inserted === null) {
         return false;
     }
@@ -854,6 +887,9 @@ async function handleCutBlockConsumed(runtime, controllers, event) {
             const blocks = pane.activeDetail.file.entity.blocks ?? [];
             const idx = blocks.findIndex((block) => block.id === blockId);
             if (idx >= 0) {
+                if (!canDeleteOrCutBlock(pane.activeDetail.file.entity, idx)) {
+                    return;
+                }
                 const nextFile = cloneNomFile(pane.activeDetail.file);
                 nextFile.entity.blocks = nextFile.entity.blocks.filter((_, i) => i !== idx);
                 if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
@@ -869,13 +905,24 @@ async function handleCutBlockConsumed(runtime, controllers, event) {
             return;
         }
     }
-    // Source entity not currently open in any pane: delete directly via CoreApi if available.
+    // Source entity not currently open in any pane: re-check fixed policy before deleting via CoreApi.
     if (
         !runtime.disposed &&
         runtime.state.vaultGeneration === capturedGeneration &&
         typeof runtime.transport?.deleteBlock === "function"
     ) {
         try {
+            if (typeof runtime.transport.getEntity === "function") {
+                const sourceDetail = await runtime.transport.getEntity(entityId);
+                if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                    return;
+                }
+                const sourceEntity = sourceDetail?.file?.entity ?? null;
+                const sourceIndex = sourceEntity?.blocks?.findIndex((block) => block.id === blockId) ?? -1;
+                if (sourceEntity === null || sourceIndex < 0 || !canDeleteOrCutBlock(sourceEntity, sourceIndex)) {
+                    return;
+                }
+            }
             await runtime.transport.deleteBlock({ blockId, entityId });
         } catch {
             // Ignore if block was already removed or entity deleted.

@@ -13,6 +13,11 @@ import {
     resolveEntityLookup,
 } from "./block_ui_helpers.js";
 import {
+    getBlockFixedMode,
+    getEntityFixedMode,
+    setEntityFixedAll,
+} from "./fixed_blocks_model.js";
+import {
     TEMPLATE_PLACEHOLDER_CHIPS,
     cloneNomAst,
     getDirectFieldString,
@@ -26,7 +31,7 @@ import {
 import { buildUnrecognizedFieldsSection } from "./schema_form_view.js";
 
 const DOCUMENT_KNOWN_FIELDS = new Set(["aliases", "doc_spec", "tags", "template"]);
-/** @type {WeakMap<HTMLElement, { blockIdsKey: string, blocksHost: HTMLElement, entityId: string, templateHeaderSlot: HTMLElement | null }>} */
+/** @type {WeakMap<HTMLElement, { blockIdsKey: string, blocksHost: HTMLElement, entityId: string, provenanceSlot: HTMLElement | null, templateHeaderSlot: HTMLElement | null }>} */
 const ENTITY_HOST_STATES = new WeakMap();
 const TEMPLATE_KNOWN_FIELDS = new Set([
     "default_folder",
@@ -73,6 +78,16 @@ export function renderDocumentEntityView(host, pluginContext) {
         existingState.blocksHost.parentNode === host
     ) {
         mountHeaderMetaSlot(documentObject, entity, nom, null, true);
+        if (existingState.provenanceSlot !== null) {
+            const nextMetaBar = buildDocumentProvenanceBar(documentObject, entity, nom);
+            if (nextMetaBar !== null) {
+                existingState.provenanceSlot.hidden = false;
+                existingState.provenanceSlot.replaceChildren(nextMetaBar);
+            } else {
+                existingState.provenanceSlot.hidden = true;
+                existingState.provenanceSlot.replaceChildren();
+            }
+        }
         if (blocks.length === 0) {
             syncEmptyBlocksHint(existingState.blocksHost, Boolean(nom.readOnly), "document");
         }
@@ -82,10 +97,15 @@ export function renderDocumentEntityView(host, pluginContext) {
     const fragment = documentObject.createDocumentFragment();
     mountHeaderMetaSlot(documentObject, entity, nom, fragment, true);
 
+    const provenanceSlot = documentObject.createElement("div");
+    provenanceSlot.className = "doc-provenance-slot";
     const metaBar = buildDocumentProvenanceBar(documentObject, entity, nom);
     if (metaBar !== null) {
-        fragment.appendChild(metaBar);
+        provenanceSlot.appendChild(metaBar);
+    } else {
+        provenanceSlot.hidden = true;
     }
+    fragment.appendChild(provenanceSlot);
 
     const extraSection = buildUnrecognizedFieldsSection(
         documentObject,
@@ -105,6 +125,7 @@ export function renderDocumentEntityView(host, pluginContext) {
         blockIdsKey,
         blocksHost,
         entityId: entity.id,
+        provenanceSlot,
         templateHeaderSlot: null,
     });
 
@@ -175,6 +196,7 @@ export function renderTemplateEntityView(host, pluginContext) {
         blockIdsKey,
         blocksHost,
         entityId: entity.id,
+        provenanceSlot: null,
         templateHeaderSlot,
     });
 
@@ -190,28 +212,40 @@ export function renderTemplateEntityView(host, pluginContext) {
  */
 function buildDocumentProvenanceBar(documentObject, entity, nom) {
     const templateId = getDirectFieldString(entity.fields, "template", "");
-    if (templateId.length === 0) {
+    const showStructureLocked = !nom.readOnly && getEntityFixedMode(entity) === "all";
+    if (templateId.length === 0 && !showStructureLocked) {
         return null;
     }
-    const lookup = resolveEntityLookup(nom);
-    const templateSummary = lookup.get(templateId) ?? null;
     const bar = documentObject.createElement("div");
     bar.className = "doc-provenance-line muted-note";
-    bar.appendChild(documentObject.createTextNode("Template: "));
+    if (templateId.length > 0) {
+        const lookup = resolveEntityLookup(nom);
+        const templateSummary = lookup.get(templateId) ?? null;
+        bar.appendChild(documentObject.createTextNode("Template: "));
 
-    const link = documentObject.createElement("span");
-    link.className = templateSummary !== null ? "nom-link" : "nom-link nom-link-broken";
-    link.setAttribute("role", "link");
-    link.tabIndex = 0;
-    link.dataset.linkTargetId = templateId;
-    link.textContent = templateSummary ? templateSummary.titlePlain || templateId : templateId;
-    link.title = templateId;
-    bindRoleLinkActivation(
-        link,
-        () => nom.onNavigateEntity?.(templateId, null),
-        nom.globalObject ?? null
-    );
-    bar.appendChild(link);
+        const link = documentObject.createElement("span");
+        link.className = templateSummary !== null ? "nom-link" : "nom-link nom-link-broken";
+        link.setAttribute("role", "link");
+        link.tabIndex = 0;
+        link.dataset.linkTargetId = templateId;
+        link.textContent = templateSummary ? templateSummary.titlePlain || templateId : templateId;
+        link.title = templateId;
+        bindRoleLinkActivation(
+            link,
+            () => nom.onNavigateEntity?.(templateId, null),
+            nom.globalObject ?? null
+        );
+        bar.appendChild(link);
+    }
+    if (showStructureLocked) {
+        const lockPill = documentObject.createElement("span");
+        lockPill.className = "pill pill-fixed";
+        lockPill.dataset.entityFixedBadge = "all";
+        lockPill.textContent = "Structure locked";
+        lockPill.title =
+            "Document block layout is locked (fixed=all). Block content remains editable; switch to Raw .nom mode to unlock.";
+        bar.appendChild(lockPill);
+    }
     return bar;
 }
 
@@ -544,6 +578,15 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
         usagePill.textContent = usageLabel;
         topLeft.appendChild(usagePill);
     }
+    const isStructureLocked = getEntityFixedMode(entity) === "all";
+    if (nom.readOnly && isStructureLocked) {
+        const lockedBadge = documentObject.createElement("span");
+        lockedBadge.className = "pill pill-fixed";
+        lockedBadge.dataset.templateFixedAllBadge = "true";
+        lockedBadge.textContent = "Structure locked";
+        lockedBadge.title = "Documents instantiated from this template lock their block layout (fixed=all)";
+        topLeft.appendChild(lockedBadge);
+    }
     topRow.appendChild(topLeft);
 
     if (nom.detail && typeof nom.onCreateFromTemplate === "function") {
@@ -701,6 +744,33 @@ function buildTemplateHeaderCard(documentObject, entity, nom) {
 
         defaultsGrid.append(folderWrap, patternWrap);
         card.append(defaultsGrid, validationNote);
+
+        const fixedToggleLabel = documentObject.createElement("label");
+        fixedToggleLabel.className = "template-fixed-toggle";
+        const fixedCheckbox = documentObject.createElement("input");
+        fixedCheckbox.type = "checkbox";
+        fixedCheckbox.className = "template-fixed-all-checkbox";
+        fixedCheckbox.checked = isStructureLocked;
+        fixedCheckbox.setAttribute("aria-label", "Lock document structure");
+        fixedCheckbox.addEventListener("change", () => {
+            if (!nom.file) {
+                return;
+            }
+            const nextFile = cloneNomAst(nom.file);
+            if (!setEntityFixedAll(nextFile.entity, Boolean(fixedCheckbox.checked))) {
+                fixedCheckbox.checked = isStructureLocked;
+                return;
+            }
+            nom.onMutateFile?.(nextFile);
+        });
+        const fixedToggleText = documentObject.createElement("span");
+        fixedToggleText.className = "muted-note";
+        fixedToggleText.textContent = "Lock document structure (fixed=all)";
+        fixedToggleLabel.title =
+            "Prevent adding, moving, or removing blocks in documents created from this template (block content stays editable; Raw .nom can unlock)";
+        fixedToggleLabel.append(fixedCheckbox, fixedToggleText);
+        card.appendChild(fixedToggleLabel);
+
         card.appendChild(buildTemplatePlaceholderBar(documentObject, nom));
     } else {
         if (descriptionText.trim().length > 0) {
@@ -773,7 +843,9 @@ function buildTemplatePlaceholderBar(documentObject, nom) {
  * @returns {string}
  */
 function computeEntityBlockIdsKey(blocks) {
-    return (blocks ?? []).map((block) => `${block.id}:${block.directive}`).join("|");
+    return (blocks ?? [])
+        .map((block) => `${block.id}:${block.directive}:${getBlockFixedMode(block) ?? ""}`)
+        .join("|");
 }
 
 /**

@@ -1,11 +1,11 @@
 # Stratomicon Document and Template Entity Specification
 
-**Version:** 0.10.0
+**Version:** 0.11.0
 **Status:** Active (delivered by mandatory Core plugin `app-docs` on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), [STRAT-RULESET](strat-ruleset-spec.md), and [STRAT-PLUGIN](strat-plugin-spec.md); wire headers `doc_spec 0.1.0` and `template_spec 0.1.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directives:** `document`, `template`
 
-This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `document` and `template` entities, seven mandatory `namespace core` `app-docs` Top-Level building blocks (`text`, `heading`, `properties`, `list`, `callout`, `code`, `divider`), optional `document.aliases` lookup names, template default folder/title patterns and client-side placeholder expansion, canonical forward-link stub creation, minimal inline formatting (`bold`, `italic`, `strikethrough`, `highlight`, `code`, internal and external `links`), and strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>`) for optional Core domain blocks such as images (`app-images::image`) and static/query tables (`app-table::table`, `app-table::query`), while preserving `doc_spec 0.1.0` and `template_spec 0.1.0` entity wire headers.
+This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `document` and `template` entities, seven mandatory `namespace core` `app-docs` Top-Level building blocks (`text`, `heading`, `properties`, `list`, `callout`, `code`, `divider`), optional `document.aliases` lookup names, template default folder/title patterns and client-side placeholder expansion, fixed-block and locked-structure semantics over `NOM Base 1.0.0` header attributes (`fixed=top`, `fixed=bottom`, `fixed=lock`, `fixed=all`), canonical forward-link stub creation, minimal inline formatting (`bold`, `italic`, `strikethrough`, `highlight`, `code`, internal and external `links`), and strict external-plugin namespace parity (`namespace <plugin_id>`, `<plugin_id>::<noun>`) for optional Core domain blocks such as images (`app-images::image`) and static/query tables (`app-table::table`, `app-table::query`), while preserving `doc_spec 0.1.0` and `template_spec 0.1.0` entity wire headers.
 
 `STRAT-DOC` is delivered declaratively as a `STRAT-RULESET` schema file (`plugins/core/app-docs/rulesets/document.nom`, `ruleset_spec 0.5.0`) and vanilla Web Component UI handlers (`entity_handler` and `block_handler` under `STRAT-PLUGIN`, manifest `plugin_spec 0.4.0`) inside the mandatory Core plugin `app-docs`. `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type so external plugins have full architectural parity.
 
@@ -27,10 +27,11 @@ This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `d
   - [3.6 `code` Block](#36-code-block)
   - [3.7 `divider` Block](#37-divider-block)
   - [3.8 Optional Core Block Plugin Parity (`app-images`, `app-table`, `STRAT-DOC-012`)](#38-optional-core-block-plugin-parity-app-images-app-table-strat-doc-012)
-- [4. Lossless Preservation, Inline Syntax, and Instantiation](#4-lossless-preservation-inline-syntax-and-instantiation)
+- [4. Lossless Preservation, Inline Syntax, Instantiation, and Fixed Blocks](#4-lossless-preservation-inline-syntax-instantiation-and-fixed-blocks)
   - [4.1 Lossless Preservation, External Extension, and Disabled-Block Degradation (`STRAT-DOC-006`)](#41-lossless-preservation-external-extension-and-disabled-block-degradation-strat-doc-006)
   - [4.2 Minimal Inline Formatting, External Links, and Forward-Link Workflow (`STRAT-DOC-007`)](#42-minimal-inline-formatting-external-links-and-forward-link-workflow-strat-doc-007)
   - [4.3 Client-Side Template Instantiation, Placeholders, and Apply-to-Existing (`STRAT-DOC-008`)](#43-client-side-template-instantiation-placeholders-and-apply-to-existing-strat-doc-008)
+  - [4.4 Fixed Blocks and Locked Document Structure (`STRAT-DOC-013`)](#44-fixed-blocks-and-locked-document-structure-strat-doc-013)
 - [5. Sync Authoring, Universal Indexing, and Validation Boundary](#5-sync-authoring-universal-indexing-and-validation-boundary)
   - [5.1 Sync-Aware Authoring (`STRAT-DOC-009`)](#51-sync-aware-authoring-strat-doc-009)
   - [5.2 Universal Disposable `SQLite` Index Parity (`STRAT-DOC-010`)](#52-universal-disposable-sqlite-index-parity-strat-doc-010)
@@ -43,6 +44,7 @@ This specification defines **Stratomicon Document (`STRAT-DOC`)**, specifying `d
   - [B.4 External Plugin Block Extension Example](#b4-external-plugin-block-extension-example)
   - [B.5 Optional Core `app-images::image` Ruleset Example](#b5-optional-core-app-imagesimage-ruleset-example)
   - [B.6 Optional Core `app-table::table` and `app-table::query` Examples](#b6-optional-core-app-tabletable-and-app-tablequery-examples)
+  - [B.7 Fixed Template and Document Examples](#b7-fixed-template-and-document-examples)
 - [Appendix C: Backward Compatibility and Migration Notes *(Informative)*](#appendix-c-backward-compatibility-and-migration-notes-informative)
 
 ## 1. Scope, Conformance, and Decoupled Ownership
@@ -75,7 +77,7 @@ Cohesive normative rules carry chapter-independent identifiers of the form `STRA
 | Role | Responsibility | Required Normative Sections |
 | :--- | :--- | :--- |
 | **Core Schema Provider (`app-docs` Ruleset)** | Ship a valid `STRAT-RULESET` schema (`namespace core`, `ruleset_spec 0.5.0`) defining `document`, `template`, and the seven mandatory core blocks. | Sections 1.2, 2, 3, 4.1, 5.3 |
-| **Document / Template Authoring UI (`app-docs` UI)** | Render and edit `document`, `template`, and core blocks via `STRAT-PLUGIN` handlers, instantiate and apply templates client-side, support forward-link stub creation and alias lookup, degrade disabled optional blocks to read-only cards, preserve unknown members losslessly, and fall back to generic `ActiveSchema` UI for active plugin types without custom handlers. | Sections 1.2, 2, 3, 4, 5.1, 5.3 |
+| **Document / Template Authoring UI (`app-docs` UI)** | Render and edit `document`, `template`, and core blocks via `STRAT-PLUGIN` handlers, instantiate and apply templates client-side, enforce `STRAT-DOC-013` fixed-block and locked-structure semantics in visual Edit mode, support forward-link stub creation and alias lookup, degrade disabled optional blocks to read-only cards, preserve unknown members losslessly, and fall back to generic `ActiveSchema` UI for active plugin types without custom handlers. | Sections 1.2, 2, 3, 4, 5.1, 5.3 |
 | **Universal Core Engine (`stratomicon-core`)** | Execute rule-blind `NOM Base 1.0.0` storage, `NOM Sync 1.0.0` revision/tombstone maintenance, `STRAT-RULESET` validation and introspection, `NOM-ADDR-001` inline/reference link extraction, and universal `SQLite` indexing without hardcoding `STRAT-DOC` directives. | Sections 1.2, 4.1, 4.2, 5 |
 
 ## 2. Entity Formats (`document` and `template`)
@@ -84,7 +86,7 @@ Cohesive normative rules carry chapter-independent identifiers of the form `STRA
 
 A conforming `document` `.nom` file is a valid `NOM 1.0.0` file whose root Entity directive is `document`:
 
-- **Root Header:** `document <10-char Base62 entity_id> <modified_utc> {` (`NOM-MODEL-002`, `NOM-ID-001`).
+- **Root Header:** `document <10-char Base62 entity_id> <modified_utc> [<header-attr>...] {` (`NOM-MODEL-002`, `NOM-ID-001`, optional sorted `key=value` header attributes such as `fixed=all` per `STRAT-DOC-013`).
 - **Display Title:** Derived strictly from the `.nom` filename stem (for example `projects/Core architecture.nom` -> `Core architecture`). A `title` directive MUST NOT be required or generated by authoring tools.
 - **Container Policy:** `blocks open`, `unknown_blocks preserve`, `unknown_fields preserve`, `max_blocks 512`, `max_stmts 544`.
 - **Direct Entity Fields (`depth == 1`, preceding all Top-Level Blocks):**
@@ -110,7 +112,7 @@ A conforming `document` `.nom` file is a valid `NOM 1.0.0` file whose root Entit
 
 A conforming `template` `.nom` file is a valid `NOM 1.0.0` file whose root Entity directive is `template`:
 
-- **Root Header:** `template <10-char Base62 entity_id> <modified_utc> {` (`NOM-MODEL-002`, `NOM-ID-001`).
+- **Root Header:** `template <10-char Base62 entity_id> <modified_utc> [<header-attr>...] {` (`NOM-MODEL-002`, `NOM-ID-001`, optional sorted `key=value` header attributes such as `fixed=all` copied to instantiated entities per `STRAT-DOC-013`).
 - **Display Title:** Derived strictly from the `.nom` filename stem (for example `templates/Task.nom` -> `Task`).
 - **Container Policy:** `blocks open`, `unknown_blocks preserve`, `unknown_fields preserve`, `max_blocks 512`, `max_stmts 544`.
 - **Direct Entity Fields (`depth == 1`, preceding all Top-Level Blocks):**
@@ -214,7 +216,7 @@ Optional Core plugins (`origin core`, `required false`) that contribute `.nom` b
   - `app-table::query` (`block_handler bh-query` -> `<stratomicon-query-table-block>`): embedded live vault query table (`caption`, optional `view_ref` `<plugin_id>:<view_id>`, `target entities | blocks`, `entity_type`, `block_type`, `path_prefix`, `links_to`/`linked_from` supporting `self`/`$self` or 10-char Base62 entity IDs, `0..=16` `where` filters, `0..=32` `column` declarations with `<block_directive>.<field>` projection such as `properties.typ`, `0..=4` `sort` clauses, and `limit 1..=200`). Executes entity-blind `VaultQuery` (with `select_block_fields`) in resting view, renders clickable entity navigation, sorting, quick filter, pagination, and Markdown copy, and refreshes via lifecycle-scoped `NomPluginContext.onEvent`.
 - **Display Labels:** Authoring UIs (`app-docs`) strip the `<plugin_id>::` prefix in display labels (for example `"Image"` for `app-images::image`, `"Table"` for `app-table::table`, `"Query"` for `app-table::query`) whenever unambiguous across active rules, appending `(<plugin_id>)` only when two active plugins share the same local noun.
 
-## 4. Lossless Preservation, Inline Syntax, and Instantiation
+## 4. Lossless Preservation, Inline Syntax, Instantiation, and Fixed Blocks
 
 ### 4.1 Lossless Preservation, External Extension, and Disabled-Block Degradation (`STRAT-DOC-006`)
 
@@ -259,9 +261,9 @@ Because `stratomicon-core` is strictly entity-blind, instantiating a new entity 
 3. Scaffold initial direct fields for `target_directive` from `ActiveSchema` defaults (omitting template-only metadata fields `template_spec`, `target_entity`, `description`, `default_folder`, and `title_pattern`):
    - When `target_directive` is `"document"`, set `doc_spec 0.1.0` and `template <template_entity_id>`.
    - Copy ordered `tags` from `template.tags` when non-empty (after optional placeholder expansion).
-4. Clone every Top-Level Block from `template.blocks` in declared order (preserving all core blocks, external plugin blocks, exact `ArgumentToken` forms, unknown fields, and recursive Nested Sub-Blocks):
+4. Clone every Top-Level Block from `template.blocks` in declared order (preserving all core blocks, external plugin blocks, header `attributes` such as `fixed=top` / `fixed=bottom` / `fixed=lock`, exact `ArgumentToken` forms, unknown fields, and recursive Nested Sub-Blocks):
    - Allocate a fresh sibling-unique 6-character Base62 `<block_id>` (`NOM-ID-001` / `NOM-ID-002`) for each cloned Top-Level Block so instantiated blocks never inherit template block IDs (`tpl-*` or otherwise), and set `modified = null` so `CoreApi::create_entity` stamps `now_utc`.
-5. Call `CoreApi::create_entity` with `{ directive: target_directive, relative_path, title, fields, blocks }`. Core allocates a vault-unique 10-char Base62 `<entity_id>`, stamps `now_utc` on the Entity and every Top-Level Block, validates against active `STRAT-RULESET` rules, persists canonical `NOM 1.0.0`, and indexes the new entity.
+5. Copy `template.entity.attributes` (including `fixed=all` when declared) losslessly onto the creation request and call `CoreApi::create_entity` with `{ attributes, directive: target_directive, relative_path, title, fields, blocks }`. Core allocates a vault-unique 10-char Base62 `<entity_id>`, stamps `now_utc` on the Entity and every Top-Level Block, validates against active `STRAT-RULESET` rules, persists canonical `NOM 1.0.0`, and indexes the new entity.
 
 #### Deterministic Client-Side Placeholder Expansion
 
@@ -302,6 +304,61 @@ Authoring clients (`app-docs`) support applying any compatible `template` (`targ
 5. **One-Click Empty-Stub Bar (`block_count == 0`):** When an open non-template `.nom` entity has zero blocks, no active OCC conflict, is not in Raw `.nom` view, and at least one compatible template exists, `app-docs` displays an inline template bar in both Display and Edit modes featuring up to `6` compatible quick-pick template chips (with optional `default_folder/` hints) plus `"Apply template..."`. Clicking a prompt-free quick chip applies the template immediately; clicking a quick chip containing `{{prompt:...}}` variables opens the `"Apply template..."` dialog pre-selected to that template. After persisting blocks, the client switches to Edit mode and focuses the first editable applied block (`{{cursor}}` block when editable, otherwise the first editable block skipping `divider` and unrecognized/disabled blocks).
 6. **Target Folder Relocation (`default_folder`) and Collision Fallback:** When the applied template declares a valid `default_folder` that differs from the entity's current folder, applying the template moves the entity to `<expanded_default_folder>/<filename>.nom` via OCC-guarded `CoreApi::move_entity` (enabled by default on one-click chips and default-checked in the `"Apply template..."` dialog, where the user can uncheck it), expanding `{{folder}}` against the effective destination folder. Because interlinks store immutable Base62 IDs (`NOM-ADDR-001`), relocation preserves the entity's ID and all incoming backlinks without rewriting referring notes. If a case-insensitive path collision exists across indexed entities or vault files, if the destination exceeds `1024` UTF-8 bytes, or if the move fails, the client MUST still persist the applied template blocks in place without overwriting the colliding file and report an informative notice.
 7. **Atomic Save and Undo:** Block persistence executes via a single OCC-guarded `save_entity` mutation (`NOM-SYNC-003`) so undo history (`Ctrl+Z`) reverts the applied template blocks in one step.
+8. **Interaction with Fixed Blocks (`STRAT-DOC-013`):** Template application respects existing target fixed constraints and propagates template `fixed` attributes deterministically per `STRAT-DOC-013` #5.
+
+### 4.4 Fixed Blocks and Locked Document Structure (`STRAT-DOC-013`)
+
+`STRAT-DOC` assigns first-party visual-authoring layout protection semantics to the unprefixed `NOM Base 1.0.0` header attribute key `fixed` (`NOM-MODEL-002`, `NOM-LEX-003`). `stratomicon-core`, `stratomicon-ruleset`, and `NOM Sync 1.0.0` remain strictly rule-blind to `fixed` values; enforcement lives purely in authoring UIs (`app-docs`) while preserving lossless round-tripping across storage, sync, MCP, and Raw `.nom` editing.
+
+#### 1. Recognized Values and Lossless Extension Safety
+
+| Target Node | Attribute | Visual Edit Mode Meaning (Non-`template` Entities) |
+| :--- | :--- | :--- |
+| Root Entity (`depth == 1`) | `fixed=all` | Locks the entity's Top-Level Block layout: adding, inserting, pasting, moving, dragging, cutting, or removing Top-Level Blocks is forbidden. Content inside supported Top-Level Blocks remains editable. |
+| Top-Level Block (`depth == 2`) | `fixed=top` | Pins the block in the top zone: the block cannot be moved, dragged, cut, or removed, and no block may be inserted or moved into any gap above it (`gap <= i`). |
+| Top-Level Block (`depth == 2`) | `fixed=bottom` | Pins the block in the bottom zone: the block cannot be moved, dragged, cut, or removed, and no block may be inserted or moved into any gap below it (`gap >= i + 1`). |
+| Top-Level Block (`depth == 2`) | `fixed=lock` | Locks the block in place: the block cannot be moved, dragged, cut, or removed, while free blocks may still be inserted or moved into allowed gaps above (`gap == i`) and below (`gap == i + 1`). |
+
+- **Unrecognized Values and Other Attributes (`NOM-EXT-001`):** Any unrecognized `fixed` value (for example `fixed=future_mode`) and any other Entity or Top-Level Block header attribute (such as `<plugin_id>::<key>=<value>`) MUST NOT trigger an error, MUST be treated as unconstrained by `STRAT-DOC-013`, and MUST be preserved losslessly across edits, template instantiation, and saves.
+- **Content Remains Editable:** Neither entity `fixed=all` nor block `fixed=top | bottom | lock` prevents editing field values inside supported Top-Level Blocks, renaming the entity file, editing tags or aliases, or copying block content, interlinks, or blocks.
+
+#### 2. Deterministic Gap and Zone Geometry
+
+For a non-`template` entity with `N` ordered Top-Level Blocks `B[0 .. N - 1]` and `N + 1` insertion gaps `gap 0 .. N` (where `gap k` inserts immediately before `B[k]`, `gap 0` precedes `B[0]`, and `gap N` appends after `B[N - 1]`):
+
+- When `entity.attributes.fixed == "all"`, the allowed insertion gap set is **empty**.
+- Otherwise:
+  - `min_allowed_gap = max({ i + 1 | 0 <= i < N and B[i].attributes.fixed == "top" } U { 0 })`.
+  - `max_allowed_gap = min({ i | 0 <= i < N and B[i].attributes.fixed == "bottom" } U { N })`.
+  - An insertion gap `g` (`0 <= g <= N`) is **allowed** if and only if `min_allowed_gap <= g <= max_allowed_gap`.
+- **Contradictory Raw `.nom` Fail-Closed Rule:** If a file hand-edited in Raw `.nom` or synced externally places a `fixed=bottom` block before a `fixed=top` block so that `min_allowed_gap > max_allowed_gap`, the allowed gap set is empty (`0` allowed gaps); authoring UIs MUST fail closed on insertions without crashing and allow Raw `.nom` repair.
+- **Empty Middle Zone Between `top` and `bottom`:** When `B[0 .. k - 1]` are `fixed=top` and `B[k .. N - 1]` are `fixed=bottom`, `min_allowed_gap == k == max_allowed_gap`, leaving exact `gap k` open for inserting blocks between the fixed header and fixed footer.
+- **Default Append and Workspace Paste Target:** When at least one insertion gap is allowed (`min_allowed_gap <= max_allowed_gap`), default bottom-bar block addition (`Add block:`) and untargeted workspace block paste (`Ctrl+V`) MUST insert at `max_allowed_gap` (the end of the editable zone, directly above any `fixed=bottom` suffix). When zero gaps are allowed, bottom-bar block addition is hidden and untargeted block insertion is rejected.
+
+#### 3. Move, Drag, Delete, and Clipboard Rules (Non-`template` Entities)
+
+- **Deletion and Cut:** A Top-Level Block `B[i]` may be removed or cut if and only if `entity.attributes.fixed != "all"` and `B[i].attributes.fixed` is NOT in `{ "top", "bottom", "lock" }`. Post-commit clipboard cut removal MUST re-verify this invariant before deleting `B[i]`.
+- **Move and Drag Reorder:** Moving `B[source]` to target index `dest` (`0 <= source < N`, `0 <= dest < N`, `dest != source`) is permitted if and only if:
+  1. `entity.attributes.fixed != "all"` and `B[source].attributes.fixed` is NOT in `{ "top", "bottom", "lock" }`; and
+  2. The resulting insertion gap `g = (dest < source) ? dest : dest + 1` satisfies `min_allowed_gap <= g <= max_allowed_gap`.
+  Drag controllers MUST clamp visual drop indicators to `[min_allowed_gap, max_allowed_gap]` and omit drag handles on immovable blocks.
+- **Copy and Paste:** Copying a fixed block (`Ctrl+C`, context menu, or block toolbar) MUST remain allowed. When pasting blocks (`stratomicon/nom-blocks`) into a non-`template` entity, authoring UIs MUST validate the target insertion gap against `min_allowed_gap <= g <= max_allowed_gap` and MUST strip the `fixed` header attribute from pasted copies (preserving all other header attributes) so pasted blocks do not accidentally create undeletable or zone-trapping blocks.
+
+#### 4. Template Authoring vs. Document Enforcement and Raw `.nom` Escape Hatch
+
+- **`template` Entities Are Blueprint Authors:** When `entity.directive == "template"`, authoring UIs MUST NOT restrict adding, inserting, moving, dragging, cutting, pasting, or removing blocks, and MUST expose full Edit-mode controls to set, change, and clear `entity.attributes.fixed = "all"` and per-block `fixed = top | bottom | lock` attributes.
+- **One-Way Lock on Non-`template` Entities:** On non-`template` entities in visual Edit mode, authoring UIs MAY allow setting `fixed` (`top`, `bottom`, or `lock`) on a currently unfixed block when `entity.attributes.fixed != "all"`, and MUST NOT provide a visual Edit-mode unlock control to remove or alter an already-set `fixed` constraint (`entity.attributes.fixed == "all"` or block `fixed=top | bottom | lock`).
+- **Raw `.nom` Escape Hatch:** Users can always inspect, add, modify, or remove `fixed` header attributes in Raw `.nom` mode (or via MCP/direct file edit), and undo recent local saves via standard document history (`Ctrl+Z`).
+- **Display Mode Hygiene:** Resting Display (read-only) mode MUST NOT clutter prose with edit-only lock toolbars; Edit mode surfaces subtle fixed indicators (`Pinned top`, `Pinned bottom`, `Locked`, `Structure locked`) and disables disallowed toolbar, gutter, and context-menu actions.
+
+#### 5. Template Instantiation, Save-as-Template, and Apply-to-Existing Transfer
+
+- **Create from Template (`STRAT-DOC-008`) and Save as Template:** Both workflows MUST copy `entity.attributes` (including `fixed=all`) and every Top-Level Block's `attributes` (including `fixed=top | bottom | lock`) losslessly to the newly created entity or template.
+- **Apply Template to Existing Entity:**
+  1. If the target entity already declares `fixed=all`, template application MUST be rejected in visual UI.
+  2. If the target entity is empty (`blocks.length == 0`) or `mode == "replace"` on a target with zero fixed blocks, cloned template blocks keep their `fixed` attributes verbatim and `template.entity.attributes` (including `fixed=all`) is merged onto the target entity (preserving existing target `entity.attributes` keys not overwritten by the template and enforcing `NOM-VAL-002` `MAX_HEADER_ATTRS = 16`).
+  3. If the target entity contains any fixed block (`fixed=top | bottom | lock`), `mode == "replace"` MUST be rejected.
+  4. On a non-empty target entity (`blocks.length > 0`) under `mode == "append"` or `mode == "prepend"`, cloned blocks MUST be inserted at `max_allowed_gap` (`append`) or `min_allowed_gap` (`prepend`, rejected when `min_allowed_gap > max_allowed_gap`), `template.entity.attributes.fixed == "all"` MUST NOT be copied onto the target entity, and incoming `fixed=top` / `fixed=bottom` attributes on inserted blocks MUST be stripped (while retaining `fixed=lock` and non-`fixed` attributes) so pre-existing blocks are never trapped retroactively.
 
 ## 5. Sync Authoring, Universal Indexing, and Validation Boundary
 
@@ -309,7 +366,7 @@ Authoring clients (`app-docs`) support applying any compatible `template` (`targ
 
 Every save of a `document` or `template` (or any other vault entity) passes through `stratomicon-core`'s universal rule-blind `NOM Sync 1.0.0` Sync-Aware Writer:
 
-- **Strict Isolation (`NOM-SYNC-003`, `NOM-SYNC-005`):** Editing a single Top-Level Block's payload advances ONLY that block's `<modified_utc>` (`max(now_utc, prev + 1s)`). Editing direct Entity fields or adding, removing, or reordering Top-Level Blocks advances ONLY `Entity.modified`. Unchanged units preserve `<modified_utc>` verbatim.
+- **Strict Isolation (`NOM-SYNC-003`, `NOM-SYNC-005`):** Editing a single Top-Level Block's payload or header `attributes` (such as `fixed`) advances ONLY that block's `<modified_utc>` (`max(now_utc, prev + 1s)`). Editing Entity header `attributes` (such as `fixed=all`), direct Entity fields, or adding, removing, or reordering Top-Level Blocks advances ONLY `Entity.modified`. Unchanged units preserve `<modified_utc>` verbatim.
 - **Tombstones (`NOM-SYNC-007`, `NOM-SYNC-008`):** Removing a Top-Level Block records `block <block_id> <deleted_at>` in `deleted`, where `<deleted_at> = max(now_utc, block.modified + 1 second)` (`NOM-SYNC-007` #3, failing with `InvalidTimestamp` on timestamp overflow). Active Tombstone Protection (`NOM-SYNC-008` #5) forbids reusing an active tombstoned `<block_id>` or stripping its active tombstone. Every save prunes expired tombstones using effective `sync.tombstone_retention_days` (`1..=3650`, default `30` days in `STRAT-CONFIG 0.9.0`) without advancing `Entity.modified`.
 - **Identity Immutability (`NOM-SYNC-003` #3):** In-place structured saves (`save_entity`) and ID-bound raw saves (`save_raw_nom`) MUST reject attempts to mutate `<entity_id>` (`EntityIdMismatch`) or `<entity_directive>` (`EntityDirectiveMismatch`).
 
@@ -348,6 +405,7 @@ Every save of a `document` or `template` (or any other vault entity) passes thro
 | `STRAT-DOC-010` | Universal Disposable `SQLite` Index Parity | [Section 5.2](#52-universal-disposable-sqlite-index-parity-strat-doc-010) |
 | `STRAT-DOC-011` | Layered Validation Policy and Schema Introspection | [Section 5.3](#53-layered-validation-policy-and-schema-introspection-strat-doc-011) |
 | `STRAT-DOC-012` | Optional Core Block Plugin Parity | [Section 3.8](#38-optional-core-block-plugin-parity-app-images-app-table-strat-doc-012) |
+| `STRAT-DOC-013` | Fixed Blocks and Locked Document Structure | [Section 4.4](#44-fixed-blocks-and-locked-document-structure-strat-doc-013) |
 | `STRAT-DOC-TRACE-001` | Normative Rule ID Index | [Appendix A](#appendix-a-normative-rule-id-index-strat-doc-trace-001) |
 
 ## Appendix B: Canonical Core Ruleset and Worked Examples *(Informative)*
@@ -890,6 +948,53 @@ document 4sEkAlK001 2026-12-27T12:00:00Z {
 }
 ```
 
+### B.7 Fixed Template and Document Examples
+
+Pinned-header and pinned-footer template (free editable middle zone between `tpl-meta` and `tpl-actions`):
+
+```text
+NOM 1.0.0
+
+template 8tPlFxEd01 2026-12-30T00:00:00Z {
+    template_spec 0.1.0
+    target_entity document
+    description "Meeting note with pinned metadata header and action footer."
+
+    properties tpl-meta 2026-12-30T00:00:00Z fixed=top {
+        date "{{date}}"
+        attendees ""
+    }
+
+    text tpl-notes 2026-12-30T00:00:00Z {
+        body "{{cursor}}"
+    }
+
+    list tpl-actions 2026-12-30T00:00:00Z fixed=bottom {
+        item 0 unchecked "Follow-up actions"
+    }
+}
+```
+
+Locked-structure form document (`fixed=all`; block contents editable, layout immutable outside Raw `.nom`):
+
+```text
+NOM 1.0.0
+
+document 9dOcLkEd01 2026-12-30T00:00:00Z fixed=all {
+    doc_spec 0.1.0
+    template 8tPlLkEd02
+
+    properties p1a2b3 2026-12-30T00:00:00Z {
+        owner "Team Core"
+        status "draft"
+    }
+
+    text b4c5d6 2026-12-30T00:00:00Z {
+        body "Editable summary text inside a fixed layout."
+    }
+}
+```
+
 ## Appendix C: Backward Compatibility and Migration Notes *(Informative)*
 
 - `doc_spec 0.1.0` and `template_spec 0.1.0` entity headers remain unchanged.
@@ -900,3 +1005,4 @@ document 4sEkAlK001 2026-12-27T12:00:00Z {
 - New image blocks inserted by `app-docs` (when `app-images` is active) or copied via `app-gallery` (`Copy .nom block`) emit canonical `app-images::image` blocks.
 - Forward-link stub creation uses standard `doc_spec 0.1.0` `document` entities and canonical `NOM-ADDR-001` interlinks, requiring zero `.nom` format or `SQLite` index migration.
 - Inline syntax remains 100% stored inside existing `NOM Base 1.0.0` quoted string fields with zero file format migration; vaults with existing `**[[...]]**`, `~~[[...]]~~`, or `==[[...]]==` links gain indexed backlinks and clean plain-text search automatically on save or SQLite index rebuild.
+- `STRAT-DOC-013` `fixed` attributes (`fixed=all`, `fixed=top`, `fixed=bottom`, `fixed=lock`) are strictly additive `NOM Base 1.0.0` header attributes with zero `doc_spec` / `template_spec` version bump and zero `SQLite` index migration; existing documents and templates without `fixed` attributes behave identically.

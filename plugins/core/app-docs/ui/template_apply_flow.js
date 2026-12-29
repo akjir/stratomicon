@@ -10,6 +10,7 @@
  */
 
 import { moveActiveEntityInPane } from "./explorer_tree_controller.js";
+import { computeFixedBlockPolicy } from "./fixed_blocks_model.js";
 import {
     applyTemplateToEntityFile,
     extractTemplatePrompts,
@@ -53,6 +54,13 @@ export async function applyTemplateQuickById(runtime, controllers, templateId, p
     const capturedGeneration = runtime.state.vaultGeneration;
     const targetEntityId = pane.activeDetail.file.entity.id;
     const targetDirective = pane.activeDetail.file.entity.directive;
+    if (computeFixedBlockPolicy(pane.activeDetail.file.entity).entityFixedAll) {
+        controllers.save.setNotice(
+            "Document structure is locked (fixed=all). Switch to Raw .nom mode to change layout.",
+            "info"
+        );
+        return;
+    }
 
     pane.isApplyingTemplate = true;
     syncStubTemplateBar(runtime, controllers, pane);
@@ -302,6 +310,7 @@ export function syncStubTemplateBar(runtime, controllers, pane) {
         pane.externalChangeConflict === null &&
         activeEntity !== null &&
         activeEntity.directive !== "template" &&
+        !computeFixedBlockPolicy(activeEntity).entityFixedAll &&
         (activeEntity.blocks?.length ?? 0) === 0;
 
     if (!isEligibleStub) {

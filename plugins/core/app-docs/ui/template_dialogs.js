@@ -17,6 +17,7 @@ import {
     createFromTemplate as createFromTemplatePromptFallback,
     mountNewlyCreatedEntity,
 } from "./explorer_tree_controller.js";
+import { computeFixedBlockPolicy } from "./fixed_blocks_model.js";
 import {
     buildTemplateFromEntity,
     instantiateTemplateWithMeta,
@@ -132,6 +133,21 @@ export async function openApplyTemplateDialog(runtime, controllers, paneId, opti
     if (pane.externalChangeConflict !== null) {
         controllers.save.setNotice(
             "Resolve the external file conflict before applying a template.",
+            "info"
+        );
+        return;
+    }
+    const targetPolicy = computeFixedBlockPolicy(pane.activeDetail.file.entity);
+    if (targetPolicy.entityFixedAll) {
+        controllers.save.setNotice(
+            "Document structure is locked (fixed=all). Switch to Raw .nom mode to change layout.",
+            "info"
+        );
+        return;
+    }
+    if (targetPolicy.blockCount > 0 && !targetPolicy.hasAllowedGap && targetPolicy.hasAnyFixedBlock) {
+        controllers.save.setNotice(
+            "No editable insertion position is available due to fixed block constraints.",
             "info"
         );
         return;
@@ -553,16 +569,26 @@ function mountApplyTemplateModalBody(params) {
     modeNote.className = "muted-note template-mode-note";
     modeNote.textContent = APPLY_MODES[0].description;
 
+    const targetPolicy = computeFixedBlockPolicy(pane.activeDetail?.file.entity);
+    const hasFixedBlocks = targetPolicy.hasAnyFixedBlock;
     /** @type {Array<HTMLButtonElement>} */
     const modeButtons = [];
     for (const option of APPLY_MODES) {
+        const isDisabledOption = option.value === "replace" && hasFixedBlocks;
         const button = documentObject.createElement("button");
         button.type = "button";
         button.className = "btn btn-xs";
         button.dataset.applyMode = option.value;
         button.textContent = option.label;
+        button.disabled = isDisabledOption;
+        if (isDisabledOption) {
+            button.title = "Unavailable while document contains fixed blocks";
+        }
         button.setAttribute("aria-pressed", String(option.value === selectedMode));
         button.addEventListener("click", () => {
+            if (isDisabledOption) {
+                return;
+            }
             selectedMode = option.value;
             for (const candidate of modeButtons) {
                 candidate.setAttribute(

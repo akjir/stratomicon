@@ -11,6 +11,11 @@ import { buildBlockInsertHandle, buildInlineBlockPickerCard } from "./block_inse
 import { preventMouseDownFocusLoss } from "./block_ui_helpers.js";
 import { MAX_HEADING_LEVEL, MIN_HEADING_LEVEL } from "./editor_model.js";
 import {
+    computeFixedBlockPolicy,
+    formatBlockFixedLabel,
+    getBlockActionCapabilities,
+} from "./fixed_blocks_model.js";
+import {
     hasSelectedText,
     inlineToDisplayText,
     renderInlineFragment,
@@ -26,6 +31,8 @@ import { createFormattingToolbar, formatBlockTypeLabel, syncAutoSizeTextareas } 
 const EMPTY_DIAGNOSTICS = Object.freeze([]);
 
 /**
+ * @typedef {import("./fixed_blocks_model.js").BlockActionCapabilities} BlockActionCapabilities
+ * @typedef {import("./fixed_blocks_model.js").FixedBlockPolicy} FixedBlockPolicy
  * @typedef {import("./workspace_model.js").AppBaseDisplayCallbacks} AppBaseDisplayCallbacks
  * @typedef {import("./workspace_model.js").AppBaseInlineTarget} AppBaseInlineTarget
  */
@@ -46,6 +53,7 @@ const EMPTY_DIAGNOSTICS = Object.freeze([]);
  *   editingTarget: AppBaseInlineTarget | null,
  *   entities?: Array<EntitySummary> | null,
  *   entityLookup: Map<string, EntitySummary>,
+ *   fixedPolicy?: FixedBlockPolicy | null,
  *   getCurrentTheme: () => string,
  *   headingNumberMap: Map<string, string | null>,
  *   isRenderStale: () => boolean,
@@ -73,6 +81,7 @@ export async function mountDisplayBlockCard(parameters) {
         editingTarget,
         entities = null,
         entityLookup,
+        fixedPolicy = null,
         getCurrentTheme,
         headingNumberMap,
         isRenderStale,
@@ -95,9 +104,13 @@ export async function mountDisplayBlockCard(parameters) {
         !isUnsupportedBlock &&
         editingTarget?.kind === "block" &&
         editingTarget.blockId === block.id;
+    const resolvedPolicy = fixedPolicy ?? computeFixedBlockPolicy(activeEntity);
+    const capabilities = getBlockActionCapabilities(activeEntity, blockIndex, resolvedPolicy);
     const resolvedAllowedBlockRules = Array.isArray(allowedBlockRules) ? allowedBlockRules : [];
+    const canInsertOnAnySide = capabilities.canInsertAbove || capabilities.canInsertBelow;
     const isInsertPickerHost =
         !readOnly &&
+        canInsertOnAnySide &&
         resolvedAllowedBlockRules.length > 0 &&
         editingTarget?.kind === "insert_block" &&
         (typeof editingTarget.anchorBlockId === "string" && editingTarget.anchorBlockId.length > 0
@@ -105,6 +118,7 @@ export async function mountDisplayBlockCard(parameters) {
             : editingTarget.insertAfterIndex === blockIndex);
     const canInsertBlocks =
         !readOnly &&
+        canInsertOnAnySide &&
         resolvedAllowedBlockRules.length > 0 &&
         typeof callbacks.onOpenInlineBlockPicker === "function";
     const isHighlighted = viewState.highlightedBlockId === block.id;
@@ -118,7 +132,8 @@ export async function mountDisplayBlockCard(parameters) {
         readOnly,
         callbacks,
         canInsertBlocks,
-        isInsertPickerHost
+        isInsertPickerHost,
+        capabilities
     );
     if (isUnsupportedBlock) {
         card.classList.add("block-card-unsupported");
@@ -140,10 +155,11 @@ export async function mountDisplayBlockCard(parameters) {
             block,
             blockRule,
             blockIndex,
-            activeEntity.blocks.length,
             activeEntity.id,
             callbacks,
-            () => isRerenderingBlock
+            () => isRerenderingBlock,
+            capabilities,
+            resolvedPolicy
         );
         card.appendChild(bodySlot);
         const footerBundle = buildInlineEditorFooter(documentObject, block.directive, callbacks);
@@ -234,8 +250,18 @@ export async function mountDisplayBlockCard(parameters) {
     };
 
     if (isInsertPickerHost) {
-        const insertPosition = editingTarget?.insertPosition === "below" ? "below" : "above";
+        const requestedPosition = editingTarget?.insertPosition === "below" ? "below" : "above";
+        const insertPosition =
+            requestedPosition === "above"
+                ? capabilities.canInsertAbove
+                    ? "above"
+                    : "below"
+                : capabilities.canInsertBelow
+                  ? "below"
+                  : "above";
         const pickerBundle = buildInlineBlockPickerCard(documentObject, {
+            allowAbove: capabilities.canInsertAbove,
+            allowBelow: capabilities.canInsertBelow,
             blockRules: resolvedAllowedBlockRules,
             insertPosition,
             onCancel: () => callbacks.onCancelInline(),
@@ -269,8 +295,13 @@ export async function mountDisplayBlockCard(parameters) {
         card.classList.toggle("block-card-readonly", currentReadOnly);
         card.classList.toggle("block-card-resting", !currentReadOnly);
         card.classList.toggle("block-card-highlighted", nextHighlightedBlockId === block.id);
+        card.classList.toggle(
+            "block-card-fixed",
+            !currentReadOnly && capabilities.fixedMode !== null
+        );
         const nextCanInsert =
             !currentReadOnly &&
+            (capabilities.canInsertAbove || capabilities.canInsertBelow) &&
             Array.isArray(nextAllowedBlockRules) &&
             nextAllowedBlockRules.length > 0 &&
             typeof callbacks.onOpenInlineBlockPicker === "function";
@@ -283,7 +314,8 @@ export async function mountDisplayBlockCard(parameters) {
             currentReadOnly,
             nextCanInsert,
             false,
-            callbacks
+            callbacks,
+            capabilities
         );
     };
 
@@ -433,10 +465,11 @@ export async function mountDisplayBlockCard(parameters) {
  * @param {NomBlock} block Block AST node.
  * @param {BlockRule | null} blockRule Active compiled rule for `block`.
  * @param {number} blockIndex Zero-based block index.
- * @param {number} totalBlocks Total Top-Level Blocks in entity.
  * @param {string} entityId Active entity ID.
  * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
  * @param {() => boolean} isRerenderingBlock Returns true while in-place body replacement is running.
+ * @param {BlockActionCapabilities} capabilities Fixed-block action capabilities.
+ * @param {FixedBlockPolicy} fixedPolicy Active entity fixed-block policy.
  */
 function attachBlockEditFrame(
     documentObject,
@@ -444,10 +477,11 @@ function attachBlockEditFrame(
     block,
     blockRule,
     blockIndex,
-    totalBlocks,
     entityId,
     callbacks,
-    isRerenderingBlock
+    isRerenderingBlock,
+    capabilities,
+    fixedPolicy
 ) {
     card.dataset.inlineEditorRoot = "block";
     card.addEventListener("focusout", (event) => {
@@ -471,9 +505,10 @@ function attachBlockEditFrame(
             block,
             blockRule,
             blockIndex,
-            totalBlocks,
             entityId,
-            callbacks
+            callbacks,
+            capabilities,
+            fixedPolicy
         )
     );
 }
@@ -484,9 +519,10 @@ function attachBlockEditFrame(
  * @param {NomBlock} block Building block AST node.
  * @param {BlockRule | null} blockRule Active compiled rule for `block`.
  * @param {number} blockIndex Position in entity.
- * @param {number} totalBlocks Total blocks in entity.
  * @param {string} entityId Active entity ID.
  * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
+ * @param {BlockActionCapabilities} capabilities Fixed-block action capabilities.
+ * @param {FixedBlockPolicy} fixedPolicy Active entity fixed-block policy.
  * @returns {HTMLDivElement}
  */
 function buildBlockEditorHeader(
@@ -494,9 +530,10 @@ function buildBlockEditorHeader(
     block,
     blockRule,
     blockIndex,
-    totalBlocks,
     entityId,
-    callbacks
+    callbacks,
+    capabilities,
+    fixedPolicy
 ) {
     const header = documentObject.createElement("div");
     header.className = "block-card-header block-editor-header";
@@ -520,21 +557,70 @@ function buildBlockEditorHeader(
         callbacks.onCopyDeepLink(block.id);
     });
     identityGroup.appendChild(idButton);
+
+    if (capabilities.isTemplate && typeof callbacks.onSetBlockFixedMode === "function") {
+        const fixedSelect = documentObject.createElement("select");
+        fixedSelect.className = "select-input block-fixed-select";
+        fixedSelect.setAttribute("aria-label", "Fixed block position");
+        fixedSelect.title = "Configure fixed position for documents instantiated from this template";
+        const options = [
+            { label: "Free", value: "" },
+            { label: "Pin top", value: "top" },
+            { label: "Pin bottom", value: "bottom" },
+            { label: "Lock", value: "lock" },
+        ];
+        const currentFixed = capabilities.fixedMode ?? "";
+        for (const option of options) {
+            const optionElement = documentObject.createElement("option");
+            optionElement.value = option.value;
+            optionElement.textContent = option.label;
+            optionElement.selected = option.value === currentFixed;
+            fixedSelect.appendChild(optionElement);
+        }
+        fixedSelect.value = currentFixed;
+        fixedSelect.addEventListener("click", (event) => event.stopPropagation());
+        fixedSelect.addEventListener("mousedown", (event) => event.stopPropagation());
+        fixedSelect.addEventListener("change", (event) => {
+            event.stopPropagation();
+            const rawValue = fixedSelect.value;
+            const nextMode =
+                rawValue === "top" || rawValue === "bottom" || rawValue === "lock"
+                    ? rawValue
+                    : null;
+            callbacks.onSetBlockFixedMode?.(blockIndex, nextMode);
+        });
+        identityGroup.appendChild(fixedSelect);
+    } else if (!capabilities.isTemplate && capabilities.fixedMode !== null) {
+        const fixedBadge = documentObject.createElement("span");
+        fixedBadge.className = "pill pill-fixed";
+        fixedBadge.dataset.blockFixedBadge = capabilities.fixedMode;
+        fixedBadge.textContent = formatBlockFixedLabel(capabilities.fixedMode);
+        fixedBadge.title = `Fixed block (fixed=${capabilities.fixedMode}). Switch to Raw .nom mode to unlock.`;
+        identityGroup.appendChild(fixedBadge);
+    } else if (!capabilities.isTemplate && fixedPolicy.entityFixedAll) {
+        const lockedBadge = documentObject.createElement("span");
+        lockedBadge.className = "pill pill-fixed";
+        lockedBadge.dataset.blockFixedBadge = "all";
+        lockedBadge.textContent = "Structure locked";
+        lockedBadge.title =
+            "Document structure is locked (fixed=all). Switch to Raw .nom mode to unlock.";
+        identityGroup.appendChild(lockedBadge);
+    }
     header.appendChild(identityGroup);
 
     const actions = documentObject.createElement("div");
     actions.className = "block-editor-tools";
 
-    const upButton = buildHeaderToolButton(documentObject, "Up", blockIndex === 0, () =>
+    const upButton = buildHeaderToolButton(documentObject, "Up", !capabilities.canMoveUp, () =>
         callbacks.onQuickMoveBlock(blockIndex, -1)
     );
     const downButton = buildHeaderToolButton(
         documentObject,
         "Down",
-        blockIndex === totalBlocks - 1,
+        !capabilities.canMoveDown,
         () => callbacks.onQuickMoveBlock(blockIndex, 1)
     );
-    const cutButton = buildHeaderToolButton(documentObject, "Cut", false, () =>
+    const cutButton = buildHeaderToolButton(documentObject, "Cut", !capabilities.canCut, () =>
         callbacks.onQuickCutBlock?.(blockIndex)
     );
     const copyButton = buildHeaderToolButton(documentObject, "Copy", false, () =>
@@ -543,7 +629,7 @@ function buildBlockEditorHeader(
     const removeButton = buildHeaderToolButton(
         documentObject,
         "Remove",
-        false,
+        !capabilities.canDelete,
         () => callbacks.onQuickRemoveBlock(blockIndex),
         true
     );
@@ -639,12 +725,16 @@ function createBlockCardShell(
     readOnly,
     callbacks,
     canInsertBlocks,
-    isInsertPickerHost
+    isInsertPickerHost,
+    capabilities
 ) {
     const card = documentObject.createElement("section");
     const classNames = ["block-card"];
     if (isHighlighted) {
         classNames.push("block-card-highlighted");
+    }
+    if (!readOnly && capabilities.fixedMode !== null) {
+        classNames.push("block-card-fixed");
     }
     if (isBlockEditing) {
         classNames.push("block-card-editing");
@@ -663,8 +753,11 @@ function createBlockCardShell(
     card.className = classNames.join(" ");
     card.dataset.blockId = block.id;
     card.dataset.blockDirective = block.directive;
+    if (capabilities.fixedMode !== null) {
+        card.dataset.blockFixed = capabilities.fixedMode;
+    }
 
-    if (!readOnly && typeof callbacks.onStartBlockDrag === "function") {
+    if (!readOnly && capabilities.canDrag && typeof callbacks.onStartBlockDrag === "function") {
         card.appendChild(
             buildBlockReorderHandle(documentObject, {
                 blockId: block.id,
@@ -679,16 +772,23 @@ function createBlockCardShell(
     if (canInsertBlocks) {
         card.appendChild(
             buildBlockInsertHandle(documentObject, {
+                allowAbove: capabilities.canInsertAbove,
+                allowBelow: capabilities.canInsertBelow,
                 blockId: block.id,
                 blockIndex,
                 isActive: isInsertPickerHost,
-                onOpenPicker: (event) =>
-                    callbacks.onOpenInlineBlockPicker?.(
-                        block.id,
-                        blockIndex,
-                        event?.shiftKey ? "below" : "above",
-                        { allowToggleClose: true }
-                    ),
+                onOpenPicker: (event) => {
+                    const preferredSide = event?.shiftKey
+                        ? capabilities.canInsertBelow
+                            ? "below"
+                            : "above"
+                        : capabilities.canInsertAbove
+                          ? "above"
+                          : "below";
+                    callbacks.onOpenInlineBlockPicker?.(block.id, blockIndex, preferredSide, {
+                        allowToggleClose: true,
+                    });
+                },
             })
         );
     }
@@ -792,7 +892,8 @@ function syncBlockCardGutters(
     readOnly,
     canInsertBlocks,
     isInsertPickerHost,
-    callbacks
+    callbacks,
+    capabilities
 ) {
     const existingDrag = card.querySelector?.(".block-drag-gutter") ?? null;
     const existingInsert = card.querySelector?.(".block-insert-gutter") ?? null;
@@ -804,7 +905,8 @@ function syncBlockCardGutters(
         }
     };
 
-    const wantsDrag = !readOnly && typeof callbacks.onStartBlockDrag === "function";
+    const wantsDrag =
+        !readOnly && capabilities.canDrag && typeof callbacks.onStartBlockDrag === "function";
     if (!wantsDrag && existingDrag !== null) {
         existingDrag.remove();
     } else if (wantsDrag && existingDrag === null) {
@@ -825,16 +927,23 @@ function syncBlockCardGutters(
     } else if (canInsertBlocks && existingInsert === null) {
         attachBeforeBody(
             buildBlockInsertHandle(documentObject, {
+                allowAbove: capabilities.canInsertAbove,
+                allowBelow: capabilities.canInsertBelow,
                 blockId: block.id,
                 blockIndex,
                 isActive: isInsertPickerHost,
-                onOpenPicker: (event) =>
-                    callbacks.onOpenInlineBlockPicker?.(
-                        block.id,
-                        blockIndex,
-                        event?.shiftKey ? "below" : "above",
-                        { allowToggleClose: true }
-                    ),
+                onOpenPicker: (event) => {
+                    const preferredSide = event?.shiftKey
+                        ? capabilities.canInsertBelow
+                            ? "below"
+                            : "above"
+                        : capabilities.canInsertAbove
+                          ? "above"
+                          : "below";
+                    callbacks.onOpenInlineBlockPicker?.(block.id, blockIndex, preferredSide, {
+                        allowToggleClose: true,
+                    });
+                },
             })
         );
     }

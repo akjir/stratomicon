@@ -8,6 +8,10 @@
 import { copyOrCutBlock } from "./clipboard_actions.js";
 import { renderDisplayWorkspace } from "./display_view.js";
 import { DOCUMENT_EVENTS } from "./document_state_machine.js";
+import {
+    computeFixedBlockPolicy,
+    getBlockActionCapabilities,
+} from "./fixed_blocks_model.js";
 import { findBlockRulesForEntityNode, formatDirectiveLabel } from "./nom_ast_helpers.js";
 import { isRawModeLocked } from "./raw_editor.js";
 import { syncStubTemplateBar } from "./template_apply_flow.js";
@@ -202,13 +206,25 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onSelectTag: (tag) => {
             controllers.bookmarksTags?.openTagInSearch(tag, paneId);
         },
+        onSetBlockFixedMode: (blockIndex, nextMode) => {
+            void controllers.inline.handleSetBlockFixedMode(blockIndex, nextMode, paneId);
+        },
         onShowBacklinks: () => {
             pane.windowShell?.setDrawerOpen("right", true);
             pane.windowShell?.activateDrawerView("right", "backlinks");
             controllers.explorer.syncRightPanelViews(paneId);
         },
         onStartBlockDrag: (event, cardElement, sourceIndex) => {
+            const activeEntity = pane.draftFile?.entity ?? pane.activeDetail?.file.entity ?? null;
+            const dragPolicy = computeFixedBlockPolicy(activeEntity);
+            if (
+                !dragPolicy.hasAllowedGap ||
+                !getBlockActionCapabilities(activeEntity, sourceIndex, dragPolicy).canDrag
+            ) {
+                return;
+            }
             pane.blockDragController?.beginDrag(event, {
+                allowedGapRange: dragPolicy.allowedGapRange,
                 blockIndex: sourceIndex,
                 cardElement,
                 containerElement: pane.viewport.displayBlocks,
@@ -551,6 +567,9 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
             if (viewport.displayBlocks?.style) {
                 viewport.displayBlocks.style.minHeight = "";
             }
+            if (viewport.structureLockedNote) {
+                viewport.structureLockedNote.hidden = true;
+            }
             syncStubTemplateBar(runtime, controllers, pane);
             controllers.explorer.syncRightPanelViews(pane.paneId);
             controllers.explorer.renderFileTree(pane.paneId);
@@ -575,13 +594,15 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
             activeEntity !== null
                 ? findBlockRulesForEntityNode(state.activeSchema, activeEntity)
                 : [];
-        viewport.addBlockBar.hidden =
-            !pane.editMode || detail === null || allowedBlockRules.length === 0;
-        if (!viewport.addBlockBar.hidden) {
-            syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
-                void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
-            });
-        }
+        syncBottomBlockBar(
+            documentObject,
+            viewport,
+            pane,
+            detail,
+            activeEntity,
+            allowedBlockRules,
+            controllers
+        );
         syncStubTemplateBar(runtime, controllers, pane);
 
         syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
@@ -905,16 +926,67 @@ function syncInPlaceDisplayModeChrome(runtime, controllers, pane, viewport, deta
 
     const activeEntity = pane.draftFile?.entity ?? detail.file.entity;
     const allowedBlockRules = findBlockRulesForEntityNode(state.activeSchema, activeEntity);
-    viewport.addBlockBar.hidden = !pane.editMode || allowedBlockRules.length === 0;
-    if (!viewport.addBlockBar.hidden) {
-        syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
-            void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
-        });
-    }
+    syncBottomBlockBar(
+        documentObject,
+        viewport,
+        pane,
+        detail,
+        activeEntity,
+        allowedBlockRules,
+        controllers
+    );
     syncStubTemplateBar(runtime, controllers, pane);
     syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
     updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
     controllers.navigation.syncWindowShellMeta(pane.paneId);
+}
+
+/**
+ * Synchronizes the bottom `Add block:` bar and quiet locked-structure status note for `pane`
+ * based on Edit mode, allowed schema rules, and `STRAT-DOC-013` fixed-block gap availability.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Record<string, any>} viewport Viewport DOM references.
+ * @param {AppBasePaneRuntime} pane Target window runtime.
+ * @param {EntityDetail | null} detail Active entity detail.
+ * @param {NomEntity | null} activeEntity Active root entity AST.
+ * @param {Array<BlockRule>} allowedBlockRules Compiled allowed Top-Level Block rules.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function syncBottomBlockBar(
+    documentObject,
+    viewport,
+    pane,
+    detail,
+    activeEntity,
+    allowedBlockRules,
+    controllers
+) {
+    const fixedPolicy = activeEntity !== null ? computeFixedBlockPolicy(activeEntity) : null;
+    const canShowAddBar =
+        pane.editMode &&
+        detail !== null &&
+        allowedBlockRules.length > 0 &&
+        Boolean(fixedPolicy?.hasAllowedGap);
+    viewport.addBlockBar.hidden = !canShowAddBar;
+    if (canShowAddBar) {
+        syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
+            void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
+        });
+    }
+    if (viewport.structureLockedNote) {
+        const showLockedNote =
+            pane.editMode &&
+            detail !== null &&
+            fixedPolicy !== null &&
+            fixedPolicy.enforced &&
+            !fixedPolicy.hasAllowedGap;
+        viewport.structureLockedNote.hidden = !showLockedNote;
+        if (showLockedNote) {
+            viewport.structureLockedNote.textContent = fixedPolicy.entityFixedAll
+                ? "Structure locked (fixed=all). Block content remains editable; switch to Raw .nom mode to change layout."
+                : "No editable insertion position is available due to fixed block constraints. Switch to Raw .nom mode to change layout.";
+        }
+    }
 }
 
 /**

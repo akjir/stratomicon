@@ -6,6 +6,8 @@
  * between two `NomFile` snapshots into granular `CoreApi` patch RPC invocations.
  */
 
+import { cloneHeaderAttributes, headerAttributesEqual } from "./fixed_blocks_model.js";
+
 const BLOCK_PATCH_METHODS = Object.freeze([
     "appendBlock",
     "deleteBlock",
@@ -38,7 +40,8 @@ export function classifySingleEntityPatch(beforeFile, afterFile) {
     }
     if (
         beforeFile.entity.id !== afterFile.entity.id ||
-        beforeFile.entity.directive !== afterFile.entity.directive
+        beforeFile.entity.directive !== afterFile.entity.directive ||
+        !headerAttributesEqual(beforeFile.entity.attributes, afterFile.entity.attributes)
     ) {
         return null;
     }
@@ -145,13 +148,22 @@ function classifySingleBlockPatch(beforeBlocks, afterBlocks) {
         }
         const beforeBlock = beforeBlocks[changedIndex];
         const afterBlock = afterBlocks[changedIndex];
+        const attributesChanged = !headerAttributesEqual(
+            beforeBlock.attributes,
+            afterBlock.attributes
+        );
+        /** @type {BlockUpdatePatch} */
+        const changes = {
+            children: afterBlock.children,
+            directive:
+                afterBlock.directive !== beforeBlock.directive ? afterBlock.directive : null,
+        };
+        if (attributesChanged) {
+            changes.attributes = cloneHeaderAttributes(afterBlock.attributes) ?? {};
+        }
         return {
             blockId: afterBlock.id,
-            changes: {
-                children: afterBlock.children,
-                directive:
-                    afterBlock.directive !== beforeBlock.directive ? afterBlock.directive : null,
-            },
+            changes,
             kind: "update_block",
         };
     }
@@ -215,11 +227,16 @@ function classifyInsertedBlock(beforeBlocks, afterBlocks) {
         return null;
     }
     const addedBlock = afterBlocks[insertedIndex];
+    const addedAttributes = cloneHeaderAttributes(addedBlock.attributes);
+    /** @type {NewBlockInput} */
     const blockInput = {
         children: Array.isArray(addedBlock.children) ? addedBlock.children : [],
         directive: addedBlock.directive,
         id: addedBlock.id || null,
     };
+    if (addedAttributes !== null) {
+        blockInput.attributes = addedAttributes;
+    }
     if (insertedIndex === afterBlocks.length - 1) {
         return {
             block: blockInput,
@@ -393,6 +410,7 @@ function blocksEqualShallowContent(left, right) {
     return (
         left.id === right.id &&
         left.directive === right.directive &&
+        headerAttributesEqual(left.attributes, right.attributes) &&
         JSON.stringify(left.children ?? []) === JSON.stringify(right.children ?? [])
     );
 }

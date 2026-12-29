@@ -115,7 +115,7 @@
  *   autoSaveTimerId: ReturnType<typeof setTimeout> | null,
  *   backlinksFilter: string,
  *   blockDragController: {
- *     beginDrag: (event: PointerEvent, dragOptions: { blockIndex: number, cardElement: HTMLElement, containerElement: HTMLElement, onReorder: (sourceIndex: number, destinationIndex: number) => void }) => void,
+ *     beginDrag: (event: PointerEvent, dragOptions: { allowedGapRange?: { max: number, min: number } | null, blockIndex: number, cardElement: HTMLElement, containerElement: HTMLElement, onReorder: (sourceIndex: number, destinationIndex: number) => void }) => void,
  *     cancel: () => void,
  *     dispose: () => void,
  *     isDragging: () => boolean,
@@ -287,6 +287,7 @@
  *   revertRawEntity: (paneId?: string) => void,
  *   saveAsTemplate?: (entityId?: string | null, paneId?: string) => void,
  *   saveRawEntity: (paneId?: string) => void,
+ *   setBlockFixedMode?: (blockIndex: number, nextMode: "bottom" | "lock" | "top" | null, paneId?: string) => void,
  *   setEditMode: (editMode: boolean, paneId?: string) => void,
  *   setRawMode: (rawMode: boolean, paneId?: string) => void,
  *   splitPane?: (sourcePaneId?: string, placement?: "bottom" | "right") => void,
@@ -332,6 +333,7 @@
  *   onRerender: (nextFocusHint?: { entryIndex?: number, field?: string } | null) => void,
  *   onSelectInlineBlockPicker?: (blockDirective: string) => void,
  *   onSelectTag?: (tag: string) => void,
+ *   onSetBlockFixedMode?: (blockIndex: number, nextMode: "bottom" | "lock" | "top" | null) => void,
  *   onShowBacklinks?: () => void,
  *   onStartBlockDrag: (event: PointerEvent, cardElement: HTMLElement, sourceIndex: number) => void,
  *   onStartInlineAliases?: () => void,
@@ -519,6 +521,7 @@
  *   handleQuickRemoveBlock: (blockIndex: number, paneId?: string) => Promise<void>,
  *   handleQuickRemoveTag: (tagToRemove: string, paneId?: string) => Promise<void>,
  *   handleSelectInlineBlockPicker: (blockDirective: string, paneId?: string) => Promise<void>,
+ *   handleSetBlockFixedMode: (blockIndex: number, nextMode: "bottom" | "lock" | "top" | null, paneId?: string) => Promise<boolean>,
  *   startInlineEdit: (nextTarget: AppBaseInlineTarget, paneId?: string) => Promise<void>,
  * }} AppBaseInlineController
  */

@@ -15,6 +15,7 @@ import {
     handleQuickRemoveBlock,
     handleQuickRemoveTag,
     handleSelectInlineBlockPicker,
+    handleSetBlockFixedMode,
 } from "./block_mutation_actions.js";
 import {
     cancelInlineEdit,
@@ -91,6 +92,8 @@ export function createInlineController(runtime, controllers) {
             handleQuickRemoveTag(runtime, controllers, tagToRemove, paneId),
         handleSelectInlineBlockPicker: (blockDirective, paneId) =>
             handleSelectInlineBlockPicker(runtime, controllers, blockDirective, paneId),
+        handleSetBlockFixedMode: (blockIndex, nextMode, paneId) =>
+            handleSetBlockFixedMode(runtime, controllers, blockIndex, nextMode, paneId),
         startInlineEdit: (nextTarget, paneId) =>
             startInlineEdit(runtime, controllers, nextTarget, paneId),
     };
