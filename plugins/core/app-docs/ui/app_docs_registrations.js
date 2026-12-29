@@ -22,7 +22,8 @@ import {
     registerAppDocsClipboardActions,
     registerAppDocsWindowClipboardTarget,
 } from "./clipboard_actions.js";
-import { resolveContextMenuItems } from "./context_menu_items.js";
+import { registerAppDocsContextActions } from "./context_menu_actions.js";
+import { resolveContextMenuDescriptor } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
 import { createFileTreeDragController, createFileTreeDropTarget } from "./file_tree_drag.js";
 import { buildHistoryDrawerDom, refreshHistoryDrawer } from "./history_drawer_view.js";
@@ -128,7 +129,7 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
             autocomplete.close();
             controllers.hoverPreview?.close?.();
             const selectedText = readSelectedText(documentObject, globalObject, targetNode);
-            const items = resolveContextMenuItems(targetNode, {
+            const descriptor = resolveContextMenuDescriptor(targetNode, {
                 actions: contextMenuActions,
                 canRevealInExplorer: Boolean(
                     shell.getPlatformCapabilities?.()?.revealInExplorerSupported
@@ -140,10 +141,21 @@ export function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuAc
                 selectedText,
                 state,
             });
-            shell.showContextMenu(event.clientX, event.clientY, items);
+            if (typeof shell.openContextMenu === "function") {
+                shell.openContextMenu({
+                    clientX: event.clientX,
+                    clientY: event.clientY,
+                    context: descriptor.context,
+                    items: descriptor.items,
+                    trigger: event,
+                });
+                return;
+            }
+            shell.showContextMenu(event.clientX, event.clientY, descriptor.items);
         },
         disposers
     );
+    registerAppDocsContextActions(runtime, contextMenuActions, disposers);
     registerAppDocsClipboardActions(runtime, controllers, disposers);
     addListener(
         documentObject,

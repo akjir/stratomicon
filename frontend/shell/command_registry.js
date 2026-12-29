@@ -2,26 +2,17 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Shell and plugin command registry backing the Command Palette (`Fast Switcher -> Commands`),
- * enforcing per-plugin caps, external namespace prefixing, fault isolation, deterministic sorting,
- * and built-in Tile App Shell + saved layout preset command registration.
+ * Built-in Tile App Shell shortcut dispatch, workspace-pill context menu builders, and built-in
+ * Shell command and contextual action registration backed by `action_registry.js`.
  */
 
 import { DEFAULT_VISIBLE_WORKSPACES } from "../tiling/types.js";
+import {
+    MAX_COMMANDS_PER_EXTERNAL_PLUGIN,
+    createShellActionRegistry,
+} from "./action_registry.js";
 
-export const MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32;
-
-const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F]/;
-const CONTROL_CHARS_STRIP_PATTERN = /[\u0000-\u001F\u007F]+/g;
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_CATEGORY_LENGTH = 64;
-const MAX_COMMAND_ID_LENGTH = 128;
-const MAX_DESCRIPTION_LENGTH = 200;
-const MAX_KEYWORD_LENGTH = 48;
-const MAX_KEYWORDS_COUNT = 12;
-const MAX_SHORTCUT_LENGTH = 32;
-const MAX_TITLE_LENGTH = 120;
-const WHITESPACE_COLLAPSE_PATTERN = /\s+/g;
+export { MAX_COMMANDS_PER_EXTERNAL_PLUGIN };
 
 /**
  * Builds the keyboard shortcut handler map bound to the Tile App Shell via `bindTileShortcuts`.
@@ -128,7 +119,8 @@ export function buildShellShortcutActions(deps) {
 
 /**
  * Builds the context-menu items for a Top Bar workspace pill (rename, balance, swap submenu,
- * layout presets, close all windows, and shrink extra workspace slots).
+ * layout presets, close all windows, and shrink extra workspace slots), annotated with stable
+ * `shell:workspace-*` action IDs.
  * @param {{ applyLayoutPresetById: (presetId: string, presetName: string, workspaceId: number) => boolean, balanceSplits: (workspaceId: number) => void, closeAllWindowsInWorkspace: (workspaceId: number) => Promise<void>, handleRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, notify: (message: string, tone?: string) => void, promptSaveLayoutPreset: (workspaceId: number) => void, workspaceId: number, workspaceStore: TileWorkspaceStore }} deps Menu builder dependencies.
  * @returns {Array<ContextMenuItem> | null}
  */
@@ -172,41 +164,53 @@ export function buildWorkspaceContextMenuItems(deps) {
     /** @type {Array<ContextMenuItem>} */
     const items = [
         {
+            actionId: "shell:workspace-rename",
             icon: "edit",
             label: "Rename workspace",
             onSelect: () => handleRenameWorkspace(workspaceId, workspace.label ?? null),
+            shortLabel: "Rename",
         },
         {
+            actionId: "shell:workspace-balance-splits",
             disabled: !hasWindows,
             icon: "balance",
             label: "Balance splits",
             onSelect: () => balanceSplits(workspaceId),
+            shortLabel: "Balance",
         },
         {
+            actionId: "shell:workspace-swap",
             children: swapChildren,
             disabled: swapChildren.length === 0,
             icon: "swap",
             label: "Swap with workspace",
+            shortLabel: "Swap",
         },
         { type: "separator" },
         {
+            actionId: "shell:workspace-save-preset",
             disabled: !hasWindows,
             icon: "template",
             label: "Save layout preset...",
             onSelect: () => promptSaveLayoutPreset(workspaceId),
+            shortLabel: "Save preset",
         },
     ];
     if (presets.length > 0) {
         items.push(
             {
+                actionId: "shell:workspace-apply-preset",
                 children: presets.map((preset) => ({
+                    actionId: `shell:apply-preset:${preset.id}`,
                     label: preset.name,
                     onSelect: () => applyLayoutPresetById(preset.id, preset.name, workspaceId),
                 })),
                 icon: "template",
                 label: "Apply layout preset",
+                shortLabel: "Apply preset",
             },
             {
+                actionId: "shell:workspace-delete-preset",
                 children: presets.map((preset) => ({
                     danger: true,
                     label: preset.name,
@@ -218,12 +222,14 @@ export function buildWorkspaceContextMenuItems(deps) {
                 })),
                 icon: "trash",
                 label: "Delete layout preset",
+                shortLabel: "Delete preset",
             }
         );
     }
     items.push(
         { type: "separator" },
         {
+            actionId: "shell:workspace-close-all",
             danger: true,
             disabled: !hasWindows,
             icon: "close",
@@ -231,10 +237,12 @@ export function buildWorkspaceContextMenuItems(deps) {
             onSelect: () => {
                 void closeAllWindowsInWorkspace(workspaceId);
             },
+            shortLabel: "Close all",
         }
     );
     if (visibleCount > DEFAULT_VISIBLE_WORKSPACES) {
         items.push({
+            actionId: "shell:workspace-hide-extra-slots",
             icon: "collapse-all",
             label: "Hide extra empty workspace slots",
             onSelect: () => {
@@ -244,167 +252,29 @@ export function buildWorkspaceContextMenuItems(deps) {
                     notify("Extra workspace slots are still occupied or active.", "info");
                 }
             },
+            shortLabel: "Hide extra",
         });
     }
     return items;
 }
 
 /**
- * Creates the Shell Command Registry tracking built-in Shell commands and plugin commands.
- * @param {{ onCommandError?: (commandId: string, error: unknown) => void }} [options] Registry options.
- * @returns {ShellCommandRegistry}
+ * Backward-compatible alias creating the unified context-aware Shell Action Registry.
+ * @param {{
+ *   getPluginPermissions?: (pluginId: string) => ReadonlyArray<string> | null | undefined,
+ *   onCommandError?: (commandId: string, error: unknown) => void,
+ * }} [options] Registry options.
+ * @returns {ShellActionRegistry}
  */
 export function createShellCommandRegistry(options = {}) {
-    const onCommandError =
-        typeof options?.onCommandError === "function" ? options.onCommandError : null;
-    /** @type {Map<string, { category: string, description: string, icon: string, id: string, keywords: ReadonlyArray<string>, pluginId: string | null, run: () => unknown, shortcut: string, title: string, when: (() => boolean) | null }>} */
-    const commands = new Map();
-
-    const registerCommand = (pluginId, spec, registerOptions = {}) => {
-        if (!isPlainSpecObject(spec)) {
-            throw new Error("Command spec must be a plain object.");
-        }
-        if (typeof spec.run !== "function") {
-            throw new Error("Command run handler must be a function.");
-        }
-        const normalizedPluginId =
-            typeof pluginId === "string" && pluginId.trim().length > 0 ? pluginId.trim() : null;
-        if (normalizedPluginId === null && !registerOptions?.isBuiltIn) {
-            throw new Error("Non-built-in commands must specify a non-empty plugin ID.");
-        }
-        const isExternal =
-            normalizedPluginId !== null &&
-            !Boolean(registerOptions?.isCore) &&
-            !Boolean(registerOptions?.isBuiltIn);
-        const rawId = validateCommandId(spec.id);
-        const resolvedId =
-            isExternal && !rawId.startsWith(`${normalizedPluginId}:`)
-                ? `${normalizedPluginId}:${rawId}`
-                : rawId;
-        if (resolvedId.length > MAX_COMMAND_ID_LENGTH * 2 || FORBIDDEN_KEYS.has(resolvedId)) {
-            throw new Error(`Invalid command ID ${resolvedId}.`);
-        }
-        if (commands.has(resolvedId)) {
-            throw new Error(`Command ID ${resolvedId} is already registered.`);
-        }
-        if (isExternal && countCommandsForPlugin(commands, normalizedPluginId) >= MAX_COMMANDS_PER_EXTERNAL_PLUGIN) {
-            throw new Error(
-                `Plugin ${normalizedPluginId} exceeded maximum commands (${MAX_COMMANDS_PER_EXTERNAL_PLUGIN}).`
-            );
-        }
-        const title = sanitizeBoundedText(spec.title, MAX_TITLE_LENGTH);
-        if (title.length === 0) {
-            throw new Error(`Command ${resolvedId} must declare a non-empty title.`);
-        }
-        const entry = {
-            category: sanitizeBoundedText(spec.category, MAX_CATEGORY_LENGTH),
-            description: sanitizeBoundedText(spec.description, MAX_DESCRIPTION_LENGTH),
-            icon: sanitizeIconName(spec.icon),
-            id: resolvedId,
-            keywords: sanitizeKeywords(spec.keywords),
-            pluginId: normalizedPluginId,
-            run: spec.run,
-            shortcut: sanitizeBoundedText(spec.shortcut, MAX_SHORTCUT_LENGTH),
-            title,
-            when: typeof spec.when === "function" ? spec.when : null,
-        };
-        commands.set(resolvedId, entry);
-
-        let disposed = false;
-        return () => {
-            if (disposed) {
-                return;
-            }
-            disposed = true;
-            if (commands.get(resolvedId) === entry) {
-                commands.delete(resolvedId);
-            }
-        };
-    };
-
-    const unregisterPluginCommands = (pluginId) => {
-        const normalizedPluginId =
-            typeof pluginId === "string" && pluginId.trim().length > 0 ? pluginId.trim() : null;
-        if (normalizedPluginId === null) {
-            return 0;
-        }
-        let removedCount = 0;
-        for (const [commandId, entry] of [...commands.entries()]) {
-            if (entry.pluginId === normalizedPluginId) {
-                commands.delete(commandId);
-                removedCount += 1;
-            }
-        }
-        return removedCount;
-    };
-
-    const getCommands = () => {
-        /** @type {Array<Readonly<ShellCommandSnapshot>>} */
-        const snapshots = [];
-        for (const entry of commands.values()) {
-            if (entry.when !== null && !evaluateWhenPredicate(entry.when)) {
-                continue;
-            }
-            snapshots.push(
-                Object.freeze({
-                    category: entry.category,
-                    description: entry.description,
-                    icon: entry.icon,
-                    id: entry.id,
-                    keywords: entry.keywords,
-                    pluginId: entry.pluginId,
-                    shortcut: entry.shortcut,
-                    title: entry.title,
-                })
-            );
-        }
-        snapshots.sort(compareCommandSnapshots);
-        return Object.freeze(snapshots);
-    };
-
-    const executeCommand = (commandId) => {
-        if (typeof commandId !== "string" || commandId.length === 0) {
-            return false;
-        }
-        const entry = commands.get(commandId);
-        if (!entry) {
-            return false;
-        }
-        if (entry.when !== null && !evaluateWhenPredicate(entry.when)) {
-            return false;
-        }
-        try {
-            const result = entry.run();
-            const maybePromise = /** @type {{ then?: unknown } | null} */ (result);
-            if (
-                maybePromise !== null &&
-                typeof maybePromise === "object" &&
-                typeof maybePromise.then === "function"
-            ) {
-                void Promise.resolve(result).catch((error) => {
-                    onCommandError?.(commandId, error);
-                });
-            }
-            return true;
-        } catch (error) {
-            onCommandError?.(commandId, error);
-            return false;
-        }
-    };
-
-    return {
-        executeCommand,
-        getCommands,
-        registerCommand,
-        unregisterPluginCommands,
-    };
+    return createShellActionRegistry(options);
 }
 
 /**
- * Registers the built-in App Shell commands and returns a synchronized layout-preset command
- * updater plus a single combined disposer.
- * @param {ShellCommandRegistry} commandRegistry Active shell command registry.
- * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: () => void, clipboardClear?: () => boolean | void, clipboardCopy?: () => Promise<boolean> | boolean, clipboardCut?: () => Promise<boolean> | boolean, clipboardPaste?: () => Promise<unknown> | unknown, clipboardPasteAs?: () => Promise<unknown> | unknown, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, hasActiveVault?: () => boolean, hasClipboardContent?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, toggleHeaders: () => void, toggleMaximize: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
+ * Registers the built-in App Shell commands and workspace-pill contextual actions, returning a
+ * synchronized layout-preset command updater plus a single combined disposer.
+ * @param {ShellActionRegistry} commandRegistry Active shell command/action registry.
+ * @param {{ applyLayoutPreset: (presetId: string, presetName: string) => void, balanceSplits: (workspaceId?: number) => void, clipboardClear?: () => boolean | void, clipboardCopy?: () => Promise<boolean> | boolean, clipboardCut?: () => Promise<boolean> | boolean, clipboardPaste?: () => Promise<unknown> | unknown, clipboardPasteAs?: () => Promise<unknown> | unknown, closeAllWindowsInWorkspace?: (workspaceId: number) => Promise<void>, duplicateFocused: () => void, getLayoutPresets: () => Array<{ id: string, name: string }>, getWorkspace?: (workspaceId: number) => { label?: string | null } | null, getWorkspaceWindowCount?: (workspaceId: number) => number, getVisibleWorkspaceCount?: () => number, handleRenameWorkspace?: (workspaceId: number, currentLabel: string | null) => void, hasActiveVault?: () => boolean, hasClipboardContent?: () => boolean, openSettings: () => void, openShortcuts: () => void, openVaults: () => void, promptSaveLayoutPreset?: (workspaceId?: number) => void, rebuildIndex?: () => Promise<unknown> | void, redoLayout: () => void, reloadPlugins: () => Promise<unknown> | void, savePreset: () => void, setSystemTheme: () => void, shrinkWorkspaces?: () => boolean, toggleHeaders: () => void, toggleMaximize: () => void, toggleTheme: () => void, undoLayout: () => void }} handlers Built-in command handlers.
  * @returns {{ dispose: () => void, syncPresetCommands: () => void }}
  */
 export function registerBuiltInShellCommands(commandRegistry, handlers) {
@@ -414,6 +284,13 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
     let presetDisposers = [];
     let lastPresetSignature = "";
 
+    const resolveWorkspaceIdFromContext = (actionContext) => {
+        const candidate = actionContext?.data?.workspaceId;
+        return typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 1
+            ? candidate
+            : null;
+    };
+
     const builtInSpecs = [
         {
             category: "Appearance",
@@ -422,6 +299,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:toggle-theme",
             keywords: ["color", "dark", "light", "theme"],
             run: handlers.toggleTheme,
+            shortLabel: "Theme",
             title: "Toggle dark / light theme",
         },
         {
@@ -431,6 +309,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:theme-system",
             keywords: ["auto", "os", "system", "theme"],
             run: handlers.setSystemTheme,
+            shortLabel: "System theme",
             title: "Use system color theme",
         },
         {
@@ -439,7 +318,8 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             icon: "balance",
             id: "shell:balance-splits",
             keywords: ["50/50", "equal", "split", "tile"],
-            run: handlers.balanceSplits,
+            run: () => handlers.balanceSplits(),
+            shortLabel: "Balance",
             shortcut: "Alt+B",
             title: "Balance split ratios",
         },
@@ -450,6 +330,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:toggle-maximize",
             keywords: ["fullscreen", "maximize", "tiled"],
             run: handlers.toggleMaximize,
+            shortLabel: "Maximize",
             shortcut: "Alt+M",
             title: "Toggle maximum mode",
         },
@@ -460,6 +341,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:toggle-headers",
             keywords: ["auto", "chrome", "headers", "pinned"],
             run: handlers.toggleHeaders,
+            shortLabel: "Headers",
             shortcut: "Alt+H",
             title: "Toggle window header visibility",
         },
@@ -470,6 +352,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:undo-layout",
             keywords: ["layout", "restore", "undo", "window"],
             run: handlers.undoLayout,
+            shortLabel: "Undo layout",
             shortcut: "Alt+Z",
             title: "Undo last tiling change",
         },
@@ -480,6 +363,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:redo-layout",
             keywords: ["layout", "redo", "window"],
             run: handlers.redoLayout,
+            shortLabel: "Redo layout",
             shortcut: "Alt+Shift+Z",
             title: "Redo last tiling change",
         },
@@ -490,6 +374,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:duplicate-window",
             keywords: ["clone", "duplicate", "split", "window"],
             run: handlers.duplicateFocused,
+            shortLabel: "Duplicate",
             shortcut: "Alt+D",
             title: "Duplicate focused window",
         },
@@ -500,6 +385,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:save-preset",
             keywords: ["layout", "preset", "save", "workspace"],
             run: handlers.savePreset,
+            shortLabel: "Save preset",
             title: "Save layout preset",
         },
         {
@@ -509,6 +395,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:open-settings",
             keywords: ["config", "preferences", "settings"],
             run: handlers.openSettings,
+            shortLabel: "Settings",
             title: "Open settings",
         },
         {
@@ -518,6 +405,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:open-vaults",
             keywords: ["create", "open", "switch", "vault"],
             run: handlers.openVaults,
+            shortLabel: "Vaults",
             title: "Manage vaults",
         },
         {
@@ -527,6 +415,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:open-shortcuts",
             keywords: ["help", "hotkeys", "keys", "shortcuts"],
             run: handlers.openShortcuts,
+            shortLabel: "Shortcuts",
             shortcut: "?",
             title: "Show keyboard shortcuts",
         },
@@ -539,6 +428,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: () => {
                 void handlers.clipboardCopy?.();
             },
+            shortLabel: "Copy",
             shortcut: "Ctrl+C",
             title: "Copy selection",
         },
@@ -551,6 +441,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: () => {
                 void handlers.clipboardCut?.();
             },
+            shortLabel: "Cut",
             shortcut: "Ctrl+X",
             title: "Cut selection",
         },
@@ -563,6 +454,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: () => {
                 void handlers.clipboardPaste?.();
             },
+            shortLabel: "Paste",
             shortcut: "Ctrl+V",
             title: "Paste into focused window",
         },
@@ -575,6 +467,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: () => {
                 void handlers.clipboardPasteAs?.();
             },
+            shortLabel: "Paste as",
             title: "Paste as...",
             when: () =>
                 typeof handlers.hasClipboardContent === "function"
@@ -590,6 +483,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             run: () => {
                 handlers.clipboardClear?.();
             },
+            shortLabel: "Clear clipboard",
             title: "Clear clipboard",
             when: () =>
                 typeof handlers.hasClipboardContent === "function"
@@ -603,6 +497,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
             id: "shell:reload-plugins",
             keywords: ["plugins", "refresh", "reload"],
             run: handlers.reloadPlugins,
+            shortLabel: "Reload plugins",
             title: "Reload plugins",
         },
         ...(typeof handlers.rebuildIndex === "function"
@@ -617,11 +512,116 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
                       run: () => {
                           void handlers.rebuildIndex?.();
                       },
+                      shortLabel: "Rebuild index",
                       title: "Rebuild SQLite index",
                       when: () =>
                           typeof handlers.hasActiveVault === "function"
                               ? Boolean(handlers.hasActiveVault())
                               : true,
+                  },
+              ]
+            : []),
+        ...(typeof handlers.handleRenameWorkspace === "function"
+            ? [
+                  {
+                      category: "Workspace",
+                      contexts: ["workspace-pill"],
+                      description: "Rename the target workspace pill.",
+                      icon: "edit",
+                      id: "shell:workspace-rename",
+                      menuGroup: "edit",
+                      menuOrder: 10,
+                      run: (actionContext) => {
+                          const workspaceId = resolveWorkspaceIdFromContext(actionContext);
+                          if (workspaceId === null) {
+                              return;
+                          }
+                          const currentLabel = handlers.getWorkspace?.(workspaceId)?.label ?? null;
+                          handlers.handleRenameWorkspace?.(workspaceId, currentLabel);
+                      },
+                      shortLabel: "Rename",
+                      title: "Rename workspace",
+                  },
+                  {
+                      category: "Workspace",
+                      contexts: ["workspace-pill"],
+                      description: "Reset all tiled split ratios in the target workspace to 50/50.",
+                      icon: "balance",
+                      id: "shell:workspace-balance-splits",
+                      isDisabled: (actionContext) => {
+                          const workspaceId = resolveWorkspaceIdFromContext(actionContext);
+                          return workspaceId === null || (handlers.getWorkspaceWindowCount?.(workspaceId) ?? 0) === 0;
+                      },
+                      menuGroup: "edit",
+                      menuOrder: 20,
+                      run: (actionContext) => {
+                          const workspaceId = resolveWorkspaceIdFromContext(actionContext);
+                          if (workspaceId !== null) {
+                              handlers.balanceSplits(workspaceId);
+                          }
+                      },
+                      shortLabel: "Balance",
+                      title: "Balance splits",
+                  },
+                  {
+                      category: "Workspace",
+                      contexts: ["workspace-pill"],
+                      description: "Save the target workspace layout as a reusable preset.",
+                      icon: "template",
+                      id: "shell:workspace-save-preset",
+                      isDisabled: (actionContext) => {
+                          const workspaceId = resolveWorkspaceIdFromContext(actionContext);
+                          return workspaceId === null || (handlers.getWorkspaceWindowCount?.(workspaceId) ?? 0) === 0;
+                      },
+                      menuGroup: "create",
+                      menuOrder: 10,
+                      run: (actionContext) => {
+                          const workspaceId = resolveWorkspaceIdFromContext(actionContext);
+                          if (workspaceId !== null) {
+                              handlers.promptSaveLayoutPreset?.(workspaceId);
+                          }
+                      },
+                      shortLabel: "Save preset",
+                      title: "Save layout preset...",
+                  },
+                  {
+                      category: "Workspace",
+                      contexts: ["workspace-pill"],
+                      danger: true,
+                      description: "Close every open tiled window inside the target workspace.",
+                      icon: "close",
+                      id: "shell:workspace-close-all",
+                      isDisabled: (actionContext) => {
+                          const workspaceId = resolveWorkspaceIdFromContext(actionContext);
+                          return workspaceId === null || (handlers.getWorkspaceWindowCount?.(workspaceId) ?? 0) === 0;
+                      },
+                      menuGroup: "danger",
+                      menuOrder: 10,
+                      run: (actionContext) => {
+                          const workspaceId = resolveWorkspaceIdFromContext(actionContext);
+                          if (workspaceId !== null) {
+                              void handlers.closeAllWindowsInWorkspace?.(workspaceId);
+                          }
+                      },
+                      shortLabel: "Close all",
+                      title: "Close all windows in workspace",
+                  },
+                  {
+                      category: "Workspace",
+                      contexts: ["workspace-pill"],
+                      description: "Collapse extra empty workspace slots beyond the default count.",
+                      icon: "collapse-all",
+                      id: "shell:workspace-hide-extra-slots",
+                      menuGroup: "view",
+                      menuOrder: 20,
+                      run: () => {
+                          handlers.shrinkWorkspaces?.();
+                      },
+                      shortLabel: "Hide extra",
+                      title: "Hide extra empty workspace slots",
+                      when: () =>
+                          (handlers.getVisibleWorkspaceCount?.() ?? DEFAULT_VISIBLE_WORKSPACES) >
+                          DEFAULT_VISIBLE_WORKSPACES,
                   },
               ]
             : []),
@@ -667,6 +667,7 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
                             id: commandId,
                             keywords: ["apply", "layout", "preset", presetName],
                             run: () => handlers.applyLayoutPreset(presetId, presetName),
+                            shortLabel: presetName.slice(0, 32),
                             title: `Apply preset: ${presetName}`,
                         },
                         { isBuiltIn: true }
@@ -691,102 +692,4 @@ export function registerBuiltInShellCommands(commandRegistry, handlers) {
         },
         syncPresetCommands,
     };
-}
-
-function compareCommandSnapshots(left, right) {
-    const categoryOrder = left.category.localeCompare(right.category, undefined, {
-        sensitivity: "base",
-    });
-    if (categoryOrder !== 0) {
-        return categoryOrder;
-    }
-    const titleOrder = left.title.localeCompare(right.title, undefined, { sensitivity: "base" });
-    if (titleOrder !== 0) {
-        return titleOrder;
-    }
-    return left.id.localeCompare(right.id);
-}
-
-function countCommandsForPlugin(commands, pluginId) {
-    let count = 0;
-    for (const entry of commands.values()) {
-        if (entry.pluginId === pluginId) {
-            count += 1;
-        }
-    }
-    return count;
-}
-
-function evaluateWhenPredicate(predicate) {
-    try {
-        return Boolean(predicate());
-    } catch {
-        return false;
-    }
-}
-
-function isPlainSpecObject(spec) {
-    if (spec === null || typeof spec !== "object" || Array.isArray(spec)) {
-        return false;
-    }
-    const prototype = Object.getPrototypeOf(spec);
-    return prototype === Object.prototype || prototype === null;
-}
-
-function sanitizeBoundedText(rawValue, maxLength) {
-    if (typeof rawValue !== "string") {
-        return "";
-    }
-    const cleaned = rawValue
-        .replace(CONTROL_CHARS_STRIP_PATTERN, " ")
-        .replace(WHITESPACE_COLLAPSE_PATTERN, " ")
-        .trim();
-    return cleaned.slice(0, maxLength);
-}
-
-function sanitizeIconName(rawIcon) {
-    if (
-        typeof rawIcon === "string" &&
-        rawIcon.trim().length > 0 &&
-        !CONTROL_CHARS_PATTERN.test(rawIcon)
-    ) {
-        return rawIcon.trim().slice(0, 48);
-    }
-    return "terminal";
-}
-
-function sanitizeKeywords(rawKeywords) {
-    if (!Array.isArray(rawKeywords) || rawKeywords.length === 0) {
-        return Object.freeze([]);
-    }
-    /** @type {Array<string>} */
-    const cleaned = [];
-    for (const item of rawKeywords) {
-        if (cleaned.length >= MAX_KEYWORDS_COUNT) {
-            break;
-        }
-        const keyword = sanitizeBoundedText(item, MAX_KEYWORD_LENGTH);
-        if (keyword.length > 0) {
-            cleaned.push(keyword);
-        }
-    }
-    return Object.freeze(cleaned);
-}
-
-function validateCommandId(rawId) {
-    if (typeof rawId !== "string") {
-        throw new Error("Command ID must be a non-empty string.");
-    }
-    const trimmed = rawId.trim();
-    if (
-        trimmed.length === 0 ||
-        trimmed.length > MAX_COMMAND_ID_LENGTH ||
-        CONTROL_CHARS_PATTERN.test(trimmed) ||
-        FORBIDDEN_KEYS.has(trimmed)
-    ) {
-        throw new Error(
-            `Command ID must be a non-empty string up to ${MAX_COMMAND_ID_LENGTH} characters without control characters.`
-        );
-    }
-    return trimmed;
 }

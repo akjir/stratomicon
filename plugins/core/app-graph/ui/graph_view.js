@@ -149,39 +149,93 @@ export function createGraphWorkspaceController(options) {
         });
     };
 
-    const showNodeContextMenu = (pane, node, clientX, clientY) => {
+    const showNodeContextMenu = (pane, node, clientX, clientY, triggerEvent = null) => {
         const pinned = pane.canvasController.isNodePinned(node.id);
-        shell.showContextMenu(clientX, clientY, [
+        const togglePin = () => {
+            pane.canvasController.toggleNodePin(node.id);
+            syncInspectorDrawer(pane);
+        };
+        /** @type {Array<ContextMenuItem>} */
+        const items = [
             {
+                actionId: "app-graph:node-open",
+                icon: "file-text",
                 label: "Open document",
                 onSelect: () => openNodeDocument(node, { newWindow: false }),
+                shortLabel: "Open",
             },
             {
+                actionId: "app-graph:node-open-new-window",
+                icon: "external-link",
                 label: "Open in new window",
                 onSelect: () => openNodeDocument(node, { newWindow: true }),
+                shortLabel: "New window",
             },
             { type: "separator" },
             {
+                actionId: "app-graph:node-focus-local",
+                icon: "graph",
                 label: "Focus local graph here",
                 onSelect: () => focusLocalOnNode(pane, node),
+                shortLabel: "Focus local",
             },
             {
+                actionId: "app-graph:node-open-local-new-window",
+                icon: "graph",
                 label: "Open local graph in new window",
                 onSelect: () => openLocalInNewWindow(node),
+                shortLabel: "Local graph",
             },
             { type: "separator" },
             {
+                actionId: "app-graph:node-toggle-pin",
+                icon: "bookmark",
                 label: pinned ? "Unpin position" : "Pin position",
-                onSelect: () => {
-                    pane.canvasController.toggleNodePin(node.id);
-                    syncInspectorDrawer(pane);
-                },
+                onSelect: togglePin,
+                shortLabel: pinned ? "Unpin" : "Pin",
             },
             {
+                actionId: "app-graph:node-copy-interlink",
+                icon: "link",
                 label: "Copy interlink",
                 onSelect: () => copyNodeInterlink(node),
+                shortLabel: "Copy link",
             },
-        ]);
+        ];
+        if (typeof shell.openContextMenu === "function") {
+            shell.openContextMenu({
+                clientX,
+                clientY,
+                context: [
+                    {
+                        data: {
+                            entityId: node.id,
+                            pinned,
+                            relativePath: node.relativePath ?? null,
+                            windowId: pane.windowId ?? null,
+                        },
+                        kind: "graph-node",
+                        ownerData: {
+                            focusLocalOnNode: () => focusLocalOnNode(pane, node),
+                            togglePin,
+                        },
+                    },
+                    {
+                        data: {
+                            directive: node.directive ?? null,
+                            entityId: node.id,
+                            relativePath: node.relativePath ?? null,
+                            windowId: pane.windowId ?? null,
+                        },
+                        kind: "nom-entity",
+                    },
+                ],
+                items,
+                trigger: triggerEvent,
+            });
+            return;
+        }
+        shell.showContextMenu(clientX, clientY, items);
     };
 
     const syncWindowHeader = (pane) => {
@@ -715,8 +769,8 @@ export function createGraphWorkspaceController(options) {
             documentObject,
             getPalette: () => activePalette,
             globalObject,
-            onNodeContextMenu: (node, clientX, clientY) =>
-                showNodeContextMenu(pane, node, clientX, clientY),
+            onNodeContextMenu: (node, clientX, clientY, triggerEvent) =>
+                showNodeContextMenu(pane, node, clientX, clientY, triggerEvent),
             onOpenNode: openNodeDocument,
             onPhysicsStateChanged: () => {
                 if (pane) {

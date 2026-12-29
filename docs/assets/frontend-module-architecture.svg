@@ -51,7 +51,7 @@
 
   <!-- Title & Legend -->
   <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
-  <text x="28" y="57" class="label-muted">120 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
+  <text x="28" y="57" class="label-muted">122 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
 
   <g transform="translate(28, 70)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
@@ -170,13 +170,13 @@
 
   <!-- ================= RANK 3: shell/ ================= -->
   <rect x="740" y="132" width="226" height="426" rx="8" class="card-shell" />
-  <text x="752" y="154" class="title-sm">shell/ (20 JS)</text>
+  <text x="752" y="154" class="title-sm">shell/ (22 JS)</text>
   <text x="752" y="170" class="mono-purple">Tile App Shell Orchestrator</text>
   <line x1="752" y1="179" x2="954" y2="179" stroke="#4a3a66" />
   <text x="752" y="197" class="label-md">Allowed deps: all Rank 0-2</text>
   <text x="752" y="212" class="mono-muted">(except direct transport/)</text>
   <text x="752" y="236" class="label-muted">• host.js + actions / observers</text>
-  <text x="752" y="255" class="label-muted">• command_registry (Palette)</text>
+  <text x="752" y="255" class="label-muted">• action/command_registry + ctx menu</text>
   <text x="752" y="274" class="label-muted">• plugins.js (load/reconcile)</text>
   <text x="752" y="293" class="label-muted">• plugin_api + registrars</text>
   <text x="752" y="312" class="label-muted">• declarative_views (state)</text>

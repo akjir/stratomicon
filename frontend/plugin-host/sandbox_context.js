@@ -581,6 +581,128 @@ export function createSandboxPluginContext(runtimeDeps) {
         });
     };
 
+    const registerSandboxedActionOrCommand = (spec, registerMethod, unregisterMethod) => {
+        if (
+            runtime.disposed ||
+            !spec ||
+            typeof spec !== "object" ||
+            typeof spec.id !== "string" ||
+            typeof spec.title !== "string" ||
+            typeof spec.run !== "function"
+        ) {
+            return () => {};
+        }
+        const rawId = spec.id.trim();
+        const title = spec.title.trim();
+        if (rawId.length === 0 || !/^[a-z0-9:_-]+$/.test(rawId) || title.length === 0) {
+            return () => {};
+        }
+        const commandId = rawId.length > 64 ? rawId.slice(0, 64) : rawId;
+        /** @type {Record<string, unknown>} */
+        const payload = { id: commandId, title: title.length > 80 ? title.slice(0, 80) : title };
+        /** @type {ReadonlyArray<readonly [string, number]>} */
+        const optionalCommandFields = [
+            ["category", 40],
+            ["description", 160],
+            ["menuGroup", 32],
+            ["shortLabel", 32],
+            ["shortcut", 32],
+        ];
+        for (const [key, maxLen] of optionalCommandFields) {
+            if (typeof spec[key] === "string" && spec[key].trim().length > 0) {
+                const trimmed = spec[key].trim();
+                payload[key] = trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+            }
+        }
+        if (typeof spec.danger === "boolean") {
+            payload.danger = spec.danger;
+        }
+        if (typeof spec.menuOrder === "number" && Number.isFinite(spec.menuOrder)) {
+            payload.menuOrder = Math.round(spec.menuOrder);
+        }
+        if (typeof spec.icon === "string" && spec.icon.trim().length > 0) {
+            payload.icon = spec.icon.trim();
+        }
+        if (Array.isArray(spec.contexts)) {
+            const contexts = [];
+            for (const rawContext of spec.contexts) {
+                if (contexts.length >= 8) {
+                    break;
+                }
+                if (typeof rawContext === "string" && rawContext.trim().length > 0) {
+                    const trimmed = rawContext.trim();
+                    contexts.push(trimmed.length > 64 ? trimmed.slice(0, 64) : trimmed);
+                }
+            }
+            if (contexts.length > 0) {
+                payload.contexts = contexts;
+            }
+        }
+        if (spec.whenContext && typeof spec.whenContext === "object" && !Array.isArray(spec.whenContext)) {
+            /** @type {Record<string, boolean | number | string>} */
+            const whenContext = {};
+            let count = 0;
+            for (const key of Object.keys(spec.whenContext)) {
+                if (count >= 8) {
+                    break;
+                }
+                if (key === "__proto__" || key === "constructor" || key === "prototype") {
+                    continue;
+                }
+                const value = spec.whenContext[key];
+                if (typeof value === "boolean") {
+                    whenContext[key] = value;
+                    count += 1;
+                } else if (typeof value === "number" && Number.isFinite(value)) {
+                    whenContext[key] = value;
+                    count += 1;
+                } else if (typeof value === "string" && value.trim().length > 0) {
+                    const trimmed = value.trim();
+                    whenContext[key] = trimmed.length > 128 ? trimmed.slice(0, 128) : trimmed;
+                    count += 1;
+                }
+            }
+            if (count > 0) {
+                payload.whenContext = whenContext;
+            }
+        }
+        if (Array.isArray(spec.keywords)) {
+            const keywords = [];
+            for (const rawKeyword of spec.keywords) {
+                if (keywords.length >= 8) {
+                    break;
+                }
+                if (typeof rawKeyword === "string" && rawKeyword.trim().length > 0) {
+                    const trimmed = rawKeyword.trim();
+                    keywords.push(trimmed.length > 32 ? trimmed.slice(0, 32) : trimmed);
+                }
+            }
+            if (keywords.length > 0) {
+                payload.keywords = keywords;
+            }
+        }
+        const runHandler = spec.run;
+        commandHandlers.set(commandId, runHandler);
+        void sendRpcRequest(registerMethod, payload).catch(() => {
+            if (commandHandlers.get(commandId) === runHandler) {
+                commandHandlers.delete(commandId);
+            }
+        });
+        let removed = false;
+        return () => {
+            if (removed) {
+                return;
+            }
+            removed = true;
+            if (commandHandlers.get(commandId) === runHandler) {
+                commandHandlers.delete(commandId);
+                if (!runtime.disposed) {
+                    void sendRpcRequest(unregisterMethod, { id: commandId }).catch(() => {});
+                }
+            }
+        };
+    };
+
     const clipboard = Object.freeze({
         clear: () => sendRpcRequest("shell.clipboard.clear", {}),
         consumeCut: (expectedItemId = null) =>
@@ -700,78 +822,8 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("shell.openSystemFile", { absolutePath, options }),
         openVaultFile: (relativePath, options = {}) =>
             sendRpcRequest("shell.openVaultFile", { options, relativePath }),
-        registerCommand: (spec) => {
-            if (
-                runtime.disposed ||
-                !spec ||
-                typeof spec !== "object" ||
-                typeof spec.id !== "string" ||
-                typeof spec.title !== "string" ||
-                typeof spec.run !== "function"
-            ) {
-                return () => {};
-            }
-            const rawId = spec.id.trim();
-            const title = spec.title.trim();
-            if (rawId.length === 0 || !/^[a-z0-9:_-]+$/.test(rawId) || title.length === 0) {
-                return () => {};
-            }
-            const commandId = rawId.length > 64 ? rawId.slice(0, 64) : rawId;
-            /** @type {Record<string, unknown>} */
-            const payload = { id: commandId, title: title.length > 80 ? title.slice(0, 80) : title };
-            /** @type {ReadonlyArray<readonly [string, number]>} */
-            const optionalCommandFields = [
-                ["category", 40],
-                ["description", 160],
-                ["shortcut", 32],
-            ];
-            for (const [key, maxLen] of optionalCommandFields) {
-                if (typeof spec[key] === "string" && spec[key].trim().length > 0) {
-                    const trimmed = spec[key].trim();
-                    payload[key] = trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
-                }
-            }
-            if (typeof spec.icon === "string" && spec.icon.trim().length > 0) {
-                payload.icon = spec.icon.trim();
-            }
-            if (Array.isArray(spec.keywords)) {
-                const keywords = [];
-                for (const rawKeyword of spec.keywords) {
-                    if (keywords.length >= 8) {
-                        break;
-                    }
-                    if (typeof rawKeyword === "string" && rawKeyword.trim().length > 0) {
-                        const trimmed = rawKeyword.trim();
-                        keywords.push(trimmed.length > 32 ? trimmed.slice(0, 32) : trimmed);
-                    }
-                }
-                if (keywords.length > 0) {
-                    payload.keywords = keywords;
-                }
-            }
-            const runHandler = spec.run;
-            commandHandlers.set(commandId, runHandler);
-            void sendRpcRequest("shell.registerCommand", payload).catch(() => {
-                if (commandHandlers.get(commandId) === runHandler) {
-                    commandHandlers.delete(commandId);
-                }
-            });
-            let removed = false;
-            return () => {
-                if (removed) {
-                    return;
-                }
-                removed = true;
-                if (commandHandlers.get(commandId) === runHandler) {
-                    commandHandlers.delete(commandId);
-                    if (!runtime.disposed) {
-                        void sendRpcRequest("shell.unregisterCommand", { id: commandId }).catch(
-                            () => {}
-                        );
-                    }
-                }
-            };
-        },
+        registerAction: (spec) => registerSandboxedActionOrCommand(spec, "shell.registerAction", "shell.unregisterAction"),
+        registerCommand: (spec) => registerSandboxedActionOrCommand(spec, "shell.registerCommand", "shell.unregisterCommand"),
         registerRibbonAction: (spec) => {
             if (typeof spec?.onClick !== "function") {
                 return () => {};

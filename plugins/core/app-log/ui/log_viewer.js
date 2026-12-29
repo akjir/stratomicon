@@ -685,7 +685,10 @@ export function createLogViewerController(options) {
         });
 
         registerDomListener(disposers, surface.consoleBody, "contextmenu", (event) => {
-            if (typeof options.shell.showContextMenu !== "function") {
+            if (
+                typeof options.shell.openContextMenu !== "function" &&
+                typeof options.shell.showContextMenu !== "function"
+            ) {
                 return;
             }
             const entry = resolveRowEntryFromEvent(event, viewerState);
@@ -695,61 +698,111 @@ export function createLogViewerController(options) {
             event.preventDefault?.();
             const parsed = parseLogEntry(entry);
             const mouseEvent = /** @type {MouseEvent} */ (event);
+            const inspectEvent = () => selectLogEntry(entry, true);
+            const copyLine = () => {
+                void copyTextToClipboard(
+                    options.globalObject,
+                    options.shell,
+                    viewerState,
+                    entry.text,
+                    "Copied selected diagnostic log line to clipboard."
+                );
+            };
+            const copyJson = () => {
+                void copyTextToClipboard(
+                    options.globalObject,
+                    options.shell,
+                    viewerState,
+                    formatLogLinesAsJson([entry], options.getSnapshot()),
+                    "Copied selected diagnostic log event as JSON."
+                );
+            };
+            const onlyShowSource = parsed.sourceLabel
+                ? () => applyFilterBySource(parsed.sourceLabel, false)
+                : null;
+            const hideSource = parsed.sourceLabel
+                ? () => applyFilterBySource(parsed.sourceLabel, true)
+                : null;
+            const filterEvent = parsed.event ? () => applyFilterByEvent(parsed.event) : null;
             /** @type {Array<ContextMenuItem>} */
             const menuItems = [
                 {
+                    actionId: "app-log:inspect-event",
+                    icon: "eye",
                     label: "Inspect event",
-                    onSelect: () => selectLogEntry(entry, true),
+                    onSelect: inspectEvent,
+                    shortLabel: "Inspect",
                 },
                 {
+                    actionId: "app-log:copy-line",
+                    icon: "copy",
                     label: "Copy line",
-                    onSelect: () => {
-                        void copyTextToClipboard(
-                            options.globalObject,
-                            options.shell,
-                            viewerState,
-                            entry.text,
-                            "Copied selected diagnostic log line to clipboard."
-                        );
-                    },
+                    onSelect: copyLine,
+                    shortLabel: "Copy line",
                 },
                 {
+                    actionId: "app-log:copy-json",
+                    icon: "copy",
                     label: "Copy JSON",
-                    onSelect: () => {
-                        void copyTextToClipboard(
-                            options.globalObject,
-                            options.shell,
-                            viewerState,
-                            formatLogLinesAsJson([entry], options.getSnapshot()),
-                            "Copied selected diagnostic log event as JSON."
-                        );
-                    },
+                    onSelect: copyJson,
+                    shortLabel: "Copy JSON",
                 },
             ];
             if (parsed.sourceLabel) {
                 menuItems.push(
                     { type: "separator" },
                     {
+                        actionId: "app-log:only-show-source",
+                        icon: "search",
                         label: `Only show ${parsed.sourceLabel}`,
-                        onSelect: () => applyFilterBySource(parsed.sourceLabel, false),
+                        onSelect: () => onlyShowSource?.(),
+                        shortLabel: "Only source",
                     },
                     {
+                        actionId: "app-log:hide-source",
+                        icon: "eye-off",
                         label: `Hide ${parsed.sourceLabel}`,
-                        onSelect: () => applyFilterBySource(parsed.sourceLabel, true),
+                        onSelect: () => hideSource?.(),
+                        shortLabel: "Hide source",
                     }
                 );
             }
             if (parsed.event) {
                 menuItems.push({
+                    actionId: "app-log:filter-event",
+                    icon: "search",
                     label: `Filter event: ${parsed.event}`,
-                    onSelect: () => applyFilterByEvent(parsed.event),
+                    onSelect: () => filterEvent?.(),
+                    shortLabel: "Filter event",
                 });
             }
-            options.shell.showContextMenu(
-                Number(mouseEvent.clientX) || 0,
-                Number(mouseEvent.clientY) || 0,
-                menuItems
-            );
+            const clientX = Number(mouseEvent.clientX) || 0;
+            const clientY = Number(mouseEvent.clientY) || 0;
+            if (typeof options.shell.openContextMenu === "function") {
+                options.shell.openContextMenu({
+                    clientX,
+                    clientY,
+                    context: {
+                        data: {
+                            event: parsed.event ?? null,
+                            sourceLabel: parsed.sourceLabel ?? null,
+                        },
+                        kind: "log-entry",
+                        ownerData: {
+                            copyJson,
+                            copyLine,
+                            filterEvent,
+                            hideSource,
+                            inspectEvent,
+                            onlyShowSource,
+                        },
+                    },
+                    items: menuItems,
+                    trigger: mouseEvent,
+                });
+                return;
+            }
+            options.shell.showContextMenu(clientX, clientY, menuItems);
         });
 
         registerDomListener(disposers, surface.root, "keydown", (event) => {
@@ -1573,13 +1626,37 @@ function triggerLogExportMenu(options, viewerState, anchorButton) {
     }
     const rect = anchorButton.getBoundingClientRect?.() ?? { bottom: 0, left: 0 };
     options.shell.showContextMenu(Number(rect.left) || 0, Number(rect.bottom) || 0, [
-        { label: "Export diagnostic report (.json)", onSelect: exportDiagnosticReportJson },
-        { label: "Copy diagnostic summary (.md)", onSelect: copyDiagnosticSummaryMd },
+        {
+            actionId: "app-log:export-report-json",
+            label: "Export diagnostic report (.json)",
+            onSelect: exportDiagnosticReportJson,
+        },
+        {
+            actionId: "app-log:copy-summary-md",
+            label: "Copy diagnostic summary (.md)",
+            onSelect: copyDiagnosticSummaryMd,
+        },
         { type: "separator" },
-        { label: "Export filtered (.log)", onSelect: exportFilteredPlain },
-        { label: "Export filtered (.json)", onSelect: exportFilteredJson },
+        {
+            actionId: "app-log:export-filtered-log",
+            label: "Export filtered (.log)",
+            onSelect: exportFilteredPlain,
+        },
+        {
+            actionId: "app-log:export-filtered-json",
+            label: "Export filtered (.json)",
+            onSelect: exportFilteredJson,
+        },
         { type: "separator" },
-        { label: "Export all (.log)", onSelect: exportAllPlain },
-        { label: "Export all (.json)", onSelect: exportAllJson },
+        {
+            actionId: "app-log:export-all-log",
+            label: "Export all (.log)",
+            onSelect: exportAllPlain,
+        },
+        {
+            actionId: "app-log:export-all-json",
+            label: "Export all (.json)",
+            onSelect: exportAllJson,
+        },
     ]);
 }

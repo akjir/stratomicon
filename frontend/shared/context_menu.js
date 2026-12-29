@@ -338,7 +338,7 @@ export function createContextMenu(options) {
 /**
  * Creates one clickable menu item button without using HTML string interpolation.
  * @param {Document} documentObject DOM document factory.
- * @param {{ checked?: boolean, danger?: boolean, disabled?: boolean, icon?: string, label: string, shortcut?: string }} item Menu item descriptor.
+ * @param {{ actionId?: string, checked?: boolean, danger?: boolean, disabled?: boolean, icon?: string, label: string, shortcut?: string }} item Menu item descriptor.
  * @param {boolean} hasSubmenu True when the item opens a cascading submenu.
  * @param {() => void} onActivate Click callback.
  * @returns {HTMLButtonElement}
@@ -350,6 +350,9 @@ function buildMenuItemButton(documentObject, item, hasSubmenu, onActivate) {
         ? "context-menu-item context-menu-item-danger"
         : "context-menu-item";
     button.setAttribute("role", "menuitem");
+    if (typeof item.actionId === "string" && item.actionId.length > 0) {
+        button.dataset.actionId = item.actionId;
+    }
     button.disabled = Boolean(item.disabled);
     if (hasSubmenu) {
         button.setAttribute("aria-haspopup", "menu");

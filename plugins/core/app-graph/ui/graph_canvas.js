@@ -49,7 +49,7 @@ const ZOOM_BUTTON_FACTOR = 1.24;
  *   documentObject: Document,
  *   getPalette: () => Readonly<GraphThemePalette>,
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
- *   onNodeContextMenu: (node: GraphViewNode, clientX: number, clientY: number) => void,
+ *   onNodeContextMenu: (node: GraphViewNode, clientX: number, clientY: number, event?: Event) => void,
  *   onOpenNode: (node: GraphViewNode, options: { newWindow: boolean }) => void,
  *   onPhysicsStateChanged?: (paused: boolean) => void,
  *   onSelectNode: (nodeId: string | null) => void,
@@ -511,7 +511,7 @@ export function createGraphCanvasController(options) {
         selectedNodeId = viewNode.id;
         onSelectNode(viewNode.id);
         renderFrame();
-        onNodeContextMenu(viewNode, event.clientX, event.clientY);
+        onNodeContextMenu(viewNode, event.clientX, event.clientY, event);
     };
 
     const handleKeyDown = (event) => {

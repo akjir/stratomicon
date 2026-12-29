@@ -143,6 +143,8 @@ export function createShellHost(options) {
         logShellListenerError(state, eventName, error)
     );
     const commandRegistry = createShellCommandRegistry({
+        getPluginPermissions: (targetPluginId) =>
+            state.pluginDescriptors?.get(targetPluginId)?.permissions ?? null,
         onCommandError: (commandId, error) =>
             logShellListenerError(state, `command:${commandId}`, error),
     });

@@ -448,6 +448,7 @@ type ContextMenuItem =
           type: "separator";
       }
     | {
+          actionId?: string;
           checked?: boolean;
           children?: ContextMenuItem[];
           danger?: boolean;
@@ -455,9 +456,19 @@ type ContextMenuItem =
           icon?: string;
           label: string;
           onSelect?: () => void;
+          shortLabel?: string;
           shortcut?: string;
           type?: "item";
       };
+
+/** Normalized pointer or keyboard trigger metadata passed to context menu controllers. */
+interface ContextMenuTriggerInfo {
+    altKey: boolean;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+    source: "contextmenu" | "keyboard" | "pointer";
+}
 
 /** Specification accepted by `shell.showConfirm` and `shell.showDialog`. */
 interface ShellDialogSpec {
@@ -514,7 +525,8 @@ interface ContextMenuController {
         clientX: number,
         clientY: number,
         items: ContextMenuItem[],
-        ownerPluginId?: string | null
+        ownerPluginId?: string | null,
+        trigger?: Readonly<ContextMenuTriggerInfo> | null
     ) => void;
 }
 
@@ -1893,18 +1905,45 @@ interface PluginLogApi {
     withContext: (defaultFields: Record<string, unknown>) => Readonly<PluginLogApi>;
 }
 
-/** Shell or plugin command specification registered via `shell.registerCommand`. */
-interface ShellCommandSpec {
+/** Typed target context supplied when resolving or executing contextual actions. */
+interface ShellActionContext {
+    data?: Record<string, boolean | number | string | null | undefined>;
+    kind: string;
+    ownerData?: Record<string, any>;
+    ownerPluginId?: string | null;
+}
+
+/** Sanitized, frozen public action context stripped of `ownerData` and non-primitive fields. */
+interface SanitizedPublicActionContext {
+    data: Readonly<Record<string, boolean | number | string | null>>;
+    kind: string;
+    ownerPluginId: string | null;
+}
+
+/** Shell or plugin command or contextual action specification. */
+interface ShellActionSpec {
     category?: string;
+    contexts?: ReadonlyArray<string>;
+    danger?: boolean;
     description?: string;
     icon?: string;
     id: string;
+    isChecked?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
+    isDisabled?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
     keywords?: string[];
-    run: () => Promise<void> | void;
+    menuGroup?: string;
+    menuOrder?: number;
+    resolveLabel?: (actionContext: Readonly<ShellActionContext>) => string;
+    run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
+    shortLabel?: string;
     shortcut?: string;
     title: string;
-    when?: () => boolean;
+    when?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
+    whenContext?: Readonly<Record<string, boolean | number | string>>;
 }
+
+/** Shell or plugin command specification registered via `shell.registerCommand`. */
+type ShellCommandSpec = ShellActionSpec;
 
 /** Public read-only command snapshot exposed to the Command Palette. */
 interface ShellCommandSnapshot {
@@ -1918,17 +1957,114 @@ interface ShellCommandSnapshot {
     title: string;
 }
 
-/** Shell command registry controller returned by `createShellCommandRegistry`. */
-interface ShellCommandRegistry {
+/** Public read-only action catalog snapshot exposed to context menus and menu configurators. */
+interface ShellActionSnapshot extends ShellCommandSnapshot {
+    contexts: ReadonlyArray<string>;
+    danger: boolean;
+    menuGroup: string;
+    menuOrder: number;
+    shortLabel: string;
+}
+
+/** Filter parameters accepted by `listAllActions` and `shell.listActions`. */
+interface ShellActionListFilter {
+    category?: string;
+    context?: string;
+    pluginId?: string;
+}
+
+/** Resolved contextual action ready to render into classic or radial context menus. */
+interface ResolvedShellAction {
+    actionId: string;
+    category: string;
+    checked: boolean;
+    contextKind: string;
+    danger: boolean;
+    disabled: boolean;
+    icon: string;
+    isCrossPlugin: boolean;
+    label: string;
+    menuGroup: string;
+    menuOrder: number;
+    pluginId: string | null;
+    run: () => boolean;
+    shortLabel: string;
+    shortcut: string;
+}
+
+/** Specification accepted by `shell.openContextMenu`. */
+interface ShellOpenContextMenuSpec {
+    clientX: number;
+    clientY: number;
+    context?: ShellActionContext | ReadonlyArray<ShellActionContext> | null;
+    includeGlobal?: boolean;
+    items?: ReadonlyArray<ContextMenuItem> | null;
+    trigger?: unknown;
+}
+
+/** Internal entry shape stored by `createShellActionRegistry`. */
+interface InternalActionEntry {
+    category: string;
+    contextSet: ReadonlySet<string>;
+    contexts: ReadonlyArray<string>;
+    danger: boolean;
+    description: string;
+    icon: string;
+    id: string;
+    isBuiltIn: boolean;
+    isChecked: ((actionContext?: Readonly<ShellActionContext> | null) => boolean) | null;
+    isCore: boolean;
+    isDisabled: ((actionContext?: Readonly<ShellActionContext> | null) => boolean) | null;
+    keywords: ReadonlyArray<string>;
+    menuGroup: string;
+    menuOrder: number;
+    permissions: ReadonlyArray<string> | null;
+    pluginId: string | null;
+    resolveLabel: ((actionContext: Readonly<ShellActionContext>) => string) | null;
+    run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
+    shortLabel: string;
+    shortcut: string;
+    title: string;
+    when: ((actionContext?: Readonly<ShellActionContext> | null) => boolean) | null;
+    whenContext: Readonly<Record<string, boolean | number | string>> | null;
+}
+
+/** Unified Shell Action and Command Registry returned by `createShellActionRegistry`. */
+interface ShellActionRegistry {
+    executeAction: (actionId: string, actionContext?: ShellActionContext | null) => boolean;
     executeCommand: (commandId: string) => boolean;
     getCommands: () => ReadonlyArray<Readonly<ShellCommandSnapshot>>;
+    listAllActions: (filter?: ShellActionListFilter) => ReadonlyArray<Readonly<ShellActionSnapshot>>;
+    registerAction: (
+        pluginId: string | null,
+        spec: ShellActionSpec,
+        registerOptions?: {
+            isBuiltIn?: boolean;
+            isCore?: boolean;
+            permissions?: ReadonlyArray<string> | null;
+        }
+    ) => () => void;
     registerCommand: (
         pluginId: string | null,
-        spec: ShellCommandSpec,
-        registerOptions?: { isBuiltIn?: boolean; isCore?: boolean }
+        spec: ShellActionSpec,
+        registerOptions?: {
+            isBuiltIn?: boolean;
+            isCore?: boolean;
+            permissions?: ReadonlyArray<string> | null;
+        }
     ) => () => void;
+    resolveContextActions: (
+        contexts: ShellActionContext | ReadonlyArray<ShellActionContext> | null | undefined,
+        resolveOptions?: {
+            excludeActionIds?: ReadonlySet<string> | ReadonlyArray<string>;
+            includeGlobal?: boolean;
+        }
+    ) => ReadonlyArray<Readonly<ResolvedShellAction>>;
     unregisterPluginCommands: (pluginId: string) => number;
 }
+
+/** Backward-compatible alias for `ShellActionRegistry`. */
+type ShellCommandRegistry = ShellActionRegistry;
 
 /** Entity-blind metadata describing the currently focused `.nom` entity across tiled windows. */
 interface ShellActiveEntityInfo {
@@ -1958,9 +2094,11 @@ interface ShellPluginApi {
     isContextMenuOpen: () => boolean;
     isModalOpen: () => boolean;
     isNodeInContextMenu: (node: Node | null | undefined) => boolean;
+    listActions?: (filter?: ShellActionListFilter) => ReadonlyArray<Readonly<ShellActionSnapshot>>;
     nomViews: Readonly<ShellNomViewsApi>;
     notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
+    openContextMenu?: (spec: ShellOpenContextMenuSpec) => void;
     openEntity: (
         entityId: string,
         blockId?: string | null,
@@ -1991,6 +2129,7 @@ interface ShellPluginApi {
     openVaultSwitcher: () => void;
     rebuildIndex: () => Promise<IndexStats | null>;
     refreshRibbon: () => void;
+    registerAction?: (spec: ShellActionSpec) => () => void;
     registerCommand: (spec: ShellCommandSpec) => () => void;
     registerRibbonAction: (spec: {
         icon?: string;

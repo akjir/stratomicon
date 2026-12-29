@@ -16,8 +16,41 @@ import { isReservedShellEventTopic } from "./sandbox.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
 
 const COMMAND_CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f]+/g;
-const COMMAND_FIELD_LIMITS = Object.freeze({ category: 40, description: 160, id: 64, keyword: 32, keywords: 8, shortcut: 32, title: 80 });
+const COMMAND_FIELD_LIMITS = Object.freeze({
+    category: 40,
+    context: 64,
+    contexts: 8,
+    description: 160,
+    id: 64,
+    keyword: 32,
+    keywords: 8,
+    menuGroup: 32,
+    shortLabel: 32,
+    shortcut: 32,
+    title: 80,
+    whenContextEntries: 8,
+    whenContextKey: 32,
+    whenContextValue: 128,
+});
+const COMMAND_CUSTOM_CONTEXT_PATTERN = /^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9_-]{0,31}$/;
 const COMMAND_ID_PATTERN = /^[a-z0-9:_-]+$/;
+const COMMAND_STANDARD_CONTEXTS = new Set([
+    "bookmark",
+    "global",
+    "graph-node",
+    "log-entry",
+    "nom-block",
+    "nom-entity",
+    "tag",
+    "text-input",
+    "vault-file",
+    "vault-folder",
+    "window",
+    "workspace-pill",
+    "workspace-surface",
+]);
+const COMMAND_WHEN_KEY_PATTERN = /^[a-zA-Z0-9_.-]+$/;
+const FORBIDDEN_WHEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const EMPTY_PLUGIN_EVENT_PERMISSIONS = Object.freeze({ approvedHost: new Set(), permissions: new Set(), rawApprovedHost: null, rawPermissions: null });
 const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set(["logging:changed", "shell:command-run"]);
 const FILTER_TRANSPORT_METHODS = Object.freeze(["listEntities", "listEntitiesPage", "listVaultFilesPage"]);
@@ -317,12 +350,16 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         }
         return scopedThumbnailRpc(isPlainObject(params) ? params : {});
     });
-    const dispatchCommandRun = (commandId) => {
+    const dispatchCommandRun = (commandId, actionContext = null) => {
+        const eventPayload =
+            actionContext !== null && actionContext !== undefined
+                ? { commandId, context: actionContext }
+                : { commandId };
         if (typeof sendEvent === "function") {
-            sendEvent("shell:command-run", { commandId });
+            sendEvent("shell:command-run", eventPayload);
             return;
         }
-        onCustomShellEvent?.("shell:command-run", { commandId });
+        onCustomShellEvent?.("shell:command-run", eventPayload);
     };
     attachShellRpcMethods(
         table,
@@ -734,12 +771,21 @@ function attachShellRpcMethods(
               )
             : false
     );
-    table.set("shell.registerCommand", (params) => {
-        if (typeof shellRecord.registerCommand !== "function") {
+    const canonicalCommandKey = (rawCommandId) =>
+        !isCore && pluginId.length > 0 && !rawCommandId.startsWith(`${pluginId}:`)
+            ? `${pluginId}:${rawCommandId}`
+            : rawCommandId;
+    const registerHostActionOrCommand = (params) => {
+        const registerFn =
+            typeof shellRecord.registerAction === "function"
+                ? shellRecord.registerAction
+                : shellRecord.registerCommand;
+        if (typeof registerFn !== "function") {
             throw bridgeError("transport_unavailable", "Command registration is unavailable in this environment.");
         }
-        const sanitized = sanitizeCommandSpec(params);
-        const existingRelease = registeredCommands.get(sanitized.id) ?? null;
+        const sanitized = sanitizeCommandSpec(params, pluginId, isCore);
+        const registryKey = canonicalCommandKey(sanitized.id);
+        const existingRelease = registeredCommands.get(registryKey) ?? null;
         if (
             existingRelease === null &&
             !isCore &&
@@ -751,10 +797,18 @@ function attachShellRpcMethods(
             );
         }
         existingRelease?.();
-        const disposeHostCommand = shellRecord.registerCommand({
-            ...sanitized,
-            run: () => dispatchCommandRun(sanitized.id),
-        });
+        let disposeHostCommand;
+        try {
+            disposeHostCommand = registerFn({
+                ...sanitized,
+                run: (actionContext) => dispatchCommandRun(sanitized.id, actionContext),
+            });
+        } catch (error) {
+            throw bridgeError(
+                "invalid_params",
+                error instanceof Error ? error.message : "Invalid command or action specification."
+            );
+        }
         commandState.activeCount += 1;
         let released = false;
         const releaseCommand = () => {
@@ -763,8 +817,8 @@ function attachShellRpcMethods(
             }
             released = true;
             commandState.activeCount = Math.max(0, commandState.activeCount - 1);
-            if (registeredCommands.get(sanitized.id) === releaseCommand) {
-                registeredCommands.delete(sanitized.id);
+            if (registeredCommands.get(registryKey) === releaseCommand) {
+                registeredCommands.delete(registryKey);
             }
             activeModalReleasers.delete(releaseCommand);
             if (typeof disposeHostCommand === "function") {
@@ -775,10 +829,24 @@ function attachShellRpcMethods(
                 }
             }
         };
-        registeredCommands.set(sanitized.id, releaseCommand);
+        registeredCommands.set(registryKey, releaseCommand);
         activeModalReleasers.add(releaseCommand);
         return true;
-    });
+    };
+    const unregisterHostActionOrCommand = (params) => {
+        const commandId = sanitizeCommandId(params.id);
+        if (commandId === null) {
+            throw bridgeError("invalid_params", "Command id must be a non-empty string matching [a-z0-9:_-]+.");
+        }
+        const release = registeredCommands.get(canonicalCommandKey(commandId));
+        if (release === undefined) {
+            return false;
+        }
+        release();
+        return true;
+    };
+    table.set("shell.registerAction", registerHostActionOrCommand);
+    table.set("shell.registerCommand", registerHostActionOrCommand);
     table.set("shell.showConfirm", (params) =>
         runInteractiveModal(() =>
             shellApi.showConfirm({
@@ -805,18 +873,8 @@ function attachShellRpcMethods(
     table.set("shell.spawnWindow", (params) =>
         shellApi.spawnWindow(String(params.typeId ?? ""), isPlainObject(params.options) ? params.options : {})
     );
-    table.set("shell.unregisterCommand", (params) => {
-        const commandId = sanitizeCommandId(params.id);
-        if (commandId === null) {
-            throw bridgeError("invalid_params", "Command id must be a non-empty string matching [a-z0-9:_-]+.");
-        }
-        const release = registeredCommands.get(commandId);
-        if (release === undefined) {
-            return false;
-        }
-        release();
-        return true;
-    });
+    table.set("shell.unregisterAction", unregisterHostActionOrCommand);
+    table.set("shell.unregisterCommand", unregisterHostActionOrCommand);
 }
 
 function attachSurfaceRpcMethods(
@@ -1110,11 +1168,13 @@ function sanitizeCommandId(rawId) {
 }
 
 /**
- * Validates and clamps an external plugin command registration payload.
+ * Validates and clamps an external plugin command or contextual action registration payload.
  * @param {Record<string, any>} params Incoming RPC params.
- * @returns {{ category?: string, description?: string, icon?: string, id: string, keywords?: Array<string>, shortcut?: string, title: string }}
+ * @param {string} pluginId Calling plugin identifier.
+ * @param {boolean} isCore Whether the calling plugin is verified Core.
+ * @returns {{ category?: string, contexts?: Array<string>, danger?: boolean, description?: string, icon?: string, id: string, keywords?: Array<string>, menuGroup?: string, menuOrder?: number, shortLabel?: string, shortcut?: string, title: string, whenContext?: Record<string, boolean | number | string> }}
  */
-function sanitizeCommandSpec(params) {
+function sanitizeCommandSpec(params, pluginId, isCore) {
     const id = sanitizeCommandId(params.id);
     if (id === null) {
         throw bridgeError("invalid_params", "Command id must be a non-empty string matching [a-z0-9:_-]+.");
@@ -1123,12 +1183,14 @@ function sanitizeCommandSpec(params) {
     if (title === null) {
         throw bridgeError("invalid_params", "Command title must be a non-empty string.");
     }
-    /** @type {{ category?: string, description?: string, icon?: string, id: string, keywords?: Array<string>, shortcut?: string, title: string }} */
+    /** @type {{ category?: string, contexts?: Array<string>, danger?: boolean, description?: string, icon?: string, id: string, keywords?: Array<string>, menuGroup?: string, menuOrder?: number, shortLabel?: string, shortcut?: string, title: string, whenContext?: Record<string, boolean | number | string> }} */
     const sanitized = { id, title };
-    /** @type {ReadonlyArray<readonly ["category" | "description" | "shortcut", number]>} */
+    /** @type {ReadonlyArray<readonly ["category" | "description" | "menuGroup" | "shortLabel" | "shortcut", number]>} */
     const optionalTextFields = [
         ["category", COMMAND_FIELD_LIMITS.category],
         ["description", COMMAND_FIELD_LIMITS.description],
+        ["menuGroup", COMMAND_FIELD_LIMITS.menuGroup],
+        ["shortLabel", COMMAND_FIELD_LIMITS.shortLabel],
         ["shortcut", COMMAND_FIELD_LIMITS.shortcut],
     ];
     for (const [field, limit] of optionalTextFields) {
@@ -1137,9 +1199,84 @@ function sanitizeCommandSpec(params) {
             sanitized[field] = cleaned;
         }
     }
+    if (typeof params.danger === "boolean") {
+        sanitized.danger = params.danger;
+    }
+    if (typeof params.menuOrder === "number" && Number.isFinite(params.menuOrder)) {
+        sanitized.menuOrder = Math.round(params.menuOrder);
+    }
     const icon = sanitizeIconName(params.icon);
     if (icon !== null) {
         sanitized.icon = icon;
+    }
+    if (params.contexts !== undefined && params.contexts !== null) {
+        if (!Array.isArray(params.contexts)) {
+            throw bridgeError("invalid_params", "Action contexts must be an array of strings.");
+        }
+        /** @type {Array<string>} */
+        const contexts = [];
+        for (const rawContext of params.contexts) {
+            if (contexts.length >= COMMAND_FIELD_LIMITS.contexts) {
+                break;
+            }
+            const contextId = sanitizeCommandText(rawContext, COMMAND_FIELD_LIMITS.context);
+            if (
+                contextId === null ||
+                (!COMMAND_STANDARD_CONTEXTS.has(contextId) &&
+                    !COMMAND_CUSTOM_CONTEXT_PATTERN.test(contextId))
+            ) {
+                throw bridgeError("invalid_params", `Invalid action context identifier "${String(rawContext ?? "")}".`);
+            }
+            if (
+                !isCore &&
+                !COMMAND_STANDARD_CONTEXTS.has(contextId) &&
+                (!pluginId || !contextId.startsWith(`${pluginId}:`))
+            ) {
+                throw bridgeError(
+                    "invalid_params",
+                    `External plugin ${pluginId} may only declare standard contexts or ${pluginId}:* custom contexts.`
+                );
+            }
+            contexts.push(contextId);
+        }
+        if (contexts.length > 0) {
+            sanitized.contexts = contexts;
+        }
+    }
+    if (isPlainObject(params.whenContext)) {
+        /** @type {Record<string, boolean | number | string>} */
+        const whenContext = {};
+        let entryCount = 0;
+        for (const key of Object.keys(params.whenContext)) {
+            if (entryCount >= COMMAND_FIELD_LIMITS.whenContextEntries) {
+                break;
+            }
+            if (
+                key.length === 0 ||
+                key.length > COMMAND_FIELD_LIMITS.whenContextKey ||
+                FORBIDDEN_WHEN_KEYS.has(key) ||
+                !COMMAND_WHEN_KEY_PATTERN.test(key)
+            ) {
+                continue;
+            }
+            const value = params.whenContext[key];
+            if (typeof value === "boolean") {
+                whenContext[key] = value;
+                entryCount += 1;
+            } else if (typeof value === "number" && Number.isFinite(value)) {
+                whenContext[key] = value;
+                entryCount += 1;
+            } else if (typeof value === "string") {
+                const cleaned = sanitizeCommandText(value, COMMAND_FIELD_LIMITS.whenContextValue);
+                if (cleaned !== null) {
+                    whenContext[key] = cleaned;
+                    entryCount += 1;
+                }
+            }
+        }
+        if (entryCount > 0) {
+            sanitized.whenContext = whenContext;
+        }
     }
     if (Array.isArray(params.keywords)) {
         /** @type {Array<string>} */

@@ -194,6 +194,116 @@ export function registerAppLogSlots(options) {
         );
     }
 
+    if (typeof shell.registerAction === "function") {
+        slotDisposers.push(
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "eye",
+                id: "app-log:inspect-event",
+                menuGroup: "open",
+                menuOrder: 10,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.inspectEvent?.();
+                },
+                shortLabel: "Inspect",
+                title: "Inspect event",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.inspectEvent === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "copy",
+                id: "app-log:copy-line",
+                menuGroup: "clipboard",
+                menuOrder: 10,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.copyLine?.();
+                },
+                shortLabel: "Copy line",
+                title: "Copy line",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.copyLine === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "copy",
+                id: "app-log:copy-json",
+                menuGroup: "clipboard",
+                menuOrder: 20,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.copyJson?.();
+                },
+                shortLabel: "Copy JSON",
+                title: "Copy JSON",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.copyJson === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "search",
+                id: "app-log:only-show-source",
+                menuGroup: "view",
+                menuOrder: 10,
+                resolveLabel: (actionContext) =>
+                    typeof actionContext?.data?.sourceLabel === "string" &&
+                    actionContext.data.sourceLabel.length > 0
+                        ? `Only show ${actionContext.data.sourceLabel}`
+                        : "Only show source",
+                run: (actionContext) => {
+                    actionContext?.ownerData?.onlyShowSource?.();
+                },
+                shortLabel: "Only source",
+                title: "Only show source",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.onlyShowSource === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "eye-off",
+                id: "app-log:hide-source",
+                menuGroup: "view",
+                menuOrder: 20,
+                resolveLabel: (actionContext) =>
+                    typeof actionContext?.data?.sourceLabel === "string" &&
+                    actionContext.data.sourceLabel.length > 0
+                        ? `Hide ${actionContext.data.sourceLabel}`
+                        : "Hide source",
+                run: (actionContext) => {
+                    actionContext?.ownerData?.hideSource?.();
+                },
+                shortLabel: "Hide source",
+                title: "Hide source",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.hideSource === "function",
+            }),
+            shell.registerAction({
+                category: "Diagnostics",
+                contexts: ["log-entry"],
+                icon: "search",
+                id: "app-log:filter-event",
+                menuGroup: "view",
+                menuOrder: 30,
+                resolveLabel: (actionContext) =>
+                    typeof actionContext?.data?.event === "string" &&
+                    actionContext.data.event.length > 0
+                        ? `Filter event: ${actionContext.data.event}`
+                        : "Filter event",
+                run: (actionContext) => {
+                    actionContext?.ownerData?.filterEvent?.();
+                },
+                shortLabel: "Filter event",
+                title: "Filter event",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.filterEvent === "function",
+            })
+        );
+    }
+
     if (typeof context.state?.registerProvider === "function") {
         slotDisposers.push(
             context.state.registerProvider({

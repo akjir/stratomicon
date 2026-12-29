@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.38.0");
+    assert_eq!(app_docs.version, "0.39.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -3542,7 +3542,7 @@ fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
         .expect("bundled core app-graph plugin must be discovered");
 
     assert_eq!(app_graph.name, "Link graph");
-    assert_eq!(app_graph.version, "0.2.0");
+    assert_eq!(app_graph.version, "0.3.0");
     assert_eq!(app_graph.origin, PluginOrigin::Core);
     assert!(
         !app_graph.required,

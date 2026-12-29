@@ -40,25 +40,37 @@ export function buildFileMenuItems(entityId, context) {
     const isTemplate = summary?.directive === "template";
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Open", onSelect: () => actions.openEntity(entityId, paneId) },
         {
-            label: "Open in new window",
-            onSelect: () => actions.openEntityInNewWindow(entityId, "auto", paneId),
+            actionId: "app-docs:entity-open",
+            label: "Open",
+            onSelect: () => actions.openEntity(entityId, paneId),
+            shortLabel: "Open",
         },
         {
+            actionId: "app-docs:entity-open-new-window",
+            label: "Open in new window",
+            onSelect: () => actions.openEntityInNewWindow(entityId, "auto", paneId),
+            shortLabel: "New window",
+        },
+        {
+            actionId: "app-docs:entity-open-right",
             label: "Open to the right",
             onSelect: () => actions.openEntityInNewWindow(entityId, "right", paneId),
+            shortLabel: "Open right",
         },
     ];
     if (isTemplate && typeof actions.createFromTemplateById === "function") {
         items.push({
+            actionId: "app-docs:template-create-from",
             label: "Create from template...",
             onSelect: () => actions.createFromTemplateById?.(entityId, paneId),
+            shortLabel: "Use template",
         });
     }
     items.push(
         { type: "separator" },
         {
+            actionId: "app-docs:entity-bookmark",
             label: isBookmarked ? "Edit bookmark..." : "Add to bookmarks...",
             onSelect: () =>
                 actions.bookmarkTarget?.(
@@ -69,17 +81,21 @@ export function buildFileMenuItems(entityId, context) {
                     },
                     paneId
                 ),
+            shortLabel: "Bookmark",
         }
     );
     if (isBookmarked) {
         items.push({
+            actionId: "app-docs:entity-remove-bookmark",
             label: "Remove from bookmarks",
             onSelect: () => actions.removeBookmark?.("entity", entityId),
+            shortLabel: "Unbookmark",
         });
     }
     items.push(
         { type: "separator" },
         {
+            actionId: "app-docs:entity-rename",
             disabled: relativePath === null,
             label: "Rename",
             onSelect: () => {
@@ -87,8 +103,10 @@ export function buildFileMenuItems(entityId, context) {
                     actions.startInlineFileRename(relativePath, paneId);
                 }
             },
+            shortLabel: "Rename",
         },
         {
+            actionId: "app-docs:entity-cut",
             disabled: relativePath === null,
             label: "Cut",
             onSelect: () => {
@@ -96,9 +114,11 @@ export function buildFileMenuItems(entityId, context) {
                     actions.cutVaultEntry?.({ entityId, isFolder: false, relativePath }, paneId);
                 }
             },
+            shortLabel: "Cut",
             shortcut: "Ctrl+X",
         },
         {
+            actionId: "app-docs:entity-copy",
             disabled: relativePath === null,
             label: "Copy",
             onSelect: () => {
@@ -106,38 +126,68 @@ export function buildFileMenuItems(entityId, context) {
                     actions.copyVaultEntry?.({ entityId, isFolder: false, relativePath }, paneId);
                 }
             },
+            shortLabel: "Copy",
             shortcut: "Ctrl+C",
         },
         {
+            actionId: "app-docs:folder-paste",
             disabled: !canPasteIntoFilesTree(clipboardInfo),
             label: "Paste",
             onSelect: () => actions.pasteIntoFolder?.(folderPath, paneId),
+            shortLabel: "Paste",
             shortcut: "Ctrl+V",
         },
-        { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${entityId}]]`) }
+        {
+            actionId: "app-docs:entity-copy-interlink",
+            label: "Copy interlink",
+            onSelect: () => actions.copyInterlink(`[[${entityId}]]`),
+            shortLabel: "Copy link",
+        }
     );
     if (!isTemplate && typeof actions.saveAsTemplate === "function") {
         items.push({
+            actionId: "app-docs:entity-save-as-template",
             label: "Save as template...",
             onSelect: () => actions.saveAsTemplate?.(entityId, paneId),
+            shortLabel: "Save template",
         });
     }
     if (canRevealInExplorer && relativePath !== null) {
         items.push({
+            actionId: "app-docs:reveal-in-explorer",
             label: "Reveal in system explorer",
             onSelect: () => actions.revealInExplorer(relativePath),
+            shortLabel: "Reveal",
         });
     }
     items.push(
         { type: "separator" },
-        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath, paneId) },
         {
+            actionId: "app-docs:new-empty-file",
+            label: "New empty file",
+            onSelect: () => actions.createEmptyFile(folderPath, paneId),
+            shortLabel: "New file",
+        },
+        {
+            actionId: "app-docs:new-plain-text-file",
             label: "New plain text file",
             onSelect: () => actions.createPlainTextFile?.(folderPath, paneId),
+            shortLabel: "New text",
         },
-        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) },
+        {
+            actionId: "app-docs:new-folder",
+            label: "New folder",
+            onSelect: () => actions.openFolderDrawer(folderPath, paneId),
+            shortLabel: "New folder",
+        },
         { type: "separator" },
-        { danger: true, label: "Delete", onSelect: () => actions.deleteEntity(entityId) }
+        {
+            actionId: "app-docs:entity-delete",
+            danger: true,
+            label: "Delete",
+            onSelect: () => actions.deleteEntity(entityId),
+            shortLabel: "Delete",
+        }
     );
     return items;
 }
@@ -158,74 +208,116 @@ export function buildFolderMenuItems(folderPath, context) {
     const isBookmarked = findBookmarkItem(state.bookmarks, "folder", folderPath) !== null;
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath, paneId) },
         {
+            actionId: "app-docs:new-empty-file",
+            label: "New empty file",
+            onSelect: () => actions.createEmptyFile(folderPath, paneId),
+            shortLabel: "New file",
+        },
+        {
+            actionId: "app-docs:new-plain-text-file",
             label: "New plain text file",
             onSelect: () => actions.createPlainTextFile?.(folderPath, paneId),
+            shortLabel: "New text",
         },
         {
+            actionId: "app-docs:new-entity-drawer",
             label: "New entity or from template",
             onSelect: () => actions.openCreateDrawer("entity:document", folderPath, paneId),
+            shortLabel: "New entity",
         },
         {
+            actionId: "app-docs:new-from-template",
             label: "New from template...",
             onSelect: () => actions.newFromTemplate?.(folderPath, paneId),
+            shortLabel: "Template",
         },
-        { label: "New subfolder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) },
+        {
+            actionId: "app-docs:new-folder",
+            label: "New subfolder",
+            onSelect: () => actions.openFolderDrawer(folderPath, paneId),
+            shortLabel: "Subfolder",
+        },
         { type: "separator" },
         {
+            actionId: "app-docs:folder-bookmark",
             label: isBookmarked ? "Edit folder bookmark..." : "Add folder to bookmarks...",
             onSelect: () =>
                 actions.bookmarkTarget?.(
                     { defaultTitle: folderPath, kind: "folder", target: folderPath },
                     paneId
                 ),
+            shortLabel: "Bookmark",
         },
     ];
     if (isBookmarked) {
         items.push({
+            actionId: "app-docs:folder-remove-bookmark",
             label: "Remove from bookmarks",
             onSelect: () => actions.removeBookmark?.("folder", folderPath),
+            shortLabel: "Unbookmark",
         });
     }
     items.push(
         { type: "separator" },
         {
+            actionId: "app-docs:folder-cut",
             label: "Cut",
             onSelect: () =>
                 actions.cutVaultEntry?.({ isFolder: true, relativePath: folderPath }, paneId),
+            shortLabel: "Cut",
             shortcut: "Ctrl+X",
         },
         {
+            actionId: "app-docs:folder-copy",
             label: "Copy",
             onSelect: () =>
                 actions.copyVaultEntry?.({ isFolder: true, relativePath: folderPath }, paneId),
+            shortLabel: "Copy",
             shortcut: "Ctrl+C",
         },
         {
+            actionId: "app-docs:folder-paste",
             disabled: !canPasteIntoFilesTree(clipboardInfo),
             label: "Paste",
             onSelect: () => actions.pasteIntoFolder?.(folderPath, paneId),
+            shortLabel: "Paste",
             shortcut: "Ctrl+V",
         },
         { type: "separator" },
-        { label: "Rename", onSelect: () => actions.startInlineFolderRename(folderPath, paneId) },
-        { label: "Move folder...", onSelect: () => actions.moveFolder?.(folderPath, paneId) },
-        { type: "separator" },
         {
-            label: isCollapsed ? "Expand folder" : "Collapse folder",
-            onSelect: () => actions.toggleFolder(folderPath),
+            actionId: "app-docs:folder-rename",
+            label: "Rename",
+            onSelect: () => actions.startInlineFolderRename(folderPath, paneId),
+            shortLabel: "Rename",
         },
         {
+            actionId: "app-docs:folder-move",
+            label: "Move folder...",
+            onSelect: () => actions.moveFolder?.(folderPath, paneId),
+            shortLabel: "Move",
+        },
+        { type: "separator" },
+        {
+            actionId: "app-docs:folder-toggle-collapse",
+            label: isCollapsed ? "Expand folder" : "Collapse folder",
+            onSelect: () => actions.toggleFolder(folderPath),
+            shortLabel: isCollapsed ? "Expand" : "Collapse",
+        },
+        {
+            actionId: "app-docs:folder-toggle-collapse-all",
             disabled: allFolderPaths.length === 0,
             label: allCollapsed ? "Expand all folders" : "Collapse all folders",
             onSelect: () => actions.toggleCollapseAllFolders(),
+            shortLabel: allCollapsed ? "Expand all" : "Collapse all",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:folder-delete",
             danger: true,
             label: "Delete folder",
             onSelect: () => actions.deleteFolder?.(folderPath, paneId),
+            shortLabel: "Delete",
         }
     );
     return items;
@@ -243,32 +335,52 @@ export function buildSidebarEmptyMenuItems(context) {
         allFolderPaths.length > 0 &&
         allFolderPaths.every((folderPath) => state.collapsedFolders.has(folderPath));
     return [
-        { label: "New empty file", onSelect: () => actions.createEmptyFile("", paneId) },
         {
+            actionId: "app-docs:new-empty-file",
+            label: "New empty file",
+            onSelect: () => actions.createEmptyFile("", paneId),
+            shortLabel: "New file",
+        },
+        {
+            actionId: "app-docs:new-plain-text-file",
             label: "New plain text file",
             onSelect: () => actions.createPlainTextFile?.("", paneId),
+            shortLabel: "New text",
         },
-        { label: "New folder", onSelect: () => actions.openFolderDrawer("", paneId) },
         {
+            actionId: "app-docs:new-folder",
+            label: "New folder",
+            onSelect: () => actions.openFolderDrawer("", paneId),
+            shortLabel: "New folder",
+        },
+        {
+            actionId: "app-docs:new-entity-drawer",
             label: "New entity or from template",
             onSelect: () => actions.openCreateDrawer("entity:document", "", paneId),
+            shortLabel: "New entity",
         },
         {
+            actionId: "app-docs:new-from-template",
             label: "New from template...",
             onSelect: () => actions.newFromTemplate?.("", paneId),
+            shortLabel: "Template",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:folder-paste",
             disabled: !canPasteIntoFilesTree(clipboardInfo),
             label: "Paste",
             onSelect: () => actions.pasteIntoFolder?.("", paneId),
+            shortLabel: "Paste",
             shortcut: "Ctrl+V",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:folder-toggle-collapse-all",
             disabled: allFolderPaths.length === 0,
             label: allCollapsed ? "Expand all folders" : "Collapse all folders",
             onSelect: () => actions.toggleCollapseAllFolders(),
+            shortLabel: allCollapsed ? "Expand all" : "Collapse all",
         },
     ];
 }
@@ -285,73 +397,110 @@ export function buildVaultFileMenuItems(relativePath, context) {
     const isBookmarked = findBookmarkItem(state.bookmarks, "file", relativePath) !== null;
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Open", onSelect: () => actions.openVaultFile(relativePath, paneId) },
         {
-            label: "Open in new window",
-            onSelect: () => actions.openVaultFileInNewWindow(relativePath, "auto", paneId),
+            actionId: "app-docs:vault-file-open",
+            label: "Open",
+            onSelect: () => actions.openVaultFile(relativePath, paneId),
+            shortLabel: "Open",
         },
         {
+            actionId: "app-docs:vault-file-open-new-window",
+            label: "Open in new window",
+            onSelect: () => actions.openVaultFileInNewWindow(relativePath, "auto", paneId),
+            shortLabel: "New window",
+        },
+        {
+            actionId: "app-docs:vault-file-open-right",
             label: "Open to the right",
             onSelect: () => actions.openVaultFileInNewWindow(relativePath, "right", paneId),
+            shortLabel: "Open right",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:vault-file-bookmark",
             label: isBookmarked ? "Edit bookmark..." : "Add to bookmarks...",
             onSelect: () =>
                 actions.bookmarkTarget?.(
                     { defaultTitle: relativePath, kind: "file", target: relativePath },
                     paneId
                 ),
+            shortLabel: "Bookmark",
         },
     ];
     if (isBookmarked) {
         items.push({
+            actionId: "app-docs:vault-file-remove-bookmark",
             label: "Remove from bookmarks",
             onSelect: () => actions.removeBookmark?.("file", relativePath),
+            shortLabel: "Unbookmark",
         });
     }
     items.push(
         { type: "separator" },
         {
+            actionId: "app-docs:vault-file-rename",
             label: "Rename",
             onSelect: () => actions.startInlineFileRename(relativePath, paneId),
+            shortLabel: "Rename",
         },
         {
+            actionId: "app-docs:vault-file-cut",
             label: "Cut",
             onSelect: () => actions.cutVaultEntry?.({ isFolder: false, relativePath }, paneId),
+            shortLabel: "Cut",
             shortcut: "Ctrl+X",
         },
         {
+            actionId: "app-docs:vault-file-copy",
             label: "Copy",
             onSelect: () => actions.copyVaultEntry?.({ isFolder: false, relativePath }, paneId),
+            shortLabel: "Copy",
             shortcut: "Ctrl+C",
         },
         {
+            actionId: "app-docs:folder-paste",
             disabled: !canPasteIntoFilesTree(clipboardInfo),
             label: "Paste",
             onSelect: () => actions.pasteIntoFolder?.(folderPath, paneId),
+            shortLabel: "Paste",
             shortcut: "Ctrl+V",
         }
     );
     if (canRevealInExplorer) {
         items.push({
+            actionId: "app-docs:reveal-in-explorer",
             label: "Reveal in system explorer",
             onSelect: () => actions.revealInExplorer(relativePath),
+            shortLabel: "Reveal",
         });
     }
     items.push(
         { type: "separator" },
-        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath, paneId) },
         {
+            actionId: "app-docs:new-empty-file",
+            label: "New empty file",
+            onSelect: () => actions.createEmptyFile(folderPath, paneId),
+            shortLabel: "New file",
+        },
+        {
+            actionId: "app-docs:new-plain-text-file",
             label: "New plain text file",
             onSelect: () => actions.createPlainTextFile?.(folderPath, paneId),
+            shortLabel: "New text",
         },
-        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath, paneId) },
+        {
+            actionId: "app-docs:new-folder",
+            label: "New folder",
+            onSelect: () => actions.openFolderDrawer(folderPath, paneId),
+            shortLabel: "New folder",
+        },
         { type: "separator" },
         {
+            actionId: "app-docs:vault-file-delete",
             danger: true,
             label: "Delete",
             onSelect: () => actions.deleteVaultFile?.(relativePath, paneId),
+            shortLabel: "Delete",
         }
     );
     return items;
@@ -372,28 +521,38 @@ export function buildBookmarkGroupMenuItems(groupPath, context) {
         allGroups.every((path) => state.collapsedBookmarkGroups.has(path));
     return [
         {
+            actionId: "app-docs:bookmark-group-new-subgroup",
             label: "New subgroup...",
             onSelect: () => actions.createBookmarkGroup?.(groupPath, paneId),
+            shortLabel: "Subgroup",
         },
         {
+            actionId: "app-docs:bookmark-group-rename",
             label: "Rename group...",
             onSelect: () => actions.renameBookmarkGroup?.(groupPath, paneId),
+            shortLabel: "Rename",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:bookmark-group-toggle",
             label: isCollapsed ? "Expand group" : "Collapse group",
             onSelect: () => actions.toggleBookmarkGroup?.(groupPath),
+            shortLabel: isCollapsed ? "Expand" : "Collapse",
         },
         {
+            actionId: "app-docs:bookmark-group-toggle-all",
             disabled: allGroups.length === 0,
             label: allCollapsed ? "Expand all groups" : "Collapse all groups",
             onSelect: () => actions.toggleCollapseAllBookmarkGroups?.(),
+            shortLabel: allCollapsed ? "Expand all" : "Collapse all",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:bookmark-group-delete",
             danger: true,
             label: "Delete group...",
             onSelect: () => actions.deleteBookmarkGroup?.(groupPath, paneId),
+            shortLabel: "Delete",
         },
     ];
 }
@@ -411,31 +570,41 @@ export function buildBookmarkItemMenuItems(kind, target, context) {
     const items = [];
     if (kind === "folder") {
         items.push({
+            actionId: "app-docs:bookmark-reveal-folder",
             label: "Reveal in Files",
             onSelect: () => actions.revealFolderInFiles?.(target, paneId),
+            shortLabel: "Reveal",
         });
     } else {
         items.push(
             {
+                actionId: "app-docs:bookmark-open",
                 label: "Open",
                 onSelect: () => actions.openBookmarkTarget?.({ kind, target }, false, paneId),
+                shortLabel: "Open",
             },
             {
+                actionId: "app-docs:bookmark-open-new-window",
                 label: "Open in new window",
                 onSelect: () => actions.openBookmarkTarget?.({ kind, target }, true, paneId),
+                shortLabel: "New window",
             }
         );
     }
     items.push(
         { type: "separator" },
         {
+            actionId: "app-docs:bookmark-edit",
             label: "Edit bookmark...",
             onSelect: () => actions.bookmarkTarget?.({ kind, target }, paneId),
+            shortLabel: "Edit",
         },
         {
+            actionId: "app-docs:bookmark-remove",
             danger: true,
             label: "Remove from bookmarks",
             onSelect: () => actions.removeBookmark?.(kind, target),
+            shortLabel: "Remove",
         }
     );
     return items;
@@ -454,18 +623,24 @@ export function buildBookmarksEmptyMenuItems(context) {
         allGroups.every((path) => state.collapsedBookmarkGroups.has(path));
     return [
         {
+            actionId: "app-docs:bookmark-active",
             label: "Bookmark active file...",
             onSelect: () => actions.bookmarkActiveView?.(paneId),
+            shortLabel: "Bookmark",
         },
         {
+            actionId: "app-docs:bookmark-group-new",
             label: "New bookmark group...",
             onSelect: () => actions.createBookmarkGroup?.("", paneId),
+            shortLabel: "New group",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:bookmark-group-toggle-all",
             disabled: allGroups.length === 0,
             label: allCollapsed ? "Expand all groups" : "Collapse all groups",
             onSelect: () => actions.toggleCollapseAllBookmarkGroups?.(),
+            shortLabel: allCollapsed ? "Expand all" : "Collapse all",
         },
     ];
 }
@@ -485,22 +660,30 @@ export function buildTagNodeMenuItems(tagKey, tagPath, context) {
         allTagKeys.length > 0 && allTagKeys.every((key) => state.collapsedTagKeys.has(key));
     return [
         {
+            actionId: "app-docs:tag-filter-search",
             label: "Filter in Search",
             onSelect: () => actions.filterTagInSearch?.(tagPath, paneId),
+            shortLabel: "Filter tag",
         },
         {
+            actionId: "app-docs:tag-copy",
             label: "Copy tag",
             onSelect: () => actions.copyText(`#${tagPath}`, "tag"),
+            shortLabel: "Copy tag",
         },
         { type: "separator" },
         {
+            actionId: "app-docs:tag-toggle",
             label: isCollapsed ? "Expand tag" : "Collapse tag",
             onSelect: () => actions.toggleTagNode?.(tagKey),
+            shortLabel: isCollapsed ? "Expand" : "Collapse",
         },
         {
+            actionId: "app-docs:tag-toggle-all",
             disabled: allTagKeys.length === 0,
             label: allCollapsed ? "Expand all tags" : "Collapse all tags",
             onSelect: () => actions.toggleCollapseAllTags?.(),
+            shortLabel: allCollapsed ? "Expand all" : "Collapse all",
         },
     ];
 }
@@ -517,9 +700,11 @@ export function buildTagsEmptyMenuItems(context) {
         allTagKeys.length > 0 && allTagKeys.every((key) => state.collapsedTagKeys.has(key));
     return [
         {
+            actionId: "app-docs:tag-toggle-all",
             disabled: allTagKeys.length === 0,
             label: allCollapsed ? "Expand all tags" : "Collapse all tags",
             onSelect: () => actions.toggleCollapseAllTags?.(),
+            shortLabel: allCollapsed ? "Expand all" : "Collapse all",
         },
     ];
 }

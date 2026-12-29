@@ -302,13 +302,13 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             applyRootDataset(rootElement, "motion", "data-motion", runtime.activeMotion);
         }
     };
-    const invokeCommandHandler = (commandId) => {
+    const invokeCommandHandler = (commandId, actionContext = null) => {
         const handler = typeof commandId === "string" ? commandHandlers.get(commandId) : null;
         if (typeof handler !== "function") {
             return;
         }
         try {
-            const result = handler();
+            const result = actionContext !== null ? handler(actionContext) : handler();
             result?.catch?.((error) => reportPluginError(error, false));
         } catch (error) {
             reportPluginError(error, false);
@@ -654,7 +654,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         },
         "plugin:custom-event": (payload) => {
             if (payload?.eventName === "shell:command-run") {
-                invokeCommandHandler(payload?.payload?.commandId);
+                invokeCommandHandler(payload?.payload?.commandId, payload?.payload?.context ?? null);
                 return;
             }
             if (typeof payload?.eventName === "string") {
@@ -710,7 +710,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             }
         },
         "shell:command-run": (payload) => {
-            invokeCommandHandler(payload?.commandId);
+            invokeCommandHandler(payload?.commandId, payload?.context ?? null);
         },
         "shell:open-entity": (payload) => {
             invokeHandlerList(windowOpenEntityHandlers, payload);

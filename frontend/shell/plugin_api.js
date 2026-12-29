@@ -25,6 +25,10 @@ import { isReservedShellEventTopic } from "../plugin-host/sandbox.js";
 import { withRetainedPluginStylesheets } from "../plugin-host/style_registry.js";
 import { createShellIcon } from "../shared/icons.js";
 import {
+    normalizeContextMenuTrigger,
+    resolveContextMenuItemsWithRegistry,
+} from "./context_menu_resolver.js";
+import {
     createRibbonActionRegistrar,
     createTopBarStatusItemRegistrar,
     createWindowTypeRegistrar,
@@ -381,6 +385,20 @@ export function createShellApiForPlugin(
         isContextMenuOpen: () => contextMenu.isOpen(),
         isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
         isNodeInContextMenu: (node) => contextMenu.containsNode(node),
+        listActions(filter = {}) {
+            if (!isAlive() || !commandRegistry || typeof commandRegistry.listAllActions !== "function") {
+                return Object.freeze([]);
+            }
+            const snapshots = commandRegistry.listAllActions(filter);
+            if (isCore) {
+                return snapshots;
+            }
+            return Object.freeze(
+                snapshots.filter(
+                    (entry) => entry.pluginId === null || entry.pluginId === pluginId
+                )
+            );
+        },
         nomViews: buildNomViewsApi(context, plugin, isAlive, isAuthorizedInteractive),
         /**
          * @param {string} message
@@ -426,6 +444,24 @@ export function createShellApiForPlugin(
                 );
             }
             return trackDisposer(on(eventName, handler));
+        },
+        openContextMenu(spec) {
+            if (!isAuthorizedInteractive() || !spec || typeof spec !== "object") {
+                return;
+            }
+            const clientX = Number.isFinite(spec.clientX) ? spec.clientX : 0;
+            const clientY = Number.isFinite(spec.clientY) ? spec.clientY : 0;
+            const trigger = normalizeContextMenuTrigger(spec.trigger);
+            const resolvedItems = resolveContextMenuItemsWithRegistry(
+                commandRegistry,
+                spec.context ?? null,
+                {
+                    includeGlobal: Boolean(spec.includeGlobal),
+                    items: Array.isArray(spec.items) ? spec.items : null,
+                    ownerPluginId: pluginId,
+                }
+            );
+            contextMenu.open(clientX, clientY, resolvedItems, pluginId, trigger);
         },
         /**
          * @param {string} entityId
@@ -545,11 +581,37 @@ export function createShellApiForPlugin(
                 context.renderRibbon?.();
             }
         },
+        registerAction(spec) {
+            if (!isAlive() || !commandRegistry) {
+                return () => {};
+            }
+            const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
+            const registerFn =
+                typeof commandRegistry.registerAction === "function"
+                    ? commandRegistry.registerAction
+                    : commandRegistry.registerCommand;
+            return trackDisposer(
+                registerFn(pluginId, spec, {
+                    isCore,
+                    permissions: Array.isArray(latestDescriptor?.permissions)
+                        ? latestDescriptor.permissions
+                        : null,
+                })
+            );
+        },
         registerCommand(spec) {
             if (!isAlive() || !commandRegistry) {
                 return () => {};
             }
-            return trackDisposer(commandRegistry.registerCommand(pluginId, spec, { isCore }));
+            const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
+            return trackDisposer(
+                commandRegistry.registerCommand(pluginId, spec, {
+                    isCore,
+                    permissions: Array.isArray(latestDescriptor?.permissions)
+                        ? latestDescriptor.permissions
+                        : null,
+                })
+            );
         },
         registerRibbonAction(spec) {
             return isAlive() ? trackDisposer(registerRibbonAction(spec)) : () => {};

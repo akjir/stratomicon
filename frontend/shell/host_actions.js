@@ -16,6 +16,10 @@ import {
     registerBuiltInShellCommands,
 } from "./command_registry.js";
 import {
+    normalizeContextMenuTrigger,
+    resolveContextMenuItemsWithRegistry,
+} from "./context_menu_resolver.js";
+import {
     createShellAppearanceController,
     formatShellError,
     isStaleVaultTransition,
@@ -511,10 +515,18 @@ export function createShellHostActions(context) {
         if (!items) {
             return;
         }
+        const trigger = normalizeContextMenuTrigger(event);
+        const resolvedItems = resolveContextMenuItemsWithRegistry(
+            commandRegistry,
+            { data: { workspaceId }, kind: "workspace-pill" },
+            { items }
+        );
         contextMenu.open(
             Number.isFinite(event?.clientX) ? event.clientX : 0,
             Number.isFinite(event?.clientY) ? event.clientY : 0,
-            items
+            resolvedItems,
+            null,
+            trigger
         );
     };
 
@@ -690,6 +702,7 @@ export function createShellHostActions(context) {
                       }))
                   );
               },
+              closeAllWindowsInWorkspace,
               duplicateFocused: () => {
                   duplicateFocused();
               },
@@ -697,11 +710,17 @@ export function createShellHostActions(context) {
                   /** @type {Array<{ id: string, name: string }>} */ (
                       workspaceStore.getLayoutPresets?.() ?? []
                   ),
+              getVisibleWorkspaceCount: () => workspaceStore.getVisibleWorkspaceCount(),
+              getWorkspace: (workspaceId) => workspaceStore.getWorkspace(workspaceId),
+              getWorkspaceWindowCount: (workspaceId) =>
+                  workspaceStore.getWorkspaceWindows(workspaceId).length,
+              handleRenameWorkspace,
               hasActiveVault: () => state.vaultSnapshot !== null,
               hasClipboardContent: () => Boolean(clipboardController?.getInfo()?.hasContent),
               openSettings: () => getSettingsController()?.openSettings(),
               openShortcuts: openShortcutsModal,
               openVaults: () => getVaultController?.()?.openVaultManager(),
+              promptSaveLayoutPreset,
               rebuildIndex: () => {
                   void rebuildIndex?.();
               },
@@ -712,8 +731,9 @@ export function createShellHostActions(context) {
                           notify(formatShellError(error), "error");
                       }
                   }),
-               savePreset: () => promptSaveLayoutPreset(),
+              savePreset: () => promptSaveLayoutPreset(),
               setSystemTheme: () => appearance.persistThemeOption("system"),
+              shrinkWorkspaces: () => Boolean(workspaceStore.shrinkWorkspaces?.()),
               toggleHeaders: appearance.toggleHeaderVisibility,
               toggleMaximize: () => {
                   workspaceStore.toggleMaximizeMode();

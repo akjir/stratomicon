@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Context-sensitive menu item dispatcher for the core `app-base` workspace plugin.
+ * Context-sensitive menu descriptor and item dispatcher for the Core `app-docs` workspace plugin.
  */
 
 import {
@@ -31,23 +31,32 @@ import {
  */
 
 /**
- * Resolves context-sensitive menu items for a right-clicked DOM node inside `app-base`.
+ * Resolves both the typed Action Registry context descriptor and ordered default menu items for
+ * a right-clicked DOM node inside `app-docs`.
  * @param {EventTarget | Node | null} targetNode Event target node.
  * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, clipboardInfo?: Readonly<ClipboardInfo> | null, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
- * @returns {Array<ContextMenuItem>}
+ * @returns {{ context: ShellActionContext, items: Array<ContextMenuItem> }}
  */
-export function resolveContextMenuItems(targetNode, context) {
+export function resolveContextMenuDescriptor(targetNode, context) {
     const startNode = /** @type {Node | null} */ (targetNode);
+    const windowId = typeof context?.paneId === "string" ? context.paneId : null;
     const bookmarkItemElement = findClosestAncestor(
         startNode,
         (node) => Boolean(node.dataset?.bookmarkTarget && node.dataset?.bookmarkKind)
     );
     if (bookmarkItemElement !== null) {
-        return buildBookmarkItemMenuItems(
-            /** @type {"entity" | "file" | "folder"} */ (bookmarkItemElement.dataset.bookmarkKind),
-            bookmarkItemElement.dataset.bookmarkTarget,
-            context
+        const bookmarkKind = /** @type {"entity" | "file" | "folder"} */ (
+            bookmarkItemElement.dataset.bookmarkKind
         );
+        const target = bookmarkItemElement.dataset.bookmarkTarget ?? "";
+        return {
+            context: {
+                data: { bookmarkKind, target, windowId },
+                kind: "bookmark",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildBookmarkItemMenuItems(bookmarkKind, target, context),
+        };
     }
 
     const bookmarkGroupElement = findClosestAncestor(
@@ -55,7 +64,15 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => Boolean(node.dataset?.bookmarkGroupPath)
     );
     if (bookmarkGroupElement !== null) {
-        return buildBookmarkGroupMenuItems(bookmarkGroupElement.dataset.bookmarkGroupPath, context);
+        const groupPath = bookmarkGroupElement.dataset.bookmarkGroupPath ?? "";
+        return {
+            context: {
+                data: { groupPath, windowId },
+                kind: "bookmark",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildBookmarkGroupMenuItems(groupPath, context),
+        };
     }
 
     const tagElement = findClosestAncestor(
@@ -63,7 +80,16 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => Boolean(node.dataset?.tagPath && node.dataset?.tagKey)
     );
     if (tagElement !== null) {
-        return buildTagNodeMenuItems(tagElement.dataset.tagKey, tagElement.dataset.tagPath, context);
+        const tagKey = tagElement.dataset.tagKey ?? "";
+        const tagPath = tagElement.dataset.tagPath ?? "";
+        return {
+            context: {
+                data: { tagKey, tagPath, windowId },
+                kind: "tag",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildTagNodeMenuItems(tagKey, tagPath, context),
+        };
     }
 
     const fileElement = findClosestAncestor(
@@ -71,7 +97,22 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => Boolean(node.dataset?.entityId)
     );
     if (fileElement !== null) {
-        return buildFileMenuItems(fileElement.dataset.entityId, context);
+        const entityId = fileElement.dataset.entityId ?? "";
+        const summary = context.state?.entityLookup?.get(entityId) ?? null;
+        return {
+            context: {
+                data: {
+                    directive: summary?.directive ?? null,
+                    entityId,
+                    isTemplate: summary?.directive === "template",
+                    relativePath: summary?.relativePath ?? null,
+                    windowId,
+                },
+                kind: "nom-entity",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildFileMenuItems(entityId, context),
+        };
     }
 
     const vaultFileElement = findClosestAncestor(
@@ -79,7 +120,19 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => Boolean(node.dataset?.vaultFilePath)
     );
     if (vaultFileElement !== null) {
-        return buildVaultFileMenuItems(vaultFileElement.dataset.vaultFilePath, context);
+        const relativePath = vaultFileElement.dataset.vaultFilePath ?? "";
+        return {
+            context: {
+                data: {
+                    extension: extractLowerExtension(relativePath),
+                    relativePath,
+                    windowId,
+                },
+                kind: "vault-file",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildVaultFileMenuItems(relativePath, context),
+        };
     }
 
     const folderElement = findClosestAncestor(
@@ -87,15 +140,39 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => Boolean(node.dataset?.folderPath)
     );
     if (folderElement !== null) {
-        return buildFolderMenuItems(folderElement.dataset.folderPath, context);
+        const folderPath = folderElement.dataset.folderPath ?? "";
+        return {
+            context: {
+                data: { folderPath, windowId },
+                kind: "vault-folder",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildFolderMenuItems(folderPath, context),
+        };
     }
 
     const inputElement = findClosestAncestor(startNode, isTextInputElement);
     if (inputElement !== null) {
-        return buildInputMenuItems(
-            /** @type {HTMLInputElement | HTMLTextAreaElement} */ (inputElement),
-            context
+        const textInput = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (inputElement);
+        const isRawEditor = Boolean(
+            textInput.classList?.contains("raw-nom-editor") || textInput.id === "raw-nom-editor"
         );
+        const isReadOnly =
+            Boolean(textInput.readOnly) || textInput.getAttribute?.("readonly") !== null;
+        return {
+            context: {
+                data: {
+                    editable: !isReadOnly,
+                    rawEditor: isRawEditor,
+                    readOnly: isReadOnly,
+                    selectedText: typeof context.selectedText === "string" ? context.selectedText : "",
+                    windowId,
+                },
+                kind: "text-input",
+                ownerData: { inputElement: textInput, paneId: context.paneId },
+            },
+            items: buildInputMenuItems(textInput, context),
+        };
     }
 
     const blockElement = findClosestAncestor(
@@ -103,6 +180,7 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => node.classList?.contains("block-card") && Boolean(node.dataset?.blockId)
     );
     if (blockElement !== null) {
+        const blockId = blockElement.dataset.blockId ?? "";
         const linkElement = findClosestAncestor(
             startNode,
             (node) =>
@@ -110,14 +188,33 @@ export function resolveContextMenuItems(targetNode, context) {
                 (node.classList?.contains("nom-external-link") &&
                     Boolean(node.dataset?.externalLinkTarget))
         );
-        if (!context.pane.editMode) {
-            return buildReadOnlyBlockMenuItems(
-                blockElement.dataset.blockId,
-                linkElement,
-                context
-            );
-        }
-        return buildBlockMenuItems(blockElement.dataset.blockId, context);
+        const activeEntity =
+            context.pane?.draftFile?.entity ?? context.pane?.activeDetail?.file.entity ?? null;
+        const blockIndex = activeEntity
+            ? activeEntity.blocks.findIndex((block) => block.id === blockId)
+            : -1;
+        const targetBlock = blockIndex >= 0 && activeEntity ? activeEntity.blocks[blockIndex] : null;
+        const items = context.pane?.editMode
+            ? buildBlockMenuItems(blockId, context)
+            : buildReadOnlyBlockMenuItems(blockId, linkElement, context);
+        return {
+            context: {
+                data: {
+                    blockCount: activeEntity?.blocks?.length ?? 0,
+                    blockDirective: targetBlock?.directive ?? null,
+                    blockId,
+                    blockIndex,
+                    editMode: Boolean(context.pane?.editMode),
+                    entityId: activeEntity?.id ?? null,
+                    rawMode: Boolean(context.pane?.rawMode),
+                    selectedText: typeof context.selectedText === "string" ? context.selectedText : "",
+                    windowId,
+                },
+                kind: "nom-block",
+                ownerData: { paneId: context.paneId },
+            },
+            items,
+        };
     }
 
     const sidebarBookmarksElement = findClosestAncestor(
@@ -125,7 +222,14 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => node.dataset?.appBaseDrawer === "bookmarks"
     );
     if (sidebarBookmarksElement !== null) {
-        return buildBookmarksEmptyMenuItems(context);
+        return {
+            context: {
+                data: { surface: "bookmarks-empty", windowId },
+                kind: "workspace-surface",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildBookmarksEmptyMenuItems(context),
+        };
     }
 
     const sidebarTagsElement = findClosestAncestor(
@@ -133,7 +237,14 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => node.dataset?.appBaseDrawer === "tags"
     );
     if (sidebarTagsElement !== null) {
-        return buildTagsEmptyMenuItems(context);
+        return {
+            context: {
+                data: { surface: "tags-empty", windowId },
+                kind: "workspace-surface",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildTagsEmptyMenuItems(context),
+        };
     }
 
     const sidebarFilesElement = findClosestAncestor(
@@ -141,10 +252,45 @@ export function resolveContextMenuItems(targetNode, context) {
         (node) => node.dataset?.appBaseDrawer === "files"
     );
     if (sidebarFilesElement !== null) {
-        return buildSidebarEmptyMenuItems(context);
+        return {
+            context: {
+                data: { surface: "files-empty", windowId },
+                kind: "workspace-surface",
+                ownerData: { paneId: context.paneId },
+            },
+            items: buildSidebarEmptyMenuItems(context),
+        };
     }
 
-    return buildWorkspaceMenuItems(context);
+    return {
+        context: {
+            data: {
+                editMode: Boolean(context.pane?.editMode),
+                rawMode: Boolean(context.pane?.rawMode),
+                surface: "workspace",
+                windowId,
+            },
+            kind: "workspace-surface",
+            ownerData: { paneId: context.paneId },
+        },
+        items: buildWorkspaceMenuItems(context),
+    };
+}
+
+/**
+ * Resolves context-sensitive menu items for a right-clicked DOM node inside `app-docs`.
+ * @param {EventTarget | Node | null} targetNode Event target node.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, clipboardInfo?: Readonly<ClipboardInfo> | null, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: string, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function resolveContextMenuItems(targetNode, context) {
+    return resolveContextMenuDescriptor(targetNode, context).items;
+}
+
+function extractLowerExtension(relativePath) {
+    const fileName = relativePath.split("/").pop() ?? "";
+    const dotIndex = fileName.lastIndexOf(".");
+    return dotIndex > 0 ? fileName.slice(dotIndex + 1).toLowerCase() : "";
 }
 
 /**

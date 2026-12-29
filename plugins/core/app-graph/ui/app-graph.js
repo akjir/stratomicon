@@ -196,6 +196,146 @@ export async function activate(context) {
         );
     }
 
+    if (typeof shell.registerAction === "function") {
+        disposers.push(
+            shell.registerAction({
+                category: "Navigation",
+                contexts: ["nom-entity"],
+                description: "Open a Local link graph window centered on the selected document.",
+                icon: "graph",
+                id: "app-graph:open-entity-local-graph",
+                menuGroup: "navigation",
+                menuOrder: 30,
+                run: (actionContext) => {
+                    const entityId = actionContext?.data?.entityId;
+                    if (typeof entityId !== "string" || entityId.length === 0) {
+                        return;
+                    }
+                    shell.spawnWindow(APP_GRAPH_WINDOW_TYPE_ID, {
+                        launchParams: {
+                            centerEntityId: entityId,
+                            followFocused: false,
+                            mode: "local",
+                        },
+                    });
+                },
+                shortLabel: "Local graph",
+                title: "Open local graph",
+                when: (actionContext) =>
+                    actionContext?.ownerPluginId !== "app-graph" &&
+                    typeof actionContext?.data?.entityId === "string" &&
+                    actionContext.data.entityId.length > 0,
+            }),
+            shell.registerAction({
+                category: "Link graph",
+                contexts: ["graph-node"],
+                icon: "file-text",
+                id: "app-graph:node-open",
+                menuGroup: "open",
+                menuOrder: 10,
+                run: (actionContext) => {
+                    const entityId = actionContext?.data?.entityId;
+                    if (typeof entityId === "string" && entityId.length > 0) {
+                        shell.openEntity(entityId, null, { newWindow: false });
+                    }
+                },
+                shortLabel: "Open",
+                title: "Open document",
+            }),
+            shell.registerAction({
+                category: "Link graph",
+                contexts: ["graph-node"],
+                icon: "external-link",
+                id: "app-graph:node-open-new-window",
+                menuGroup: "open",
+                menuOrder: 20,
+                run: (actionContext) => {
+                    const entityId = actionContext?.data?.entityId;
+                    if (typeof entityId === "string" && entityId.length > 0) {
+                        shell.openEntity(entityId, null, { newWindow: true });
+                    }
+                },
+                shortLabel: "New window",
+                title: "Open in new window",
+            }),
+            shell.registerAction({
+                category: "Link graph",
+                contexts: ["graph-node"],
+                icon: "graph",
+                id: "app-graph:node-focus-local",
+                menuGroup: "navigation",
+                menuOrder: 10,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.focusLocalOnNode?.();
+                },
+                shortLabel: "Focus local",
+                title: "Focus local graph here",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.focusLocalOnNode === "function",
+            }),
+            shell.registerAction({
+                category: "Link graph",
+                contexts: ["graph-node"],
+                icon: "graph",
+                id: "app-graph:node-open-local-new-window",
+                menuGroup: "navigation",
+                menuOrder: 20,
+                run: (actionContext) => {
+                    const entityId = actionContext?.data?.entityId;
+                    if (typeof entityId === "string" && entityId.length > 0) {
+                        shell.spawnWindow(APP_GRAPH_WINDOW_TYPE_ID, {
+                            launchParams: {
+                                centerEntityId: entityId,
+                                followFocused: false,
+                                mode: "local",
+                            },
+                        });
+                    }
+                },
+                shortLabel: "Local graph",
+                title: "Open local graph in new window",
+            }),
+            shell.registerAction({
+                category: "Link graph",
+                contexts: ["graph-node"],
+                icon: "bookmark",
+                id: "app-graph:node-toggle-pin",
+                menuGroup: "edit",
+                menuOrder: 10,
+                resolveLabel: (actionContext) =>
+                    actionContext?.data?.pinned ? "Unpin position" : "Pin position",
+                run: (actionContext) => {
+                    actionContext?.ownerData?.togglePin?.();
+                },
+                shortLabel: "Pin",
+                title: "Pin position",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.togglePin === "function",
+            }),
+            shell.registerAction({
+                category: "Link graph",
+                contexts: ["graph-node"],
+                icon: "link",
+                id: "app-graph:node-copy-interlink",
+                menuGroup: "clipboard",
+                menuOrder: 10,
+                run: (actionContext) => {
+                    const entityId = actionContext?.data?.entityId;
+                    if (typeof entityId !== "string" || entityId.length === 0) {
+                        return;
+                    }
+                    void shell.copyText(`[[${entityId}]]`).then((copied) => {
+                        if (copied) {
+                            shell.notify("Copied document interlink.", "info");
+                        }
+                    });
+                },
+                shortLabel: "Copy link",
+                title: "Copy interlink",
+            })
+        );
+    }
+
     if (typeof context.state?.registerProvider === "function") {
         disposers.push(
             context.state.registerProvider({

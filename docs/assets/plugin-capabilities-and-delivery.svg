@@ -198,7 +198,7 @@
     <text x="12" y="60" class="label-md">Slots &amp; Command Palette:</text>
     <text x="12" y="75" class="mono">registerWindowType / TopBarStatusItem</text>
     <text x="12" y="90" class="mono">registerRibbonAction / SettingsSection</text>
-    <text x="12" y="105" class="mono">registerCommand (Palette, &lt;= 32 Ext)</text>
+    <text x="12" y="105" class="mono">registerAction / Command (&lt;= 32 Ext)</text>
     <text x="12" y="124" class="label-md">Windows &amp; Entity-Blind Routing:</text>
     <text x="12" y="139" class="mono">spawnWindow / focusWindow / closeWindow</text>
     <text x="12" y="154" class="mono">getFocusedWindowId / getOpenWindows</text>
