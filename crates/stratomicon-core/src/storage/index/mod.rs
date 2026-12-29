@@ -19,9 +19,9 @@ mod store;
 mod sync;
 
 pub use self::graph::{
-    LinkGraph, LinkGraphEdge, LinkGraphNode, LinkGraphRequest, DEFAULT_GRAPH_LOCAL_HOPS,
-    DEFAULT_GRAPH_MAX_NODES, MAX_GRAPH_EDGES, MAX_GRAPH_HOPS, MAX_GRAPH_NODES,
-    MAX_GRAPH_SELECT_FIELDS,
+    LinkGraph, LinkGraphDirection, LinkGraphEdge, LinkGraphNode, LinkGraphRequest,
+    LinkGraphUnresolvedLink, DEFAULT_GRAPH_LOCAL_HOPS, DEFAULT_GRAPH_MAX_NODES, MAX_GRAPH_EDGES,
+    MAX_GRAPH_HOPS, MAX_GRAPH_NODES, MAX_GRAPH_SELECT_FIELDS, MAX_GRAPH_UNRESOLVED_LINKS,
 };
 pub use self::rebuild::{BuiltIndexRebuild, PreparedIndexRebuild};
 pub use self::schema::{

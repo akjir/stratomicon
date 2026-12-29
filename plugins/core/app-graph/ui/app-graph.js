@@ -299,6 +299,67 @@ export async function activate(context) {
             shell.registerAction({
                 category: "Graph",
                 contexts: ["graph-node"],
+                icon: "path",
+                id: "app-graph:node-path-start",
+                menuGroup: "navigation",
+                menuOrder: 30,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.setPathStart?.();
+                },
+                shortLabel: "Path start",
+                title: "Set path start",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.setPathStart === "function",
+            }),
+            shell.registerAction({
+                category: "Graph",
+                contexts: ["graph-node"],
+                icon: "path",
+                id: "app-graph:node-path-target",
+                menuGroup: "navigation",
+                menuOrder: 35,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.setPathTarget?.();
+                },
+                shortLabel: "Find path",
+                title: "Find path to here",
+                when: (actionContext) =>
+                    Boolean(actionContext?.data?.hasPathStart) &&
+                    typeof actionContext?.ownerData?.setPathTarget === "function",
+            }),
+            shell.registerAction({
+                category: "Graph",
+                contexts: ["app-graph:canvas"],
+                icon: "download",
+                id: "app-graph:canvas-export-png",
+                menuGroup: "tools",
+                menuOrder: 10,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.exportPng?.();
+                },
+                shortLabel: "PNG",
+                title: "Export as PNG",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.exportPng === "function",
+            }),
+            shell.registerAction({
+                category: "Graph",
+                contexts: ["app-graph:canvas"],
+                icon: "download",
+                id: "app-graph:canvas-export-svg",
+                menuGroup: "tools",
+                menuOrder: 20,
+                run: (actionContext) => {
+                    actionContext?.ownerData?.exportSvg?.();
+                },
+                shortLabel: "SVG",
+                title: "Export as SVG",
+                when: (actionContext) =>
+                    typeof actionContext?.ownerData?.exportSvg === "function",
+            }),
+            shell.registerAction({
+                category: "Graph",
+                contexts: ["graph-node"],
                 icon: "bookmark",
                 id: "app-graph:node-toggle-pin",
                 menuGroup: "edit",

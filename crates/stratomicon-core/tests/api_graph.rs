@@ -7,11 +7,12 @@
 //! projection, truncation bounds, and error/degraded-index guards.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 
 use stratomicon_core::{
-    CoreApi, CoreError, IndexHealthStatus, LinkGraphRequest, RuntimeMode, MAX_GRAPH_HOPS,
-    MAX_GRAPH_NODES,
+    CoreApi, CoreError, IndexHealthStatus, LinkGraphDirection, LinkGraphRequest, RuntimeMode,
+    MAX_GRAPH_HOPS, MAX_GRAPH_NODES, MAX_GRAPH_UNRESOLVED_LINKS,
 };
 
 use crate::common::{core_with_app_plugins, unique_temp_vault};
@@ -88,6 +89,7 @@ fn global_link_graph_returns_nodes_stubs_orphans_weighted_edges_and_select_field
         .expect("global link graph must succeed");
 
     assert_eq!(graph.center_entity_id, None);
+    assert_eq!(graph.direction, None);
     assert_eq!(graph.max_hops, None);
     assert_eq!(graph.index_status, IndexHealthStatus::Current);
     assert_eq!(graph.total_entity_count, 8);
@@ -96,6 +98,32 @@ fn global_link_graph_returns_nodes_stubs_orphans_weighted_edges_and_select_field
     assert_eq!(
         graph.unresolved_link_count, 2,
         "broken links from HubA and OrphanNote must be counted accurately"
+    );
+    assert_eq!(
+        graph.unresolved_links.len(),
+        2,
+        "global graph must expose bounded unresolved link details"
+    );
+    assert!(
+        graph
+            .unresolved_links
+            .iter()
+            .any(|entry| entry.source_id == "4gRpHa0001"
+                && entry.target_entity_id == "9zZzZz9999"
+                && entry.count == 1
+                && entry.has_inline
+                && !entry.has_field_ref),
+        "unresolved_links must contain HubA -> 9zZzZz9999"
+    );
+    assert!(
+        graph
+            .unresolved_links
+            .iter()
+            .any(|entry| entry.source_id == "4gRpHo0005"
+                && entry.target_entity_id == "9mIsSiNg01"
+                && entry.count == 1
+                && entry.has_inline),
+        "unresolved_links must contain OrphanNote -> 9mIsSiNg01"
     );
 
     let nodes_by_id: HashMap<&str, _> = graph
@@ -109,6 +137,9 @@ fn global_link_graph_returns_nodes_stubs_orphans_weighted_edges_and_select_field
     assert_eq!(hub_a.block_count, 1);
     assert_eq!(hub_a.incoming_link_count, 1);
     assert_eq!(hub_a.outgoing_link_count, 4);
+    assert_eq!(hub_a.modified, "2026-12-27T10:00:00Z");
+    assert_eq!(hub_a.validation_error_count, 0);
+    assert_eq!(hub_a.validation_warning_count, 0);
     assert_eq!(hub_a.hop_distance, None);
     assert_eq!(
         hub_a.fields.len(),
@@ -213,8 +244,16 @@ fn local_nhop_link_graph_computes_exact_hop_distances_and_truncation() {
         })
         .expect("1-hop local graph must succeed");
     assert_eq!(hop1.center_entity_id.as_deref(), Some("4gRpHa0001"));
+    assert_eq!(hop1.direction, Some(LinkGraphDirection::Both));
     assert_eq!(hop1.max_hops, Some(1));
     assert!(!hop1.truncated);
+    assert_eq!(
+        hop1.unresolved_links.len(),
+        1,
+        "local graph unresolved_links must scope strictly to returned local nodes"
+    );
+    assert_eq!(hop1.unresolved_links[0].source_id, "4gRpHa0001");
+    assert_eq!(hop1.unresolved_links[0].target_entity_id, "9zZzZz9999");
     let hop1_dist: HashMap<&str, Option<usize>> = hop1
         .nodes
         .iter()
@@ -538,6 +577,156 @@ fn link_graph_preserves_exact_counts_across_chunk_boundaries_and_modes() {
         })
         .expect("parallel local hub graph");
     assert_eq!(parallel_local, local_hub);
+
+    let _ = fs::remove_dir_all(vault_dir);
+}
+
+#[test]
+fn local_link_graph_respects_direction_and_projects_validation_counts_and_unresolved_bounds() {
+    let vault_dir = unique_temp_vault("graph-direction-signals");
+    seed_graph_vault(&vault_dir).expect("seed graph vault");
+
+    // Add a document with a Layer 2 validation error (invalid heading level) and modified timestamp.
+    fs::write(
+        vault_dir.join("InvalidDoc.nom"),
+        "NOM 1.0.0\n\ndocument 4iNvAlId01 2026-12-29T18:30:00Z {\n    doc_spec 0.1.0\n    heading h1 2026-12-29T18:30:00Z {\n        level 99\n        text \"Out of range\"\n    }\n}\n",
+    )
+    .expect("write invalid doc");
+
+    let mut core = core_with_app_plugins();
+    core.open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open direction signals vault");
+
+    // Global graph projects modified timestamp and validation counts onto LinkGraphNode.
+    let global = core
+        .get_link_graph(&LinkGraphRequest::default())
+        .expect("global graph");
+    let invalid_node = global
+        .nodes
+        .iter()
+        .find(|node| node.id == "4iNvAlId01")
+        .expect("invalid doc node present");
+    assert_eq!(invalid_node.modified, "2026-12-29T18:30:00Z");
+    assert!(
+        invalid_node.validation_error_count >= 1,
+        "validation error count must be projected onto LinkGraphNode"
+    );
+
+    // Outgoing-only from leaf NodeD returns strictly NodeD (no outgoing links).
+    let d_outgoing = core
+        .get_link_graph(&LinkGraphRequest {
+            center_entity_id: Some("4gRpHd0006".to_owned()),
+            direction: Some(LinkGraphDirection::Outgoing),
+            max_hops: Some(3),
+            ..LinkGraphRequest::default()
+        })
+        .expect("outgoing local graph from leaf");
+    assert_eq!(d_outgoing.direction, Some(LinkGraphDirection::Outgoing));
+    assert_eq!(d_outgoing.nodes.len(), 1);
+    assert_eq!(d_outgoing.nodes[0].id, "4gRpHd0006");
+
+    // Incoming-only from leaf NodeD walks backwards: D(0) <- C(1) <- B(2) <- HubA(3).
+    let d_incoming = core
+        .get_link_graph(&LinkGraphRequest {
+            center_entity_id: Some("4gRpHd0006".to_owned()),
+            direction: Some(LinkGraphDirection::Incoming),
+            max_hops: Some(3),
+            ..LinkGraphRequest::default()
+        })
+        .expect("incoming local graph from leaf");
+    assert_eq!(d_incoming.direction, Some(LinkGraphDirection::Incoming));
+    let incoming_dist: HashMap<&str, Option<usize>> = d_incoming
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.hop_distance))
+        .collect();
+    assert_eq!(incoming_dist.get("4gRpHd0006"), Some(&Some(0)));
+    assert_eq!(incoming_dist.get("4gRpHc0003"), Some(&Some(1)));
+    assert_eq!(incoming_dist.get("4gRpHb0002"), Some(&Some(2)));
+    assert_eq!(incoming_dist.get("4gRpHa0001"), Some(&Some(3)));
+    assert!(
+        !incoming_dist.contains_key("4gRpHs0004"),
+        "incoming-only BFS from NodeD must not follow HubA's outgoing edge to StubS"
+    );
+
+    // Outgoing-only from StubS returns only StubS (HubA links into StubS, not out of it).
+    let stub_outgoing = core
+        .get_link_graph(&LinkGraphRequest {
+            center_entity_id: Some("4gRpHs0004".to_owned()),
+            direction: Some(LinkGraphDirection::Outgoing),
+            max_hops: Some(2),
+            ..LinkGraphRequest::default()
+        })
+        .expect("outgoing local graph from stub");
+    assert_eq!(stub_outgoing.nodes.len(), 1);
+    assert_eq!(stub_outgoing.nodes[0].id, "4gRpHs0004");
+
+    // Unresolved links are capped at MAX_GRAPH_UNRESOLVED_LINKS.
+    let mut broken_body = String::new();
+    for index in 0..(MAX_GRAPH_UNRESOLVED_LINKS + 25) {
+        let _ = write!(broken_body, " [[9mIs{index:06}]]");
+    }
+    fs::write(
+        vault_dir.join("ManyBroken.nom"),
+        format!(
+            "NOM 1.0.0\n\ndocument 4mAnYbRk01 2026-12-29T19:00:00Z {{\n    doc_spec 0.1.0\n    text b1 2026-12-29T19:00:00Z {{\n        body \"{broken_body}\"\n    }}\n}}\n"
+        ),
+    )
+    .expect("write many broken links doc");
+    core.rebuild_index().expect("rebuild index");
+    let capped_broken = core
+        .get_link_graph(&LinkGraphRequest::default())
+        .expect("global graph with many broken links");
+    assert_eq!(
+        capped_broken.unresolved_links.len(),
+        MAX_GRAPH_UNRESOLVED_LINKS
+    );
+    assert!(capped_broken.unresolved_link_count >= MAX_GRAPH_UNRESOLVED_LINKS + 25);
+
+    // Local mode unresolved links are also strictly bounded to MAX_GRAPH_UNRESOLVED_LINKS.
+    let local_capped_broken = core
+        .get_link_graph(&LinkGraphRequest {
+            center_entity_id: Some("4mAnYbRk01".to_owned()),
+            max_hops: Some(1),
+            ..LinkGraphRequest::default()
+        })
+        .expect("local graph with many broken links");
+    assert_eq!(
+        local_capped_broken.unresolved_links.len(),
+        MAX_GRAPH_UNRESOLVED_LINKS
+    );
+
+    // Excluded paths must never leak into nodes, edges, or unresolved_links sources.
+    fs::create_dir_all(vault_dir.join("private")).expect("create private dir");
+    fs::write(
+        vault_dir.join("private/Secret.nom"),
+        "NOM 1.0.0\n\ndocument 4sEcReT001 2026-12-29T19:00:00Z {\n    doc_spec 0.1.0\n    text b1 2026-12-29T19:00:00Z {\n        body \"Links to [[4gRpHa0001]] and missing [[9sEcBrK001]]\"\n    }\n}\n",
+    )
+    .expect("write excluded doc");
+    core.set_config_option(
+        stratomicon_core::ConfigScope::module("core").expect("valid core scope"),
+        "excluded_paths",
+        stratomicon_core::ConfigValue::StringList(vec!["private/".to_owned()]),
+    )
+    .expect("set excluded_paths");
+    core.rebuild_index().expect("rebuild index with exclusions");
+    let after_exclude = core
+        .get_link_graph(&LinkGraphRequest::default())
+        .expect("graph after exclusions");
+    assert!(
+        after_exclude
+            .nodes
+            .iter()
+            .all(|node| node.id != "4sEcReT001"),
+        "excluded entities must never appear in graph nodes"
+    );
+    assert!(
+        after_exclude
+            .unresolved_links
+            .iter()
+            .all(|entry| entry.source_id != "4sEcReT001" && entry.target_entity_id != "9sEcBrK001"),
+        "excluded entity links must never appear in unresolved_links"
+    );
 
     let _ = fs::remove_dir_all(vault_dir);
 }

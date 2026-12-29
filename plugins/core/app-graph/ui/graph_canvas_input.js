@@ -44,10 +44,15 @@ const ZOOM_BUTTON_FACTOR = 1.24;
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
  *   layout: GraphLayoutState,
  *   onCameraChanged?: () => void,
+ *   onCanvasContextMenu?: (clientX: number, clientY: number, event?: Event) => void,
+ *   onFocusSearch?: () => void,
+ *   onNavigateHistory?: (delta: -1 | 1) => void,
  *   onNodeContextMenu: (node: GraphViewNode, clientX: number, clientY: number, event?: Event) => void,
  *   onNodePinnedChanged?: (nodeId: string, pinned: boolean, coord?: { x: number, y: number }) => void,
  *   onOpenNode: (node: GraphViewNode, options: { newWindow: boolean }) => void,
  *   onSelectNode: (nodeId: string | null) => void,
+ *   onStepLocalHops?: (delta: -1 | 1) => void,
+ *   onToggleLabels?: () => void,
  *   renderFrame: () => void,
  *   requestFrame: () => void,
  *   setDraggedNodeId: (nodeId: string | null) => void,
@@ -73,10 +78,15 @@ export function createGraphCanvasInputController(options) {
         globalObject,
         layout,
         onCameraChanged,
+        onCanvasContextMenu,
+        onFocusSearch,
+        onNavigateHistory,
         onNodeContextMenu,
         onNodePinnedChanged,
         onOpenNode,
         onSelectNode,
+        onStepLocalHops,
+        onToggleLabels,
         renderFrame,
         requestFrame,
         setDraggedNodeId,
@@ -129,25 +139,57 @@ export function createGraphCanvasInputController(options) {
             metaRow.className = "app-graph-tooltip-meta";
             const statusParts = [
                 node.directive,
+                node.folderDisplay,
                 `${node.incomingLinkCount} in`,
                 `${node.outgoingLinkCount} out`,
             ];
             if (node.isStub) {
-                statusParts.push("Stub (0 blocks)");
+                statusParts.push("Stub");
             }
             if (node.isOrphan) {
-                statusParts.push("Orphan (0 links)");
+                statusParts.push("Orphan");
             }
             metaRow.textContent = statusParts.join(" · ");
-            tooltipElement.replaceChildren(titleRow, metaRow);
+
+            /** @type {Array<string>} */
+            const extraParts = [];
+            if (typeof node.modified === "string" && node.modified.length >= 10) {
+                extraParts.push(node.modified.slice(0, 10));
+            }
+            if (node.validationErrorCount > 0) {
+                extraParts.push(
+                    `${node.validationErrorCount} ${node.validationErrorCount === 1 ? "error" : "errors"}`
+                );
+            } else if (node.validationWarningCount > 0) {
+                extraParts.push(
+                    `${node.validationWarningCount} ${node.validationWarningCount === 1 ? "warning" : "warnings"}`
+                );
+            }
+            if (Array.isArray(node.tags) && node.tags.length > 0) {
+                extraParts.push(
+                    node.tags
+                        .slice(0, 3)
+                        .map((tag) => `#${tag}`)
+                        .join(" ")
+                );
+            }
+
+            if (extraParts.length > 0) {
+                const extraRow = documentObject.createElement("div");
+                extraRow.className = "app-graph-tooltip-extra";
+                extraRow.textContent = extraParts.join(" · ");
+                tooltipElement.replaceChildren(titleRow, metaRow, extraRow);
+            } else {
+                tooltipElement.replaceChildren(titleRow, metaRow);
+            }
         }
         tooltipElement.hidden = false;
 
         const viewport = getViewport();
-        const preferLeft = screenX > viewport.width - 230 ? screenX - 224 : screenX + 16;
-        const preferTop = screenY > viewport.height - 76 ? screenY - 58 : screenY + 16;
-        const clampedLeft = Math.max(8, Math.min(viewport.width - 210, preferLeft));
-        const clampedTop = Math.max(8, Math.min(viewport.height - 64, preferTop));
+        const preferLeft = screenX > viewport.width - 260 ? screenX - 248 : screenX + 16;
+        const preferTop = screenY > viewport.height - 96 ? screenY - 76 : screenY + 16;
+        const clampedLeft = Math.max(8, Math.min(viewport.width - 220, preferLeft));
+        const clampedTop = Math.max(8, Math.min(viewport.height - 76, preferTop));
         tooltipElement.style.left = `${Math.round(clampedLeft)}px`;
         tooltipElement.style.top = `${Math.round(clampedTop)}px`;
     };
@@ -457,6 +499,10 @@ export function createGraphCanvasInputController(options) {
             getHoveredNodeId() ?? getSelectedNodeId()
         );
         if (!hitNode) {
+            if (typeof onCanvasContextMenu === "function") {
+                event.preventDefault();
+                onCanvasContextMenu(event.clientX, event.clientY, event);
+            }
             return;
         }
         const viewNode = currentViewModel.nodeById.get(hitNode.id);
@@ -472,7 +518,22 @@ export function createGraphCanvasInputController(options) {
 
     const handleKeyDown = (event) => {
         const currentViewModel = getCurrentViewModel();
-        if (!currentViewModel) {
+        if (!currentViewModel || isEditableKeyTarget(event.target)) {
+            return;
+        }
+        if (event.altKey && !event.ctrlKey && !event.metaKey) {
+            if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                onNavigateHistory?.(-1);
+                return;
+            }
+            if (event.key === "ArrowRight") {
+                event.preventDefault();
+                onNavigateHistory?.(1);
+                return;
+            }
+        }
+        if (event.ctrlKey || event.metaKey || event.altKey) {
             return;
         }
         if (event.key === "+" || event.key === "=") {
@@ -485,14 +546,34 @@ export function createGraphCanvasInputController(options) {
             zoomBy(1 / ZOOM_BUTTON_FACTOR);
             return;
         }
-        if (event.key === "0") {
+        if (event.key === "0" || event.key === "f" || event.key === "F") {
             event.preventDefault();
             fitView();
             return;
         }
-        if (event.key === " ") {
+        if (event.key === " " || event.key === "p" || event.key === "P") {
             event.preventDefault();
             setPaused(!layout.paused);
+            return;
+        }
+        if (event.key === "l" || event.key === "L") {
+            event.preventDefault();
+            onToggleLabels?.();
+            return;
+        }
+        if (event.key === "[") {
+            event.preventDefault();
+            onStepLocalHops?.(-1);
+            return;
+        }
+        if (event.key === "]") {
+            event.preventDefault();
+            onStepLocalHops?.(1);
+            return;
+        }
+        if (event.key === "/") {
+            event.preventDefault();
+            onFocusSearch?.();
             return;
         }
         const selectedId = getSelectedNodeId();
@@ -523,18 +604,17 @@ export function createGraphCanvasInputController(options) {
                 return;
             }
             event.preventDefault();
-            const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
-            const currentIndex =
-                selectedId !== null
-                    ? currentViewModel.nodes.findIndex((node) => node.id === selectedId)
-                    : -1;
-            const total = currentViewModel.nodes.length;
-            const nextIndex =
-                currentIndex < 0 ? 0 : (currentIndex + (forward ? 1 : -1) + total) % total;
-            const nextNode = currentViewModel.nodes[nextIndex];
-            setSelectedNodeId(nextNode.id);
-            onSelectNode(nextNode.id);
-            centerOnNode(nextNode.id);
+            const nextNode = selectSpatialArrowNode(
+                currentViewModel,
+                layout,
+                selectedId,
+                event.key
+            );
+            if (nextNode) {
+                setSelectedNodeId(nextNode.id);
+                onSelectNode(nextNode.id);
+                centerOnNode(nextNode.id);
+            }
         }
     };
 
@@ -572,6 +652,73 @@ function computeTouchMidpoint(points) {
 function computeTouchPinchDistance(points) {
     const values = [...points.values()];
     return Math.hypot(values[1].x - values[0].x, values[1].y - values[0].y);
+}
+
+function isEditableKeyTarget(target) {
+    if (!target || typeof target !== "object") {
+        return false;
+    }
+    const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+    return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target.isContentEditable)
+    );
+}
+
+function selectSpatialArrowNode(viewModel, layout, selectedId, arrowKey) {
+    if (viewModel.nodes.length === 0) {
+        return null;
+    }
+    const currentIndex =
+        selectedId !== null ? layout.nodeIndexById.get(selectedId) : undefined;
+    if (currentIndex !== undefined && layout.nodes[currentIndex]) {
+        const origin = layout.nodes[currentIndex];
+        const dirX = arrowKey === "ArrowRight" ? 1 : arrowKey === "ArrowLeft" ? -1 : 0;
+        const dirY = arrowKey === "ArrowDown" ? 1 : arrowKey === "ArrowUp" ? -1 : 0;
+        const neighbors = viewModel.neighborsById.get(origin.id) ?? null;
+
+        /** @type {GraphViewNode | null} */
+        let bestCandidate = null;
+        let bestScore = Number.POSITIVE_INFINITY;
+
+        for (const candidateLayout of layout.nodes) {
+            if (candidateLayout.id === origin.id) {
+                continue;
+            }
+            const candidateView = viewModel.nodeById.get(candidateLayout.id);
+            if (!candidateView) {
+                continue;
+            }
+            const deltaX = candidateLayout.x - origin.x;
+            const deltaY = candidateLayout.y - origin.y;
+            const dist = Math.hypot(deltaX, deltaY);
+            if (dist < 0.01) {
+                continue;
+            }
+            const alignment = (deltaX * dirX + deltaY * dirY) / dist;
+            if (alignment < 0.35) {
+                continue;
+            }
+            const neighborBonus = neighbors !== null && neighbors.has(candidateLayout.id) ? 0.45 : 1;
+            const score = (dist / alignment) * neighborBonus;
+            if (score < bestScore) {
+                bestScore = score;
+                bestCandidate = candidateView;
+            }
+        }
+        if (bestCandidate !== null) {
+            return bestCandidate;
+        }
+    }
+
+    const forward = arrowKey === "ArrowRight" || arrowKey === "ArrowDown";
+    const listIndex =
+        selectedId !== null ? viewModel.nodes.findIndex((node) => node.id === selectedId) : -1;
+    const total = viewModel.nodes.length;
+    const nextIndex = listIndex < 0 ? 0 : (listIndex + (forward ? 1 : -1) + total) % total;
+    return viewModel.nodes[nextIndex] ?? null;
 }
 
 function registerListener(disposers, target, eventType, listener, listenerOptions) {

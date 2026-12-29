@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     BacklinkEntry, CoreError, CreateEntityRequest, EntityDetail, EntityFilter, EntityPage,
-    EntitySummary, IndexHealthSnapshot, IndexRepairReport, IndexStats, LinkGraph, LinkGraphEdge,
-    LinkGraphNode, LinkGraphRequest, NomDiagnostic, OutgoingLinkEntry, RawNomSaveResult,
-    RawNomValidation,
+    EntitySummary, IndexHealthSnapshot, IndexRepairReport, IndexStats, LinkGraph,
+    LinkGraphDirection, LinkGraphEdge, LinkGraphNode, LinkGraphRequest, LinkGraphUnresolvedLink,
+    NomDiagnostic, OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
 };
 
 use crate::nom_ast::{self, NomBlockDto, NomFieldDto, NomFileDto};
@@ -381,12 +381,37 @@ impl From<IndexStats> for IndexStatsDto {
     }
 }
 
+/// Traversal direction DTO applied during local `N`-hop BFS neighborhood expansion.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkGraphDirectionDto {
+    /// Traverse both outgoing and incoming links.
+    #[default]
+    Both,
+    /// Traverse only incoming backlinks.
+    Incoming,
+    /// Traverse only outgoing forward links.
+    Outgoing,
+}
+
+impl From<LinkGraphDirectionDto> for LinkGraphDirection {
+    fn from(dto: LinkGraphDirectionDto) -> Self {
+        match dto {
+            LinkGraphDirectionDto::Both => Self::Both,
+            LinkGraphDirectionDto::Incoming => Self::Incoming,
+            LinkGraphDirectionDto::Outgoing => Self::Outgoing,
+        }
+    }
+}
+
 /// Entity-blind vault link graph snapshot DTO returned by `get_link_graph`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkGraphDto {
     /// Center entity ID when this graph represents a local `N`-hop neighborhood (`None` for global).
     pub center_entity_id: Option<String>,
+    /// Effective local BFS traversal direction (`"both"`, `"incoming"`, `"outgoing"`, or `None`).
+    pub direction: Option<&'static str>,
     /// Deduplicated directed inter-document edges whose endpoints are both present in `nodes`.
     pub edges: Vec<LinkGraphEdgeDto>,
     /// Observable `SQLite` index consistency status (`"current"`, `"dirty"`, `"rebuilding"`, `"degraded"`).
@@ -403,12 +428,15 @@ pub struct LinkGraphDto {
     pub truncated: bool,
     /// Total indexed links across the vault whose target entity ID does not exist in `entities`.
     pub unresolved_link_count: usize,
+    /// Bounded deduplicated unresolved link details (scoped to `nodes` in local mode).
+    pub unresolved_links: Vec<LinkGraphUnresolvedLinkDto>,
 }
 
 impl From<LinkGraph> for LinkGraphDto {
     fn from(graph: LinkGraph) -> Self {
         Self {
             center_entity_id: graph.center_entity_id,
+            direction: graph.direction.map(LinkGraphDirection::as_str),
             edges: graph
                 .edges
                 .into_iter()
@@ -425,6 +453,11 @@ impl From<LinkGraph> for LinkGraphDto {
             total_entity_count: graph.total_entity_count,
             truncated: graph.truncated,
             unresolved_link_count: graph.unresolved_link_count,
+            unresolved_links: graph
+                .unresolved_links
+                .into_iter()
+                .map(LinkGraphUnresolvedLinkDto::from)
+                .collect(),
         }
     }
 }
@@ -467,18 +500,24 @@ pub struct LinkGraphNodeDto {
     pub directive: String,
     /// Direct entity fields in declaration order (projected by `select_fields` when specified).
     pub fields: Vec<NomFieldDto>,
-    /// Minimum undirected link hop distance from `center_entity_id` (`None` in global mode).
+    /// Minimum link hop distance from `center_entity_id` (`None` in global mode).
     pub hop_distance: Option<usize>,
     /// Immutable 10-character Base62 `<entity_id>`.
     pub id: String,
     /// Total resolved incoming inter-document links targeting this entity across the full vault.
     pub incoming_link_count: usize,
+    /// Canonical UTC ISO-8601 entity modified timestamp from the `.nom` header.
+    pub modified: String,
     /// Total resolved outgoing inter-document links emitted by this entity across the full vault.
     pub outgoing_link_count: usize,
     /// Normalized relative `.nom` file path inside the active vault.
     pub relative_path: String,
     /// Display title derived from the `.nom` filename stem.
     pub title_plain: String,
+    /// Number of Layer 2 validation error diagnostics indexed for this entity.
+    pub validation_error_count: usize,
+    /// Number of Layer 2 validation warning diagnostics indexed for this entity.
+    pub validation_warning_count: usize,
 }
 
 impl From<LinkGraphNode> for LinkGraphNodeDto {
@@ -490,9 +529,12 @@ impl From<LinkGraphNode> for LinkGraphNodeDto {
             hop_distance: node.hop_distance,
             id: node.id,
             incoming_link_count: node.incoming_link_count,
+            modified: node.modified,
             outgoing_link_count: node.outgoing_link_count,
             relative_path: node.relative_path,
             title_plain: node.title_plain,
+            validation_error_count: node.validation_error_count,
+            validation_warning_count: node.validation_warning_count,
         }
     }
 }
@@ -504,10 +546,13 @@ pub struct LinkGraphRequestDto {
     /// Optional center `<entity_id>` for a local `N`-hop neighborhood (`None` for global graph).
     #[serde(default)]
     pub center_entity_id: Option<String>,
+    /// Local BFS traversal direction (`"both"`, `"incoming"`, or `"outgoing"`; defaults to `"both"`).
+    #[serde(default)]
+    pub direction: Option<LinkGraphDirectionDto>,
     /// Whether zero-degree entities are included in global mode (defaults to `true`).
     #[serde(default)]
     pub include_orphans: Option<bool>,
-    /// Local undirected neighborhood hop depth (`1..=5`, defaults to `1` when centered).
+    /// Local neighborhood hop depth (`1..=5`, defaults to `1` when centered).
     #[serde(default)]
     pub max_hops: Option<usize>,
     /// Maximum nodes returned (`1..=5000`, defaults to `2000`).
@@ -522,10 +567,39 @@ impl From<LinkGraphRequestDto> for LinkGraphRequest {
     fn from(dto: LinkGraphRequestDto) -> Self {
         Self {
             center_entity_id: dto.center_entity_id,
+            direction: dto.direction.map(LinkGraphDirection::from),
             include_orphans: dto.include_orphans,
             max_hops: dto.max_hops,
             max_nodes: dto.max_nodes,
             select_fields: dto.select_fields,
+        }
+    }
+}
+
+/// Deduplicated unresolved link DTO inside [`LinkGraphDto`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkGraphUnresolvedLinkDto {
+    /// Total unresolved link occurrences from `source_id` targeting `target_entity_id`.
+    pub count: usize,
+    /// True when at least one unresolved `field_ref` link targets `target_entity_id`.
+    pub has_field_ref: bool,
+    /// True when at least one unresolved `inline` `[[...]]` link targets `target_entity_id`.
+    pub has_inline: bool,
+    /// Stable 10-character Base62 `<entity_id>` of the linking indexed entity.
+    pub source_id: String,
+    /// Target `<entity_id>` absent from `entities`.
+    pub target_entity_id: String,
+}
+
+impl From<LinkGraphUnresolvedLink> for LinkGraphUnresolvedLinkDto {
+    fn from(entry: LinkGraphUnresolvedLink) -> Self {
+        Self {
+            count: entry.count,
+            has_field_ref: entry.has_field_ref,
+            has_inline: entry.has_inline,
+            source_id: entry.source_id,
+            target_entity_id: entry.target_entity_id,
         }
     }
 }

@@ -22,7 +22,11 @@
  *   edgeColor: string,
  *   edgeDimmedColor: string,
  *   edgeIncidentColor: string,
+ *   edgeIncomingColor: string,
+ *   edgeMutualColor: string,
  *   edgeNormalColor: string,
+ *   edgeOutgoingColor: string,
+ *   edgePathColor: string,
  *   fontMono: string,
  *   fontSans: string,
  *   labelColor: string,
@@ -178,6 +182,10 @@ export function readGraphThemePalette(documentObject, globalObject, uiTheme) {
     const edgeNormalColor = withResolvedAlpha(edgeColor, theme === "dark" ? 0.34 : 0.42);
     const edgeDimmedColor = withResolvedAlpha(edgeColor, theme === "dark" ? 0.08 : 0.1);
     const edgeIncidentColor = withResolvedAlpha(accent, 0.88);
+    const edgeIncomingColor = withResolvedAlpha(success, 0.88);
+    const edgeOutgoingColor = withResolvedAlpha(accent, 0.9);
+    const edgeMutualColor = withResolvedAlpha(template, 0.9);
+    const edgePathColor = withResolvedAlpha(warn, 0.95);
     const labelColor = blendResolvedColors(
         textMuted,
         text,
@@ -197,7 +205,11 @@ export function readGraphThemePalette(documentObject, globalObject, uiTheme) {
         edgeColor,
         edgeDimmedColor,
         edgeIncidentColor,
+        edgeIncomingColor,
+        edgeMutualColor,
         edgeNormalColor,
+        edgeOutgoingColor,
+        edgePathColor,
         fontMono,
         fontSans,
         labelColor,

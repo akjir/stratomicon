@@ -60,11 +60,18 @@
     gap: 6px;
 }
 
-.app-graph-hops-select {
+.app-graph-hops-select,
+.app-graph-direction-select {
     width: auto;
     min-width: 82px;
     padding: 3px 24px 3px 8px;
     font-size: 12px;
+}
+
+.app-graph-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
 }
 
 .app-graph-center-pill {
@@ -128,6 +135,11 @@
     box-shadow: 0 0 0 1px var(--accent);
 }
 
+.app-graph-stage.is-drop-target {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
 .app-graph-canvas {
     display: block;
     width: 100%;
@@ -172,6 +184,15 @@
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     color: var(--text-muted);
+}
+
+.app-graph-tooltip-extra {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .app-graph-shape-key {
@@ -529,6 +550,12 @@
     color: var(--warn);
 }
 
+.app-graph-badge.is-danger {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
 .app-graph-badge.is-accent {
     border-color: var(--accent);
     background: var(--accent-soft);
@@ -577,6 +604,61 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+}
+
+.app-graph-settings-number {
+    width: 96px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.app-graph-search-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.app-graph-search-match-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.app-graph-color-field-host {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.app-graph-slider-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.app-graph-slider-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.app-graph-slider-label {
+    font-size: 12px;
+    color: var(--text);
+}
+
+.app-graph-slider-input {
+    width: 100%;
+    accent-color: var(--accent);
+}
+
+.app-graph-path-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
 }
 
 @container tile-window-body (max-width: 560px) {

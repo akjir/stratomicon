@@ -5,7 +5,8 @@
 //! `SQLite` v6 index (`entities`, `entity_fields`, and `links`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{Display, Formatter, Result as FmtResult, Write as _};
+use std::str::FromStr;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
@@ -36,6 +37,9 @@ pub const MAX_GRAPH_NODES: usize = 5_000;
 /// Hard upper bound on field names requested via [`LinkGraphRequest::select_fields`].
 pub const MAX_GRAPH_SELECT_FIELDS: usize = 64;
 
+/// Hard upper bound on deduplicated unresolved link entries returned in [`LinkGraph`].
+pub const MAX_GRAPH_UNRESOLVED_LINKS: usize = 200;
+
 /// Maximum entity IDs bound in one `IN (?, ...)` `SQLite` chunk to stay well below bind limits.
 const GRAPH_SQL_CHUNK_SIZE: usize = 200;
 
@@ -44,6 +48,8 @@ const GRAPH_SQL_CHUNK_SIZE: usize = 200;
 pub struct LinkGraph {
     /// Center entity ID when this graph represents a local `N`-hop neighborhood (`None` for global).
     pub center_entity_id: Option<String>,
+    /// Effective local BFS traversal direction (`None` for global).
+    pub direction: Option<LinkGraphDirection>,
     /// Deduplicated directed inter-document edges whose endpoints are both present in `nodes`.
     pub edges: Vec<LinkGraphEdge>,
     /// Observable `SQLite` index consistency status at the time this graph snapshot was read.
@@ -60,6 +66,53 @@ pub struct LinkGraph {
     pub truncated: bool,
     /// Total indexed links across the vault whose target entity ID does not exist in `entities`.
     pub unresolved_link_count: usize,
+    /// Bounded deduplicated unresolved link details (scoped to `nodes` in local mode).
+    pub unresolved_links: Vec<LinkGraphUnresolvedLink>,
+}
+
+/// Traversal direction applied during local `N`-hop BFS neighborhood expansion.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LinkGraphDirection {
+    /// Traverse both outgoing and incoming links (undirected neighborhood).
+    #[default]
+    Both,
+    /// Traverse only incoming backlinks (`source -> frontier`).
+    Incoming,
+    /// Traverse only outgoing forward links (`frontier -> target`).
+    Outgoing,
+}
+
+impl LinkGraphDirection {
+    /// Returns the canonical wire string representation for this direction.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Incoming => "incoming",
+            Self::Outgoing => "outgoing",
+        }
+    }
+}
+
+impl Display for LinkGraphDirection {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LinkGraphDirection {
+    type Err = CoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "both" => Ok(Self::Both),
+            "incoming" => Ok(Self::Incoming),
+            "outgoing" => Ok(Self::Outgoing),
+            _ => Err(CoreError::InvalidQuery {
+                detail: "Graph direction must be one of both, incoming, or outgoing.".to_owned(),
+            }),
+        }
+    }
 }
 
 /// Deduplicated directed link edge between two distinct indexed entities in [`LinkGraph`].
@@ -86,18 +139,24 @@ pub struct LinkGraphNode {
     pub directive: String,
     /// Direct entity fields in declaration order (projected by `select_fields` when specified).
     pub fields: Vec<FieldNode>,
-    /// Minimum undirected link hop distance from `center_entity_id` (`None` in global mode).
+    /// Minimum link hop distance from `center_entity_id` (`None` in global mode).
     pub hop_distance: Option<usize>,
     /// Immutable 10-character Base62 `<entity_id>`.
     pub id: String,
     /// Total resolved incoming inter-document links targeting this entity across the full vault.
     pub incoming_link_count: usize,
+    /// Canonical UTC ISO-8601 entity modified timestamp from the `.nom` header.
+    pub modified: String,
     /// Total resolved outgoing inter-document links emitted by this entity across the full vault.
     pub outgoing_link_count: usize,
     /// Normalized relative `.nom` file path inside the active vault.
     pub relative_path: String,
     /// Display title derived from the `.nom` filename stem.
     pub title_plain: String,
+    /// Number of Layer 2 validation error diagnostics indexed for this entity.
+    pub validation_error_count: usize,
+    /// Number of Layer 2 validation warning diagnostics indexed for this entity.
+    pub validation_warning_count: usize,
 }
 
 /// Parameters controlling [`crate::CoreApi::get_link_graph`] scope, bounds, and field projection.
@@ -105,14 +164,31 @@ pub struct LinkGraphNode {
 pub struct LinkGraphRequest {
     /// Optional center `<entity_id>` for a local `N`-hop neighborhood (`None` returns global graph).
     pub center_entity_id: Option<String>,
+    /// Local BFS traversal direction (`both`, `incoming`, or `outgoing`; defaults to `both`).
+    pub direction: Option<LinkGraphDirection>,
     /// Whether zero-degree entities are included in global mode (defaults to `true`).
     pub include_orphans: Option<bool>,
-    /// Local undirected neighborhood hop depth (`1..=MAX_GRAPH_HOPS`, defaults to `1` when centered).
+    /// Local neighborhood hop depth (`1..=MAX_GRAPH_HOPS`, defaults to `1` when centered).
     pub max_hops: Option<usize>,
     /// Maximum nodes returned (`1..=MAX_GRAPH_NODES`, defaults to [`DEFAULT_GRAPH_MAX_NODES`]).
     pub max_nodes: Option<usize>,
     /// Optional direct entity field allowlist (`None` returns all fields; `Some([])` returns none).
     pub select_fields: Option<Vec<String>>,
+}
+
+/// Deduplicated unresolved link entry referencing an entity ID absent from the active index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkGraphUnresolvedLink {
+    /// Total unresolved link occurrences from `source_id` targeting `target_entity_id`.
+    pub count: usize,
+    /// True when at least one unresolved `field_ref` link targets `target_entity_id`.
+    pub has_field_ref: bool,
+    /// True when at least one unresolved `inline` `[[...]]` link targets `target_entity_id`.
+    pub has_inline: bool,
+    /// Stable 10-character Base62 `<entity_id>` of the linking indexed entity.
+    pub source_id: String,
+    /// Target `<entity_id>` absent from `entities`.
+    pub target_entity_id: String,
 }
 
 /// Single decoded row returned by the batched `entity_fields` projection query.
@@ -127,6 +203,7 @@ struct EntityFieldRow {
 /// Validated, normalized request parameters for link-graph execution.
 struct ValidatedGraphRequest {
     center_entity_id: Option<String>,
+    direction: Option<LinkGraphDirection>,
     include_orphans: bool,
     max_hops: Option<usize>,
     max_nodes: usize,
@@ -160,7 +237,14 @@ pub(super) fn query_link_graph(
     let (mut nodes, nodes_truncated) = match validated.center_entity_id.as_deref() {
         Some(center_id) => {
             let max_hops = validated.max_hops.unwrap_or(DEFAULT_GRAPH_LOCAL_HOPS);
-            load_local_graph_nodes(connection, center_id, max_hops, validated.max_nodes)?
+            let direction = validated.direction.unwrap_or_default();
+            load_local_graph_nodes(
+                connection,
+                center_id,
+                max_hops,
+                direction,
+                validated.max_nodes,
+            )?
         }
         None => {
             load_global_graph_nodes(connection, validated.include_orphans, validated.max_nodes)?
@@ -169,6 +253,13 @@ pub(super) fn query_link_graph(
 
     attach_fields_to_graph_nodes(connection, &mut nodes, validated.select_fields.as_deref())?;
     let (edges, edges_truncated, loaded_edge_count) = load_graph_edges(connection, &nodes)?;
+    let unresolved_links = if unresolved_link_count == 0 {
+        Vec::new()
+    } else if validated.center_entity_id.is_some() {
+        load_local_unresolved_links(connection, &nodes)?
+    } else {
+        load_global_unresolved_links(connection)?
+    };
     let truncated = nodes_truncated || edges_truncated;
 
     // In non-truncated global queries, every entity with at least one resolved link is present
@@ -193,6 +284,7 @@ pub(super) fn query_link_graph(
 
     Ok(LinkGraph {
         center_entity_id: validated.center_entity_id,
+        direction: validated.direction,
         edges,
         index_status,
         max_hops: validated.max_hops,
@@ -201,6 +293,7 @@ pub(super) fn query_link_graph(
         total_entity_count,
         truncated,
         unresolved_link_count,
+        unresolved_links,
     })
 }
 
@@ -294,61 +387,72 @@ fn attach_fields_chunk(
     Ok(())
 }
 
-/// Fetches distinct 1-hop undirected resolved neighbors for one bounded frontier chunk.
+/// Fetches distinct 1-hop resolved neighbors for one bounded frontier chunk according to `direction`.
 fn fetch_frontier_neighbors(
     connection: &Connection,
     frontier_chunk: &[String],
+    direction: LinkGraphDirection,
     distances: &HashMap<String, usize>,
     next_candidates: &mut BTreeSet<String>,
 ) -> Result<(), CoreError> {
-    let outgoing_sql = format!(
-        "SELECT DISTINCT l.target_entity_id
-         FROM links l
-         INNER JOIN entities dst ON dst.id = l.target_entity_id
-         WHERE l.source_entity_id IN ({})
-           AND l.target_entity_id != l.source_entity_id",
-        build_placeholder_list(frontier_chunk.len())
-    );
-    let outgoing_params: Vec<SqlValue> = frontier_chunk
-        .iter()
-        .map(|entity_id| SqlValue::Text(entity_id.clone()))
-        .collect();
-    let mut outgoing_stmt = connection
-        .prepare(&outgoing_sql)
-        .map_err(wrap_sqlite_error)?;
-    let outgoing_rows = outgoing_stmt
-        .query_map(params_from_iter(outgoing_params), |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(wrap_sqlite_error)?;
-    for target_id in collect_rows(outgoing_rows)? {
-        if !distances.contains_key(&target_id) {
-            next_candidates.insert(target_id);
+    if matches!(
+        direction,
+        LinkGraphDirection::Both | LinkGraphDirection::Outgoing
+    ) {
+        let outgoing_sql = format!(
+            "SELECT DISTINCT l.target_entity_id
+             FROM links l
+             INNER JOIN entities dst ON dst.id = l.target_entity_id
+             WHERE l.source_entity_id IN ({})
+               AND l.target_entity_id != l.source_entity_id",
+            build_placeholder_list(frontier_chunk.len())
+        );
+        let outgoing_params: Vec<SqlValue> = frontier_chunk
+            .iter()
+            .map(|entity_id| SqlValue::Text(entity_id.clone()))
+            .collect();
+        let mut outgoing_stmt = connection
+            .prepare(&outgoing_sql)
+            .map_err(wrap_sqlite_error)?;
+        let outgoing_rows = outgoing_stmt
+            .query_map(params_from_iter(outgoing_params), |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(wrap_sqlite_error)?;
+        for target_id in collect_rows(outgoing_rows)? {
+            if !distances.contains_key(&target_id) {
+                next_candidates.insert(target_id);
+            }
         }
     }
 
-    let incoming_sql = format!(
-        "SELECT DISTINCT l.source_entity_id
-         FROM links l
-         WHERE l.target_entity_id IN ({})
-           AND l.source_entity_id != l.target_entity_id",
-        build_placeholder_list(frontier_chunk.len())
-    );
-    let incoming_params: Vec<SqlValue> = frontier_chunk
-        .iter()
-        .map(|entity_id| SqlValue::Text(entity_id.clone()))
-        .collect();
-    let mut incoming_stmt = connection
-        .prepare(&incoming_sql)
-        .map_err(wrap_sqlite_error)?;
-    let incoming_rows = incoming_stmt
-        .query_map(params_from_iter(incoming_params), |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(wrap_sqlite_error)?;
-    for source_id in collect_rows(incoming_rows)? {
-        if !distances.contains_key(&source_id) {
-            next_candidates.insert(source_id);
+    if matches!(
+        direction,
+        LinkGraphDirection::Both | LinkGraphDirection::Incoming
+    ) {
+        let incoming_sql = format!(
+            "SELECT DISTINCT l.source_entity_id
+             FROM links l
+             WHERE l.target_entity_id IN ({})
+               AND l.source_entity_id != l.target_entity_id",
+            build_placeholder_list(frontier_chunk.len())
+        );
+        let incoming_params: Vec<SqlValue> = frontier_chunk
+            .iter()
+            .map(|entity_id| SqlValue::Text(entity_id.clone()))
+            .collect();
+        let mut incoming_stmt = connection
+            .prepare(&incoming_sql)
+            .map_err(wrap_sqlite_error)?;
+        let incoming_rows = incoming_stmt
+            .query_map(params_from_iter(incoming_params), |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(wrap_sqlite_error)?;
+        for source_id in collect_rows(incoming_rows)? {
+            if !distances.contains_key(&source_id) {
+                next_candidates.insert(source_id);
+            }
         }
     }
     Ok(())
@@ -385,6 +489,9 @@ fn fetch_local_nodes_chunk(
              e.directive,
              e.title_plain,
              e.block_count,
+             e.modified,
+             e.validation_error_count,
+             e.validation_warning_count,
              COALESCE(ic.cnt, 0) AS incoming_link_count,
              COALESCE(oc.cnt, 0) AS outgoing_link_count
          FROM entities e
@@ -443,6 +550,9 @@ fn load_global_graph_nodes(
              e.directive,
              e.title_plain,
              e.block_count,
+             e.modified,
+             e.validation_error_count,
+             e.validation_warning_count,
              COALESCE(ic.cnt, 0) AS incoming_link_count,
              COALESCE(oc.cnt, 0) AS outgoing_link_count
          FROM entities e
@@ -468,6 +578,34 @@ fn load_global_graph_nodes(
         nodes.truncate(max_nodes);
     }
     Ok((nodes, truncated))
+}
+
+/// Loads up to [`MAX_GRAPH_UNRESOLVED_LINKS`] deduplicated vault-wide unresolved link records.
+fn load_global_unresolved_links(
+    connection: &Connection,
+) -> Result<Vec<LinkGraphUnresolvedLink>, CoreError> {
+    let limit = i64::try_from(MAX_GRAPH_UNRESOLVED_LINKS).unwrap_or(i64::MAX);
+    let mut statement = connection
+        .prepare(
+            "SELECT
+                 l.source_entity_id,
+                 l.target_entity_id,
+                 COUNT(*) AS cnt,
+                 MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
+                 MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
+             FROM links l
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM entities dst WHERE dst.id = l.target_entity_id
+             )
+             GROUP BY l.source_entity_id, l.target_entity_id
+             ORDER BY cnt DESC, l.source_entity_id ASC, l.target_entity_id ASC
+             LIMIT ?1",
+        )
+        .map_err(wrap_sqlite_error)?;
+    let rows = statement
+        .query_map(params![limit], map_unresolved_link_row)
+        .map_err(wrap_sqlite_error)?;
+    collect_rows(rows)
 }
 
 /// Loads all deduplicated resolved directed edges strictly connecting entities in `nodes`.
@@ -526,11 +664,12 @@ fn load_graph_edges(
     Ok((edges, truncated, total_loaded))
 }
 
-/// Runs a bounded undirected BFS from `center_id` up to `max_hops` over `links` indexes.
+/// Runs a bounded BFS from `center_id` up to `max_hops` over `links` indexes honoring `direction`.
 fn load_local_graph_nodes(
     connection: &Connection,
     center_id: &str,
     max_hops: usize,
+    direction: LinkGraphDirection,
     max_nodes: usize,
 ) -> Result<(Vec<LinkGraphNode>, bool), CoreError> {
     let center_exists: Option<i64> = connection
@@ -554,7 +693,13 @@ fn load_local_graph_nodes(
         }
         let mut next_candidates = BTreeSet::new();
         for chunk in frontier.chunks(GRAPH_SQL_CHUNK_SIZE) {
-            fetch_frontier_neighbors(connection, chunk, &distances, &mut next_candidates)?;
+            fetch_frontier_neighbors(
+                connection,
+                chunk,
+                direction,
+                &distances,
+                &mut next_candidates,
+            )?;
         }
         if next_candidates.is_empty() {
             break;
@@ -600,6 +745,67 @@ fn load_local_graph_nodes(
     });
 
     Ok((nodes, truncated))
+}
+
+/// Loads up to [`MAX_GRAPH_UNRESOLVED_LINKS`] deduplicated unresolved links emitted by `nodes`.
+fn load_local_unresolved_links(
+    connection: &Connection,
+    nodes: &[LinkGraphNode],
+) -> Result<Vec<LinkGraphUnresolvedLink>, CoreError> {
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunk_limit = i64::try_from(MAX_GRAPH_UNRESOLVED_LINKS).unwrap_or(i64::MAX);
+    let mut unresolved = Vec::with_capacity(MAX_GRAPH_UNRESOLVED_LINKS);
+    for chunk in nodes.chunks(GRAPH_SQL_CHUNK_SIZE) {
+        let placeholders = build_placeholder_list(chunk.len());
+        let sql = format!(
+            "SELECT
+                 l.source_entity_id,
+                 l.target_entity_id,
+                 COUNT(*) AS cnt,
+                 MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
+                 MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
+             FROM links l
+             WHERE l.source_entity_id IN ({placeholders})
+               AND NOT EXISTS (
+                   SELECT 1 FROM entities dst WHERE dst.id = l.target_entity_id
+               )
+             GROUP BY l.source_entity_id, l.target_entity_id
+             ORDER BY cnt DESC, l.source_entity_id ASC, l.target_entity_id ASC
+             LIMIT ?"
+        );
+        let mut parameters: Vec<SqlValue> = Vec::with_capacity(chunk.len().saturating_add(1));
+        for node in chunk {
+            parameters.push(SqlValue::Text(node.id.clone()));
+        }
+        parameters.push(SqlValue::Integer(chunk_limit));
+        let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params_from_iter(parameters), map_unresolved_link_row)
+            .map_err(wrap_sqlite_error)?;
+        unresolved.extend(collect_rows(rows)?);
+        if unresolved.len() > MAX_GRAPH_UNRESOLVED_LINKS {
+            unresolved.sort_unstable_by(|left, right| {
+                right
+                    .count
+                    .cmp(&left.count)
+                    .then_with(|| left.source_id.cmp(&right.source_id))
+                    .then_with(|| left.target_entity_id.cmp(&right.target_entity_id))
+            });
+            unresolved.truncate(MAX_GRAPH_UNRESOLVED_LINKS);
+        }
+    }
+
+    unresolved.sort_unstable_by(|left, right| {
+        right
+            .count
+            .cmp(&left.count)
+            .then_with(|| left.source_id.cmp(&right.source_id))
+            .then_with(|| left.target_entity_id.cmp(&right.target_entity_id))
+    });
+    unresolved.truncate(MAX_GRAPH_UNRESOLVED_LINKS);
+    Ok(unresolved)
 }
 
 /// Builds a comma-separated numbered placeholder list (`?1,?2,...`) of length `count`.
@@ -665,8 +871,10 @@ fn map_link_graph_node_row(
     hop_distance: Option<usize>,
 ) -> Result<LinkGraphNode, rusqlite::Error> {
     let block_count_i64: i64 = row.get(4)?;
-    let incoming_i64: i64 = row.get(5)?;
-    let outgoing_i64: i64 = row.get(6)?;
+    let validation_error_i64: i64 = row.get(6)?;
+    let validation_warning_i64: i64 = row.get(7)?;
+    let incoming_i64: i64 = row.get(8)?;
+    let outgoing_i64: i64 = row.get(9)?;
     Ok(LinkGraphNode {
         block_count: usize::try_from(block_count_i64).unwrap_or(0),
         directive: row.get(2)?,
@@ -674,9 +882,26 @@ fn map_link_graph_node_row(
         hop_distance,
         id: row.get(0)?,
         incoming_link_count: usize::try_from(incoming_i64).unwrap_or(0),
+        modified: row.get(5)?,
         outgoing_link_count: usize::try_from(outgoing_i64).unwrap_or(0),
         relative_path: row.get(1)?,
         title_plain: row.get(3)?,
+        validation_error_count: usize::try_from(validation_error_i64).unwrap_or(0),
+        validation_warning_count: usize::try_from(validation_warning_i64).unwrap_or(0),
+    })
+}
+
+/// Maps one aggregated unresolved link SQL row into [`LinkGraphUnresolvedLink`].
+fn map_unresolved_link_row(row: &Row<'_>) -> Result<LinkGraphUnresolvedLink, rusqlite::Error> {
+    let count_i64: i64 = row.get(2)?;
+    let has_inline_i64: i64 = row.get(3)?;
+    let has_field_ref_i64: i64 = row.get(4)?;
+    Ok(LinkGraphUnresolvedLink {
+        count: usize::try_from(count_i64).unwrap_or(1).max(1),
+        has_field_ref: has_field_ref_i64 != 0,
+        has_inline: has_inline_i64 != 0,
+        source_id: row.get(0)?,
+        target_entity_id: row.get(1)?,
     })
 }
 
@@ -713,6 +938,9 @@ fn validate_graph_request(request: &LinkGraphRequest) -> Result<ValidatedGraphRe
     let max_hops = center_entity_id
         .as_ref()
         .map(|_| request.max_hops.unwrap_or(DEFAULT_GRAPH_LOCAL_HOPS));
+    let direction = center_entity_id
+        .as_ref()
+        .map(|_| request.direction.unwrap_or_default());
 
     let max_nodes = match request.max_nodes {
         Some(limit) if limit == 0 || limit > MAX_GRAPH_NODES => {
@@ -754,6 +982,7 @@ fn validate_graph_request(request: &LinkGraphRequest) -> Result<ValidatedGraphRe
 
     Ok(ValidatedGraphRequest {
         center_entity_id,
+        direction,
         include_orphans: request.include_orphans.unwrap_or(true),
         max_hops,
         max_nodes,

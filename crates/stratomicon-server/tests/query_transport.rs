@@ -507,6 +507,8 @@ acme::task 4hTpTsK003 2026-12-13T10:00:00Z {
             json!({ "selectFields": ["tags"] }),
             json!({ "includeOrphans": false, "maxNodes": 50 }),
             json!({ "centerEntityId": "4hTpDoC001", "maxHops": 2, "selectFields": ["tags"] }),
+            json!({ "centerEntityId": "4hTpDoC001", "direction": "outgoing", "maxHops": 2 }),
+            json!({ "centerEntityId": "4hTpDoC001", "direction": "incoming", "maxHops": 1 }),
         ];
 
         for graph_request in requests {
@@ -598,7 +600,74 @@ acme::task 4hTpTsK003 2026-12-13T10:00:00Z {
             let mcp_json: Value = serde_json::from_slice(&mcp_bytes).expect("parse mcp graph json");
             assert_eq!(mcp_json["result"]["isError"], json!(false));
             assert_eq!(mcp_json["result"]["structuredContent"], direct_json);
+            assert!(direct_json["unresolvedLinks"].is_array());
+            if let Some(first_node) = direct_json["nodes"].as_array().and_then(|arr| arr.first()) {
+                assert!(first_node["modified"].is_string());
+                assert!(first_node["validationErrorCount"].is_u64());
+                assert!(first_node["validationWarningCount"].is_u64());
+            }
         }
+
+        // Invalid direction value must be rejected on both HTTP and MCP.
+        let bad_http_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/entities/graph")
+            .header(header::HOST, "127.0.0.1:4789")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "centerEntityId": "4hTpDoC001", "direction": "sideways" }).to_string(),
+            ))
+            .expect("build bad direction http request");
+        let bad_http_resp = router
+            .clone()
+            .oneshot(bad_http_req)
+            .await
+            .expect("bad direction http oneshot");
+        assert_eq!(bad_http_resp.status(), StatusCode::BAD_REQUEST);
+
+        let bad_mcp_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": {
+                "name": "get_link_graph",
+                "arguments": { "centerEntityId": "4hTpDoC001", "direction": "sideways" },
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "graph-parity-test",
+                        "version": "1.0.0"
+                    }
+                }
+            }
+        });
+        let bad_mcp_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:4789")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "get_link_graph")
+            .body(Body::from(bad_mcp_payload.to_string()))
+            .expect("build bad direction mcp request");
+        let bad_mcp_resp = router
+            .clone()
+            .oneshot(bad_mcp_req)
+            .await
+            .expect("bad direction mcp oneshot");
+        assert_eq!(bad_mcp_resp.status(), StatusCode::OK);
+        let bad_mcp_bytes = bad_mcp_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect bad mcp body")
+            .to_bytes();
+        let bad_mcp_json: Value =
+            serde_json::from_slice(&bad_mcp_bytes).expect("parse bad mcp json");
+        assert_eq!(bad_mcp_json["result"]["isError"], json!(true));
 
         let _ = fs::remove_dir_all(vault_dir);
     }

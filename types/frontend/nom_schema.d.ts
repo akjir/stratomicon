@@ -608,9 +608,13 @@ interface PurgeHistoryResult {
     reclaimedBytes: number;
 }
 
+/** Local BFS traversal direction for `getLinkGraph`. */
+type LinkGraphDirection = "both" | "incoming" | "outgoing";
+
 /** Parameters accepted by `getLinkGraph`. */
 interface LinkGraphRequest {
     centerEntityId?: string | null;
+    direction?: LinkGraphDirection | null;
     includeOrphans?: boolean;
     maxHops?: number | null;
     maxNodes?: number | null;
@@ -625,9 +629,12 @@ interface LinkGraphNode {
     hopDistance: number | null;
     id: string;
     incomingLinkCount: number;
+    modified: string;
     outgoingLinkCount: number;
     relativePath: string;
     titlePlain: string;
+    validationErrorCount: number;
+    validationWarningCount: number;
 }
 
 /** Deduplicated directed edge between two distinct indexed entities in `LinkGraph`. */
@@ -639,9 +646,19 @@ interface LinkGraphEdge {
     weight: number;
 }
 
+/** Deduplicated unresolved link entry inside `LinkGraph`. */
+interface LinkGraphUnresolvedLink {
+    count: number;
+    hasFieldRef: boolean;
+    hasInline: boolean;
+    sourceId: string;
+    targetEntityId: string;
+}
+
 /** Entity-blind vault or local `N`-hop link graph snapshot returned by `getLinkGraph`. */
 interface LinkGraph {
     centerEntityId: string | null;
+    direction: LinkGraphDirection | null;
     edges: LinkGraphEdge[];
     indexStatus: IndexHealthStatus;
     maxHops: number | null;
@@ -650,6 +667,7 @@ interface LinkGraph {
     totalEntityCount: number;
     truncated: boolean;
     unresolvedLinkCount: number;
+    unresolvedLinks: LinkGraphUnresolvedLink[];
 }
 
 /** Query granularity selector for declarative generic vault queries (`queryVault`). */

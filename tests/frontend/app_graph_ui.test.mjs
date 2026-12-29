@@ -36,9 +36,12 @@ function makeFixtureGraph(centerEntityId = null, maxHops = null) {
             hopDistance: centerEntityId === "4aLpHa0001" ? 0 : centerEntityId ? 1 : null,
             id: "4aLpHa0001",
             incomingLinkCount: 0,
+            modified: "2026-12-29T12:00:00Z",
             outgoingLinkCount: 2,
             relativePath: "projects/alpha/hub.nom",
             titlePlain: "Alpha <script>hub</script>",
+            validationErrorCount: 0,
+            validationWarningCount: 0,
         },
         {
             blockCount: 0,
@@ -47,9 +50,12 @@ function makeFixtureGraph(centerEntityId = null, maxHops = null) {
             hopDistance: centerEntityId === "4sTuB00002" ? 0 : centerEntityId ? 1 : null,
             id: "4sTuB00002",
             incomingLinkCount: 1,
+            modified: "2026-12-28T12:00:00Z",
             outgoingLinkCount: 0,
             relativePath: "Stub note.nom",
             titlePlain: "Stub note",
+            validationErrorCount: 1,
+            validationWarningCount: 0,
         },
         {
             blockCount: 2,
@@ -64,9 +70,12 @@ function makeFixtureGraph(centerEntityId = null, maxHops = null) {
             hopDistance: centerEntityId === "4oRpH00003" ? 0 : null,
             id: "4oRpH00003",
             incomingLinkCount: 0,
+            modified: "2026-11-01T00:00:00Z",
             outgoingLinkCount: 0,
             relativePath: "archive/island.nom",
             titlePlain: "Orphan island",
+            validationErrorCount: 0,
+            validationWarningCount: 0,
         },
     ];
     const nodes =
@@ -90,6 +99,7 @@ function makeFixtureGraph(centerEntityId = null, maxHops = null) {
     );
     return {
         centerEntityId,
+        direction: centerEntityId ? "both" : null,
         edges,
         indexStatus: "current",
         maxHops,
@@ -98,6 +108,7 @@ function makeFixtureGraph(centerEntityId = null, maxHops = null) {
         totalEntityCount: nodes.length,
         truncated: false,
         unresolvedLinkCount: 0,
+        unresolvedLinks: [],
     };
 }
 
@@ -245,6 +256,12 @@ function createFakeGraphHarness(options = {}) {
             copiedTexts.push(text);
             return true;
         },
+        createIcon(iconName, extraClass = "") {
+            const span = documentObject.createElement("span");
+            span.className = `mock-icon ${extraClass}`.trim();
+            span.setAttribute("data-icon", iconName);
+            return span;
+        },
         getActiveEntity() {
             return activeEntity;
         },
@@ -336,8 +353,11 @@ function createFakeGraphHarness(options = {}) {
         assert.ok(registeredWindowType, "app-graph must register app-graph:graph window type");
         const container = documentObject.createElement("div");
         const drawers = { left: new Map(), right: new Map() };
-        const headerState = { badge: null, subtitle: null, title: null };
+        const headerState = { actions: [], badge: null, subtitle: null, title: null };
+        const openedDrawers = [];
         let captureCloseHandler = null;
+        let clipboardTargetSpec = null;
+        let dropTargetSpec = null;
         const abortController = new AbortController();
 
         const windowShell = {
@@ -345,6 +365,15 @@ function createFakeGraphHarness(options = {}) {
                 captureCloseHandler = handler;
                 return () => {
                     captureCloseHandler = null;
+                };
+            },
+            openDrawer(side, drawerId) {
+                openedDrawers.push({ drawerId, side });
+            },
+            registerClipboardTarget(spec) {
+                clipboardTargetSpec = spec;
+                return () => {
+                    clipboardTargetSpec = null;
                 };
             },
             registerDrawerView(side, spec) {
@@ -357,6 +386,15 @@ function createFakeGraphHarness(options = {}) {
                     }
                     drawers[side].delete(spec.id);
                 };
+            },
+            registerDropTarget(spec) {
+                dropTargetSpec = spec;
+                return () => {
+                    dropTargetSpec = null;
+                };
+            },
+            setHeaderActions(elements) {
+                headerState.actions = Array.isArray(elements) ? [...elements] : [];
             },
             setHeaderBadge(text, tone = null) {
                 headerState.badge = text ? { text, tone } : null;
@@ -384,7 +422,10 @@ function createFakeGraphHarness(options = {}) {
             container,
             disposeWindow,
             drawers,
+            getClipboardTarget: () => clipboardTargetSpec,
+            getDropTarget: () => dropTargetSpec,
             headerState,
+            openedDrawers,
         };
     };
 
@@ -462,6 +503,7 @@ test("app-graph activates multi-window slot, commands, global graph rendering, s
     assert.equal(harness.graphRequests.length, 1);
     assert.deepEqual(harness.graphRequests[0], {
         includeOrphans: true,
+        maxNodes: 2000,
         selectFields: ["tags"],
     });
     assert.equal(mounted.headerState.title, "Graph");
@@ -586,8 +628,10 @@ test("app-graph local mode syncs to shell:active-entity-changed, honors pin togg
     assert.equal(harness.graphRequests.length, 1);
     assert.deepEqual(harness.graphRequests[0], {
         centerEntityId: "4aLpHa0001",
+        direction: "both",
         includeOrphans: true,
         maxHops: 2,
+        maxNodes: 2000,
         selectFields: ["tags"],
     });
     assert.equal(mounted.headerState.title, "Local graph");
@@ -1417,10 +1461,10 @@ test("app-graph v2 session persistence restores camera, paused physics, pinned n
     });
 
     const provider = harness.getRegisteredStateProvider();
-    assert.equal(provider.version, 2, "app-graph must register version: 2 state provider");
+    assert.equal(provider.version, 3, "app-graph must register version: 3 state provider");
 
-    // Legacy version: 1 payload must fail closed (return false) per pre-1.0 policy.
-    const legacyResult = provider.restore({ data: { windows: {} }, version: 1 });
+    // Legacy version: 2 payload must fail closed (return false) per pre-1.0 policy.
+    const legacyResult = provider.restore({ data: { windows: {} }, version: 2 });
     assert.equal(legacyResult, false, "Mismatched state schema version must return false");
 
     const mounted = harness.mountWindow("graph-v06-1");
@@ -1647,8 +1691,8 @@ test("app-graph v2 session persistence restores camera, paused physics, pinned n
     });
     const provider2 = harness2.getRegisteredStateProvider();
     const dirtyBeforeRestore = harness2.getStateDirtyCount();
-    const restoreOutcome = provider2.restore({ data: capturedV2, version: 2 });
-    assert.equal(restoreOutcome, true, "Valid version: 2 state restore must return true");
+    const restoreOutcome = provider2.restore({ data: capturedV2, version: 3 });
+    assert.equal(restoreOutcome, true, "Valid version: 3 state restore must return true");
 
     const restoredWin = harness2.mountWindow("graph-v06-1");
     await flushMicrotasks();
@@ -1667,4 +1711,315 @@ test("app-graph v2 session persistence restores camera, paused physics, pinned n
         (element) => element.tagName === "BUTTON" && element.textContent === "Resume"
     )[0];
     assert.ok(resumeButton, "Restored paused window must show Resume in toolbar");
+});
+
+test("app-graph 0.7.0-0.10.0 physics drawer, dynamic field refetch, local direction, path finder, history, clipboard/drop, shortcuts, context menu, and export", async (t) => {
+    const blobCreates = [];
+    const blobRevokes = [];
+    const scheduledTimers = new Map();
+    let nextTimerId = 1;
+    const flushScheduledTimers = () => {
+        const snapshot = [...scheduledTimers.entries()];
+        scheduledTimers.clear();
+        for (const [, callback] of snapshot) {
+            callback();
+        }
+    };
+    const harness = createFakeGraphHarness({
+        graphResponder: async (request) => {
+            const base = makeFixtureGraph(request.centerEntityId ?? null, request.maxHops ?? null);
+            base.direction = request.centerEntityId ? request.direction ?? "both" : null;
+            base.nodes[0].fields.push({
+                arguments: [{ kind: "bare", value: "active" }],
+                kind: "field",
+                name: "status",
+            });
+            base.unresolvedLinkCount = 1;
+            base.unresolvedLinks = [
+                {
+                    count: 1,
+                    hasFieldRef: false,
+                    hasInline: true,
+                    sourceId: "4aLpHa0001",
+                    targetEntityId: "9mIsSiNg01",
+                },
+            ];
+            if (request.includeOrphans === false && !request.centerEntityId) {
+                base.nodes = base.nodes.filter((node) => node.id !== "4oRpH00003");
+            }
+            return base;
+        },
+        initialActiveEntity: {
+            entityId: "4aLpHa0001",
+            relativePath: "projects/alpha/hub.nom",
+            title: "Alpha <script>hub</script>",
+            windowId: "docs-1",
+        },
+    });
+    harness.context.globalObject.Blob = Blob;
+    harness.context.globalObject.setTimeout = (callback) => {
+        const id = nextTimerId;
+        nextTimerId += 1;
+        scheduledTimers.set(id, callback);
+        return id;
+    };
+    harness.context.globalObject.clearTimeout = (id) => {
+        scheduledTimers.delete(id);
+    };
+    harness.context.globalObject.URL = {
+        createObjectURL(blob) {
+            blobCreates.push(blob.type);
+            return `blob:mock-${blobCreates.length}`;
+        },
+        revokeObjectURL(url) {
+            blobRevokes.push(url);
+        },
+    };
+
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const mounted = harness.mountWindow("graph-v10-1");
+    await flushMicrotasks();
+
+    // 1. Header actions mount cleanly (Back, Forward, Fit, Refresh, Export).
+    assert.equal(mounted.headerState.actions.length, 5);
+    const [backBtn, forwardBtn, , , exportBtn] = mounted.headerState.actions;
+    assert.equal(backBtn.disabled, true);
+    assert.equal(forwardBtn.disabled, true);
+
+    // 2. Left Physics drawer controls layout mode, sliders, and maxNodes refetch.
+    const physicsRoot = mounted.drawers.left.get("physics")?.container;
+    assert.ok(physicsRoot, "Physics and layout Left drawer must be mounted");
+    const layoutSelect = findAllDescendants(
+        physicsRoot,
+        (element) => element.getAttribute?.("aria-label") === "Graph layout mode"
+    )[0];
+    assert.ok(layoutSelect);
+    layoutSelect.value = "hierarchical";
+    layoutSelect.dispatchEvent({ type: "change" });
+    assert.equal(mounted.captureCloseState().layoutMode, "hierarchical");
+
+    const maxNodesSlider = findAllDescendants(
+        physicsRoot,
+        (element) => element.getAttribute?.("aria-label") === "Max nodes"
+    )[0];
+    assert.ok(maxNodesSlider);
+    maxNodesSlider.value = "1200";
+    maxNodesSlider.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(
+        harness.graphRequests.at(-1).maxNodes,
+        1200,
+        "Changing maxNodes slider must refetch from backend with updated maxNodes"
+    );
+
+    // 3. Global Show orphans toggle refetches with includeOrphans: false.
+    const filtersRoot = mounted.drawers.left.get("filters").container;
+    const orphanCheckbox = findAllDescendants(filtersRoot, (element) => {
+        if (element.tagName !== "LABEL") {
+            return false;
+        }
+        return element.textContent.includes("Show orphans");
+    })[0]?.children?.find((child) => child.tagName === "INPUT");
+    assert.ok(orphanCheckbox);
+    orphanCheckbox.checked = false;
+    orphanCheckbox.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(
+        harness.graphRequests.at(-1).includeOrphans,
+        false,
+        "Toggling Show orphans off in Global mode must pass includeOrphans: false to backend"
+    );
+    orphanCheckbox.checked = true;
+    orphanCheckbox.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+
+    // 4. Structured field query debounces rapid typing and dynamically updates selectFields.
+    const searchInput = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Filter graph nodes"
+    )[0];
+    const highlightBtn = findAllDescendants(
+        filtersRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Highlight"
+    )[0];
+    assert.ok(searchInput && highlightBtn);
+    highlightBtn.dispatchEvent({ type: "click" });
+    const requestsBeforeFieldTyping = harness.graphRequests.length;
+    searchInput.value = "field:st";
+    searchInput.dispatchEvent({ type: "input" });
+    searchInput.value = "field:status=active";
+    searchInput.dispatchEvent({ type: "input" });
+    assert.equal(
+        harness.graphRequests.length,
+        requestsBeforeFieldTyping,
+        "Rapid field: search keystrokes must be debounced rather than firing per keystroke"
+    );
+    flushScheduledTimers();
+    await flushMicrotasks();
+    assert.equal(
+        harness.graphRequests.length,
+        requestsBeforeFieldTyping + 1,
+        "Debounced field: search must coalesce into a single backend refetch"
+    );
+    assert.deepEqual(
+        harness.graphRequests.at(-1).selectFields,
+        ["tags", "status"],
+        "field:status query must dynamically request status in selectFields"
+    );
+    const nextMatchBtn = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Next search match"
+    )[0];
+    assert.ok(nextMatchBtn && nextMatchBtn.disabled === false);
+    nextMatchBtn.dispatchEvent({ type: "click" });
+    assert.equal(mounted.captureCloseState().selectedNodeId, "4aLpHa0001");
+    searchInput.value = "";
+    searchInput.dispatchEvent({ type: "input" });
+    flushScheduledTimers();
+    await flushMicrotasks();
+
+    // 5. Right Inspector shows unresolved links and computes shortest path.
+    const inspectorRoot = mounted.drawers.right.get("inspector").container;
+    assert.ok(
+        inspectorRoot.textContent.includes("9mIsSiNg01"),
+        "Inspector must display unresolved target IDs"
+    );
+    const setStartBtn = findAllDescendants(
+        inspectorRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Set path start"
+    )[0];
+    assert.ok(setStartBtn);
+    setStartBtn.dispatchEvent({ type: "click" });
+
+    // Clipboard copy on selected node (4aLpHa0001) and paste to jump to Stub note (4sTuB00002).
+    const clipboardTarget = mounted.getClipboardTarget();
+    assert.ok(clipboardTarget, "Graph window must register clipboard target");
+    const copyPayload = clipboardTarget.onCopy();
+    assert.equal(copyPayload.dataByType["text/plain"], "[[4aLpHa0001]]");
+    assert.equal(copyPayload.dataByType["stratomicon/nom-entity"].entityId, "4aLpHa0001");
+
+    const pasteResult = clipboardTarget.onPaste({
+        dataByType: { "text/plain": "[[4sTuB00002]]" },
+        text: "[[4sTuB00002]]",
+    });
+    assert.equal(pasteResult.accepted, true);
+    assert.equal(mounted.captureCloseState().selectedNodeId, "4sTuB00002");
+
+    // Find path to 4sTuB00002 from 4aLpHa0001.
+    const findPathBtn = findAllDescendants(
+        inspectorRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Find path to here"
+    )[0];
+    assert.ok(findPathBtn);
+    findPathBtn.dispatchEvent({ type: "click" });
+    assert.ok(
+        inspectorRoot.textContent.includes("Shortest undirected path (1 hop):"),
+        "Inspector must display computed shortest path hops"
+    );
+
+    // 6. History Back/Forward navigates between 4sTuB00002 and 4aLpHa0001.
+    assert.equal(backBtn.disabled, false);
+    backBtn.dispatchEvent({ type: "click" });
+    assert.equal(mounted.captureCloseState().selectedNodeId, "4aLpHa0001");
+    assert.equal(forwardBtn.disabled, false);
+    forwardBtn.dispatchEvent({ type: "click" });
+    assert.equal(mounted.captureCloseState().selectedNodeId, "4sTuB00002");
+
+    // 7. Drag-and-drop target accepts .nom entity payload and focuses it.
+    const dropTarget = mounted.getDropTarget();
+    assert.ok(dropTarget, "Graph window must register drop target");
+    const dragOverResult = dropTarget.onDragOver({ types: ["stratomicon/nom-entity"] });
+    assert.equal(dragOverResult.accepted, true);
+    const dropResult = dropTarget.onDrop({
+        payload: { entityId: "4oRpH00003" },
+        types: ["stratomicon/nom-entity"],
+    });
+    assert.equal(dropResult.accepted, true);
+    assert.equal(mounted.captureCloseState().selectedNodeId, "4oRpH00003");
+
+    // 8. Local mode direction selector refetches with incoming/outgoing direction.
+    const localBtn = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Local"
+    )[0];
+    localBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const dirSelect = findAllDescendants(
+        mounted.container,
+        (element) => element.getAttribute?.("aria-label") === "Local link direction"
+    )[0];
+    assert.ok(dirSelect);
+    dirSelect.value = "outgoing";
+    dirSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(harness.graphRequests.at(-1).direction, "outgoing");
+
+    // 9. Keyboard shortcuts (/, L, [, ], Alt+Left) and empty-canvas context menu + SVG export.
+    const stage = findAllDescendants(
+        mounted.container,
+        (element) => element.className.includes("app-graph-stage")
+    )[0];
+    assert.ok(stage);
+    stage.dispatchEvent({ key: "l", preventDefault() {}, type: "keydown" });
+    assert.equal(mounted.captureCloseState().showLabels, false);
+    stage.dispatchEvent({ key: "/", preventDefault() {}, type: "keydown" });
+    assert.ok(
+        mounted.openedDrawers.some((entry) => entry.side === "left" && entry.drawerId === "filters"),
+        "/ shortcut must open Left filters drawer and focus search"
+    );
+
+    const canvas = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "CANVAS"
+    )[0];
+    const menusBefore = harness.contextMenus.length;
+    canvas.dispatchEvent({
+        clientX: 4,
+        clientY: 4,
+        preventDefault() {},
+        type: "contextmenu",
+    });
+    assert.equal(
+        harness.contextMenus.length,
+        menusBefore + 1,
+        "Right-clicking empty canvas must open canvas context menu"
+    );
+    const exportSvgItem = harness.contextMenus.at(-1).items.find(
+        (item) => item.label === "Export as SVG"
+    );
+    assert.ok(exportSvgItem);
+    exportSvgItem.onSelect();
+    await flushMicrotasks();
+    assert.equal(blobCreates.includes("image/svg+xml;charset=utf-8"), true);
+    assert.equal(blobRevokes.length, blobCreates.length, "Blob URLs must be revoked immediately");
+
+    // Export header action opens export format menu.
+    const menusBeforeHeaderExport = harness.contextMenus.length;
+    exportBtn.dispatchEvent({ type: "click" });
+    assert.equal(harness.contextMenus.length, menusBeforeHeaderExport + 1);
+
+    // Settings -> Graph persists integer physics defaults.
+    const settingsContainer = harness.documentObject.createElement("div");
+    const unmountSettings = harness.getRegisteredSettingsSection().mount(settingsContainer);
+    const maxNodesSetting = findAllDescendants(
+        settingsContainer,
+        (element) => element.id === "settings-graph-max-nodes"
+    )[0];
+    assert.ok(maxNodesSetting);
+    maxNodesSetting.value = "3500";
+    maxNodesSetting.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(harness.configStore.max_nodes, 3500);
+    unmountSettings();
+
+    // Disposing window clears header actions, clipboard target, and drop target cleanly.
+    mounted.disposeWindow();
+    assert.equal(mounted.headerState.actions.length, 0);
+    assert.equal(mounted.getClipboardTarget(), null);
+    assert.equal(mounted.getDropTarget(), null);
 });

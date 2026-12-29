@@ -71,6 +71,7 @@ const GROUP_CRITERION_OPTIONS = Object.freeze([
     ["directive", "Directive"],
     ["tag", "Tag prefix"],
     ["folder", "Folder path"],
+    ["field", "Entity field"],
     ["stub", "Stub (0 blocks)"],
     ["orphan", "Orphan (0 links)"],
 ]);
@@ -208,7 +209,7 @@ export function mountPersistentGroupsAndPresets(documentObject, initialOptions) 
         const kind = /** @type {GraphGroupCriterion} */ (criterionSelect.value);
         const rawValue = valueInput.value.trim();
         if (
-            (kind === "directive" || kind === "tag" || kind === "folder") &&
+            (kind === "directive" || kind === "tag" || kind === "folder" || kind === "field") &&
             rawValue.length === 0
         ) {
             return;
@@ -378,7 +379,7 @@ function buildInlineEditForm(documentObject, state, rule) {
         const kind = /** @type {GraphGroupCriterion} */ (criterionSelect.value);
         const rawValue = valueInput.value.trim();
         if (
-            (kind === "directive" || kind === "tag" || kind === "folder") &&
+            (kind === "directive" || kind === "tag" || kind === "folder" || kind === "field") &&
             rawValue.length === 0
         ) {
             return;
@@ -434,7 +435,7 @@ function renderCustomGroupRows(documentObject, state) {
         const emptyHint = documentObject.createElement("p");
         emptyHint.className = "app-graph-drawer-hint";
         emptyHint.textContent =
-            "Add rules to color or filter documents by directive, tag, folder, stub, or orphan status.";
+            "Add rules to color or filter documents by directive, tag, folder, field, stub, or orphan status.";
         state.groupListHost.replaceChildren(emptyHint);
         return;
     }
@@ -542,6 +543,8 @@ function syncCriterionValueInput(valueInput, kind, viewModel) {
     } else if (kind === "folder") {
         valueInput.placeholder =
             facets.folders.find((item) => item.key !== ROOT_FOLDER_SENTINEL)?.label ?? "notes";
+    } else if (kind === "field") {
+        valueInput.placeholder = "status=open or priority";
     } else {
         valueInput.placeholder = "";
     }

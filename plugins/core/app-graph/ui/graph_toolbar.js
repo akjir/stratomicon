@@ -13,7 +13,19 @@ import { MAX_LOCAL_HOPS, MIN_LOCAL_HOPS, hasActiveGraphFilters } from "./graph_s
 
 /**
  * @typedef {{
+ *   backButtonElement: HTMLButtonElement,
+ *   exportButtonElement: HTMLButtonElement,
+ *   fitButtonElement: HTMLButtonElement,
+ *   forwardButtonElement: HTMLButtonElement,
+ *   refreshButtonElement: HTMLButtonElement,
+ *   elements: Array<HTMLButtonElement>,
+ * }} GraphHeaderActionElements
+ */
+
+/**
+ * @typedef {{
  *   centerPillElement: HTMLSpanElement,
+ *   directionSelectElement: HTMLSelectElement,
  *   fitButtonElement: HTMLButtonElement,
  *   followButtonElement: HTMLButtonElement,
  *   globalButtonElement: HTMLButtonElement,
@@ -31,11 +43,71 @@ import { MAX_LOCAL_HOPS, MIN_LOCAL_HOPS, hasActiveGraphFilters } from "./graph_s
  */
 
 /**
+ * Creates the safe `WindowShell.setHeaderActions` icon buttons for one Graph window.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<ShellPluginApi>} shell Host plugin shell API.
+ * @returns {GraphHeaderActionElements}
+ */
+export function buildHeaderActionElements(documentObject, shell) {
+    const backButtonElement = createHeaderIconButton(
+        documentObject,
+        shell,
+        "arrow-left",
+        "Back",
+        "Navigate back (Alt+Left)"
+    );
+    const forwardButtonElement = createHeaderIconButton(
+        documentObject,
+        shell,
+        "arrow-right",
+        "Forward",
+        "Navigate forward (Alt+Right)"
+    );
+    const fitButtonElement = createHeaderIconButton(
+        documentObject,
+        shell,
+        "maximize",
+        "Fit",
+        "Fit graph to window (F)"
+    );
+    const refreshButtonElement = createHeaderIconButton(
+        documentObject,
+        shell,
+        "refresh",
+        "Refresh",
+        "Reload graph from index"
+    );
+    const exportButtonElement = createHeaderIconButton(
+        documentObject,
+        shell,
+        "download",
+        "Export",
+        "Export graph as PNG or SVG"
+    );
+
+    return {
+        backButtonElement,
+        elements: [
+            backButtonElement,
+            forwardButtonElement,
+            fitButtonElement,
+            refreshButtonElement,
+            exportButtonElement,
+        ],
+        exportButtonElement,
+        fitButtonElement,
+        forwardButtonElement,
+        refreshButtonElement,
+    };
+}
+
+/**
  * Builds the top toolbar DOM controls for one `app-graph:graph` window.
  * @param {Document} documentObject DOM factory.
+ * @param {Readonly<ShellPluginApi> | null} [shell] Optional shell API for safe SVG icons.
  * @returns {GraphToolbarElements}
  */
-export function buildToolbarElements(documentObject) {
+export function buildToolbarElements(documentObject, shell = null) {
     const toolbarElement = documentObject.createElement("div");
     toolbarElement.className = "app-graph-toolbar";
 
@@ -69,6 +141,22 @@ export function buildToolbarElements(documentObject) {
         hopsSelectElement.appendChild(option);
     }
 
+    const directionSelectElement = documentObject.createElement("select");
+    directionSelectElement.className = "select-input app-graph-direction-select";
+    directionSelectElement.setAttribute("aria-label", "Local link direction");
+    const directionOptions = [
+        ["both", "Both"],
+        ["incoming", "Incoming"],
+        ["outgoing", "Outgoing"],
+    ];
+    for (const [value, label] of directionOptions) {
+        const option = documentObject.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        directionSelectElement.appendChild(option);
+    }
+    directionSelectElement.value = "both";
+
     const followButtonElement = documentObject.createElement("button");
     followButtonElement.type = "button";
     followButtonElement.className = "btn btn-xs";
@@ -78,21 +166,36 @@ export function buildToolbarElements(documentObject) {
     centerPillElement.className = "app-graph-center-pill";
     centerPillElement.hidden = true;
 
-    localControlsElement.append(hopsSelectElement, followButtonElement, centerPillElement);
+    localControlsElement.append(
+        hopsSelectElement,
+        directionSelectElement,
+        followButtonElement,
+        centerPillElement
+    );
 
     const actionsGroup = documentObject.createElement("div");
     actionsGroup.className = "app-graph-toolbar-actions";
 
-    const fitButtonElement = createToolbarButton(documentObject, "Fit", "Fit graph to window");
-    const zoomInButtonElement = createToolbarButton(documentObject, "+", "Zoom in");
-    const zoomOutButtonElement = createToolbarButton(documentObject, "-", "Zoom out");
+    const fitButtonElement = createToolbarButton(
+        documentObject,
+        shell,
+        "maximize",
+        "Fit",
+        "Fit graph to window (F)"
+    );
+    const zoomInButtonElement = createToolbarButton(documentObject, null, null, "+", "Zoom in");
+    const zoomOutButtonElement = createToolbarButton(documentObject, null, null, "-", "Zoom out");
     const pauseButtonElement = createToolbarButton(
         documentObject,
+        null,
+        null,
         "Pause",
-        "Pause or resume layout physics"
+        "Pause or resume layout physics (P)"
     );
     const unpinAllButtonElement = createToolbarButton(
         documentObject,
+        shell,
+        "pin",
         "Unpin all",
         "Unpin all pinned node positions"
     );
@@ -100,6 +203,8 @@ export function buildToolbarElements(documentObject) {
     unpinAllButtonElement.hidden = true;
     const refreshButtonElement = createToolbarButton(
         documentObject,
+        shell,
+        "refresh",
         "Refresh",
         "Reload graph from index"
     );
@@ -120,6 +225,7 @@ export function buildToolbarElements(documentObject) {
 
     return {
         centerPillElement,
+        directionSelectElement,
         fitButtonElement,
         followButtonElement,
         globalButtonElement,
@@ -134,6 +240,20 @@ export function buildToolbarElements(documentObject) {
         zoomInButtonElement,
         zoomOutButtonElement,
     };
+}
+
+/**
+ * Updates enabled/disabled state on navigation header actions.
+ * @param {GraphHeaderActionElements | null} headerActions Header action buttons.
+ * @param {{ canBack: boolean, canForward: boolean, hasNodes: boolean }} flags Live state flags.
+ */
+export function syncHeaderActionsState(headerActions, flags) {
+    if (!headerActions) {
+        return;
+    }
+    headerActions.backButtonElement.disabled = !flags.canBack;
+    headerActions.forwardButtonElement.disabled = !flags.canForward;
+    headerActions.exportButtonElement.disabled = !flags.hasNodes;
 }
 
 /**
@@ -281,6 +401,7 @@ export function syncToolbarState(options) {
 
     toolbar.localControlsElement.hidden = !isLocal;
     toolbar.hopsSelectElement.value = String(state.localHops);
+    toolbar.directionSelectElement.value = state.localDirection;
     toolbar.followButtonElement.textContent = state.followFocused
         ? "Following focused"
         : "Pinned center";
@@ -305,8 +426,13 @@ export function syncToolbarState(options) {
     toolbar.pauseButtonElement.setAttribute("aria-pressed", String(paused));
 
     toolbar.unpinAllButtonElement.hidden = pinnedCount <= 0;
-    toolbar.unpinAllButtonElement.textContent =
-        pinnedCount > 0 ? `Unpin all (${pinnedCount})` : "Unpin all";
+    const unpinLabel = pinnedCount > 0 ? `Unpin all (${pinnedCount})` : "Unpin all";
+    const unpinSpan = toolbar.unpinAllButtonElement.querySelector?.(".app-graph-btn-label");
+    if (unpinSpan) {
+        unpinSpan.textContent = unpinLabel;
+    } else {
+        toolbar.unpinAllButtonElement.textContent = unpinLabel;
+    }
 
     const visibleNodes = viewModel.nodes.length;
     const totalNodes = viewModel.facets.totalNodeCount;
@@ -365,19 +491,52 @@ export function syncWindowHeaderState(options) {
 }
 
 /**
- * Creates a compact toolbar button element with accessible title.
+ * Creates a safe `WindowShell` header icon button (`<button class="tile-win-btn">`).
  * @param {Document} documentObject DOM factory.
+ * @param {Readonly<ShellPluginApi> | null} shell Shell plugin API.
+ * @param {string} iconName Shared shell icon ID.
+ * @param {string} fallbackText Fallback text when icon factory is absent.
+ * @param {string} ariaLabel Accessible title and label.
+ * @returns {HTMLButtonElement}
+ */
+function createHeaderIconButton(documentObject, shell, iconName, fallbackText, ariaLabel) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "tile-win-btn";
+    button.title = ariaLabel;
+    button.setAttribute("aria-label", ariaLabel);
+    if (shell && typeof shell.createIcon === "function") {
+        button.appendChild(shell.createIcon(iconName, "ui-icon-xs"));
+    } else {
+        button.textContent = fallbackText;
+    }
+    return button;
+}
+
+/**
+ * Creates a compact toolbar button element with optional icon and accessible title.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<ShellPluginApi> | null} shell Shell plugin API.
+ * @param {string | null} iconName Optional shared icon ID.
  * @param {string} label Visible label.
  * @param {string} ariaLabel Accessible label.
  * @returns {HTMLButtonElement}
  */
-function createToolbarButton(documentObject, label, ariaLabel) {
+function createToolbarButton(documentObject, shell, iconName, label, ariaLabel) {
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = "btn btn-xs";
-    button.textContent = label;
+    button.className = "btn btn-xs app-graph-icon-btn";
     button.title = ariaLabel;
     button.setAttribute("aria-label", ariaLabel);
+    if (iconName && shell && typeof shell.createIcon === "function") {
+        button.appendChild(shell.createIcon(iconName, "ui-icon-xs"));
+        const textSpan = documentObject.createElement("span");
+        textSpan.className = "app-graph-btn-label";
+        textSpan.textContent = label;
+        button.appendChild(textSpan);
+    } else {
+        button.textContent = label;
+    }
     return button;
 }
 

@@ -10,23 +10,34 @@
  */
 
 import { createGraphCanvasController } from "./graph_canvas.js";
-import { renderFiltersAndGroupsDrawer } from "./graph_drawer_filters.js";
+import {
+    focusFiltersSearchInput,
+    renderFiltersAndGroupsDrawer,
+} from "./graph_drawer_filters.js";
 import { renderInspectorDrawer } from "./graph_drawer_inspector.js";
+import { renderPhysicsDrawer } from "./graph_drawer_physics.js";
+import { exportGraphAsPng, exportGraphAsSvg } from "./graph_export.js";
+import { createGraphHistoryStack } from "./graph_history.js";
 import {
     APP_GRAPH_WINDOW_TYPE_ID,
     GRAPH_STATE_SCHEMA_VERSION,
     MAX_COLOR_GROUPS,
     MAX_GROUP_PRESETS,
+    MAX_MAX_NODES,
     MAX_PINNED_NODES_PER_WINDOW,
+    MIN_MAX_NODES,
     applyGroupPresetToState,
     buildGraphViewModel,
+    clampGraphInt,
     clampLocalHops,
+    collectRequiredSelectFields,
     createColorGroupRule,
     createDefaultWindowState,
     createGroupPreset,
     moveColorGroupRule,
     normalizeCameraState,
     normalizeGraphPresetCatalog,
+    normalizeLocalDirection,
     normalizePinnedPositions,
     normalizeWindowState,
     resetGraphFilters,
@@ -34,11 +45,20 @@ import {
     serializeWindowState,
     updateColorGroupRule,
 } from "./graph_model.js";
+import { findShortestGraphPath } from "./graph_path.js";
+import {
+    registerGraphShellTargets,
+    showGraphCanvasContextMenu,
+    showGraphExportMenu,
+    showGraphNodeContextMenu,
+} from "./graph_shell_interactions.js";
 import { GRAPH_COLOR_SLOTS, readGraphThemePalette } from "./graph_theme.js";
 import {
+    buildHeaderActionElements,
     buildToolbarElements,
     syncDegradedBanner,
     syncEmptyOverlay,
+    syncHeaderActionsState,
     syncToolbarState,
     syncWindowHeaderState,
 } from "./graph_toolbar.js";
@@ -49,18 +69,23 @@ import {
 /** @typedef {import("./graph_model.js").GraphViewModel} GraphViewModel */
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
 /** @typedef {import("./graph_model.js").GraphWindowState} GraphWindowState */
+/** @typedef {import("./graph_path.js").GraphPathMode} GraphPathMode */
+/** @typedef {import("./graph_path.js").GraphPathResult} GraphPathResult */
 /** @typedef {import("./graph_theme.js").GraphThemePalette} GraphThemePalette */
+/** @typedef {import("./graph_toolbar.js").GraphHeaderActionElements} GraphHeaderActionElements */
 /** @typedef {import("./graph_toolbar.js").GraphToolbarElements} GraphToolbarElements */
 
 const CAMERA_SAVE_DEBOUNCE_MS = 220;
 const EVENT_REFRESH_DEBOUNCE_MS = 140;
-const GRAPH_SELECT_FIELDS = Object.freeze(["tags"]);
 const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
+const SEARCH_SELECT_FIELDS_DEBOUNCE_MS = 180;
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * @typedef {{
  *   activeCenterEntityId: string | null,
+ *   activePath: GraphPathResult | null,
+ *   applyingHistory: boolean,
  *   bannerElement: HTMLDivElement,
  *   cameraSaveTimerId: ReturnType<typeof setTimeout> | null,
  *   canvasController: ReturnType<typeof createGraphCanvasController>,
@@ -70,14 +95,26 @@ const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
  *   disposers: Array<() => void>,
  *   emptyOverlayElement: HTMLDivElement,
  *   filtersDrawerContainer: HTMLElement | null,
+ *   headerActions: GraphHeaderActionElements | null,
  *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
+ *   history: ReturnType<typeof createGraphHistoryStack>,
  *   inspectorDrawerContainer: HTMLElement | null,
  *   isTileHidden: boolean,
+ *   lastRequestedDirection: string | null,
+ *   lastRequestedIncludeOrphans: boolean | null,
+ *   lastRequestedMaxNodes: number | null,
+ *   lastRequestedSelectFieldsKey: string,
  *   loadErrorMessage: string | null,
  *   loadGeneration: number,
+ *   pathMode: GraphPathMode,
+ *   pathStartNodeId: string | null,
+ *   pathTargetNodeId: string | null,
  *   pendingRestoredCamera: GraphPersistedCamera | null,
+ *   physicsDrawerContainer: HTMLElement | null,
  *   rawGraph: LinkGraph | null,
  *   rootElement: HTMLDivElement,
+ *   searchMatchCursor: number,
+ *   searchRefetchTimerId: ReturnType<typeof setTimeout> | null,
  *   stageElement: HTMLDivElement,
  *   state: GraphWindowState,
  *   toolbar: GraphToolbarElements,
@@ -152,6 +189,10 @@ export function createGraphWorkspaceController(options) {
         if (pane.cameraSaveTimerId !== null) {
             cancelTimeout(pane.cameraSaveTimerId);
             pane.cameraSaveTimerId = null;
+        }
+        if (pane.searchRefetchTimerId !== null) {
+            cancelTimeout(pane.searchRefetchTimerId);
+            pane.searchRefetchTimerId = null;
         }
     };
 
@@ -257,14 +298,182 @@ export function createGraphWorkspaceController(options) {
         });
     };
 
-    const focusLocalOnNode = (pane, node) => {
-        pane.state.mode = "local";
-        pane.state.followFocused = false;
-        pane.state.pinnedCenterEntityId = node.id;
-        pane.state.selectedNodeId = node.id;
-        pane.pendingRestoredCamera = null;
+    const recordPaneHistory = (pane) => {
+        if (pane.applyingHistory) {
+            return;
+        }
+        pane.history.push({
+            centerEntityId: resolveEffectiveCenterId(pane),
+            mode: pane.state.mode,
+            selectedNodeId: pane.state.selectedNodeId,
+        });
+        syncHeaderActionsState(pane.headerActions, {
+            canBack: pane.history.canBack(),
+            canForward: pane.history.canForward(),
+            hasNodes: pane.viewModel.nodes.length > 0,
+        });
+    };
+
+    const navigatePaneHistory = (pane, delta) => {
+        const entry = delta < 0 ? pane.history.goBack() : pane.history.goForward();
+        if (!entry) {
+            return;
+        }
+        const prevMode = pane.state.mode;
+        const prevCenter = resolveEffectiveCenterId(pane);
+        pane.applyingHistory = true;
+        try {
+            pane.state.mode = entry.mode;
+            if (entry.mode === "local") {
+                pane.state.followFocused = false;
+                pane.state.pinnedCenterEntityId = entry.centerEntityId;
+            }
+            pane.state.selectedNodeId = entry.selectedNodeId;
+            pane.pendingRestoredCamera = null;
+            onStateChanged();
+            const modeOrCenterChanged =
+                prevMode !== entry.mode ||
+                (entry.mode === "local" && prevCenter !== entry.centerEntityId);
+            if (modeOrCenterChanged) {
+                void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+            } else {
+                pane.canvasController.setSelectedNodeId(entry.selectedNodeId);
+                if (entry.selectedNodeId !== null) {
+                    pane.canvasController.centerOnNode(entry.selectedNodeId);
+                }
+                syncPaneChrome(pane);
+                syncInspectorDrawer(pane);
+            }
+        } finally {
+            pane.applyingHistory = false;
+            syncHeaderActionsState(pane.headerActions, {
+                canBack: pane.history.canBack(),
+                canForward: pane.history.canForward(),
+                hasNodes: pane.viewModel.nodes.length > 0,
+            });
+        }
+    };
+
+    const recomputePanePath = (pane) => {
+        if (pane.pathStartNodeId === null || pane.pathTargetNodeId === null) {
+            pane.activePath = null;
+            return;
+        }
+        const visibleIds = new Set(pane.viewModel.nodeById.keys());
+        pane.activePath = findShortestGraphPath({
+            edges: pane.viewModel.edges,
+            mode: pane.pathMode,
+            sourceId: pane.pathStartNodeId,
+            targetId: pane.pathTargetNodeId,
+            visibleNodeIds: visibleIds,
+        });
+    };
+
+    const setPathStart = (pane, nodeId) => {
+        pane.pathStartNodeId = nodeId;
+        if (pane.pathTargetNodeId === nodeId) {
+            pane.pathTargetNodeId = null;
+        }
+        recomputePanePath(pane);
+        pane.canvasController.setActivePath(pane.activePath);
+        syncInspectorDrawer(pane);
+    };
+
+    const setPathTarget = (pane, nodeId) => {
+        if (pane.pathStartNodeId === null || pane.pathStartNodeId === nodeId) {
+            return;
+        }
+        pane.pathTargetNodeId = nodeId;
+        recomputePanePath(pane);
+        pane.canvasController.setActivePath(pane.activePath);
+        syncInspectorDrawer(pane);
+    };
+
+    const clearPanePath = (pane) => {
+        pane.pathStartNodeId = null;
+        pane.pathTargetNodeId = null;
+        pane.activePath = null;
+        pane.canvasController.setActivePath(null);
+        syncInspectorDrawer(pane);
+    };
+
+    const exportPaneAsPng = (pane) => {
+        void exportGraphAsPng({
+            canvasElement: pane.canvasController.getCanvasElement(),
+            documentObject,
+            globalObject,
+            palette: activePalette,
+            shell,
+        });
+    };
+
+    const exportPaneAsSvg = (pane, includeBackground = true) => {
+        const snapshot = pane.canvasController.getExportSnapshot();
+        if (!snapshot.viewModel) {
+            shell.notify("No graph content to export.", "info");
+            return;
+        }
+        void exportGraphAsSvg({
+            activePath: snapshot.activePath,
+            camera: snapshot.camera,
+            documentObject,
+            edgeOpacityPct: snapshot.edgeOpacityPct,
+            globalObject,
+            includeBackground,
+            layout: snapshot.layout,
+            palette: activePalette,
+            shell,
+            showArrows: snapshot.showArrows,
+            showLabels: snapshot.showLabels,
+            viewModel: snapshot.viewModel,
+            viewport: snapshot.viewport,
+        });
+    };
+
+    const focusEntityInPane = (pane, entityId, preferLocalCenter = false) => {
+        if (typeof entityId !== "string" || entityId.length === 0) {
+            return;
+        }
+        if (preferLocalCenter || pane.state.mode === "local") {
+            pane.state.mode = "local";
+            pane.state.followFocused = false;
+            pane.state.pinnedCenterEntityId = entityId;
+            pane.state.selectedNodeId = entityId;
+            pane.pendingRestoredCamera = null;
+            recordPaneHistory(pane);
+            onStateChanged();
+            void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+            return;
+        }
+        pane.state.selectedNodeId = entityId;
+        recordPaneHistory(pane);
         onStateChanged();
-        void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+        if (pane.viewModel.nodeById.has(entityId)) {
+            pane.canvasController.setSelectedNodeId(entityId);
+            pane.canvasController.centerOnNode(entityId);
+            syncInspectorDrawer(pane);
+            return;
+        }
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        void refreshPaneGraph(pane, { autoFit: false, preservePositions: true }).then(() => {
+            if (
+                disposed ||
+                openWindows.get(pane.windowId) !== pane ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch) ||
+                pane.state.selectedNodeId !== entityId
+            ) {
+                return;
+            }
+            if (pane.viewModel.nodeById.has(entityId)) {
+                pane.canvasController.setSelectedNodeId(entityId);
+                pane.canvasController.centerOnNode(entityId);
+                syncInspectorDrawer(pane);
+            }
+        });
+    };
+
+    const focusLocalOnNode = (pane, node) => {
+        focusEntityInPane(pane, node.id, true);
     };
 
     const openLocalInNewWindow = (node) => {
@@ -278,91 +487,64 @@ export function createGraphWorkspaceController(options) {
     };
 
     const showNodeContextMenu = (pane, node, clientX, clientY, triggerEvent = null) => {
-        const pinned = pane.canvasController.isNodePinned(node.id);
-        const togglePin = () => {
-            pane.canvasController.toggleNodePin(node.id);
-        };
-        /** @type {Array<ContextMenuItem>} */
-        const items = [
-            {
-                actionId: "app-graph:node-open",
-                icon: "file-text",
-                label: "Open document",
-                onSelect: () => openNodeDocument(node, { newWindow: false }),
-                shortLabel: "Open",
+        showGraphNodeContextMenu({
+            clientX,
+            clientY,
+            node,
+            onCopyInterlink: () => copyNodeInterlink(node),
+            onFocusLocal: () => focusLocalOnNode(pane, node),
+            onOpenLocalNewWindow: () => openLocalInNewWindow(node),
+            onOpenNode: (openOptions) => openNodeDocument(node, openOptions),
+            onSetPathStart: () => setPathStart(pane, node.id),
+            onSetPathTarget: () => setPathTarget(pane, node.id),
+            onTogglePin: () => {
+                pane.canvasController.toggleNodePin(node.id);
             },
-            {
-                actionId: "app-graph:node-open-new-window",
-                icon: "external-link",
-                label: "Open in new window",
-                onSelect: () => openNodeDocument(node, { newWindow: true }),
-                shortLabel: "New window",
+            pathStartNodeId: pane.pathStartNodeId,
+            pinned: pane.canvasController.isNodePinned(node.id),
+            shell,
+            triggerEvent,
+            windowId: pane.windowId,
+        });
+    };
+
+    const showCanvasContextMenu = (pane, clientX, clientY, triggerEvent = null) => {
+        showGraphCanvasContextMenu({
+            clientX,
+            clientY,
+            hasNodes: pane.viewModel.nodes.length > 0,
+            onExportPng: () => exportPaneAsPng(pane),
+            onExportSvg: (includeBackground) => exportPaneAsSvg(pane, includeBackground),
+            onFitView: () => pane.canvasController.fitView(),
+            onToggleArrows: () => applyStatePatch(pane, { showArrows: !pane.state.showArrows }),
+            onToggleLabels: () => applyStatePatch(pane, { showLabels: !pane.state.showLabels }),
+            onToggleMode: () => {
+                const nextMode = pane.state.mode === "local" ? "global" : "local";
+                pane.state.mode = nextMode;
+                pane.pendingRestoredCamera = null;
+                if (
+                    nextMode === "local" &&
+                    !pane.state.followFocused &&
+                    pane.state.pinnedCenterEntityId === null
+                ) {
+                    pane.state.pinnedCenterEntityId =
+                        pane.state.selectedNodeId ?? activeEntity?.entityId ?? null;
+                }
+                recordPaneHistory(pane);
+                onStateChanged();
+                void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
             },
-            { type: "separator" },
-            {
-                actionId: "app-graph:node-focus-local",
-                icon: "graph",
-                label: "Focus local graph here",
-                onSelect: () => focusLocalOnNode(pane, node),
-                shortLabel: "Focus local",
+            onTogglePause: () => {
+                pane.canvasController.setPaused(!pane.canvasController.isPaused());
             },
-            {
-                actionId: "app-graph:node-open-local-new-window",
-                icon: "graph",
-                label: "Open local graph in new window",
-                onSelect: () => openLocalInNewWindow(node),
-                shortLabel: "Local graph",
-            },
-            { type: "separator" },
-            {
-                actionId: "app-graph:node-toggle-pin",
-                icon: "bookmark",
-                label: pinned ? "Unpin position" : "Pin position",
-                onSelect: togglePin,
-                shortLabel: pinned ? "Unpin" : "Pin",
-            },
-            {
-                actionId: "app-graph:node-copy-interlink",
-                icon: "link",
-                label: "Copy interlink",
-                onSelect: () => copyNodeInterlink(node),
-                shortLabel: "Copy link",
-            },
-        ];
-        if (typeof shell.openContextMenu === "function") {
-            shell.openContextMenu({
-                clientX,
-                clientY,
-                context: [
-                    {
-                        data: {
-                            entityId: node.id,
-                            pinned,
-                            relativePath: node.relativePath ?? null,
-                            windowId: pane.windowId ?? null,
-                        },
-                        kind: "graph-node",
-                        ownerData: {
-                            focusLocalOnNode: () => focusLocalOnNode(pane, node),
-                            togglePin,
-                        },
-                    },
-                    {
-                        data: {
-                            directive: node.directive ?? null,
-                            entityId: node.id,
-                            relativePath: node.relativePath ?? null,
-                            windowId: pane.windowId ?? null,
-                        },
-                        kind: "nom-entity",
-                    },
-                ],
-                items,
-                trigger: triggerEvent,
-            });
-            return;
-        }
-        shell.showContextMenu(clientX, clientY, items);
+            onUnpinAll: () => unpinAllNodesInPane(pane),
+            paused: pane.canvasController.isPaused(),
+            pinnedCount: getPanePinnedCount(pane),
+            shell,
+            state: pane.state,
+            triggerEvent,
+            windowId: pane.windowId,
+        });
     };
 
     const syncAllFiltersDrawers = () => {
@@ -379,6 +561,11 @@ export function createGraphWorkspaceController(options) {
             state: pane.state,
             viewModel: pane.viewModel,
             windowShell: pane.windowShell,
+        });
+        syncHeaderActionsState(pane.headerActions, {
+            canBack: pane.history.canBack(),
+            canForward: pane.history.canForward(),
+            hasNodes: pane.viewModel.nodes.length > 0,
         });
         syncToolbarState({
             activeEntity,
@@ -449,13 +636,10 @@ export function createGraphWorkspaceController(options) {
                     shell.notify("Enter a valid value for the group rule.", "warn");
                     return;
                 }
-                pane.state = {
-                    ...pane.state,
+                applyStatePatch(pane, {
                     colorBy: "custom",
                     colorGroups: [...pane.state.colorGroups, nextRule],
-                };
-                onStateChanged();
-                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+                });
             },
             onApplyPreset: (presetId) => {
                 const preset = savedPresets.find((item) => item.id === presetId);
@@ -464,7 +648,7 @@ export function createGraphWorkspaceController(options) {
                 }
                 pane.state = applyGroupPresetToState(pane.state, preset);
                 onStateChanged();
-                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+                syncAfterStateMutation(pane);
                 shell.notify(`Applied preset "${preset.name}".`, "info");
             },
             onCycleGroupColor: (groupId) => {
@@ -502,9 +686,7 @@ export function createGraphWorkspaceController(options) {
                     shell.notify("Enter a valid value for the group rule.", "warn");
                     return false;
                 }
-                pane.state = { ...pane.state, colorGroups: updated };
-                onStateChanged();
-                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+                applyStatePatch(pane, { colorGroups: updated });
                 return true;
             },
             onLegendClick: (item) => {
@@ -560,6 +742,7 @@ export function createGraphWorkspaceController(options) {
                 const candidate = createGroupPreset(
                     {
                         colorBy: pane.state.colorBy,
+                        colorByField: pane.state.colorByField,
                         colorGroups: pane.state.colorGroups,
                         name: rawName,
                     },
@@ -601,6 +784,27 @@ export function createGraphWorkspaceController(options) {
                 onStateChanged();
                 syncAllFiltersDrawers();
             },
+            onStepSearchMatch: (delta) => {
+                const matches = pane.viewModel.searchMatchedIds;
+                if (matches.length === 0) {
+                    return;
+                }
+                const nextCursor =
+                    pane.searchMatchCursor < 0
+                        ? delta > 0
+                            ? 0
+                            : matches.length - 1
+                        : (pane.searchMatchCursor + delta + matches.length) % matches.length;
+                pane.searchMatchCursor = nextCursor;
+                const matchedNodeId = matches[nextCursor];
+                pane.state.selectedNodeId = matchedNodeId;
+                pane.canvasController.setSelectedNodeId(matchedNodeId);
+                pane.canvasController.centerOnNode(matchedNodeId);
+                recordPaneHistory(pane);
+                syncFiltersDrawer(pane);
+                syncInspectorDrawer(pane);
+                onStateChanged();
+            },
             onToggleGroupSolo: (groupId) => {
                 pane.state = {
                     ...pane.state,
@@ -611,7 +815,80 @@ export function createGraphWorkspaceController(options) {
             },
             onToggleGroupVisibility: (groupId) => toggleGroupVisibility(pane, groupId),
             presets: savedPresets,
+            searchMatchCursor: pane.searchMatchCursor,
             viewModel: pane.viewModel,
+            windowState: pane.state,
+        });
+    };
+
+    const syncPhysicsDrawer = (pane) => {
+        if (pane.physicsDrawerContainer === null) {
+            return;
+        }
+        renderPhysicsDrawer({
+            container: pane.physicsDrawerContainer,
+            documentObject,
+            onCommitMaxNodes: (nextMaxNodes) => {
+                const clamped = clampGraphInt(
+                    nextMaxNodes,
+                    MIN_MAX_NODES,
+                    MAX_MAX_NODES,
+                    pane.state.maxNodes
+                );
+                if (clamped === pane.state.maxNodes) {
+                    return;
+                }
+                applyStatePatch(pane, { maxNodes: clamped });
+            },
+            onPatchPhysics: (patch) => {
+                pane.state = { ...pane.state, ...patch };
+                pane.canvasController.updatePhysics(
+                    {
+                        centerGravityPct: pane.state.centerGravityPct,
+                        layoutMode: pane.state.layoutMode,
+                        linkDistance: pane.state.linkDistance,
+                        nodeScalePct: pane.state.nodeScalePct,
+                        repulsionPct: pane.state.repulsionPct,
+                    },
+                    {
+                        edgeOpacityPct: pane.state.edgeOpacityPct,
+                        labelZoomPct: pane.state.labelZoomPct,
+                    }
+                );
+                syncPhysicsDrawer(pane);
+                onStateChanged();
+            },
+            onResetPhysics: () => {
+                const defaults = getPreferences();
+                pane.state = {
+                    ...pane.state,
+                    centerGravityPct: defaults.centerGravityPct,
+                    edgeOpacityPct: defaults.edgeOpacityPct,
+                    labelZoomPct: defaults.labelZoomPct,
+                    layoutMode: defaults.defaultLayoutMode,
+                    linkDistance: defaults.linkDistance,
+                    nodeScalePct: defaults.nodeScalePct,
+                    repulsionPct: defaults.repulsionPct,
+                };
+                pane.canvasController.updatePhysics(
+                    {
+                        centerGravityPct: pane.state.centerGravityPct,
+                        layoutMode: pane.state.layoutMode,
+                        linkDistance: pane.state.linkDistance,
+                        nodeScalePct: pane.state.nodeScalePct,
+                        repulsionPct: pane.state.repulsionPct,
+                    },
+                    {
+                        edgeOpacityPct: pane.state.edgeOpacityPct,
+                        labelZoomPct: pane.state.labelZoomPct,
+                    }
+                );
+                syncPhysicsDrawer(pane);
+                onStateChanged();
+            },
+            onScatterLayout: () => {
+                pane.canvasController.scatterLayout();
+            },
             windowState: pane.state,
         });
     };
@@ -621,23 +898,47 @@ export function createGraphWorkspaceController(options) {
             return;
         }
         renderInspectorDrawer({
+            activePath: pane.activePath,
             container: pane.inspectorDrawerContainer,
             documentObject,
             isPinned: (nodeId) => pane.canvasController.isNodePinned(nodeId),
+            onClearPath: () => clearPanePath(pane),
             onCopyInterlink: copyNodeInterlink,
+            onCopyUnresolvedId: (targetEntityId) => {
+                void shell.copyText(`[[${targetEntityId}]]`).then((copied) => {
+                    if (!disposed && copied) {
+                        shell.notify("Copied unresolved interlink ID.", "info");
+                    }
+                });
+            },
             onFocusLocalNode: (node) => focusLocalOnNode(pane, node),
             onOpenNode: openNodeDocument,
             onSelectAndCenterNode: (nodeId) => {
                 pane.state.selectedNodeId = nodeId;
                 pane.canvasController.setSelectedNodeId(nodeId);
                 pane.canvasController.centerOnNode(nodeId);
+                recordPaneHistory(pane);
                 syncInspectorDrawer(pane);
                 onStateChanged();
             },
+            onSetPathMode: (nextPathMode) => {
+                if (pane.pathMode === nextPathMode) {
+                    return;
+                }
+                pane.pathMode = nextPathMode;
+                recomputePanePath(pane);
+                pane.canvasController.setActivePath(pane.activePath);
+                syncInspectorDrawer(pane);
+            },
+            onSetPathStart: (nodeId) => setPathStart(pane, nodeId),
+            onSetPathTarget: (nodeId) => setPathTarget(pane, nodeId),
             onTogglePinNode: (nodeId) => {
                 pane.canvasController.toggleNodePin(nodeId);
             },
             onUnpinAll: () => unpinAllNodesInPane(pane),
+            pathMode: pane.pathMode,
+            pathStartNodeId: pane.pathStartNodeId,
+            pathTargetNodeId: pane.pathTargetNodeId,
             pinnedCount: getPanePinnedCount(pane),
             selectedNodeId: pane.state.selectedNodeId,
             viewModel: pane.viewModel,
@@ -657,10 +958,69 @@ export function createGraphWorkspaceController(options) {
         recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
     };
 
+    const syncAfterStateMutation = (pane, mutationOptions = null) => {
+        const requiredFieldsKey = collectRequiredSelectFields(pane.state).join(",");
+        const needsSelectFieldsRefetch =
+            pane.rawGraph !== null && requiredFieldsKey !== pane.lastRequestedSelectFieldsKey;
+        const needsOrphanRefetch =
+            pane.rawGraph !== null &&
+            pane.state.mode === "global" &&
+            pane.lastRequestedIncludeOrphans !== pane.state.showOrphans;
+        const needsMaxNodesRefetch =
+            pane.rawGraph !== null && pane.lastRequestedMaxNodes !== pane.state.maxNodes;
+        const needsDirectionRefetch =
+            pane.rawGraph !== null &&
+            pane.state.mode === "local" &&
+            pane.lastRequestedDirection !== pane.state.localDirection;
+
+        if (needsOrphanRefetch || needsMaxNodesRefetch || needsDirectionRefetch) {
+            if (pane.searchRefetchTimerId !== null) {
+                cancelTimeout(pane.searchRefetchTimerId);
+                pane.searchRefetchTimerId = null;
+            }
+            void refreshPaneGraph(pane, {
+                autoFit: needsDirectionRefetch,
+                preservePositions: !needsDirectionRefetch,
+            });
+            return;
+        }
+        if (needsSelectFieldsRefetch) {
+            if (mutationOptions?.debounceSelectFields === true) {
+                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+                if (pane.searchRefetchTimerId !== null) {
+                    cancelTimeout(pane.searchRefetchTimerId);
+                }
+                pane.searchRefetchTimerId = scheduleTimeout(() => {
+                    pane.searchRefetchTimerId = null;
+                    if (!disposed && openWindows.get(pane.windowId) === pane) {
+                        void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
+                    }
+                }, SEARCH_SELECT_FIELDS_DEBOUNCE_MS);
+                return;
+            }
+            if (pane.searchRefetchTimerId !== null) {
+                cancelTimeout(pane.searchRefetchTimerId);
+                pane.searchRefetchTimerId = null;
+            }
+            void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
+            return;
+        }
+        if (pane.searchRefetchTimerId !== null) {
+            cancelTimeout(pane.searchRefetchTimerId);
+            pane.searchRefetchTimerId = null;
+        }
+        recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+    };
+
     const applyStatePatch = (pane, patch) => {
+        if ("searchQuery" in patch || "searchMode" in patch) {
+            pane.searchMatchCursor = -1;
+        }
         pane.state = { ...pane.state, ...patch };
         onStateChanged();
-        recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+        const isSearchOnlyPatch =
+            "searchQuery" in patch && Object.keys(patch).length === 1;
+        syncAfterStateMutation(pane, { debounceSelectFields: isSearchOnlyPatch });
     };
 
     const recomputeAndRenderPane = (pane, renderOptions) => {
@@ -671,6 +1031,10 @@ export function createGraphWorkspaceController(options) {
         ) {
             pane.state.selectedNodeId = null;
         }
+        if (pane.searchMatchCursor >= pane.viewModel.searchMatchedIds.length) {
+            pane.searchMatchCursor = -1;
+        }
+        recomputePanePath(pane);
 
         const restoredCamera =
             pane.rawGraph !== null && pane.pendingRestoredCamera !== null
@@ -681,11 +1045,24 @@ export function createGraphWorkspaceController(options) {
         }
 
         pane.canvasController.update(pane.viewModel, {
+            activePath: pane.activePath,
             autoFit: restoredCamera === null && Boolean(renderOptions?.autoFit),
+            edgeOpacityPct: pane.state.edgeOpacityPct,
+            labelZoomPct: pane.state.labelZoomPct,
             mode: pane.state.mode,
+            physicsConfig: {
+                centerGravityPct: pane.state.centerGravityPct,
+                layoutMode: pane.state.layoutMode,
+                linkDistance: pane.state.linkDistance,
+                nodeScalePct: pane.state.nodeScalePct,
+                repulsionPct: pane.state.repulsionPct,
+            },
             pinnedPositions: pane.state.pinnedPositions,
             preservePositions: renderOptions?.preservePositions !== false,
             restoredCamera,
+            searchHighlightActive:
+                pane.state.searchMode === "highlight" && pane.viewModel.searchActive,
+            searchMatchSet: pane.viewModel.searchMatchSet,
             selectedNodeId: pane.state.selectedNodeId,
             showArrows: pane.state.showArrows,
             showLabels: pane.state.showLabels,
@@ -693,6 +1070,7 @@ export function createGraphWorkspaceController(options) {
 
         syncPaneChrome(pane);
         syncFiltersDrawer(pane);
+        syncPhysicsDrawer(pane);
         syncInspectorDrawer(pane);
     };
 
@@ -725,18 +1103,36 @@ export function createGraphWorkspaceController(options) {
         const requestGeneration = pane.loadGeneration;
         const capturedEpoch = shell.getVaultEpoch?.() ?? null;
 
+        const selectFields = collectRequiredSelectFields(pane.state);
+        const selectFieldsKey = selectFields.join(",");
+        const effectiveIncludeOrphans =
+            pane.state.mode === "local" ? true : Boolean(pane.state.showOrphans);
+        const effectiveMaxNodes = clampGraphInt(
+            pane.state.maxNodes,
+            MIN_MAX_NODES,
+            MAX_MAX_NODES,
+            getPreferences().maxNodes
+        );
+        const effectiveDirection =
+            pane.state.mode === "local"
+                ? normalizeLocalDirection(pane.state.localDirection, "both")
+                : null;
+
         /** @type {LinkGraphRequest} */
         const request =
             pane.state.mode === "local"
                 ? {
                       centerEntityId,
+                      direction: effectiveDirection,
                       includeOrphans: true,
                       maxHops: clampLocalHops(pane.state.localHops),
-                      selectFields: [...GRAPH_SELECT_FIELDS],
+                      maxNodes: effectiveMaxNodes,
+                      selectFields,
                   }
                 : {
-                      includeOrphans: true,
-                      selectFields: [...GRAPH_SELECT_FIELDS],
+                      includeOrphans: effectiveIncludeOrphans,
+                      maxNodes: effectiveMaxNodes,
+                      selectFields,
                   };
 
         try {
@@ -750,6 +1146,10 @@ export function createGraphWorkspaceController(options) {
                 return;
             }
             pane.rawGraph = snapshot;
+            pane.lastRequestedSelectFieldsKey = selectFieldsKey;
+            pane.lastRequestedIncludeOrphans = effectiveIncludeOrphans;
+            pane.lastRequestedMaxNodes = effectiveMaxNodes;
+            pane.lastRequestedDirection = effectiveDirection;
             pane.loadErrorMessage = null;
             pane.degradedMessage =
                 snapshot.indexStatus === "degraded" || snapshot.indexStatus === "rebuilding"
@@ -759,6 +1159,9 @@ export function createGraphWorkspaceController(options) {
                 autoFit: Boolean(refreshOptions.autoFit),
                 preservePositions: refreshOptions.preservePositions !== false,
             });
+            if (pane.history.current() === null) {
+                recordPaneHistory(pane);
+            }
         } catch (error) {
             if (
                 disposed ||
@@ -810,13 +1213,14 @@ export function createGraphWorkspaceController(options) {
     };
 
     const bindToolbarEvents = (pane) => {
-        const { disposers: paneDisposers, toolbar } = pane;
+        const { disposers: paneDisposers, headerActions, toolbar } = pane;
         registerDomListener(paneDisposers, toolbar.globalButtonElement, "click", () => {
             if (pane.state.mode === "global") {
                 return;
             }
             pane.state.mode = "global";
             pane.pendingRestoredCamera = null;
+            recordPaneHistory(pane);
             onStateChanged();
             void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
         });
@@ -830,6 +1234,7 @@ export function createGraphWorkspaceController(options) {
                 pane.state.pinnedCenterEntityId =
                     pane.state.selectedNodeId ?? activeEntity?.entityId ?? null;
             }
+            recordPaneHistory(pane);
             onStateChanged();
             void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
         });
@@ -844,6 +1249,20 @@ export function createGraphWorkspaceController(options) {
                 void refreshPaneGraph(pane, { autoFit: true, preservePositions: true });
             }
         });
+        registerDomListener(paneDisposers, toolbar.directionSelectElement, "change", () => {
+            const nextDirection = normalizeLocalDirection(
+                toolbar.directionSelectElement.value,
+                pane.state.localDirection
+            );
+            if (nextDirection === pane.state.localDirection) {
+                return;
+            }
+            pane.state.localDirection = nextDirection;
+            onStateChanged();
+            if (pane.state.mode === "local") {
+                void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+            }
+        });
         registerDomListener(paneDisposers, toolbar.followButtonElement, "click", () => {
             pane.state.followFocused = !pane.state.followFocused;
             pane.pendingRestoredCamera = null;
@@ -855,6 +1274,7 @@ export function createGraphWorkspaceController(options) {
                     activeEntity?.entityId ??
                     pane.state.selectedNodeId;
             }
+            recordPaneHistory(pane);
             onStateChanged();
             void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
         });
@@ -876,6 +1296,28 @@ export function createGraphWorkspaceController(options) {
         registerDomListener(paneDisposers, toolbar.refreshButtonElement, "click", () => {
             void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
         });
+        if (headerActions) {
+            registerDomListener(paneDisposers, headerActions.backButtonElement, "click", () => {
+                navigatePaneHistory(pane, -1);
+            });
+            registerDomListener(paneDisposers, headerActions.forwardButtonElement, "click", () => {
+                navigatePaneHistory(pane, 1);
+            });
+            registerDomListener(paneDisposers, headerActions.fitButtonElement, "click", () => {
+                pane.canvasController.fitView();
+            });
+            registerDomListener(paneDisposers, headerActions.refreshButtonElement, "click", () => {
+                void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
+            });
+            registerDomListener(paneDisposers, headerActions.exportButtonElement, "click", () => {
+                showGraphExportMenu({
+                    anchorElement: headerActions.exportButtonElement,
+                    onExportPng: () => exportPaneAsPng(pane),
+                    onExportSvg: (includeBackground) => exportPaneAsSvg(pane, includeBackground),
+                    shell,
+                });
+            });
+        }
     };
 
     const mount = (windowContext) => {
@@ -903,7 +1345,11 @@ export function createGraphWorkspaceController(options) {
         const rootElement = documentObject.createElement("div");
         rootElement.className = "app-graph-root";
 
-        const toolbar = buildToolbarElements(documentObject);
+        const toolbar = buildToolbarElements(documentObject, shell);
+        const headerActions =
+            typeof windowShell.setHeaderActions === "function"
+                ? buildHeaderActionElements(documentObject, shell)
+                : null;
         const bannerElement = documentObject.createElement("div");
         bannerElement.className = "app-graph-banner";
         bannerElement.hidden = true;
@@ -932,6 +1378,25 @@ export function createGraphWorkspaceController(options) {
                     scheduleCameraStateSave(pane);
                 }
             },
+            onCanvasContextMenu: (clientX, clientY, triggerEvent) => {
+                if (pane) {
+                    showCanvasContextMenu(pane, clientX, clientY, triggerEvent);
+                }
+            },
+            onFocusSearch: () => {
+                if (!pane) {
+                    return;
+                }
+                if (typeof windowShell.openDrawer === "function") {
+                    windowShell.openDrawer("left", "filters");
+                }
+                focusFiltersSearchInput(pane.filtersDrawerContainer);
+            },
+            onNavigateHistory: (delta) => {
+                if (pane) {
+                    navigatePaneHistory(pane, delta);
+                }
+            },
             onNodeContextMenu: (node, clientX, clientY, triggerEvent) =>
                 showNodeContextMenu(pane, node, clientX, clientY, triggerEvent),
             onNodePinnedChanged: (nodeId, pinned, coord) => {
@@ -952,8 +1417,28 @@ export function createGraphWorkspaceController(options) {
                     return;
                 }
                 pane.state.selectedNodeId = nodeId;
+                if (nodeId !== null) {
+                    recordPaneHistory(pane);
+                }
                 syncInspectorDrawer(pane);
                 onStateChanged();
+            },
+            onStepLocalHops: (delta) => {
+                if (!pane || pane.state.mode !== "local") {
+                    return;
+                }
+                const nextHops = clampLocalHops(pane.state.localHops + delta, pane.state.localHops);
+                if (nextHops === pane.state.localHops) {
+                    return;
+                }
+                pane.state.localHops = nextHops;
+                onStateChanged();
+                void refreshPaneGraph(pane, { autoFit: true, preservePositions: true });
+            },
+            onToggleLabels: () => {
+                if (pane) {
+                    applyStatePatch(pane, { showLabels: !pane.state.showLabels });
+                }
             },
         });
 
@@ -969,16 +1454,22 @@ export function createGraphWorkspaceController(options) {
             }
             pane.loadGeneration += 1;
             pane.canvasController.dispose();
+            if (typeof windowShell.setHeaderActions === "function") {
+                windowShell.setHeaderActions([]);
+            }
             for (const runDisposer of paneDisposers) {
                 runDisposer();
             }
             paneDisposers.length = 0;
             pane.filtersDrawerContainer = null;
+            pane.physicsDrawerContainer = null;
             pane.inspectorDrawerContainer = null;
         };
 
         pane = {
             activeCenterEntityId: null,
+            activePath: null,
+            applyingHistory: false,
             bannerElement,
             cameraSaveTimerId: null,
             canvasController,
@@ -988,14 +1479,26 @@ export function createGraphWorkspaceController(options) {
             disposers: paneDisposers,
             emptyOverlayElement,
             filtersDrawerContainer: null,
+            headerActions,
             hiddenTileTrimTimerId: null,
+            history: createGraphHistoryStack(),
             inspectorDrawerContainer: null,
             isTileHidden: false,
+            lastRequestedDirection: null,
+            lastRequestedIncludeOrphans: null,
+            lastRequestedMaxNodes: null,
+            lastRequestedSelectFieldsKey: "tags",
             loadErrorMessage: null,
             loadGeneration: 0,
+            pathMode: "undirected",
+            pathStartNodeId: null,
+            pathTargetNodeId: null,
             pendingRestoredCamera: initialState.camera,
+            physicsDrawerContainer: null,
             rawGraph: null,
             rootElement,
+            searchMatchCursor: -1,
+            searchRefetchTimerId: null,
             stageElement,
             state: initialState,
             toolbar,
@@ -1010,6 +1513,29 @@ export function createGraphWorkspaceController(options) {
 
         openWindows.set(windowId, pane);
         bindToolbarEvents(pane);
+        if (headerActions && typeof windowShell.setHeaderActions === "function") {
+            windowShell.setHeaderActions(headerActions.elements);
+        }
+
+        paneDisposers.push(
+            registerGraphShellTargets({
+                getMode: () => pane.state.mode,
+                getSelectedNode: () =>
+                    pane.state.selectedNodeId !== null
+                        ? pane.viewModel.nodeById.get(pane.state.selectedNodeId) ??
+                          pane.viewModel.snapshotNodeById.get(pane.state.selectedNodeId) ??
+                          null
+                        : null,
+                getViewModel: () => pane.viewModel,
+                onDropEntityId: (entityId) =>
+                    focusEntityInPane(pane, entityId, pane.state.mode === "local"),
+                onPasteEntityId: (entityId) =>
+                    focusEntityInPane(pane, entityId, pane.state.mode === "local"),
+                shell,
+                stageElement,
+                windowShell,
+            })
+        );
 
         if (typeof windowShell.onCaptureCloseState === "function") {
             paneDisposers.push(
@@ -1038,6 +1564,23 @@ export function createGraphWorkspaceController(options) {
                     onActivate: () => syncFiltersDrawer(pane),
                     order: 10,
                     title: "Filters and groups",
+                }),
+                windowShell.registerDrawerView("left", {
+                    default: false,
+                    icon: "settings",
+                    id: "physics",
+                    mount: (drawerContainer) => {
+                        pane.physicsDrawerContainer = drawerContainer;
+                        syncPhysicsDrawer(pane);
+                        return () => {
+                            if (pane.physicsDrawerContainer === drawerContainer) {
+                                pane.physicsDrawerContainer = null;
+                            }
+                        };
+                    },
+                    onActivate: () => syncPhysicsDrawer(pane),
+                    order: 20,
+                    title: "Physics and layout",
                 }),
                 windowShell.registerDrawerView("right", {
                     default: true,
@@ -1214,11 +1757,20 @@ export function createGraphWorkspaceController(options) {
                     cancelTimeout(pane.cameraSaveTimerId);
                     pane.cameraSaveTimerId = null;
                 }
+                if (pane.searchRefetchTimerId !== null) {
+                    cancelTimeout(pane.searchRefetchTimerId);
+                    pane.searchRefetchTimerId = null;
+                }
                 pane.loadGeneration += 1;
                 pane.rawGraph = null;
                 pane.degradedMessage = null;
                 pane.loadErrorMessage = null;
                 pane.activeCenterEntityId = null;
+                pane.activePath = null;
+                pane.pathStartNodeId = null;
+                pane.pathTargetNodeId = null;
+                pane.history.clear();
+                pane.searchMatchCursor = -1;
                 pane.pendingRestoredCamera = null;
                 pane.state.selectedNodeId = null;
                 pane.state.pinnedPositions = normalizePinnedPositions(null);
@@ -1241,6 +1793,15 @@ export function createGraphWorkspaceController(options) {
                     cancelTimeout(pane.cameraSaveTimerId);
                     pane.cameraSaveTimerId = null;
                 }
+                if (pane.searchRefetchTimerId !== null) {
+                    cancelTimeout(pane.searchRefetchTimerId);
+                    pane.searchRefetchTimerId = null;
+                }
+                pane.activePath = null;
+                pane.pathStartNodeId = null;
+                pane.pathTargetNodeId = null;
+                pane.history.clear();
+                pane.searchMatchCursor = -1;
                 pane.state = createDefaultWindowState(defaults);
                 pane.pendingRestoredCamera = null;
                 pane.canvasController.setPaused(false, { silent: true });

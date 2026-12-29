@@ -377,6 +377,7 @@ pub(super) fn execute_get_link_graph(
         arguments,
         &[
             "centerEntityId",
+            "direction",
             "includeOrphans",
             "maxHops",
             "maxNodes",

@@ -10,6 +10,8 @@
  */
 
 import { computeNodeScreenRadius } from "./graph_layout.js";
+import { buildGraphEdgeKey } from "./graph_path.js";
+import { withResolvedAlpha } from "./graph_theme.js";
 
 /** @typedef {import("./graph_layout.js").GraphCamera} GraphCamera */
 /** @typedef {import("./graph_layout.js").GraphLayoutState} GraphLayoutState */
@@ -17,6 +19,7 @@ import { computeNodeScreenRadius } from "./graph_layout.js";
 /** @typedef {import("./graph_layout.js").LayoutNode} LayoutNode */
 /** @typedef {import("./graph_model.js").GraphViewModel} GraphViewModel */
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
+/** @typedef {import("./graph_path.js").GraphPathResult} GraphPathResult */
 /** @typedef {import("./graph_theme.js").GraphThemePalette} GraphThemePalette */
 
 /**
@@ -30,12 +33,21 @@ import { computeNodeScreenRadius } from "./graph_layout.js";
  * @typedef {{
  *   dimmedDashed: EdgeGeometryBucket,
  *   dimmedSolid: EdgeGeometryBucket,
- *   incidentArrows: Array<number>,
- *   incidentDashed: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
- *   incidentSolid: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
+ *   incomingArrows: Array<number>,
+ *   incomingDashed: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
+ *   incomingSolid: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
+ *   mutualArrows: Array<number>,
+ *   mutualDashed: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
+ *   mutualSolid: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
  *   normalArrows: Array<number>,
  *   normalDashed: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
  *   normalSolid: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
+ *   outgoingArrows: Array<number>,
+ *   outgoingDashed: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
+ *   outgoingSolid: [EdgeGeometryBucket, EdgeGeometryBucket, EdgeGeometryBucket],
+ *   pathArrows: Array<number>,
+ *   pathDashed: EdgeGeometryBucket,
+ *   pathSolid: EdgeGeometryBucket,
  * }} EdgeDrawBuffers
  */
 
@@ -60,6 +72,8 @@ import { computeNodeScreenRadius } from "./graph_layout.js";
  *   isFocused: boolean,
  *   isHovered: boolean,
  *   isNeighbor: boolean,
+ *   isPathNode: boolean,
+ *   isSearchMatch: boolean,
  *   isSelected: boolean,
  *   layoutNode: LayoutNode,
  *   radiusPx: number,
@@ -81,7 +95,6 @@ const LABEL_MAX_CHARS_ZOOMED = 34;
 const LABEL_PAD_X_PX = 5;
 const LABEL_PAD_Y_PX = 3;
 const LABEL_ZOOM_FULL = 1.08;
-const LABEL_ZOOM_START = 0.54;
 
 /**
  * Builds the subtle bottom-left visual key explaining node shapes (normal, stub, orphan).
@@ -121,14 +134,23 @@ export function buildVisualShapeKey(documentObject) {
 export function clearEdgeDrawBuffers(buffers) {
     clearGeometryBucket(buffers.dimmedSolid);
     clearGeometryBucket(buffers.dimmedDashed);
+    clearGeometryBucket(buffers.pathSolid);
+    clearGeometryBucket(buffers.pathDashed);
     for (let tier = 0; tier < 3; tier += 1) {
         clearGeometryBucket(buffers.normalSolid[tier]);
         clearGeometryBucket(buffers.normalDashed[tier]);
-        clearGeometryBucket(buffers.incidentSolid[tier]);
-        clearGeometryBucket(buffers.incidentDashed[tier]);
+        clearGeometryBucket(buffers.incomingSolid[tier]);
+        clearGeometryBucket(buffers.incomingDashed[tier]);
+        clearGeometryBucket(buffers.outgoingSolid[tier]);
+        clearGeometryBucket(buffers.outgoingDashed[tier]);
+        clearGeometryBucket(buffers.mutualSolid[tier]);
+        clearGeometryBucket(buffers.mutualDashed[tier]);
     }
     buffers.normalArrows.length = 0;
-    buffers.incidentArrows.length = 0;
+    buffers.incomingArrows.length = 0;
+    buffers.outgoingArrows.length = 0;
+    buffers.mutualArrows.length = 0;
+    buffers.pathArrows.length = 0;
 }
 
 /**
@@ -139,23 +161,35 @@ export function createEdgeDrawBuffers() {
     return {
         dimmedDashed: createGeometryBucket(),
         dimmedSolid: createGeometryBucket(),
-        incidentArrows: [],
-        incidentDashed: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
-        incidentSolid: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
+        incomingArrows: [],
+        incomingDashed: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
+        incomingSolid: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
+        mutualArrows: [],
+        mutualDashed: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
+        mutualSolid: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
         normalArrows: [],
         normalDashed: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
         normalSolid: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
+        outgoingArrows: [],
+        outgoingDashed: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
+        outgoingSolid: [createGeometryBucket(), createGeometryBucket(), createGeometryBucket()],
+        pathArrows: [],
+        pathDashed: createGeometryBucket(),
+        pathSolid: createGeometryBucket(),
     };
 }
 
 /**
  * Draws all visible on-screen graph edges in frustum-culled batched style passes with crisp
  * hairlines, weight-tiered stroke widths, offset quadratic curves for bidirectional pairs,
+ * distinct incoming/outgoing/mutual incident edge encoding, shortest-path emphasis,
  * solid (`inline`) vs dashed (`field_ref`) encoding, and optional directional arrows.
  * @param {CanvasRenderingContext2D} context2d 2D rendering context.
  * @param {{
+ *   activePath?: GraphPathResult | null,
  *   buffers: EdgeDrawBuffers,
  *   camera: GraphCamera,
+ *   edgeOpacityPct?: number,
  *   focusNodeIndex: number,
  *   layout: GraphLayoutState,
  *   palette: Readonly<GraphThemePalette>,
@@ -164,7 +198,17 @@ export function createEdgeDrawBuffers() {
  * }} params Draw parameters.
  */
 export function drawEdges(context2d, params) {
-    const { buffers, camera, focusNodeIndex, layout, palette, showArrows, viewport } = params;
+    const {
+        activePath = null,
+        buffers,
+        camera,
+        edgeOpacityPct = 72,
+        focusNodeIndex,
+        layout,
+        palette,
+        showArrows,
+        viewport,
+    } = params;
     const width = viewport.width;
     const height = viewport.height;
     const halfWidth = width * 0.5;
@@ -176,6 +220,7 @@ export function drawEdges(context2d, params) {
     const nodes = layout.nodes;
     const edges = layout.edges;
     const hasFocus = focusNodeIndex >= 0;
+    const hasPath = activePath !== null && activePath.edgeKeys.size > 0;
 
     clearEdgeDrawBuffers(buffers);
 
@@ -200,25 +245,49 @@ export function drawEdges(context2d, params) {
             continue;
         }
 
-        const isIncident =
-            hasFocus && (edge.sourceIndex === focusNodeIndex || edge.targetIndex === focusNodeIndex);
-        const isDimmed = hasFocus && !isIncident;
+        const isPathEdge =
+            hasPath &&
+            activePath.nodeSet.has(sourceLayout.id) &&
+            activePath.nodeSet.has(targetLayout.id) &&
+            activePath.edgeKeys.has(buildGraphEdgeKey(sourceLayout.id, targetLayout.id));
+        const isOutgoingFocus = hasFocus && edge.sourceIndex === focusNodeIndex;
+        const isIncomingFocus = hasFocus && edge.targetIndex === focusNodeIndex;
+        const isIncident = isOutgoingFocus || isIncomingFocus;
+        const isDimmed = !isPathEdge && ((hasFocus && !isIncident) || (hasPath && !hasFocus));
         const fieldRefOnly = !edge.hasInline && edge.hasFieldRef;
 
         /** @type {EdgeGeometryBucket} */
         let bucket;
-        if (isDimmed) {
+        /** @type {Array<number>} */
+        let arrowBucket = buffers.normalArrows;
+        if (isPathEdge) {
+            bucket = fieldRefOnly ? buffers.pathDashed : buffers.pathSolid;
+            arrowBucket = buffers.pathArrows;
+        } else if (isDimmed) {
             bucket = fieldRefOnly ? buffers.dimmedDashed : buffers.dimmedSolid;
         } else {
             const tier = edge.weight >= 4 ? 2 : edge.weight >= 2 ? 1 : 0;
             if (isIncident) {
-                bucket = fieldRefOnly ? buffers.incidentDashed[tier] : buffers.incidentSolid[tier];
+                if (edge.isBidirectional) {
+                    bucket = fieldRefOnly ? buffers.mutualDashed[tier] : buffers.mutualSolid[tier];
+                    arrowBucket = buffers.mutualArrows;
+                } else if (isOutgoingFocus) {
+                    bucket = fieldRefOnly
+                        ? buffers.outgoingDashed[tier]
+                        : buffers.outgoingSolid[tier];
+                    arrowBucket = buffers.outgoingArrows;
+                } else {
+                    bucket = fieldRefOnly
+                        ? buffers.incomingDashed[tier]
+                        : buffers.incomingSolid[tier];
+                    arrowBucket = buffers.incomingArrows;
+                }
             } else {
                 bucket = fieldRefOnly ? buffers.normalDashed[tier] : buffers.normalSolid[tier];
             }
         }
 
-        const needArrow = showArrows && !isDimmed;
+        const needArrow = (showArrows || isPathEdge) && !isDimmed;
         if (edge.isBidirectional || needArrow) {
             const deltaX = targetX - sourceX;
             const deltaY = targetY - sourceY;
@@ -245,7 +314,6 @@ export function drawEdges(context2d, params) {
             if (needArrow) {
                 const targetRadiusPx = computeNodeScreenRadius(targetLayout.radius, zoom);
                 if (distance > targetRadiusPx + 9) {
-                    const arrowBucket = isIncident ? buffers.incidentArrows : buffers.normalArrows;
                     arrowBucket.push(arrowFromX, arrowFromY, targetX, targetY, targetRadiusPx);
                 }
             }
@@ -256,6 +324,11 @@ export function drawEdges(context2d, params) {
 
     const baseWidth = computeEdgeLineWidth(zoom);
     const arrowLength = Math.max(4.5, Math.min(7.5, 4.5 + zoom * 1.4));
+    const opacityScale = Math.max(0.15, Math.min(1, edgeOpacityPct / 100));
+    const normalEdgeColor = withResolvedAlpha(
+        palette.edgeColor,
+        (palette.theme === "dark" ? 0.48 : 0.58) * opacityScale
+    );
 
     context2d.save();
     drawEdgeGeometryBucket(context2d, buffers.dimmedSolid, palette.edgeDimmedColor, baseWidth, []);
@@ -271,14 +344,14 @@ export function drawEdges(context2d, params) {
         drawEdgeGeometryBucket(
             context2d,
             buffers.normalSolid[tier],
-            palette.edgeNormalColor,
+            normalEdgeColor,
             normalWidth,
             []
         );
         drawEdgeGeometryBucket(
             context2d,
             buffers.normalDashed[tier],
-            palette.edgeNormalColor,
+            normalEdgeColor,
             normalWidth,
             [5, 4]
         );
@@ -287,22 +360,68 @@ export function drawEdges(context2d, params) {
         const incidentWidth = baseWidth + 0.55 + EDGE_WEIGHT_TIER_BOOSTS[tier];
         drawEdgeGeometryBucket(
             context2d,
-            buffers.incidentSolid[tier],
-            palette.edgeIncidentColor,
+            buffers.incomingSolid[tier],
+            palette.edgeIncomingColor,
             incidentWidth,
             []
         );
         drawEdgeGeometryBucket(
             context2d,
-            buffers.incidentDashed[tier],
-            palette.edgeIncidentColor,
+            buffers.incomingDashed[tier],
+            palette.edgeIncomingColor,
+            incidentWidth,
+            [5, 4]
+        );
+        drawEdgeGeometryBucket(
+            context2d,
+            buffers.outgoingSolid[tier],
+            palette.edgeOutgoingColor,
+            incidentWidth,
+            []
+        );
+        drawEdgeGeometryBucket(
+            context2d,
+            buffers.outgoingDashed[tier],
+            palette.edgeOutgoingColor,
+            incidentWidth,
+            [5, 4]
+        );
+        drawEdgeGeometryBucket(
+            context2d,
+            buffers.mutualSolid[tier],
+            palette.edgeMutualColor,
+            incidentWidth,
+            []
+        );
+        drawEdgeGeometryBucket(
+            context2d,
+            buffers.mutualDashed[tier],
+            palette.edgeMutualColor,
             incidentWidth,
             [5, 4]
         );
     }
 
-    drawArrowBatch(context2d, buffers.normalArrows, palette.edgeNormalColor, arrowLength);
-    drawArrowBatch(context2d, buffers.incidentArrows, palette.edgeIncidentColor, arrowLength + 1);
+    drawEdgeGeometryBucket(
+        context2d,
+        buffers.pathSolid,
+        palette.edgePathColor,
+        baseWidth + 1.45,
+        []
+    );
+    drawEdgeGeometryBucket(
+        context2d,
+        buffers.pathDashed,
+        palette.edgePathColor,
+        baseWidth + 1.45,
+        [6, 4]
+    );
+
+    drawArrowBatch(context2d, buffers.normalArrows, normalEdgeColor, arrowLength);
+    drawArrowBatch(context2d, buffers.incomingArrows, palette.edgeIncomingColor, arrowLength + 1);
+    drawArrowBatch(context2d, buffers.outgoingArrows, palette.edgeOutgoingColor, arrowLength + 1);
+    drawArrowBatch(context2d, buffers.mutualArrows, palette.edgeMutualColor, arrowLength + 1);
+    drawArrowBatch(context2d, buffers.pathArrows, palette.edgePathColor, arrowLength + 2);
 
     context2d.restore();
 }
@@ -313,12 +432,16 @@ export function drawEdges(context2d, params) {
  * smooth zoom-faded, priority-sorted, AABB-decluttered labels.
  * @param {CanvasRenderingContext2D} context2d 2D rendering context.
  * @param {{
+ *   activePath?: GraphPathResult | null,
  *   camera: GraphCamera,
  *   focusNeighbors: Set<string> | null,
  *   focusNodeId: string | null,
  *   hoveredNodeId: string | null,
+ *   labelZoomPct?: number,
  *   layout: GraphLayoutState,
  *   palette: Readonly<GraphThemePalette>,
+ *   searchHighlightActive?: boolean,
+ *   searchMatchSet?: ReadonlySet<string> | null,
  *   selectedNodeId: string | null,
  *   showLabels: boolean,
  *   topHubIds: ReadonlySet<string>,
@@ -328,18 +451,25 @@ export function drawEdges(context2d, params) {
  */
 export function drawNodesAndLabels(context2d, params) {
     const {
+        activePath = null,
         camera,
         focusNeighbors,
         focusNodeId,
         hoveredNodeId,
+        labelZoomPct = 62,
         layout,
         palette,
+        searchHighlightActive = false,
+        searchMatchSet = null,
         selectedNodeId,
         showLabels,
         topHubIds,
         viewModel,
         viewport,
     } = params;
+
+    const hasPath = activePath !== null && activePath.nodeSet.size > 0;
+    const hasSearchHighlight = searchHighlightActive && searchMatchSet !== null;
 
     /** @type {Array<ProjectedNode>} */
     const dimmedNodes = [];
@@ -389,7 +519,13 @@ export function drawNodesAndLabels(context2d, params) {
         const isSelected = layoutNode.id === selectedNodeId;
         const isHovered = layoutNode.id === hoveredNodeId;
         const isNeighbor = focusNeighbors !== null && focusNeighbors.has(layoutNode.id);
-        const isDimmed = focusNodeId !== null && !isFocused && !isNeighbor;
+        const isPathNode = hasPath && activePath.nodeSet.has(layoutNode.id);
+        const isSearchMatch = hasSearchHighlight && searchMatchSet.has(layoutNode.id);
+        const isDimmedByFocus = focusNodeId !== null && !isFocused && !isNeighbor && !isPathNode;
+        const isDimmedByPath = hasPath && focusNodeId === null && !isPathNode;
+        const isDimmedBySearch =
+            hasSearchHighlight && !isSearchMatch && !isFocused && !isPathNode;
+        const isDimmed = isDimmedByFocus || isDimmedByPath || isDimmedBySearch;
 
         /** @type {ProjectedNode} */
         const projected = {
@@ -397,6 +533,8 @@ export function drawNodesAndLabels(context2d, params) {
             isFocused,
             isHovered,
             isNeighbor,
+            isPathNode,
+            isSearchMatch,
             isSelected,
             layoutNode,
             radiusPx,
@@ -405,7 +543,7 @@ export function drawNodesAndLabels(context2d, params) {
             viewNode,
         };
 
-        if (isHovered || isSelected || viewNode.isCenter) {
+        if (isHovered || isSelected || viewNode.isCenter || isPathNode || isSearchMatch) {
             focusedNodes.push(projected);
         } else if (isNeighbor) {
             neighborNodes.push(projected);
@@ -419,19 +557,22 @@ export function drawNodesAndLabels(context2d, params) {
             continue;
         }
 
-        const isEmphasis = isHovered || isSelected || viewNode.isCenter;
+        const isEmphasis = isHovered || isSelected || viewNode.isCenter || isPathNode;
         let labelAlpha = 0;
         let priority = viewNode.degree;
 
         if (isEmphasis) {
             labelAlpha = 1;
-            priority = isHovered ? 1200 : isSelected ? 1100 : 1050;
+            priority = isHovered ? 1200 : isSelected ? 1100 : isPathNode ? 1080 : 1050;
+        } else if (isSearchMatch) {
+            labelAlpha = 0.96;
+            priority = 700 + viewNode.degree;
         } else if (isNeighbor) {
             labelAlpha = 0.94;
             priority = 500 + viewNode.degree;
         } else {
             const isTopHub = topHubIds.has(viewNode.id);
-            labelAlpha = computeLabelZoomAlpha(zoom, isTopHub);
+            labelAlpha = computeLabelZoomAlpha(zoom, isTopHub, labelZoomPct);
             if (isTopHub) {
                 priority = 200 + viewNode.degree;
             }
@@ -634,14 +775,17 @@ function computeEdgeLineWidth(zoom) {
  * @param {boolean} isTopHub Whether this node is in the top hub set.
  * @returns {number} Opacity in `[0, 1]` (`0` suppresses label).
  */
-function computeLabelZoomAlpha(zoom, isTopHub) {
-    if (isTopHub && zoom >= LABEL_HUB_ZOOM_START) {
-        return Math.min(0.88, (zoom - LABEL_HUB_ZOOM_START) / 0.42);
+function computeLabelZoomAlpha(zoom, isTopHub, labelZoomPct = 62) {
+    const startZoom = Math.max(0.2, Math.min(1.5, labelZoomPct / 100));
+    const hubStartZoom = Math.max(0.16, Math.min(LABEL_HUB_ZOOM_START, startZoom - 0.14));
+    const fullZoom = Math.max(LABEL_ZOOM_FULL, startZoom + 0.52);
+    if (isTopHub && zoom >= hubStartZoom) {
+        return Math.min(0.88, (zoom - hubStartZoom) / 0.42);
     }
-    if (zoom < LABEL_ZOOM_START) {
+    if (zoom < startZoom) {
         return 0;
     }
-    return Math.min(0.92, (zoom - LABEL_ZOOM_START) / (LABEL_ZOOM_FULL - LABEL_ZOOM_START));
+    return Math.min(0.92, (zoom - startZoom) / Math.max(0.15, fullZoom - startZoom));
 }
 
 /**
@@ -802,6 +946,8 @@ function drawProjectedNode(context2d, projected, palette) {
         isFocused,
         isHovered,
         isNeighbor,
+        isPathNode,
+        isSearchMatch,
         isSelected,
         layoutNode,
         radiusPx,
@@ -817,10 +963,26 @@ function drawProjectedNode(context2d, projected, palette) {
     let nodeAlpha = 1;
     if (isDimmed) {
         nodeAlpha = 0.16;
-    } else if (viewNode.isOrphan && !isFocused && !isNeighbor) {
+    } else if (viewNode.isOrphan && !isFocused && !isNeighbor && !isPathNode && !isSearchMatch) {
         nodeAlpha = 0.78;
     }
     context2d.globalAlpha = nodeAlpha;
+
+    if (isPathNode) {
+        context2d.setLineDash([]);
+        context2d.beginPath();
+        context2d.arc(screenX, screenY, radiusPx + 5, 0, Math.PI * 2);
+        context2d.strokeStyle = palette.edgePathColor;
+        context2d.lineWidth = 2.1;
+        context2d.stroke();
+    } else if (isSearchMatch) {
+        context2d.setLineDash([]);
+        context2d.beginPath();
+        context2d.arc(screenX, screenY, radiusPx + 3.6, 0, Math.PI * 2);
+        context2d.strokeStyle = palette.accent;
+        context2d.lineWidth = 1.6;
+        context2d.stroke();
+    }
 
     if (viewNode.isCenter) {
         context2d.setLineDash([]);
@@ -859,6 +1021,21 @@ function drawProjectedNode(context2d, projected, palette) {
         context2d.strokeStyle = isSelected ? palette.text : palette.accent;
         context2d.lineWidth = isSelected ? 1.8 : 1.4;
         context2d.stroke();
+    }
+
+    if (viewNode.validationErrorCount > 0 || viewNode.validationWarningCount > 0) {
+        context2d.setLineDash([]);
+        context2d.beginPath();
+        context2d.arc(
+            screenX - radiusPx * 0.72,
+            screenY - radiusPx * 0.72,
+            2.4,
+            0,
+            Math.PI * 2
+        );
+        context2d.fillStyle =
+            viewNode.validationErrorCount > 0 ? palette.danger : palette.warn;
+        context2d.fill();
     }
 
     if (layoutNode.pinned) {

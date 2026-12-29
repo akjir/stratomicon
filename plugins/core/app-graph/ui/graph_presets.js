@@ -6,6 +6,7 @@
  * vault-scoped group preset codecs for the optional Core `app-graph` plugin.
  */
 
+import { normalizeNomFieldName } from "./graph_query.js";
 import {
     MAX_COLOR_GROUPS,
     createColorGroupRule,
@@ -22,6 +23,7 @@ import {
 /**
  * @typedef {{
  *   colorBy: GraphColorByMode,
+ *   colorByField: string,
  *   colorGroups: Array<GraphColorGroupRule>,
  *   id: string,
  *   name: string,
@@ -42,6 +44,7 @@ export function applyGroupPresetToState(windowState, preset) {
     return {
         ...windowState,
         colorBy: preset.colorBy,
+        colorByField: preset.colorByField ?? "",
         colorGroups: preset.colorGroups.map((rule) => ({ ...rule })),
         soloGroupId: null,
     };
@@ -51,6 +54,7 @@ export function applyGroupPresetToState(windowState, preset) {
  * Creates a validated reusable color/filter group preset from a draft name and active rules.
  * @param {{
  *   colorBy?: unknown,
+ *   colorByField?: unknown,
  *   colorGroups?: unknown,
  *   id?: unknown,
  *   name: unknown,
@@ -68,6 +72,7 @@ export function createGroupPreset(input, sequenceIndex = 0) {
     }
 
     const colorBy = normalizeColorByMode(input.colorBy, "custom");
+    const colorByField = normalizeNomFieldName(input.colorByField) ?? "";
     /** @type {Array<GraphColorGroupRule>} */
     const colorGroups = [];
     /** @type {Set<string>} */
@@ -100,6 +105,7 @@ export function createGroupPreset(input, sequenceIndex = 0) {
 
     return {
         colorBy,
+        colorByField,
         colorGroups,
         id,
         name,
@@ -172,6 +178,7 @@ export function normalizeGraphPresetCatalog(raw) {
 export function serializeGroupPreset(preset) {
     return {
         colorBy: preset.colorBy,
+        colorByField: preset.colorByField ?? "",
         colorGroups: preset.colorGroups.map((rule) => ({
             colorToken: rule.colorToken,
             id: rule.id,

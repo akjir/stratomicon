@@ -528,10 +528,20 @@ export function normalizeLinkGraph(payload, transportKind) {
     const record = requireRecord(payload, message, transportKind);
     const rawNodes = Array.isArray(record.nodes) ? record.nodes : null;
     const rawEdges = Array.isArray(record.edges) ? record.edges : null;
+    const rawUnresolvedLinks = Array.isArray(record.unresolvedLinks)
+        ? record.unresolvedLinks
+        : null;
+    const validDirection =
+        record.direction === null ||
+        record.direction === undefined ||
+        record.direction === "both" ||
+        record.direction === "incoming" ||
+        record.direction === "outgoing";
     const hasValidMeta =
         (record.centerEntityId === null ||
             record.centerEntityId === undefined ||
             typeof record.centerEntityId === "string") &&
+        validDirection &&
         (record.maxHops === null ||
             record.maxHops === undefined ||
             Number.isFinite(record.maxHops)) &&
@@ -540,8 +550,9 @@ export function normalizeLinkGraph(payload, transportKind) {
         Number.isFinite(record.unresolvedLinkCount) &&
         typeof record.truncated === "boolean" &&
         rawNodes !== null &&
-        rawEdges !== null;
-    if (!hasValidMeta || rawNodes === null || rawEdges === null) {
+        rawEdges !== null &&
+        rawUnresolvedLinks !== null;
+    if (!hasValidMeta || rawNodes === null || rawEdges === null || rawUnresolvedLinks === null) {
         throw new TransportError("invalid_response", message, transportKind);
     }
 
@@ -555,9 +566,12 @@ export function normalizeLinkGraph(payload, transportKind) {
             typeof node.relativePath === "string" &&
             typeof node.directive === "string" &&
             typeof node.titlePlain === "string" &&
+            typeof node.modified === "string" &&
             Number.isFinite(node.blockCount) &&
             Number.isFinite(node.incomingLinkCount) &&
             Number.isFinite(node.outgoingLinkCount) &&
+            Number.isFinite(node.validationErrorCount) &&
+            Number.isFinite(node.validationWarningCount) &&
             (node.hopDistance === null ||
                 node.hopDistance === undefined ||
                 Number.isFinite(node.hopDistance)) &&
@@ -578,12 +592,21 @@ export function normalizeLinkGraph(payload, transportKind) {
                 0,
                 Math.trunc(/** @type {number} */ (node.incomingLinkCount))
             ),
+            modified: /** @type {string} */ (node.modified),
             outgoingLinkCount: Math.max(
                 0,
                 Math.trunc(/** @type {number} */ (node.outgoingLinkCount))
             ),
             relativePath: /** @type {string} */ (node.relativePath),
             titlePlain: /** @type {string} */ (node.titlePlain),
+            validationErrorCount: Math.max(
+                0,
+                Math.trunc(/** @type {number} */ (node.validationErrorCount))
+            ),
+            validationWarningCount: Math.max(
+                0,
+                Math.trunc(/** @type {number} */ (node.validationWarningCount))
+            ),
         });
     }
 
@@ -611,9 +634,39 @@ export function normalizeLinkGraph(payload, transportKind) {
         });
     }
 
+    /** @type {Array<LinkGraphUnresolvedLink>} */
+    const unresolvedLinks = [];
+    for (const rawUnresolved of rawUnresolvedLinks) {
+        const entry = requireRecord(rawUnresolved, message, transportKind);
+        const validEntry =
+            typeof entry.sourceId === "string" &&
+            entry.sourceId.length > 0 &&
+            typeof entry.targetEntityId === "string" &&
+            entry.targetEntityId.length > 0 &&
+            Number.isFinite(entry.count) &&
+            typeof entry.hasInline === "boolean" &&
+            typeof entry.hasFieldRef === "boolean";
+        if (!validEntry) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        unresolvedLinks.push({
+            count: Math.max(1, Math.trunc(/** @type {number} */ (entry.count))),
+            hasFieldRef: /** @type {boolean} */ (entry.hasFieldRef),
+            hasInline: /** @type {boolean} */ (entry.hasInline),
+            sourceId: /** @type {string} */ (entry.sourceId),
+            targetEntityId: /** @type {string} */ (entry.targetEntityId),
+        });
+    }
+
     return {
         centerEntityId:
             typeof record.centerEntityId === "string" ? record.centerEntityId : null,
+        direction:
+            record.direction === "both" ||
+            record.direction === "incoming" ||
+            record.direction === "outgoing"
+                ? record.direction
+                : null,
         edges,
         indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
         maxHops:
@@ -628,6 +681,7 @@ export function normalizeLinkGraph(payload, transportKind) {
             0,
             Math.trunc(/** @type {number} */ (record.unresolvedLinkCount))
         ),
+        unresolvedLinks,
     };
 }
 

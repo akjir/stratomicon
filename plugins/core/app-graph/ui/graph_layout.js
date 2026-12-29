@@ -8,6 +8,7 @@
 
 import {
     BASE_NODE_RADIUS,
+    DEFAULT_PHYSICS_CONFIG,
     MAX_NODE_RADIUS,
     SPATIAL_GRID_CELL_SIZE,
     capturePinnedPositions,
@@ -17,15 +18,18 @@ import {
     hashGridCell,
     markLayoutPositionsDirty,
     reheatLayout,
+    scatterLayoutNodes,
     setLayoutNodePosition,
     settleLayoutSynchronously,
     stepLayoutSimulation,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
     unpinAllLayoutNodes,
+    updateLayoutPhysicsConfig,
 } from "./graph_physics.js";
 
 /** @typedef {import("./graph_physics.js").GraphLayoutState} GraphLayoutState */
+/** @typedef {import("./graph_physics.js").GraphPhysicsConfig} GraphPhysicsConfig */
 /** @typedef {import("./graph_physics.js").LayoutEdge} LayoutEdge */
 /** @typedef {import("./graph_physics.js").LayoutNode} LayoutNode */
 
@@ -45,17 +49,20 @@ import {
  */
 
 export {
+    DEFAULT_PHYSICS_CONFIG,
     capturePinnedPositions,
     computeNodeRadius,
     createLayoutState,
     markLayoutPositionsDirty,
     reheatLayout,
+    scatterLayoutNodes,
     setLayoutNodePosition,
     settleLayoutSynchronously,
     stepLayoutSimulation,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
     unpinAllLayoutNodes,
+    updateLayoutPhysicsConfig,
 };
 
 export const MAX_CAMERA_ZOOM = 8.0;
@@ -64,7 +71,7 @@ export const MIN_CAMERA_ZOOM = 0.08;
 const HIT_GRID_MAX_CELL_SPAN = 6;
 const HIT_GRID_NODE_THRESHOLD = 64;
 const HIT_PADDING_SCREEN_PX = 6;
-const MAX_NODE_SCREEN_RADIUS_PX = 26;
+const MAX_NODE_SCREEN_RADIUS_PX = 36;
 const MIN_NODE_SCREEN_RADIUS_PX = 1.6;
 const SCREEN_RADIUS_ZOOM_EXPONENT = 0.68;
 
@@ -160,7 +167,8 @@ export function hitTestNode(
     const worldPoint = screenToWorld(camera, viewport, screenX, screenY);
     const screenMarginWorld = HIT_PADDING_SCREEN_PX / safeZoom;
     const maxHitRadiusWorld =
-        computeNodeScreenRadius(MAX_NODE_RADIUS + 2.0, safeZoom) / safeZoom + screenMarginWorld;
+        computeNodeScreenRadius((MAX_NODE_RADIUS + 2.0) * 1.6, safeZoom) / safeZoom +
+        screenMarginWorld;
     const cellSpan = Math.ceil(maxHitRadiusWorld / SPATIAL_GRID_CELL_SIZE);
 
     if (nodeCount <= HIT_GRID_NODE_THRESHOLD || cellSpan > HIT_GRID_MAX_CELL_SPAN) {

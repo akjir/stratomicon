@@ -11,6 +11,11 @@ import test from "node:test";
 
 import { UI_THEME_PALETTES } from "../../frontend/stratomicon-ui/theme_helpers.js";
 import {
+    buildGraphExportFileName,
+    buildGraphSvgString,
+} from "../../plugins/core/app-graph/ui/graph_export.js";
+import { createGraphHistoryStack } from "../../plugins/core/app-graph/ui/graph_history.js";
+import {
     MAX_CAMERA_ZOOM,
     MIN_CAMERA_ZOOM,
     computeNodeRadius,
@@ -19,12 +24,14 @@ import {
     createLayoutState,
     fitCameraToBounds,
     hitTestNode,
+    scatterLayoutNodes,
     screenToWorld,
     setLayoutNodePosition,
     settleLayoutSynchronously,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
     unpinAllLayoutNodes,
+    updateLayoutPhysicsConfig,
     worldToScreen,
     zoomCameraAtScreenPoint,
 } from "../../plugins/core/app-graph/ui/graph_layout.js";
@@ -36,6 +43,7 @@ import {
     applyGroupPresetToState,
     buildGraphViewModel,
     clampLocalHops,
+    collectRequiredSelectFields,
     createColorGroupRule,
     createDefaultWindowState,
     createGroupPreset,
@@ -53,6 +61,12 @@ import {
     serializeWindowState,
     updateColorGroupRule,
 } from "../../plugins/core/app-graph/ui/graph_model.js";
+import { findShortestGraphPath } from "../../plugins/core/app-graph/ui/graph_path.js";
+import {
+    matchesParsedGraphQuery,
+    parseGraphSearchQuery,
+} from "../../plugins/core/app-graph/ui/graph_query.js";
+import { resolveEntityIdFromTransferData } from "../../plugins/core/app-graph/ui/graph_shell_interactions.js";
 import {
     GRAPH_COLOR_SLOTS,
     isReducedMotionActive,
@@ -233,18 +247,34 @@ test("graph_model preferences, window state codecs, tag/folder helpers, and stub
     assert.equal(clampLocalHops("3"), 3);
 
     const preferences = normalizeGraphPreferences({
+        center_gravity_pct: 120,
         color_by: "folder",
+        default_layout_mode: "radial",
         default_local_hops: 3,
         default_mode: "local",
+        edge_opacity_pct: 80,
+        label_zoom_pct: 45,
+        link_distance: 96,
+        max_nodes: 1500,
+        node_scale_pct: 115,
+        repulsion_pct: 140,
         show_arrows: true,
         show_labels: false,
         show_orphans: false,
         show_stubs: true,
     });
     assert.deepEqual(preferences, {
+        centerGravityPct: 120,
         colorBy: "folder",
+        defaultLayoutMode: "radial",
         defaultLocalHops: 3,
         defaultMode: "local",
+        edgeOpacityPct: 80,
+        labelZoomPct: 45,
+        linkDistance: 96,
+        maxNodes: 1500,
+        nodeScalePct: 115,
+        repulsionPct: 140,
         showArrows: true,
         showLabels: false,
         showOrphans: false,
@@ -1086,4 +1116,344 @@ test("custom group reorder, inline update, and bounded group presets preserve in
     assert.equal(applied.colorGroups.length, 2);
     assert.equal(applied.soloGroupId, null);
     assert.equal(applied.searchQuery, "alpha", "Applying a preset must preserve active search filter");
+});
+
+test("0.7.0 physics parameters and radial/hierarchical/clustered layouts preserve determinism and pins", () => {
+    const rawGraph = makeSampleGraph();
+    const state = createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES);
+    const vm = buildGraphViewModel(rawGraph, state);
+
+    assert.ok(
+        computeNodeRadius({ degree: 4, isCenter: false }, 150) >
+            computeNodeRadius({ degree: 4, isCenter: false }, 80),
+        "computeNodeRadius must scale with nodeScalePct"
+    );
+
+    const layout = createLayoutState("global");
+    syncLayoutWithViewModel(layout, vm.nodes, vm.edges, "global", {
+        physicsConfig: {
+            centerGravityPct: 120,
+            layoutMode: "radial",
+            linkDistance: 90,
+            nodeScalePct: 110,
+            repulsionPct: 130,
+        },
+        pinnedPositions: { "4aLpHa0001": { x: 42, y: -17 } },
+        preservePositions: false,
+    });
+    assert.equal(layout.settled, true, "Radial layout must settle deterministically without RAF");
+    const pinnedNode = layout.nodes[layout.nodeIndexById.get("4aLpHa0001")];
+    assert.equal(pinnedNode.x, 42);
+    assert.equal(pinnedNode.y, -17);
+    assert.equal(pinnedNode.pinned, true);
+
+    // Switching to hierarchical places connected nodes in layered Y tiers and preserves pins.
+    const result = updateLayoutPhysicsConfig(layout, { layoutMode: "hierarchical" });
+    assert.equal(result.relayoutApplied, true);
+    assert.equal(layout.settled, true);
+    assert.equal(layout.nodes[layout.nodeIndexById.get("4aLpHa0001")].x, 42);
+    const uniqueY = new Set(layout.nodes.map((node) => Math.round(node.y)));
+    assert.ok(uniqueY.size >= 2, "Hierarchical layout must place nodes across distinct Y layers");
+
+    // Switching to clustered reheats simulation and settles cleanly with finite coordinates.
+    updateLayoutPhysicsConfig(layout, { layoutMode: "clustered", repulsionPct: 150 });
+    assert.equal(layout.settled, false);
+    const ticks = settleLayoutSynchronously(layout, 120);
+    assert.ok(ticks > 0);
+    assert.ok(
+        layout.nodes.every((node) => Number.isFinite(node.x) && Number.isFinite(node.y)),
+        "Clustered layout coordinates must stay finite"
+    );
+
+    scatterLayoutNodes(layout, vm.nodes, "global");
+    assert.equal(layout.settled, false, "scatterLayoutNodes must reheat force/clustered layouts");
+    assert.equal(
+        layout.nodes[layout.nodeIndexById.get("4aLpHa0001")].x,
+        42,
+        "scatterLayoutNodes must preserve pinned node coordinates"
+    );
+});
+
+test("0.8.0 structured query syntax, Highlight vs Filter mode, dynamic selectFields, and field/recency/validation grouping", () => {
+    const nowMs = Date.parse("2026-12-30T00:00:00Z");
+    const richGraph = {
+        centerEntityId: null,
+        direction: null,
+        edges: [
+            { hasFieldRef: false, hasInline: true, sourceId: "4qUeRy0001", targetId: "4qUeRy0002", weight: 1 },
+        ],
+        indexStatus: "current",
+        maxHops: null,
+        nodes: [
+            {
+                blockCount: 2,
+                directive: "document",
+                fields: [
+                    { arguments: [{ kind: "quoted", value: "project/core" }], kind: "field", name: "tags" },
+                    { arguments: [{ kind: "bare", value: "open" }], kind: "field", name: "status" },
+                    { arguments: [{ kind: "bare", value: "high" }], kind: "field", name: "priority" },
+                ],
+                hopDistance: null,
+                id: "4qUeRy0001",
+                incomingLinkCount: 0,
+                modified: "2026-12-29T18:00:00Z",
+                outgoingLinkCount: 1,
+                relativePath: "work/task-a.nom",
+                titlePlain: "Task Alpha",
+                validationErrorCount: 0,
+                validationWarningCount: 1,
+            },
+            {
+                blockCount: 0,
+                directive: "note",
+                fields: [
+                    { arguments: [{ kind: "quoted", value: "archive/2025" }], kind: "field", name: "tags" },
+                    { arguments: [{ kind: "bare", value: "done" }], kind: "field", name: "status" },
+                ],
+                hopDistance: null,
+                id: "4qUeRy0002",
+                incomingLinkCount: 1,
+                modified: "2026-12-20T10:00:00Z",
+                outgoingLinkCount: 0,
+                relativePath: "archive/task-b.nom",
+                titlePlain: "Task Beta",
+                validationErrorCount: 2,
+                validationWarningCount: 0,
+            },
+            {
+                blockCount: 1,
+                directive: "document",
+                fields: [],
+                hopDistance: null,
+                id: "4qUeRy0003",
+                incomingLinkCount: 0,
+                modified: "2025-01-01T00:00:00Z",
+                outgoingLinkCount: 0,
+                relativePath: "misc/orphan.nom",
+                titlePlain: "Old Orphan",
+                validationErrorCount: 0,
+                validationWarningCount: 0,
+            },
+        ],
+        totalEdgeCount: 1,
+        totalEntityCount: 3,
+        truncated: false,
+        unresolvedLinkCount: 1,
+        unresolvedLinks: [
+            {
+                count: 2,
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: "4qUeRy0001",
+                targetEntityId: "9mIsSiNg01",
+            },
+        ],
+    };
+
+    const parsed = parseGraphSearchQuery('tag:project field:status="open" -is:invalid degree:>=1');
+    assert.equal(parsed.isEmpty, false);
+    assert.deepEqual(parsed.referencedFields, ["status"]);
+
+    const baseState = createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES);
+    const filterState = {
+        ...baseState,
+        searchMode: "filter",
+        searchQuery: "field:status=open -path:archive",
+    };
+    const filteredVm = buildGraphViewModel(richGraph, filterState, { nowMs });
+    assert.deepEqual(
+        filteredVm.nodes.map((node) => node.id),
+        ["4qUeRy0001"]
+    );
+    assert.deepEqual(filteredVm.searchMatchedIds, ["4qUeRy0001"]);
+    assert.equal(filteredVm.unresolvedLinks.length, 1);
+    assert.equal(filteredVm.unresolvedLinks[0].sourceLabel, "Task Alpha");
+
+    // Highlight mode keeps all nodes visible while tracking exact match set.
+    const highlightVm = buildGraphViewModel(
+        richGraph,
+        { ...baseState, searchMode: "highlight", searchQuery: "is:invalid" },
+        { nowMs }
+    );
+    assert.equal(highlightVm.nodes.length, 3);
+    assert.deepEqual(highlightVm.searchMatchedIds, ["4qUeRy0002"]);
+    assert.equal(highlightVm.nodeById.get("4qUeRy0002").isSearchMatch, true);
+    assert.equal(highlightVm.nodeById.get("4qUeRy0001").isSearchMatch, false);
+
+    // Dynamic selectFields merges search, colorByField, and field custom groups.
+    const fieldGroup = createColorGroupRule({ colorToken: "teal", kind: "field", value: "owner=alice" }, 0);
+    assert.ok(fieldGroup);
+    assert.equal(fieldGroup.value, "owner=alice");
+    const selectFields = collectRequiredSelectFields({
+        colorBy: "field",
+        colorByField: "priority",
+        colorGroups: [fieldGroup],
+        searchQuery: "field:status=open field:INVALID!BAD",
+    });
+    assert.deepEqual(selectFields, ["tags", "owner", "priority", "status"]);
+
+    // Color by field, recency, and validation assign semantic slots.
+    const fieldVm = buildGraphViewModel(
+        richGraph,
+        { ...baseState, colorBy: "field", colorByField: "status" },
+        { nowMs }
+    );
+    assert.equal(fieldVm.nodeById.get("4qUeRy0001").groupLabel, "status: open");
+    assert.equal(fieldVm.nodeById.get("4qUeRy0003").colorSlot, "neutral");
+
+    const recencyVm = buildGraphViewModel(richGraph, { ...baseState, colorBy: "recency" }, { nowMs });
+    assert.equal(recencyVm.nodeById.get("4qUeRy0001").recencyBucket, "day");
+    assert.equal(recencyVm.nodeById.get("4qUeRy0001").colorSlot, "success");
+    assert.equal(recencyVm.nodeById.get("4qUeRy0002").recencyBucket, "month");
+    assert.equal(recencyVm.nodeById.get("4qUeRy0003").recencyBucket, "older");
+
+    const valVm = buildGraphViewModel(richGraph, { ...baseState, colorBy: "validation" }, { nowMs });
+    assert.equal(valVm.nodeById.get("4qUeRy0002").colorSlot, "danger");
+    assert.equal(valVm.nodeById.get("4qUeRy0001").colorSlot, "warn");
+    assert.equal(valVm.nodeById.get("4qUeRy0003").colorSlot, "success");
+
+    // is:pinned predicate respects windowState.pinnedPositions.
+    const pinnedQuery = parseGraphSearchQuery("is:pinned");
+    assert.equal(
+        matchesParsedGraphQuery(valVm.nodeById.get("4qUeRy0001"), pinnedQuery, {
+            pinnedIds: new Set(["4qUeRy0001"]),
+        }),
+        true
+    );
+});
+
+test("0.9.0 shortest-path BFS and bounded Back/Forward navigation history", () => {
+    const edges = [
+        { hasFieldRef: false, hasInline: true, sourceId: "A", targetId: "B", weight: 1 },
+        { hasFieldRef: false, hasInline: true, sourceId: "B", targetId: "C", weight: 1 },
+        { hasFieldRef: false, hasInline: true, sourceId: "D", targetId: "C", weight: 1 },
+    ];
+    const visibleNodeIds = new Set(["A", "B", "C", "D"]);
+
+    const directedFound = findShortestGraphPath({
+        edges,
+        mode: "directed",
+        sourceId: "A",
+        targetId: "C",
+        visibleNodeIds,
+    });
+    assert.ok(directedFound);
+    assert.deepEqual(directedFound.nodeIds, ["A", "B", "C"]);
+    assert.equal(directedFound.hops, 2);
+
+    const directedMissing = findShortestGraphPath({
+        edges,
+        mode: "directed",
+        sourceId: "A",
+        targetId: "D",
+        visibleNodeIds,
+    });
+    assert.equal(directedMissing, null);
+
+    const undirectedFound = findShortestGraphPath({
+        edges,
+        mode: "undirected",
+        sourceId: "A",
+        targetId: "D",
+        visibleNodeIds,
+    });
+    assert.ok(undirectedFound);
+    assert.deepEqual(undirectedFound.nodeIds, ["A", "B", "C", "D"]);
+    assert.equal(undirectedFound.hops, 3);
+
+    const history = createGraphHistoryStack(3);
+    assert.equal(history.canBack(), false);
+    assert.equal(history.push({ centerEntityId: null, mode: "global", selectedNodeId: "A" }), true);
+    assert.equal(history.push({ centerEntityId: null, mode: "global", selectedNodeId: "A" }), false);
+    assert.equal(history.push({ centerEntityId: "B", mode: "local", selectedNodeId: "B" }), true);
+    assert.equal(history.push({ centerEntityId: "C", mode: "local", selectedNodeId: "C" }), true);
+    assert.equal(history.push({ centerEntityId: "D", mode: "local", selectedNodeId: "D" }), true);
+    assert.equal(history.canBack(), true);
+    assert.equal(history.goBack().selectedNodeId, "C");
+    assert.equal(history.goBack().selectedNodeId, "B");
+    assert.equal(history.goBack(), null, "Capacity cap of 3 must evict oldest entry A");
+    assert.equal(history.canForward(), true);
+    assert.equal(history.goForward().selectedNodeId, "C");
+    history.push({ centerEntityId: "E", mode: "local", selectedNodeId: "E" });
+    assert.equal(history.canForward(), false, "Pushing after Back must clear forward branch");
+});
+
+test("0.10.0 SVG export escapes XML safely and transfer resolver validates Base62 IDs", () => {
+    const rawGraph = makeSampleGraph();
+    rawGraph.nodes[0].titlePlain = 'Alpha <script>alert("x")</script> & Co';
+    const state = createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES);
+    const vm = buildGraphViewModel(rawGraph, state);
+    const layout = createLayoutState("global");
+    syncLayoutWithViewModel(layout, vm.nodes, vm.edges, "global", { preservePositions: false });
+    settleLayoutSynchronously(layout, 20);
+    const palette = readGraphThemePalette(null, null, {
+        readThemeSnapshot: () => ({ theme: "dark", tokens: UI_THEME_PALETTES.dark }),
+    });
+
+    const svg = buildGraphSvgString({
+        camera: createInitialCamera(),
+        includeBackground: true,
+        layout,
+        palette,
+        showArrows: true,
+        showLabels: true,
+        viewModel: vm,
+        viewport: { height: 360, width: 640 },
+    });
+    assert.ok(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+    assert.ok(!svg.includes("<script>"), "SVG export must escape raw angle brackets");
+    assert.ok(svg.includes("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; Co"));
+    assert.ok(svg.includes("<polygon"), "SVG export must render orphan diamonds and arrows");
+    assert.match(buildGraphExportFileName("svg"), /^stratomicon-graph-\d{8}-\d{6}\.svg$/);
+
+    // Crafted non-allowlisted SVG paint values (e.g. url(...) or script-injection strings) degrade safely.
+    const unsafePalette = {
+        ...palette,
+        background: 'url(#evil)" onload="alert(1)',
+    };
+    const sanitizedSvg = buildGraphSvgString({
+        camera: createInitialCamera(),
+        includeBackground: true,
+        layout,
+        palette: unsafePalette,
+        showArrows: false,
+        showLabels: false,
+        viewModel: vm,
+        viewport: { height: 360, width: 640 },
+    });
+    assert.ok(!sanitizedSvg.includes("url(#evil)"));
+    assert.ok(sanitizedSvg.includes('fill="currentColor"'));
+
+    const resolverContext = {
+        shell: {
+            getVaultSnapshot: () => ({
+                entities: [{ id: "4sNaPsHt01", relativePath: "notes/from-snapshot.nom" }],
+            }),
+        },
+        viewModel: vm,
+    };
+    assert.equal(
+        resolveEntityIdFromTransferData({ "text/plain": "See [[4aLpHa0001|Hub]]" }, resolverContext),
+        "4aLpHa0001"
+    );
+    assert.equal(
+        resolveEntityIdFromTransferData(
+            { entries: [{ isDir: false, relativePath: "notes/from-snapshot.nom" }] },
+            resolverContext
+        ),
+        "4sNaPsHt01"
+    );
+    assert.equal(
+        resolveEntityIdFromTransferData(
+            { entries: [{ isDir: false, relativePath: "images/photo.png" }] },
+            resolverContext
+        ),
+        null,
+        "Non-.nom files must be rejected by graph drop/clipboard resolver"
+    );
+    assert.equal(
+        resolveEntityIdFromTransferData({ entityId: "../evil" }, resolverContext),
+        null,
+        "Invalid Base62 IDs must be rejected"
+    );
 });

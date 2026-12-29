@@ -7,24 +7,37 @@
  * selected document metadata, stub/orphan badges, quick actions, and clickable neighbor lists.
  */
 
+/** @typedef {import("./graph_model.js").GraphUnresolvedLinkView} GraphUnresolvedLinkView */
 /** @typedef {import("./graph_model.js").GraphViewModel} GraphViewModel */
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
+/** @typedef {import("./graph_path.js").GraphPathMode} GraphPathMode */
+/** @typedef {import("./graph_path.js").GraphPathResult} GraphPathResult */
 /** @typedef {import("./graph_state.js").GraphWindowState} GraphWindowState */
 /** @typedef {import("./graph_theme.js").GraphColorSlot} GraphColorSlot */
 
 /**
- * Renders the Right `Inspector` drawer showing either selected node details and neighbors
- * or the live graph summary, visual key, and top hubs when no node is selected.
+ * Renders the Right `Inspector` drawer showing either selected node details, path-finding
+ * controls, unresolved links, and neighbors, or the live graph summary, visual key, unresolved
+ * links, and top hubs when no node is selected.
  * @param {{
+ *   activePath?: GraphPathResult | null,
  *   container: HTMLElement,
  *   documentObject: Document,
  *   isPinned: (nodeId: string) => boolean,
+ *   onClearPath?: () => void,
  *   onCopyInterlink: (node: GraphViewNode) => void,
+ *   onCopyUnresolvedId?: (targetEntityId: string) => void,
  *   onFocusLocalNode: (node: GraphViewNode) => void,
  *   onOpenNode: (node: GraphViewNode, options: { newWindow: boolean }) => void,
  *   onSelectAndCenterNode: (nodeId: string) => void,
+ *   onSetPathMode?: (mode: GraphPathMode) => void,
+ *   onSetPathStart?: (nodeId: string) => void,
+ *   onSetPathTarget?: (nodeId: string) => void,
  *   onTogglePinNode: (nodeId: string) => void,
  *   onUnpinAll?: () => void,
+ *   pathMode?: GraphPathMode,
+ *   pathStartNodeId?: string | null,
+ *   pathTargetNodeId?: string | null,
  *   pinnedCount?: number,
  *   selectedNodeId: string | null,
  *   viewModel: GraphViewModel,
@@ -33,15 +46,24 @@
  */
 export function renderInspectorDrawer(options) {
     const {
+        activePath = null,
         container,
         documentObject,
         isPinned,
+        onClearPath,
         onCopyInterlink,
+        onCopyUnresolvedId,
         onFocusLocalNode,
         onOpenNode,
         onSelectAndCenterNode,
+        onSetPathMode,
+        onSetPathStart,
+        onSetPathTarget,
         onTogglePinNode,
         onUnpinAll,
+        pathMode = "undirected",
+        pathStartNodeId = null,
+        pathTargetNodeId = null,
         pinnedCount = 0,
         selectedNodeId,
         viewModel,
@@ -51,6 +73,17 @@ export function renderInspectorDrawer(options) {
     const root = documentObject.createElement("div");
     root.className = "app-graph-drawer-body";
 
+    const pathSection = buildPathFinderSection(documentObject, {
+        activePath,
+        onClearPath,
+        onSelectAndCenterNode,
+        onSetPathMode,
+        pathMode,
+        pathStartNodeId,
+        pathTargetNodeId,
+        viewModel,
+    });
+
     const selectedNode =
         selectedNodeId !== null
             ? viewModel.nodeById.get(selectedNodeId) ??
@@ -59,6 +92,9 @@ export function renderInspectorDrawer(options) {
             : null;
 
     if (selectedNode === null) {
+        if (pathSection !== null) {
+            root.appendChild(pathSection);
+        }
         renderSummaryInspector(
             root,
             documentObject,
@@ -66,7 +102,9 @@ export function renderInspectorDrawer(options) {
             windowState,
             onSelectAndCenterNode,
             pinnedCount,
-            onUnpinAll
+            onUnpinAll,
+            onOpenNode,
+            onCopyUnresolvedId
         );
         container.replaceChildren(root);
         return;
@@ -89,6 +127,19 @@ export function renderInspectorDrawer(options) {
     if (selectedNode.isOrphan) {
         badgeRow.appendChild(buildToneBadge(documentObject, "Orphan · 0 links", "muted"));
     }
+    if (selectedNode.validationErrorCount > 0) {
+        const label =
+            selectedNode.validationErrorCount === 1
+                ? "1 error"
+                : `${selectedNode.validationErrorCount} errors`;
+        badgeRow.appendChild(buildToneBadge(documentObject, label, "danger"));
+    } else if (selectedNode.validationWarningCount > 0) {
+        const label =
+            selectedNode.validationWarningCount === 1
+                ? "1 warning"
+                : `${selectedNode.validationWarningCount} warnings`;
+        badgeRow.appendChild(buildToneBadge(documentObject, label, "warn"));
+    }
     if (selectedNode.isCenter) {
         badgeRow.appendChild(buildToneBadge(documentObject, "Center", "accent"));
     } else if (selectedNode.hopDistance !== null) {
@@ -102,6 +153,9 @@ export function renderInspectorDrawer(options) {
     detailsList.className = "app-graph-detail-list";
     appendDetailPair(documentObject, detailsList, "Path", selectedNode.relativePath);
     appendDetailPair(documentObject, detailsList, "Folder", selectedNode.folderDisplay);
+    if (selectedNode.modified.length > 0) {
+        appendDetailPair(documentObject, detailsList, "Modified", selectedNode.modified);
+    }
     appendDetailPair(documentObject, detailsList, "Blocks", String(selectedNode.blockCount));
     appendDetailPair(
         documentObject,
@@ -118,8 +172,18 @@ export function renderInspectorDrawer(options) {
             selectedNode.tags.map((tag) => `#${tag}`).join(", ")
         );
     }
+    for (const [fieldName, values] of selectedNode.fieldValuesByName.entries()) {
+        if (fieldName === "tags" || values.length === 0) {
+            continue;
+        }
+        appendDetailPair(documentObject, detailsList, fieldName, values.join(", "));
+    }
     headerSection.appendChild(detailsList);
     root.appendChild(headerSection);
+
+    if (pathSection !== null) {
+        root.appendChild(pathSection);
+    }
 
     const actionsSection = buildDrawerSection(documentObject, "Actions");
     const actionColumn = documentObject.createElement("div");
@@ -151,6 +215,24 @@ export function renderInspectorDrawer(options) {
         pinButton,
         copyLinkButton
     );
+    if (typeof onSetPathStart === "function") {
+        actionColumn.appendChild(
+            buildActionButton(documentObject, "Set path start", () =>
+                onSetPathStart(selectedNode.id)
+            )
+        );
+    }
+    if (
+        typeof onSetPathTarget === "function" &&
+        pathStartNodeId !== null &&
+        pathStartNodeId !== selectedNode.id
+    ) {
+        actionColumn.appendChild(
+            buildActionButton(documentObject, "Find path to here", () =>
+                onSetPathTarget(selectedNode.id)
+            )
+        );
+    }
     actionsSection.appendChild(actionColumn);
     root.appendChild(actionsSection);
 
@@ -175,6 +257,23 @@ export function renderInspectorDrawer(options) {
             onOpenNode
         )
     );
+
+    const nodeUnresolved = viewModel.unresolvedLinks.filter(
+        (entry) => entry.sourceId === selectedNode.id
+    );
+    if (nodeUnresolved.length > 0) {
+        root.appendChild(
+            buildUnresolvedLinksSection(
+                documentObject,
+                `Unresolved links (${nodeUnresolved.length})`,
+                nodeUnresolved,
+                viewModel,
+                onSelectAndCenterNode,
+                onOpenNode,
+                onCopyUnresolvedId
+            )
+        );
+    }
 
     container.replaceChildren(root);
 }
@@ -328,10 +427,185 @@ function buildSwatchBadge(documentObject, label, colorSlot) {
 }
 
 /**
- * Builds a semantic status badge (`warn`, `accent`, or `muted`).
+ * Builds the shortest-path inspector panel when a path start or active path is set.
+ * @param {Document} documentObject DOM factory.
+ * @param {{
+ *   activePath: GraphPathResult | null,
+ *   onClearPath?: () => void,
+ *   onSelectAndCenterNode: (nodeId: string) => void,
+ *   onSetPathMode?: (mode: GraphPathMode) => void,
+ *   pathMode: GraphPathMode,
+ *   pathStartNodeId: string | null,
+ *   pathTargetNodeId: string | null,
+ *   viewModel: GraphViewModel,
+ * }} config Path state config.
+ * @returns {HTMLDivElement | null}
+ */
+function buildPathFinderSection(documentObject, config) {
+    const {
+        activePath,
+        onClearPath,
+        onSelectAndCenterNode,
+        onSetPathMode,
+        pathMode,
+        pathStartNodeId,
+        pathTargetNodeId,
+        viewModel,
+    } = config;
+    if (pathStartNodeId === null && activePath === null) {
+        return null;
+    }
+
+    const section = buildDrawerSection(documentObject, "Path finder");
+    const startNode =
+        pathStartNodeId !== null ? viewModel.snapshotNodeById.get(pathStartNodeId) ?? null : null;
+    const targetNode =
+        pathTargetNodeId !== null ? viewModel.snapshotNodeById.get(pathTargetNodeId) ?? null : null;
+
+    const modeRow = documentObject.createElement("div");
+    modeRow.className = "app-graph-path-controls";
+    if (typeof onSetPathMode === "function") {
+        const undirectedBtn = documentObject.createElement("button");
+        undirectedBtn.type = "button";
+        undirectedBtn.className = "btn btn-xs";
+        undirectedBtn.textContent = "Undirected";
+        undirectedBtn.setAttribute("aria-pressed", String(pathMode === "undirected"));
+        undirectedBtn.addEventListener("click", () => onSetPathMode("undirected"));
+
+        const directedBtn = documentObject.createElement("button");
+        directedBtn.type = "button";
+        directedBtn.className = "btn btn-xs";
+        directedBtn.textContent = "Directed";
+        directedBtn.setAttribute("aria-pressed", String(pathMode === "directed"));
+        directedBtn.addEventListener("click", () => onSetPathMode("directed"));
+
+        modeRow.append(undirectedBtn, directedBtn);
+    }
+    if (typeof onClearPath === "function") {
+        const clearBtn = documentObject.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "btn btn-xs";
+        clearBtn.textContent = "Clear path";
+        clearBtn.addEventListener("click", onClearPath);
+        modeRow.appendChild(clearBtn);
+    }
+    section.appendChild(modeRow);
+
+    const statusLine = documentObject.createElement("p");
+    statusLine.className = "app-graph-drawer-hint";
+    if (activePath !== null) {
+        const hopLabel = activePath.hops === 1 ? "1 hop" : `${activePath.hops} hops`;
+        statusLine.textContent = `Shortest ${activePath.mode} path (${hopLabel}):`;
+    } else if (pathStartNodeId !== null && pathTargetNodeId !== null) {
+        statusLine.textContent = `No ${pathMode} path found between ${startNode?.displayLabel ?? pathStartNodeId} and ${targetNode?.displayLabel ?? pathTargetNodeId} in the current view.`;
+    } else {
+        statusLine.textContent = `Start: ${startNode?.displayLabel ?? pathStartNodeId}. Select another node and choose "Find path to here".`;
+    }
+    section.appendChild(statusLine);
+
+    if (activePath !== null && activePath.nodeIds.length > 0) {
+        const sequenceList = documentObject.createElement("div");
+        sequenceList.className = "app-graph-neighbor-list";
+        for (let stepIndex = 0; stepIndex < activePath.nodeIds.length; stepIndex += 1) {
+            const nodeId = activePath.nodeIds[stepIndex];
+            const stepNode = viewModel.nodeById.get(nodeId) ?? viewModel.snapshotNodeById.get(nodeId);
+            const button = documentObject.createElement("button");
+            button.type = "button";
+            button.className = "app-graph-neighbor-btn";
+            button.addEventListener("click", () => onSelectAndCenterNode(nodeId));
+
+            const stepBadge = documentObject.createElement("span");
+            stepBadge.className = "app-graph-count-pill";
+            stepBadge.textContent = String(stepIndex);
+
+            const label = documentObject.createElement("span");
+            label.className = "app-graph-neighbor-label";
+            label.textContent = stepNode ? stepNode.displayLabel : nodeId;
+
+            button.append(stepBadge, label);
+            sequenceList.appendChild(button);
+        }
+        section.appendChild(sequenceList);
+    }
+
+    return section;
+}
+
+/**
+ * Builds the clickable unresolved-links inspection section.
+ * @param {Document} documentObject DOM factory.
+ * @param {string} title Section title.
+ * @param {ReadonlyArray<GraphUnresolvedLinkView>} entries Unresolved link records.
+ * @param {GraphViewModel} viewModel Active view model.
+ * @param {(nodeId: string) => void} onSelectAndCenterNode Focus source node callback.
+ * @param {(node: GraphViewNode, options: { newWindow: boolean }) => void} onOpenNode Open source document callback.
+ * @param {((targetEntityId: string) => void) | undefined} onCopyUnresolvedId Copy target ID callback.
+ * @returns {HTMLDivElement}
+ */
+function buildUnresolvedLinksSection(
+    documentObject,
+    title,
+    entries,
+    viewModel,
+    onSelectAndCenterNode,
+    onOpenNode,
+    onCopyUnresolvedId
+) {
+    const section = buildDrawerSection(documentObject, title);
+    const list = documentObject.createElement("div");
+    list.className = "app-graph-neighbor-list";
+    for (const entry of entries.slice(0, 24)) {
+        const row = documentObject.createElement("div");
+        row.className = "app-graph-neighbor-row";
+
+        const focusButton = documentObject.createElement("button");
+        focusButton.type = "button";
+        focusButton.className = "app-graph-neighbor-btn";
+        focusButton.title = `${entry.sourceLabel} -> [[${entry.targetEntityId}]]`;
+        focusButton.addEventListener("click", () => onSelectAndCenterNode(entry.sourceId));
+
+        const label = documentObject.createElement("span");
+        label.className = "app-graph-neighbor-label";
+        label.textContent = `${entry.sourceLabel} -> ${entry.targetEntityId}`;
+
+        const meta = documentObject.createElement("span");
+        meta.className = "app-graph-count-pill";
+        meta.textContent = entry.count > 1 ? `×${entry.count}` : "missing";
+
+        focusButton.append(label, meta);
+        row.appendChild(focusButton);
+
+        const sourceNode = viewModel.snapshotNodeById.get(entry.sourceId) ?? null;
+        if (sourceNode) {
+            const openButton = documentObject.createElement("button");
+            openButton.type = "button";
+            openButton.className = "btn btn-xs";
+            openButton.textContent = "Open";
+            openButton.setAttribute("aria-label", `Open ${sourceNode.displayLabel}`);
+            openButton.addEventListener("click", () =>
+                onOpenNode(sourceNode, { newWindow: false })
+            );
+            row.appendChild(openButton);
+        } else if (typeof onCopyUnresolvedId === "function") {
+            const copyBtn = documentObject.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "btn btn-xs";
+            copyBtn.textContent = "Copy";
+            copyBtn.addEventListener("click", () => onCopyUnresolvedId(entry.targetEntityId));
+            row.appendChild(copyBtn);
+        }
+
+        list.appendChild(row);
+    }
+    section.appendChild(list);
+    return section;
+}
+
+/**
+ * Builds a semantic status badge (`danger`, `warn`, `accent`, or `muted`).
  * @param {Document} documentObject DOM factory.
  * @param {string} label Badge copy.
- * @param {"accent" | "muted" | "warn"} tone Visual tone.
+ * @param {"accent" | "danger" | "muted" | "warn"} tone Visual tone.
  * @returns {HTMLSpanElement}
  */
 function buildToneBadge(documentObject, label, tone) {
@@ -342,12 +616,8 @@ function buildToneBadge(documentObject, label, tone) {
 }
 
 /**
- * Renders the default graph summary, visual key, and top connected hubs in the Right drawer.
- * @param {HTMLElement} root Drawer body element.
- * @param {Document} documentObject DOM factory.
- * @param {GraphViewModel} viewModel Current view model.
- * @param {GraphWindowState} windowState Active window state.
- * @param {(nodeId: string) => void} onSelectAndCenterNode Hub selection callback.
+ * Renders the default graph summary, visual key, unresolved links, and top connected hubs in the
+ * Right drawer.
  */
 function renderSummaryInspector(
     root,
@@ -356,7 +626,9 @@ function renderSummaryInspector(
     windowState,
     onSelectAndCenterNode,
     pinnedCount = 0,
-    onUnpinAll = undefined
+    onUnpinAll = undefined,
+    onOpenNode = undefined,
+    onCopyUnresolvedId = undefined
 ) {
     const summarySection = buildDrawerSection(
         documentObject,
@@ -397,6 +669,14 @@ function renderSummaryInspector(
         "Components",
         String(viewModel.connectedComponentCount)
     );
+    if (viewModel.facets.invalidCount > 0) {
+        appendDetailPair(
+            documentObject,
+            metricsList,
+            "Validation errors",
+            String(viewModel.facets.invalidCount)
+        );
+    }
     if (viewModel.facets.unresolvedLinkCount > 0) {
         appendDetailPair(
             documentObject,
@@ -478,4 +758,18 @@ function renderSummaryInspector(
         hubsSection.appendChild(hubList);
     }
     root.appendChild(hubsSection);
+
+    if (viewModel.unresolvedLinks.length > 0 && typeof onOpenNode === "function") {
+        root.appendChild(
+            buildUnresolvedLinksSection(
+                documentObject,
+                `Unresolved links (${viewModel.unresolvedLinks.length})`,
+                viewModel.unresolvedLinks,
+                viewModel,
+                onSelectAndCenterNode,
+                onOpenNode,
+                onCopyUnresolvedId
+            )
+        );
+    }
 }

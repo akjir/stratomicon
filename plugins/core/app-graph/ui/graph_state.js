@@ -6,12 +6,20 @@
  * helpers, and custom color/filter group rule builders for the optional Core `app-graph` plugin.
  */
 
+import {
+    matchesFieldCriterion,
+    normalizeNomFieldName,
+    parseFieldCriterionValue,
+} from "./graph_query.js";
 import { GRAPH_COLOR_SLOTS, normalizeGraphColorSlot } from "./graph_theme.js";
 
 /** @typedef {import("./graph_theme.js").GraphColorSlot} GraphColorSlot */
 /** @typedef {"global" | "local"} GraphViewMode */
-/** @typedef {"custom" | "directive" | "folder" | "tag"} GraphColorByMode */
-/** @typedef {"directive" | "folder" | "orphan" | "stub" | "tag"} GraphGroupCriterion */
+/** @typedef {"custom" | "directive" | "field" | "folder" | "recency" | "tag" | "validation"} GraphColorByMode */
+/** @typedef {"directive" | "field" | "folder" | "orphan" | "stub" | "tag"} GraphGroupCriterion */
+/** @typedef {"clustered" | "force" | "hierarchical" | "radial"} GraphLayoutMode */
+/** @typedef {"both" | "incoming" | "outgoing"} GraphLocalDirection */
+/** @typedef {"filter" | "highlight"} GraphSearchMode */
 
 /**
  * @typedef {{
@@ -26,9 +34,17 @@ import { GRAPH_COLOR_SLOTS, normalizeGraphColorSlot } from "./graph_theme.js";
 
 /**
  * @typedef {{
+ *   centerGravityPct: number,
  *   colorBy: GraphColorByMode,
+ *   defaultLayoutMode: GraphLayoutMode,
  *   defaultLocalHops: number,
  *   defaultMode: GraphViewMode,
+ *   edgeOpacityPct: number,
+ *   labelZoomPct: number,
+ *   linkDistance: number,
+ *   maxNodes: number,
+ *   nodeScalePct: number,
+ *   repulsionPct: number,
  *   showArrows: boolean,
  *   showLabels: boolean,
  *   showOrphans: boolean,
@@ -54,16 +70,27 @@ import { GRAPH_COLOR_SLOTS, normalizeGraphColorSlot } from "./graph_theme.js";
 /**
  * @typedef {{
  *   camera: GraphPersistedCamera | null,
+ *   centerGravityPct: number,
  *   colorBy: GraphColorByMode,
+ *   colorByField: string,
  *   colorGroups: Array<GraphColorGroupRule>,
  *   directiveFilter: string | null,
+ *   edgeOpacityPct: number,
  *   folderFilter: string | null,
  *   followFocused: boolean,
+ *   labelZoomPct: number,
+ *   layoutMode: GraphLayoutMode,
+ *   linkDistance: number,
+ *   localDirection: GraphLocalDirection,
  *   localHops: number,
+ *   maxNodes: number,
  *   mode: GraphViewMode,
+ *   nodeScalePct: number,
  *   physicsPaused: boolean,
  *   pinnedCenterEntityId: string | null,
  *   pinnedPositions: Record<string, GraphPinnedCoordinate>,
+ *   repulsionPct: number,
+ *   searchMode: GraphSearchMode,
  *   searchQuery: string,
  *   selectedNodeId: string | null,
  *   showArrows: boolean,
@@ -80,36 +107,88 @@ import { GRAPH_COLOR_SLOTS, normalizeGraphColorSlot } from "./graph_theme.js";
 export const APP_GRAPH_PLUGIN_ID = "app-graph";
 export const APP_GRAPH_SETTINGS_SECTION_ID = "graph-settings";
 export const APP_GRAPH_WINDOW_TYPE_ID = "app-graph:graph";
+export const DEFAULT_CENTER_GRAVITY_PCT = 100;
+export const DEFAULT_EDGE_OPACITY_PCT = 72;
+export const DEFAULT_LABEL_ZOOM_PCT = 62;
+export const DEFAULT_LINK_DISTANCE = 74;
 export const DEFAULT_LOCAL_HOPS = 1;
-export const GRAPH_STATE_SCHEMA_VERSION = 2;
+export const DEFAULT_MAX_NODES = 2000;
+export const DEFAULT_NODE_SCALE_PCT = 100;
+export const DEFAULT_REPULSION_PCT = 100;
+export const GRAPH_STATE_SCHEMA_VERSION = 3;
+export const MAX_CENTER_GRAVITY_PCT = 250;
 export const MAX_COLOR_GROUPS = 24;
+export const MAX_EDGE_OPACITY_PCT = 100;
+export const MAX_LABEL_ZOOM_PCT = 150;
+export const MAX_LINK_DISTANCE = 160;
 export const MAX_LOCAL_HOPS = 5;
+export const MAX_MAX_NODES = 5000;
+export const MAX_NODE_SCALE_PCT = 160;
 export const MAX_PINNED_NODES_PER_WINDOW = 256;
+export const MAX_REPULSION_PCT = 250;
 export const MAX_TAG_DEPTH = 8;
 export const MAX_TAG_LENGTH = 64;
+export const MIN_CENTER_GRAVITY_PCT = 10;
+export const MIN_EDGE_OPACITY_PCT = 15;
+export const MIN_LABEL_ZOOM_PCT = 20;
+export const MIN_LINK_DISTANCE = 30;
 export const MIN_LOCAL_HOPS = 1;
+export const MIN_MAX_NODES = 100;
+export const MIN_NODE_SCALE_PCT = 60;
+export const MIN_REPULSION_PCT = 25;
 export const ROOT_FOLDER_SENTINEL = "/";
 
 /** @type {ReadonlyArray<GraphColorByMode>} */
-export const GRAPH_COLOR_BY_MODES = Object.freeze(["directive", "tag", "folder", "custom"]);
+export const GRAPH_COLOR_BY_MODES = Object.freeze([
+    "directive",
+    "tag",
+    "folder",
+    "field",
+    "recency",
+    "validation",
+    "custom",
+]);
 
 /** @type {ReadonlyArray<GraphGroupCriterion>} */
 export const GRAPH_GROUP_CRITERIA = Object.freeze([
     "directive",
     "tag",
     "folder",
+    "field",
     "stub",
     "orphan",
 ]);
 
+/** @type {ReadonlyArray<GraphLayoutMode>} */
+export const GRAPH_LAYOUT_MODES = Object.freeze([
+    "force",
+    "clustered",
+    "radial",
+    "hierarchical",
+]);
+
+/** @type {ReadonlyArray<GraphLocalDirection>} */
+export const GRAPH_LOCAL_DIRECTIONS = Object.freeze(["both", "incoming", "outgoing"]);
+
 /** @type {ReadonlyArray<GraphViewMode>} */
 export const GRAPH_MODES = Object.freeze(["global", "local"]);
 
+/** @type {ReadonlyArray<GraphSearchMode>} */
+export const GRAPH_SEARCH_MODES = Object.freeze(["filter", "highlight"]);
+
 /** @type {Readonly<GraphPreferences>} */
 export const DEFAULT_GRAPH_PREFERENCES = Object.freeze({
+    centerGravityPct: DEFAULT_CENTER_GRAVITY_PCT,
     colorBy: "custom",
+    defaultLayoutMode: "force",
     defaultLocalHops: DEFAULT_LOCAL_HOPS,
     defaultMode: "global",
+    edgeOpacityPct: DEFAULT_EDGE_OPACITY_PCT,
+    labelZoomPct: DEFAULT_LABEL_ZOOM_PCT,
+    linkDistance: DEFAULT_LINK_DISTANCE,
+    maxNodes: DEFAULT_MAX_NODES,
+    nodeScalePct: DEFAULT_NODE_SCALE_PCT,
+    repulsionPct: DEFAULT_REPULSION_PCT,
     showArrows: false,
     showLabels: true,
     showOrphans: true,
@@ -126,17 +205,29 @@ const TRAILING_SLASHES_PATTERN = /\/+$/;
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
+ * Clamps a numeric input into an integer range `[min, max]`, returning `fallback` when invalid.
+ * @param {unknown} rawValue Candidate numeric input.
+ * @param {number} min Minimum inclusive integer.
+ * @param {number} max Maximum inclusive integer.
+ * @param {number} fallback Default value when invalid.
+ * @returns {number}
+ */
+export function clampGraphInt(rawValue, min, max, fallback) {
+    const numeric = typeof rawValue === "number" ? rawValue : Number(rawValue);
+    if (!Number.isFinite(numeric)) {
+        return fallback;
+    }
+    return Math.max(min, Math.min(max, Math.round(numeric)));
+}
+
+/**
  * Clamps a requested local neighborhood hop depth into `[MIN_LOCAL_HOPS, MAX_LOCAL_HOPS]`.
  * @param {unknown} rawValue Candidate hop count.
  * @param {number} [fallback] Default hop depth when invalid.
  * @returns {number}
  */
 export function clampLocalHops(rawValue, fallback = DEFAULT_LOCAL_HOPS) {
-    const numeric = typeof rawValue === "number" ? rawValue : Number(rawValue);
-    if (!Number.isFinite(numeric)) {
-        return fallback;
-    }
-    return Math.max(MIN_LOCAL_HOPS, Math.min(MAX_LOCAL_HOPS, Math.trunc(numeric)));
+    return clampGraphInt(rawValue, MIN_LOCAL_HOPS, MAX_LOCAL_HOPS, fallback);
 }
 
 /**
@@ -174,6 +265,12 @@ export function createColorGroupRule(input, sequenceIndex = 0) {
             return null;
         }
         value = normalizedFolder;
+    } else if (kind === "field") {
+        const parsedField = parseFieldCriterionValue(input.value);
+        if (parsedField === null) {
+            return null;
+        }
+        value = parsedField.normalized;
     }
 
     const defaultSlot = GRAPH_COLOR_SLOTS[Math.abs(sequenceIndex) % GRAPH_COLOR_SLOTS.length];
@@ -219,19 +316,30 @@ export function createDefaultWindowState(preferences, launchParams = null) {
 
     return {
         camera: null,
+        centerGravityPct: normalizedPreferences.centerGravityPct,
         colorBy: normalizedPreferences.colorBy,
+        colorByField: "",
         colorGroups: [],
         directiveFilter: null,
+        edgeOpacityPct: normalizedPreferences.edgeOpacityPct,
         folderFilter: null,
         followFocused: launchFollow,
+        labelZoomPct: normalizedPreferences.labelZoomPct,
+        layoutMode: normalizedPreferences.defaultLayoutMode,
+        linkDistance: normalizedPreferences.linkDistance,
+        localDirection: normalizeLocalDirection(launchParams?.localDirection, "both"),
         localHops:
             launchParams && launchParams.localHops !== undefined
                 ? clampLocalHops(launchParams.localHops, normalizedPreferences.defaultLocalHops)
                 : normalizedPreferences.defaultLocalHops,
+        maxNodes: normalizedPreferences.maxNodes,
         mode: launchMode,
+        nodeScalePct: normalizedPreferences.nodeScalePct,
         physicsPaused: false,
         pinnedCenterEntityId: launchCenterId,
         pinnedPositions: createSafePinMap(),
+        repulsionPct: normalizedPreferences.repulsionPct,
+        searchMode: "filter",
         searchQuery: "",
         selectedNodeId: launchCenterId,
         showArrows: normalizedPreferences.showArrows,
@@ -333,7 +441,7 @@ export function matchesFolderPrefix(folderPath, normalizedFilter) {
 
 /**
  * Returns true when a node matches a custom color/filter group rule.
- * @param {{ directive: string, folderPath: string, isOrphan: boolean, isStub: boolean, tagsLower: ReadonlyArray<string> }} node Node metadata.
+ * @param {{ directive: string, fieldValuesByName?: ReadonlyMap<string, ReadonlyArray<string>>, folderPath: string, isOrphan: boolean, isStub: boolean, tagsLower: ReadonlyArray<string> }} node Node metadata.
  * @param {GraphColorGroupRule} rule Custom group rule.
  * @returns {boolean}
  */
@@ -345,6 +453,10 @@ export function matchesGroupRule(node, rule) {
             return matchesTagPrefix(node.tagsLower, rule.value.toLowerCase());
         case "folder":
             return matchesFolderPrefix(node.folderPath, rule.value);
+        case "field":
+            return node.fieldValuesByName
+                ? matchesFieldCriterion(node.fieldValuesByName, rule.value)
+                : false;
         case "stub":
             return node.isStub;
         case "orphan":
@@ -416,8 +528,55 @@ export function normalizeColorByMode(rawValue, fallback) {
         rawValue === "directive" ||
         rawValue === "tag" ||
         rawValue === "folder" ||
+        rawValue === "field" ||
+        rawValue === "recency" ||
+        rawValue === "validation" ||
         rawValue === "custom"
     ) {
+        return rawValue;
+    }
+    return fallback;
+}
+
+/**
+ * Validates a graph layout mode string.
+ * @param {unknown} rawValue Candidate layout mode.
+ * @param {GraphLayoutMode} [fallback] Default layout mode.
+ * @returns {GraphLayoutMode}
+ */
+export function normalizeLayoutMode(rawValue, fallback = "force") {
+    if (
+        rawValue === "force" ||
+        rawValue === "clustered" ||
+        rawValue === "radial" ||
+        rawValue === "hierarchical"
+    ) {
+        return rawValue;
+    }
+    return fallback;
+}
+
+/**
+ * Validates a local BFS traversal direction string.
+ * @param {unknown} rawValue Candidate local direction.
+ * @param {GraphLocalDirection} [fallback] Default direction.
+ * @returns {GraphLocalDirection}
+ */
+export function normalizeLocalDirection(rawValue, fallback = "both") {
+    if (rawValue === "both" || rawValue === "incoming" || rawValue === "outgoing") {
+        return rawValue;
+    }
+    return fallback;
+}
+
+/**
+ * Validates a search display mode string (`"filter"` or `"highlight"`).
+ * @param {unknown} rawValue Candidate search mode.
+ * @param {GraphSearchMode} [fallback] Default search mode.
+ * @returns {GraphSearchMode}
+ */
+export function normalizeSearchMode(rawValue, fallback = "filter") {
+    if (rawValue === "filter" || rawValue === "highlight") {
         return rawValue;
     }
     return fallback;
@@ -454,15 +613,69 @@ export function normalizeGraphPreferences(raw) {
     const rawMode = source.defaultMode ?? source.default_mode;
     const rawHops = source.defaultLocalHops ?? source.default_local_hops;
     const rawColorBy = source.colorBy ?? source.color_by;
+    const rawLayoutMode = source.defaultLayoutMode ?? source.default_layout_mode;
+    const rawMaxNodes = source.maxNodes ?? source.max_nodes;
+    const rawRepulsion = source.repulsionPct ?? source.repulsion_pct;
+    const rawLinkDistance = source.linkDistance ?? source.link_distance;
+    const rawCenterGravity = source.centerGravityPct ?? source.center_gravity_pct;
+    const rawNodeScale = source.nodeScalePct ?? source.node_scale_pct;
+    const rawLabelZoom = source.labelZoomPct ?? source.label_zoom_pct;
+    const rawEdgeOpacity = source.edgeOpacityPct ?? source.edge_opacity_pct;
     const rawShowOrphans = source.showOrphans ?? source.show_orphans;
     const rawShowStubs = source.showStubs ?? source.show_stubs;
     const rawShowArrows = source.showArrows ?? source.show_arrows;
     const rawShowLabels = source.showLabels ?? source.show_labels;
 
     return {
+        centerGravityPct: clampGraphInt(
+            rawCenterGravity,
+            MIN_CENTER_GRAVITY_PCT,
+            MAX_CENTER_GRAVITY_PCT,
+            DEFAULT_GRAPH_PREFERENCES.centerGravityPct
+        ),
         colorBy: normalizeColorByMode(rawColorBy, DEFAULT_GRAPH_PREFERENCES.colorBy),
+        defaultLayoutMode: normalizeLayoutMode(
+            rawLayoutMode,
+            DEFAULT_GRAPH_PREFERENCES.defaultLayoutMode
+        ),
         defaultLocalHops: clampLocalHops(rawHops, DEFAULT_GRAPH_PREFERENCES.defaultLocalHops),
         defaultMode: rawMode === "local" ? "local" : "global",
+        edgeOpacityPct: clampGraphInt(
+            rawEdgeOpacity,
+            MIN_EDGE_OPACITY_PCT,
+            MAX_EDGE_OPACITY_PCT,
+            DEFAULT_GRAPH_PREFERENCES.edgeOpacityPct
+        ),
+        labelZoomPct: clampGraphInt(
+            rawLabelZoom,
+            MIN_LABEL_ZOOM_PCT,
+            MAX_LABEL_ZOOM_PCT,
+            DEFAULT_GRAPH_PREFERENCES.labelZoomPct
+        ),
+        linkDistance: clampGraphInt(
+            rawLinkDistance,
+            MIN_LINK_DISTANCE,
+            MAX_LINK_DISTANCE,
+            DEFAULT_GRAPH_PREFERENCES.linkDistance
+        ),
+        maxNodes: clampGraphInt(
+            rawMaxNodes,
+            MIN_MAX_NODES,
+            MAX_MAX_NODES,
+            DEFAULT_GRAPH_PREFERENCES.maxNodes
+        ),
+        nodeScalePct: clampGraphInt(
+            rawNodeScale,
+            MIN_NODE_SCALE_PCT,
+            MAX_NODE_SCALE_PCT,
+            DEFAULT_GRAPH_PREFERENCES.nodeScalePct
+        ),
+        repulsionPct: clampGraphInt(
+            rawRepulsion,
+            MIN_REPULSION_PCT,
+            MAX_REPULSION_PCT,
+            DEFAULT_GRAPH_PREFERENCES.repulsionPct
+        ),
         showArrows:
             typeof rawShowArrows === "boolean"
                 ? rawShowArrows
@@ -611,17 +824,51 @@ export function normalizeWindowState(raw, preferences) {
 
     return {
         camera: normalizeCameraState(record.camera),
+        centerGravityPct: clampGraphInt(
+            record.centerGravityPct,
+            MIN_CENTER_GRAVITY_PCT,
+            MAX_CENTER_GRAVITY_PCT,
+            base.centerGravityPct
+        ),
         colorBy: normalizeColorByMode(record.colorBy, base.colorBy),
+        colorByField: normalizeNomFieldName(record.colorByField) ?? "",
         colorGroups,
         directiveFilter:
             typeof record.directiveFilter === "string" && record.directiveFilter.trim().length > 0
                 ? record.directiveFilter.trim().toLowerCase()
                 : null,
+        edgeOpacityPct: clampGraphInt(
+            record.edgeOpacityPct,
+            MIN_EDGE_OPACITY_PCT,
+            MAX_EDGE_OPACITY_PCT,
+            base.edgeOpacityPct
+        ),
         folderFilter: normalizeFolderFilter(record.folderFilter),
         followFocused:
             typeof record.followFocused === "boolean" ? record.followFocused : base.followFocused,
+        labelZoomPct: clampGraphInt(
+            record.labelZoomPct,
+            MIN_LABEL_ZOOM_PCT,
+            MAX_LABEL_ZOOM_PCT,
+            base.labelZoomPct
+        ),
+        layoutMode: normalizeLayoutMode(record.layoutMode, base.layoutMode),
+        linkDistance: clampGraphInt(
+            record.linkDistance,
+            MIN_LINK_DISTANCE,
+            MAX_LINK_DISTANCE,
+            base.linkDistance
+        ),
+        localDirection: normalizeLocalDirection(record.localDirection, base.localDirection),
         localHops: clampLocalHops(record.localHops, base.localHops),
+        maxNodes: clampGraphInt(record.maxNodes, MIN_MAX_NODES, MAX_MAX_NODES, base.maxNodes),
         mode: record.mode === "local" ? "local" : record.mode === "global" ? "global" : base.mode,
+        nodeScalePct: clampGraphInt(
+            record.nodeScalePct,
+            MIN_NODE_SCALE_PCT,
+            MAX_NODE_SCALE_PCT,
+            base.nodeScalePct
+        ),
         physicsPaused: typeof record.physicsPaused === "boolean" ? record.physicsPaused : false,
         pinnedCenterEntityId:
             typeof record.pinnedCenterEntityId === "string" &&
@@ -629,7 +876,14 @@ export function normalizeWindowState(raw, preferences) {
                 ? record.pinnedCenterEntityId.trim()
                 : null,
         pinnedPositions: normalizePinnedPositions(record.pinnedPositions),
-        searchQuery: typeof record.searchQuery === "string" ? record.searchQuery.slice(0, 160) : "",
+        repulsionPct: clampGraphInt(
+            record.repulsionPct,
+            MIN_REPULSION_PCT,
+            MAX_REPULSION_PCT,
+            base.repulsionPct
+        ),
+        searchMode: normalizeSearchMode(record.searchMode, "filter"),
+        searchQuery: typeof record.searchQuery === "string" ? record.searchQuery.slice(0, 256) : "",
         selectedNodeId:
             typeof record.selectedNodeId === "string" && record.selectedNodeId.trim().length > 0
                 ? record.selectedNodeId.trim()
@@ -708,7 +962,9 @@ export function serializeWindowState(windowState) {
     }
     return {
         camera: normalizeCameraState(windowState.camera),
+        centerGravityPct: windowState.centerGravityPct,
         colorBy: windowState.colorBy,
+        colorByField: windowState.colorByField,
         colorGroups: windowState.colorGroups.map((rule) => ({
             colorToken: rule.colorToken,
             id: rule.id,
@@ -718,13 +974,22 @@ export function serializeWindowState(windowState) {
             visible: rule.visible,
         })),
         directiveFilter: windowState.directiveFilter,
+        edgeOpacityPct: windowState.edgeOpacityPct,
         folderFilter: windowState.folderFilter,
         followFocused: windowState.followFocused,
+        labelZoomPct: windowState.labelZoomPct,
+        layoutMode: windowState.layoutMode,
+        linkDistance: windowState.linkDistance,
+        localDirection: windowState.localDirection,
         localHops: windowState.localHops,
+        maxNodes: windowState.maxNodes,
         mode: windowState.mode,
+        nodeScalePct: windowState.nodeScalePct,
         physicsPaused: Boolean(windowState.physicsPaused),
         pinnedCenterEntityId: windowState.pinnedCenterEntityId,
         pinnedPositions: serializedPins,
+        repulsionPct: windowState.repulsionPct,
+        searchMode: windowState.searchMode,
         searchQuery: windowState.searchQuery,
         selectedNodeId: windowState.selectedNodeId,
         showArrows: windowState.showArrows,
@@ -785,6 +1050,8 @@ function formatDefaultGroupLabel(kind, value) {
             return `Tag: #${value}`;
         case "folder":
             return value === ROOT_FOLDER_SENTINEL ? "Folder: (Root)" : `Folder: ${value}`;
+        case "field":
+            return `Field: ${value}`;
         case "stub":
             return "Stubs (0 blocks)";
         case "orphan":
@@ -823,6 +1090,7 @@ function normalizeGroupCriterion(rawKind) {
         rawKind === "directive" ||
         rawKind === "tag" ||
         rawKind === "folder" ||
+        rawKind === "field" ||
         rawKind === "stub" ||
         rawKind === "orphan"
     ) {

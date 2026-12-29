@@ -19,6 +19,7 @@ import { ROOT_FOLDER_SENTINEL, hasActiveGraphFilters } from "./graph_state.js";
 /** @typedef {import("./graph_presets.js").GraphGroupPreset} GraphGroupPreset */
 /** @typedef {import("./graph_state.js").GraphColorByMode} GraphColorByMode */
 /** @typedef {import("./graph_state.js").GraphGroupCriterion} GraphGroupCriterion */
+/** @typedef {import("./graph_state.js").GraphSearchMode} GraphSearchMode */
 /** @typedef {import("./graph_state.js").GraphWindowState} GraphWindowState */
 /** @typedef {import("./graph_theme.js").GraphColorSlot} GraphColorSlot */
 
@@ -39,9 +40,11 @@ import { ROOT_FOLDER_SENTINEL, hasActiveGraphFilters } from "./graph_state.js";
  *   onResetFilters: () => void,
  *   onSavePreset: (name: string) => string | null,
  *   onSetDefaultPreset: (presetId: string | null) => void,
+ *   onStepSearchMatch?: (delta: -1 | 1) => void,
  *   onToggleGroupSolo: (groupId: string) => void,
  *   onToggleGroupVisibility: (groupId: string) => void,
  *   presets: ReadonlyArray<GraphGroupPreset>,
+ *   searchMatchCursor?: number,
  *   viewModel: GraphViewModel,
  *   windowState: GraphWindowState,
  * }} FiltersDrawerRenderOptions
@@ -49,12 +52,20 @@ import { ROOT_FOLDER_SENTINEL, hasActiveGraphFilters } from "./graph_state.js";
 
 /**
  * @typedef {{
+ *   colorByFieldHost: HTMLDivElement,
+ *   colorByFieldInput: HTMLInputElement,
  *   dynamicHost: HTMLDivElement,
  *   groupsAndPresets: MountedGroupsAndPresetsState,
  *   latestOptions: FiltersDrawerRenderOptions,
  *   resetHost: HTMLDivElement,
  *   root: HTMLDivElement,
+ *   searchFilterBtn: HTMLButtonElement,
+ *   searchHighlightBtn: HTMLButtonElement,
  *   searchInput: HTMLInputElement,
+ *   searchMatchBar: HTMLDivElement,
+ *   searchMatchLabel: HTMLSpanElement,
+ *   searchNextBtn: HTMLButtonElement,
+ *   searchPrevBtn: HTMLButtonElement,
  * }} MountedFiltersDrawerState
  */
 
@@ -64,14 +75,36 @@ const COLOR_BY_OPTIONS = Object.freeze([
     ["directive", "Directive"],
     ["tag", "Tag"],
     ["folder", "Folder"],
+    ["field", "Entity field"],
+    ["recency", "Recency"],
+    ["validation", "Validation"],
 ]);
 
 /** @type {WeakMap<HTMLElement, MountedFiltersDrawerState>} */
 const mountedDrawerBindings = new WeakMap();
 
 /**
+ * Focuses the mounted search input inside the Left `Filters and groups` drawer when present.
+ * @param {HTMLElement | null} container Drawer container element.
+ * @returns {boolean}
+ */
+export function focusFiltersSearchInput(container) {
+    if (!container) {
+        return false;
+    }
+    const mounted = mountedDrawerBindings.get(container) ?? null;
+    if (!mounted || typeof mounted.searchInput.focus !== "function") {
+        return false;
+    }
+    mounted.searchInput.focus();
+    mounted.searchInput.select?.();
+    return true;
+}
+
+/**
  * Renders or updates the Left `Filters and groups` drawer inside an `app-graph:graph` window.
- * Preserves mounted search, custom group builder, and preset form elements across re-renders.
+ * Preserves mounted search, field color input, custom group builder, and preset form elements
+ * across re-renders.
  * @param {FiltersDrawerRenderOptions} options Drawer rendering dependencies.
  */
 export function renderFiltersAndGroupsDrawer(options) {
@@ -87,7 +120,13 @@ export function renderFiltersAndGroupsDrawer(options) {
         if (mounted.searchInput.value !== windowState.searchQuery) {
             mounted.searchInput.value = windowState.searchQuery;
         }
+        if (mounted.colorByFieldInput.value !== windowState.colorByField) {
+            mounted.colorByFieldInput.value = windowState.colorByField;
+        }
     }
+
+    syncSearchControls(mounted, viewModel, windowState, options.searchMatchCursor ?? -1);
+    mounted.colorByFieldHost.hidden = windowState.colorBy !== "field";
 
     mounted.dynamicHost.replaceChildren(
         buildVisibilityTogglesSection(documentObject, viewModel, windowState, options.onPatchState),
@@ -97,7 +136,8 @@ export function renderFiltersAndGroupsDrawer(options) {
             viewModel,
             windowState,
             options.onPatchState,
-            options.onLegendClick
+            options.onLegendClick,
+            mounted.colorByFieldHost
         )
     );
 
@@ -120,7 +160,8 @@ function buildColorByAndLegendSection(
     viewModel,
     windowState,
     onPatchState,
-    onLegendClick
+    onLegendClick,
+    colorByFieldHost
 ) {
     const section = buildDrawerSection(documentObject, "Color by");
 
@@ -137,7 +178,7 @@ function buildColorByAndLegendSection(
     colorBySelect.addEventListener("change", () => {
         onPatchState({ colorBy: /** @type {GraphColorByMode} */ (colorBySelect.value) });
     });
-    section.appendChild(colorBySelect);
+    section.append(colorBySelect, colorByFieldHost);
 
     if (viewModel.legend.length > 0) {
         const legendList = documentObject.createElement("div");
@@ -372,10 +413,64 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
     const searchInput = documentObject.createElement("input");
     searchInput.type = "search";
     searchInput.className = "text-input app-graph-drawer-input";
-    searchInput.placeholder = "Filter title, path, directive, or tag";
+    searchInput.placeholder = "Search or tag:, path:, field:, is:, -";
     searchInput.value = initialOptions.windowState.searchQuery;
     searchInput.setAttribute("aria-label", "Filter graph nodes");
-    searchSection.appendChild(searchInput);
+
+    const searchControlsRow = documentObject.createElement("div");
+    searchControlsRow.className = "app-graph-search-controls";
+
+    const modeGroup = documentObject.createElement("div");
+    modeGroup.className = "app-graph-segmented";
+    modeGroup.setAttribute("role", "group");
+    modeGroup.setAttribute("aria-label", "Search mode");
+
+    const searchFilterBtn = documentObject.createElement("button");
+    searchFilterBtn.type = "button";
+    searchFilterBtn.className = "app-graph-mode-btn";
+    searchFilterBtn.textContent = "Filter";
+
+    const searchHighlightBtn = documentObject.createElement("button");
+    searchHighlightBtn.type = "button";
+    searchHighlightBtn.className = "app-graph-mode-btn";
+    searchHighlightBtn.textContent = "Highlight";
+
+    modeGroup.append(searchFilterBtn, searchHighlightBtn);
+
+    const searchMatchBar = documentObject.createElement("div");
+    searchMatchBar.className = "app-graph-search-match-bar";
+    searchMatchBar.hidden = true;
+
+    const searchMatchLabel = documentObject.createElement("span");
+    searchMatchLabel.className = "app-graph-count-pill";
+
+    const searchPrevBtn = documentObject.createElement("button");
+    searchPrevBtn.type = "button";
+    searchPrevBtn.className = "btn btn-xs";
+    searchPrevBtn.textContent = "Prev";
+    searchPrevBtn.setAttribute("aria-label", "Previous search match");
+
+    const searchNextBtn = documentObject.createElement("button");
+    searchNextBtn.type = "button";
+    searchNextBtn.className = "btn btn-xs";
+    searchNextBtn.textContent = "Next";
+    searchNextBtn.setAttribute("aria-label", "Next search match");
+
+    searchMatchBar.append(searchMatchLabel, searchPrevBtn, searchNextBtn);
+    searchControlsRow.append(modeGroup, searchMatchBar);
+    searchSection.append(searchInput, searchControlsRow);
+
+    const colorByFieldHost = documentObject.createElement("div");
+    colorByFieldHost.className = "app-graph-color-field-host";
+    colorByFieldHost.hidden = initialOptions.windowState.colorBy !== "field";
+
+    const colorByFieldInput = documentObject.createElement("input");
+    colorByFieldInput.type = "text";
+    colorByFieldInput.className = "text-input app-graph-drawer-input";
+    colorByFieldInput.placeholder = "Field name (e.g. status, priority)";
+    colorByFieldInput.value = initialOptions.windowState.colorByField ?? "";
+    colorByFieldInput.setAttribute("aria-label", "Entity field name for coloring");
+    colorByFieldHost.appendChild(colorByFieldInput);
 
     const dynamicHost = documentObject.createElement("div");
     dynamicHost.className = "app-graph-drawer-dynamic";
@@ -395,17 +490,66 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
 
     /** @type {MountedFiltersDrawerState} */
     const state = {
+        colorByFieldHost,
+        colorByFieldInput,
         dynamicHost,
         groupsAndPresets,
         latestOptions: initialOptions,
         resetHost,
         root,
+        searchFilterBtn,
+        searchHighlightBtn,
         searchInput,
+        searchMatchBar,
+        searchMatchLabel,
+        searchNextBtn,
+        searchPrevBtn,
     };
 
     searchInput.addEventListener("input", () => {
         state.latestOptions.onPatchState({ searchQuery: searchInput.value });
     });
+    searchFilterBtn.addEventListener("click", () => {
+        if (state.latestOptions.windowState.searchMode !== "filter") {
+            state.latestOptions.onPatchState({ searchMode: "filter" });
+        }
+    });
+    searchHighlightBtn.addEventListener("click", () => {
+        if (state.latestOptions.windowState.searchMode !== "highlight") {
+            state.latestOptions.onPatchState({ searchMode: "highlight" });
+        }
+    });
+    searchPrevBtn.addEventListener("click", () => {
+        state.latestOptions.onStepSearchMatch?.(-1);
+    });
+    searchNextBtn.addEventListener("click", () => {
+        state.latestOptions.onStepSearchMatch?.(1);
+    });
+    colorByFieldInput.addEventListener("change", () => {
+        state.latestOptions.onPatchState({
+            colorByField: colorByFieldInput.value.trim().toLowerCase(),
+        });
+    });
 
     return state;
+}
+
+function syncSearchControls(mounted, viewModel, windowState, searchMatchCursor) {
+    const isHighlight = windowState.searchMode === "highlight";
+    mounted.searchFilterBtn.classList.toggle("is-active", !isHighlight);
+    mounted.searchFilterBtn.setAttribute("aria-pressed", String(!isHighlight));
+    mounted.searchHighlightBtn.classList.toggle("is-active", isHighlight);
+    mounted.searchHighlightBtn.setAttribute("aria-pressed", String(isHighlight));
+
+    const matchCount = viewModel.searchMatchedIds.length;
+    mounted.searchMatchBar.hidden = !viewModel.searchActive;
+    if (viewModel.searchActive) {
+        const displayIndex =
+            matchCount > 0 && searchMatchCursor >= 0 && searchMatchCursor < matchCount
+                ? `${searchMatchCursor + 1}/${matchCount}`
+                : `${matchCount} ${matchCount === 1 ? "match" : "matches"}`;
+        mounted.searchMatchLabel.textContent = displayIndex;
+        mounted.searchPrevBtn.disabled = matchCount === 0;
+        mounted.searchNextBtn.disabled = matchCount === 0;
+    }
 }

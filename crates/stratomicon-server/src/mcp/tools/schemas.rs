@@ -332,12 +332,13 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
         }),
         json!({
             "name": "get_link_graph",
-            "description": "Return the global vault link graph or a local N-hop neighborhood (1..=5 hops) around centerEntityId with node metadata, block_count, link counts, optional selectFields projection, and deduplicated directed edges.",
+            "description": "Return global link graph or local N-hop neighborhood (1..=5 hops, both/incoming/outgoing) with node metadata, edges, and unresolved links.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "centerEntityId": { "type": ["string", "null"] },
+                    "direction": { "type": ["string", "null"], "enum": ["both", "incoming", "outgoing", null] },
                     "includeOrphans": { "type": "boolean", "default": true },
                     "maxHops": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
                     "maxNodes": { "type": ["integer", "null"], "minimum": 1, "maximum": 5000 },

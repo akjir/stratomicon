@@ -5086,6 +5086,7 @@ test("transport parity: link handlers list/set, plugin linkHandlers, and safe ex
 test("getLinkGraph normalizes global and local snapshots identically across HTTP and Tauri transports and rejects malformed payloads", async () => {
     const samplePayload = {
         centerEntityId: "4aLpHa0001",
+        direction: "outgoing",
         edges: [
             {
                 hasFieldRef: false,
@@ -5105,9 +5106,12 @@ test("getLinkGraph normalizes global and local snapshots identically across HTTP
                 hopDistance: 0,
                 id: "4aLpHa0001",
                 incomingLinkCount: 0,
+                modified: "2026-12-28T10:00:00Z",
                 outgoingLinkCount: 1,
                 relativePath: "alpha.nom",
                 titlePlain: "Alpha",
+                validationErrorCount: 0,
+                validationWarningCount: 1,
             },
             {
                 blockCount: 0,
@@ -5116,15 +5120,27 @@ test("getLinkGraph normalizes global and local snapshots identically across HTTP
                 hopDistance: 1,
                 id: "4sTuB00002",
                 incomingLinkCount: 1,
+                modified: "2026-12-27T08:30:00Z",
                 outgoingLinkCount: 0,
                 relativePath: "stub.nom",
                 titlePlain: "Stub",
+                validationErrorCount: 2,
+                validationWarningCount: 0,
             },
         ],
         totalEdgeCount: 1,
         totalEntityCount: 2,
         truncated: false,
         unresolvedLinkCount: 1,
+        unresolvedLinks: [
+            {
+                count: 1,
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: "4aLpHa0001",
+                targetEntityId: "9mIsSiNg01",
+            },
+        ],
     };
 
     const tauriCalls = [];
@@ -5164,6 +5180,7 @@ test("getLinkGraph normalizes global and local snapshots identically across HTTP
 
     const request = {
         centerEntityId: "4aLpHa0001",
+        direction: "outgoing",
         includeOrphans: true,
         maxHops: 2,
         selectFields: ["tags"],
@@ -5173,8 +5190,13 @@ test("getLinkGraph normalizes global and local snapshots identically across HTTP
         httpAdapter.getLinkGraph(request),
     ]);
     assert.deepEqual(tauriGraph, httpGraph);
+    assert.equal(tauriGraph.direction, "outgoing");
+    assert.equal(tauriGraph.nodes[0].modified, "2026-12-28T10:00:00Z");
     assert.equal(tauriGraph.nodes[1].blockCount, 0);
+    assert.equal(tauriGraph.nodes[1].validationErrorCount, 2);
     assert.equal(tauriGraph.unresolvedLinkCount, 1);
+    assert.equal(tauriGraph.unresolvedLinks.length, 1);
+    assert.equal(tauriGraph.unresolvedLinks[0].targetEntityId, "9mIsSiNg01");
     assert.equal(tauriCalls[0].command, "get_link_graph");
     assert.equal(httpCalls[0].method, "POST");
     assert.ok(httpCalls[0].url.endsWith("/api/entities/graph"));

@@ -7,6 +7,7 @@
  * for the optional Core `app-graph` plugin.
  */
 
+import { applyHierarchicalLayout, applyRadialLayout } from "./graph_layout_modes.js";
 import {
     COLLISION_GAP,
     MAX_NODE_RADIUS,
@@ -21,10 +22,23 @@ import {
 
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
 /** @typedef {import("./graph_spatial.js").LayoutScratchBuffers} LayoutScratchBuffers */
+/** @typedef {import("./graph_state.js").GraphLayoutMode} GraphLayoutMode */
+
+/**
+ * @typedef {{
+ *   centerGravityPct: number,
+ *   layoutMode: GraphLayoutMode,
+ *   linkDistance: number,
+ *   nodeScalePct: number,
+ *   repulsionPct: number,
+ * }} GraphPhysicsConfig
+ */
 
 /**
  * @typedef {{
  *   degree: number,
+ *   groupIndex: number,
+ *   groupKey: string,
  *   hopDistance: number | null,
  *   id: string,
  *   isCenter: boolean,
@@ -54,6 +68,7 @@ import {
 /**
  * @typedef {{
  *   alpha: number,
+ *   clusterGroupCount: number,
  *   edgeHashHigh: number,
  *   edgeHashLow: number,
  *   edges: Array<LayoutEdge>,
@@ -62,6 +77,7 @@ import {
  *   nodeIndexById: Map<string, number>,
  *   nodes: Array<LayoutNode>,
  *   paused: boolean,
+ *   physicsConfig: GraphPhysicsConfig,
  *   positionVersion: number,
  *   scratch: LayoutScratchBuffers | null,
  *   settled: boolean,
@@ -77,13 +93,22 @@ export {
 
 export const BASE_NODE_RADIUS = 3.0;
 
+/** @type {Readonly<GraphPhysicsConfig>} */
+export const DEFAULT_PHYSICS_CONFIG = Object.freeze({
+    centerGravityPct: 100,
+    layoutMode: "force",
+    linkDistance: 74,
+    nodeScalePct: 100,
+    repulsionPct: 100,
+});
+
 const ALPHA_DECAY = 0.024;
 const ALPHA_MIN = 0.01;
 const BARNES_HUT_THRESHOLD = 128;
 const CENTER_GRAVITY = 0.015;
+const CLUSTER_PULL_STRENGTH = 0.042;
 const COLLISION_STRENGTH = 0.45;
 const GOLDEN_ANGLE_RADIANS = Math.PI * (3 - Math.sqrt(5));
-const LINK_DISTANCE_BASE = 62;
 const LINK_STRENGTH_BASE = 0.24;
 const LOCAL_HOP_RING_STEP = 135;
 const LOCAL_RING_BIAS_STRENGTH = 0.07;
@@ -121,27 +146,33 @@ export function capturePinnedPositions(layout, maxEntries = 256) {
 }
 
 /**
- * Computes the visual world radius for a node based on link degree and center status.
+ * Computes the visual world radius for a node based on link degree, center status, and `nodeScalePct`.
  * @param {Pick<GraphViewNode, "degree" | "isCenter">} node Node metrics.
+ * @param {number} [nodeScalePct] Percentage radius multiplier (`60..160`, default `100`).
  * @returns {number}
  */
-export function computeNodeRadius(node) {
+export function computeNodeRadius(node, nodeScalePct = 100) {
     const degreeBoost = Math.min(
         MAX_NODE_RADIUS - BASE_NODE_RADIUS,
         Math.sqrt(Math.max(0, node.degree)) * 1.15
     );
     const centerBoost = node.isCenter ? 2.0 : 0;
-    return BASE_NODE_RADIUS + degreeBoost + centerBoost;
+    const clampedScale = Number.isFinite(nodeScalePct)
+        ? Math.max(0.6, Math.min(1.6, nodeScalePct / 100))
+        : 1;
+    return (BASE_NODE_RADIUS + degreeBoost + centerBoost) * clampedScale;
 }
 
 /**
  * Creates an empty layout simulation state.
  * @param {"global" | "local"} [mode] Active graph mode.
+ * @param {Partial<GraphPhysicsConfig> | null} [physicsConfig] Optional physics configuration.
  * @returns {GraphLayoutState}
  */
-export function createLayoutState(mode = "global") {
+export function createLayoutState(mode = "global", physicsConfig = null) {
     return {
         alpha: 0,
+        clusterGroupCount: 0,
         edgeHashHigh: 0,
         edgeHashLow: 0,
         edges: [],
@@ -150,6 +181,7 @@ export function createLayoutState(mode = "global") {
         nodeIndexById: new Map(),
         nodes: [],
         paused: false,
+        physicsConfig: normalizePhysicsConfig(physicsConfig),
         positionVersion: 0,
         scratch: null,
         settled: true,
@@ -230,20 +262,41 @@ export function stepLayoutSimulation(layout, deltaSeconds = 1 / 60, draggedNodeI
     if (layout.paused || layout.settled || layout.nodes.length === 0) {
         return false;
     }
+    const config = layout.physicsConfig ?? DEFAULT_PHYSICS_CONFIG;
+    if (config.layoutMode === "radial" || config.layoutMode === "hierarchical") {
+        layout.alpha = 0;
+        layout.settled = true;
+        return false;
+    }
 
     const nodeCount = layout.nodes.length;
     const stepScale = Math.max(0.4, Math.min(1.8, deltaSeconds * 60));
     const stepFactor = layout.alpha * stepScale;
+    const repulsionMultiplier = config.repulsionPct / 100;
+    const gravityMultiplier = config.centerGravityPct / 100;
+    const linkDistanceBase = Math.max(24, config.linkDistance * 0.85);
 
     if (nodeCount <= BARNES_HUT_THRESHOLD) {
-        applyExactRepulsionForces(layout.nodes, stepFactor);
+        applyExactRepulsionForces(layout.nodes, stepFactor * repulsionMultiplier);
     } else {
         const scratch = ensureScratchBuffers(layout, nodeCount);
-        applyBarnesHutRepulsionForces(layout.nodes, scratch, REPULSION_STRENGTH * stepFactor);
+        applyBarnesHutRepulsionForces(
+            layout.nodes,
+            scratch,
+            REPULSION_STRENGTH * repulsionMultiplier * stepFactor
+        );
     }
 
-    applyEdgeSpringForces(layout.nodes, layout.edges, stepFactor);
-    applyGravityAndRingForces(layout.nodes, layout.mode, stepFactor);
+    applyEdgeSpringForces(layout.nodes, layout.edges, stepFactor, linkDistanceBase);
+    applyGravityAndRingForces(layout.nodes, layout.mode, stepFactor, gravityMultiplier);
+    if (config.layoutMode === "clustered") {
+        applyClusteredGroupForces(
+            layout.nodes,
+            layout.clusterGroupCount,
+            stepFactor,
+            linkDistanceBase
+        );
+    }
     applySpatialCollisionForces(layout, stepFactor);
 
     let maxSpeedSquared = 0;
@@ -285,19 +338,35 @@ export function stepLayoutSimulation(layout, deltaSeconds = 1 / 60, draggedNodeI
 /**
  * Reconciles the layout simulation with an updated set of visible nodes and edges, preserving
  * coordinates and pin flags for surviving nodes while deterministically seeding new arrivals
- * (honoring persisted `pinnedPositions` when provided) and annotating mutual bidirectional edges.
+ * (honoring persisted `pinnedPositions` when provided), annotating mutual bidirectional edges,
+ * and applying the active `layoutMode` (`force`, `clustered`, `radial`, or `hierarchical`).
  * @param {GraphLayoutState} layout Layout state mutated in place.
  * @param {ReadonlyArray<GraphViewNode>} viewNodes Visible graph nodes.
  * @param {ReadonlyArray<LinkGraphEdge>} viewEdges Visible graph edges.
  * @param {"global" | "local"} mode Active graph mode.
  * @param {{
+ *   forceRelayout?: boolean,
+ *   physicsConfig?: Partial<GraphPhysicsConfig> | null,
  *   pinnedPositions?: Record<string, { x: number, y: number }> | null,
  *   preservePositions?: boolean,
  * }} [options] Reconciliation options.
  * @returns {{ topologyChanged: boolean }}
  */
 export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, options = {}) {
-    const preservePositions = options.preservePositions !== false && layout.mode === mode;
+    const previousLayoutMode = layout.physicsConfig?.layoutMode ?? "force";
+    if (options.physicsConfig) {
+        layout.physicsConfig = normalizePhysicsConfig({
+            ...layout.physicsConfig,
+            ...options.physicsConfig,
+        });
+    }
+    const config = layout.physicsConfig ?? DEFAULT_PHYSICS_CONFIG;
+    const layoutModeChanged = previousLayoutMode !== config.layoutMode;
+    const preservePositions =
+        options.preservePositions !== false &&
+        options.forceRelayout !== true &&
+        layout.mode === mode &&
+        !layoutModeChanged;
     const pinnedPositions =
         options.pinnedPositions && typeof options.pinnedPositions === "object"
             ? options.pinnedPositions
@@ -318,7 +387,8 @@ export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, opti
     const nextNodes = [];
     /** @type {Map<string, number>} */
     const nextIndexById = new Map();
-    let structureChanged = !preservePositions || viewNodes.length !== layout.nodes.length;
+    let structureChanged =
+        !preservePositions || layoutModeChanged || viewNodes.length !== layout.nodes.length;
 
     /** @type {Map<number, number>} */
     const ringCounters = new Map();
@@ -339,10 +409,19 @@ export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, opti
         }
     }
 
+    /** @type {Map<string, number>} */
+    const groupIndexByKey = new Map();
+
     for (let index = 0; index < viewNodes.length; index += 1) {
         const viewNode = viewNodes[index];
         const previous = previousById.get(viewNode.id);
-        const radius = computeNodeRadius(viewNode);
+        const radius = computeNodeRadius(viewNode, config.nodeScalePct);
+        const groupKey = deriveNodeGroupKey(viewNode);
+        let groupIndex = groupIndexByKey.get(groupKey);
+        if (groupIndex === undefined) {
+            groupIndex = groupIndexByKey.size;
+            groupIndexByKey.set(groupKey, groupIndex);
+        }
 
         let x = 0;
         let y = 0;
@@ -387,6 +466,8 @@ export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, opti
         nextIndexById.set(viewNode.id, nextNodes.length);
         nextNodes.push({
             degree: viewNode.degree,
+            groupIndex,
+            groupKey,
             hopDistance: viewNode.hopDistance,
             id: viewNode.id,
             isCenter: viewNode.isCenter,
@@ -434,6 +515,7 @@ export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, opti
     }
 
     layout.mode = mode;
+    layout.clusterGroupCount = groupIndexByKey.size;
     layout.nodes = nextNodes;
     layout.nodeIndexById = nextIndexById;
     layout.edges = nextEdges;
@@ -450,11 +532,149 @@ export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, opti
     if (nextNodes.length === 0) {
         layout.alpha = 0;
         layout.settled = true;
+    } else if (config.layoutMode === "radial") {
+        if (topologyChanged || options.forceRelayout === true) {
+            applyRadialLayout(layout, config.linkDistance);
+        }
+        layout.alpha = 0;
+        layout.settled = true;
+    } else if (config.layoutMode === "hierarchical") {
+        if (topologyChanged || options.forceRelayout === true) {
+            applyHierarchicalLayout(layout, config.linkDistance);
+        }
+        layout.alpha = 0;
+        layout.settled = true;
     } else if (topologyChanged) {
         reheatLayout(layout, preservePositions ? 0.55 : 0.95);
     }
 
     return { topologyChanged };
+}
+
+/**
+ * Re-seeds unpinned node positions and either recomputes deterministic layouts (`radial` /
+ * `hierarchical`) or reheats force/clustered simulations from scratch.
+ * @param {GraphLayoutState} layout Active layout state.
+ * @param {ReadonlyArray<GraphViewNode>} viewNodes Visible view nodes.
+ * @param {"global" | "local"} mode Active graph mode.
+ */
+export function scatterLayoutNodes(layout, viewNodes, mode) {
+    const config = layout.physicsConfig ?? DEFAULT_PHYSICS_CONFIG;
+    if (layout.nodes.length === 0) {
+        return;
+    }
+    if (config.layoutMode === "radial") {
+        applyRadialLayout(layout, config.linkDistance);
+        layout.alpha = 0;
+        layout.settled = true;
+        return;
+    }
+    if (config.layoutMode === "hierarchical") {
+        applyHierarchicalLayout(layout, config.linkDistance);
+        layout.alpha = 0;
+        layout.settled = true;
+        return;
+    }
+
+    /** @type {Map<number, number>} */
+    const ringCounters = new Map();
+    /** @type {Map<number, number>} */
+    const ringTotals = new Map();
+    let connectedTotal = 0;
+    let connectedSlot = 0;
+    if (mode === "local") {
+        for (const node of viewNodes) {
+            const ringKey = node.isCenter ? 0 : Math.max(1, node.hopDistance ?? 1);
+            ringTotals.set(ringKey, (ringTotals.get(ringKey) ?? 0) + 1);
+        }
+    } else {
+        for (const node of viewNodes) {
+            if (!node.isOrphan) {
+                connectedTotal += 1;
+            }
+        }
+    }
+
+    for (let index = 0; index < layout.nodes.length; index += 1) {
+        const layoutNode = layout.nodes[index];
+        const viewNode = viewNodes[index];
+        if (!layoutNode.pinned && viewNode) {
+            const seeded = seedInitialNodePosition(
+                viewNode,
+                index,
+                connectedSlot,
+                connectedTotal,
+                mode,
+                ringCounters,
+                ringTotals
+            );
+            layoutNode.x = seeded.x;
+            layoutNode.y = seeded.y;
+            layoutNode.velocityX = 0;
+            layoutNode.velocityY = 0;
+        }
+        if (viewNode && !viewNode.isOrphan) {
+            connectedSlot += 1;
+        }
+    }
+    layout.positionVersion += 1;
+    reheatLayout(layout, 0.95);
+}
+
+/**
+ * Updates live physics/display parameters on an active layout, recomputing radii and either
+ * applying deterministic layout geometry or gently reheating force simulations.
+ * @param {GraphLayoutState} layout Active layout state.
+ * @param {Partial<GraphPhysicsConfig>} nextConfig Updated physics parameters.
+ * @returns {{ relayoutApplied: boolean }}
+ */
+export function updateLayoutPhysicsConfig(layout, nextConfig) {
+    const previous = layout.physicsConfig ?? DEFAULT_PHYSICS_CONFIG;
+    const normalized = normalizePhysicsConfig({ ...previous, ...nextConfig });
+    const modeChanged = previous.layoutMode !== normalized.layoutMode;
+    const distanceChanged = previous.linkDistance !== normalized.linkDistance;
+    const radiusChanged = previous.nodeScalePct !== normalized.nodeScalePct;
+    const forceChanged =
+        previous.repulsionPct !== normalized.repulsionPct ||
+        previous.centerGravityPct !== normalized.centerGravityPct ||
+        distanceChanged ||
+        modeChanged;
+
+    layout.physicsConfig = normalized;
+
+    if (radiusChanged) {
+        for (const node of layout.nodes) {
+            node.radius = computeNodeRadius(node, normalized.nodeScalePct);
+        }
+        layout.positionVersion += 1;
+    }
+
+    if (layout.nodes.length === 0) {
+        return { relayoutApplied: false };
+    }
+
+    if (normalized.layoutMode === "radial") {
+        if (modeChanged || distanceChanged) {
+            applyRadialLayout(layout, normalized.linkDistance);
+        }
+        layout.alpha = 0;
+        layout.settled = true;
+        return { relayoutApplied: modeChanged || distanceChanged };
+    }
+
+    if (normalized.layoutMode === "hierarchical") {
+        if (modeChanged || distanceChanged) {
+            applyHierarchicalLayout(layout, normalized.linkDistance);
+        }
+        layout.alpha = 0;
+        layout.settled = true;
+        return { relayoutApplied: modeChanged || distanceChanged };
+    }
+
+    if (forceChanged && !layout.paused) {
+        reheatLayout(layout, modeChanged ? 0.85 : 0.42);
+    }
+    return { relayoutApplied: modeChanged };
 }
 
 /**
@@ -486,7 +706,27 @@ export function unpinAllLayoutNodes(layout) {
     return clearedCount;
 }
 
-function applyEdgeSpringForces(nodes, edges, stepFactor) {
+function applyClusteredGroupForces(nodes, groupCount, stepFactor, linkDistanceBase) {
+    if (groupCount <= 1) {
+        return;
+    }
+
+    const clusterRingRadius = Math.max(
+        linkDistanceBase * 1.6,
+        Math.sqrt(nodes.length) * Math.max(18, linkDistanceBase * 0.36)
+    );
+    const angleStep = (Math.PI * 2) / groupCount;
+    const pull = CLUSTER_PULL_STRENGTH * stepFactor;
+    for (const node of nodes) {
+        const angle = node.groupIndex * angleStep;
+        const anchorX = Math.cos(angle) * clusterRingRadius;
+        const anchorY = Math.sin(angle) * clusterRingRadius;
+        node.velocityX += (anchorX - node.x) * pull;
+        node.velocityY += (anchorY - node.y) * pull;
+    }
+}
+
+function applyEdgeSpringForces(nodes, edges, stepFactor, linkDistanceBase) {
     for (const edge of edges) {
         const sourceNode = nodes[edge.sourceIndex];
         const targetNode = nodes[edge.targetIndex];
@@ -500,7 +740,7 @@ function applyEdgeSpringForces(nodes, edges, stepFactor) {
             distance = 0.5;
         }
 
-        const restLength = LINK_DISTANCE_BASE + (sourceNode.radius + targetNode.radius) * 1.8;
+        const restLength = linkDistanceBase + (sourceNode.radius + targetNode.radius) * 1.8;
         const minDegree = Math.max(1, Math.min(sourceNode.degree, targetNode.degree));
         const degreeScale = 1 / Math.pow(minDegree, 0.72);
         const weightBoost = 1 + Math.min(0.45, Math.log2(Math.max(1, edge.weight)) * 0.16);
@@ -550,7 +790,7 @@ function applyExactRepulsionForces(nodes, stepFactor) {
     }
 }
 
-function applyGravityAndRingForces(nodes, mode, stepFactor) {
+function applyGravityAndRingForces(nodes, mode, stepFactor, gravityMultiplier) {
     for (const node of nodes) {
         if (mode === "local" && node.isCenter) {
             node.velocityX += -node.x * 0.22 * stepFactor;
@@ -568,10 +808,62 @@ function applyGravityAndRingForces(nodes, mode, stepFactor) {
             continue;
         }
 
-        const pull = (node.isOrphan ? ORPHAN_GRAVITY : CENTER_GRAVITY) * stepFactor;
+        const pull = (node.isOrphan ? ORPHAN_GRAVITY : CENTER_GRAVITY) * gravityMultiplier * stepFactor;
         node.velocityX += -node.x * pull;
         node.velocityY += -node.y * pull;
     }
+}
+
+function deriveNodeGroupKey(viewNode) {
+    if (typeof viewNode.groupLabel === "string" && viewNode.groupLabel.length > 0) {
+        return viewNode.groupLabel;
+    }
+    return viewNode.colorSlot ?? "neutral";
+}
+
+function normalizePhysicsConfig(raw) {
+    const source = raw && typeof raw === "object" ? raw : {};
+    const layoutMode =
+        source.layoutMode === "clustered" ||
+        source.layoutMode === "radial" ||
+        source.layoutMode === "hierarchical"
+            ? source.layoutMode
+            : "force";
+    return {
+        centerGravityPct: clampFiniteInt(
+            source.centerGravityPct,
+            10,
+            250,
+            DEFAULT_PHYSICS_CONFIG.centerGravityPct
+        ),
+        layoutMode,
+        linkDistance: clampFiniteInt(
+            source.linkDistance,
+            30,
+            160,
+            DEFAULT_PHYSICS_CONFIG.linkDistance
+        ),
+        nodeScalePct: clampFiniteInt(
+            source.nodeScalePct,
+            60,
+            160,
+            DEFAULT_PHYSICS_CONFIG.nodeScalePct
+        ),
+        repulsionPct: clampFiniteInt(
+            source.repulsionPct,
+            25,
+            250,
+            DEFAULT_PHYSICS_CONFIG.repulsionPct
+        ),
+    };
+}
+
+function clampFiniteInt(value, min, max, fallback) {
+    const numeric = typeof value === "number" ? value : Number(value);
+    if (!Number.isFinite(numeric)) {
+        return fallback;
+    }
+    return Math.max(min, Math.min(max, Math.round(numeric)));
 }
 
 function applySpatialCollisionForces(layout, stepFactor) {
