@@ -293,6 +293,58 @@ class VerifySinceScopedTests(unittest.TestCase):
             mismatch_ci.stderr,
         )
 
+    def test_parallel_script_test_runner_passes_and_propagates_failures(self) -> None:
+        """run_python_script_tests shards tests across workers, surfaces failures, and validates worker counts."""
+        second_test = self.repo_dir / "tests" / "scripts" / "test_second.py"
+        second_test.write_text(
+            "import unittest\n"
+            "class SecondStubTest(unittest.TestCase):\n"
+            "    def test_passes(self):\n"
+            "        self.assertEqual(2 + 2, 4)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        passed = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRATOMICON_SCRIPT_TEST_WORKERS": "2"},
+        )
+        self.assertIn("Ran 2 script test(s) across 2 worker(s)", passed.stdout)
+
+        second_test.write_text(
+            "import unittest\n"
+            "class SecondStubTest(unittest.TestCase):\n"
+            "    def test_fails(self):\n"
+            '        self.fail("SCRIPT_TEST_FAIL_MARKER")\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        failed = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRATOMICON_SCRIPT_TEST_WORKERS": "2"},
+            check=False,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("SCRIPT_TEST_FAIL_MARKER", failed.stderr)
+
+        bad_workers = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            env={"STRATOMICON_SCRIPT_TEST_WORKERS": "0"},
+            check=False,
+        )
+        self.assertEqual(bad_workers.returncode, 2)
+        second_test.unlink()
+
+    def test_verify_script_defines_resolve_tsc_binary_and_windows_timeouts(self) -> None:
+        """scripts/verify.sh defines resolve_tsc_binary, Windows-safe defaults, and signal-safe log cleanup."""
+        verify_text = VERIFY_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("resolve_tsc_binary()", verify_text)
+        self.assertIn("MINGW*|MSYS*|CYGWIN*)", verify_text)
+        self.assertIn("DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=420", verify_text)
+        self.assertIn("on_parallel_verify_signal()", verify_text)
+
 
 class ResolveBashExecutableTests(unittest.TestCase):
     """Verifies Windows Bash lookup skips System32/WindowsApps WSL stubs in favor of Git Bash."""

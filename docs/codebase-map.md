@@ -39,7 +39,7 @@ Authoritative version inventory for all Rust crates and bundled or example plugi
 | `stratomicon-library` | `0.16.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
 | `stratomicon-plugin` | `0.19.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.12.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
-| `stratomicon-core` | `0.33.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-core` | `0.34.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.20.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.19.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
 | `stratomicon-app` | `0.40.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |

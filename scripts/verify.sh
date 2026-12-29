@@ -30,17 +30,28 @@ SCOPED_PLUGINS=()
 
 DEFAULT_STEP_TIMEOUT_SECS=300
 DEFAULT_RULES_TIMEOUT_SECS=60
+DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=120
 DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS=120
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        DEFAULT_STEP_TIMEOUT_SECS=900
+        DEFAULT_RULES_TIMEOUT_SECS=120
+        DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=420
+        DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS=240
+        ;;
+esac
 if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
     REQUIRE_TSC=true
     REQUIRE_WASM_TARGET=true
     CHECK_APP_NO_DEFAULT_FEATURES=true
     DEFAULT_STEP_TIMEOUT_SECS=900
     DEFAULT_RULES_TIMEOUT_SECS=120
+    DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=420
     DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS=240
 fi
 STEP_TIMEOUT_SECS="${STRATOMICON_STEP_TIMEOUT_SECS:-$DEFAULT_STEP_TIMEOUT_SECS}"
 RULES_TIMEOUT_SECS="${STRATOMICON_RULES_TIMEOUT_SECS:-$DEFAULT_RULES_TIMEOUT_SECS}"
+SCRIPT_TESTS_TIMEOUT_SECS="${STRATOMICON_SCRIPT_TESTS_TIMEOUT_SECS:-$DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS}"
 FRONTEND_SUITE_TIMEOUT_SECS="${STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS:-$DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS}"
 E2E_TIMEOUT_SECS="${STRATOMICON_E2E_TIMEOUT_SECS:-90}"
 VERIFY_STAMP_FILE="build/.verify-stamp"
@@ -77,9 +88,11 @@ Environment:
   CI=true|1                                   Strict tsc/wasm32 + app --no-default-features Clippy.
   STRATOMICON_NODE_TEST_CONCURRENCY=N         Max parallel Node test workers (default: auto 4..12).
   STRATOMICON_NODE_TEST_TIMEOUT_MS=MS         Per-test Node timeout in ms (default: 60000).
-  STRATOMICON_STEP_TIMEOUT_SECS=S             Per-step Cargo timeout in seconds (default: 300; 900 in CI).
-  STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS=S   Frontend test suite timeout in seconds (default: 120; 240 in CI).
-  STRATOMICON_RULES_TIMEOUT_SECS=S            Rule/tsc check timeout in seconds (default: 60; 120 in CI).
+  STRATOMICON_SCRIPT_TEST_WORKERS=N           Max parallel Python script test workers (default: auto 2..4).
+  STRATOMICON_STEP_TIMEOUT_SECS=S             Per-step Cargo timeout in seconds (default: 300; 900 on Windows/CI).
+  STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS=S   Frontend test suite timeout in seconds (default: 120; 240 on Windows/CI).
+  STRATOMICON_RULES_TIMEOUT_SECS=S            Rule/tsc check timeout in seconds (default: 60; 120 on Windows/CI).
+  STRATOMICON_SCRIPT_TESTS_TIMEOUT_SECS=S     Python script test suite timeout in seconds (default: 120; 420 on Windows/CI).
   STRATOMICON_E2E_TIMEOUT_SECS=S              Chromium E2E timeout in seconds (default: 90).
 EOF
 }
@@ -312,14 +325,138 @@ resolve_bash_for_child_env() {
     printf '%s\n' "$candidate"
 }
 
+default_script_test_workers() {
+    local cores=4
+    if command -v nproc >/dev/null 2>&1; then
+        cores="$(nproc 2>/dev/null | tr -d '\r' || echo 4)"
+    elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
+        cores="$(printf '%s' "$NUMBER_OF_PROCESSORS" | tr -d '\r')"
+    fi
+    if [[ ! "$cores" =~ ^[1-9][0-9]*$ ]]; then
+        cores=4
+    fi
+    local target=$((cores / 2))
+    if ((target < 2)); then
+        target=2
+    elif ((target > 4)); then
+        target=4
+    fi
+    echo "$target"
+}
+
 run_python_script_tests() {
     resolve_python_cmd
+    local workers="${STRATOMICON_SCRIPT_TEST_WORKERS:-$(default_script_test_workers)}"
+    if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]]; then
+        echo "STRATOMICON_SCRIPT_TEST_WORKERS must be a positive integer, got: ${workers}" >&2
+        return 2
+    fi
     local bash_for_tests=""
     bash_for_tests="$(resolve_bash_for_child_env)"
+    local runner_code
+    runner_code='
+import concurrent.futures, os, pathlib, signal, subprocess, sys, threading, time, unittest
+
+sys.dont_write_bytecode = True
+workers = max(1, int(sys.argv[1]))
+start_dir = pathlib.Path("tests/scripts")
+suite = unittest.defaultTestLoader.discover(str(start_dir), pattern="test_*.py")
+
+test_ids = []
+has_load_error = False
+
+def collect_ids(node):
+    global has_load_error
+    if isinstance(node, unittest.TestSuite):
+        for child in node:
+            collect_ids(child)
+        return
+    if type(node).__name__ == "_FailedTest":
+        has_load_error = True
+    test_ids.append(node.id())
+
+collect_ids(suite)
+if not test_ids:
+    sys.stderr.write("No script tests found under tests/scripts.\n")
+    raise SystemExit(1)
+
+if has_load_error or workers == 1 or len(test_ids) <= 1:
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    raise SystemExit(0 if result.wasSuccessful() else 1)
+
+shard_count = min(workers, len(test_ids))
+shards = [[] for _ in range(shard_count)]
+for index, test_id in enumerate(test_ids):
+    shards[index % shard_count].append(test_id)
+
+active_lock = threading.Lock()
+active_procs = set()
+
+def terminate_active():
+    with active_lock:
+        snapshot = list(active_procs)
+    for proc in snapshot:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+def on_signal(signum, _frame):
+    terminate_active()
+    raise SystemExit(128 + signum)
+
+for sig_name in ("SIGINT", "SIGTERM"):
+    sig = getattr(signal, sig_name, None)
+    if sig is not None:
+        signal.signal(sig, on_signal)
+
+def run_shard(shard_ids):
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{start_dir.resolve()}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(start_dir.resolve())
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "unittest", *shard_ids],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    with active_lock:
+        active_procs.add(proc)
+    try:
+        output, _ = proc.communicate()
+        return proc.returncode, output
+    finally:
+        with active_lock:
+            active_procs.discard(proc)
+
+started = time.monotonic()
+failures = []
+try:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=shard_count) as pool:
+        for returncode, output in pool.map(run_shard, shards):
+            if returncode != 0:
+                failures.append(output)
+finally:
+    terminate_active()
+
+elapsed = time.monotonic() - started
+if failures:
+    for output in failures:
+        sys.stderr.write(output)
+    raise SystemExit(1)
+print(f"Ran {len(test_ids)} script test(s) across {shard_count} worker(s) in {elapsed:.2f}s.")
+'
     if [[ -n "$bash_for_tests" ]]; then
-        STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -m unittest discover -s tests/scripts -p "test_*.py"
+        STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers"
     else
-        run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -m unittest discover -s tests/scripts -p "test_*.py"
+        run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers"
     fi
 }
 
@@ -563,17 +700,25 @@ check_pinned_typescript_version() {
     fi
 }
 
+resolve_tsc_binary() {
+    if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
+        printf '%s\n' "tsc"
+        return 0
+    fi
+    if command -v tsc.cmd >/dev/null 2>&1 && tsc.cmd --version >/dev/null 2>&1; then
+        printf '%s\n' "tsc.cmd"
+        return 0
+    fi
+    return 1
+}
+
 run_js_typecheck() {
     if [[ ! -f jsconfig.json ]]; then
         echo "Skipping static JS type check (jsconfig.json not found)."
         return 0
     fi
     local tsc_bin=""
-    if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
-        tsc_bin="tsc"
-    elif command -v tsc.cmd >/dev/null 2>&1 && tsc.cmd --version >/dev/null 2>&1; then
-        tsc_bin="tsc.cmd"
-    fi
+    tsc_bin="$(resolve_tsc_binary || true)"
     if [[ -z "$tsc_bin" ]]; then
         local pinned_version install_hint
         pinned_version="$(read_pinned_typescript_version)"
@@ -1239,9 +1384,19 @@ cleanup_parallel_verify() {
     if [[ -n "$RUST_PID" ]] && kill -0 "$RUST_PID" 2>/dev/null; then
         kill "$RUST_PID" 2>/dev/null || true
     fi
-    rm -rf "$LOG_DIR"
+    if [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]]; then
+        rm -rf "$LOG_DIR"
+    fi
 }
-trap cleanup_parallel_verify EXIT INT TERM
+on_parallel_verify_signal() {
+    local exit_code="$1"
+    trap - EXIT INT TERM
+    cleanup_parallel_verify
+    exit "$exit_code"
+}
+trap cleanup_parallel_verify EXIT
+trap 'on_parallel_verify_signal 130' INT
+trap 'on_parallel_verify_signal 143' TERM
 JS_LOG="${LOG_DIR}/js_rules.log"
 RUST_LOG="${LOG_DIR}/rust.log"
 
@@ -1321,10 +1476,16 @@ print_track_summary() {
     local log_file="$3"
     if ((rc != 0)); then
         echo "=== FAILED TRACK: ${title} (exit ${rc}) ===" >&2
-        cat "$log_file" >&2
+        if [[ -f "$log_file" ]]; then
+            cat "$log_file" >&2
+        else
+            echo "(track log unavailable: ${log_file})" >&2
+        fi
         return 0
     fi
-    grep -E '^(\[(JS/Rules|Rust)|  -> OK|Track |Rule check |WARNING:|NOTE:)' "$log_file" || true
+    if [[ -f "$log_file" ]]; then
+        grep -E '^(\[(JS/Rules|Rust)|  -> OK|Track |Rule check |WARNING:|NOTE:)' "$log_file" || true
+    fi
 }
 
 print_track_summary "JS/Rules" "$JS_RC" "$JS_LOG"

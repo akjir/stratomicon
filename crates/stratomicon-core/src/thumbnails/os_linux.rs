@@ -172,8 +172,9 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
         &self,
         request: &OsThumbnailRequest,
     ) -> Result<OsThumbnailOutcome, CoreError> {
-        let file_uri = encode_path_to_file_uri(&request.canonical_path)?;
+        let mut cached_file_uri: Option<String> = None;
         if let Some(shared_root) = self.shared_cache_root() {
+            let file_uri = encode_path_to_file_uri(&request.canonical_path)?;
             if let Some(bytes) = try_read_verified_freedesktop_cache(
                 &shared_root,
                 &file_uri,
@@ -195,6 +196,7 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
                     source_width: None,
                 });
             }
+            cached_file_uri = Some(file_uri);
         }
 
         let catalog = self.load_catalog()?;
@@ -212,6 +214,11 @@ impl OsThumbnailBackend for LinuxOsThumbnailBackend {
             select_thumbnailer_entry(&catalog.by_mime, &normalized_mime, path_env.as_deref())?
         else {
             return Ok(OsThumbnailOutcome::Unsupported);
+        };
+
+        let file_uri = match cached_file_uri {
+            Some(uri) => uri,
+            None => encode_path_to_file_uri(&request.canonical_path)?,
         };
 
         let (program, arguments) = expand_thumbnailer_command(
@@ -371,16 +378,16 @@ pub(crate) fn resolve_linux_thumbnailer_directories(
     xdg_data_dirs: Option<&OsStr>,
 ) -> Vec<PathBuf> {
     let mut directories = Vec::new();
-    if let Some(data_home) = xdg_data_home.filter(|path| path.is_absolute()) {
+    if let Some(data_home) = xdg_data_home.filter(|path| is_posix_absolute_path(path)) {
         directories.push(data_home.join("thumbnailers"));
-    } else if let Some(home_dir) = home.filter(|path| path.is_absolute()) {
+    } else if let Some(home_dir) = home.filter(|path| is_posix_absolute_path(path)) {
         directories.push(home_dir.join(".local").join("share").join("thumbnailers"));
     }
 
     let mut added_system_dir = false;
     if let Some(raw_data_dirs) = xdg_data_dirs {
-        for candidate in env::split_paths(raw_data_dirs) {
-            if candidate.is_absolute() {
+        for candidate in split_posix_path_list(raw_data_dirs) {
+            if is_posix_absolute_path(&candidate) {
                 directories.push(candidate.join("thumbnailers"));
                 added_system_dir = true;
             }
@@ -399,10 +406,10 @@ pub(crate) fn resolve_freedesktop_thumbnail_cache_dir(
     xdg_cache_home: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(cache_home) = xdg_cache_home.filter(|path| path.is_absolute()) {
+    if let Some(cache_home) = xdg_cache_home.filter(|path| is_posix_absolute_path(path)) {
         return Some(cache_home.join("thumbnails"));
     }
-    home.filter(|path| path.is_absolute())
+    home.filter(|path| is_posix_absolute_path(path))
         .map(|home_dir| home_dir.join(".cache").join("thumbnails"))
 }
 
@@ -521,6 +528,19 @@ fn executable_exists(program: &str, path_env: Option<&OsStr>) -> bool {
         return false;
     };
     env::split_paths(paths).any(|directory| directory.join(program).is_file())
+}
+
+/// Returns true when `path` is an absolute POSIX path (`/`-rooted per freedesktop XDG rules),
+/// evaluating identically across Unix and non-Unix hosts.
+fn is_posix_absolute_path(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.is_absolute()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_str().is_some_and(|text| text.starts_with('/'))
+    }
 }
 
 /// Returns freedesktop `.thumbnailer` fallback MIME aliases for canonical primary MIME types.
@@ -706,6 +726,23 @@ fn select_thumbnailer_entry<'a>(
     })
 }
 
+/// Splits a colon-delimited XDG `XDG_DATA_DIRS` environment value into candidate paths across all OSes.
+fn split_posix_path_list(raw_paths: &OsStr) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        env::split_paths(raw_paths).collect()
+    }
+    #[cfg(not(unix))]
+    {
+        raw_paths.to_str().map_or_default(|text| {
+            text.split(':')
+                .filter(|segment| !segment.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+    }
+}
+
 /// Advances [`ExecTokenizerState`] by one character from a freedesktop `Exec=` line.
 fn step_exec_tokenizer(state: &mut ExecTokenizerState, character: char) {
     if state.escaped {
@@ -809,6 +846,50 @@ MimeType=image/png;image/jpeg;image/webp;
             ),
             Some(PathBuf::from("/home/alice/.cache/thumbnails"))
         );
+
+        let fallback_dirs = resolve_linux_thumbnailer_directories(
+            None,
+            None,
+            Some(OsStr::new("rel/only::another/rel")),
+        );
+        assert_eq!(
+            fallback_dirs,
+            vec![
+                PathBuf::from("/usr/local/share/thumbnailers"),
+                PathBuf::from("/usr/share/thumbnailers"),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_catalog_returns_unavailable_before_posix_uri_encoding() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let empty_dir = std::env::temp_dir().join(format!(
+            "stratomicon-linux-empty-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&empty_dir).expect("create empty descriptor dir");
+        let backend = LinuxOsThumbnailBackend::with_directories_for_test(
+            vec![empty_dir.clone()],
+            None,
+            Duration::from_secs(2),
+        );
+        let request = OsThumbnailRequest {
+            bucket: ThumbnailBucket::Sm,
+            canonical_path: PathBuf::from(r"C:\vault\photo.png"),
+            file_name: "photo.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            mtime_secs: 1,
+            output_path: empty_dir.join("out.png"),
+            size_bytes: 16,
+        };
+        let error = backend
+            .generate_thumbnail(&request)
+            .expect_err("empty thumbnailer catalog must fail with unavailable");
+        assert_eq!(error.code(), "thumbnail_os_backend_unavailable");
+        let _ = fs::remove_dir_all(empty_dir);
     }
 
     #[cfg(unix)]
