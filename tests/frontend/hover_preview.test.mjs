@@ -700,9 +700,9 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
         /** @type {any} */ (runtime),
         /** @type {any} */ (controllers),
         {
-            closeDelayMs: 25,
-            openDelayMs: 20,
-            switchDelayMs: 10,
+            closeDelayMs: 12,
+            openDelayMs: 10,
+            switchDelayMs: 5,
             timers,
         }
     );
@@ -721,21 +721,21 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 1. Touch pointerover is ignored completely.
     chip.dispatchEvent({ bubbles: true, pointerType: "touch", type: "pointerover" });
-    await waitMs(35);
+    await waitMs(18);
     assert.equal(preview.isOpen(), false, "touch hover must not open preview");
     assert.equal(getEntityCalls, 0);
 
     // 2. Modal open suppresses hover preview.
     modalOpen = true;
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(35);
+    await waitMs(18);
     assert.equal(preview.isOpen(), false, "open modal must suppress hover preview");
     modalOpen = false;
 
     // 3. Mouse hover stashes native title, opens card after delay, and renders entity content.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
     assert.equal(chip.title, "", "native title must be temporarily suppressed while hovering chip");
-    await waitMs(35);
+    await waitMs(18);
     await flushMicrotasks();
     assert.equal(preview.isOpen(), true);
     assert.equal(getEntityCalls, 1);
@@ -751,7 +751,7 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
     const innerChip = card.querySelector(".nom-link");
     assert.ok(innerChip, "preview card must render inner interlink chips");
     innerChip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(35);
+    await waitMs(18);
     assert.equal(
         documentObject.body.querySelectorAll("[data-hover-preview-card=\"true\"]").length,
         1,
@@ -761,9 +761,9 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 4. Hover bridge: leaving chip and entering card keeps preview open.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", relatedTarget: null, type: "pointerout" });
-    await waitMs(10);
+    await waitMs(5);
     card.dispatchEvent({ bubbles: true, pointerType: "mouse", relatedTarget: chip, type: "pointerover" });
-    await waitMs(35);
+    await waitMs(18);
     assert.equal(preview.isOpen(), true, "pointer moving onto card must cancel hide timer");
 
     // 5. Scrolling inside card keeps card open; scrolling outside card closes it.
@@ -784,7 +784,7 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 6. Re-hovering uses cached detail (zero extra getEntity calls) and Escape closes immediately.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(35);
+    await waitMs(18);
     assert.equal(preview.isOpen(), true);
     assert.equal(getEntityCalls, 1, "second hover must hit LRU cache");
 
@@ -794,7 +794,7 @@ test("createHoverPreviewController honors delays, hover bridge, touch/modal supp
 
     // 7. External scroll closes open preview.
     chip.dispatchEvent({ bubbles: true, pointerType: "mouse", type: "pointerover" });
-    await waitMs(35);
+    await waitMs(18);
     assert.equal(preview.isOpen(), true);
     container.dispatchEvent({ bubbles: true, type: "scroll" });
     assert.equal(preview.isOpen(), false, "scrolling workspace outside preview must close card");

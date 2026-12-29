@@ -1124,6 +1124,14 @@ impl VaultIndex {
         drop(self.connection);
         Ok(())
     }
+
+    /// Configures a shorter SQLite busy timeout in unit tests exercising blocked WAL checkpoints.
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout_for_test(&self, timeout: Duration) {
+        self.connection
+            .busy_timeout(timeout)
+            .expect("configure test SQLite busy timeout");
+    }
 }
 
 /// Returns true when `error` indicates a structural or unrecoverable `SQLite` database failure
@@ -1998,10 +2006,7 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
                 "sha256:beta",
             )
             .expect("upsert Beta into WAL");
-        index
-            .connection
-            .busy_timeout(std::time::Duration::from_millis(50))
-            .expect("set short busy timeout");
+        index.set_busy_timeout_for_test(std::time::Duration::from_millis(50));
 
         let finalize_result = index.finalize_for_rename();
         drop(external_reader);

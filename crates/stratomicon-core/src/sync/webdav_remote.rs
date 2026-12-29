@@ -91,6 +91,8 @@ pub struct WebDavRemote {
     endpoint: ValidatedWebDavEndpoint,
     redaction_tokens: Vec<String>,
     retry_events: Mutex<Vec<WebDavRetryDiagnostic>>,
+    #[cfg(test)]
+    sleep_recorder: Option<Mutex<Vec<u64>>>,
 }
 
 impl WebDavRemote {
@@ -143,7 +145,48 @@ impl WebDavRemote {
             endpoint,
             redaction_tokens,
             retry_events: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            sleep_recorder: None,
         })
+    }
+
+    /// Enables deterministic retry-delay capture in unit tests without wall-clock sleeping.
+    #[cfg(test)]
+    fn with_recorded_sleeps(mut self) -> Self {
+        self.sleep_recorder = Some(Mutex::new(Vec::new()));
+        self
+    }
+
+    /// Returns captured retry backoff durations recorded when [`Self::with_recorded_sleeps`] is active.
+    #[cfg(test)]
+    fn recorded_sleep_delays(&self) -> Vec<u64> {
+        self.sleep_recorder
+            .as_ref()
+            .map_or_default(|mutex| match mutex.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            })
+    }
+
+    /// Sleeps for `delay_ms` during production retries, or records `delay_ms` in test sleep-capture mode.
+    #[cfg(test)]
+    fn sleep_for_retry(&self, delay_ms: u64) {
+        if let Some(recorder) = &self.sleep_recorder {
+            let mut guard = match recorder.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.push(delay_ms);
+            return;
+        }
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+
+    /// Sleeps for `delay_ms` between transient retry attempts.
+    #[cfg(not(test))]
+    fn sleep_for_retry(&self, delay_ms: u64) {
+        let _ = &self.config;
+        thread::sleep(Duration::from_millis(delay_ms));
     }
 
     /// Returns the validated, normalized [`ValidatedWebDavEndpoint`].
@@ -531,7 +574,7 @@ impl WebDavRemote {
                             Some(status),
                             reason,
                         );
-                        thread::sleep(Duration::from_millis(delay));
+                        self.sleep_for_retry(delay);
                         continue;
                     }
                     return Ok(response);
@@ -546,7 +589,7 @@ impl WebDavRemote {
                             _ => "transport_transient",
                         };
                         self.record_retry_diagnostic(method_str, attempt + 1, delay, None, reason);
-                        thread::sleep(Duration::from_millis(delay));
+                        self.sleep_for_retry(delay);
                         continue;
                     }
                     return Err(self.map_ureq_error(&error, method_str));
@@ -1192,11 +1235,14 @@ mod tests {
         config.allow_insecure_local_http = true;
         config.max_retries = 1;
         config.retry_base_delay_ms = MAX_WEBDAV_RETRY_BASE_DELAY_MS;
-        let remote = WebDavRemote::new(config, WebDavAuth::None).expect("valid config");
+        let remote = WebDavRemote::new(config, WebDavAuth::None)
+            .expect("valid config")
+            .with_recorded_sleeps();
 
         let result = remote.test_connection();
         assert!(result.ok, "retry after 503 should succeed: {result:?}");
         assert_eq!(server.requests().len(), 2);
+        assert_eq!(remote.recorded_sleep_delays(), vec![MAX_RETRY_AFTER_MS]);
     }
 
     #[test]

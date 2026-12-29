@@ -1338,26 +1338,44 @@ mod tests {
         // and then aborting the rebuild must never produce an unloadable MAX + 1 ledger file.
         let vault_root = unique_vault_dir("ledger-rebuilding-byte-boundary");
         let ledger_path = recovery_ledger_path(&vault_root);
-        let mut tracker = IndexHealthTracker::new(&vault_root);
-        let _ = tracker.begin_rebuilding();
-        assert!(tracker.ledger_state().rebuilding);
 
-        let mut index: usize = 0;
+        // Build the base state in memory up to <= 1,020 bytes below MAX_RECOVERY_LEDGER_BYTES
+        // before running the real commit-failure and rebuild-abort transitions on disk.
+        let mut seed_state = RecoveryLedgerState {
+            rebuilding: true,
+            ..RecoveryLedgerState::default()
+        };
+        let suffix = "a".repeat(980);
+        let sample_len = seed_state.to_json_string().expect("serialize empty").len();
+        let per_entry_bytes = 8 + format!("d/0000-{suffix}.nom").len();
+        let target_entries =
+            MAX_RECOVERY_LEDGER_BYTES.saturating_sub(sample_len + 1_020) / per_entry_bytes;
+        for index in 0..target_entries {
+            seed_state
+                .dirty_paths
+                .insert(format!("d/{index:04}-{suffix}.nom"));
+        }
+        let mut next_index = target_entries;
         loop {
-            let current_len = tracker
-                .ledger_state()
-                .to_json_string()
-                .expect("serialize")
-                .len();
-            let remaining = MAX_RECOVERY_LEDGER_BYTES.saturating_sub(current_len);
-            if remaining <= 1_020 {
+            let current_len = seed_state.to_json_string().expect("serialize").len();
+            if MAX_RECOVERY_LEDGER_BYTES.saturating_sub(current_len) <= 1_020 {
                 break;
             }
-            let path = format!("d/{index:04}-{}.nom", "a".repeat(980));
-            let token = tracker.mark_pending_commit(&DirtyLedgerScope::SinglePath(path));
-            let _ = tracker.record_commit_index_failure(token, false, "SQLite busy.".to_owned());
-            index = index.saturating_add(1);
+            seed_state
+                .dirty_paths
+                .insert(format!("d/{next_index:04}-{suffix}.nom"));
+            next_index = next_index.saturating_add(1);
         }
+        seed_state
+            .persist(&ledger_path)
+            .expect("persist base recovery ledger near byte limit");
+        let mut tracker = IndexHealthTracker::from_loaded_ledger(
+            &vault_root,
+            seed_state,
+            IndexHealthStatus::Rebuilding,
+            None,
+        );
+        assert!(tracker.ledger_state().rebuilding);
 
         // Compute the path length that would land on exact MAX_RECOVERY_LEDGER_BYTES while rebuilding == true.
         let base_state = tracker.ledger_state();

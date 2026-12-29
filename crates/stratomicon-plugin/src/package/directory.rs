@@ -392,6 +392,7 @@ struct DirectoryScanState {
     collected: Vec<(String, PathBuf, FileIdentity)>,
     pending: Vec<(String, PathBuf)>,
     scanned_entries: usize,
+    total_declared_bytes: u64,
     visited_directories: usize,
 }
 
@@ -523,6 +524,7 @@ fn collect_sorted_runtime_directory_files(
         collected: Vec::new(),
         pending: vec![(String::new(), canonical_root.to_path_buf())],
         scanned_entries: 0,
+        total_declared_bytes: 0,
         visited_directories: 0,
     };
 
@@ -802,6 +804,15 @@ fn process_runtime_directory_entry(
         || FileIdentity::from_metadata(&canonical_metadata) != entry_identity
     {
         return Err(PluginError::InvalidRelativePath);
+    }
+    let max_file_bytes = u64::try_from(MAX_ARCHIVE_FILE_BYTES).unwrap_or(u64::MAX);
+    let max_total_bytes = u64::try_from(MAX_ARCHIVE_UNCOMPRESSED_BYTES).unwrap_or(u64::MAX);
+    let entry_size = canonical_metadata.len();
+    state.total_declared_bytes = state.total_declared_bytes.saturating_add(entry_size);
+    if entry_size > max_file_bytes || state.total_declared_bytes > max_total_bytes {
+        return Err(PluginError::InvalidArchive {
+            reason: "plugin directory exceeds maximum total uncompressed size".into(),
+        });
     }
     state
         .collected

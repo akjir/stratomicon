@@ -16,7 +16,7 @@ import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, createMockGlobalObject } from "./helpers/mock_dom.mjs";
 
 function flushMicrotasks() {
-    return new Promise((resolve) => setTimeout(resolve, 25));
+    return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function createWindowFocusMockGlobal(doc) {

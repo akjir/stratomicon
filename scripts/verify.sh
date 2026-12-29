@@ -5,8 +5,9 @@
 set -euo pipefail
 
 # Unified verification gate runner for Stratomicon.
-# Supports fast inner-loop scoped modes (--changed, --crate, --frontend, --plugin, --fast)
-# and a parallelized, timeout-guarded full final gate (default / --full / --e2e).
+# Uses scripts/impact-scope.py for deterministic automated scoped verification (--changed,
+# --since, --mode task|merge, --crate, --frontend, --plugin) and supports full pre-push
+# (--push) and CI (--full) gates with quiet failure-only output by default.
 # Run `scripts/verify.sh --help` for all options.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,13 +15,18 @@ cd "$ROOT_DIR"
 
 FAST_MODE=false
 FULL_MODE=false
+PUSH_MODE=false
 REQUIRE_TSC=true
 ALLOW_MISSING_TSC=false
 REQUIRE_WASM_TARGET=false
 CHECK_APP_NO_DEFAULT_FEATURES=false
 CROSS_MODE=false
 CHANGED_MODE=false
+STAGED_MODE=false
 SINCE_REF=""
+SCOPE_MODE="task"
+EXPLAIN_SCOPE=false
+QUIET_MODE=true
 E2E_MODE=false
 SERIAL_MODE=false
 IF_DIRTY_MODE=false
@@ -63,19 +69,27 @@ Usage: scripts/verify.sh [options]
 
 Full & Inner-Loop Modes:
   (default)             Run complete workspace verification (Rust + JS/Rules in parallel).
+  --push                Run complete pre-push verification (reuses build/.verify-stamp if clean,
+                        checks unpushed commits for cross-target Clippy).
   --fast                Run fast inner-loop checks (JS/rules/fmt/frontend/tsc, no Rust build).
   --full                Run all gates plus strict tsc/wasm32 enforcement, rustdoc, doctests,
                         and stratomicon-app --no-default-features Clippy.
-  --changed             Auto-detect modified files via git and test only affected crates/modules/plugins.
+  --changed             Auto-detect modified files via scripts/impact-scope.py and verify only
+                        the exact impacted Cargo DAG, JS import graph, and script/doc cluster.
   --since <ref>         Include committed branch changes (<ref>...HEAD) with --changed (implies --changed).
+  --staged              Inspect only staged Git changes (implies --changed).
+  --mode <task|merge>   Scoped verification depth (task=inner loop, merge=pre-commit merge cluster;
+                        implies --changed when no explicit scope is passed).
+  --explain-scope       Print the resolved scripts/impact-scope.py cluster and exit without running tests.
   --crate <name>        Verify one Rust crate (e.g. library, ruleset, plugin, core, protocol,
                         server, app, pdf-wasm, or full stratomicon-* name). Repeatable.
   --frontend <layer>    Verify one frontend layer (stratomicon-ui, transport, shared, declarative,
-                        tiling, plugin-host, views, shell, root, all). Repeatable.
+                        tiling, plugin-host, views, shell, root, styles, all). Repeatable.
   --plugin <id>         Verify one Core plugin (app-docs, app-gallery, app-graph, app-images,
                         app-log, app-pdf, app-sync, app-table). Repeatable.
 
 Modifiers:
+  --verbose             Show full passing test output instead of quiet failure-only summaries.
   --e2e                 Also run headless Chromium CDP E2E smoke suite (scripts/run-frontend-e2e.mjs).
   --cross               Require cross-OS --all-targets Clippy checks.
   --require-tsc         Fail when an active tsc binary is unavailable (default).
@@ -86,7 +100,7 @@ Modifiers:
 
 Environment:
   CI=true|1                                   Strict tsc/wasm32 + app --no-default-features Clippy.
-  STRATOMICON_NODE_TEST_CONCURRENCY=N         Max parallel Node test workers (default: auto 4..12).
+  STRATOMICON_NODE_TEST_CONCURRENCY=N         Max parallel Node test workers (default: auto 4..8; 2 on Windows).
   STRATOMICON_NODE_TEST_TIMEOUT_MS=MS         Per-test Node timeout in ms (default: 60000).
   STRATOMICON_SCRIPT_TEST_WORKERS=N           Max parallel Python script test workers (default: auto 2..4).
   STRATOMICON_STEP_TIMEOUT_SECS=S             Per-step Cargo timeout in seconds (default: 300; 900 on Windows/CI).
@@ -97,6 +111,7 @@ Environment:
 EOF
 }
 
+MODE_EXPLICIT=false
 while (($# > 0)); do
     case "$1" in
         --fast)
@@ -107,6 +122,10 @@ while (($# > 0)); do
             REQUIRE_TSC=true
             REQUIRE_WASM_TARGET=true
             CHECK_APP_NO_DEFAULT_FEATURES=true
+            ;;
+        --push)
+            PUSH_MODE=true
+            IF_DIRTY_MODE=true
             ;;
         --require-tsc)
             REQUIRE_TSC=true
@@ -122,6 +141,10 @@ while (($# > 0)); do
         --changed)
             CHANGED_MODE=true
             ;;
+        --staged)
+            CHANGED_MODE=true
+            STAGED_MODE=true
+            ;;
         --since)
             shift
             if (($# == 0)); then
@@ -130,6 +153,29 @@ while (($# > 0)); do
             fi
             CHANGED_MODE=true
             SINCE_REF="$1"
+            ;;
+        --mode)
+            shift
+            if (($# == 0)); then
+                echo "Missing value for --mode." >&2
+                exit 2
+            fi
+            case "$1" in
+                task|merge)
+                    SCOPE_MODE="$1"
+                    MODE_EXPLICIT=true
+                    ;;
+                *)
+                    echo "Invalid --mode value: $1 (expected task or merge)." >&2
+                    exit 2
+                    ;;
+            esac
+            ;;
+        --explain-scope)
+            EXPLAIN_SCOPE=true
+            ;;
+        --verbose)
+            QUIET_MODE=false
             ;;
         --e2e)
             E2E_MODE=true
@@ -177,18 +223,22 @@ while (($# > 0)); do
     shift
 done
 
+if [[ "$MODE_EXPLICIT" == "true" || "$EXPLAIN_SCOPE" == "true" ]] && ((${#SCOPED_CRATES[@]} == 0 && ${#SCOPED_FRONTENDS[@]} == 0 && ${#SCOPED_PLUGINS[@]} == 0)); then
+    CHANGED_MODE=true
+fi
+
 HAS_SCOPED_TARGETS=false
 if [[ "$CHANGED_MODE" == "true" ]] || ((${#SCOPED_CRATES[@]} > 0)) || ((${#SCOPED_FRONTENDS[@]} > 0)) || ((${#SCOPED_PLUGINS[@]} > 0)); then
     HAS_SCOPED_TARGETS=true
 fi
 
-if [[ "$FAST_MODE" == "true" && ( "$FULL_MODE" == "true" || "$CROSS_MODE" == "true" || "$HAS_SCOPED_TARGETS" == "true" ) ]]; then
-    echo "Cannot combine --fast with --full, --cross, or scoped flags." >&2
+if [[ "$FAST_MODE" == "true" && ( "$FULL_MODE" == "true" || "$PUSH_MODE" == "true" || "$CROSS_MODE" == "true" || "$HAS_SCOPED_TARGETS" == "true" ) ]]; then
+    echo "Cannot combine --fast with --full, --push, --cross, or scoped flags." >&2
     exit 2
 fi
 
-if [[ "$HAS_SCOPED_TARGETS" == "true" && ( "$FULL_MODE" == "true" || "$IF_DIRTY_MODE" == "true" ) ]]; then
-    echo "Cannot combine scoped flags (--changed/--crate/--frontend/--plugin) with --full or --if-dirty." >&2
+if [[ "$HAS_SCOPED_TARGETS" == "true" && ( "$FULL_MODE" == "true" || "$PUSH_MODE" == "true" || "$IF_DIRTY_MODE" == "true" ) ]]; then
+    echo "Cannot combine scoped flags (--changed/--since/--staged/--mode/--crate/--frontend/--plugin) with --full, --push, or --if-dirty." >&2
     exit 2
 fi
 
@@ -283,6 +333,12 @@ require_node() {
 }
 
 default_node_concurrency() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            echo "2"
+            return 0
+            ;;
+    esac
     local cores=4
     if command -v nproc >/dev/null 2>&1; then
         cores="$(nproc 2>/dev/null | tr -d '\r' || echo 4)"
@@ -295,8 +351,8 @@ default_node_concurrency() {
     local target=$((cores / 2))
     if ((target < 4)); then
         target=4
-    elif ((target > 12)); then
-        target=12
+    elif ((target > 8)); then
+        target=8
     fi
     echo "$target"
 }
@@ -351,16 +407,29 @@ run_python_script_tests() {
         echo "STRATOMICON_SCRIPT_TEST_WORKERS must be a positive integer, got: ${workers}" >&2
         return 2
     fi
+    if [[ "$SERIAL_MODE" == "true" ]]; then
+        workers=1
+    fi
     local bash_for_tests=""
     bash_for_tests="$(resolve_bash_for_child_env)"
+    local test_targets=("$@")
     local runner_code
     runner_code='
 import concurrent.futures, os, pathlib, signal, subprocess, sys, threading, time, unittest
 
 sys.dont_write_bytecode = True
 workers = max(1, int(sys.argv[1]))
+target_args = sys.argv[2:]
 start_dir = pathlib.Path("tests/scripts")
-suite = unittest.defaultTestLoader.discover(str(start_dir), pattern="test_*.py")
+if target_args:
+    suite = unittest.TestSuite()
+    for raw_target in target_args:
+        target_path = pathlib.Path(raw_target)
+        parent_dir = target_path.parent if target_path.is_file() else start_dir
+        loader = unittest.TestLoader()
+        suite.addTests(loader.discover(str(parent_dir), pattern=target_path.name, top_level_dir=str(start_dir)))
+else:
+    suite = unittest.defaultTestLoader.discover(str(start_dir), pattern="test_*.py")
 
 test_ids = []
 has_load_error = False
@@ -454,24 +523,24 @@ if failures:
 print(f"Ran {len(test_ids)} script test(s) across {shard_count} worker(s) in {elapsed:.2f}s.")
 '
     if [[ -n "$bash_for_tests" ]]; then
-        STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers"
+        STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "${test_targets[@]}"
     else
-        run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers"
+        run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "${test_targets[@]}"
     fi
 }
 
 run_python_rules_check() {
     resolve_python_cmd
     run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" scripts/check-rules.py "$@"
-    if (($# == 0)); then
-        run_python_script_tests
-    fi
 }
 
 run_shell_syntax_check() {
-    shopt -s nullglob
-    local shell_scripts=(scripts/*.sh)
-    shopt -u nullglob
+    local shell_scripts=("$@")
+    if ((${#shell_scripts[@]} == 0)); then
+        shopt -s nullglob
+        shell_scripts=(scripts/*.sh)
+        shopt -u nullglob
+    fi
     if ((${#shell_scripts[@]} == 0)); then
         echo "No shell scripts found under scripts/." >&2
         return 1
@@ -484,6 +553,7 @@ run_shell_syntax_check() {
 
 run_rules_and_shell_checks() {
     run_python_rules_check
+    run_python_script_tests
     run_shell_syntax_check
 }
 
@@ -552,12 +622,27 @@ has_rust_changes_in_git() {
     if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         return 0
     fi
-    local changed
+    local changed=""
     changed="$(git status --porcelain 2>/dev/null | awk '{print $NF}')"
-    if [[ -z "$changed" ]]; then
-        return 1
+    if [[ -n "$changed" ]] && printf '%s\n' "$changed" | grep -Eq '(^Cargo\.toml$|^rust-toolchain\.toml$|\.rs$|/Cargo\.toml$)'; then
+        return 0
     fi
-    printf '%s\n' "$changed" | grep -Eq '(^Cargo\.toml$|^rust-toolchain\.toml$|\.rs$|/Cargo\.toml$)'
+    if [[ "$PUSH_MODE" == "true" ]]; then
+        local upstream_ref=""
+        if git rev-parse --verify '@{upstream}' >/dev/null 2>&1; then
+            upstream_ref='@{upstream}'
+        elif git rev-parse --verify 'origin/main' >/dev/null 2>&1; then
+            upstream_ref='origin/main'
+        else
+            return 0
+        fi
+        local unpushed=""
+        unpushed="$(git diff --name-only "${upstream_ref}..HEAD" 2>/dev/null || true)"
+        if [[ -n "$unpushed" ]] && printf '%s\n' "$unpushed" | grep -Eq '(^Cargo\.toml$|^rust-toolchain\.toml$|\.rs$|/Cargo\.toml$)'; then
+            return 0
+        fi
+    fi
+    return 1
 }
 
 run_cross_clippy_checks() {
@@ -621,6 +706,70 @@ run_cross_clippy_checks() {
     esac
 }
 
+run_scoped_cross_clippy_checks() {
+    local requested=("$@")
+    if ((${#requested[@]} == 0)); then
+        return 0
+    fi
+    local target=""
+    target="$(opposite_desktop_rust_target 2>/dev/null || true)"
+    if [[ -z "$target" ]] || ! has_rust_target "$target"; then
+        echo "NOTE: Skipping scoped cross-target Clippy (${target:-unsupported host} not installed)." >&2
+        return 0
+    fi
+
+    local host_os
+    host_os="$(uname -s)"
+    local filtered=()
+    local has_plugin=false
+    local has_app=false
+    local crate
+    for crate in "${requested[@]}"; do
+        case "$host_os" in
+            Linux)
+                if [[ "$crate" == "stratomicon-app" ]]; then
+                    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && has_windows_rc; then
+                        filtered+=("$crate")
+                        has_app=true
+                    fi
+                elif [[ "$crate" == "stratomicon-core" || "$crate" == "stratomicon-protocol" || "$crate" == "stratomicon-server" ]]; then
+                    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+                        filtered+=("$crate")
+                    fi
+                else
+                    filtered+=("$crate")
+                    [[ "$crate" == "stratomicon-plugin" ]] && has_plugin=true
+                fi
+                ;;
+            MINGW*|MSYS*|CYGWIN*)
+                case "$crate" in
+                    stratomicon-library|stratomicon-ruleset|stratomicon-plugin)
+                        filtered+=("$crate")
+                        [[ "$crate" == "stratomicon-plugin" ]] && has_plugin=true
+                        ;;
+                esac
+                ;;
+        esac
+    done
+
+    if ((${#filtered[@]} == 0)); then
+        return 0
+    fi
+
+    local pkg_args=()
+    for crate in "${filtered[@]}"; do
+        pkg_args+=(-p "$crate")
+    done
+    echo "[scope] Running cross-target (${target}) Clippy for: ${filtered[*]}..."
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${pkg_args[@]}" --all-targets --target "$target" -- -D warnings
+    if [[ "$has_plugin" == "true" ]]; then
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+    fi
+    if [[ "$has_app" == "true" ]]; then
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-app --no-default-features --all-targets --target "$target" -- -D warnings
+    fi
+}
+
 run_rustdoc_checks() {
     RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --workspace --no-deps
     local manifest
@@ -630,13 +779,17 @@ run_rustdoc_checks() {
 }
 
 run_rust_tests() {
-    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --workspace --lib --tests --no-fail-fast
+    local quiet_args=()
+    if [[ "$QUIET_MODE" == "true" ]]; then
+        quiet_args=(-q)
+    fi
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --workspace --lib --tests --no-fail-fast
     if [[ "$FULL_MODE" == "true" ]]; then
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --workspace --doc --no-fail-fast
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --workspace --doc --no-fail-fast
     fi
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-fail-fast
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-fail-fast
     done
 }
 
@@ -668,7 +821,11 @@ run_frontend_tests() {
         echo "STRATOMICON_NODE_TEST_TIMEOUT_MS must be a positive integer, got: ${timeout_ms}" >&2
         return 2
     fi
-    run_with_timeout "$FRONTEND_SUITE_TIMEOUT_SECS" node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${test_files[@]}"
+    local reporter_args=()
+    if [[ "$QUIET_MODE" == "true" && -f scripts/node-test-reporter.mjs ]]; then
+        reporter_args=(--test-reporter=./scripts/node-test-reporter.mjs)
+    fi
+    run_with_timeout "$FRONTEND_SUITE_TIMEOUT_SECS" node --test --test-force-exit --test-concurrency="$concurrency" --test-timeout="$timeout_ms" "${reporter_args[@]}" "${test_files[@]}"
 }
 
 read_pinned_typescript_version() {
@@ -676,6 +833,18 @@ read_pinned_typescript_version() {
         return 0
     fi
     sed -n 's/.*npm[[:space:]]\{1,\}install[[:space:]]\{1,\}-g[[:space:]]\{1,\}typescript@\([0-9][0-9A-Za-z._-]*\).*/\1/p' .github/workflows/ci.yml | head -n 1 | tr -d '\r'
+}
+
+resolve_tsc_binary() {
+    if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
+        printf '%s\n' "tsc"
+        return 0
+    fi
+    if command -v tsc.cmd >/dev/null 2>&1 && tsc.cmd --version >/dev/null 2>&1; then
+        printf '%s\n' "tsc.cmd"
+        return 0
+    fi
+    return 1
 }
 
 check_pinned_typescript_version() {
@@ -698,18 +867,6 @@ check_pinned_typescript_version() {
         fi
         echo "WARNING: Active tsc (${actual_version}) differs from pinned .github/workflows/ci.yml (${expected_version}). Install with: npm install -g typescript@${expected_version}" >&2
     fi
-}
-
-resolve_tsc_binary() {
-    if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
-        printf '%s\n' "tsc"
-        return 0
-    fi
-    if command -v tsc.cmd >/dev/null 2>&1 && tsc.cmd --version >/dev/null 2>&1; then
-        printf '%s\n' "tsc.cmd"
-        return 0
-    fi
-    return 1
 }
 
 run_js_typecheck() {
@@ -747,192 +904,6 @@ run_frontend_e2e() {
     run_with_timeout "$E2E_TIMEOUT_SECS" node scripts/run-frontend-e2e.mjs
 }
 
-normalize_crate_name() {
-    case "$1" in
-        library|stratomicon-library) echo "stratomicon-library" ;;
-        ruleset|stratomicon-ruleset) echo "stratomicon-ruleset" ;;
-        plugin|stratomicon-plugin) echo "stratomicon-plugin" ;;
-        core|stratomicon-core) echo "stratomicon-core" ;;
-        protocol|stratomicon-protocol) echo "stratomicon-protocol" ;;
-        server|stratomicon-server) echo "stratomicon-server" ;;
-        app|stratomicon-app) echo "stratomicon-app" ;;
-        pdf-wasm|wasm) echo "pdf-wasm" ;;
-        *)
-            echo "Unknown crate scope: $1" >&2
-            return 2
-            ;;
-    esac
-}
-
-tests_for_frontend_layer() {
-    case "$1" in
-        stratomicon-ui)
-            printf '%s\n' \
-                tests/frontend/stratomicon_ui.test.mjs \
-                tests/frontend/styles.test.mjs \
-                tests/frontend/app_sync.test.mjs
-            ;;
-        transport)
-            printf '%s\n' \
-                tests/frontend/transport.test.mjs \
-                tests/frontend/api_contract.test.mjs \
-                tests/frontend/query_transport.test.mjs \
-                tests/frontend/app_occ_revisions.test.mjs \
-                tests/frontend/pagination_lazy_ui.test.mjs \
-                tests/frontend/thumbnails.test.mjs
-            ;;
-        shared)
-            printf '%s\n' \
-                tests/frontend/clipboard_model.test.mjs \
-                tests/frontend/shell_clipboard.test.mjs \
-                tests/frontend/shell_i18n_and_a11y.test.mjs \
-                tests/frontend/host_api_extensions.test.mjs \
-                tests/frontend/tile_workspace_store.test.mjs \
-                tests/frontend/window_data_transfer.test.mjs \
-                tests/frontend/mock_dom.test.mjs
-            ;;
-        declarative)
-            printf '%s\n' tests/frontend/declarative_views.test.mjs
-            ;;
-        tiling)
-            printf '%s\n' \
-                tests/frontend/tile_bsp_tree.test.mjs \
-                tests/frontend/tile_layout_solver.test.mjs \
-                tests/frontend/tile_responsive_policy.test.mjs \
-                tests/frontend/tile_workspace_store.test.mjs \
-                tests/frontend/tile_shell_integration.test.mjs \
-                tests/frontend/window_data_transfer.test.mjs
-            ;;
-        plugin-host)
-            printf '%s\n' \
-                tests/frontend/plugin_iframe_sandbox.test.mjs \
-                tests/frontend/sandbox_clipboard.test.mjs \
-                tests/frontend/sandbox_modules_and_nom_parity.test.mjs \
-                tests/frontend/plugin_permissions.test.mjs \
-                tests/frontend/nom_plugin_views.test.mjs \
-                tests/frontend/plugins_and_files.test.mjs \
-                tests/frontend/host_api_extensions.test.mjs \
-                tests/frontend/shell_plugin_lifecycle.test.mjs \
-                tests/frontend/window_data_transfer.test.mjs \
-                tests/frontend/thumbnails.test.mjs \
-                tests/frontend/styles.test.mjs
-            ;;
-        views)
-            printf '%s\n' \
-                tests/frontend/shell_vaults_and_files.test.mjs \
-                tests/frontend/shell_overlays.test.mjs \
-                tests/frontend/shell_i18n_and_a11y.test.mjs \
-                tests/frontend/plugins_and_files.test.mjs \
-                tests/frontend/tile_workspace_store.test.mjs \
-                tests/frontend/vault_exclusions.test.mjs \
-                tests/frontend/thumbnails.test.mjs
-            ;;
-        shell|root|styles)
-            printf '%s\n' \
-                tests/frontend/shell_framework.test.mjs \
-                tests/frontend/shell_overlays.test.mjs \
-                tests/frontend/shell_plugins.test.mjs \
-                tests/frontend/shell_plugin_lifecycle.test.mjs \
-                tests/frontend/shell_reactive_events.test.mjs \
-                tests/frontend/shell_vaults_and_files.test.mjs \
-                tests/frontend/shell_clipboard.test.mjs \
-                tests/frontend/clipboard_broker.test.mjs \
-                tests/frontend/shell_i18n_and_a11y.test.mjs \
-                tests/frontend/frontend_0_10_integration.test.mjs \
-                tests/frontend/tile_shell_integration.test.mjs \
-                tests/frontend/window_data_transfer.test.mjs \
-                tests/frontend/workspace_session_state.test.mjs \
-                tests/frontend/vault_exclusions.test.mjs \
-                tests/frontend/thumbnails.test.mjs \
-                tests/frontend/styles.test.mjs
-            ;;
-        all)
-            shopt -s nullglob
-            printf '%s\n' tests/frontend/*.test.mjs
-            shopt -u nullglob
-            ;;
-        *)
-            echo "Unknown frontend layer: $1" >&2
-            return 2
-            ;;
-    esac
-}
-
-tests_for_core_plugin() {
-    case "$1" in
-        app-docs)
-            printf '%s\n' \
-                tests/frontend/app_display_edit_modes.test.mjs \
-                tests/frontend/app_docs_bookmarks_tags.test.mjs \
-                tests/frontend/app_docs_clipboard.test.mjs \
-                tests/frontend/app_docs_finalization.test.mjs \
-                tests/frontend/app_entity_aliases.test.mjs \
-                tests/frontend/app_inline_editing.test.mjs \
-                tests/frontend/app_occ_revisions.test.mjs \
-                tests/frontend/app_stub_templates.test.mjs \
-                tests/frontend/app_workspace_blocks.test.mjs \
-                tests/frontend/app_workspace_navigation.test.mjs \
-                tests/frontend/block_drag.test.mjs \
-                tests/frontend/block_insert_picker.test.mjs \
-                tests/frontend/bookmarks_model.test.mjs \
-                tests/frontend/document_split_sync.test.mjs \
-                tests/frontend/document_state_machine.test.mjs \
-                tests/frontend/editor_model.test.mjs \
-                tests/frontend/file_tree_drag.test.mjs \
-                tests/frontend/hover_preview.test.mjs \
-                tests/frontend/incremental_catalog.test.mjs \
-                tests/frontend/pagination_lazy_ui.test.mjs \
-                tests/frontend/raw_editor.test.mjs \
-                tests/frontend/raw_editor_editing.test.mjs \
-                tests/frontend/sandbox_modules_and_nom_parity.test.mjs \
-                tests/frontend/schema_and_components.test.mjs \
-                tests/frontend/tags_model.test.mjs \
-                tests/frontend/template_ux.test.mjs \
-                tests/frontend/vault_exclusions.test.mjs \
-                tests/frontend/wiki_authoring_aids.test.mjs \
-                tests/frontend/window_data_transfer.test.mjs \
-                tests/frontend/workspace_model.test.mjs
-            ;;
-        app-gallery)
-            printf '%s\n' tests/frontend/app_gallery.test.mjs
-            ;;
-        app-graph)
-            printf '%s\n' \
-                tests/frontend/app_graph_model.test.mjs \
-                tests/frontend/app_graph_ui.test.mjs
-            ;;
-        app-images)
-            printf '%s\n' tests/frontend/app_images.test.mjs
-            ;;
-        app-log)
-            printf '%s\n' \
-                tests/frontend/app_log.test.mjs \
-                tests/frontend/tile_shell_integration.test.mjs \
-                tests/frontend/workspace_session_state.test.mjs
-            ;;
-        app-sync)
-            printf '%s\n' \
-                tests/frontend/app_sync.test.mjs \
-                tests/frontend/conflict_resolution_ui.test.mjs \
-                tests/frontend/app_docs_finalization.test.mjs
-            ;;
-        app-pdf)
-            printf '%s\n' \
-                tests/frontend/app_pdf.test.mjs \
-                tests/frontend/plugins_and_files.test.mjs
-            ;;
-        app-table)
-            printf '%s\n' \
-                tests/frontend/app_table_model.test.mjs \
-                tests/frontend/app_table_ui.test.mjs
-            ;;
-        *)
-            echo "Unknown Core plugin: $1" >&2
-            return 2
-            ;;
-    esac
-}
-
 compute_workspace_stamp() {
     resolve_python_cmd
     "${PYTHON_CMD[@]}" - <<'PY'
@@ -964,6 +935,7 @@ PY
 }
 
 check_verify_stamp() {
+    local need_cross="$1"
     if [[ "$IF_DIRTY_MODE" != "true" || ! -f "$VERIFY_STAMP_FILE" ]]; then
         return 1
     fi
@@ -987,7 +959,7 @@ check_verify_stamp() {
     if [[ "$FULL_MODE" == "true" && "$saved_mode" != "full" ]]; then
         return 1
     fi
-    if [[ "$CROSS_MODE" == "true" && "$saved_mode" != "full" && "$saved_mode" != "cross" ]]; then
+    if [[ "$need_cross" == "true" && "$saved_mode" != "full" && "$saved_mode" != "cross" ]]; then
         return 1
     fi
     if [[ "$REQUIRE_TSC" == "true" && "$saved_tsc" != "tsc_req" ]]; then
@@ -1002,13 +974,14 @@ check_verify_stamp() {
 }
 
 write_verify_stamp() {
+    local ran_cross="$1"
     if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         return 0
     fi
     local mode="default"
     if [[ "$FULL_MODE" == "true" ]]; then
         mode="full"
-    elif [[ "$CROSS_MODE" == "true" ]]; then
+    elif [[ "$ran_cross" == "true" ]]; then
         mode="cross"
     fi
     local tsc_tag="tsc_opt"
@@ -1021,274 +994,294 @@ write_verify_stamp() {
     printf '%s:%s:%s\n' "$mode" "$tsc_tag" "$current_hash" > "$VERIFY_STAMP_FILE"
 }
 
+run_scoped_wasm_checks() {
+    local include_doc="$1"
+    local manifest="plugins/core/app-pdf/wasm/Cargo.toml"
+    if [[ ! -f "$manifest" ]]; then
+        return 0
+    fi
+    local quiet_args=()
+    [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
+    echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
+    run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path "$manifest" -- --check
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
+    if has_rust_target "wasm32-unknown-unknown"; then
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
+    fi
+    if [[ "$include_doc" == "true" ]]; then
+        RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-deps
+    fi
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-fail-fast
+}
+
 run_scoped_verification() {
     local start_sec=$SECONDS
-    local crates=()
-    local frontends=()
-    local plugins=()
-    local extra_js_tests=()
-    local check_scripts=false
-    local check_docs=false
-    local check_contracts=false
-    local rule_paths=()
+    resolve_python_cmd
+    if [[ ! -f scripts/impact-scope.py ]]; then
+        echo "Missing scripts/impact-scope.py required for scoped verification." >&2
+        return 1
+    fi
 
+    local scope_args=(--mode "$SCOPE_MODE")
+    if [[ -n "$SINCE_REF" ]]; then
+        scope_args+=(--since "$SINCE_REF")
+    fi
+    if [[ "$STAGED_MODE" == "true" ]]; then
+        scope_args+=(--staged)
+    fi
     local item
     for item in "${SCOPED_CRATES[@]}"; do
-        crates+=("$(normalize_crate_name "$item")")
+        scope_args+=(--crate "$item")
     done
     for item in "${SCOPED_FRONTENDS[@]}"; do
-        frontends+=("$item")
+        scope_args+=(--frontend "$item")
     done
     for item in "${SCOPED_PLUGINS[@]}"; do
-        plugins+=("$item")
+        scope_args+=(--plugin "$item")
     done
 
-    if [[ "$CHANGED_MODE" == "true" ]]; then
-        if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-            echo "--changed requires a git repository." >&2
-            return 2
-        fi
-        local changed_files=()
-        local line file_path
-        if [[ -n "$SINCE_REF" ]]; then
-            if ! git rev-parse --verify "${SINCE_REF}^{commit}" >/dev/null 2>&1; then
-                echo "Invalid --since ref: ${SINCE_REF}" >&2
-                return 2
-            fi
-            while IFS= read -r file_path; do
-                file_path="${file_path%$'\r'}"
-                [[ -z "$file_path" ]] && continue
-                changed_files+=("$file_path")
-            done < <(git diff --name-only "${SINCE_REF}...HEAD" 2>/dev/null)
-        fi
-        while IFS= read -r line; do
-            line="${line%$'\r'}"
-            [[ -z "$line" ]] && continue
-            file_path="${line:3}"
-            file_path="${file_path##* -> }"
-            file_path="${file_path%\"}"
-            file_path="${file_path#\"}"
-            changed_files+=("$file_path")
-        done < <(git -c core.quotepath=false status --porcelain=v1 -uall 2>/dev/null)
-
-        if ((${#changed_files[@]} > 0)); then
-            local deduped_changed=()
-            mapfile -t deduped_changed < <(printf '%s\n' "${changed_files[@]}" | sort -u)
-            changed_files=("${deduped_changed[@]}")
-        fi
-
-        if ((${#changed_files[@]} == 0)); then
-            if [[ -n "$SINCE_REF" ]]; then
-                echo "No modified files detected since '${SINCE_REF}' or in working tree (--changed --since)."
-            else
-                echo "No modified or untracked workspace files detected (--changed)."
-            fi
-            return 0
-        fi
-
-        for file_path in "${changed_files[@]}"; do
-            case "$file_path" in
-                Cargo.toml|rust-toolchain.toml)
-                    crates+=(stratomicon-library stratomicon-ruleset stratomicon-plugin stratomicon-core stratomicon-protocol stratomicon-server stratomicon-app)
-                    ;;
-                crates/*/*)
-                    local crate_dir="${file_path#crates/}"
-                    crate_dir="${crate_dir%%/*}"
-                    crates+=("$crate_dir")
-                    ;;
-                platforms/android/*)
-                    crates+=(stratomicon-app)
-                    rule_paths+=("$file_path")
-                    ;;
-                plugins/core/app-pdf/wasm/*)
-                    crates+=(pdf-wasm)
-                    plugins+=(app-pdf)
-                    ;;
-                plugins/core/*/plugin.nom|plugins/core/*/rulesets/*|plugins/core/*/assets/starter/*|plugins/core/*/views/*)
-                    local plugin_id="${file_path#plugins/core/}"
-                    plugin_id="${plugin_id%%/*}"
-                    plugins+=("$plugin_id")
-                    crates+=(stratomicon-plugin stratomicon-core stratomicon-server)
-                    ;;
-                plugins/core/*/*)
-                    local plugin_id="${file_path#plugins/core/}"
-                    plugin_id="${plugin_id%%/*}"
-                    plugins+=("$plugin_id")
-                    ;;
-                plugins/examples/*/*)
-                    extra_js_tests+=(tests/frontend/plugin_iframe_sandbox.test.mjs tests/frontend/declarative_views.test.mjs)
-                    rule_paths+=("$file_path")
-                    ;;
-                frontend/app.js|frontend/index.html|jsconfig.strict.json|jsconfig.json)
-                    frontends+=(root)
-                    ;;
-                types/frontend/*)
-                    frontends+=(transport shell)
-                    ;;
-                frontend/*/*)
-                    local fe_layer="${file_path#frontend/}"
-                    fe_layer="${fe_layer%%/*}"
-                    frontends+=("$fe_layer")
-                    ;;
-                tests/frontend/helpers/*)
-                    frontends+=(all)
-                    ;;
-                tests/frontend/*.test.mjs)
-                    extra_js_tests+=("$file_path")
-                    rule_paths+=("$file_path")
-                    ;;
-                scripts/*|tests/scripts/*)
-                    check_scripts=true
-                    rule_paths+=("$file_path")
-                    ;;
-                docs/contracts/*)
-                    check_contracts=true
-                    rule_paths+=("$file_path")
-                    ;;
-                docs/*|AGENTS.md|README.md|CHANGELOG.md|stratomicon.code-workspace)
-                    check_docs=true
-                    rule_paths+=("$file_path")
-                    ;;
-                *)
-                    rule_paths+=("$file_path")
-                    ;;
-            esac
-        done
+    if [[ "$EXPLAIN_SCOPE" == "true" ]]; then
+        "${PYTHON_CMD[@]}" scripts/impact-scope.py "${scope_args[@]}" --format summary
+        return $?
     fi
 
-    # Deduplicate target lists.
-    local unique_crates=() unique_frontends=() unique_plugins=()
-    if ((${#crates[@]} > 0)); then
-        mapfile -t unique_crates < <(printf '%s\n' "${crates[@]}" | sort -u)
-    fi
-    if ((${#frontends[@]} > 0)); then
-        mapfile -t unique_frontends < <(printf '%s\n' "${frontends[@]}" | sort -u)
-    fi
-    if ((${#plugins[@]} > 0)); then
-        mapfile -t unique_plugins < <(printf '%s\n' "${plugins[@]}" | sort -u)
-    fi
+    local scope_records=""
+    scope_records="$("${PYTHON_CMD[@]}" scripts/impact-scope.py "${scope_args[@]}" --format shell)"
 
-    echo "Scoped verification:"
-    ((${#unique_crates[@]} > 0)) && echo "  crates:   ${unique_crates[*]}"
-    ((${#unique_frontends[@]} > 0)) && echo "  frontend: ${unique_frontends[*]}"
-    ((${#unique_plugins[@]} > 0)) && echo "  plugins:  ${unique_plugins[*]}"
-    ((${#extra_js_tests[@]} > 0)) && echo "  js-tests: ${#extra_js_tests[@]} file(s)"
-    [[ "$check_scripts" == "true" ]] && echo "  scripts:  enabled"
-    [[ "$check_docs" == "true" ]] && echo "  docs:     enabled"
-    [[ "$check_contracts" == "true" ]] && echo "  contracts: enabled"
+    local check_full_rules=false
+    local run_tsc=false
+    local rust_wasm=false
+    local changed_paths=()
+    local rust_crates=()
+    local transitive_crates=()
+    local rustdoc_crates=()
+    local no_default_crates=()
+    local cross_clippy_crates=()
+    local js_tests=()
+    local script_tests=()
+    local shell_checks=()
+    local rule_paths=()
+    local reasons=()
+    local filter_crates=()
+    local filter_values=()
 
-    # 1. Scoped rule & hygiene checks.
-    for item in "${unique_crates[@]}"; do
-        if [[ "$item" == "pdf-wasm" ]]; then
-            rule_paths+=("plugins/core/app-pdf/wasm")
-        else
-            rule_paths+=("crates/${item}")
-        fi
-    done
-    for item in "${unique_frontends[@]}"; do
-        case "$item" in
-            all) rule_paths+=("frontend") ;;
-            root) rule_paths+=("frontend/app.js" "frontend/index.html") ;;
-            *) rule_paths+=("frontend/${item}") ;;
+    local key val extra
+    while IFS=$'\t' read -r key val extra; do
+        val="${val%$'\r'}"
+        extra="${extra%$'\r'}"
+        case "$key" in
+            CHECK_FULL_RULES)    check_full_rules="$val" ;;
+            RUN_TSC)             run_tsc="$val" ;;
+            RUST_WASM)           rust_wasm="$val" ;;
+            CHANGED_PATH)        changed_paths+=("$val") ;;
+            RUST_CRATE)          rust_crates+=("$val") ;;
+            TRANSITIVE_CRATE)    transitive_crates+=("$val") ;;
+            RUSTDOC_CRATE)       rustdoc_crates+=("$val") ;;
+            NO_DEFAULT_CRATE)    no_default_crates+=("$val") ;;
+            CROSS_CLIPPY_CRATE)  cross_clippy_crates+=("$val") ;;
+            JS_TEST)             js_tests+=("$val") ;;
+            SCRIPT_TEST)         script_tests+=("$val") ;;
+            SHELL_CHECK)         shell_checks+=("$val") ;;
+            RULE_PATH)           rule_paths+=("$val") ;;
+            REASON)              reasons+=("$val") ;;
+            RUST_TEST_FILTER)
+                filter_crates+=("$val")
+                filter_values+=("$extra")
+                ;;
         esac
-    done
-    for item in "${unique_plugins[@]}"; do
-        rule_paths+=("plugins/core/${item}")
-    done
+    done <<<"$scope_records"
 
-    if [[ "$check_contracts" == "true" || "$check_docs" == "true" ]]; then
-        echo "[scope] Running full repository rules check (docs/contracts touched)..."
-        run_python_rules_check
-    elif ((${#rule_paths[@]} > 0)); then
-        local unique_paths=() existing_paths=()
-        mapfile -t unique_paths < <(printf '%s\n' "${rule_paths[@]}" | sort -u)
-        for item in "${unique_paths[@]}"; do
-            [[ -e "$item" ]] && existing_paths+=("$item")
-        done
-        if ((${#existing_paths[@]} > 0)); then
-            echo "[scope] Checking rules for ${#existing_paths[@]} path(s)..."
-            run_python_rules_check --paths "${existing_paths[@]}"
+    if [[ "$CHANGED_MODE" == "true" ]] && ((${#changed_paths[@]} == 0 && ${#SCOPED_CRATES[@]} == 0 && ${#SCOPED_FRONTENDS[@]} == 0 && ${#SCOPED_PLUGINS[@]} == 0)); then
+        if [[ -n "$SINCE_REF" ]]; then
+            echo "No modified files detected since '${SINCE_REF}' or in working tree (--changed --since)."
+        else
+            echo "No modified or untracked workspace files detected (--changed)."
+        fi
+        return 0
+    fi
+
+    echo "Scoped verification (mode=${SCOPE_MODE}, changed=${#changed_paths[@]} path(s)):"
+    if ((${#rust_crates[@]} > 0)); then
+        if ((${#transitive_crates[@]} > 0)); then
+            echo "  crates:       ${rust_crates[*]} (transitive: ${transitive_crates[*]})"
+        else
+            echo "  crates:       ${rust_crates[*]}"
         fi
     fi
+    ((${#rustdoc_crates[@]} > 0)) && echo "  rustdoc:      ${rustdoc_crates[*]}"
+    ((${#cross_clippy_crates[@]} > 0)) && echo "  cross-clippy: ${cross_clippy_crates[*]}"
+    [[ "$rust_wasm" == "true" ]] && echo "  pdf-wasm:     enabled"
+    [[ "$run_tsc" == "true" ]] && echo "  tsc:          enabled"
+    ((${#js_tests[@]} > 0)) && echo "  js-tests:     ${#js_tests[@]} file(s)"
+    ((${#script_tests[@]} > 0)) && echo "  script-tests: ${script_tests[*]}"
+    [[ "$check_full_rules" == "true" ]] && echo "  rules:        full"
+    for item in "${reasons[@]}"; do
+        echo "  reason:       ${item}"
+    done
 
-    if [[ "$check_scripts" == "true" ]]; then
-        echo "[scope] Running shell syntax and Python script unit tests..."
-        run_shell_syntax_check
-        run_python_script_tests
+    local has_js_track=false
+    if [[ "$check_full_rules" == "true" || "$run_tsc" == "true" ]] || ((${#rule_paths[@]} > 0 || ${#shell_checks[@]} > 0 || ${#script_tests[@]} > 0 || ${#js_tests[@]} > 0)); then
+        has_js_track=true
+    fi
+    local has_rust_track=false
+    if [[ "$rust_wasm" == "true" ]] || ((${#rust_crates[@]} > 0)); then
+        has_rust_track=true
     fi
 
-    # 2. Scoped Rust crate checks.
-    if ((${#unique_crates[@]} > 0)); then
+    run_scoped_js_rules_track() {
+        if [[ "$check_full_rules" == "true" ]]; then
+            echo "[scope] Running full repository rules check..."
+            run_python_rules_check
+        elif ((${#rule_paths[@]} > 0)); then
+            echo "[scope] Checking rules for ${#rule_paths[@]} path(s)..."
+            run_python_rules_check --paths "${rule_paths[@]}"
+        fi
+        if ((${#shell_checks[@]} > 0)); then
+            echo "[scope] Checking shell syntax (${#shell_checks[@]} script(s))..."
+            run_shell_syntax_check "${shell_checks[@]}"
+        fi
+        if ((${#script_tests[@]} > 0)); then
+            echo "[scope] Running ${#script_tests[@]} Python script test suite(s)..."
+            run_python_script_tests "${script_tests[@]}"
+        fi
+        if [[ "$run_tsc" == "true" ]]; then
+            echo "[scope] Running static JS type check..."
+            run_js_typecheck
+        fi
+        if ((${#js_tests[@]} > 0)); then
+            echo "[scope] Running ${#js_tests[@]} targeted frontend test suite(s)..."
+            run_frontend_tests "${js_tests[@]}"
+        fi
+    }
+
+    run_scoped_rust_track() {
         check_pinned_rust_toolchain
-        local run_wasm=false
-        local ws_crates=()
-        for item in "${unique_crates[@]}"; do
-            if [[ "$item" == "pdf-wasm" ]]; then
-                run_wasm=true
-            else
-                ws_crates+=("$item")
-            fi
-        done
-        if ((${#ws_crates[@]} > 0)); then
+        local quiet_args=()
+        [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
+
+        if ((${#rust_crates[@]} > 0)); then
             local pkg_args=()
-            for item in "${ws_crates[@]}"; do
-                pkg_args+=(-p "$item")
+            local crate
+            for crate in "${rust_crates[@]}"; do
+                pkg_args+=(-p "$crate")
             done
-            echo "[scope] Checking Rust fmt, Clippy, and tests for: ${ws_crates[*]}..."
+            echo "[scope] Checking Rust fmt and Clippy for: ${rust_crates[*]}..."
             run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt "${pkg_args[@]}" -- --check
             run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${pkg_args[@]}" --all-targets -- -D warnings
-            for item in "${ws_crates[@]}"; do
-                if [[ "$item" == "stratomicon-plugin" ]]; then
-                    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets -- -D warnings
+
+            for crate in "${no_default_crates[@]}"; do
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p "$crate" --no-default-features --all-targets -- -D warnings
+            done
+
+            if ((${#cross_clippy_crates[@]} > 0)); then
+                run_scoped_cross_clippy_checks "${cross_clippy_crates[@]}"
+            fi
+
+            if ((${#rustdoc_crates[@]} > 0)); then
+                local doc_args=()
+                for crate in "${rustdoc_crates[@]}"; do
+                    doc_args+=(-p "$crate")
+                done
+                echo "[scope] Checking Rust documentation for: ${rustdoc_crates[*]}..."
+                RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${doc_args[@]}" --no-deps
+            fi
+
+            local full_test_pkg_args=()
+            local crate_has_filter
+            local idx
+            for crate in "${rust_crates[@]}"; do
+                crate_has_filter=false
+                for ((idx = 0; idx < ${#filter_crates[@]}; idx++)); do
+                    if [[ "${filter_crates[$idx]}" == "$crate" ]]; then
+                        crate_has_filter=true
+                        break
+                    fi
+                done
+                if [[ "$crate_has_filter" == "false" ]]; then
+                    full_test_pkg_args+=(-p "$crate")
                 fi
             done
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${pkg_args[@]}" --lib --tests --no-fail-fast
-        fi
-        if [[ "$run_wasm" == "true" && -f plugins/core/app-pdf/wasm/Cargo.toml ]]; then
-            echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
-            run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/app-pdf/wasm/Cargo.toml -- --check
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
-            if has_rust_target "wasm32-unknown-unknown"; then
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
-            fi
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --no-fail-fast
-        fi
-    fi
 
-    # 3. Scoped frontend & plugin JS checks.
-    local collected_js_tests=()
-    for item in "${unique_frontends[@]}"; do
-        while IFS= read -r test_file; do
-            [[ -f "$test_file" ]] && collected_js_tests+=("$test_file")
-        done < <(tests_for_frontend_layer "$item")
-    done
-    for item in "${unique_plugins[@]}"; do
-        while IFS= read -r test_file; do
-            [[ -f "$test_file" ]] && collected_js_tests+=("$test_file")
-        done < <(tests_for_core_plugin "$item")
-        if [[ "$item" == "app-pdf" && -f plugins/core/app-pdf/wasm/Cargo.toml ]] && ! printf '%s\n' "${unique_crates[@]:-}" | grep -Fxq "pdf-wasm"; then
-            echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
-            run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path plugins/core/app-pdf/wasm/Cargo.toml -- --check
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
-            if has_rust_target "wasm32-unknown-unknown"; then
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
+            if ((${#full_test_pkg_args[@]} > 0)); then
+                echo "[scope] Running Rust tests (${full_test_pkg_args[*]})..."
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" "${full_test_pkg_args[@]}" --lib --tests --no-fail-fast
             fi
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo test --manifest-path plugins/core/app-pdf/wasm/Cargo.toml --target-dir "$WASM_TARGET_DIR" --no-fail-fast
-        fi
-    done
-    for item in "${extra_js_tests[@]}"; do
-        [[ -f "$item" ]] && collected_js_tests+=("$item")
-    done
 
-    if ((${#unique_frontends[@]} > 0 || ${#unique_plugins[@]} > 0 || ${#collected_js_tests[@]} > 0)); then
-        echo "[scope] Running static JS type check..."
-        run_js_typecheck
-    fi
-    if ((${#collected_js_tests[@]} > 0)); then
-        local unique_js_tests=()
-        mapfile -t unique_js_tests < <(printf '%s\n' "${collected_js_tests[@]}" | sort -u)
-        echo "[scope] Running ${#unique_js_tests[@]} targeted frontend test suite(s)..."
-        run_frontend_tests "${unique_js_tests[@]}"
+            for ((idx = 0; idx < ${#filter_crates[@]}; idx++)); do
+                local target_crate="${filter_crates[$idx]}"
+                local target_filter="${filter_values[$idx]}"
+                echo "[scope] Running filtered Rust tests (-p ${target_crate} ${target_filter})..."
+                if [[ "$target_filter" == "wasm_runtime::" ]]; then
+                    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" -p "$target_crate" --lib "$target_filter" --no-fail-fast
+                else
+                    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" -p "$target_crate" --test integration "$target_filter" --no-fail-fast
+                fi
+            done
+        fi
+
+        if [[ "$rust_wasm" == "true" ]]; then
+            local wasm_doc=false
+            [[ "$SCOPE_MODE" == "merge" ]] && wasm_doc=true
+            run_scoped_wasm_checks "$wasm_doc"
+        fi
+    }
+
+    if [[ "$has_js_track" == "true" && "$has_rust_track" == "true" && "$SERIAL_MODE" != "true" ]]; then
+        local scope_log_dir
+        scope_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-scope-XXXXXX")"
+        local js_log="${scope_log_dir}/js.log"
+        local rust_log="${scope_log_dir}/rust.log"
+        local js_pid="" rust_pid=""
+        cleanup_scoped_parallel() {
+            if [[ -n "${js_pid:-}" ]] && kill -0 "$js_pid" 2>/dev/null; then
+                kill "$js_pid" 2>/dev/null || true
+            fi
+            if [[ -n "${rust_pid:-}" ]] && kill -0 "$rust_pid" 2>/dev/null; then
+                kill "$rust_pid" 2>/dev/null || true
+            fi
+            rm -rf "${scope_log_dir:-}"
+        }
+        trap cleanup_scoped_parallel EXIT INT TERM
+        (
+            set -euo pipefail
+            run_scoped_js_rules_track
+        ) >"$js_log" 2>&1 &
+        js_pid=$!
+        (
+            set -euo pipefail
+            run_scoped_rust_track
+        ) >"$rust_log" 2>&1 &
+        rust_pid=$!
+
+        local js_rc=0 rust_rc=0
+        wait "$js_pid" || js_rc=$?
+        wait "$rust_pid" || rust_rc=$?
+
+        if ((js_rc != 0)); then
+            echo "=== FAILED SCOPED JS/RULES TRACK (exit ${js_rc}) ===" >&2
+            cat "$js_log" >&2
+        else
+            cat "$js_log"
+        fi
+        if ((rust_rc != 0)); then
+            echo "=== FAILED SCOPED RUST TRACK (exit ${rust_rc}) ===" >&2
+            cat "$rust_log" >&2
+        else
+            grep -E '^(\[scope\]|Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:|test result:)' "$rust_log" || true
+        fi
+        trap - EXIT INT TERM
+        rm -rf "$scope_log_dir"
+        if ((js_rc != 0 || rust_rc != 0)); then
+            echo "Scoped verification failed in $((SECONDS - start_sec))s (JS/Rules exit=${js_rc}, Rust exit=${rust_rc})." >&2
+            return 1
+        fi
+    else
+        if [[ "$has_js_track" == "true" ]]; then
+            run_scoped_js_rules_track
+        fi
+        if [[ "$has_rust_track" == "true" ]]; then
+            run_scoped_rust_track
+        fi
     fi
 
     if [[ "$E2E_MODE" == "true" ]]; then
@@ -1331,13 +1324,6 @@ if [[ "$FAST_MODE" == "true" ]]; then
     exit 0
 fi
 
-if check_verify_stamp; then
-    if [[ "$E2E_MODE" == "true" ]]; then
-        run_frontend_e2e
-    fi
-    exit 0
-fi
-
 SHOULD_RUN_CROSS=false
 if [[ "$CROSS_MODE" == "true" ]]; then
     SHOULD_RUN_CROSS=true
@@ -1347,6 +1333,13 @@ elif [[ "${CI:-}" != "true" && "${CI:-}" != "1" ]]; then
             SHOULD_RUN_CROSS=true
         fi
     fi
+fi
+
+if check_verify_stamp "$SHOULD_RUN_CROSS"; then
+    if [[ "$E2E_MODE" == "true" ]]; then
+        run_frontend_e2e
+    fi
+    exit 0
 fi
 
 if [[ "$SERIAL_MODE" == "true" ]]; then
@@ -1368,7 +1361,7 @@ if [[ "$SERIAL_MODE" == "true" ]]; then
         run_step "Running headless Chromium E2E smoke checks" run_frontend_e2e
     fi
 
-    write_verify_stamp
+    write_verify_stamp "$SHOULD_RUN_CROSS"
     echo "All verification gates passed in $((SECONDS - TOTAL_START))s."
     exit 0
 fi
@@ -1483,9 +1476,14 @@ print_track_summary() {
         fi
         return 0
     fi
-    if [[ -f "$log_file" ]]; then
-        grep -E '^(\[(JS/Rules|Rust)|  -> OK|Track |Rule check |WARNING:|NOTE:)' "$log_file" || true
+    if [[ ! -f "$log_file" ]]; then
+        return 0
     fi
+    if [[ "$QUIET_MODE" != "true" ]]; then
+        cat "$log_file"
+        return 0
+    fi
+    grep -E '^(\[(JS/Rules|Rust)|  -> OK|Track |Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:)' "$log_file" || true
 }
 
 print_track_summary "JS/Rules" "$JS_RC" "$JS_LOG"
@@ -1503,5 +1501,5 @@ if [[ "$E2E_MODE" == "true" ]]; then
     echo "  -> OK ($((SECONDS - e2e_start))s)"
 fi
 
-write_verify_stamp
+write_verify_stamp "$SHOULD_RUN_CROSS"
 echo "All verification gates passed in $((SECONDS - TOTAL_START))s."

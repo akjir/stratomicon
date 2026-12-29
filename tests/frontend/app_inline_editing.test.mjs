@@ -31,6 +31,7 @@ import {
     createMockGlobalObject,
     flushMicrotasks,
     REPOSITORY_ROOT,
+    waitForCondition,
     waitMs,
 } from "./helpers/mock_dom.mjs";
 
@@ -615,7 +616,7 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport({ includeRawTextFile: true });
     const app = mountApp({
-        autoSaveDebounceMs: 20,
+        autoSaveDebounceMs: 8,
         documentObject,
         globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
         transport,
@@ -634,7 +635,10 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const activeTextarea = displayBlocks.querySelector("textarea");
         activeTextarea.value = "Debounced inline text";
         activeTextarea.dispatchEvent({ type: "input" });
-        await waitMs(80);
+        await waitForCondition(() => transport.calls.saveEntity.length >= 1, {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
 
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
@@ -659,7 +663,10 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const revertTextarea = displayBlocks.querySelector("textarea");
         revertTextarea.value = "Temporary accidental edit";
         revertTextarea.dispatchEvent({ type: "input" });
-        await waitMs(80);
+        await waitForCondition(() => transport.calls.saveEntity.length >= 2, {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
         assert.equal(transport.calls.saveEntity.length, 2);
         assert.equal(
             getBlockFieldString(transport.calls.saveEntity[1].entity.blocks[1], "body", ""),
@@ -682,7 +689,7 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         const rawSaveButton = documentObject.getElementById("raw-save-button");
         rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec 0.1.0\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
-        await waitMs(80);
+        await waitMs(35);
         assert.equal(
             transport.calls.saveRawNomFile.length,
             0,

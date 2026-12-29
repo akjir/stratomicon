@@ -145,6 +145,67 @@
                 ]
             },
             {
+                "label": "Verify: Merge cluster",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--changed",
+                    "--mode",
+                    "merge"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc",
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Verify: Pre-push full gate",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--push"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc",
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Maintenance: Cargo GC",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/wt.sh",
+                    "gc"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
+            },
+            {
                 "label": "Verify: Fast loop",
                 "type": "shell",
                 "command": "bash",

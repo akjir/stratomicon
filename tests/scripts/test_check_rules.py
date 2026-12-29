@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -652,21 +653,8 @@ run_rust_tests() {
 run_frontend_tests() {
     node --test --test-force-exit --test-timeout=60000 "${test_files[@]}"
 }
-tests_for_frontend_layer() {
-    case "$1" in
-        shell)
-            printf '%s\\n' \\
-                tests/frontend/mapped_shell.test.mjs \\
-                tests/frontend/stale_missing.test.mjs
-            ;;
-    esac
-}
-tests_for_core_plugin() {
-    case "$1" in
-        app-docs)
-            printf '%s\\n' tests/frontend/mapped_plugin.test.mjs
-            ;;
-    esac
+run_scoped_verification() {
+    python3 scripts/impact-scope.py --format shell
 }
 """
         with tempfile.TemporaryDirectory(prefix="stratomicon-verify-fe-map-") as temp_dir:
@@ -674,16 +662,36 @@ tests_for_core_plugin() {
             verify_path = root / "scripts" / "verify.sh"
             verify_path.parent.mkdir(parents=True, exist_ok=True)
             verify_path.write_text(script, encoding="utf-8", newline="\n")
+            impact_src = REPO_ROOT / "scripts" / "impact-scope.py"
+            (root / "scripts" / "impact-scope.py").write_text(
+                impact_src.read_text(encoding="utf-8"),
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "frontend" / "shell").mkdir(parents=True, exist_ok=True)
+            (root / "frontend" / "shell" / "host.js").write_text(
+                "export const host = 1;\n",
+                encoding="utf-8",
+                newline="\n",
+            )
             fe_dir = root / "tests" / "frontend"
             fe_dir.mkdir(parents=True, exist_ok=True)
-            for name in ("mapped_shell.test.mjs", "mapped_plugin.test.mjs", "unmapped_new.test.mjs"):
-                (fe_dir / name).write_text("// test\n", encoding="utf-8", newline="\n")
+            (fe_dir / "mapped_shell.test.mjs").write_text(
+                'import { host } from "../../frontend/shell/host.js";\nexport { host };\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (fe_dir / "unmapped_new.test.mjs").write_text(
+                "// orphan test with no imports or explicit binding\n",
+                encoding="utf-8",
+                newline="\n",
+            )
 
             errors: list[str] = []
             CHECK_RULES.check_verify_script_parity(root, errors)
             joined = "\n".join(errors)
             self.assertIn("tests/frontend/unmapped_new.test.mjs", joined)
-            self.assertIn("tests/frontend/stale_missing.test.mjs", joined)
+            self.assertIn("explicit test binding", joined)
 
     def test_real_repo_maps_every_frontend_test_in_verify_script(self) -> None:
         errors: list[str] = []
@@ -1160,6 +1168,111 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             }
         )
         self.assertIn("workspace.metadata.stratomicon", "\n".join(mismatch_errors))
+
+
+class AuditDiffTests(unittest.TestCase):
+    """Verifies check-rules.py --audit-diff detects high-signal security, perf, and OOM test cues."""
+
+    def test_audit_diff_flags_rust_js_and_test_antipatterns(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-audit-diff-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            rust_file = root / "crates" / "stratomicon-core" / "src" / "demo.rs"
+            rust_file.parent.mkdir(parents=True, exist_ok=True)
+            rust_file.write_text(
+                "pub fn bad(file: &mut std::fs::File, items: &mut Vec<u8>) {\n"
+                "    let mut buf = Vec::new();\n"
+                "    let _ = file.read_to_end(&mut buf);\n"
+                "    for _ in 0..3 {\n"
+                "        let _ = format!(\"x\");\n"
+                "    }\n"
+                "    items.remove(0);\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            js_file = root / "frontend" / "views" / "demo.js"
+            js_file.parent.mkdir(parents=True, exist_ok=True)
+            js_file.write_text(
+                "export function demo(el, items) {\n"
+                "    setInterval(() => {}, 100);\n"
+                "    for (const item of items) {\n"
+                "        const rect = el.getBoundingClientRect();\n"
+                "        if (items.includes(item) && rect.width > 0) {}\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            test_file = root / "tests" / "frontend" / "demo.test.mjs"
+            test_file.parent.mkdir(parents=True, exist_ok=True)
+            test_file.write_text(
+                "assert.equal(document.getElementById('root'), null);\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            added = {
+                "crates/stratomicon-core/src/demo.rs": [
+                    (3, "    let _ = file.read_to_end(&mut buf);"),
+                    (5, '        let _ = format!("x");'),
+                    (7, "    items.remove(0);"),
+                ],
+                "frontend/views/demo.js": [
+                    (2, "    setInterval(() => {}, 100);"),
+                    (4, "        const rect = el.getBoundingClientRect();"),
+                    (5, "        if (items.includes(item) && rect.width > 0) {}"),
+                ],
+                "tests/frontend/demo.test.mjs": [
+                    (1, "assert.equal(document.getElementById('root'), null);"),
+                ],
+            }
+            findings = CHECK_RULES.audit_diff_lines(root, added)
+            joined = "\n".join(findings)
+            self.assertIn("P-BOUND-ALLOC", joined)
+            self.assertIn("P-ZERO-ALLOC", joined)
+            self.assertIn("P-NO-QUADRATIC", joined)
+            self.assertIn("P-DISPOSE-RESOURCES", joined)
+            self.assertIn("P-BATCH-DOM", joined)
+            self.assertIn("OOM-GUARDRAIL", joined)
+
+    def test_collect_diff_added_lines_handles_mnemonic_prefix_on_working_tree_diff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-audit-git-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=str(root), check=True, timeout=15)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=str(root),
+                check=True,
+                timeout=15,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test"],
+                cwd=str(root),
+                check=True,
+                timeout=15,
+            )
+            subprocess.run(
+                ["git", "config", "diff.mnemonicPrefix", "true"],
+                cwd=str(root),
+                check=True,
+                timeout=15,
+            )
+            target = root / "frontend" / "views" / "demo.js"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("export const a = 1;\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, timeout=15)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "init"], cwd=str(root), check=True, timeout=15
+            )
+            target.write_text(
+                "export const a = 1;\nexport const b = Math.random();\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            added = CHECK_RULES._collect_diff_added_lines(root, "HEAD")
+            self.assertIn("frontend/views/demo.js", added)
+            findings = CHECK_RULES.audit_diff_lines(root, added)
+            self.assertTrue(any("P-SECRET-HYGIENE" in item for item in findings), findings)
 
 
 if __name__ == "__main__":

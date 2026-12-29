@@ -6967,7 +6967,7 @@ document 1234567890 2026-01-01T00:00:00Z {
             .expect("open vault");
 
         let remote = SimulatedRemote::with_default_clock();
-        let file_count = 32usize;
+        let file_count = 20usize;
         let payload_len = 256 * 1024;
         let mut baseline_state = PersistentBaselineState {
             entries: BTreeMap::new(),

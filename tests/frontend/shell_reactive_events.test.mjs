@@ -21,6 +21,7 @@ import {
     MockElement,
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
+    waitForCondition,
 } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
@@ -438,8 +439,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
+        await waitForCondition(() => {
+            const text = doc.getElementById("document-list")?.textContent ?? "";
+            return text.includes("api-inbox") && text.includes("API Created Note");
+        }, { intervalMs: 5, timeoutMs: 400 });
 
         const fileTreeText = doc.getElementById("document-list")?.textContent ?? "";
         assert.ok(
@@ -462,8 +465,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
+        await waitForCondition(() => {
+            const text = doc.getElementById("document-list")?.textContent ?? "";
+            return text.includes("api-archive") && !text.includes("api-inbox");
+        }, { intervalMs: 5, timeoutMs: 400 });
 
         const renamedTreeText = doc.getElementById("document-list")?.textContent ?? "";
         assert.ok(
@@ -486,9 +491,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "sync",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
-        await flushMicrotasks();
+        await waitForCondition(
+            () => (doc.getElementById("display-blocks")?.textContent ?? "").includes("Welcome Updated Externally"),
+            { intervalMs: 5, timeoutMs: 400 }
+        );
         assert.ok(
             (doc.getElementById("display-blocks")?.textContent ?? "").includes(
                 "Welcome Updated Externally"
@@ -516,8 +522,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
+        await waitForCondition(
+            () => doc.getElementById("external-change-banner")?.hidden === false,
+            { intervalMs: 5, timeoutMs: 400 }
+        );
 
         assert.ok(
             rawEditor.value.includes("Unsaved Local Draft"),
@@ -552,8 +560,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
+        await waitForCondition(
+            () => doc.getElementById("doc-path-button")?.textContent === "archive/Welcome Moved.nom",
+            { intervalMs: 5, timeoutMs: 400 }
+        );
         assert.equal(doc.getElementById("doc-path-button")?.textContent, "archive/Welcome Moved.nom");
         assert.equal(
             doc.getElementById("display-title-slot")?.querySelector("h1")?.textContent,
@@ -574,9 +584,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
-        await flushMicrotasks();
+        await waitForCondition(
+            () => doc.getElementById("display-blocks")?.querySelector(".nom-link")?.textContent === "API Created Note",
+            { intervalMs: 5, timeoutMs: 400 }
+        );
         assert.equal(
             doc.getElementById("display-blocks")?.querySelector(".nom-link")?.textContent,
             "API Created Note"
@@ -597,9 +608,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "mcp",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
-        await flushMicrotasks();
+        await waitForCondition(
+            () => doc.getElementById("display-blocks")?.querySelector(".nom-link")?.textContent === "API Renamed Live",
+            { intervalMs: 5, timeoutMs: 400 }
+        );
         assert.equal(
             doc.getElementById("display-blocks")?.querySelector(".nom-link")?.textContent,
             "API Renamed Live",
@@ -618,8 +630,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "mcp",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        await flushMicrotasks();
+        await waitForCondition(
+            () => !(doc.getElementById("document-list")?.textContent ?? "").includes("API Renamed Live"),
+            { intervalMs: 5, timeoutMs: 400 }
+        );
         assert.equal(
             (doc.getElementById("document-list")?.textContent ?? "").includes("API Renamed Live"),
             false,
@@ -678,8 +692,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await new Promise((resolve) => setTimeout(resolve, 140));
-        await flushMicrotasks();
+        await waitForCondition(
+            () => (doc.getElementById("log-viewer-console")?.textContent ?? "").includes("api.reactive_ping"),
+            { intervalMs: 5, timeoutMs: 400 }
+        );
         assert.ok(
             (doc.getElementById("log-viewer-console")?.textContent ?? "").includes(
                 "api.reactive_ping"

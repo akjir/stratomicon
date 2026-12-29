@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Stefan Stark
 
-"""Integration tests for scripts/verify.sh scoped --changed and --since <ref> modes."""
+"""Integration tests for scripts/verify.sh scoped --changed, --since, --mode, and quiet output."""
 
 from __future__ import annotations
 
@@ -24,11 +24,13 @@ from shell_helpers import CommandExecutionError, resolve_bash_executable, run_cm
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.sh"
+IMPACT_SCRIPT = REPO_ROOT / "scripts" / "impact-scope.py"
+REPORTER_SCRIPT = REPO_ROOT / "scripts" / "node-test-reporter.mjs"
 BASH_EXECUTABLE = resolve_bash_executable()
 
 
 class VerifySinceScopedTests(unittest.TestCase):
-    """Verifies scripts/verify.sh --changed --since <ref> detects committed branch diffs."""
+    """Verifies scripts/verify.sh automated impact scoping, modes, quiet output, and tsc checks."""
 
     def setUp(self) -> None:
         self._temp_dir = tempfile.TemporaryDirectory(prefix="stratomicon-verify-since-")
@@ -41,6 +43,8 @@ class VerifySinceScopedTests(unittest.TestCase):
         scripts_dir = self.repo_dir / "scripts"
         scripts_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(VERIFY_SCRIPT, scripts_dir / "verify.sh")
+        shutil.copy2(IMPACT_SCRIPT, scripts_dir / "impact-scope.py")
+        shutil.copy2(REPORTER_SCRIPT, scripts_dir / "node-test-reporter.mjs")
         (scripts_dir / "check-rules.py").write_text(
             "#!/usr/bin/env python3\n"
             "import sys\n"
@@ -48,12 +52,42 @@ class VerifySinceScopedTests(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
+        # Minimal Cargo workspace manifests so impact-scope.py resolves the Cargo DAG.
+        (self.repo_dir / "Cargo.toml").write_text(
+            "[workspace]\n"
+            'members = ["crates/stratomicon-plugin", "crates/stratomicon-core", "crates/stratomicon-protocol", "crates/stratomicon-server", "crates/stratomicon-app"]\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        for crate_name, dep_lines in (
+            ("stratomicon-plugin", ""),
+            ("stratomicon-core", 'stratomicon-plugin = { path = "../stratomicon-plugin" }\n'),
+            ("stratomicon-protocol", 'stratomicon-core = { path = "../stratomicon-core" }\n'),
+            ("stratomicon-server", 'stratomicon-protocol = { path = "../stratomicon-protocol" }\n'),
+            ("stratomicon-app", 'stratomicon-server = { path = "../stratomicon-server" }\n'),
+        ):
+            crate_dir = self.repo_dir / "crates" / crate_name
+            crate_dir.mkdir(parents=True, exist_ok=True)
+            (crate_dir / "Cargo.toml").write_text(
+                f'[package]\nname = "{crate_name}"\nversion = "0.1.0"\n'
+                f"[dependencies]\n{dep_lines}",
+                encoding="utf-8",
+                newline="\n",
+            )
+
         tests_dir = self.repo_dir / "tests" / "frontend"
         tests_dir.mkdir(parents=True, exist_ok=True)
         (tests_dir / "sample_branch.test.mjs").write_text(
             'import test from "node:test";\n'
             'import assert from "node:assert/strict";\n'
             'test("sample branch test passes", () => { assert.equal(1, 1); });\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (tests_dir / "api_contract.test.mjs").write_text(
+            'import test from "node:test";\n'
+            'import assert from "node:assert/strict";\n'
+            'test("api contract stub passes", () => { assert.equal(1, 1); });\n',
             encoding="utf-8",
             newline="\n",
         )
@@ -75,8 +109,8 @@ class VerifySinceScopedTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp_dir.cleanup()
 
-    def test_since_detects_committed_branch_changes_and_uncommitted_edits(self) -> None:
-        """--since main detects committed branch changes even when working tree is clean."""
+    def test_since_detects_committed_branch_changes_and_quiet_vs_verbose_output(self) -> None:
+        """--since main detects committed branch diffs and uses compact reporter unless --verbose."""
         run_cmd(["git", "checkout", "-b", "wt/demo"], cwd=self.repo_dir)
         (self.repo_dir / "tests" / "frontend" / "sample_branch.test.mjs").write_text(
             'import test from "node:test";\n'
@@ -88,27 +122,54 @@ class VerifySinceScopedTests(unittest.TestCase):
         run_cmd(["git", "add", "-A"], cwd=self.repo_dir)
         run_cmd(["git", "commit", "-m", "Update frontend test"], cwd=self.repo_dir)
 
-        # Plain --changed on a clean tree reports no uncommitted files.
         plain = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--changed"], cwd=self.repo_dir)
         self.assertIn("No modified or untracked workspace files detected", plain.stdout)
 
-        # --changed --since main detects the committed branch test and executes it.
+        # Default quiet mode uses compact 1-line summary reporter.
         since_res = run_cmd(
             [BASH_EXECUTABLE, "scripts/verify.sh", "--changed", "--since", "main"],
             cwd=self.repo_dir,
         )
-        self.assertIn("js-tests: 1 file(s)", since_res.stdout)
+        self.assertIn("js-tests:     1 file(s)", since_res.stdout)
         self.assertIn("STUB_RULES_ARGS:--paths tests/frontend/sample_branch.test.mjs", since_res.stdout)
-        self.assertIn("updated branch test passes", since_res.stdout)
+        self.assertIn("Frontend tests PASSED: 1 passed, 0 failed", since_res.stdout)
 
-        # Standalone --since main implies --changed and also picks up uncommitted edits.
+        # --verbose emits full passing test names.
+        verbose_res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed", "--since", "main", "--verbose"],
+            cwd=self.repo_dir,
+        )
+        self.assertIn("updated branch test passes", verbose_res.stdout)
+
+        # Standalone --since main implies --changed and picks up uncommitted doc edits too.
         (self.repo_dir / "docs" / "note.md").write_text("# Updated Note\n", encoding="utf-8", newline="\n")
         combined = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--since", "main"], cwd=self.repo_dir)
-        self.assertIn("docs:     enabled", combined.stdout)
-        self.assertIn("js-tests: 1 file(s)", combined.stdout)
+        self.assertIn("rules:        full", combined.stdout)
+        self.assertIn("js-tests:     1 file(s)", combined.stdout)
+
+    def test_compact_reporter_prints_full_failure_details(self) -> None:
+        """Compact node-test-reporter.mjs prints failing file, test name, and assertion on failure."""
+        failing = self.repo_dir / "tests" / "frontend" / "fail_demo.test.mjs"
+        failing.write_text(
+            'import test from "node:test";\n'
+            'import assert from "node:assert/strict";\n'
+            'test("intentional red check", () => { assert.equal(1, 2, "expected mismatch marker"); });\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        res = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        combined = f"{res.stdout}\n{res.stderr}"
+        self.assertIn("FAIL tests/frontend/fail_demo.test.mjs :: intentional red check", combined)
+        self.assertIn("expected mismatch marker", combined)
+        self.assertIn("Frontend tests FAILED: 0 passed, 1 failed", combined)
 
     def test_since_rejects_invalid_ref_and_incompatible_modes(self) -> None:
-        """--since validates git ref existence and rejects incompatible full/fast flags."""
+        """--since and --mode validate arguments and reject incompatible flag combinations."""
         bad_ref = run_cmd(
             [BASH_EXECUTABLE, "scripts/verify.sh", "--changed", "--since", "nonexistent-ref"],
             cwd=self.repo_dir,
@@ -124,6 +185,13 @@ class VerifySinceScopedTests(unittest.TestCase):
         )
         self.assertEqual(with_full.returncode, 2)
 
+        with_push = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--push", "--mode", "merge"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertEqual(with_push.returncode, 2)
+
         with_fast = run_cmd(
             [BASH_EXECUTABLE, "scripts/verify.sh", "--fast", "--since", "main"],
             cwd=self.repo_dir,
@@ -131,18 +199,23 @@ class VerifySinceScopedTests(unittest.TestCase):
         )
         self.assertEqual(with_fast.returncode, 2)
 
-    def test_changed_maps_core_plugin_manifests_rulesets_seeds_and_views_to_rust_crates(self) -> None:
-        """Core plugin manifests, rulesets, starter seeds, and views trigger Rust crate checks while pure UI edits do not."""
-        # Pure UI file under plugins/core/<id>/ui/ stays scoped to the plugin JS/rules checks.
+        bad_mode = run_cmd(
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--mode", "unknown"],
+            cwd=self.repo_dir,
+            check=False,
+        )
+        self.assertEqual(bad_mode.returncode, 2)
+
+    def test_explain_scope_maps_core_plugin_manifests_and_pure_ui_edits(self) -> None:
+        """Pure plugin UI edits stay JS-scoped while rulesets/manifests/seeds fan out to Rust crates."""
         ui_file = self.repo_dir / "plugins" / "core" / "app-docs" / "ui" / "view.js"
         ui_file.parent.mkdir(parents=True, exist_ok=True)
         ui_file.write_text("export const ok = true;\n", encoding="utf-8", newline="\n")
-        ui_res = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--changed"], cwd=self.repo_dir)
-        self.assertIn("plugins:  app-docs", ui_res.stdout)
-        self.assertNotIn("crates:", ui_res.stdout)
+        ui_res = run_cmd([BASH_EXECUTABLE, "scripts/verify.sh", "--explain-scope"], cwd=self.repo_dir)
+        self.assertIn("tsc:          enabled", ui_res.stdout)
+        self.assertNotIn("rust-crates:", ui_res.stdout)
         ui_file.unlink()
 
-        # Manifest, ruleset, starter seed, and declarative view files must also verify plugin/core/server crates.
         for rel_path in (
             "plugins/core/app-docs/plugin.nom",
             "plugins/core/app-docs/rulesets/document.nom",
@@ -153,39 +226,36 @@ class VerifySinceScopedTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("NOM 1.0.0\n", encoding="utf-8", newline="\n")
             res = run_cmd(
-                [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+                [BASH_EXECUTABLE, "scripts/verify.sh", "--explain-scope"],
                 cwd=self.repo_dir,
-                check=False,
             )
             self.assertIn(
-                "crates:   stratomicon-core stratomicon-plugin stratomicon-server",
+                "rust-crates:  stratomicon-app stratomicon-core stratomicon-plugin stratomicon-server",
                 res.stdout,
                 f"expected Rust crates for {rel_path}, got:\n{res.stdout}\n{res.stderr}",
             )
-            self.assertIn("plugins:  app-docs", res.stdout)
             target.unlink()
 
     def test_changed_maps_relocated_frontend_types_and_strict_jsconfig(self) -> None:
-        """Changes under types/frontend/ and root jsconfig.strict.json map to scoped frontend checks."""
+        """Changes under types/frontend/ and root jsconfig.strict.json trigger tsc and contract tests."""
         dts_file = self.repo_dir / "types" / "frontend" / "runtime_transport.d.ts"
         dts_file.parent.mkdir(parents=True, exist_ok=True)
         dts_file.write_text("interface StratomiconTransport {}\n", encoding="utf-8", newline="\n")
         dts_res = run_cmd(
-            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--explain-scope"],
             cwd=self.repo_dir,
-            check=False,
         )
-        self.assertIn("frontend: shell transport", dts_res.stdout)
+        self.assertIn("tsc:          enabled", dts_res.stdout)
+        self.assertIn("js-tests:     1 file(s)", dts_res.stdout)
         dts_file.unlink()
 
         strict_cfg = self.repo_dir / "jsconfig.strict.json"
         strict_cfg.write_text('{"extends": "./jsconfig.json"}\n', encoding="utf-8", newline="\n")
         strict_res = run_cmd(
-            [BASH_EXECUTABLE, "scripts/verify.sh", "--changed"],
+            [BASH_EXECUTABLE, "scripts/verify.sh", "--explain-scope"],
             cwd=self.repo_dir,
-            check=False,
         )
-        self.assertIn("frontend: root", strict_res.stdout)
+        self.assertIn("tsc:          enabled", strict_res.stdout)
         strict_cfg.unlink()
 
     def test_js_typecheck_requires_tsc_by_default_and_checks_pinned_version(self) -> None:
@@ -299,8 +369,10 @@ class VerifySinceScopedTests(unittest.TestCase):
         second_test.write_text(
             "import unittest\n"
             "class SecondStubTest(unittest.TestCase):\n"
-            "    def test_passes(self):\n"
-            "        self.assertEqual(2 + 2, 4)\n",
+            "    def test_passes_one(self):\n"
+            "        self.assertEqual(2 + 2, 4)\n"
+            "    def test_passes_two(self):\n"
+            "        self.assertEqual(3 + 3, 6)\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -376,7 +448,6 @@ class ResolveBashExecutableTests(unittest.TestCase):
             r"C:\Windows\System32\bash.exe",
             r"D:\Tools\Git\usr\bin\bash.exe",
         }
-        # STRATOMICON_BASH pointing at a WSL shim is ignored on Windows; git sibling is selected.
         resolved = resolve_bash_executable(
             os_name="nt",
             env={
@@ -388,8 +459,6 @@ class ResolveBashExecutableTests(unittest.TestCase):
         )
         self.assertEqual(resolved, r"D:\Tools\Git\usr\bin\bash.exe")
 
-        # Valid non-WSL STRATOMICON_BASH override takes precedence over PATH, including
-        # cygpath outputs omitting the .exe suffix on Windows Git Bash.
         for raw_override in (
             r"D:\Tools\Git\usr\bin\bash.exe",
             r"D:\Tools\Git\usr\bin\bash",
@@ -405,7 +474,6 @@ class ResolveBashExecutableTests(unittest.TestCase):
             )
             self.assertEqual(override, r"D:\Tools\Git\usr\bin\bash.exe")
 
-        # Extensionless STRATOMICON_BASH pointing at the System32 WSL stub is still rejected.
         rejected_stub = resolve_bash_executable(
             os_name="nt",
             env={

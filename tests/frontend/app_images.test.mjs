@@ -48,7 +48,7 @@ const PNG_HEADER_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1
 const PNG_HEADER_BASE64 = Buffer.from(PNG_HEADER_BYTES).toString("base64");
 
 async function flushMicrotasks() {
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function makeImageEntry(relativePath, sizeBytes = 4096, modifiedAtMs = 1_700_000_000_000) {

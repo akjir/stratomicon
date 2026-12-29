@@ -66,7 +66,7 @@ const APP_SYNC_DESCRIPTOR = Object.freeze({
 });
 
 function flushMicrotasks() {
-    return new Promise((resolve) => setTimeout(resolve, 25));
+    return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function createWindowFocusMockGlobal(doc) {

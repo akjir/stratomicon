@@ -2189,6 +2189,11 @@ mod tests {
         let staging_path = built.staging_path().to_path_buf();
 
         let _ = service.begin_rebuilding();
+        service
+            .index
+            .as_ref()
+            .expect("live index")
+            .set_busy_timeout_for_test(std::time::Duration::from_millis(50));
         let mut reader_holder = Some(external_reader);
         let swap_result = service.swap_built_staging_index_and_finalize(
             &database_path,

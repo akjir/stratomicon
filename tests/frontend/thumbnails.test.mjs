@@ -49,7 +49,7 @@ const PNG_1X1_BASE64 =
 const VALID_TOKEN = "A".repeat(44);
 
 async function flushMicrotasks() {
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 test("transport thumbnail normalizers and URL helpers validate contracts strictly", () => {

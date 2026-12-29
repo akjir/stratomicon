@@ -34,6 +34,7 @@ import {
     MockElement,
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
+    waitForCondition,
 } from "./helpers/mock_dom.mjs";
 import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
 
@@ -548,7 +549,7 @@ function createCountingReactiveHarness() {
 test("5 consecutive block edits and autosaves trigger zero full catalog reloads and preserve explorer DOM nodes", async () => {
     const harness = createCountingReactiveHarness();
     const app = mountApp({
-        autoSaveDebounceMs: 15,
+        autoSaveDebounceMs: 6,
         documentObject: harness.doc,
         globalObject: harness.globalObject,
         transport: harness.transport,
@@ -588,12 +589,16 @@ test("5 consecutive block edits and autosaves trigger zero full catalog reloads 
             assert.notEqual(textarea, null, `inline textarea must remain mounted at edit ${iteration}`);
             textarea.value = `Updated block body pass ${iteration}`;
             textarea.dispatchEvent({ type: "input" });
-            await new Promise((resolve) => setTimeout(resolve, 75));
-            await flushMicrotasks();
+            await waitForCondition(
+                () =>
+                    harness.entitiesById.get(WELCOME_ENTITY_ID)?.file.entity.blocks[0].children[0]
+                        .arguments[0].value === `Updated block body pass ${iteration}`,
+                { intervalMs: 5, timeoutMs: 300 }
+            );
         }
 
         // Wait past reactive debounce window as well to ensure own entity_updated events caused no reload.
-        await new Promise((resolve) => setTimeout(resolve, 115));
+        await new Promise((resolve) => setTimeout(resolve, 65));
         await flushMicrotasks();
 
         assert.deepEqual(
@@ -943,7 +948,11 @@ test("SSE reconnect emits synthetic resync_required and coalesces into one contr
                             }
                             // Second connection stays open until aborted.
                             return new Promise((resolve) => {
-                                setTimeout(() => resolve({ done: true, value: undefined }), 200);
+                                const timer = setTimeout(
+                                    () => resolve({ done: true, value: undefined }),
+                                    50
+                                );
+                                timer?.unref?.();
                             });
                         },
                     };
@@ -963,7 +972,16 @@ test("SSE reconnect emits synthetic resync_required and coalesces into one contr
     });
 
     try {
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        await waitForCondition(
+            () =>
+                fetchCalls >= 2 &&
+                received.some(
+                    (entry) =>
+                        entry?.event?.type === "resync_required" &&
+                        entry?.event?.reason === "sse_reconnected"
+                ),
+            { intervalMs: 5, timeoutMs: 300 }
+        );
     } finally {
         unsubscribe();
     }
@@ -997,7 +1015,10 @@ test("SSE reconnect emits synthetic resync_required and coalesces into one contr
 
         harness.emitCoreEvent({ reason: "sse_reconnected", type: "resync_required" }, "core", 1);
         harness.emitCoreEvent({ reason: "event_buffer_lagged", type: "resync_required" }, "core", 1);
-        await new Promise((resolve) => setTimeout(resolve, 120));
+        await waitForCondition(() => harness.listCounts.listEntities >= 2, {
+            intervalMs: 5,
+            timeoutMs: 400,
+        });
         await flushMicrotasks();
 
         assert.deepEqual(

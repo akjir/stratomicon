@@ -5,12 +5,14 @@
 set -euo pipefail
 
 # Manages local-only wt/<slug> Git branches and sibling worktrees for isolated agent tasks.
-# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|title> [args]
+# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks|title> [args]
 
 DEFAULT_BASE_REF="main"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 WT_TITLE_SCRIPT="${SCRIPT_DIR}/wt-title.py"
+CARGO_GC_SCRIPT="${SCRIPT_DIR}/cargo-gc.py"
 PYTHON_CMD=()
+MANAGED_PRE_PUSH_MARKER="# STRATOMICON-MANAGED-PRE-PUSH-HOOK v1"
 
 print_usage() {
     cat <<'EOF'
@@ -23,14 +25,19 @@ Commands:
   preflight-merge <slug> [--base <ref>] Verify main and wt/<slug> satisfy all merge safety preconditions.
   merge-squash <slug> [--base <ref>]    Run preflight and squash-merge wt/<slug> into main (clean rollback on conflict).
   rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/target).
-  cleanup <slug> [--base <ref>]         Remove clean wt/<slug> worktree and delete local branch after main commit.
+  cleanup <slug> [--base <ref>]         Remove clean wt/<slug> worktree, delete local branch, and prune stale Cargo artifacts.
   discard <slug> [--force]              Remove wt/<slug> worktree and delete local branch without touching main.
+  gc [--dry-run] [--min-age-hours <H>] [--keep <N>] [--quiet]
+                                        Prune stale version-bumped Cargo workspace artifacts while preserving third-party caches.
+  install-hooks [--force]               Install local pre-push hook blocking wt/* pushes and running full verify before push.
   title <active|ready|merging|clear> [--slug <slug>] [--fallback <text>]
                                         Sync Antigravity conversation title (WT: / WT: MERGE: / WT: MERGE: RUN: / base).
 
 Environment:
   STRATOMICON_WT_DIR                    Override sibling worktree root (default: <parent>/<repo>-wt).
   STRATOMICON_WT_DISABLE_TITLE          Set to 1 to disable Antigravity conversation title updates.
+  STRATOMICON_WT_DISABLE_GC             Set to 1 to skip automatic Cargo GC on cleanup.
+  STRATOMICON_WT_DISABLE_HOOKS          Set to 1 to skip automatic pre-push hook installation on create.
 EOF
 }
 
@@ -372,6 +379,7 @@ cmd_create() {
 
     base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
     record_branch_conversation_id "$branch"
+    ensure_managed_pre_push_hook "true"
     sync_conversation_title "active" "$(humanize_slug "$slug")" "true"
 
     cat <<EOF
@@ -780,7 +788,185 @@ cmd_cleanup() {
     git -C "$PRIMARY_ROOT" worktree prune
     git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
     sync_conversation_title "clear" "" "true" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    run_auto_cargo_gc_after_cleanup
     echo "Removed worktree and deleted local branch '$branch' (preserved cache '$CARGO_CACHE_DIR')."
+}
+
+count_active_wt_worktrees() {
+    local count=0
+    local line=""
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ "$line" == "branch refs/heads/wt/"* ]]; then
+            count=$((count + 1))
+        fi
+    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain 2>/dev/null || true)
+    printf '%s\n' "$count"
+}
+
+run_auto_cargo_gc_after_cleanup() {
+    case "${STRATOMICON_WT_DISABLE_GC:-}" in
+        1|true|TRUE|yes|YES|on|ON)
+            return 0
+            ;;
+    esac
+    if [[ ! -f "$CARGO_GC_SCRIPT" ]]; then
+        return 0
+    fi
+    resolve_python_cmd || return 0
+    local active_count
+    active_count="$(count_active_wt_worktrees)"
+    local min_age="0"
+    if ((active_count > 0)); then
+        min_age="2"
+    fi
+    local gc_script_path
+    gc_script_path="$(to_native_path "$CARGO_GC_SCRIPT")"
+    local gc_args=("$gc_script_path" --quiet --min-age-hours "$min_age")
+    local dir
+    for dir in "${PRIMARY_ROOT}/build/cargo" "${PRIMARY_ROOT}/build/wasm" "${CARGO_CACHE_DIR}"; do
+        if [[ -d "$dir" ]]; then
+            gc_args+=(--target-dir "$(to_native_path "$dir")")
+        fi
+    done
+    "${PYTHON_CMD[@]}" "${gc_args[@]}" || true
+}
+
+ensure_managed_pre_push_hook() {
+    local quiet="$1"
+    local force="${2:-false}"
+    case "${STRATOMICON_WT_DISABLE_HOOKS:-}" in
+        1|true|TRUE|yes|YES|on|ON)
+            return 0
+            ;;
+    esac
+    local hook_path
+    hook_path="$(git -C "$PRIMARY_ROOT" rev-parse --git-path hooks/pre-push 2>/dev/null | tr -d '\r' || true)"
+    if [[ -z "$hook_path" ]]; then
+        return 0
+    fi
+    if [[ "$hook_path" != /* && ! "$hook_path" =~ ^[A-Za-z]:[/\\] ]]; then
+        hook_path="${PRIMARY_ROOT}/${hook_path}"
+    fi
+
+    if [[ -f "$hook_path" ]] && ! grep -Fq "$MANAGED_PRE_PUSH_MARKER" "$hook_path" 2>/dev/null; then
+        if [[ "$force" != "true" ]]; then
+            if [[ "$quiet" != "true" ]]; then
+                die "Existing custom pre-push hook found at '$hook_path'. Re-run with --force to replace it."
+            fi
+            return 0
+        fi
+    fi
+
+    mkdir -p "$(dirname "$hook_path")"
+    cat >"$hook_path" <<'EOF'
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+# STRATOMICON-MANAGED-PRE-PUSH-HOOK v1
+
+set -euo pipefail
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+has_non_delete_push=false
+
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
+    local_ref="${local_ref%$'\r'}"
+    local_sha="${local_sha%$'\r'}"
+    remote_ref="${remote_ref%$'\r'}"
+    remote_sha="${remote_sha%$'\r'}"
+    [[ -z "${local_ref:-}" ]] && continue
+    if [[ "$local_ref" == refs/heads/wt/* || "$remote_ref" == refs/heads/wt/* ]]; then
+        echo "Error: Refusing to push local-only worktree branch '${local_ref}'." >&2
+        exit 1
+    fi
+    if [[ "${local_sha:-}" != "$ZERO_SHA" ]]; then
+        has_non_delete_push=true
+    fi
+done
+
+if [[ "$has_non_delete_push" != "true" ]]; then
+    exit 0
+fi
+
+if [[ "${STRATOMICON_SKIP_PRE_PUSH_VERIFY:-0}" == "1" ]]; then
+    exit 0
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+if [[ -f "${ROOT_DIR}/scripts/verify.sh" ]]; then
+    echo "pre-push: running full verification gate (scripts/verify.sh --push)..."
+    cd "$ROOT_DIR"
+    "${BASH:-bash}" scripts/verify.sh --push
+fi
+EOF
+    chmod +x "$hook_path"
+    if [[ "$quiet" != "true" ]]; then
+        echo "Installed Stratomicon pre-push hook at '${hook_path}'."
+    fi
+}
+
+cmd_gc() {
+    local dry_run=false
+    local quiet=false
+    local min_age="0"
+    local keep="1"
+    while (($# > 0)); do
+        case "$1" in
+            --dry-run)
+                dry_run=true
+                ;;
+            --quiet)
+                quiet=true
+                ;;
+            --min-age-hours)
+                shift
+                (($# > 0)) || die "Missing value for --min-age-hours."
+                min_age="$1"
+                ;;
+            --keep)
+                shift
+                (($# > 0)) || die "Missing value for --keep."
+                keep="$1"
+                ;;
+            *)
+                die "Unknown option for gc: $1"
+                ;;
+        esac
+        shift
+    done
+
+    [[ -f "$CARGO_GC_SCRIPT" ]] || die "Missing Cargo GC script: $CARGO_GC_SCRIPT"
+    resolve_python_cmd || die "Python 3.11+ is required for Cargo GC."
+
+    local gc_script_path
+    gc_script_path="$(to_native_path "$CARGO_GC_SCRIPT")"
+    local gc_args=("$gc_script_path" --min-age-hours "$min_age" --keep "$keep")
+    [[ "$dry_run" == "true" ]] && gc_args+=(--dry-run)
+    [[ "$quiet" == "true" ]] && gc_args+=(--quiet)
+    local dir
+    for dir in "${PRIMARY_ROOT}/build/cargo" "${PRIMARY_ROOT}/build/wasm" "${CARGO_CACHE_DIR}"; do
+        if [[ -d "$dir" ]]; then
+            gc_args+=(--target-dir "$(to_native_path "$dir")")
+        fi
+    done
+    "${PYTHON_CMD[@]}" "${gc_args[@]}"
+}
+
+cmd_install_hooks() {
+    local force=false
+    while (($# > 0)); do
+        case "$1" in
+            --force)
+                force=true
+                ;;
+            *)
+                die "Unknown option for install-hooks: $1"
+                ;;
+        esac
+        shift
+    done
+    ensure_managed_pre_push_hook "false" "$force"
 }
 
 cmd_discard() {
@@ -917,7 +1103,7 @@ main() {
             print_usage
             exit 0
             ;;
-        create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard)
+        create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks)
             init_repo_context
             ;;
         title)
@@ -938,6 +1124,8 @@ main() {
         rollback-main)   cmd_rollback_main "$@" ;;
         cleanup)         cmd_cleanup "$@" ;;
         discard)         cmd_discard "$@" ;;
+        gc)              cmd_gc "$@" ;;
+        install-hooks)   cmd_install_hooks "$@" ;;
         title)           cmd_title "$@" ;;
     esac
 }

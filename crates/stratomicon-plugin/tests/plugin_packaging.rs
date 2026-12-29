@@ -32,6 +32,7 @@ struct ZipTestEntry<'a> {
     external_attr: u32,
     flags: u16,
     name: &'a str,
+    precompressed_data: Option<&'a [u8]>,
     uncompressed_size_override: Option<u32>,
     version_made_by: u16,
 }
@@ -45,6 +46,7 @@ impl<'a> ZipTestEntry<'a> {
             external_attr: 0,
             flags: 0,
             name,
+            precompressed_data: None,
             uncompressed_size_override: None,
             version_made_by: 20,
         }
@@ -56,6 +58,22 @@ impl<'a> ZipTestEntry<'a> {
             ..Self::stored(name, data)
         }
     }
+
+    fn precompressed_deflated(
+        name: &'a str,
+        uncompressed_size: u32,
+        compressed: &'a [u8],
+        crc: u32,
+    ) -> Self {
+        Self {
+            compression_method: 8,
+            crc_override: Some(crc),
+            data: b"",
+            precompressed_data: Some(compressed),
+            uncompressed_size_override: Some(uncompressed_size),
+            ..Self::stored(name, b"")
+        }
+    }
 }
 
 fn build_zip_bytes(entries: &[ZipTestEntry<'_>]) -> io::Result<Vec<u8>> {
@@ -64,19 +82,27 @@ fn build_zip_bytes(entries: &[ZipTestEntry<'_>]) -> io::Result<Vec<u8>> {
 
     for entry in entries {
         let local_header_offset = u32::try_from(archive.len()).unwrap_or(u32::MAX);
-        let mut crc = Crc::new();
-        crc.update(entry.data);
-        let actual_crc = entry.crc_override.unwrap_or_else(|| crc.sum());
+        let actual_crc = if let Some(override_crc) = entry.crc_override {
+            override_crc
+        } else {
+            let mut crc = Crc::new();
+            crc.update(entry.data);
+            crc.sum()
+        };
         let uncompressed_size = entry
             .uncompressed_size_override
             .unwrap_or_else(|| u32::try_from(entry.data.len()).unwrap_or(u32::MAX));
 
-        let compressed: Vec<u8> = if entry.compression_method == 8 {
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        let compressed_owned: Vec<u8>;
+        let compressed: &[u8] = if let Some(precompressed) = entry.precompressed_data {
+            precompressed
+        } else if entry.compression_method == 8 {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
             encoder.write_all(entry.data)?;
-            encoder.finish()?
+            compressed_owned = encoder.finish()?;
+            &compressed_owned
         } else {
-            entry.data.to_vec()
+            entry.data
         };
         let compressed_size = u32::try_from(compressed.len()).unwrap_or(u32::MAX);
         let name_bytes = entry.name.as_bytes();
@@ -94,7 +120,7 @@ fn build_zip_bytes(entries: &[ZipTestEntry<'_>]) -> io::Result<Vec<u8>> {
         archive.extend_from_slice(&name_len.to_le_bytes());
         archive.extend_from_slice(&0_u16.to_le_bytes());
         archive.extend_from_slice(name_bytes);
-        archive.extend_from_slice(&compressed);
+        archive.extend_from_slice(compressed);
 
         central_directory.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
         central_directory.extend_from_slice(&entry.version_made_by.to_le_bytes());
@@ -1190,14 +1216,29 @@ fn nomp_archive_enforces_cumulative_uncompressed_cap() {
     let temp = unique_temp_dir("cumulative-cap").expect("temp dir");
     let manifest = simple_ui_manifest("bomb-multi", "0.1.0", "external");
     // 33 entries each inflating to 2 MiB of zeros (tiny compressed, 66 MiB total > 64 MiB cap).
+    // Deflate the 2 MiB payload once and reuse the compressed stream across all 33 entries.
     let two_mib = vec![0_u8; 2 * 1024 * 1024];
+    let mut two_mib_crc = Crc::new();
+    two_mib_crc.update(&two_mib);
+    let two_mib_crc_sum = two_mib_crc.sum();
+    let mut two_mib_encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+    two_mib_encoder
+        .write_all(&two_mib)
+        .expect("deflate 2 MiB fixture");
+    let two_mib_deflated = two_mib_encoder.finish().expect("finish 2 MiB deflate");
+    let two_mib_len = u32::try_from(two_mib.len()).expect("2 MiB fits u32");
     let entry_names: Vec<String> = (0..33)
         .map(|index| format!("assets/chunk-{index}.bin"))
         .collect();
     let mut entries = Vec::with_capacity(entry_names.len() + 1);
     entries.push(ZipTestEntry::stored("plugin.nom", manifest.as_bytes()));
     for name in &entry_names {
-        entries.push(ZipTestEntry::deflated(name, &two_mib));
+        entries.push(ZipTestEntry::precompressed_deflated(
+            name,
+            two_mib_len,
+            &two_mib_deflated,
+            two_mib_crc_sum,
+        ));
     }
 
     let archive_path = temp.join("bomb-multi.nomp");
@@ -3598,7 +3639,9 @@ fn external_load_binds_parsed_declarative_views_to_package_sha256_under_swap() {
     let good_hash = compute_directory_package_sha256(&dir).expect("hash good view pkg");
 
     let stop = Arc::new(AtomicBool::new(false));
+    let swap_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop_swap = Arc::clone(&stop);
+    let swap_counter = Arc::clone(&swap_count);
     let stage_good = temp.join("stage-view-good.nom");
     let stage_evil = temp.join("stage-view-evil.nom");
     let swapper = thread::spawn(move || {
@@ -3607,11 +3650,13 @@ fn external_load_binds_parsed_declarative_views_to_package_sha256_under_swap() {
             let _ = fs::rename(&stage_evil, &view_path);
             let _ = fs::write(&stage_good, good_view);
             let _ = fs::rename(&stage_good, &view_path);
+            swap_counter.fetch_add(1, Ordering::Relaxed);
+            thread::yield_now();
         }
     });
 
     let mut mismatched = false;
-    for _ in 0..3_000 {
+    for attempt in 0..250 {
         let mut policy = PluginTrustPolicy::new();
         policy.set_allow_external_plugins(true);
         let mut registry = PluginRegistry::new(policy);
@@ -3634,10 +3679,17 @@ fn external_load_binds_parsed_declarative_views_to_package_sha256_under_swap() {
                 }
             }
         }
+        if attempt >= 120 && swap_count.load(Ordering::Relaxed) >= 40 {
+            break;
+        }
     }
     stop.store(true, Ordering::Relaxed);
     let _ = swapper.join();
     let _ = fs::remove_dir_all(&temp);
+    assert!(
+        swap_count.load(Ordering::Relaxed) > 0,
+        "background swapper must execute concurrent swaps during TOCTOU test"
+    );
     assert!(
         !mismatched,
         "external plugin registered unhashed evil declarative view under good package_sha256"

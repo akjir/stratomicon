@@ -18,6 +18,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import subprocess
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
@@ -187,8 +188,44 @@ BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
 RUST_TOOLCHAIN_FILENAME = "rust-toolchain.toml"
 CI_WORKFLOW_REL_PATH = ".github/workflows/ci.yml"
 VERIFY_SCRIPT_REL_PATH = "scripts/verify.sh"
-VERIFY_FRONTEND_TEST_REF_RE = re.compile(r"\btests/frontend/[A-Za-z0-9_.-]+\.test\.mjs\b")
+IMPACT_SCOPE_SCRIPT_REL_PATH = "scripts/impact-scope.py"
 SEMVER_EXACT_RE = re.compile(r"^\d+\.\d+\.\d+$")
+DIFF_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+AUDIT_RUST_UNBOUNDED_READ_RE = re.compile(r"\.read_to_(?:end|string)\s*\(")
+AUDIT_RUST_SHELL_SPAWN_RE = re.compile(
+    r'\bCommand::new\(\s*"(?:sh|bash|cmd|cmd\.exe|powershell|pwsh)"\s*\)'
+)
+AUDIT_RUST_PROD_PANIC_RE = re.compile(
+    r"(?:\.(?:unwrap|expect)\s*\(|\b(?:panic|todo|unimplemented)!\s*\()"
+)
+AUDIT_RUST_RACE_PATH_PROBE_RE = re.compile(r"\.(?:is_file|is_dir)\s*\(\s*\)")
+AUDIT_RUST_RAW_CANONICALIZE_RE = re.compile(r"\bfs::canonicalize\s*\(")
+AUDIT_RUST_REMOVE_ZERO_RE = re.compile(r"\.remove\(\s*0\s*\)")
+AUDIT_RUST_CHAINED_REPLACE_RE = re.compile(r"\.replace\([^)]*\)\s*\.replace\(")
+AUDIT_RUST_LOOP_HEADER_RE = re.compile(r"^\s*(?:(?:'[a-z_][a-z0-9_]*:\s*)?(?:for|while|loop)\b)")
+AUDIT_RUST_LOOP_ALLOC_RE = re.compile(r"\bformat!\s*\(")
+AUDIT_JS_WILDCARD_POSTMESSAGE_RE = re.compile(r"\.postMessage\s*\([^)]*,\s*['\"]\*['\"]\s*\)")
+AUDIT_JS_FOR_IN_RE = re.compile(r"\bfor\s*\(\s*(?:const|let|var)\s+\w+\s+in\b")
+AUDIT_JS_MATH_RANDOM_RE = re.compile(r"\bMath\.random\s*\(")
+AUDIT_JS_LOOP_HEADER_RE = re.compile(r"^\s*(?:for|while)\s*\(")
+AUDIT_JS_LAYOUT_READ_RE = re.compile(
+    r"(?:\.getBoundingClientRect\s*\(|\.(?:offsetWidth|offsetHeight|clientWidth|clientHeight|scrollTop|scrollLeft)\b|\bgetComputedStyle\s*\()"
+)
+AUDIT_JS_LINEAR_SCAN_RE = re.compile(r"\.(?:includes|find|findIndex)\s*\(")
+AUDIT_JS_UNSAFE_DOM_ASSERT_RE = re.compile(
+    r"\bassert\.(?:strictEqual|equal|deepStrictEqual|deepEqual)\s*\(\s*"
+    r"(?![^,]*(?:\.(?:textContent|className|tagName|id|value|length|hidden|disabled|checked|innerText|nodeName)\b"
+    r"|\.(?:getAttribute|hasAttribute|matches|contains)\s*\("
+    r"|\.dataset\b|===|!==|isEditableTarget\s*\())"
+    r"[^,]*(?:querySelector\s*\(|getElementById\s*\(|\bactiveElement\b|\bparentNode\b|\bfirstChild\b|\bchildren\[)"
+)
+AUDIT_JS_DISPOSAL_PAIRS = (
+    (re.compile(r"\bsetInterval\s*\("), "clearInterval", "setInterval without clearInterval in file"),
+    (re.compile(r"\bnew\s+ResizeObserver\s*\("), "disconnect", "ResizeObserver without disconnect() in file"),
+    (re.compile(r"\bnew\s+MutationObserver\s*\("), "disconnect", "MutationObserver without disconnect() in file"),
+    (re.compile(r"\bnew\s+IntersectionObserver\s*\("), "disconnect", "IntersectionObserver without disconnect() in file"),
+    (re.compile(r"\bURL\.createObjectURL\s*\("), "revokeObjectURL", "URL.createObjectURL without revokeObjectURL() in file"),
+)
 RUST_PRIVATE_FREE_FN_RE = re.compile(
     r"^(?:pub\((?:crate|super|in\s+[^)]+)\)\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
@@ -4039,30 +4076,275 @@ def check_verify_script_parity(
 
     frontend_tests_dir = root / "tests" / "frontend"
     if frontend_tests_dir.is_dir():
-        layer_body = extract_brace_block(text, "tests_for_frontend_layer()")
-        plugin_body = extract_brace_block(text, "tests_for_core_plugin()")
-        if not layer_body:
-            errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing tests_for_frontend_layer() function")
-        if not plugin_body:
-            errors.append(f"{VERIFY_SCRIPT_REL_PATH}: missing tests_for_core_plugin() function")
-        if layer_body or plugin_body:
-            mapped_tests = set(
-                VERIFY_FRONTEND_TEST_REF_RE.findall(f"{layer_body or ''}\n{plugin_body or ''}")
+        impact_path = root / IMPACT_SCOPE_SCRIPT_REL_PATH
+        if not impact_path.is_file():
+            errors.append(
+                f"{IMPACT_SCOPE_SCRIPT_REL_PATH}: missing automated change-impact resolver required by {VERIFY_SCRIPT_REL_PATH}"
             )
-            actual_tests = {
-                path.relative_to(root).as_posix()
-                for path in frontend_tests_dir.glob("*.test.mjs")
-                if path.is_file()
-            }
-            for unmapped in sorted(actual_tests - mapped_tests):
+        else:
+            if "scripts/impact-scope.py" not in text:
                 errors.append(
-                    f"{VERIFY_SCRIPT_REL_PATH}: frontend test '{unmapped}' is not mapped in "
-                    "tests_for_frontend_layer() or tests_for_core_plugin()"
+                    f"{VERIFY_SCRIPT_REL_PATH}: must delegate scoped verification to scripts/impact-scope.py"
                 )
-            for stale in sorted(mapped_tests - actual_tests):
-                errors.append(
-                    f"{VERIFY_SCRIPT_REL_PATH}: mapped frontend test '{stale}' does not exist on disk"
+            spec = importlib.util.spec_from_file_location("stratomicon_impact_scope", impact_path)
+            if spec is None or spec.loader is None:
+                errors.append(f"{IMPACT_SCOPE_SCRIPT_REL_PATH}: failed to load module for coverage check")
+            else:
+                impact_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(impact_mod)
+                coverage_errors = impact_mod.verify_frontend_test_coverage(root)
+                errors.extend(coverage_errors)
+
+
+def _collect_diff_added_lines(
+    root: pathlib.Path,
+    diff_range: str,
+) -> dict[str, list[tuple[int, str]]]:
+    """Parses added/modified lines with 1-based line numbers from `git diff -U0 <diff_range>`."""
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "-U0",
+            diff_range,
+        ],
+        cwd=str(root),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff {diff_range} failed: {proc.stderr.strip()}")
+
+    added: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    current_rel: str | None = None
+    current_line = 0
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith("+++ b/"):
+            current_rel = raw_line[6:].strip().replace("\\", "/")
+            continue
+        if raw_line.startswith("+++ "):
+            current_rel = None
+            continue
+        hunk = DIFF_HUNK_HEADER_RE.match(raw_line)
+        if hunk is not None:
+            current_line = int(hunk.group(1))
+            continue
+        if current_rel is None:
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            added[current_rel].append((current_line, raw_line[1:]))
+            current_line += 1
+        elif raw_line.startswith(" "):
+            current_line += 1
+
+    # Also include untracked workspace files when auditing uncommitted changes against HEAD.
+    if diff_range == "HEAD":
+        status_proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(root),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if status_proc.returncode == 0:
+            for rel_line in status_proc.stdout.splitlines():
+                rel = rel_line.strip().replace("\\", "/")
+                target = root / rel
+                if not rel or not target.is_file():
+                    continue
+                if target.suffix not in {".rs", ".js", ".mjs", ".py", ".sh"}:
+                    continue
+                for line_no, content in enumerate(
+                    target.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+                ):
+                    added[rel].append((line_no, content))
+    return added
+
+
+def _compute_line_in_loop_flags(lines: list[str], loop_header_re: re.Pattern[str]) -> list[bool]:
+    """Marks 0-based line indices that lie inside a brace-delimited `for`/`while`/`loop` block."""
+    in_loop: list[bool] = [False] * len(lines)
+    brace_depth = 0
+    loop_depths: list[int] = []
+    pending_loop = False
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith(("//", "*", "/*")):
+            in_loop[idx] = bool(loop_depths)
+            continue
+        if loop_header_re.search(line):
+            pending_loop = True
+        opens = line.count("{")
+        closes = line.count("}")
+        if pending_loop and opens > 0:
+            loop_depths.append(brace_depth + 1)
+            pending_loop = False
+        in_loop[idx] = bool(loop_depths)
+        brace_depth = max(0, brace_depth + opens - closes)
+        while loop_depths and brace_depth < loop_depths[-1]:
+            loop_depths.pop()
+    return in_loop
+
+
+def audit_diff_lines(
+    root: pathlib.Path,
+    added_by_file: dict[str, list[tuple[int, str]]],
+) -> list[str]:
+    """Scans added diff lines for high-signal security, performance, disposal, and OOM test cues."""
+    findings: list[str] = []
+
+    for rel, entries in sorted(added_by_file.items()):
+        file_path = root / rel
+        if not file_path.is_file() or is_plugin_vendor_path(rel):
+            continue
+        suffix = file_path.suffix
+        if suffix not in {".rs", ".js", ".mjs"}:
+            continue
+
+        full_text = file_path.read_text(encoding="utf-8", errors="replace")
+        full_lines = full_text.splitlines()
+
+        if suffix == ".rs":
+            is_test_file = "/tests/" in f"/{rel}" or rel.endswith(("_tests.rs", "/tests.rs"))
+            if is_test_file:
+                continue
+            prod_line_count = len(split_rust_production_lines(full_text))
+            in_loop = _compute_line_in_loop_flags(full_lines, AUDIT_RUST_LOOP_HEADER_RE)
+            allow_raw_canon = rel.endswith(("/fs_util.rs", "/safe_fs.rs"))
+            for line_no, raw_line in entries:
+                if line_no > prod_line_count:
+                    continue
+                stripped = raw_line.lstrip()
+                if not stripped or stripped.startswith("//"):
+                    continue
+                if AUDIT_RUST_UNBOUNDED_READ_RE.search(raw_line) and ".take(" not in raw_line:
+                    window = "\n".join(full_lines[max(0, line_no - 4) : line_no])
+                    if ".take(" not in window:
+                        findings.append(
+                            f"[Security] {rel}:{line_no} | P-BOUND-ALLOC | unbounded read_to_end/read_to_string without .take(MAX_*)"
+                        )
+                if AUDIT_RUST_SHELL_SPAWN_RE.search(raw_line):
+                    findings.append(
+                        f"[Security] {rel}:{line_no} | P-TRANSPORT-SECURITY | shell Command invocation (use direct argv list)"
+                    )
+                if AUDIT_RUST_PROD_PANIC_RE.search(raw_line):
+                    item_window = "\n".join(full_lines[max(0, line_no - 8) : line_no])
+                    if "#[cfg(test)]" not in item_window and "#[cfg(all(test," not in item_window:
+                        findings.append(
+                            f"[Stability] {rel}:{line_no} | P-NULL-SAFE | unwrap/expect/panic macro in production Rust code"
+                        )
+                if AUDIT_RUST_RACE_PATH_PROBE_RE.search(raw_line):
+                    findings.append(
+                        f"[Security] {rel}:{line_no} | P-ATOMIC-STATE | Path::is_file/is_dir probe (verify non-race-exposed path vs symlink_metadata retry)"
+                    )
+                if not allow_raw_canon and AUDIT_RUST_RAW_CANONICALIZE_RE.search(raw_line):
+                    findings.append(
+                        f"[Security] {rel}:{line_no} | P-TRANSPORT-SECURITY | raw fs::canonicalize outside centralized containment helper"
+                    )
+                if AUDIT_RUST_REMOVE_ZERO_RE.search(raw_line):
+                    findings.append(
+                        f"[Speed] {rel}:{line_no} | P-NO-QUADRATIC | Vec::remove(0) shifts O(N) elements (prefer VecDeque or swap_remove)"
+                    )
+                if AUDIT_RUST_CHAINED_REPLACE_RE.search(raw_line):
+                    findings.append(
+                        f"[Speed] {rel}:{line_no} | P-UNIFIED-PARSER | chained .replace() scans and allocates multiple passes"
+                    )
+                if 1 <= line_no <= len(in_loop) and in_loop[line_no - 1] and AUDIT_RUST_LOOP_ALLOC_RE.search(raw_line):
+                    findings.append(
+                        f"[Speed] {rel}:{line_no} | P-ZERO-ALLOC | format! allocation inside loop (verify cold path or reuse scratch buffer)"
+                    )
+            continue
+
+        if rel.startswith("tests/frontend/") and rel.endswith(".test.mjs"):
+            for line_no, raw_line in entries:
+                stripped = raw_line.lstrip()
+                if not stripped or stripped.startswith(("//", "*", "/*")):
+                    continue
+                if AUDIT_JS_UNSAFE_DOM_ASSERT_RE.search(raw_line):
+                    findings.append(
+                        f"[Stability] {rel}:{line_no} | OOM-GUARDRAIL | potential raw DOM node passed to assert.equal/deepEqual (project to primitives)"
+                    )
+            continue
+
+        if not rel.startswith(("frontend/", "plugins/core/")):
+            continue
+
+        in_loop = _compute_line_in_loop_flags(full_lines, AUDIT_JS_LOOP_HEADER_RE)
+        reported_disposals: set[str] = set()
+        for line_no, raw_line in entries:
+            stripped = raw_line.lstrip()
+            if not stripped or stripped.startswith(("//", "*", "/*")):
+                continue
+            code = strip_js_comments_and_strings(raw_line)
+            if AUDIT_JS_WILDCARD_POSTMESSAGE_RE.search(raw_line):
+                findings.append(
+                    f"[Security] {rel}:{line_no} | P-TRANSPORT-SECURITY | postMessage with '*' targetOrigin (verify non-secret handshake or pin origin)"
                 )
+            if AUDIT_JS_FOR_IN_RE.search(code):
+                findings.append(
+                    f"[Security] {rel}:{line_no} | P-PROTO-SAFE | for..in iteration (prefer Object.keys/Object.entries or Object.hasOwn)"
+                )
+            if AUDIT_JS_MATH_RANDOM_RE.search(code):
+                findings.append(
+                    f"[Security] {rel}:{line_no} | P-SECRET-HYGIENE | Math.random() call (use crypto.getRandomValues/randomUUID for tokens/IDs)"
+                )
+            if 1 <= line_no <= len(in_loop) and in_loop[line_no - 1]:
+                if AUDIT_JS_LAYOUT_READ_RE.search(code):
+                    findings.append(
+                        f"[Speed] {rel}:{line_no} | P-BATCH-DOM | layout read inside loop (batch reads before DOM/style writes)"
+                    )
+                if AUDIT_JS_LINEAR_SCAN_RE.search(code):
+                    findings.append(
+                        f"[Speed] {rel}:{line_no} | P-NO-QUADRATIC | Array.includes/find inside loop (prefer Set/Map lookup if unbounded)"
+                    )
+            for pattern, teardown_token, message in AUDIT_JS_DISPOSAL_PAIRS:
+                if teardown_token not in reported_disposals and pattern.search(code):
+                    if teardown_token not in full_text:
+                        reported_disposals.add(teardown_token)
+                        findings.append(
+                            f"[Stability] {rel}:{line_no} | P-DISPOSE-RESOURCES | {message}"
+                        )
+
+    return findings
+
+
+def run_audit_diff_command(
+    root: pathlib.Path,
+    diff_range: str,
+    fail_on_audit: bool,
+) -> int:
+    """Runs the zero-token diff-scoped security and performance pre-scan."""
+    try:
+        added_by_file = _collect_diff_added_lines(root, diff_range)
+    except RuntimeError as error:
+        print(f"Audit diff error: {error}", file=sys.stderr)
+        return 2
+    findings = audit_diff_lines(root, added_by_file)
+    total_lines = sum(len(items) for items in added_by_file.values())
+    if not findings:
+        print(
+            f"Audit diff clean ({len(added_by_file)} file(s), {total_lines} added line(s) scanned for {diff_range})."
+        )
+        return 0
+    print(
+        f"Audit diff reported {len(findings)} cue(s) across {len(added_by_file)} file(s) ({diff_range}):"
+    )
+    for item in findings:
+        print(f"  {item}")
+    return 1 if fail_on_audit else 0
 
 
 def check_toolchain_and_ci_parity(
@@ -4101,7 +4383,20 @@ def main() -> int:
         default=None,
         help="Optional relative file or directory prefixes to check in scoped mode.",
     )
+    parser.add_argument(
+        "--audit-diff",
+        default=None,
+        help="Run high-signal security/performance diff pre-scan on a Git diff range (e.g. main...HEAD or HEAD).",
+    )
+    parser.add_argument(
+        "--fail-on-audit",
+        action="store_true",
+        help="Exit with code 1 when --audit-diff emits any cue.",
+    )
     args = parser.parse_args()
+
+    if args.audit_diff is not None:
+        return run_audit_diff_command(ROOT, args.audit_diff, args.fail_on_audit)
 
     all_files = iter_workspace_files()
     scoped_paths = [item for item in (args.paths or []) if item]

@@ -21,6 +21,7 @@ import {
     createMockDocumentFromIndexHtml,
     createMockGlobalObject,
     flushMicrotasks,
+    waitForCondition,
 } from "./helpers/mock_dom.mjs";
 
 function waitMs(durationMs) {
@@ -73,7 +74,7 @@ test("split views on the same document share one DocumentInstance without duplic
     const globalObject = createMockGlobalObject();
     const transport = createObservedTransport();
     const app = mountApp({
-        autoSaveDebounceMs: 30,
+        autoSaveDebounceMs: 8,
         documentObject,
         globalObject,
         transport,
@@ -126,7 +127,10 @@ test("split views on the same document share one DocumentInstance without duplic
         );
 
         // Wait for debounced autosave -> persists once, updates revision for both views, zero catalog reload.
-        await waitMs(95);
+        await waitForCondition(() => transport.calls.saveEntity.length >= 1, {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(
@@ -323,7 +327,7 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
     };
 
     const app = mountApp({
-        autoSaveDebounceMs: 25,
+        autoSaveDebounceMs: 8,
         documentObject,
         globalObject,
         transport,
@@ -351,7 +355,10 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
         // Edit 1 starts Saving after 25ms debounce.
         textarea.value = "First edit in flight";
         textarea.dispatchEvent({ type: "input" });
-        await waitMs(90);
+        await waitForCondition(() => typeof releaseFirstSave === "function", {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
         assert.equal(typeof releaseFirstSave, "function", "first autosave must be in flight");
 
@@ -370,7 +377,10 @@ test("typing during in-flight Saving transitions Saving -> Dirty, preserves inpu
         );
 
         // Wait for follow-up autosave to commit Edit 2 using Save 1's fresh revision.
-        await waitMs(90);
+        await waitForCondition(() => baseTransport.calls.saveEntity.length >= 2, {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
         assert.equal(
             baseTransport.calls.saveEntity.length,
@@ -655,7 +665,7 @@ test("split-view autosave timer survives sibling close/tab switch and resolves a
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createObservedTransport();
     const app = mountApp({
-        autoSaveDebounceMs: 35,
+        autoSaveDebounceMs: 12,
         documentObject,
         globalObject: createMockGlobalObject(),
         transport,
@@ -699,7 +709,10 @@ test("split-view autosave timer survives sibling close/tab switch and resolves a
         await flushMicrotasks();
 
         // Wait past debounce: Window 1's shared autosave timer MUST still fire and persist!
-        await waitMs(100);
+        await waitForCondition(() => transport.calls.saveEntity.length >= savesBefore + 1, {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -743,7 +756,10 @@ test("split-view autosave timer survives sibling close/tab switch and resolves a
         firstWindowCloseBtn.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        await waitMs(100);
+        await waitForCondition(() => transport.calls.saveEntity.length >= savesBeforePart2 + 1, {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveEntity.length,
@@ -929,7 +945,10 @@ test("in-flight saves settle shared DocumentInstance even when origin pane switc
         const win1Textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
         win1Textarea.value = "Inline autosave while origin pane switches";
         win1Textarea.dispatchEvent({ type: "input" });
-        await waitMs(80);
+        await waitForCondition(() => releaseSaves.length >= 1, {
+            intervalMs: 5,
+            timeoutMs: 300,
+        });
         await flushMicrotasks();
         assert.equal(releaseSaves.length, 1, "inline autosave must be in flight");
 
