@@ -580,6 +580,7 @@ def resolve_impact_plan(
     since_ref: str | None,
     staged_only: bool,
     from_git: bool,
+    force_cross: bool = False,
 ) -> dict[str, object]:
     """Resolves the complete automated verification plan for the given inputs."""
     workspace_crates, dir_to_crate, reverse_deps, integration_mods = parse_cargo_workspace_dag(root)
@@ -859,7 +860,7 @@ def resolve_impact_plan(
         no_default_features_crates.append("stratomicon-app")
 
     rustdoc_crates = list(all_rust_crates) if mode == "merge" else []
-    cross_clippy_crates = list(all_rust_crates) if platform_triggered else []
+    cross_clippy_crates = list(all_rust_crates) if (platform_triggered or force_cross) else []
 
     # 4. Expand JS reverse-import graph.
     resolved_js_tests = sorted(
@@ -970,6 +971,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Verification depth mode (task=fast inner loop, merge=pre-commit merge cluster).",
     )
     parser.add_argument(
+        "--changed",
+        action="store_true",
+        help="Include Git working-tree changes even when explicit --crate/--frontend/--plugin flags are set.",
+    )
+    parser.add_argument(
+        "--cross",
+        action="store_true",
+        help="Require cross-target Clippy for all impacted Rust crates.",
+    )
+    parser.add_argument(
         "--since",
         default=None,
         help="Include committed changes in <ref>...HEAD alongside working-tree edits.",
@@ -1049,19 +1060,20 @@ def main(argv: list[str] | None = None) -> int:
                 normalized_paths.add(cleaned)
         changed_paths = sorted(normalized_paths)
     elif args.crate or args.frontend or args.plugin:
-        if args.since or args.staged:
+        if args.changed or args.since or args.staged:
             from_git = True
-            changed_paths = collect_git_changed_paths(root, args.since, args.staged)
+            try:
+                changed_paths = collect_git_changed_paths(root, args.since, args.staged)
+            except (ValueError, RuntimeError) as error:
+                print(str(error), file=sys.stderr)
+                return 2
         else:
             changed_paths = []
     else:
         from_git = True
         try:
             changed_paths = collect_git_changed_paths(root, args.since, args.staged)
-        except ValueError as error:
-            print(str(error), file=sys.stderr)
-            return 2
-        except RuntimeError as error:
+        except (ValueError, RuntimeError) as error:
             print(str(error), file=sys.stderr)
             return 2
 
@@ -1076,6 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
             since_ref=args.since,
             staged_only=args.staged,
             from_git=from_git,
+            force_cross=args.cross,
         )
     except ValueError as error:
         print(str(error), file=sys.stderr)

@@ -10,27 +10,7 @@
 
 import path from "node:path";
 
-/**
- * Formats an error object from `node:test` failure details concisely without truncating causes.
- * @param {unknown} error Failure error payload.
- * @returns {string}
- */
-function formatFailureError(error) {
-    if (!error || typeof error !== "object") {
-        return String(error ?? "Unknown test error");
-    }
-    const record = /** @type {Record<string, unknown>} */ (error);
-    const cause = record.cause && typeof record.cause === "object"
-        ? /** @type {Record<string, unknown>} */ (record.cause)
-        : record;
-    if (typeof cause.stack === "string" && cause.stack.trim().length > 0) {
-        return cause.stack.trim();
-    }
-    if (typeof cause.message === "string" && cause.message.trim().length > 0) {
-        return cause.message.trim();
-    }
-    return String(cause);
-}
+const MAX_DIAGNOSTICS = 64;
 
 /**
  * Async generator reporter consumed by `node --test --test-reporter=./scripts/node-test-reporter.mjs`.
@@ -41,6 +21,8 @@ export default async function* compactFailureReporter(source) {
     const seenFiles = new Set();
     /** @type {Array<{ detail: string, file: string, name: string }>} */
     const failures = [];
+    /** @type {string[]} */
+    const diagnostics = [];
     let passed = 0;
     let failed = 0;
     let skipped = 0;
@@ -81,6 +63,15 @@ export default async function* compactFailureReporter(source) {
                 });
                 break;
             }
+            case "test:diagnostic":
+                if (
+                    diagnostics.length < MAX_DIAGNOSTICS
+                    && typeof data?.message === "string"
+                    && data.message.trim().length > 0
+                ) {
+                    diagnostics.push(data.message.trim());
+                }
+                break;
             case "test:stderr":
                 if (typeof data?.message === "string" && data.message.trim().length > 0) {
                     yield data.message;
@@ -91,14 +82,40 @@ export default async function* compactFailureReporter(source) {
         }
     }
 
+    const hasFailure = failed > 0 || cancelled > 0;
     if (failures.length > 0) {
         for (const item of failures) {
             yield `FAIL ${item.file} :: ${item.name}\n${item.detail}\n\n`;
         }
     }
+    if (hasFailure && diagnostics.length > 0) {
+        yield `DIAGNOSTICS:\n${diagnostics.join("\n")}\n\n`;
+    }
 
     const elapsedSec = ((Date.now() - startMs) / 1000).toFixed(2);
-    const status = failed > 0 ? "FAILED" : "PASSED";
+    const status = hasFailure ? "FAILED" : "PASSED";
     const extra = cancelled > 0 ? `, ${cancelled} cancelled` : "";
     yield `Frontend tests ${status}: ${passed} passed, ${failed} failed, ${skipped} skipped${extra} (${seenFiles.size} file(s), ${elapsedSec}s)\n`;
+}
+
+/**
+ * Formats an error object from `node:test` failure details concisely without truncating causes.
+ * @param {unknown} error Failure error payload.
+ * @returns {string}
+ */
+function formatFailureError(error) {
+    if (!error || typeof error !== "object") {
+        return String(error ?? "Unknown test error");
+    }
+    const record = /** @type {Record<string, unknown>} */ (error);
+    const cause = record.cause && typeof record.cause === "object"
+        ? /** @type {Record<string, unknown>} */ (record.cause)
+        : record;
+    if (typeof cause.stack === "string" && cause.stack.trim().length > 0) {
+        return cause.stack.trim();
+    }
+    if (typeof cause.message === "string" && cause.message.trim().length > 0) {
+        return cause.message.trim();
+    }
+    return String(cause);
 }

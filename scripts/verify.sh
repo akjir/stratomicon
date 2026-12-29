@@ -34,12 +34,14 @@ SCOPED_CRATES=()
 SCOPED_FRONTENDS=()
 SCOPED_PLUGINS=()
 
+IS_WINDOWS_HOST=false
 DEFAULT_STEP_TIMEOUT_SECS=300
 DEFAULT_RULES_TIMEOUT_SECS=60
 DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=120
 DEFAULT_FRONTEND_SUITE_TIMEOUT_SECS=120
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
+        IS_WINDOWS_HOST=true
         DEFAULT_STEP_TIMEOUT_SECS=900
         DEFAULT_RULES_TIMEOUT_SECS=120
         DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=420
@@ -62,6 +64,7 @@ FRONTEND_SUITE_TIMEOUT_SECS="${STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS:-$DEFAULT
 E2E_TIMEOUT_SECS="${STRATOMICON_E2E_TIMEOUT_SECS:-90}"
 VERIFY_STAMP_FILE="build/.verify-stamp"
 WASM_TARGET_DIR="${STRATOMICON_WASM_TARGET_DIR:-${CARGO_TARGET_DIR:-build/wasm}}"
+PRE_VERIFY_STAMP_HASH=""
 
 print_usage() {
     cat <<'EOF'
@@ -94,7 +97,7 @@ Modifiers:
   --cross               Require cross-OS --all-targets Clippy checks.
   --require-tsc         Fail when an active tsc binary is unavailable (default).
   --allow-missing-tsc   Allow skipping static JS type check when tsc is unavailable (non-CI/non-full only).
-  --serial              Run Rust and JS/Rules tracks sequentially instead of in parallel.
+  --serial              Run verification tracks sequentially instead of in parallel.
   --if-dirty            Skip full verification when working tree matches build/.verify-stamp.
   -h, --help            Show this help text and exit.
 
@@ -108,7 +111,18 @@ Environment:
   STRATOMICON_RULES_TIMEOUT_SECS=S            Rule/tsc check timeout in seconds (default: 60; 120 on Windows/CI).
   STRATOMICON_SCRIPT_TESTS_TIMEOUT_SECS=S     Python script test suite timeout in seconds (default: 120; 420 on Windows/CI).
   STRATOMICON_E2E_TIMEOUT_SECS=S              Chromium E2E timeout in seconds (default: 90).
+  STRATOMICON_WASM_TARGET_DIR=PATH            Override target directory for plugin WASM crates.
+  STRATOMICON_DISABLE_TIMEOUT=1               Disable OS timeout wrapper around verification steps.
 EOF
+}
+
+validate_positive_int() {
+    local name="$1"
+    local value="$2"
+    if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+        echo "${name} must be a positive integer, got: ${value}" >&2
+        exit 2
+    fi
 }
 
 MODE_EXPLICIT=false
@@ -147,7 +161,7 @@ while (($# > 0)); do
             ;;
         --since)
             shift
-            if (($# == 0)); then
+            if (($# == 0)) || [[ -z "$1" ]]; then
                 echo "Missing value for --since." >&2
                 exit 2
             fi
@@ -156,7 +170,7 @@ while (($# > 0)); do
             ;;
         --mode)
             shift
-            if (($# == 0)); then
+            if (($# == 0)) || [[ -z "$1" ]]; then
                 echo "Missing value for --mode." >&2
                 exit 2
             fi
@@ -188,7 +202,7 @@ while (($# > 0)); do
             ;;
         --crate)
             shift
-            if (($# == 0)); then
+            if (($# == 0)) || [[ -z "$1" ]]; then
                 echo "Missing value for --crate." >&2
                 exit 2
             fi
@@ -196,7 +210,7 @@ while (($# > 0)); do
             ;;
         --frontend)
             shift
-            if (($# == 0)); then
+            if (($# == 0)) || [[ -z "$1" ]]; then
                 echo "Missing value for --frontend." >&2
                 exit 2
             fi
@@ -204,7 +218,7 @@ while (($# > 0)); do
             ;;
         --plugin)
             shift
-            if (($# == 0)); then
+            if (($# == 0)) || [[ -z "$1" ]]; then
                 echo "Missing value for --plugin." >&2
                 exit 2
             fi
@@ -223,6 +237,21 @@ while (($# > 0)); do
     shift
 done
 
+validate_positive_int "STRATOMICON_STEP_TIMEOUT_SECS" "$STEP_TIMEOUT_SECS"
+validate_positive_int "STRATOMICON_RULES_TIMEOUT_SECS" "$RULES_TIMEOUT_SECS"
+validate_positive_int "STRATOMICON_SCRIPT_TESTS_TIMEOUT_SECS" "$SCRIPT_TESTS_TIMEOUT_SECS"
+validate_positive_int "STRATOMICON_FRONTEND_SUITE_TIMEOUT_SECS" "$FRONTEND_SUITE_TIMEOUT_SECS"
+validate_positive_int "STRATOMICON_E2E_TIMEOUT_SECS" "$E2E_TIMEOUT_SECS"
+if [[ -n "${STRATOMICON_SCRIPT_TEST_WORKERS:-}" ]]; then
+    validate_positive_int "STRATOMICON_SCRIPT_TEST_WORKERS" "$STRATOMICON_SCRIPT_TEST_WORKERS"
+fi
+if [[ -n "${STRATOMICON_NODE_TEST_CONCURRENCY:-}" ]]; then
+    validate_positive_int "STRATOMICON_NODE_TEST_CONCURRENCY" "$STRATOMICON_NODE_TEST_CONCURRENCY"
+fi
+if [[ -n "${STRATOMICON_NODE_TEST_TIMEOUT_MS:-}" ]]; then
+    validate_positive_int "STRATOMICON_NODE_TEST_TIMEOUT_MS" "$STRATOMICON_NODE_TEST_TIMEOUT_MS"
+fi
+
 if [[ "$MODE_EXPLICIT" == "true" || "$EXPLAIN_SCOPE" == "true" ]] && ((${#SCOPED_CRATES[@]} == 0 && ${#SCOPED_FRONTENDS[@]} == 0 && ${#SCOPED_PLUGINS[@]} == 0)); then
     CHANGED_MODE=true
 fi
@@ -232,8 +261,8 @@ if [[ "$CHANGED_MODE" == "true" ]] || ((${#SCOPED_CRATES[@]} > 0)) || ((${#SCOPE
     HAS_SCOPED_TARGETS=true
 fi
 
-if [[ "$FAST_MODE" == "true" && ( "$FULL_MODE" == "true" || "$PUSH_MODE" == "true" || "$CROSS_MODE" == "true" || "$HAS_SCOPED_TARGETS" == "true" ) ]]; then
-    echo "Cannot combine --fast with --full, --push, --cross, or scoped flags." >&2
+if [[ "$FAST_MODE" == "true" && ( "$FULL_MODE" == "true" || "$PUSH_MODE" == "true" || "$CROSS_MODE" == "true" || "$E2E_MODE" == "true" || "$IF_DIRTY_MODE" == "true" || "$HAS_SCOPED_TARGETS" == "true" ) ]]; then
+    echo "Cannot combine --fast with --full, --push, --cross, --e2e, --if-dirty, or scoped flags." >&2
     exit 2
 fi
 
@@ -248,11 +277,32 @@ if [[ "$ALLOW_MISSING_TSC" == "true" && ( "$FULL_MODE" == "true" || "${CI:-}" ==
 fi
 
 TIMEOUT_BIN=""
-if command -v timeout >/dev/null 2>&1; then
-    TIMEOUT_BIN="timeout"
-elif command -v gtimeout >/dev/null 2>&1; then
-    TIMEOUT_BIN="gtimeout"
-fi
+resolve_timeout_bin() {
+    if [[ "${STRATOMICON_DISABLE_TIMEOUT:-0}" == "1" ]]; then
+        TIMEOUT_BIN=""
+        return 0
+    fi
+    local candidates=()
+    if [[ "$IS_WINDOWS_HOST" == "true" && -x /usr/bin/timeout ]]; then
+        candidates+=(/usr/bin/timeout)
+    fi
+    local found=""
+    if found="$(command -v timeout 2>/dev/null)"; then
+        candidates+=("$found")
+    fi
+    if found="$(command -v gtimeout 2>/dev/null)"; then
+        candidates+=("$found")
+    fi
+    local candidate
+    for candidate in "${candidates[@]}"; do
+        if "$candidate" --kill-after=1s 1 true >/dev/null 2>&1; then
+            TIMEOUT_BIN="$candidate"
+            return 0
+        fi
+    done
+    TIMEOUT_BIN=""
+}
+resolve_timeout_bin
 
 run_with_timeout() {
     local seconds="$1"
@@ -261,7 +311,78 @@ run_with_timeout() {
         "$@"
         return $?
     fi
-    "$TIMEOUT_BIN" --kill-after=10s "$seconds" "$@"
+    local rc=0
+    "$TIMEOUT_BIN" --kill-after=10s "$seconds" "$@" || rc=$?
+    if ((rc == 124 || rc == 137)); then
+        echo "ERROR: Command timed out after ${seconds}s (exit ${rc}): $*" >&2
+    fi
+    return "$rc"
+}
+
+list_child_pids() {
+    local parent_pid="$1"
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -P "$parent_pid" 2>/dev/null || true
+        return 0
+    fi
+    if command -v ps >/dev/null 2>&1; then
+        ps -o pid=,ppid= 2>/dev/null | awk -v parent="$parent_pid" '$2 == parent { print $1 }' || true
+    fi
+}
+
+collect_descendant_pids() {
+    local parent_pid="$1"
+    local depth="${2:-0}"
+    if ((depth >= 16)); then
+        return 0
+    fi
+    local child_pid=""
+    while IFS= read -r child_pid; do
+        child_pid="${child_pid//[[:space:]]/}"
+        [[ -z "$child_pid" || "$child_pid" == "$parent_pid" ]] && continue
+        collect_descendant_pids "$child_pid" $((depth + 1))
+        printf '%s\n' "$child_pid"
+    done < <(list_child_pids "$parent_pid")
+}
+
+kill_process_tree() {
+    local root_pid="${1:-}"
+    if [[ -z "$root_pid" ]] || ! kill -0 "$root_pid" 2>/dev/null; then
+        return 0
+    fi
+    local pids=()
+    local pid=""
+    while IFS= read -r pid; do
+        [[ -n "$pid" ]] && pids+=("$pid")
+    done < <(collect_descendant_pids "$root_pid")
+    pids+=("$root_pid")
+
+    # Signal bottom-up so child commands terminate before their parent subshell exits.
+    for pid in "${pids[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+
+    local attempt alive
+    for attempt in 1 2 3 4 5; do
+        alive=false
+        for pid in "${pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                alive=true
+                break
+            fi
+        done
+        if [[ "$alive" != "true" ]]; then
+            break
+        fi
+        sleep 0.05
+    done
+
+    for pid in "${pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+    wait "$root_pid" 2>/dev/null || true
 }
 
 PYTHON_CMD=()
@@ -271,18 +392,18 @@ resolve_python_cmd() {
     fi
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*)
-            if command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-                PYTHON_CMD=(python)
+            if command -v python >/dev/null 2>&1 && python -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+                PYTHON_CMD=(python -B)
                 return 0
             fi
             ;;
     esac
-    if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-        PYTHON_CMD=(python3)
-    elif command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-        PYTHON_CMD=(python)
-    elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
-        PYTHON_CMD=(py -3)
+    if command -v python3 >/dev/null 2>&1 && python3 -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        PYTHON_CMD=(python3 -B)
+    elif command -v python >/dev/null 2>&1 && python -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        PYTHON_CMD=(python -B)
+    elif command -v py >/dev/null 2>&1 && py -3 -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        PYTHON_CMD=(py -3 -B)
     else
         echo "Python 3.11+ is required to run verification scripts." >&2
         return 1
@@ -296,12 +417,22 @@ discover_plugin_wasm_manifests() {
     shopt -u nullglob
 }
 
+INSTALLED_RUST_TARGETS_LOADED=false
+INSTALLED_RUST_TARGETS=""
+load_installed_rust_targets() {
+    if [[ "$INSTALLED_RUST_TARGETS_LOADED" == "true" ]]; then
+        return 0
+    fi
+    INSTALLED_RUST_TARGETS_LOADED=true
+    if command -v rustup >/dev/null 2>&1; then
+        INSTALLED_RUST_TARGETS="$(rustup target list --installed 2>/dev/null | tr -d '\r' || true)"
+    fi
+}
+
 has_rust_target() {
     local target="$1"
-    if ! command -v rustup >/dev/null 2>&1; then
-        return 1
-    fi
-    rustup target list --installed 2>/dev/null | tr -d '\r' | grep -Fxq "$target"
+    load_installed_rust_targets
+    [[ -n "$INSTALLED_RUST_TARGETS" ]] && printf '%s\n' "$INSTALLED_RUST_TARGETS" | grep -Fxq "$target"
 }
 
 check_pinned_rust_toolchain() {
@@ -309,7 +440,7 @@ check_pinned_rust_toolchain() {
         return 0
     fi
     local expected_channel
-    expected_channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | tr -d '\r')"
+    expected_channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1 | tr -d '\r')"
     if [[ -z "$expected_channel" ]]; then
         echo "Failed to parse toolchain channel from rust-toolchain.toml." >&2
         return 1
@@ -332,13 +463,7 @@ require_node() {
     fi
 }
 
-default_node_concurrency() {
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*)
-            echo "2"
-            return 0
-            ;;
-    esac
+detect_cpu_cores() {
     local cores=4
     if command -v nproc >/dev/null 2>&1; then
         cores="$(nproc 2>/dev/null | tr -d '\r' || echo 4)"
@@ -348,6 +473,18 @@ default_node_concurrency() {
     if [[ ! "$cores" =~ ^[1-9][0-9]*$ ]]; then
         cores=4
     fi
+    echo "$cores"
+}
+
+default_node_concurrency() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            echo "2"
+            return 0
+            ;;
+    esac
+    local cores
+    cores="$(detect_cpu_cores)"
     local target=$((cores / 2))
     if ((target < 4)); then
         target=4
@@ -382,15 +519,8 @@ resolve_bash_for_child_env() {
 }
 
 default_script_test_workers() {
-    local cores=4
-    if command -v nproc >/dev/null 2>&1; then
-        cores="$(nproc 2>/dev/null | tr -d '\r' || echo 4)"
-    elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
-        cores="$(printf '%s' "$NUMBER_OF_PROCESSORS" | tr -d '\r')"
-    fi
-    if [[ ! "$cores" =~ ^[1-9][0-9]*$ ]]; then
-        cores=4
-    fi
+    local cores
+    cores="$(detect_cpu_cores)"
     local target=$((cores / 2))
     if ((target < 2)); then
         target=2
@@ -410,24 +540,31 @@ run_python_script_tests() {
     if [[ "$SERIAL_MODE" == "true" ]]; then
         workers=1
     fi
+    local quiet_flag="1"
+    if [[ "$QUIET_MODE" != "true" ]]; then
+        quiet_flag="0"
+    fi
     local bash_for_tests=""
     bash_for_tests="$(resolve_bash_for_child_env)"
     local test_targets=("$@")
     local runner_code
     runner_code='
-import concurrent.futures, os, pathlib, signal, subprocess, sys, threading, time, unittest
+import concurrent.futures, io, os, pathlib, signal, subprocess, sys, threading, time, unittest
 
 sys.dont_write_bytecode = True
 workers = max(1, int(sys.argv[1]))
-target_args = sys.argv[2:]
+quiet = sys.argv[2] == "1"
+target_args = list(dict.fromkeys(sys.argv[3:]))
 start_dir = pathlib.Path("tests/scripts")
 if target_args:
     suite = unittest.TestSuite()
     for raw_target in target_args:
         target_path = pathlib.Path(raw_target)
-        parent_dir = target_path.parent if target_path.is_file() else start_dir
+        if not target_path.is_file():
+            sys.stderr.write(f"Script test target not found: {raw_target}\n")
+            raise SystemExit(1)
         loader = unittest.TestLoader()
-        suite.addTests(loader.discover(str(parent_dir), pattern=target_path.name, top_level_dir=str(start_dir)))
+        suite.addTests(loader.discover(str(target_path.parent), pattern=target_path.name, top_level_dir=str(start_dir)))
 else:
     suite = unittest.defaultTestLoader.discover(str(start_dir), pattern="test_*.py")
 
@@ -449,9 +586,18 @@ if not test_ids:
     sys.stderr.write("No script tests found under tests/scripts.\n")
     raise SystemExit(1)
 
+started = time.monotonic()
 if has_load_error or workers == 1 or len(test_ids) <= 1:
-    result = unittest.TextTestRunner(verbosity=1).run(suite)
-    raise SystemExit(0 if result.wasSuccessful() else 1)
+    buf = io.StringIO()
+    result = unittest.TextTestRunner(stream=buf, verbosity=1 if quiet else 2).run(suite)
+    elapsed = time.monotonic() - started
+    if not result.wasSuccessful():
+        sys.stderr.write(buf.getvalue())
+        raise SystemExit(1)
+    if not quiet:
+        sys.stdout.write(buf.getvalue())
+    print(f"Ran {len(test_ids)} script test(s) across 1 worker(s) in {elapsed:.2f}s.")
+    raise SystemExit(0)
 
 shard_count = min(workers, len(test_ids))
 shards = [[] for _ in range(shard_count)]
@@ -461,12 +607,38 @@ for index, test_id in enumerate(test_ids):
 active_lock = threading.Lock()
 active_procs = set()
 
+def signal_proc(proc, sig):
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        if sig == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+    except OSError:
+        pass
+
 def terminate_active():
     with active_lock:
         snapshot = list(active_procs)
     for proc in snapshot:
+        signal_proc(proc, signal.SIGTERM)
+    deadline = time.monotonic() + 0.5
+    for proc in snapshot:
+        remaining = max(0.0, deadline - time.monotonic())
         try:
-            proc.terminate()
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+            signal_proc(proc, kill_sig)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
         except OSError:
             pass
 
@@ -481,20 +653,29 @@ for sig_name in ("SIGINT", "SIGTERM"):
 
 def run_shard(shard_ids):
     env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
         f"{start_dir.resolve()}{os.pathsep}{existing_pythonpath}"
         if existing_pythonpath
         else str(start_dir.resolve())
     )
+    cmd = [sys.executable, "-B", "-m", "unittest"]
+    if not quiet:
+        cmd.append("-v")
+    cmd.extend(shard_ids)
+    popen_kwargs = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
-        [sys.executable, "-m", "unittest", *shard_ids],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
         env=env,
+        **popen_kwargs,
     )
     with active_lock:
         active_procs.add(proc)
@@ -505,13 +686,15 @@ def run_shard(shard_ids):
         with active_lock:
             active_procs.discard(proc)
 
-started = time.monotonic()
 failures = []
+outputs = []
 try:
     with concurrent.futures.ThreadPoolExecutor(max_workers=shard_count) as pool:
         for returncode, output in pool.map(run_shard, shards):
             if returncode != 0:
                 failures.append(output)
+            elif not quiet:
+                outputs.append(output)
 finally:
     terminate_active()
 
@@ -520,12 +703,15 @@ if failures:
     for output in failures:
         sys.stderr.write(output)
     raise SystemExit(1)
+if not quiet:
+    for output in outputs:
+        sys.stdout.write(output)
 print(f"Ran {len(test_ids)} script test(s) across {shard_count} worker(s) in {elapsed:.2f}s.")
 '
     if [[ -n "$bash_for_tests" ]]; then
-        STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "${test_targets[@]}"
+        PYTHONDONTWRITEBYTECODE=1 STRATOMICON_BASH="$bash_for_tests" run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "$quiet_flag" "${test_targets[@]}"
     else
-        run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "${test_targets[@]}"
+        PYTHONDONTWRITEBYTECODE=1 run_with_timeout "$SCRIPT_TESTS_TIMEOUT_SECS" "${PYTHON_CMD[@]}" -c "$runner_code" "$workers" "$quiet_flag" "${test_targets[@]}"
     fi
 }
 
@@ -547,7 +733,7 @@ run_shell_syntax_check() {
     fi
     local script_path
     for script_path in "${shell_scripts[@]}"; do
-        "${BASH:-bash}" -n "$script_path"
+        run_with_timeout "$RULES_TIMEOUT_SECS" "${BASH:-bash}" -n "$script_path"
     done
 }
 
@@ -567,10 +753,13 @@ run_rust_fmt_checks() {
 }
 
 run_clippy_checks() {
-    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --workspace --all-targets -- -D warnings
-    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets -- -D warnings
+    local quiet_args=()
+    [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
+
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" --workspace --all-targets -- -D warnings
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-plugin --no-default-features --all-targets -- -D warnings
     if [[ "$CHECK_APP_NO_DEFAULT_FEATURES" == "true" ]]; then
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-app --no-default-features --all-targets -- -D warnings
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-app --no-default-features --all-targets -- -D warnings
     fi
 
     if ((${#PLUGIN_WASM_MANIFESTS[@]} == 0)); then
@@ -589,9 +778,9 @@ run_clippy_checks() {
 
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
         if [[ "$has_wasm32" == "true" ]]; then
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
         fi
     done
 }
@@ -622,12 +811,32 @@ has_rust_changes_in_git() {
     if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         return 0
     fi
-    local changed=""
-    changed="$(git status --porcelain 2>/dev/null | awk '{print $NF}')"
-    if [[ -n "$changed" ]] && printf '%s\n' "$changed" | grep -Eq '(^Cargo\.toml$|^rust-toolchain\.toml$|\.rs$|/Cargo\.toml$)'; then
-        return 0
-    fi
-    if [[ "$PUSH_MODE" == "true" ]]; then
+    local rust_path_re='(^\.cargo/config\.toml$|^clippy\.toml$|^Cargo\.toml$|^rust-toolchain\.toml$|\.rs$|/Cargo\.toml$)'
+    local line entry old_path new_path candidate
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        ((${#line} < 4)) && continue
+        entry="${line:3}"
+        if [[ "$entry" == *" -> "* ]]; then
+            old_path="${entry%% -> *}"
+            new_path="${entry#* -> }"
+            for candidate in "$old_path" "$new_path"; do
+                candidate="${candidate#\"}"
+                candidate="${candidate%\"}"
+                if [[ "$candidate" =~ $rust_path_re ]]; then
+                    return 0
+                fi
+            done
+        else
+            candidate="${entry#\"}"
+            candidate="${candidate%\"}"
+            if [[ "$candidate" =~ $rust_path_re ]]; then
+                return 0
+            fi
+        fi
+    done < <(git -c core.quotepath=false status --porcelain=v1 -uall 2>/dev/null || true)
+
+    if [[ "${PUSH_MODE:-false}" == "true" ]]; then
         local upstream_ref=""
         if git rev-parse --verify '@{upstream}' >/dev/null 2>&1; then
             upstream_ref='@{upstream}'
@@ -637,8 +846,8 @@ has_rust_changes_in_git() {
             return 0
         fi
         local unpushed=""
-        unpushed="$(git diff --name-only "${upstream_ref}..HEAD" 2>/dev/null || true)"
-        if [[ -n "$unpushed" ]] && printf '%s\n' "$unpushed" | grep -Eq '(^Cargo\.toml$|^rust-toolchain\.toml$|\.rs$|/Cargo\.toml$)'; then
+        unpushed="$(git -c core.quotepath=false diff --name-only "${upstream_ref}...HEAD" 2>/dev/null || true)"
+        if [[ -n "$unpushed" ]] && printf '%s\n' "$unpushed" | grep -Eq "$rust_path_re"; then
             return 0
         fi
     fi
@@ -646,6 +855,9 @@ has_rust_changes_in_git() {
 }
 
 run_cross_clippy_checks() {
+    local quiet_args=()
+    [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
+
     local host_os
     host_os="$(uname -s)"
     case "$host_os" in
@@ -656,11 +868,11 @@ run_cross_clippy_checks() {
                 return 1
             fi
             if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && has_windows_rc; then
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --workspace --all-targets --target "$target" -- -D warnings
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-app --no-default-features --all-targets --target "$target" -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" --workspace --all-targets --target "$target" -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-app --no-default-features --all-targets --target "$target" -- -D warnings
             elif command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy \
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" \
                     -p stratomicon-library \
                     -p stratomicon-ruleset \
                     -p stratomicon-plugin \
@@ -670,17 +882,17 @@ run_cross_clippy_checks() {
                     --all-targets \
                     --target "$target" \
                     -- -D warnings
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
                 echo "NOTE: Skipping stratomicon-app ${target} check (x86_64-w64-mingw32-windres/llvm-rc not installed)." >&2
             else
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy \
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" \
                     -p stratomicon-library \
                     -p stratomicon-ruleset \
                     -p stratomicon-plugin \
                     --all-targets \
                     --target "$target" \
                     -- -D warnings
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
                 echo "NOTE: Skipping stratomicon-core/protocol/server/app ${target} check (x86_64-w64-mingw32-gcc not installed)." >&2
             fi
             ;;
@@ -690,14 +902,14 @@ run_cross_clippy_checks() {
                 echo "Cross target ${target} is not installed. Install with: rustup target add ${target}" >&2
                 return 1
             fi
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy \
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" \
                 -p stratomicon-library \
                 -p stratomicon-ruleset \
                 -p stratomicon-plugin \
                 --all-targets \
                 --target "$target" \
                 -- -D warnings
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
             ;;
         *)
             echo "Cross-target Clippy is not configured for host OS: ${host_os}" >&2
@@ -714,6 +926,10 @@ run_scoped_cross_clippy_checks() {
     local target=""
     target="$(opposite_desktop_rust_target 2>/dev/null || true)"
     if [[ -z "$target" ]] || ! has_rust_target "$target"; then
+        if [[ "$CROSS_MODE" == "true" ]]; then
+            echo "Cross target ${target:-unsupported host} is not installed. Install with: rustup target add ${target:-<target>}" >&2
+            return 1
+        fi
         echo "NOTE: Skipping scoped cross-target Clippy (${target:-unsupported host} not installed)." >&2
         return 0
     fi
@@ -721,6 +937,9 @@ run_scoped_cross_clippy_checks() {
     local host_os
     host_os="$(uname -s)"
     local filtered=()
+    local skipped_mingw=()
+    local skipped_rc=()
+    local skipped_host=()
     local has_plugin=false
     local has_app=false
     local crate
@@ -731,10 +950,16 @@ run_scoped_cross_clippy_checks() {
                     if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && has_windows_rc; then
                         filtered+=("$crate")
                         has_app=true
+                    elif command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+                        skipped_rc+=("$crate")
+                    else
+                        skipped_mingw+=("$crate")
                     fi
                 elif [[ "$crate" == "stratomicon-core" || "$crate" == "stratomicon-protocol" || "$crate" == "stratomicon-server" ]]; then
                     if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
                         filtered+=("$crate")
+                    else
+                        skipped_mingw+=("$crate")
                     fi
                 else
                     filtered+=("$crate")
@@ -747,34 +972,57 @@ run_scoped_cross_clippy_checks() {
                         filtered+=("$crate")
                         [[ "$crate" == "stratomicon-plugin" ]] && has_plugin=true
                         ;;
+                    *)
+                        skipped_host+=("$crate")
+                        ;;
                 esac
                 ;;
         esac
     done
 
+    if ((${#skipped_mingw[@]} > 0)); then
+        echo "NOTE: Skipping ${skipped_mingw[*]} ${target} check (x86_64-w64-mingw32-gcc not installed)." >&2
+    fi
+    if ((${#skipped_rc[@]} > 0)); then
+        echo "NOTE: Skipping ${skipped_rc[*]} ${target} check (x86_64-w64-mingw32-windres/llvm-rc not installed)." >&2
+    fi
+    if ((${#skipped_host[@]} > 0)); then
+        echo "NOTE: Skipping ${skipped_host[*]} ${target} check (native host linker required)." >&2
+    fi
+
     if ((${#filtered[@]} == 0)); then
+        if [[ "$CROSS_MODE" == "true" ]]; then
+            echo "No requested crates could run cross-target Clippy for ${target} (missing cross-compilation toolchain)." >&2
+            return 1
+        fi
         return 0
     fi
+
+    local quiet_args=()
+    [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
 
     local pkg_args=()
     for crate in "${filtered[@]}"; do
         pkg_args+=(-p "$crate")
     done
     echo "[scope] Running cross-target (${target}) Clippy for: ${filtered[*]}..."
-    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${pkg_args[@]}" --all-targets --target "$target" -- -D warnings
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" "${pkg_args[@]}" --all-targets --target "$target" -- -D warnings
     if [[ "$has_plugin" == "true" ]]; then
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-plugin --no-default-features --all-targets --target "$target" -- -D warnings
     fi
     if [[ "$has_app" == "true" ]]; then
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p stratomicon-app --no-default-features --all-targets --target "$target" -- -D warnings
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p stratomicon-app --no-default-features --all-targets --target "$target" -- -D warnings
     fi
 }
 
 run_rustdoc_checks() {
-    RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --workspace --no-deps
+    local quiet_args=()
+    [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
+
+    RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${quiet_args[@]}" --workspace --no-deps
     local manifest
     for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
-        RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-deps
+        RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-deps
     done
 }
 
@@ -835,13 +1083,33 @@ read_pinned_typescript_version() {
     sed -n 's/.*npm[[:space:]]\{1,\}install[[:space:]]\{1,\}-g[[:space:]]\{1,\}typescript@\([0-9][0-9A-Za-z._-]*\).*/\1/p' .github/workflows/ci.yml | head -n 1 | tr -d '\r'
 }
 
-resolve_tsc_binary() {
-    if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
-        printf '%s\n' "tsc"
-        return 0
+RESOLVED_TSC_CHECKED=false
+RESOLVED_TSC_BIN=""
+RESOLVED_TSC_VERSION=""
+ensure_tsc_resolved() {
+    if [[ "$RESOLVED_TSC_CHECKED" == "true" ]]; then
+        [[ -n "$RESOLVED_TSC_BIN" ]]
+        return $?
     fi
-    if command -v tsc.cmd >/dev/null 2>&1 && tsc.cmd --version >/dev/null 2>&1; then
-        printf '%s\n' "tsc.cmd"
+    RESOLVED_TSC_CHECKED=true
+    RESOLVED_TSC_BIN=""
+    RESOLVED_TSC_VERSION=""
+    local candidate version_output
+    for candidate in tsc tsc.cmd; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            if version_output="$("$candidate" --version 2>/dev/null | tr -d '\r')"; then
+                RESOLVED_TSC_BIN="$candidate"
+                RESOLVED_TSC_VERSION="$(printf '%s\n' "$version_output" | awk 'NF { v=$NF } END { print v }')"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+resolve_tsc_binary() {
+    if ensure_tsc_resolved; then
+        printf '%s\n' "$RESOLVED_TSC_BIN"
         return 0
     fi
     return 1
@@ -854,8 +1122,12 @@ check_pinned_typescript_version() {
     if [[ -z "$expected_version" ]]; then
         return 0
     fi
-    local actual_version
-    actual_version="$("$tsc_bin" --version | tr -d '\r' | awk '{print $NF}')"
+    local actual_version=""
+    if [[ "$RESOLVED_TSC_CHECKED" == "true" && "$RESOLVED_TSC_BIN" == "$tsc_bin" && -n "$RESOLVED_TSC_VERSION" ]]; then
+        actual_version="$RESOLVED_TSC_VERSION"
+    else
+        actual_version="$("$tsc_bin" --version | tr -d '\r' | awk 'NF { v=$NF } END { print v }')"
+    fi
     if [[ -z "$actual_version" ]]; then
         echo "Failed to parse TypeScript version from ${tsc_bin} --version." >&2
         return 1
@@ -874,9 +1146,7 @@ run_js_typecheck() {
         echo "Skipping static JS type check (jsconfig.json not found)."
         return 0
     fi
-    local tsc_bin=""
-    tsc_bin="$(resolve_tsc_binary || true)"
-    if [[ -z "$tsc_bin" ]]; then
+    if ! ensure_tsc_resolved; then
         local pinned_version install_hint
         pinned_version="$(read_pinned_typescript_version)"
         if [[ -n "$pinned_version" ]]; then
@@ -891,32 +1161,101 @@ run_js_typecheck() {
         echo "WARNING: Skipping static JS type check (active tsc binary not available). ${install_hint}" >&2
         return 0
     fi
+    local tsc_bin="$RESOLVED_TSC_BIN"
     check_pinned_typescript_version "$tsc_bin"
-    run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.json
-    if [[ -f jsconfig.strict.json ]]; then
-        run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.strict.json
+
+    if [[ ! -f jsconfig.strict.json || "$SERIAL_MODE" == "true" ]]; then
+        run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.json
+        if [[ -f jsconfig.strict.json ]]; then
+            run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.strict.json
+        fi
+        return 0
     fi
+
+    (
+        set -euo pipefail
+        tsc_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-tsc-XXXXXX")"
+        std_log="${tsc_log_dir}/std.log"
+        strict_log="${tsc_log_dir}/strict.log"
+        std_pid=""
+        strict_pid=""
+        cleanup_tsc_parallel() {
+            kill_process_tree "${std_pid:-}"
+            kill_process_tree "${strict_pid:-}"
+            if [[ -n "${tsc_log_dir:-}" && -d "$tsc_log_dir" ]]; then
+                rm -rf "$tsc_log_dir"
+            fi
+        }
+        trap cleanup_tsc_parallel EXIT
+        trap 'trap - EXIT INT TERM; cleanup_tsc_parallel; exit 130' INT
+        trap 'trap - EXIT INT TERM; cleanup_tsc_parallel; exit 143' TERM
+
+        run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.json >"$std_log" 2>&1 &
+        std_pid=$!
+        run_with_timeout "$RULES_TIMEOUT_SECS" "$tsc_bin" --noEmit -p jsconfig.strict.json >"$strict_log" 2>&1 &
+        strict_pid=$!
+
+        std_rc=0
+        strict_rc=0
+        wait "$std_pid" || std_rc=$?
+        std_pid=""
+        wait "$strict_pid" || strict_rc=$?
+        strict_pid=""
+
+        if ((std_rc != 0)); then
+            [[ -s "$std_log" ]] && cat "$std_log" >&2
+        elif [[ -s "$std_log" ]]; then
+            cat "$std_log"
+        fi
+        if ((strict_rc != 0)); then
+            [[ -s "$strict_log" ]] && cat "$strict_log" >&2
+        elif [[ -s "$strict_log" ]]; then
+            cat "$strict_log"
+        fi
+        if ((std_rc != 0 || strict_rc != 0)); then
+            exit 1
+        fi
+    )
 }
 
 run_frontend_e2e() {
     require_node
-    run_with_timeout "$STEP_TIMEOUT_SECS" cargo build -p stratomicon-server --bin stratomicon-server
+    local quiet_args=()
+    [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
+    run_with_timeout "$STEP_TIMEOUT_SECS" cargo build "${quiet_args[@]}" -p stratomicon-server --bin stratomicon-server
     run_with_timeout "$E2E_TIMEOUT_SECS" node scripts/run-frontend-e2e.mjs
 }
 
 compute_workspace_stamp() {
     resolve_python_cmd
     "${PYTHON_CMD[@]}" - <<'PY'
-import hashlib, os, pathlib, stat, subprocess
+import hashlib, os, pathlib, stat, subprocess, sys
 
-proc = subprocess.run(
-    ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL,
-    check=False,
+try:
+    proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        check=False,
+    )
+except (OSError, subprocess.TimeoutExpired) as error:
+    sys.stderr.write(f"compute_workspace_stamp: git ls-files failed: {error}\n")
+    raise SystemExit(1)
+
+if proc.returncode != 0:
+    err_text = proc.stderr.decode("utf-8", errors="replace").strip()
+    sys.stderr.write(f"compute_workspace_stamp: git ls-files exited {proc.returncode}: {err_text}\n")
+    raise SystemExit(1)
+
+raw_entries = proc.stdout.split(b"\0")
+rel_paths = sorted(
+    {
+        item.decode("utf-8", errors="surrogateescape")
+        for item in raw_entries
+        if item and not item.startswith(b"build/.verify-stamp")
+    }
 )
-raw_entries = proc.stdout.split(b"\0") if proc.returncode == 0 else []
-rel_paths = sorted({item.decode("utf-8", errors="surrogateescape") for item in raw_entries if item})
 
 h = hashlib.sha256()
 h.update(b"tree-v2\n")
@@ -954,32 +1293,42 @@ check_verify_stamp() {
     if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         return 1
     fi
-    local saved_line saved_mode saved_rest saved_tsc saved_hash current_hash
+    local saved_line=""
     saved_line="$(tr -d '\r' < "$VERIFY_STAMP_FILE" | head -n 1)"
-    saved_mode="${saved_line%%:*}"
-    saved_rest="${saved_line#*:}"
-    if [[ "$saved_rest" == *:* ]]; then
-        saved_tsc="${saved_rest%%:*}"
-        saved_hash="${saved_rest#*:}"
-    else
-        saved_tsc="tsc_opt"
-        saved_hash="$saved_rest"
-    fi
-    if [[ -z "$saved_hash" ]]; then
+    if [[ ! "$saved_line" =~ ^v2:full=([01]):cross=([01]):tsc=([01]):app_nodef=([01]):wasm32=([01]):([0-9a-f]{64})$ ]]; then
         return 1
     fi
-    if [[ "$FULL_MODE" == "true" && "$saved_mode" != "full" ]]; then
+    local saved_full="${BASH_REMATCH[1]}"
+    local saved_cross="${BASH_REMATCH[2]}"
+    local saved_tsc="${BASH_REMATCH[3]}"
+    local saved_app_nodef="${BASH_REMATCH[4]}"
+    local saved_wasm32="${BASH_REMATCH[5]}"
+    local saved_hash="${BASH_REMATCH[6]}"
+
+    if [[ "$FULL_MODE" == "true" && "$saved_full" != "1" ]]; then
         return 1
     fi
-    if [[ "$need_cross" == "true" && "$saved_mode" != "full" && "$saved_mode" != "cross" ]]; then
+    if [[ "$need_cross" == "true" && "$saved_cross" != "1" ]]; then
         return 1
     fi
-    if [[ "$REQUIRE_TSC" == "true" && "$saved_tsc" != "tsc_req" ]]; then
+    if [[ "$REQUIRE_TSC" == "true" && "$saved_tsc" != "1" ]]; then
         return 1
     fi
-    current_hash="$(compute_workspace_stamp)"
+    if [[ "$CHECK_APP_NO_DEFAULT_FEATURES" == "true" && "$saved_app_nodef" != "1" ]]; then
+        return 1
+    fi
+    if [[ "$REQUIRE_WASM_TARGET" == "true" && "$saved_wasm32" != "1" ]]; then
+        return 1
+    fi
+
+    local current_hash=""
+    current_hash="$(compute_workspace_stamp 2>/dev/null || true)"
+    if [[ -z "$current_hash" ]]; then
+        return 1
+    fi
+    PRE_VERIFY_STAMP_HASH="$current_hash"
     if [[ "$saved_hash" == "$current_hash" ]]; then
-        echo "Skipping full verify: working tree matches last verified stamp (${saved_mode}:${saved_tsc}:${current_hash:0:12})."
+        echo "Skipping full verify: working tree matches last verified stamp (full=${saved_full} cross=${saved_cross} tsc=${saved_tsc} app_nodef=${saved_app_nodef} wasm32=${saved_wasm32} ${current_hash:0:12})."
         return 0
     fi
     return 1
@@ -990,40 +1339,78 @@ write_verify_stamp() {
     if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         return 0
     fi
-    local mode="default"
-    if [[ "$FULL_MODE" == "true" ]]; then
-        mode="full"
-    elif [[ "$ran_cross" == "true" ]]; then
-        mode="cross"
+    if [[ -z "$PRE_VERIFY_STAMP_HASH" ]]; then
+        return 0
     fi
-    local tsc_tag="tsc_opt"
-    if [[ "$REQUIRE_TSC" == "true" ]] || resolve_tsc_binary >/dev/null 2>&1; then
-        tsc_tag="tsc_req"
+    local post_hash=""
+    post_hash="$(compute_workspace_stamp 2>/dev/null || true)"
+    if [[ -z "$post_hash" ]]; then
+        return 0
     fi
-    local current_hash
-    current_hash="$(compute_workspace_stamp)"
-    mkdir -p "$(dirname "$VERIFY_STAMP_FILE")"
-    printf '%s:%s:%s\n' "$mode" "$tsc_tag" "$current_hash" > "$VERIFY_STAMP_FILE"
+    if [[ "$post_hash" != "$PRE_VERIFY_STAMP_HASH" ]]; then
+        echo "NOTE: Working tree changed during verification; skipping ${VERIFY_STAMP_FILE} write." >&2
+        rm -f "$VERIFY_STAMP_FILE"
+        return 0
+    fi
+
+    local full_bit="0"
+    local cross_bit="0"
+    local tsc_bit="0"
+    local app_nodef_bit="0"
+    local wasm32_bit="0"
+    [[ "$FULL_MODE" == "true" ]] && full_bit="1"
+    [[ "$ran_cross" == "true" ]] && cross_bit="1"
+    if [[ "$REQUIRE_TSC" == "true" ]] || ensure_tsc_resolved; then
+        tsc_bit="1"
+    fi
+    [[ "$CHECK_APP_NO_DEFAULT_FEATURES" == "true" ]] && app_nodef_bit="1"
+    if ((${#PLUGIN_WASM_MANIFESTS[@]} == 0)) || has_rust_target "wasm32-unknown-unknown"; then
+        wasm32_bit="1"
+    fi
+
+    local stamp_dir tmp_stamp
+    stamp_dir="$(dirname "$VERIFY_STAMP_FILE")"
+    mkdir -p "$stamp_dir"
+    tmp_stamp="$(mktemp "${stamp_dir}/.verify-stamp-XXXXXX")"
+    if ! printf 'v2:full=%s:cross=%s:tsc=%s:app_nodef=%s:wasm32=%s:%s\n' \
+        "$full_bit" "$cross_bit" "$tsc_bit" "$app_nodef_bit" "$wasm32_bit" "$post_hash" > "$tmp_stamp" \
+        || ! mv -f "$tmp_stamp" "$VERIFY_STAMP_FILE"; then
+        rm -f "$tmp_stamp"
+        return 1
+    fi
 }
 
 run_scoped_wasm_checks() {
     local include_doc="$1"
-    local manifest="plugins/core/app-pdf/wasm/Cargo.toml"
-    if [[ ! -f "$manifest" ]]; then
+    if ((${#PLUGIN_WASM_MANIFESTS[@]} == 0)); then
         return 0
     fi
     local quiet_args=()
     [[ "$QUIET_MODE" == "true" ]] && quiet_args=(-q)
-    echo "[scope] Checking app-pdf/wasm fmt, Clippy, and tests..."
-    run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path "$manifest" -- --check
-    run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
+
+    local has_wasm32=false
     if has_rust_target "wasm32-unknown-unknown"; then
-        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
+        has_wasm32=true
+    elif [[ "$REQUIRE_WASM_TARGET" == "true" ]]; then
+        echo "Target wasm32-unknown-unknown is required (--full / CI). Install with: rustup target add wasm32-unknown-unknown" >&2
+        return 1
+    else
+        echo "WARNING: Skipping wasm32-unknown-unknown Clippy checks (target not installed)." >&2
     fi
-    if [[ "$include_doc" == "true" ]]; then
-        RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-deps
-    fi
-    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-fail-fast
+
+    local manifest
+    for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
+        echo "[scope] Checking ${manifest} fmt, Clippy, and tests..."
+        run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt --manifest-path "$manifest" -- --check
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --all-targets -- -D warnings
+        if [[ "$has_wasm32" == "true" ]]; then
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --target wasm32-unknown-unknown -- -D warnings
+        fi
+        if [[ "$include_doc" == "true" ]]; then
+            RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-deps
+        fi
+        run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" --manifest-path "$manifest" --target-dir "$WASM_TARGET_DIR" --no-fail-fast
+    done
 }
 
 run_scoped_verification() {
@@ -1035,6 +1422,12 @@ run_scoped_verification() {
     fi
 
     local scope_args=(--mode "$SCOPE_MODE")
+    if [[ "$CHANGED_MODE" == "true" ]]; then
+        scope_args+=(--changed)
+    fi
+    if [[ "$CROSS_MODE" == "true" ]]; then
+        scope_args+=(--cross)
+    fi
     if [[ -n "$SINCE_REF" ]]; then
         scope_args+=(--since "$SINCE_REF")
     fi
@@ -1053,12 +1446,12 @@ run_scoped_verification() {
     done
 
     if [[ "$EXPLAIN_SCOPE" == "true" ]]; then
-        "${PYTHON_CMD[@]}" scripts/impact-scope.py "${scope_args[@]}" --format summary
+        run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" scripts/impact-scope.py "${scope_args[@]}" --format summary
         return $?
     fi
 
     local scope_records=""
-    scope_records="$("${PYTHON_CMD[@]}" scripts/impact-scope.py "${scope_args[@]}" --format shell)"
+    scope_records="$(run_with_timeout "$RULES_TIMEOUT_SECS" "${PYTHON_CMD[@]}" scripts/impact-scope.py "${scope_args[@]}" --format shell)"
 
     local check_full_rules=false
     local run_tsc=false
@@ -1104,10 +1497,18 @@ run_scoped_verification() {
     done <<<"$scope_records"
 
     if [[ "$CHANGED_MODE" == "true" ]] && ((${#changed_paths[@]} == 0 && ${#SCOPED_CRATES[@]} == 0 && ${#SCOPED_FRONTENDS[@]} == 0 && ${#SCOPED_PLUGINS[@]} == 0)); then
-        if [[ -n "$SINCE_REF" ]]; then
+        if [[ "$STAGED_MODE" == "true" && -n "$SINCE_REF" ]]; then
+            echo "No modified files detected since '${SINCE_REF}' or in staged index (--staged --since)."
+        elif [[ "$STAGED_MODE" == "true" ]]; then
+            echo "No staged changes detected (--staged)."
+        elif [[ -n "$SINCE_REF" ]]; then
             echo "No modified files detected since '${SINCE_REF}' or in working tree (--changed --since)."
         else
             echo "No modified or untracked workspace files detected (--changed)."
+        fi
+        if [[ "$E2E_MODE" == "true" ]]; then
+            echo "[scope] Running Chromium E2E smoke checks..."
+            run_frontend_e2e
         fi
         return 0
     fi
@@ -1140,7 +1541,15 @@ run_scoped_verification() {
         has_rust_track=true
     fi
 
-    run_scoped_js_rules_track() {
+    # Pre-warm cached tool probes before forking parallel subshells.
+    if [[ "$run_tsc" == "true" ]]; then
+        ensure_tsc_resolved || true
+    fi
+    if [[ "$has_rust_track" == "true" ]]; then
+        load_installed_rust_targets
+    fi
+
+    run_scoped_static_checks() {
         if [[ "$check_full_rules" == "true" ]]; then
             echo "[scope] Running full repository rules check..."
             run_python_rules_check
@@ -1152,18 +1561,26 @@ run_scoped_verification() {
             echo "[scope] Checking shell syntax (${#shell_checks[@]} script(s))..."
             run_shell_syntax_check "${shell_checks[@]}"
         fi
-        if ((${#script_tests[@]} > 0)); then
-            echo "[scope] Running ${#script_tests[@]} Python script test suite(s)..."
-            run_python_script_tests "${script_tests[@]}"
-        fi
         if [[ "$run_tsc" == "true" ]]; then
             echo "[scope] Running static JS type check..."
             run_js_typecheck
+        fi
+    }
+
+    run_scoped_dynamic_js_tests() {
+        if ((${#script_tests[@]} > 0)); then
+            echo "[scope] Running ${#script_tests[@]} Python script test suite(s)..."
+            run_python_script_tests "${script_tests[@]}"
         fi
         if ((${#js_tests[@]} > 0)); then
             echo "[scope] Running ${#js_tests[@]} targeted frontend test suite(s)..."
             run_frontend_tests "${js_tests[@]}"
         fi
+    }
+
+    run_scoped_js_rules_track() {
+        run_scoped_static_checks
+        run_scoped_dynamic_js_tests
     }
 
     run_scoped_rust_track() {
@@ -1179,10 +1596,10 @@ run_scoped_verification() {
             done
             echo "[scope] Checking Rust fmt and Clippy for: ${rust_crates[*]}..."
             run_with_timeout "$RULES_TIMEOUT_SECS" cargo fmt "${pkg_args[@]}" -- --check
-            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${pkg_args[@]}" --all-targets -- -D warnings
+            run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" "${pkg_args[@]}" --all-targets -- -D warnings
 
             for crate in "${no_default_crates[@]}"; do
-                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy -p "$crate" --no-default-features --all-targets -- -D warnings
+                run_with_timeout "$STEP_TIMEOUT_SECS" cargo clippy "${quiet_args[@]}" -p "$crate" --no-default-features --all-targets -- -D warnings
             done
 
             if ((${#cross_clippy_crates[@]} > 0)); then
@@ -1195,10 +1612,11 @@ run_scoped_verification() {
                     doc_args+=(-p "$crate")
                 done
                 echo "[scope] Checking Rust documentation for: ${rustdoc_crates[*]}..."
-                RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${doc_args[@]}" --no-deps
+                RUSTDOCFLAGS="-D warnings" run_with_timeout "$STEP_TIMEOUT_SECS" cargo doc "${quiet_args[@]}" "${doc_args[@]}" --no-deps
             fi
 
             local full_test_pkg_args=()
+            local filtered_crates_unique=()
             local crate_has_filter
             local idx
             for crate in "${rust_crates[@]}"; do
@@ -1211,6 +1629,8 @@ run_scoped_verification() {
                 done
                 if [[ "$crate_has_filter" == "false" ]]; then
                     full_test_pkg_args+=(-p "$crate")
+                else
+                    filtered_crates_unique+=("$crate")
                 fi
             done
 
@@ -1219,14 +1639,28 @@ run_scoped_verification() {
                 run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" "${full_test_pkg_args[@]}" --lib --tests --no-fail-fast
             fi
 
-            for ((idx = 0; idx < ${#filter_crates[@]}; idx++)); do
-                local target_crate="${filter_crates[$idx]}"
-                local target_filter="${filter_values[$idx]}"
-                echo "[scope] Running filtered Rust tests (-p ${target_crate} ${target_filter})..."
-                if [[ "$target_filter" == "wasm_runtime::" ]]; then
-                    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" -p "$target_crate" --lib "$target_filter" --no-fail-fast
-                else
-                    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" -p "$target_crate" --test integration "$target_filter" --no-fail-fast
+            # Batch per-crate filters into one cargo test invocation per target kind (--lib vs --test integration).
+            local target_crate lib_filters int_filters
+            for target_crate in "${filtered_crates_unique[@]}"; do
+                lib_filters=()
+                int_filters=()
+                for ((idx = 0; idx < ${#filter_crates[@]}; idx++)); do
+                    if [[ "${filter_crates[$idx]}" != "$target_crate" ]]; then
+                        continue
+                    fi
+                    if [[ "${filter_values[$idx]}" == "wasm_runtime::" ]]; then
+                        lib_filters+=("${filter_values[$idx]}")
+                    else
+                        int_filters+=("${filter_values[$idx]}")
+                    fi
+                done
+                if ((${#lib_filters[@]} > 0)); then
+                    echo "[scope] Running filtered Rust lib tests (-p ${target_crate}: ${lib_filters[*]})..."
+                    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" -p "$target_crate" --lib --no-fail-fast -- "${lib_filters[@]}"
+                fi
+                if ((${#int_filters[@]} > 0)); then
+                    echo "[scope] Running filtered Rust integration tests (-p ${target_crate}: ${int_filters[*]})..."
+                    run_with_timeout "$STEP_TIMEOUT_SECS" cargo test "${quiet_args[@]}" -p "$target_crate" --test integration --no-fail-fast -- "${int_filters[@]}"
                 fi
             done
         fi
@@ -1238,6 +1672,15 @@ run_scoped_verification() {
         fi
     }
 
+    local has_static_js=false
+    if [[ "$check_full_rules" == "true" || "$run_tsc" == "true" ]] || ((${#rule_paths[@]} > 0 || ${#shell_checks[@]} > 0)); then
+        has_static_js=true
+    fi
+    local has_dynamic_js=false
+    if ((${#script_tests[@]} > 0 || ${#js_tests[@]} > 0)); then
+        has_dynamic_js=true
+    fi
+
     if [[ "$has_js_track" == "true" && "$has_rust_track" == "true" && "$SERIAL_MODE" != "true" ]]; then
         local scope_log_dir
         scope_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-scope-XXXXXX")"
@@ -1245,12 +1688,8 @@ run_scoped_verification() {
         local rust_log="${scope_log_dir}/rust.log"
         local js_pid="" rust_pid=""
         cleanup_scoped_parallel() {
-            if [[ -n "${js_pid:-}" ]] && kill -0 "$js_pid" 2>/dev/null; then
-                kill "$js_pid" 2>/dev/null || true
-            fi
-            if [[ -n "${rust_pid:-}" ]] && kill -0 "$rust_pid" 2>/dev/null; then
-                kill "$rust_pid" 2>/dev/null || true
-            fi
+            kill_process_tree "${js_pid:-}"
+            kill_process_tree "${rust_pid:-}"
             if [[ -n "${scope_log_dir:-}" && -d "$scope_log_dir" ]]; then
                 rm -rf "$scope_log_dir"
             fi
@@ -1277,7 +1716,9 @@ run_scoped_verification() {
 
         local js_rc=0 rust_rc=0
         wait "$js_pid" || js_rc=$?
+        js_pid=""
         wait "$rust_pid" || rust_rc=$?
+        rust_pid=""
 
         if ((js_rc != 0)); then
             echo "=== FAILED SCOPED JS/RULES TRACK (exit ${js_rc}) ===" >&2
@@ -1300,13 +1741,70 @@ run_scoped_verification() {
             if [[ "$QUIET_MODE" != "true" ]]; then
                 cat "$rust_log"
             else
-                grep -E '^(\[scope\]|Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:|test result:)' "$rust_log" || true
+                grep -E '^(\[scope\]|WARNING:|NOTE:|test result:)' "$rust_log" || true
             fi
         fi
         trap - EXIT INT TERM
         rm -rf "$scope_log_dir"
         if ((js_rc != 0 || rust_rc != 0)); then
             echo "Scoped verification failed in $((SECONDS - start_sec))s (JS/Rules exit=${js_rc}, Rust exit=${rust_rc})." >&2
+            return 1
+        fi
+    elif [[ "$has_js_track" == "true" && "$has_rust_track" == "false" && "$has_static_js" == "true" && "$has_dynamic_js" == "true" && "$SERIAL_MODE" != "true" && "$IS_WINDOWS_HOST" != "true" ]]; then
+        local scope_log_dir
+        scope_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-scope-js-XXXXXX")"
+        local static_log="${scope_log_dir}/static.log"
+        local dynamic_log="${scope_log_dir}/dynamic.log"
+        local static_pid="" dynamic_pid=""
+        cleanup_scoped_js_parallel() {
+            kill_process_tree "${static_pid:-}"
+            kill_process_tree "${dynamic_pid:-}"
+            if [[ -n "${scope_log_dir:-}" && -d "$scope_log_dir" ]]; then
+                rm -rf "$scope_log_dir"
+            fi
+        }
+        on_scoped_js_signal() {
+            local exit_code="$1"
+            trap - EXIT INT TERM
+            cleanup_scoped_js_parallel
+            exit "$exit_code"
+        }
+        trap cleanup_scoped_js_parallel EXIT
+        trap 'on_scoped_js_signal 130' INT
+        trap 'on_scoped_js_signal 143' TERM
+        (
+            set -euo pipefail
+            run_scoped_static_checks
+        ) >"$static_log" 2>&1 &
+        static_pid=$!
+        (
+            set -euo pipefail
+            run_scoped_dynamic_js_tests
+        ) >"$dynamic_log" 2>&1 &
+        dynamic_pid=$!
+
+        local static_rc=0 dynamic_rc=0
+        wait "$static_pid" || static_rc=$?
+        static_pid=""
+        wait "$dynamic_pid" || dynamic_rc=$?
+        dynamic_pid=""
+
+        if ((static_rc != 0)); then
+            echo "=== FAILED SCOPED STATIC/RULES TRACK (exit ${static_rc}) ===" >&2
+            [[ -f "$static_log" ]] && cat "$static_log" >&2
+        elif [[ -f "$static_log" ]]; then
+            cat "$static_log"
+        fi
+        if ((dynamic_rc != 0)); then
+            echo "=== FAILED SCOPED JS/SCRIPT TESTS TRACK (exit ${dynamic_rc}) ===" >&2
+            [[ -f "$dynamic_log" ]] && cat "$dynamic_log" >&2
+        elif [[ -f "$dynamic_log" ]]; then
+            cat "$dynamic_log"
+        fi
+        trap - EXIT INT TERM
+        rm -rf "$scope_log_dir"
+        if ((static_rc != 0 || dynamic_rc != 0)); then
+            echo "Scoped verification failed in $((SECONDS - start_sec))s (Static exit=${static_rc}, Tests exit=${dynamic_rc})." >&2
             return 1
         fi
     else
@@ -1341,6 +1839,146 @@ run_step() {
     echo "  -> OK (${elapsed}s)"
 }
 
+print_track_summary() {
+    local title="$1"
+    local rc="$2"
+    local log_file="$3"
+    if ((rc != 0)); then
+        echo "=== FAILED TRACK: ${title} (exit ${rc}) ===" >&2
+        if [[ -f "$log_file" ]]; then
+            cat "$log_file" >&2
+        else
+            echo "(track log unavailable: ${log_file})" >&2
+        fi
+        return 0
+    fi
+    if [[ ! -f "$log_file" ]]; then
+        return 0
+    fi
+    if [[ "$QUIET_MODE" != "true" ]]; then
+        cat "$log_file"
+        return 0
+    fi
+    grep -E '^(\[(JS/Rules|Rust|Fast)|  -> OK|Track |Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:|Skipping static JS type check)' "$log_file" || true
+}
+
+run_fast_parallel() {
+    resolve_python_cmd
+    ensure_tsc_resolved || true
+
+    local fast_log_dir
+    fast_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-fast-XXXXXX")"
+    local static_log="${fast_log_dir}/static.log"
+    local script_log="${fast_log_dir}/scripts.log"
+    local frontend_log="${fast_log_dir}/frontend.log"
+    local static_pid="" script_pid="" frontend_pid=""
+
+    cleanup_fast_parallel() {
+        kill_process_tree "${static_pid:-}"
+        kill_process_tree "${script_pid:-}"
+        kill_process_tree "${frontend_pid:-}"
+        if [[ -n "${fast_log_dir:-}" && -d "$fast_log_dir" ]]; then
+            rm -rf "$fast_log_dir"
+        fi
+    }
+    on_fast_parallel_signal() {
+        local exit_code="$1"
+        trap - EXIT INT TERM
+        cleanup_fast_parallel
+        exit "$exit_code"
+    }
+    trap cleanup_fast_parallel EXIT
+    trap 'on_fast_parallel_signal 130' INT
+    trap 'on_fast_parallel_signal 143' TERM
+
+    if [[ "$IS_WINDOWS_HOST" == "true" ]]; then
+        echo "Running fast verification (parallel tracks: Static/Scripts + Frontend)..."
+        (
+            set -euo pipefail
+            t0=$SECONDS
+            echo "[Fast 1/2] Repository rules, shell syntax, Rust fmt, tsc, and script tests..."
+            run_python_rules_check
+            run_shell_syntax_check
+            run_rust_fmt_checks
+            run_js_typecheck
+            run_python_script_tests
+            echo "  -> OK ($((SECONDS - t0))s)"
+        ) >"$static_log" 2>&1 &
+        static_pid=$!
+        (
+            set -euo pipefail
+            t0=$SECONDS
+            echo "[Fast 2/2] Frontend test suites..."
+            run_frontend_tests
+            echo "  -> OK ($((SECONDS - t0))s)"
+        ) >"$frontend_log" 2>&1 &
+        frontend_pid=$!
+
+        local static_rc=0 frontend_rc=0
+        wait "$static_pid" || static_rc=$?
+        static_pid=""
+        wait "$frontend_pid" || frontend_rc=$?
+        frontend_pid=""
+
+        print_track_summary "Static/Scripts" "$static_rc" "$static_log"
+        print_track_summary "Frontend" "$frontend_rc" "$frontend_log"
+        trap - EXIT INT TERM
+        rm -rf "$fast_log_dir"
+        if ((static_rc != 0 || frontend_rc != 0)); then
+            echo "Fast verification failed in $((SECONDS - TOTAL_START))s (Static/Scripts exit=${static_rc}, Frontend exit=${frontend_rc})." >&2
+            return 1
+        fi
+    else
+        echo "Running fast verification (parallel tracks: Static + Scripts + Frontend)..."
+        (
+            set -euo pipefail
+            t0=$SECONDS
+            echo "[Fast 1/3] Repository rules, shell syntax, Rust fmt, and static JS type check..."
+            run_python_rules_check
+            run_shell_syntax_check
+            run_rust_fmt_checks
+            run_js_typecheck
+            echo "  -> OK ($((SECONDS - t0))s)"
+        ) >"$static_log" 2>&1 &
+        static_pid=$!
+        (
+            set -euo pipefail
+            t0=$SECONDS
+            echo "[Fast 2/3] Python script tests..."
+            run_python_script_tests
+            echo "  -> OK ($((SECONDS - t0))s)"
+        ) >"$script_log" 2>&1 &
+        script_pid=$!
+        (
+            set -euo pipefail
+            t0=$SECONDS
+            echo "[Fast 3/3] Frontend test suites..."
+            run_frontend_tests
+            echo "  -> OK ($((SECONDS - t0))s)"
+        ) >"$frontend_log" 2>&1 &
+        frontend_pid=$!
+
+        local static_rc=0 script_rc=0 frontend_rc=0
+        wait "$static_pid" || static_rc=$?
+        static_pid=""
+        wait "$script_pid" || script_rc=$?
+        script_pid=""
+        wait "$frontend_pid" || frontend_rc=$?
+        frontend_pid=""
+
+        print_track_summary "Static" "$static_rc" "$static_log"
+        print_track_summary "Scripts" "$script_rc" "$script_log"
+        print_track_summary "Frontend" "$frontend_rc" "$frontend_log"
+        trap - EXIT INT TERM
+        rm -rf "$fast_log_dir"
+        if ((static_rc != 0 || script_rc != 0 || frontend_rc != 0)); then
+            echo "Fast verification failed in $((SECONDS - TOTAL_START))s (Static exit=${static_rc}, Scripts exit=${script_rc}, Frontend exit=${frontend_rc})." >&2
+            return 1
+        fi
+    fi
+    echo "Fast verification passed in $((SECONDS - TOTAL_START))s."
+}
+
 discover_plugin_wasm_manifests
 
 if [[ "$HAS_SCOPED_TARGETS" == "true" ]]; then
@@ -1349,14 +1987,23 @@ if [[ "$HAS_SCOPED_TARGETS" == "true" ]]; then
 fi
 
 if [[ "$FAST_MODE" == "true" ]]; then
-    TOTAL_STEPS=4
-    run_step "Checking repository rules, hygiene, and shell syntax" run_rules_and_shell_checks
-    run_step "Checking Rust formatting" run_rust_fmt_checks
-    run_step "Running frontend tests" run_frontend_tests
-    run_step "Running static JS type check" run_js_typecheck
-    echo "Fast verification passed in $((SECONDS - TOTAL_START))s."
+    if [[ "$SERIAL_MODE" == "true" ]]; then
+        TOTAL_STEPS=4
+        run_step "Checking repository rules, hygiene, and shell syntax" run_rules_and_shell_checks
+        run_step "Checking Rust formatting" run_rust_fmt_checks
+        run_step "Running frontend tests" run_frontend_tests
+        run_step "Running static JS type check" run_js_typecheck
+        echo "Fast verification passed in $((SECONDS - TOTAL_START))s."
+    else
+        run_fast_parallel
+    fi
     exit 0
 fi
+
+# Pre-warm cached probes in parent shell before evaluating stamps or spawning tracks.
+resolve_python_cmd
+load_installed_rust_targets
+ensure_tsc_resolved || true
 
 SHOULD_RUN_CROSS=false
 if [[ "$CROSS_MODE" == "true" ]]; then
@@ -1374,6 +2021,10 @@ if check_verify_stamp "$SHOULD_RUN_CROSS"; then
         run_frontend_e2e
     fi
     exit 0
+fi
+
+if [[ -z "$PRE_VERIFY_STAMP_HASH" ]] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    PRE_VERIFY_STAMP_HASH="$(compute_workspace_stamp 2>/dev/null || true)"
 fi
 
 if [[ "$SERIAL_MODE" == "true" ]]; then
@@ -1405,12 +2056,8 @@ LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stratomicon-verify-XXXXXX")"
 JS_PID=""
 RUST_PID=""
 cleanup_parallel_verify() {
-    if [[ -n "$JS_PID" ]] && kill -0 "$JS_PID" 2>/dev/null; then
-        kill "$JS_PID" 2>/dev/null || true
-    fi
-    if [[ -n "$RUST_PID" ]] && kill -0 "$RUST_PID" 2>/dev/null; then
-        kill "$RUST_PID" 2>/dev/null || true
-    fi
+    kill_process_tree "${JS_PID:-}"
+    kill_process_tree "${RUST_PID:-}"
     if [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]]; then
         rm -rf "$LOG_DIR"
     fi
@@ -1495,33 +2142,18 @@ RUST_PID=$!
 JS_RC=0
 RUST_RC=0
 wait "$JS_PID" || JS_RC=$?
+JS_PID=""
 wait "$RUST_PID" || RUST_RC=$?
-
-print_track_summary() {
-    local title="$1"
-    local rc="$2"
-    local log_file="$3"
-    if ((rc != 0)); then
-        echo "=== FAILED TRACK: ${title} (exit ${rc}) ===" >&2
-        if [[ -f "$log_file" ]]; then
-            cat "$log_file" >&2
-        else
-            echo "(track log unavailable: ${log_file})" >&2
-        fi
-        return 0
-    fi
-    if [[ ! -f "$log_file" ]]; then
-        return 0
-    fi
-    if [[ "$QUIET_MODE" != "true" ]]; then
-        cat "$log_file"
-        return 0
-    fi
-    grep -E '^(\[(JS/Rules|Rust)|  -> OK|Track |Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:)' "$log_file" || true
-}
+RUST_PID=""
 
 print_track_summary "JS/Rules" "$JS_RC" "$JS_LOG"
 print_track_summary "Rust" "$RUST_RC" "$RUST_LOG"
+
+trap - EXIT INT TERM
+if [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]]; then
+    rm -rf "$LOG_DIR"
+fi
+LOG_DIR=""
 
 if ((JS_RC != 0 || RUST_RC != 0)); then
     echo "Verification failed in $((SECONDS - TOTAL_START))s (JS/Rules exit=${JS_RC}, Rust exit=${RUST_RC})." >&2

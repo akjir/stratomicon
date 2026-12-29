@@ -345,6 +345,27 @@ class ImpactScopeGitDiffTests(unittest.TestCase):
         self.assertEqual(agent_scope["changed_paths"], [".agents/skills/wt-task/SKILL.md"])
         self.assertEqual(agent_scope["rule_paths"], [".agents/skills/wt-task/SKILL.md"])
 
+    def test_changed_flag_merges_git_changes_with_explicit_scope_and_cross_flag(self) -> None:
+        graph_js = self.repo_dir / "plugins" / "core" / "app-graph" / "ui" / "app-graph.js"
+        graph_js.write_text("export const graph = 2;\n", encoding="utf-8", newline="\n")
+
+        # Without --changed, explicit --crate stays manual-only and omits working-tree edits.
+        crate_only = run_impact(self.repo_dir, "--mode", "task", "--crate", "plugin")
+        self.assertEqual(crate_only["changed_paths"], [])
+        self.assertEqual(crate_only["js_tests"], [])
+        self.assertEqual(crate_only["rust_crates"], ["stratomicon-plugin"])
+        self.assertEqual(crate_only["cross_clippy_crates"], [])
+
+        # With --changed, Git working-tree changes merge with explicit --crate.
+        merged = run_impact(self.repo_dir, "--mode", "task", "--changed", "--crate", "plugin")
+        self.assertIn("plugins/core/app-graph/ui/app-graph.js", merged["changed_paths"])
+        self.assertEqual(merged["js_tests"], ["tests/frontend/app_graph.test.mjs"])
+        self.assertEqual(merged["rust_crates"], ["stratomicon-plugin"])
+
+        # With --cross, all impacted Rust crates enter cross_clippy_crates.
+        cross = run_impact(self.repo_dir, "--mode", "task", "--crate", "plugin", "--cross")
+        self.assertEqual(cross["cross_clippy_crates"], ["stratomicon-plugin"])
+
 
 if __name__ == "__main__":
     unittest.main()
