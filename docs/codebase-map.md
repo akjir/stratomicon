@@ -49,7 +49,7 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `app-docs` | Documents | `0.41.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
 | `app-gallery` | Gallery | `0.9.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
-| `app-graph` | Graph | `0.8.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
+| `app-graph` | Graph | `0.10.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-images` | Images | `0.22.0` | `core` | `false` | [`plugins/core/app-images/plugin.nom`](../plugins/core/app-images/plugin.nom) |
 | `app-log` | Diagnostic logs | `0.14.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
 | `app-pdf` | PDF viewer | `0.16.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
