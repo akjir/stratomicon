@@ -24,6 +24,8 @@
  *   onOpenNode: (node: GraphViewNode, options: { newWindow: boolean }) => void,
  *   onSelectAndCenterNode: (nodeId: string) => void,
  *   onTogglePinNode: (nodeId: string) => void,
+ *   onUnpinAll?: () => void,
+ *   pinnedCount?: number,
  *   selectedNodeId: string | null,
  *   viewModel: GraphViewModel,
  *   windowState: GraphWindowState,
@@ -39,6 +41,8 @@ export function renderInspectorDrawer(options) {
         onOpenNode,
         onSelectAndCenterNode,
         onTogglePinNode,
+        onUnpinAll,
+        pinnedCount = 0,
         selectedNodeId,
         viewModel,
         windowState,
@@ -55,7 +59,15 @@ export function renderInspectorDrawer(options) {
             : null;
 
     if (selectedNode === null) {
-        renderSummaryInspector(root, documentObject, viewModel, windowState, onSelectAndCenterNode);
+        renderSummaryInspector(
+            root,
+            documentObject,
+            viewModel,
+            windowState,
+            onSelectAndCenterNode,
+            pinnedCount,
+            onUnpinAll
+        );
         container.replaceChildren(root);
         return;
     }
@@ -342,7 +354,9 @@ function renderSummaryInspector(
     documentObject,
     viewModel,
     windowState,
-    onSelectAndCenterNode
+    onSelectAndCenterNode,
+    pinnedCount = 0,
+    onUnpinAll = undefined
 ) {
     const summarySection = buildDrawerSection(
         documentObject,
@@ -391,7 +405,15 @@ function renderSummaryInspector(
             String(viewModel.facets.unresolvedLinkCount)
         );
     }
+    if (pinnedCount > 0) {
+        appendDetailPair(documentObject, metricsList, "Pinned nodes", String(pinnedCount));
+    }
     summarySection.appendChild(metricsList);
+    if (pinnedCount > 0 && typeof onUnpinAll === "function") {
+        summarySection.appendChild(
+            buildActionButton(documentObject, `Unpin all (${pinnedCount})`, onUnpinAll)
+        );
+    }
     root.appendChild(summarySection);
 
     const keySection = buildDrawerSection(documentObject, "Visual encoding");

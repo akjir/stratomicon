@@ -10,6 +10,7 @@ import {
     BASE_NODE_RADIUS,
     MAX_NODE_RADIUS,
     SPATIAL_GRID_CELL_SIZE,
+    capturePinnedPositions,
     computeNodeRadius,
     createLayoutState,
     ensureSpatialHitGrid,
@@ -21,6 +22,7 @@ import {
     stepLayoutSimulation,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
+    unpinAllLayoutNodes,
 } from "./graph_physics.js";
 
 /** @typedef {import("./graph_physics.js").GraphLayoutState} GraphLayoutState */
@@ -43,6 +45,7 @@ import {
  */
 
 export {
+    capturePinnedPositions,
     computeNodeRadius,
     createLayoutState,
     markLayoutPositionsDirty,
@@ -52,6 +55,7 @@ export {
     stepLayoutSimulation,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
+    unpinAllLayoutNodes,
 };
 
 export const MAX_CAMERA_ZOOM = 8.0;

@@ -17,6 +17,7 @@ import {
     selectVisibleLabels,
 } from "./graph_canvas_render.js";
 import {
+    capturePinnedPositions,
     createInitialCamera,
     createLayoutState,
     fitCameraToBounds,
@@ -25,6 +26,7 @@ import {
     stepLayoutSimulation,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
+    unpinAllLayoutNodes,
     zoomCameraAtScreenPoint,
 } from "./graph_layout.js";
 import { isReducedMotionActive } from "./graph_theme.js";
@@ -45,8 +47,9 @@ const ZOOM_BUTTON_FACTOR = 1.24;
  *   documentObject: Document,
  *   getPalette: () => Readonly<GraphThemePalette>,
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
+ *   onCameraChanged?: () => void,
  *   onNodeContextMenu: (node: GraphViewNode, clientX: number, clientY: number, event?: Event) => void,
- *   onNodePinnedChanged?: (nodeId: string, pinned: boolean) => void,
+ *   onNodePinnedChanged?: (nodeId: string, pinned: boolean, coord?: { x: number, y: number }) => void,
  *   onOpenNode: (node: GraphViewNode, options: { newWindow: boolean }) => void,
  *   onPhysicsStateChanged?: (paused: boolean) => void,
  *   onSelectNode: (nodeId: string | null) => void,
@@ -58,6 +61,7 @@ export function createGraphCanvasController(options) {
         documentObject,
         getPalette,
         globalObject,
+        onCameraChanged,
         onNodeContextMenu,
         onNodePinnedChanged,
         onOpenNode,
@@ -253,6 +257,7 @@ export function createGraphCanvasController(options) {
     const fitView = () => {
         camera = fitCameraToBounds(layout, viewport);
         needsAutoFit = false;
+        onCameraChanged?.();
         renderFrame();
     };
 
@@ -265,6 +270,7 @@ export function createGraphCanvasController(options) {
             viewport.height * 0.5,
             factor
         );
+        onCameraChanged?.();
         renderFrame();
     };
 
@@ -277,12 +283,15 @@ export function createGraphCanvasController(options) {
         camera.x = layoutNode.x;
         camera.y = layoutNode.y;
         camera.zoom = Math.max(camera.zoom, 1.05);
+        onCameraChanged?.();
         renderFrame();
     };
 
-    const setPaused = (paused) => {
+    const setPaused = (paused, pauseOptions = null) => {
         layout.paused = Boolean(paused);
-        onPhysicsStateChanged?.(layout.paused);
+        if (pauseOptions?.silent !== true) {
+            onPhysicsStateChanged?.(layout.paused);
+        }
         if (layout.paused) {
             cancelScheduledFrame();
         } else if (!layout.settled) {
@@ -303,6 +312,7 @@ export function createGraphCanvasController(options) {
         getViewport: () => viewport,
         globalObject,
         layout,
+        onCameraChanged,
         onNodeContextMenu,
         onNodePinnedChanged,
         onOpenNode,
@@ -335,6 +345,7 @@ export function createGraphCanvasController(options) {
     syncCanvasDimensions();
 
     return {
+        capturePinnedPositions: () => capturePinnedPositions(layout),
         centerOnNode,
         dispose() {
             if (disposed) {
@@ -357,12 +368,32 @@ export function createGraphCanvasController(options) {
         fitView,
         getCamera: () => ({ ...camera }),
         getLayoutState: () => layout,
+        getNodePosition(nodeId) {
+            const nodeIndex = layout.nodeIndexById.get(nodeId);
+            if (nodeIndex === undefined) {
+                return null;
+            }
+            const node = layout.nodes[nodeIndex];
+            return { x: node.x, y: node.y };
+        },
         isNodePinned(nodeId) {
             const nodeIndex = layout.nodeIndexById.get(nodeId);
             return nodeIndex !== undefined ? layout.nodes[nodeIndex].pinned : false;
         },
         isPaused: () => layout.paused,
         redraw() {
+            renderFrame();
+        },
+        setCamera(nextCamera) {
+            if (!nextCamera || typeof nextCamera !== "object") {
+                return;
+            }
+            camera = {
+                x: Number.isFinite(nextCamera.x) ? nextCamera.x : camera.x,
+                y: Number.isFinite(nextCamera.y) ? nextCamera.y : camera.y,
+                zoom: Number.isFinite(nextCamera.zoom) ? nextCamera.zoom : camera.zoom,
+            };
+            needsAutoFit = false;
             renderFrame();
         },
         setPaused,
@@ -392,14 +423,16 @@ export function createGraphCanvasController(options) {
             if (nodeIndex === undefined) {
                 return false;
             }
-            layout.nodes[nodeIndex].pinned = !layout.nodes[nodeIndex].pinned;
-            if (!layout.nodes[nodeIndex].pinned && !layout.paused) {
+            const node = layout.nodes[nodeIndex];
+            node.pinned = !node.pinned;
+            onNodePinnedChanged?.(node.id, node.pinned, { x: node.x, y: node.y });
+            if (!node.pinned && !layout.paused) {
                 reheatLayout(layout, 0.3);
                 requestFrame();
             } else {
                 renderFrame();
             }
-            return layout.nodes[nodeIndex].pinned;
+            return node.pinned;
         },
         trimMemory(trimOptions = null) {
             clearEdgeDrawBuffers(edgeDrawBuffers);
@@ -408,6 +441,16 @@ export function createGraphCanvasController(options) {
                 canvasElement.width = 0;
                 canvasElement.height = 0;
             }
+        },
+        unpinAll() {
+            const clearedCount = unpinAllLayoutNodes(layout);
+            if (clearedCount > 0) {
+                renderFrame();
+                if (!layout.paused && !layout.settled) {
+                    requestFrame();
+                }
+            }
+            return clearedCount;
         },
         update(nextViewModel, updateOptions) {
             currentViewModel = nextViewModel;
@@ -425,16 +468,30 @@ export function createGraphCanvasController(options) {
                 nextViewModel.nodes,
                 nextViewModel.edges,
                 updateOptions.mode,
-                { preservePositions: updateOptions.preservePositions }
+                {
+                    pinnedPositions: updateOptions.pinnedPositions ?? null,
+                    preservePositions: updateOptions.preservePositions,
+                }
             );
 
+            const restoredCamera = updateOptions.restoredCamera ?? null;
             const preservePaused = updateOptions.preservePositions !== false && layout.paused;
 
-            if (updateOptions.autoFit || (!updateOptions.preservePositions && topologyChanged)) {
+            if (restoredCamera !== null) {
+                camera = {
+                    x: restoredCamera.x,
+                    y: restoredCamera.y,
+                    zoom: restoredCamera.zoom,
+                };
+                needsAutoFit = false;
+            } else if (
+                updateOptions.autoFit ||
+                (!updateOptions.preservePositions && topologyChanged)
+            ) {
                 needsAutoFit = true;
             }
 
-            if (preservePaused) {
+            if (preservePaused || (restoredCamera !== null && layout.paused)) {
                 if (needsAutoFit && layout.nodes.length > 0) {
                     camera = fitCameraToBounds(layout, viewport);
                     needsAutoFit = false;
@@ -445,7 +502,7 @@ export function createGraphCanvasController(options) {
 
             if (isReducedMotionActive(documentObject, globalObject) || context2d === null) {
                 settleLayoutSynchronously(layout, 90, draggedNodeId);
-                if (needsAutoFit) {
+                if (needsAutoFit && restoredCamera === null) {
                     camera = fitCameraToBounds(layout, viewport);
                     needsAutoFit = false;
                 }

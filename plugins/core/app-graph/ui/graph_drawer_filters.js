@@ -3,19 +3,20 @@
 
 /**
  * Safe-DOM Left `Filters and groups` `WindowShell` drawer renderer for the optional Core
- * `app-graph` plugin. Keeps both the search input and custom color-group builder form
- * persistently mounted so typing or toggling filters never drops focus or unsaved drafts.
+ * `app-graph` plugin. Keeps the search input, custom color-group builder form, and group preset
+ * controls persistently mounted so typing or toggling filters never drops focus or drafts.
  */
 
 import {
-    MAX_COLOR_GROUPS,
-    ROOT_FOLDER_SENTINEL,
-    hasActiveGraphFilters,
-} from "./graph_state.js";
-import { GRAPH_COLOR_SLOT_LABELS, GRAPH_COLOR_SLOTS } from "./graph_theme.js";
+    mountPersistentGroupsAndPresets,
+    syncGroupsAndPresetsSection,
+} from "./graph_drawer_groups.js";
+import { ROOT_FOLDER_SENTINEL, hasActiveGraphFilters } from "./graph_state.js";
 
+/** @typedef {import("./graph_drawer_groups.js").MountedGroupsAndPresetsState} MountedGroupsAndPresetsState */
 /** @typedef {import("./graph_model.js").GraphLegendItem} GraphLegendItem */
 /** @typedef {import("./graph_model.js").GraphViewModel} GraphViewModel */
+/** @typedef {import("./graph_presets.js").GraphGroupPreset} GraphGroupPreset */
 /** @typedef {import("./graph_state.js").GraphColorByMode} GraphColorByMode */
 /** @typedef {import("./graph_state.js").GraphGroupCriterion} GraphGroupCriterion */
 /** @typedef {import("./graph_state.js").GraphWindowState} GraphWindowState */
@@ -24,15 +25,23 @@ import { GRAPH_COLOR_SLOT_LABELS, GRAPH_COLOR_SLOTS } from "./graph_theme.js";
 /**
  * @typedef {{
  *   container: HTMLElement,
+ *   defaultPresetId: string | null,
  *   documentObject: Document,
  *   onAddColorGroup: (draft: { colorToken: GraphColorSlot, kind: GraphGroupCriterion, value: string }) => void,
+ *   onApplyPreset: (presetId: string) => void,
  *   onCycleGroupColor: (groupId: string) => void,
+ *   onDeletePreset: (presetId: string) => void,
+ *   onEditColorGroup: (groupId: string, patch: { colorToken: GraphColorSlot, kind: GraphGroupCriterion, label: string, value: string }) => boolean,
  *   onLegendClick: (item: GraphLegendItem) => void,
+ *   onMoveColorGroup: (groupId: string, delta: number) => void,
  *   onPatchState: (patch: Partial<GraphWindowState>) => void,
  *   onRemoveColorGroup: (groupId: string) => void,
  *   onResetFilters: () => void,
+ *   onSavePreset: (name: string) => string | null,
+ *   onSetDefaultPreset: (presetId: string | null) => void,
  *   onToggleGroupSolo: (groupId: string) => void,
  *   onToggleGroupVisibility: (groupId: string) => void,
+ *   presets: ReadonlyArray<GraphGroupPreset>,
  *   viewModel: GraphViewModel,
  *   windowState: GraphWindowState,
  * }} FiltersDrawerRenderOptions
@@ -40,17 +49,12 @@ import { GRAPH_COLOR_SLOT_LABELS, GRAPH_COLOR_SLOTS } from "./graph_theme.js";
 
 /**
  * @typedef {{
- *   builderForm: HTMLFormElement,
- *   colorSelect: HTMLSelectElement,
- *   criterionSelect: HTMLSelectElement,
  *   dynamicHost: HTMLDivElement,
- *   groupListHost: HTMLDivElement,
+ *   groupsAndPresets: MountedGroupsAndPresetsState,
  *   latestOptions: FiltersDrawerRenderOptions,
  *   resetHost: HTMLDivElement,
  *   root: HTMLDivElement,
  *   searchInput: HTMLInputElement,
- *   syncCriterionPlaceholder: () => void,
- *   valueInput: HTMLInputElement,
  * }} MountedFiltersDrawerState
  */
 
@@ -62,21 +66,12 @@ const COLOR_BY_OPTIONS = Object.freeze([
     ["folder", "Folder"],
 ]);
 
-/** @type {ReadonlyArray<readonly [GraphGroupCriterion, string]>} */
-const GROUP_CRITERION_OPTIONS = Object.freeze([
-    ["directive", "Directive"],
-    ["tag", "Tag prefix"],
-    ["folder", "Folder path"],
-    ["stub", "Stub (0 blocks)"],
-    ["orphan", "Orphan (0 links)"],
-]);
-
 /** @type {WeakMap<HTMLElement, MountedFiltersDrawerState>} */
 const mountedDrawerBindings = new WeakMap();
 
 /**
  * Renders or updates the Left `Filters and groups` drawer inside an `app-graph:graph` window.
- * Preserves mounted `<input>` and custom group builder `<form>` elements across re-renders.
+ * Preserves mounted search, custom group builder, and preset form elements across re-renders.
  * @param {FiltersDrawerRenderOptions} options Drawer rendering dependencies.
  */
 export function renderFiltersAndGroupsDrawer(options) {
@@ -106,9 +101,7 @@ export function renderFiltersAndGroupsDrawer(options) {
         )
     );
 
-    renderCustomGroupRows(documentObject, mounted.groupListHost, options);
-    mounted.builderForm.hidden = windowState.colorGroups.length >= MAX_COLOR_GROUPS;
-    mounted.syncCriterionPlaceholder();
+    syncGroupsAndPresetsSection(documentObject, mounted.groupsAndPresets, options);
 
     if (hasActiveGraphFilters(windowState)) {
         const resetButton = documentObject.createElement("button");
@@ -122,15 +115,6 @@ export function renderFiltersAndGroupsDrawer(options) {
     }
 }
 
-/**
- * Builds the Color-by selector and interactive Legend section in the Left drawer.
- * @param {Document} documentObject DOM factory.
- * @param {GraphViewModel} viewModel Current view model.
- * @param {GraphWindowState} windowState Active window state.
- * @param {(patch: Partial<GraphWindowState>) => void} onPatchState State patch callback.
- * @param {(item: GraphLegendItem) => void} onLegendClick Legend click handler.
- * @returns {HTMLElement}
- */
 function buildColorByAndLegendSection(
     documentObject,
     viewModel,
@@ -192,12 +176,6 @@ function buildColorByAndLegendSection(
     return section;
 }
 
-/**
- * Creates a standard labeled section wrapper inside a `WindowShell` drawer.
- * @param {Document} documentObject DOM factory.
- * @param {string} title Section heading.
- * @returns {HTMLDivElement}
- */
 function buildDrawerSection(documentObject, title) {
     const section = documentObject.createElement("div");
     section.className = "app-graph-drawer-section";
@@ -210,14 +188,6 @@ function buildDrawerSection(documentObject, title) {
     return section;
 }
 
-/**
- * Builds the Directive, Tag, and Folder quick facet filter selectors in the Left drawer.
- * @param {Document} documentObject DOM factory.
- * @param {GraphViewModel} viewModel Current view model.
- * @param {GraphWindowState} windowState Active window state.
- * @param {(patch: Partial<GraphWindowState>) => void} onPatchState State patch callback.
- * @returns {HTMLElement}
- */
 function buildFacetFiltersSection(documentObject, viewModel, windowState, onPatchState) {
     const section = buildDrawerSection(documentObject, "Facet filters");
 
@@ -269,17 +239,6 @@ function buildFacetFiltersSection(documentObject, viewModel, windowState, onPatc
     return section;
 }
 
-/**
- * Builds one `<select>` dropdown populated with facet items and tabular counts.
- * @param {Document} documentObject DOM factory.
- * @param {{
- *   allLabel: string,
- *   ariaLabel: string,
- *   items: ReadonlyArray<import("./graph_model.js").GraphFacetItem>,
- *   selectedValue: string,
- * }} config Dropdown configuration.
- * @returns {HTMLSelectElement}
- */
 function buildFacetSelect(documentObject, config) {
     const select = documentObject.createElement("select");
     select.className = "select-input app-graph-drawer-select";
@@ -315,14 +274,6 @@ function buildFacetSelect(documentObject, config) {
     return select;
 }
 
-/**
- * Builds the structural and display checkboxes with tabular counts in the Left drawer.
- * @param {Document} documentObject DOM factory.
- * @param {GraphViewModel} viewModel Current view model.
- * @param {GraphWindowState} windowState Active window state.
- * @param {(patch: Partial<GraphWindowState>) => void} onPatchState State patch callback.
- * @returns {HTMLElement}
- */
 function buildVisibilityTogglesSection(documentObject, viewModel, windowState, onPatchState) {
     const section = buildDrawerSection(documentObject, "Nodes and links");
     const list = documentObject.createElement("div");
@@ -396,12 +347,6 @@ function buildVisibilityTogglesSection(documentObject, viewModel, windowState, o
     return section;
 }
 
-/**
- * Returns true when an automatic legend row currently matches an active quick facet filter.
- * @param {GraphLegendItem} item Legend row.
- * @param {GraphWindowState} windowState Active window state.
- * @returns {boolean}
- */
 function isLegendItemActiveFilter(item, windowState) {
     if (item.groupId !== null) {
         return windowState.soloGroupId === item.groupId;
@@ -418,13 +363,6 @@ function isLegendItemActiveFilter(item, windowState) {
     return false;
 }
 
-/**
- * Mounts the persistent Left drawer shell (search input + dynamic slot + persistent custom group
- * builder + reset slot) once per container so form controls survive filter/search re-renders.
- * @param {Document} documentObject DOM factory.
- * @param {FiltersDrawerRenderOptions} initialOptions Initial render options.
- * @returns {MountedFiltersDrawerState}
- */
 function mountPersistentDrawerShell(documentObject, initialOptions) {
     const root = documentObject.createElement("div");
     root.className = "app-graph-drawer-body";
@@ -442,209 +380,32 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
     const dynamicHost = documentObject.createElement("div");
     dynamicHost.className = "app-graph-drawer-dynamic";
 
-    const groupsSection = buildDrawerSection(documentObject, "Color and filter groups");
-    const groupListHost = documentObject.createElement("div");
-    groupListHost.className = "app-graph-group-list-host";
-
-    const builderForm = documentObject.createElement("form");
-    builderForm.className = "app-graph-group-builder";
-
-    const criterionSelect = documentObject.createElement("select");
-    criterionSelect.className = "select-input app-graph-drawer-select";
-    criterionSelect.setAttribute("aria-label", "Group criterion");
-    for (const [value, label] of GROUP_CRITERION_OPTIONS) {
-        const option = documentObject.createElement("option");
-        option.value = value;
-        option.textContent = label;
-        criterionSelect.appendChild(option);
-    }
-
-    const valueInput = documentObject.createElement("input");
-    valueInput.type = "text";
-    valueInput.className = "text-input app-graph-drawer-input";
-    valueInput.setAttribute("aria-label", "Group match value");
-
-    const colorSelect = documentObject.createElement("select");
-    colorSelect.className = "select-input app-graph-drawer-select";
-    colorSelect.setAttribute("aria-label", "Group color");
-    for (const slot of GRAPH_COLOR_SLOTS) {
-        const option = documentObject.createElement("option");
-        option.value = slot;
-        option.textContent = GRAPH_COLOR_SLOT_LABELS[slot];
-        colorSelect.appendChild(option);
-    }
-    colorSelect.value =
-        GRAPH_COLOR_SLOTS[initialOptions.windowState.colorGroups.length % GRAPH_COLOR_SLOTS.length];
-
-    const addButton = documentObject.createElement("button");
-    addButton.type = "submit";
-    addButton.className = "btn";
-    addButton.textContent = "Add group";
-
-    builderForm.append(criterionSelect, valueInput, colorSelect, addButton);
-    groupsSection.append(groupListHost, builderForm);
+    const groupsAndPresets = mountPersistentGroupsAndPresets(documentObject, initialOptions);
 
     const resetHost = documentObject.createElement("div");
     resetHost.className = "app-graph-reset-host";
 
-    root.append(searchSection, dynamicHost, groupsSection, resetHost);
+    root.append(
+        searchSection,
+        dynamicHost,
+        groupsAndPresets.groupsSection,
+        groupsAndPresets.presetsSection,
+        resetHost
+    );
 
     /** @type {MountedFiltersDrawerState} */
     const state = {
-        builderForm,
-        colorSelect,
-        criterionSelect,
         dynamicHost,
-        groupListHost,
+        groupsAndPresets,
         latestOptions: initialOptions,
         resetHost,
         root,
         searchInput,
-        syncCriterionPlaceholder: () => {},
-        valueInput,
     };
-
-    const syncCriterionPlaceholder = () => {
-        const kind = /** @type {GraphGroupCriterion} */ (criterionSelect.value);
-        const needsValue = kind !== "stub" && kind !== "orphan";
-        valueInput.hidden = !needsValue;
-        valueInput.required = needsValue;
-        const facets = state.latestOptions.viewModel.facets;
-        if (kind === "directive") {
-            valueInput.placeholder = facets.directives[0]?.key ?? "document";
-        } else if (kind === "tag") {
-            valueInput.placeholder = facets.tags[0]?.label ?? "project/alpha";
-        } else if (kind === "folder") {
-            valueInput.placeholder =
-                facets.folders.find((item) => item.key !== ROOT_FOLDER_SENTINEL)?.label ?? "notes";
-        } else {
-            valueInput.placeholder = "";
-        }
-    };
-    state.syncCriterionPlaceholder = syncCriterionPlaceholder;
 
     searchInput.addEventListener("input", () => {
         state.latestOptions.onPatchState({ searchQuery: searchInput.value });
     });
 
-    criterionSelect.addEventListener("change", () => {
-        if (criterionSelect.value === "stub" || criterionSelect.value === "orphan") {
-            valueInput.value = "";
-        }
-        syncCriterionPlaceholder();
-    });
-
-    builderForm.addEventListener("submit", (event) => {
-        event.preventDefault();
-        const kind = /** @type {GraphGroupCriterion} */ (criterionSelect.value);
-        const rawValue = valueInput.value.trim();
-        if (
-            (kind === "directive" || kind === "tag" || kind === "folder") &&
-            rawValue.length === 0
-        ) {
-            return;
-        }
-        const previousCount = state.latestOptions.windowState.colorGroups.length;
-        state.latestOptions.onAddColorGroup({
-            colorToken: /** @type {GraphColorSlot} */ (colorSelect.value),
-            kind,
-            value: rawValue,
-        });
-        const nextCount = state.latestOptions.windowState.colorGroups.length;
-        if (nextCount > previousCount) {
-            valueInput.value = "";
-            colorSelect.value = GRAPH_COLOR_SLOTS[nextCount % GRAPH_COLOR_SLOTS.length];
-        }
-    });
-
-    syncCriterionPlaceholder();
     return state;
-}
-
-/**
- * Renders the custom color/filter group rows inside the dedicated list host.
- * @param {Document} documentObject DOM factory.
- * @param {HTMLElement} groupListHost Dedicated list container.
- * @param {FiltersDrawerRenderOptions} options Active drawer options.
- */
-function renderCustomGroupRows(documentObject, groupListHost, options) {
-    const {
-        onCycleGroupColor,
-        onRemoveColorGroup,
-        onToggleGroupSolo,
-        onToggleGroupVisibility,
-        viewModel,
-        windowState,
-    } = options;
-
-    if (windowState.colorGroups.length === 0) {
-        const emptyHint = documentObject.createElement("p");
-        emptyHint.className = "app-graph-drawer-hint";
-        emptyHint.textContent =
-            "Add rules to color or filter documents by directive, tag, folder, stub, or orphan status.";
-        groupListHost.replaceChildren(emptyHint);
-        return;
-    }
-
-    const list = documentObject.createElement("div");
-    list.className = "app-graph-group-list";
-    for (const rule of windowState.colorGroups) {
-        const row = documentObject.createElement("div");
-        row.className = "app-graph-group-row";
-        if (!rule.visible) {
-            row.classList.add("is-hidden-group");
-        }
-        if (windowState.soloGroupId === rule.id) {
-            row.classList.add("is-solo-group");
-        }
-
-        const swatchButton = documentObject.createElement("button");
-        swatchButton.type = "button";
-        swatchButton.className = "app-graph-swatch-btn";
-        swatchButton.dataset.graphColor = rule.colorToken;
-        swatchButton.title = "Cycle group color";
-        swatchButton.setAttribute("aria-label", `Cycle color for ${rule.label}`);
-        swatchButton.addEventListener("click", () => onCycleGroupColor(rule.id));
-
-        const labelSpan = documentObject.createElement("span");
-        labelSpan.className = "app-graph-group-label";
-        labelSpan.textContent = rule.label;
-
-        const matchCount = documentObject.createElement("span");
-        matchCount.className = "app-graph-count-pill";
-        matchCount.textContent = String(viewModel.groupMatchCounts.get(rule.id) ?? 0);
-
-        const visibilityButton = documentObject.createElement("button");
-        visibilityButton.type = "button";
-        visibilityButton.className = "btn btn-xs";
-        visibilityButton.textContent = rule.visible ? "Hide" : "Show";
-        visibilityButton.setAttribute("aria-pressed", String(!rule.visible));
-        visibilityButton.addEventListener("click", () => onToggleGroupVisibility(rule.id));
-
-        const soloButton = documentObject.createElement("button");
-        soloButton.type = "button";
-        soloButton.className = "btn btn-xs";
-        const isSolo = windowState.soloGroupId === rule.id;
-        soloButton.textContent = isSolo ? "Unsolo" : "Solo";
-        soloButton.setAttribute("aria-pressed", String(isSolo));
-        soloButton.addEventListener("click", () => onToggleGroupSolo(rule.id));
-
-        const removeButton = documentObject.createElement("button");
-        removeButton.type = "button";
-        removeButton.className = "btn btn-xs";
-        removeButton.textContent = "Remove";
-        removeButton.setAttribute("aria-label", `Remove group ${rule.label}`);
-        removeButton.addEventListener("click", () => onRemoveColorGroup(rule.id));
-
-        row.append(
-            swatchButton,
-            labelSpan,
-            matchCount,
-            visibilityButton,
-            soloButton,
-            removeButton
-        );
-        list.appendChild(row);
-    }
-    groupListHost.replaceChildren(list);
 }

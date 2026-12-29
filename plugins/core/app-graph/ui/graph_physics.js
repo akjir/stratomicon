@@ -96,6 +96,31 @@ const VELOCITY_DAMPING = 0.74;
 const VELOCITY_SETTLE_EPSILON = 0.08;
 
 /**
+ * Captures all currently pinned layout node coordinates as a bounded JSON-safe coordinate map.
+ * @param {GraphLayoutState} layout Active layout state.
+ * @param {number} [maxEntries] Optional cap on exported pins.
+ * @returns {Record<string, { x: number, y: number }>}
+ */
+export function capturePinnedPositions(layout, maxEntries = 256) {
+    /** @type {Record<string, { x: number, y: number }>} */
+    const pins = Object.create(null);
+    let count = 0;
+    for (const node of layout.nodes) {
+        if (count >= maxEntries) {
+            break;
+        }
+        if (node.pinned && Number.isFinite(node.x) && Number.isFinite(node.y)) {
+            pins[node.id] = {
+                x: Math.round(node.x * 10) / 10,
+                y: Math.round(node.y * 10) / 10,
+            };
+            count += 1;
+        }
+    }
+    return pins;
+}
+
+/**
  * Computes the visual world radius for a node based on link degree and center status.
  * @param {Pick<GraphViewNode, "degree" | "isCenter">} node Node metrics.
  * @returns {number}
@@ -260,16 +285,23 @@ export function stepLayoutSimulation(layout, deltaSeconds = 1 / 60, draggedNodeI
 /**
  * Reconciles the layout simulation with an updated set of visible nodes and edges, preserving
  * coordinates and pin flags for surviving nodes while deterministically seeding new arrivals
- * and annotating mutual bidirectional edge pairs.
+ * (honoring persisted `pinnedPositions` when provided) and annotating mutual bidirectional edges.
  * @param {GraphLayoutState} layout Layout state mutated in place.
  * @param {ReadonlyArray<GraphViewNode>} viewNodes Visible graph nodes.
  * @param {ReadonlyArray<LinkGraphEdge>} viewEdges Visible graph edges.
  * @param {"global" | "local"} mode Active graph mode.
- * @param {{ preservePositions?: boolean }} [options] Reconciliation options.
+ * @param {{
+ *   pinnedPositions?: Record<string, { x: number, y: number }> | null,
+ *   preservePositions?: boolean,
+ * }} [options] Reconciliation options.
  * @returns {{ topologyChanged: boolean }}
  */
 export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, options = {}) {
     const preservePositions = options.preservePositions !== false && layout.mode === mode;
+    const pinnedPositions =
+        options.pinnedPositions && typeof options.pinnedPositions === "object"
+            ? options.pinnedPositions
+            : null;
     /** @type {Map<string, LayoutNode>} */
     const previousById = new Map();
     if (preservePositions) {
@@ -318,12 +350,22 @@ export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, opti
         let velocityY = 0;
         let pinned = false;
 
+        const savedPin =
+            pinnedPositions !== null && Object.hasOwn(pinnedPositions, viewNode.id)
+                ? pinnedPositions[viewNode.id]
+                : null;
+
         if (previous) {
             x = previous.x;
             y = previous.y;
             velocityX = previous.velocityX;
             velocityY = previous.velocityY;
             pinned = previous.pinned;
+        } else if (savedPin && Number.isFinite(savedPin.x) && Number.isFinite(savedPin.y)) {
+            structureChanged = true;
+            x = savedPin.x;
+            y = savedPin.y;
+            pinned = true;
         } else {
             structureChanged = true;
             const seeded = seedInitialNodePosition(
@@ -422,6 +464,26 @@ export function syncLayoutWithViewModel(layout, viewNodes, viewEdges, mode, opti
 export function trimLayoutScratchBuffers(layout) {
     layout.scratch = null;
     layout.hitGridVersion = -1;
+}
+
+/**
+ * Clears the `pinned` flag on every layout node, reheats the simulation when active, and
+ * returns the number of nodes that were unpinned.
+ * @param {GraphLayoutState} layout Active layout state.
+ * @returns {number}
+ */
+export function unpinAllLayoutNodes(layout) {
+    let clearedCount = 0;
+    for (const node of layout.nodes) {
+        if (node.pinned) {
+            node.pinned = false;
+            clearedCount += 1;
+        }
+    }
+    if (clearedCount > 0 && !layout.paused) {
+        reheatLayout(layout, 0.35);
+    }
+    return clearedCount;
 }
 
 function applyEdgeSpringForces(nodes, edges, stepFactor) {

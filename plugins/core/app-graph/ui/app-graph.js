@@ -18,6 +18,7 @@ import {
     APP_GRAPH_SETTINGS_SECTION_ID,
     APP_GRAPH_WINDOW_TYPE_ID,
     DEFAULT_GRAPH_PREFERENCES,
+    GRAPH_STATE_SCHEMA_VERSION,
     normalizeGraphPreferences,
     readGraphPreferences,
 } from "./graph_model.js";
@@ -342,7 +343,7 @@ export async function activate(context) {
                 capture: () => workspaceController.captureState(),
                 resetToDefault: () => workspaceController.resetState(),
                 restore: (saved) => workspaceController.applySavedState(saved),
-                version: 1,
+                version: GRAPH_STATE_SCHEMA_VERSION,
             })
         );
     }

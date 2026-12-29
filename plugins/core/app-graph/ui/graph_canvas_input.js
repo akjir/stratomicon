@@ -43,8 +43,9 @@ const ZOOM_BUTTON_FACTOR = 1.24;
  *   getViewport: () => GraphViewport,
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
  *   layout: GraphLayoutState,
+ *   onCameraChanged?: () => void,
  *   onNodeContextMenu: (node: GraphViewNode, clientX: number, clientY: number, event?: Event) => void,
- *   onNodePinnedChanged?: (nodeId: string, pinned: boolean) => void,
+ *   onNodePinnedChanged?: (nodeId: string, pinned: boolean, coord?: { x: number, y: number }) => void,
  *   onOpenNode: (node: GraphViewNode, options: { newWindow: boolean }) => void,
  *   onSelectNode: (nodeId: string | null) => void,
  *   renderFrame: () => void,
@@ -71,6 +72,7 @@ export function createGraphCanvasInputController(options) {
         getViewport,
         globalObject,
         layout,
+        onCameraChanged,
         onNodeContextMenu,
         onNodePinnedChanged,
         onOpenNode,
@@ -241,6 +243,7 @@ export function createGraphCanvasInputController(options) {
                         midpoint.y,
                         nextDistance / previousPinchDistance
                     );
+                    onCameraChanged?.();
                     renderFrame();
                 }
                 previousPinchDistance = nextDistance;
@@ -264,7 +267,10 @@ export function createGraphCanvasInputController(options) {
                     setLayoutNodePosition(layout, nodeIndex, worldPoint.x, worldPoint.y);
                     if (dragPinnedOnMove && !layoutNode.pinned) {
                         layoutNode.pinned = true;
-                        onNodePinnedChanged?.(layoutNode.id, true);
+                        onNodePinnedChanged?.(layoutNode.id, true, {
+                            x: layoutNode.x,
+                            y: layoutNode.y,
+                        });
                     }
                     hideTooltip();
                     if (!layout.paused && !isReducedMotionActive(documentObject, globalObject)) {
@@ -294,6 +300,7 @@ export function createGraphCanvasInputController(options) {
             lastPointerX = localPoint.x;
             lastPointerY = localPoint.y;
             hideTooltip();
+            onCameraChanged?.();
             renderFrame();
             return;
         }
@@ -340,13 +347,23 @@ export function createGraphCanvasInputController(options) {
             return;
         }
 
-        if (wasDragging && releasedNodeId !== null && !layout.paused) {
-            if (isReducedMotionActive(documentObject, globalObject)) {
-                reheatLayout(layout, 0.18);
-                settleLayoutSynchronously(layout, 30, null);
-                renderFrame();
-            } else {
-                requestFrame();
+        if (wasDragging && releasedNodeId !== null) {
+            const releasedIndex = layout.nodeIndexById.get(releasedNodeId);
+            if (releasedIndex !== undefined && layout.nodes[releasedIndex].pinned) {
+                const pinnedNode = layout.nodes[releasedIndex];
+                onNodePinnedChanged?.(pinnedNode.id, true, {
+                    x: pinnedNode.x,
+                    y: pinnedNode.y,
+                });
+            }
+            if (!layout.paused) {
+                if (isReducedMotionActive(documentObject, globalObject)) {
+                    reheatLayout(layout, 0.18);
+                    settleLayoutSynchronously(layout, 30, null);
+                    renderFrame();
+                } else {
+                    requestFrame();
+                }
             }
             return;
         }
@@ -408,6 +425,7 @@ export function createGraphCanvasInputController(options) {
         const camera = getCamera();
         const viewport = getViewport();
         zoomCameraAtScreenPoint(camera, viewport, localPoint.x, localPoint.y, factor);
+        onCameraChanged?.();
         const hitNode = hitTestNode(
             layout,
             camera,

@@ -1407,3 +1407,264 @@ test("app-graph hides tooltip on wheel zoom, preserves custom group builder inpu
     assert.equal(canvas.width, 640, "Restoring trimmed tile must reallocate canvas width");
     assert.equal(canvas.height, 360, "Restoring trimmed tile must reallocate canvas height");
 });
+
+test("app-graph v2 session persistence restores camera, paused physics, pinned nodes, unpin-all, group reorder/edit, datalist, and default cross-window presets", async (t) => {
+    const harness = createFakeGraphHarness();
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const provider = harness.getRegisteredStateProvider();
+    assert.equal(provider.version, 2, "app-graph must register version: 2 state provider");
+
+    // Legacy version: 1 payload must fail closed (return false) per pre-1.0 policy.
+    const legacyResult = provider.restore({ data: { windows: {} }, version: 1 });
+    assert.equal(legacyResult, false, "Mismatched state schema version must return false");
+
+    const mounted = harness.mountWindow("graph-v06-1");
+    await flushMicrotasks();
+
+    const filtersRoot = mounted.drawers.left.get("filters").container;
+    const inspectorRoot = mounted.drawers.right.get("inspector").container;
+    const canvas = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "CANVAS"
+    )[0];
+    assert.ok(filtersRoot && inspectorRoot && canvas);
+
+    // 1. Live <datalist> facet suggestions update when switching group criterion.
+    const builderForm = findAllDescendants(
+        filtersRoot,
+        (element) => element.className === "app-graph-group-builder"
+    )[0];
+    const criterionSelect = findAllDescendants(
+        builderForm,
+        (element) => element.getAttribute?.("aria-label") === "Group criterion"
+    )[0];
+    const valueInput = findAllDescendants(
+        builderForm,
+        (element) => element.getAttribute?.("aria-label") === "Group match value"
+    )[0];
+    const listId = valueInput.getAttribute?.("list");
+    assert.ok(listId, "Group match value input must bind to a <datalist> ID");
+    const datalist = findAllDescendants(
+        filtersRoot,
+        (element) => element.tagName === "DATALIST" && element.id === listId
+    )[0];
+    assert.ok(datalist, "Left drawer must mount matching <datalist> element");
+    assert.ok(
+        datalist.children.some((opt) => opt.value === "document"),
+        "Directive datalist must suggest indexed directives"
+    );
+
+    criterionSelect.value = "tag";
+    criterionSelect.dispatchEvent({ type: "change" });
+    assert.ok(
+        datalist.children.some((opt) => opt.value === "project/alpha"),
+        "Tag datalist must suggest indexed tags"
+    );
+
+    // 2. Add two custom groups, reorder precedence via Move up, and inline edit a rule.
+    valueInput.value = "project/alpha";
+    builderForm.dispatchEvent({ preventDefault() {}, type: "submit" });
+
+    criterionSelect.value = "directive";
+    criterionSelect.dispatchEvent({ type: "change" });
+    valueInput.value = "document";
+    builderForm.dispatchEvent({ preventDefault() {}, type: "submit" });
+
+    const moveUpButtons = findAllDescendants(
+        filtersRoot,
+        (element) =>
+            element.tagName === "BUTTON" &&
+            String(element.getAttribute?.("aria-label") ?? "").startsWith("Move ") &&
+            String(element.getAttribute?.("aria-label") ?? "").endsWith(" up")
+    );
+    assert.equal(moveUpButtons.length, 2);
+    assert.equal(moveUpButtons[0].disabled, true, "First group Move up button must be disabled");
+    assert.equal(moveUpButtons[1].disabled, false, "Second group Move up button must be enabled");
+    moveUpButtons[1].dispatchEvent({ type: "click" });
+
+    let closeSnapshot = mounted.captureCloseState();
+    assert.equal(closeSnapshot.colorGroups[0].kind, "directive");
+    assert.equal(closeSnapshot.colorGroups[1].kind, "tag");
+
+    // Inline Edit on first group updates label and preserves rule ID.
+    const originalFirstId = closeSnapshot.colorGroups[0].id;
+    const editButton = findAllDescendants(
+        filtersRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Edit"
+    )[0];
+    assert.ok(editButton, "Each custom group row must expose an Edit button");
+    editButton.dispatchEvent({ type: "click" });
+
+    const editForm = findAllDescendants(
+        filtersRoot,
+        (element) => element.className === "app-graph-group-edit-form"
+    )[0];
+    assert.ok(editForm, "Clicking Edit must mount inline group edit form");
+    const editLabelInput = findAllDescendants(
+        editForm,
+        (element) => element.getAttribute?.("aria-label") === "Edit group label"
+    )[0];
+    assert.ok(editLabelInput);
+    editLabelInput.value = "Core docs";
+
+    // Filter re-renders while inline edit is open must preserve the active edit form and draft text.
+    const searchInput = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Filter graph nodes"
+    )[0];
+    assert.ok(searchInput);
+    searchInput.value = "Alpha";
+    searchInput.dispatchEvent({ type: "input" });
+    const editLabelInputAfter = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Edit group label"
+    )[0];
+    assert.ok(
+        editLabelInputAfter === editLabelInput && editLabelInputAfter.value === "Core docs",
+        "Re-renders must preserve active inline group edit form DOM and unsaved draft value"
+    );
+    searchInput.value = "";
+    searchInput.dispatchEvent({ type: "input" });
+
+    editForm.dispatchEvent({ preventDefault() {}, type: "submit" });
+
+    closeSnapshot = mounted.captureCloseState();
+    assert.equal(closeSnapshot.colorGroups[0].id, originalFirstId);
+    assert.equal(closeSnapshot.colorGroups[0].label, "Core docs");
+
+    // 3. Save preset, set as default, and verify newly spawned Graph window inherits it.
+    const presetNameInput = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Preset name"
+    )[0];
+    const presetSaveForm = findAllDescendants(
+        filtersRoot,
+        (element) => element.className === "app-graph-preset-save-form"
+    )[0];
+    assert.ok(presetNameInput && presetSaveForm);
+    presetNameInput.value = "Core focus";
+    presetSaveForm.dispatchEvent({ preventDefault() {}, type: "submit" });
+
+    const setDefaultButton = findAllDescendants(
+        filtersRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Set default"
+    )[0];
+    assert.ok(setDefaultButton);
+    setDefaultButton.dispatchEvent({ type: "click" });
+
+    const spawnedWindow = harness.mountWindow("graph-v06-2");
+    await flushMicrotasks();
+    const spawnedState = spawnedWindow.captureCloseState();
+    assert.equal(spawnedState.colorBy, "custom");
+    assert.equal(spawnedState.colorGroups.length, 2);
+    assert.equal(spawnedState.colorGroups[0].label, "Core docs");
+
+    // Apply preset onto a window with an active search query preserves searchQuery while loading preset groups.
+    const spawnedFilters = spawnedWindow.drawers.left.get("filters").container;
+    const spawnedSearch = findAllDescendants(
+        spawnedFilters,
+        (element) => element.getAttribute?.("aria-label") === "Filter graph nodes"
+    )[0];
+    spawnedSearch.value = "Alpha";
+    spawnedSearch.dispatchEvent({ type: "input" });
+    const applyPresetBtn = findAllDescendants(
+        spawnedFilters,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Apply"
+    )[0];
+    applyPresetBtn.dispatchEvent({ type: "click" });
+    assert.equal(spawnedWindow.captureCloseState().searchQuery, "Alpha");
+
+    // 4. Pin a node, pause physics, zoom camera, capture v2 state, and verify Unpin all.
+    const unpinAllBefore = findAllDescendants(
+        mounted.container,
+        (element) => element.className.includes("app-graph-unpin-all-btn")
+    )[0];
+    assert.ok(unpinAllBefore && unpinAllBefore.hidden === true);
+
+    const hubButton = findAllDescendants(
+        inspectorRoot,
+        (element) => element.className === "app-graph-neighbor-btn"
+    )[0];
+    assert.ok(hubButton);
+    hubButton.dispatchEvent({ type: "click" });
+    const pinButton = findAllDescendants(
+        inspectorRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Pin position"
+    )[0];
+    assert.ok(pinButton);
+    pinButton.dispatchEvent({ type: "click" });
+
+    assert.equal(unpinAllBefore.hidden, false, "Pinning a node must show Unpin all toolbar button");
+    assert.ok(unpinAllBefore.textContent.includes("1"));
+
+    const pauseButton = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Pause"
+    )[0];
+    assert.ok(pauseButton);
+    pauseButton.dispatchEvent({ type: "click" });
+
+    const zoomInButton = findAllDescendants(
+        mounted.container,
+        (element) => element.getAttribute?.("aria-label") === "Zoom in"
+    )[0];
+    zoomInButton.dispatchEvent({ type: "click" });
+
+    const capturedV2 = provider.capture();
+    assert.ok(Array.isArray(capturedV2.presets) && capturedV2.presets.length === 1);
+    assert.ok(capturedV2.defaultPresetId);
+    const savedWin1 = capturedV2.windows["graph-v06-1"];
+    assert.equal(savedWin1.physicsPaused, true);
+    assert.ok(savedWin1.camera && Number.isFinite(savedWin1.camera.zoom));
+    assert.equal(Object.keys(savedWin1.pinnedPositions).length, 1);
+
+    // Deleting the default preset removes it and clears defaultPresetId cleanly.
+    const deletePresetBtn = findAllDescendants(
+        filtersRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Delete"
+    )[0];
+    deletePresetBtn.dispatchEvent({ type: "click" });
+    const afterDelete = provider.capture();
+    assert.equal(afterDelete.presets.length, 0);
+    assert.equal(afterDelete.defaultPresetId, null);
+
+    // Click Unpin all and verify pin state clears.
+    unpinAllBefore.dispatchEvent({ type: "click" });
+    assert.equal(unpinAllBefore.hidden, true, "Unpin all must clear pins and hide itself");
+    assert.equal(Object.keys(mounted.captureCloseState().pinnedPositions).length, 0);
+
+    // 5. Restore captured v2 payload into a fresh plugin session without spurious dirty marks.
+    const harness2 = createFakeGraphHarness();
+    const pluginHandle2 = await activateAppGraph(harness2.context);
+    t.after(() => {
+        pluginHandle2.dispose();
+        disposePluginRuntime();
+    });
+    const provider2 = harness2.getRegisteredStateProvider();
+    const dirtyBeforeRestore = harness2.getStateDirtyCount();
+    const restoreOutcome = provider2.restore({ data: capturedV2, version: 2 });
+    assert.equal(restoreOutcome, true, "Valid version: 2 state restore must return true");
+
+    const restoredWin = harness2.mountWindow("graph-v06-1");
+    await flushMicrotasks();
+    assert.equal(
+        harness2.getStateDirtyCount(),
+        dirtyBeforeRestore,
+        "Mounting a restored paused window must not mark session state dirty"
+    );
+    const restoredSnapshot = restoredWin.captureCloseState();
+    assert.equal(restoredSnapshot.physicsPaused, true);
+    assert.equal(Object.keys(restoredSnapshot.pinnedPositions).length, 1);
+    assert.deepEqual(restoredSnapshot.camera, savedWin1.camera);
+
+    const resumeButton = findAllDescendants(
+        restoredWin.container,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Resume"
+    )[0];
+    assert.ok(resumeButton, "Restored paused window must show Resume in toolbar");
+});

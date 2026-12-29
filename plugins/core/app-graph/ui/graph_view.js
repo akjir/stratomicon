@@ -5,8 +5,8 @@
  * Multi-window `app-graph:graph` Tile Window controller coordinating global vault graphs,
  * local N-hop neighborhood graphs synced to the focused document (`shell:active-entity-changed`),
  * Left/Right `WindowShell` drawers, interactive Canvas 2D rendering, context menus, `15s`
- * hidden-tile memory trimming, Undo Close / workspace state persistence, and debounced
- * reactive `CoreEvent` updates.
+ * hidden-tile memory trimming, `version: 2` session state persistence (camera, physics pause,
+ * pinned coordinates, and vault-scoped reusable group presets), and debounced `CoreEvent` updates.
  */
 
 import { createGraphCanvasController } from "./graph_canvas.js";
@@ -14,14 +14,25 @@ import { renderFiltersAndGroupsDrawer } from "./graph_drawer_filters.js";
 import { renderInspectorDrawer } from "./graph_drawer_inspector.js";
 import {
     APP_GRAPH_WINDOW_TYPE_ID,
+    GRAPH_STATE_SCHEMA_VERSION,
     MAX_COLOR_GROUPS,
+    MAX_GROUP_PRESETS,
+    MAX_PINNED_NODES_PER_WINDOW,
+    applyGroupPresetToState,
     buildGraphViewModel,
     clampLocalHops,
     createColorGroupRule,
     createDefaultWindowState,
+    createGroupPreset,
+    moveColorGroupRule,
+    normalizeCameraState,
+    normalizeGraphPresetCatalog,
+    normalizePinnedPositions,
     normalizeWindowState,
     resetGraphFilters,
+    serializeGroupPreset,
     serializeWindowState,
+    updateColorGroupRule,
 } from "./graph_model.js";
 import { GRAPH_COLOR_SLOTS, readGraphThemePalette } from "./graph_theme.js";
 import {
@@ -32,6 +43,8 @@ import {
     syncWindowHeaderState,
 } from "./graph_toolbar.js";
 
+/** @typedef {import("./graph_model.js").GraphGroupPreset} GraphGroupPreset */
+/** @typedef {import("./graph_model.js").GraphPersistedCamera} GraphPersistedCamera */
 /** @typedef {import("./graph_model.js").GraphPreferences} GraphPreferences */
 /** @typedef {import("./graph_model.js").GraphViewModel} GraphViewModel */
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
@@ -39,14 +52,17 @@ import {
 /** @typedef {import("./graph_theme.js").GraphThemePalette} GraphThemePalette */
 /** @typedef {import("./graph_toolbar.js").GraphToolbarElements} GraphToolbarElements */
 
+const CAMERA_SAVE_DEBOUNCE_MS = 220;
 const EVENT_REFRESH_DEBOUNCE_MS = 140;
 const GRAPH_SELECT_FIELDS = Object.freeze(["tags"]);
 const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * @typedef {{
  *   activeCenterEntityId: string | null,
  *   bannerElement: HTMLDivElement,
+ *   cameraSaveTimerId: ReturnType<typeof setTimeout> | null,
  *   canvasController: ReturnType<typeof createGraphCanvasController>,
  *   container: HTMLElement,
  *   degradedMessage: string | null,
@@ -59,6 +75,7 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   isTileHidden: boolean,
  *   loadErrorMessage: string | null,
  *   loadGeneration: number,
+ *   pendingRestoredCamera: GraphPersistedCamera | null,
  *   rawGraph: LinkGraph | null,
  *   rootElement: HTMLDivElement,
  *   stageElement: HTMLDivElement,
@@ -89,6 +106,10 @@ export function createGraphWorkspaceController(options) {
     const openWindows = new Map();
     /** @type {Map<string, Record<string, unknown>>} */
     const savedWindowStates = new Map();
+    /** @type {Array<GraphGroupPreset>} */
+    let savedPresets = [];
+    /** @type {string | null} */
+    let defaultPresetId = null;
     /** @type {Readonly<ShellActiveEntityInfo> | null} */
     let activeEntity =
         typeof shell.getActiveEntity === "function" ? shell.getActiveEntity() : null;
@@ -123,10 +144,14 @@ export function createGraphWorkspaceController(options) {
         }
     };
 
-    const clearPaneHiddenTrimTimer = (pane) => {
+    const clearPaneTimers = (pane) => {
         if (pane.hiddenTileTrimTimerId !== null) {
             cancelTimeout(pane.hiddenTileTrimTimerId);
             pane.hiddenTileTrimTimerId = null;
+        }
+        if (pane.cameraSaveTimerId !== null) {
+            cancelTimeout(pane.cameraSaveTimerId);
+            pane.cameraSaveTimerId = null;
         }
     };
 
@@ -138,6 +163,80 @@ export function createGraphWorkspaceController(options) {
             return activeEntity?.entityId ?? null;
         }
         return pane.state.pinnedCenterEntityId ?? activeEntity?.entityId ?? null;
+    };
+
+    const getPanePinnedCount = (pane) => Object.keys(pane.state.pinnedPositions).length;
+
+    const syncPaneLiveRuntimeFields = (pane) => {
+        pane.state.camera =
+            pane.pendingRestoredCamera !== null
+                ? pane.pendingRestoredCamera
+                : normalizeCameraState(pane.canvasController.getCamera());
+        pane.state.physicsPaused = pane.canvasController.isPaused();
+        const livePins = pane.canvasController.capturePinnedPositions();
+        for (const [nodeId, coord] of Object.entries(livePins)) {
+            if (UNSAFE_OBJECT_KEYS.has(nodeId)) {
+                continue;
+            }
+            if (
+                Object.hasOwn(pane.state.pinnedPositions, nodeId) ||
+                Object.keys(pane.state.pinnedPositions).length < MAX_PINNED_NODES_PER_WINDOW
+            ) {
+                pane.state.pinnedPositions[nodeId] = coord;
+            }
+        }
+    };
+
+    const scheduleCameraStateSave = (pane) => {
+        pane.state.camera = normalizeCameraState(pane.canvasController.getCamera());
+        if (pane.cameraSaveTimerId !== null) {
+            cancelTimeout(pane.cameraSaveTimerId);
+        }
+        pane.cameraSaveTimerId = scheduleTimeout(() => {
+            pane.cameraSaveTimerId = null;
+            if (!disposed && openWindows.get(pane.windowId) === pane) {
+                pane.state.camera = normalizeCameraState(pane.canvasController.getCamera());
+                onStateChanged();
+            }
+        }, CAMERA_SAVE_DEBOUNCE_MS);
+    };
+
+    const handleNodePinnedChanged = (pane, nodeId, pinned, coord) => {
+        if (UNSAFE_OBJECT_KEYS.has(nodeId)) {
+            return;
+        }
+        if (pinned) {
+            const resolvedCoord = coord ?? pane.canvasController.getNodePosition(nodeId);
+            if (
+                resolvedCoord &&
+                Number.isFinite(resolvedCoord.x) &&
+                Number.isFinite(resolvedCoord.y)
+            ) {
+                const alreadyPinned = Object.hasOwn(pane.state.pinnedPositions, nodeId);
+                if (
+                    alreadyPinned ||
+                    Object.keys(pane.state.pinnedPositions).length < MAX_PINNED_NODES_PER_WINDOW
+                ) {
+                    pane.state.pinnedPositions[nodeId] = {
+                        x: Math.round(resolvedCoord.x * 10) / 10,
+                        y: Math.round(resolvedCoord.y * 10) / 10,
+                    };
+                }
+            }
+        } else if (Object.hasOwn(pane.state.pinnedPositions, nodeId)) {
+            delete pane.state.pinnedPositions[nodeId];
+        }
+        syncPaneChrome(pane);
+        syncInspectorDrawer(pane);
+        onStateChanged();
+    };
+
+    const unpinAllNodesInPane = (pane) => {
+        pane.canvasController.unpinAll();
+        pane.state.pinnedPositions = normalizePinnedPositions(null);
+        syncPaneChrome(pane);
+        syncInspectorDrawer(pane);
+        onStateChanged();
     };
 
     const openNodeDocument = (node, openOptions) => {
@@ -163,6 +262,7 @@ export function createGraphWorkspaceController(options) {
         pane.state.followFocused = false;
         pane.state.pinnedCenterEntityId = node.id;
         pane.state.selectedNodeId = node.id;
+        pane.pendingRestoredCamera = null;
         onStateChanged();
         void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
     };
@@ -181,7 +281,6 @@ export function createGraphWorkspaceController(options) {
         const pinned = pane.canvasController.isNodePinned(node.id);
         const togglePin = () => {
             pane.canvasController.toggleNodePin(node.id);
-            syncInspectorDrawer(pane);
         };
         /** @type {Array<ContextMenuItem>} */
         const items = [
@@ -266,6 +365,12 @@ export function createGraphWorkspaceController(options) {
         shell.showContextMenu(clientX, clientY, items);
     };
 
+    const syncAllFiltersDrawers = () => {
+        for (const pane of openWindows.values()) {
+            syncFiltersDrawer(pane);
+        }
+    };
+
     const syncPaneChrome = (pane) => {
         const centerEntityId = resolveEffectiveCenterId(pane);
         syncWindowHeaderState({
@@ -280,6 +385,7 @@ export function createGraphWorkspaceController(options) {
             centerEntityId,
             documentObject,
             paused: pane.canvasController.isPaused(),
+            pinnedCount: getPanePinnedCount(pane),
             state: pane.state,
             toolbar: pane.toolbar,
             viewModel: pane.viewModel,
@@ -331,6 +437,7 @@ export function createGraphWorkspaceController(options) {
         }
         renderFiltersAndGroupsDrawer({
             container: pane.filtersDrawerContainer,
+            defaultPresetId,
             documentObject,
             onAddColorGroup: (draft) => {
                 if (pane.state.colorGroups.length >= MAX_COLOR_GROUPS) {
@@ -350,6 +457,16 @@ export function createGraphWorkspaceController(options) {
                 onStateChanged();
                 recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
             },
+            onApplyPreset: (presetId) => {
+                const preset = savedPresets.find((item) => item.id === presetId);
+                if (!preset) {
+                    return;
+                }
+                pane.state = applyGroupPresetToState(pane.state, preset);
+                onStateChanged();
+                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+                shell.notify(`Applied preset "${preset.name}".`, "info");
+            },
             onCycleGroupColor: (groupId) => {
                 pane.state = {
                     ...pane.state,
@@ -365,6 +482,30 @@ export function createGraphWorkspaceController(options) {
                 };
                 onStateChanged();
                 recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+            },
+            onDeletePreset: (presetId) => {
+                const target = savedPresets.find((item) => item.id === presetId);
+                if (!target) {
+                    return;
+                }
+                savedPresets = savedPresets.filter((item) => item.id !== presetId);
+                if (defaultPresetId === presetId) {
+                    defaultPresetId = null;
+                }
+                onStateChanged();
+                syncAllFiltersDrawers();
+                shell.notify(`Deleted preset "${target.name}".`, "info");
+            },
+            onEditColorGroup: (groupId, patch) => {
+                const updated = updateColorGroupRule(pane.state.colorGroups, groupId, patch);
+                if (updated === null) {
+                    shell.notify("Enter a valid value for the group rule.", "warn");
+                    return false;
+                }
+                pane.state = { ...pane.state, colorGroups: updated };
+                onStateChanged();
+                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+                return true;
             },
             onLegendClick: (item) => {
                 if (item.groupId !== null) {
@@ -391,6 +532,14 @@ export function createGraphWorkspaceController(options) {
                     applyStatePatch(pane, { folderFilter: nextValue });
                 }
             },
+            onMoveColorGroup: (groupId, delta) => {
+                pane.state = {
+                    ...pane.state,
+                    colorGroups: moveColorGroupRule(pane.state.colorGroups, groupId, delta),
+                };
+                onStateChanged();
+                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
+            },
             onPatchState: (patch) => applyStatePatch(pane, patch),
             onRemoveColorGroup: (groupId) => {
                 pane.state = {
@@ -407,6 +556,51 @@ export function createGraphWorkspaceController(options) {
                 onStateChanged();
                 recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
             },
+            onSavePreset: (rawName) => {
+                const candidate = createGroupPreset(
+                    {
+                        colorBy: pane.state.colorBy,
+                        colorGroups: pane.state.colorGroups,
+                        name: rawName,
+                    },
+                    savedPresets.length
+                );
+                if (candidate === null) {
+                    shell.notify("Enter a valid preset name.", "warn");
+                    return null;
+                }
+                const existingIndex = savedPresets.findIndex(
+                    (item) => item.name.toLowerCase() === candidate.name.toLowerCase()
+                );
+                let savedId = candidate.id;
+                if (existingIndex >= 0) {
+                    savedId = savedPresets[existingIndex].id;
+                    savedPresets = savedPresets.map((item, index) =>
+                        index === existingIndex ? { ...candidate, id: savedId } : item
+                    );
+                } else {
+                    if (savedPresets.length >= MAX_GROUP_PRESETS) {
+                        shell.notify("Maximum group preset limit reached.", "warn");
+                        return null;
+                    }
+                    savedPresets = [...savedPresets, candidate];
+                }
+                onStateChanged();
+                syncAllFiltersDrawers();
+                shell.notify(`Saved preset "${candidate.name}".`, "success");
+                return savedId;
+            },
+            onSetDefaultPreset: (nextDefaultId) => {
+                if (
+                    nextDefaultId !== null &&
+                    !savedPresets.some((item) => item.id === nextDefaultId)
+                ) {
+                    return;
+                }
+                defaultPresetId = nextDefaultId;
+                onStateChanged();
+                syncAllFiltersDrawers();
+            },
             onToggleGroupSolo: (groupId) => {
                 pane.state = {
                     ...pane.state,
@@ -416,6 +610,7 @@ export function createGraphWorkspaceController(options) {
                 recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
             },
             onToggleGroupVisibility: (groupId) => toggleGroupVisibility(pane, groupId),
+            presets: savedPresets,
             viewModel: pane.viewModel,
             windowState: pane.state,
         });
@@ -441,8 +636,9 @@ export function createGraphWorkspaceController(options) {
             },
             onTogglePinNode: (nodeId) => {
                 pane.canvasController.toggleNodePin(nodeId);
-                syncInspectorDrawer(pane);
             },
+            onUnpinAll: () => unpinAllNodesInPane(pane),
+            pinnedCount: getPanePinnedCount(pane),
             selectedNodeId: pane.state.selectedNodeId,
             viewModel: pane.viewModel,
             windowState: pane.state,
@@ -476,10 +672,20 @@ export function createGraphWorkspaceController(options) {
             pane.state.selectedNodeId = null;
         }
 
+        const restoredCamera =
+            pane.rawGraph !== null && pane.pendingRestoredCamera !== null
+                ? pane.pendingRestoredCamera
+                : null;
+        if (restoredCamera !== null) {
+            pane.pendingRestoredCamera = null;
+        }
+
         pane.canvasController.update(pane.viewModel, {
-            autoFit: Boolean(renderOptions?.autoFit),
+            autoFit: restoredCamera === null && Boolean(renderOptions?.autoFit),
             mode: pane.state.mode,
+            pinnedPositions: pane.state.pinnedPositions,
             preservePositions: renderOptions?.preservePositions !== false,
+            restoredCamera,
             selectedNodeId: pane.state.selectedNodeId,
             showArrows: pane.state.showArrows,
             showLabels: pane.state.showLabels,
@@ -610,6 +816,7 @@ export function createGraphWorkspaceController(options) {
                 return;
             }
             pane.state.mode = "global";
+            pane.pendingRestoredCamera = null;
             onStateChanged();
             void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
         });
@@ -618,6 +825,7 @@ export function createGraphWorkspaceController(options) {
                 return;
             }
             pane.state.mode = "local";
+            pane.pendingRestoredCamera = null;
             if (!pane.state.followFocused && pane.state.pinnedCenterEntityId === null) {
                 pane.state.pinnedCenterEntityId =
                     pane.state.selectedNodeId ?? activeEntity?.entityId ?? null;
@@ -638,6 +846,7 @@ export function createGraphWorkspaceController(options) {
         });
         registerDomListener(paneDisposers, toolbar.followButtonElement, "click", () => {
             pane.state.followFocused = !pane.state.followFocused;
+            pane.pendingRestoredCamera = null;
             if (pane.state.followFocused) {
                 pane.state.pinnedCenterEntityId = null;
             } else {
@@ -660,7 +869,9 @@ export function createGraphWorkspaceController(options) {
         });
         registerDomListener(paneDisposers, toolbar.pauseButtonElement, "click", () => {
             pane.canvasController.setPaused(!pane.canvasController.isPaused());
-            syncPaneChrome(pane);
+        });
+        registerDomListener(paneDisposers, toolbar.unpinAllButtonElement, "click", () => {
+            unpinAllNodesInPane(pane);
         });
         registerDomListener(paneDisposers, toolbar.refreshButtonElement, "click", () => {
             void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
@@ -674,12 +885,20 @@ export function createGraphWorkspaceController(options) {
         const paneDisposers = [];
 
         const savedForWindow = savedWindowStates.get(windowId);
-        const initialState =
-            restoredState !== undefined && restoredState !== null
-                ? normalizeWindowState(restoredState, getPreferences())
-                : savedForWindow !== undefined
-                  ? normalizeWindowState(savedForWindow, getPreferences())
-                  : createDefaultWindowState(getPreferences(), launchParams);
+        let initialState;
+        if (restoredState !== undefined && restoredState !== null) {
+            initialState = normalizeWindowState(restoredState, getPreferences());
+        } else if (savedForWindow !== undefined) {
+            initialState = normalizeWindowState(savedForWindow, getPreferences());
+        } else {
+            initialState = createDefaultWindowState(getPreferences(), launchParams);
+            if (defaultPresetId !== null) {
+                const defaultPreset = savedPresets.find((item) => item.id === defaultPresetId);
+                if (defaultPreset) {
+                    initialState = applyGroupPresetToState(initialState, defaultPreset);
+                }
+            }
+        }
 
         const rootElement = documentObject.createElement("div");
         rootElement.className = "app-graph-root";
@@ -708,17 +927,24 @@ export function createGraphWorkspaceController(options) {
             documentObject,
             getPalette: () => activePalette,
             globalObject,
+            onCameraChanged: () => {
+                if (pane) {
+                    scheduleCameraStateSave(pane);
+                }
+            },
             onNodeContextMenu: (node, clientX, clientY, triggerEvent) =>
                 showNodeContextMenu(pane, node, clientX, clientY, triggerEvent),
-            onNodePinnedChanged: () => {
+            onNodePinnedChanged: (nodeId, pinned, coord) => {
                 if (pane) {
-                    syncInspectorDrawer(pane);
+                    handleNodePinnedChanged(pane, nodeId, pinned, coord);
                 }
             },
             onOpenNode: openNodeDocument,
-            onPhysicsStateChanged: () => {
+            onPhysicsStateChanged: (paused) => {
                 if (pane) {
+                    pane.state.physicsPaused = paused;
                     syncPaneChrome(pane);
+                    onStateChanged();
                 }
             },
             onSelectNode: (nodeId) => {
@@ -737,7 +963,7 @@ export function createGraphWorkspaceController(options) {
                 return;
             }
             paneDisposed = true;
-            clearPaneHiddenTrimTimer(pane);
+            clearPaneTimers(pane);
             if (openWindows.get(windowId) === pane) {
                 openWindows.delete(windowId);
             }
@@ -754,6 +980,7 @@ export function createGraphWorkspaceController(options) {
         pane = {
             activeCenterEntityId: null,
             bannerElement,
+            cameraSaveTimerId: null,
             canvasController,
             container,
             degradedMessage: null,
@@ -766,6 +993,7 @@ export function createGraphWorkspaceController(options) {
             isTileHidden: false,
             loadErrorMessage: null,
             loadGeneration: 0,
+            pendingRestoredCamera: initialState.camera,
             rawGraph: null,
             rootElement,
             stageElement,
@@ -776,12 +1004,19 @@ export function createGraphWorkspaceController(options) {
             windowShell,
         };
 
+        if (initialState.physicsPaused) {
+            canvasController.setPaused(true, { silent: true });
+        }
+
         openWindows.set(windowId, pane);
         bindToolbarEvents(pane);
 
         if (typeof windowShell.onCaptureCloseState === "function") {
             paneDisposers.push(
-                windowShell.onCaptureCloseState(() => serializeWindowState(pane.state))
+                windowShell.onCaptureCloseState(() => {
+                    syncPaneLiveRuntimeFields(pane);
+                    return serializeWindowState(pane.state);
+                })
             );
         }
 
@@ -831,7 +1066,10 @@ export function createGraphWorkspaceController(options) {
                 return;
             }
             pane.isTileHidden = !visible;
-            clearPaneHiddenTrimTimer(pane);
+            if (pane.hiddenTileTrimTimerId !== null) {
+                cancelTimeout(pane.hiddenTileTrimTimerId);
+                pane.hiddenTileTrimTimerId = null;
+            }
             pane.canvasController.setVisible(visible);
             if (!visible) {
                 pane.hiddenTileTrimTimerId = scheduleTimeout(() => {
@@ -858,42 +1096,74 @@ export function createGraphWorkspaceController(options) {
         applyPreferences(_nextPreferences) {
             // Device-local defaults apply to newly spawned windows without clobbering active panes.
         },
-        applySavedState(rawState) {
+        applySavedState(saved) {
             savedWindowStates.clear();
-            if (!rawState || typeof rawState !== "object") {
-                return;
+            savedPresets = [];
+            defaultPresetId = null;
+            if (
+                !saved ||
+                typeof saved !== "object" ||
+                saved.version !== GRAPH_STATE_SCHEMA_VERSION ||
+                !saved.data ||
+                typeof saved.data !== "object" ||
+                Array.isArray(saved.data)
+            ) {
+                return false;
             }
-            const record = /** @type {Record<string, unknown>} */ (rawState);
-            const windowsRecord =
-                record.windows && typeof record.windows === "object"
-                    ? /** @type {Record<string, unknown>} */ (record.windows)
+            const payload = /** @type {Record<string, unknown>} */ (saved.data);
+            savedPresets = normalizeGraphPresetCatalog(payload.presets);
+            defaultPresetId =
+                typeof payload.defaultPresetId === "string" &&
+                savedPresets.some((item) => item.id === payload.defaultPresetId)
+                    ? payload.defaultPresetId
                     : null;
-            if (!windowsRecord) {
-                return;
-            }
-            for (const [windowId, stateBlob] of Object.entries(windowsRecord)) {
-                if (stateBlob && typeof stateBlob === "object") {
-                    savedWindowStates.set(
-                        windowId,
-                        /** @type {Record<string, unknown>} */ (stateBlob)
-                    );
+
+            const windowsRecord =
+                payload.windows &&
+                typeof payload.windows === "object" &&
+                !Array.isArray(payload.windows)
+                    ? /** @type {Record<string, unknown>} */ (payload.windows)
+                    : null;
+            if (windowsRecord) {
+                for (const [windowId, stateBlob] of Object.entries(windowsRecord)) {
+                    if (
+                        !UNSAFE_OBJECT_KEYS.has(windowId) &&
+                        stateBlob &&
+                        typeof stateBlob === "object" &&
+                        !Array.isArray(stateBlob)
+                    ) {
+                        savedWindowStates.set(
+                            windowId,
+                            /** @type {Record<string, unknown>} */ (stateBlob)
+                        );
+                    }
                 }
             }
             for (const [windowId, pane] of openWindows.entries()) {
                 const restored = savedWindowStates.get(windowId);
                 if (restored) {
                     pane.state = normalizeWindowState(restored, getPreferences());
+                    pane.pendingRestoredCamera = pane.state.camera;
+                    pane.canvasController.setPaused(pane.state.physicsPaused, { silent: true });
                     void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+                } else {
+                    syncFiltersDrawer(pane);
                 }
             }
+            return true;
         },
         captureState() {
             /** @type {Record<string, unknown>} */
             const windows = {};
             for (const [windowId, pane] of openWindows.entries()) {
+                syncPaneLiveRuntimeFields(pane);
                 windows[windowId] = serializeWindowState(pane.state);
             }
-            return { windows };
+            return {
+                defaultPresetId,
+                presets: savedPresets.map(serializeGroupPreset),
+                windows,
+            };
         },
         dispose() {
             if (disposed) {
@@ -906,6 +1176,8 @@ export function createGraphWorkspaceController(options) {
             }
             openWindows.clear();
             savedWindowStates.clear();
+            savedPresets = [];
+            defaultPresetId = null;
         },
         handleActiveEntityChanged(entityInfo) {
             activeEntity =
@@ -921,6 +1193,7 @@ export function createGraphWorkspaceController(options) {
                     continue;
                 }
                 pane.state.selectedNodeId = nextEntityId;
+                pane.pendingRestoredCamera = null;
                 void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
             }
         },
@@ -933,13 +1206,22 @@ export function createGraphWorkspaceController(options) {
         handleVaultClosed() {
             clearRefreshTimer();
             activeEntity = null;
+            savedWindowStates.clear();
+            savedPresets = [];
+            defaultPresetId = null;
             for (const pane of openWindows.values()) {
+                if (pane.cameraSaveTimerId !== null) {
+                    cancelTimeout(pane.cameraSaveTimerId);
+                    pane.cameraSaveTimerId = null;
+                }
                 pane.loadGeneration += 1;
                 pane.rawGraph = null;
                 pane.degradedMessage = null;
                 pane.loadErrorMessage = null;
                 pane.activeCenterEntityId = null;
+                pane.pendingRestoredCamera = null;
                 pane.state.selectedNodeId = null;
+                pane.state.pinnedPositions = normalizePinnedPositions(null);
                 recomputeAndRenderPane(pane, { autoFit: false, preservePositions: false });
             }
         },
@@ -951,9 +1233,17 @@ export function createGraphWorkspaceController(options) {
         mount,
         resetState() {
             savedWindowStates.clear();
+            savedPresets = [];
+            defaultPresetId = null;
             const defaults = getPreferences();
             for (const pane of openWindows.values()) {
+                if (pane.cameraSaveTimerId !== null) {
+                    cancelTimeout(pane.cameraSaveTimerId);
+                    pane.cameraSaveTimerId = null;
+                }
                 pane.state = createDefaultWindowState(defaults);
+                pane.pendingRestoredCamera = null;
+                pane.canvasController.setPaused(false, { silent: true });
                 void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
             }
         },
@@ -967,13 +1257,6 @@ export function createGraphWorkspaceController(options) {
     };
 }
 
-/**
- * Registers a DOM event listener and records its disposer.
- * @param {Array<() => void>} disposers Disposer array.
- * @param {EventTarget} target Event target.
- * @param {string} eventType Event type name.
- * @param {(event: Event) => void} listener Event callback.
- */
 function registerDomListener(disposers, target, eventType, listener) {
     target.addEventListener(eventType, listener);
     disposers.push(() => target.removeEventListener(eventType, listener));

@@ -38,6 +38,22 @@ import { GRAPH_COLOR_SLOTS, normalizeGraphColorSlot } from "./graph_theme.js";
 
 /**
  * @typedef {{
+ *   x: number,
+ *   y: number,
+ *   zoom: number,
+ * }} GraphPersistedCamera
+ */
+
+/**
+ * @typedef {{
+ *   x: number,
+ *   y: number,
+ * }} GraphPinnedCoordinate
+ */
+
+/**
+ * @typedef {{
+ *   camera: GraphPersistedCamera | null,
  *   colorBy: GraphColorByMode,
  *   colorGroups: Array<GraphColorGroupRule>,
  *   directiveFilter: string | null,
@@ -45,7 +61,9 @@ import { GRAPH_COLOR_SLOTS, normalizeGraphColorSlot } from "./graph_theme.js";
  *   followFocused: boolean,
  *   localHops: number,
  *   mode: GraphViewMode,
+ *   physicsPaused: boolean,
  *   pinnedCenterEntityId: string | null,
+ *   pinnedPositions: Record<string, GraphPinnedCoordinate>,
  *   searchQuery: string,
  *   selectedNodeId: string | null,
  *   showArrows: boolean,
@@ -63,8 +81,10 @@ export const APP_GRAPH_PLUGIN_ID = "app-graph";
 export const APP_GRAPH_SETTINGS_SECTION_ID = "graph-settings";
 export const APP_GRAPH_WINDOW_TYPE_ID = "app-graph:graph";
 export const DEFAULT_LOCAL_HOPS = 1;
+export const GRAPH_STATE_SCHEMA_VERSION = 2;
 export const MAX_COLOR_GROUPS = 24;
 export const MAX_LOCAL_HOPS = 5;
+export const MAX_PINNED_NODES_PER_WINDOW = 256;
 export const MAX_TAG_DEPTH = 8;
 export const MAX_TAG_LENGTH = 64;
 export const MIN_LOCAL_HOPS = 1;
@@ -97,8 +117,13 @@ export const DEFAULT_GRAPH_PREFERENCES = Object.freeze({
 });
 
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
+const CONTROL_CHARS_GLOBAL_PATTERN = /[\u0000-\u001F\u007F-\u009F]+/g;
 const LEADING_HASH_PATTERN = /^#+/;
+const MAX_PERSISTED_COORD = 1_000_000;
+const MAX_PERSISTED_ZOOM = 8.0;
+const MIN_PERSISTED_ZOOM = 0.08;
 const TRAILING_SLASHES_PATTERN = /\/+$/;
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * Clamps a requested local neighborhood hop depth into `[MIN_LOCAL_HOPS, MAX_LOCAL_HOPS]`.
@@ -193,6 +218,7 @@ export function createDefaultWindowState(preferences, launchParams = null) {
             : launchCenterId === null;
 
     return {
+        camera: null,
         colorBy: normalizedPreferences.colorBy,
         colorGroups: [],
         directiveFilter: null,
@@ -203,7 +229,9 @@ export function createDefaultWindowState(preferences, launchParams = null) {
                 ? clampLocalHops(launchParams.localHops, normalizedPreferences.defaultLocalHops)
                 : normalizedPreferences.defaultLocalHops,
         mode: launchMode,
+        physicsPaused: false,
         pinnedCenterEntityId: launchCenterId,
+        pinnedPositions: createSafePinMap(),
         searchQuery: "",
         selectedNodeId: launchCenterId,
         showArrows: normalizedPreferences.showArrows,
@@ -346,6 +374,56 @@ export function matchesTagPrefix(nodeTagsLower, filterTagLower) {
 }
 
 /**
+ * Clones a prototype-safe pinned-coordinate map.
+ * @param {Record<string, GraphPinnedCoordinate> | null | undefined} source Pin map.
+ * @returns {Record<string, GraphPinnedCoordinate>}
+ */
+export function clonePinnedPositions(source) {
+    return normalizePinnedPositions(source);
+}
+
+/**
+ * Validates and clamps a persisted camera payload (`{ x, y, zoom }`), returning `null` when invalid.
+ * @param {unknown} raw Candidate camera object.
+ * @returns {GraphPersistedCamera | null}
+ */
+export function normalizeCameraState(raw) {
+    if (!raw || typeof raw !== "object") {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (raw);
+    const x = Number(record.x);
+    const y = Number(record.y);
+    const zoom = Number(record.zoom);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(zoom)) {
+        return null;
+    }
+    return {
+        x: roundCoord(clampCoord(x), 100),
+        y: roundCoord(clampCoord(y), 100),
+        zoom: roundCoord(Math.max(MIN_PERSISTED_ZOOM, Math.min(MAX_PERSISTED_ZOOM, zoom)), 1000),
+    };
+}
+
+/**
+ * Validates a color-by mode string.
+ * @param {unknown} rawValue Candidate color-by mode.
+ * @param {GraphColorByMode} fallback Default value.
+ * @returns {GraphColorByMode}
+ */
+export function normalizeColorByMode(rawValue, fallback) {
+    if (
+        rawValue === "directive" ||
+        rawValue === "tag" ||
+        rawValue === "folder" ||
+        rawValue === "custom"
+    ) {
+        return rawValue;
+    }
+    return fallback;
+}
+
+/**
  * Normalizes a folder filter string (`"/"` for vault root, or trimmed relative path).
  * @param {unknown} rawValue Candidate folder filter.
  * @returns {string | null}
@@ -400,6 +478,61 @@ export function normalizeGraphPreferences(raw) {
         showStubs:
             typeof rawShowStubs === "boolean" ? rawShowStubs : DEFAULT_GRAPH_PREFERENCES.showStubs,
     };
+}
+
+/**
+ * Validates and bounds a persisted map of pinned node coordinates (`id -> { x, y }`),
+ * rejecting unsafe prototype keys, non-finite values, and entries beyond `MAX_PINNED_NODES_PER_WINDOW`.
+ * @param {unknown} raw Candidate pinned coordinate map.
+ * @returns {Record<string, GraphPinnedCoordinate>}
+ */
+export function normalizePinnedPositions(raw) {
+    const output = createSafePinMap();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return output;
+    }
+    let count = 0;
+    for (const [key, value] of Object.entries(raw)) {
+        if (count >= MAX_PINNED_NODES_PER_WINDOW) {
+            break;
+        }
+        const trimmedKey = key.trim();
+        if (
+            trimmedKey.length === 0 ||
+            trimmedKey.length > 64 ||
+            UNSAFE_OBJECT_KEYS.has(trimmedKey) ||
+            CONTROL_CHARS_PATTERN.test(trimmedKey) ||
+            !value ||
+            typeof value !== "object"
+        ) {
+            continue;
+        }
+        const coord = /** @type {Record<string, unknown>} */ (value);
+        const x = Number(coord.x);
+        const y = Number(coord.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+            continue;
+        }
+        output[trimmedKey] = {
+            x: roundCoord(clampCoord(x), 10),
+            y: roundCoord(clampCoord(y), 10),
+        };
+        count += 1;
+    }
+    return output;
+}
+
+/**
+ * Strips C0/C1 control characters and clamps a single-line UI label string.
+ * @param {unknown} rawText Candidate text.
+ * @param {number} maxLength Maximum character length.
+ * @returns {string}
+ */
+export function sanitizeSingleLineLabel(rawText, maxLength) {
+    if (typeof rawText !== "string") {
+        return "";
+    }
+    return rawText.replace(CONTROL_CHARS_GLOBAL_PATTERN, "").trim().slice(0, maxLength);
 }
 
 /**
@@ -477,6 +610,7 @@ export function normalizeWindowState(raw, preferences) {
             : null;
 
     return {
+        camera: normalizeCameraState(record.camera),
         colorBy: normalizeColorByMode(record.colorBy, base.colorBy),
         colorGroups,
         directiveFilter:
@@ -488,11 +622,13 @@ export function normalizeWindowState(raw, preferences) {
             typeof record.followFocused === "boolean" ? record.followFocused : base.followFocused,
         localHops: clampLocalHops(record.localHops, base.localHops),
         mode: record.mode === "local" ? "local" : record.mode === "global" ? "global" : base.mode,
+        physicsPaused: typeof record.physicsPaused === "boolean" ? record.physicsPaused : false,
         pinnedCenterEntityId:
             typeof record.pinnedCenterEntityId === "string" &&
             record.pinnedCenterEntityId.trim().length > 0
                 ? record.pinnedCenterEntityId.trim()
                 : null,
+        pinnedPositions: normalizePinnedPositions(record.pinnedPositions),
         searchQuery: typeof record.searchQuery === "string" ? record.searchQuery.slice(0, 160) : "",
         selectedNodeId:
             typeof record.selectedNodeId === "string" && record.selectedNodeId.trim().length > 0
@@ -564,7 +700,14 @@ export function resetGraphFilters(windowState) {
  * @returns {Record<string, unknown>}
  */
 export function serializeWindowState(windowState) {
+    const normalizedPins = normalizePinnedPositions(windowState.pinnedPositions);
+    /** @type {Record<string, GraphPinnedCoordinate>} */
+    const serializedPins = {};
+    for (const [nodeId, coord] of Object.entries(normalizedPins)) {
+        serializedPins[nodeId] = { x: coord.x, y: coord.y };
+    }
     return {
+        camera: normalizeCameraState(windowState.camera),
         colorBy: windowState.colorBy,
         colorGroups: windowState.colorGroups.map((rule) => ({
             colorToken: rule.colorToken,
@@ -579,7 +722,9 @@ export function serializeWindowState(windowState) {
         followFocused: windowState.followFocused,
         localHops: windowState.localHops,
         mode: windowState.mode,
+        physicsPaused: Boolean(windowState.physicsPaused),
         pinnedCenterEntityId: windowState.pinnedCenterEntityId,
+        pinnedPositions: serializedPins,
         searchQuery: windowState.searchQuery,
         selectedNodeId: windowState.selectedNodeId,
         showArrows: windowState.showArrows,
@@ -591,6 +736,18 @@ export function serializeWindowState(windowState) {
         soloGroupId: windowState.soloGroupId,
         tagFilter: windowState.tagFilter,
     };
+}
+
+function clampCoord(value) {
+    return Math.max(-MAX_PERSISTED_COORD, Math.min(MAX_PERSISTED_COORD, value));
+}
+
+function createSafePinMap() {
+    return Object.create(null);
+}
+
+function roundCoord(value, scale) {
+    return Math.round(value * scale) / scale;
 }
 
 /**
@@ -654,24 +811,6 @@ function generateUniqueGroupId(kind, sequenceIndex) {
         return `group-${kind}-${bytes[0].toString(36)}${bytes[1].toString(36)}`;
     }
     return `group-${kind}-${sequenceIndex + 1}-${Date.now()}`;
-}
-
-/**
- * Validates a color-by mode string.
- * @param {unknown} rawValue Candidate color-by mode.
- * @param {GraphColorByMode} fallback Default value.
- * @returns {GraphColorByMode}
- */
-function normalizeColorByMode(rawValue, fallback) {
-    if (
-        rawValue === "directive" ||
-        rawValue === "tag" ||
-        rawValue === "folder" ||
-        rawValue === "custom"
-    ) {
-        return rawValue;
-    }
-    return fallback;
 }
 
 /**

@@ -8,6 +8,16 @@
  */
 
 import {
+    MAX_GROUP_PRESETS,
+    MAX_PRESET_NAME_LENGTH,
+    applyGroupPresetToState,
+    createGroupPreset,
+    moveColorGroupRule,
+    normalizeGraphPresetCatalog,
+    serializeGroupPreset,
+    updateColorGroupRule,
+} from "./graph_presets.js";
+import {
     APP_GRAPH_PLUGIN_ID,
     APP_GRAPH_SETTINGS_SECTION_ID,
     APP_GRAPH_WINDOW_TYPE_ID,
@@ -16,13 +26,16 @@ import {
     GRAPH_COLOR_BY_MODES,
     GRAPH_GROUP_CRITERIA,
     GRAPH_MODES,
+    GRAPH_STATE_SCHEMA_VERSION,
     MAX_COLOR_GROUPS,
     MAX_LOCAL_HOPS,
+    MAX_PINNED_NODES_PER_WINDOW,
     MAX_TAG_DEPTH,
     MAX_TAG_LENGTH,
     MIN_LOCAL_HOPS,
     ROOT_FOLDER_SENTINEL,
     clampLocalHops,
+    clonePinnedPositions,
     createColorGroupRule,
     createDefaultWindowState,
     extractFolderPath,
@@ -31,16 +44,22 @@ import {
     matchesFolderPrefix,
     matchesGroupRule,
     matchesTagPrefix,
+    normalizeCameraState,
     normalizeFolderFilter,
     normalizeGraphPreferences,
+    normalizePinnedPositions,
     normalizeTagString,
     normalizeWindowState,
     readGraphPreferences,
     resetGraphFilters,
+    sanitizeSingleLineLabel,
     serializeWindowState,
 } from "./graph_state.js";
 import { GRAPH_COLOR_SLOTS } from "./graph_theme.js";
 
+/** @typedef {import("./graph_presets.js").GraphGroupPreset} GraphGroupPreset */
+/** @typedef {import("./graph_state.js").GraphPersistedCamera} GraphPersistedCamera */
+/** @typedef {import("./graph_state.js").GraphPinnedCoordinate} GraphPinnedCoordinate */
 /** @typedef {import("./graph_theme.js").GraphColorSlot} GraphColorSlot */
 /** @typedef {import("./graph_state.js").GraphColorByMode} GraphColorByMode */
 /** @typedef {import("./graph_state.js").GraphColorGroupRule} GraphColorGroupRule */
@@ -135,27 +154,41 @@ export {
     GRAPH_COLOR_BY_MODES,
     GRAPH_GROUP_CRITERIA,
     GRAPH_MODES,
+    GRAPH_STATE_SCHEMA_VERSION,
     MAX_COLOR_GROUPS,
+    MAX_GROUP_PRESETS,
     MAX_LOCAL_HOPS,
+    MAX_PINNED_NODES_PER_WINDOW,
+    MAX_PRESET_NAME_LENGTH,
     MAX_TAG_DEPTH,
     MAX_TAG_LENGTH,
     MIN_LOCAL_HOPS,
     ROOT_FOLDER_SENTINEL,
+    applyGroupPresetToState,
     clampLocalHops,
+    clonePinnedPositions,
     createColorGroupRule,
     createDefaultWindowState,
+    createGroupPreset,
     extractFolderPath,
     extractNodeTags,
     hasActiveGraphFilters,
     matchesFolderPrefix,
     matchesGroupRule,
     matchesTagPrefix,
+    moveColorGroupRule,
+    normalizeCameraState,
     normalizeGraphPreferences,
+    normalizeGraphPresetCatalog,
+    normalizePinnedPositions,
     normalizeTagString,
     normalizeWindowState,
     readGraphPreferences,
     resetGraphFilters,
+    sanitizeSingleLineLabel,
+    serializeGroupPreset,
     serializeWindowState,
+    updateColorGroupRule,
 };
 
 const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });

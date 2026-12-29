@@ -24,6 +24,7 @@ import { MAX_LOCAL_HOPS, MIN_LOCAL_HOPS, hasActiveGraphFilters } from "./graph_s
  *   refreshButtonElement: HTMLButtonElement,
  *   statusElement: HTMLDivElement,
  *   toolbarElement: HTMLDivElement,
+ *   unpinAllButtonElement: HTMLButtonElement,
  *   zoomInButtonElement: HTMLButtonElement,
  *   zoomOutButtonElement: HTMLButtonElement,
  * }} GraphToolbarElements
@@ -90,6 +91,13 @@ export function buildToolbarElements(documentObject) {
         "Pause",
         "Pause or resume layout physics"
     );
+    const unpinAllButtonElement = createToolbarButton(
+        documentObject,
+        "Unpin all",
+        "Unpin all pinned node positions"
+    );
+    unpinAllButtonElement.className = "btn btn-xs app-graph-unpin-all-btn";
+    unpinAllButtonElement.hidden = true;
     const refreshButtonElement = createToolbarButton(
         documentObject,
         "Refresh",
@@ -101,6 +109,7 @@ export function buildToolbarElements(documentObject) {
         zoomInButtonElement,
         zoomOutButtonElement,
         pauseButtonElement,
+        unpinAllButtonElement,
         refreshButtonElement
     );
 
@@ -121,6 +130,7 @@ export function buildToolbarElements(documentObject) {
         refreshButtonElement,
         statusElement,
         toolbarElement,
+        unpinAllButtonElement,
         zoomInButtonElement,
         zoomOutButtonElement,
     };
@@ -246,14 +256,23 @@ export function syncEmptyOverlay(options) {
  *   centerEntityId: string | null,
  *   documentObject: Document,
  *   paused: boolean,
+ *   pinnedCount: number,
  *   state: GraphWindowState,
  *   toolbar: GraphToolbarElements,
  *   viewModel: GraphViewModel,
  * }} options Toolbar sync inputs.
  */
 export function syncToolbarState(options) {
-    const { activeEntity, centerEntityId, documentObject, paused, state, toolbar, viewModel } =
-        options;
+    const {
+        activeEntity,
+        centerEntityId,
+        documentObject,
+        paused,
+        pinnedCount,
+        state,
+        toolbar,
+        viewModel,
+    } = options;
     const isLocal = state.mode === "local";
     toolbar.globalButtonElement.classList.toggle("is-active", !isLocal);
     toolbar.globalButtonElement.setAttribute("aria-pressed", String(!isLocal));
@@ -284,6 +303,10 @@ export function syncToolbarState(options) {
 
     toolbar.pauseButtonElement.textContent = paused ? "Resume" : "Pause";
     toolbar.pauseButtonElement.setAttribute("aria-pressed", String(paused));
+
+    toolbar.unpinAllButtonElement.hidden = pinnedCount <= 0;
+    toolbar.unpinAllButtonElement.textContent =
+        pinnedCount > 0 ? `Unpin all (${pinnedCount})` : "Unpin all";
 
     const visibleNodes = viewModel.nodes.length;
     const totalNodes = viewModel.facets.totalNodeCount;

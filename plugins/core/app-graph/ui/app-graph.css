@@ -468,7 +468,9 @@
     background: var(--accent-soft);
 }
 
-.app-graph-group-builder {
+.app-graph-group-builder,
+.app-graph-group-edit-form,
+.app-graph-preset-save-form {
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -476,6 +478,19 @@
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--surface-alt);
+}
+
+.app-graph-group-edit-actions,
+.app-graph-preset-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.app-graph-preset-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
 }
 
 .app-graph-reset-btn {

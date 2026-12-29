@@ -24,26 +24,34 @@ import {
     settleLayoutSynchronously,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
+    unpinAllLayoutNodes,
     worldToScreen,
     zoomCameraAtScreenPoint,
 } from "../../plugins/core/app-graph/ui/graph_layout.js";
 import {
     DEFAULT_GRAPH_PREFERENCES,
+    MAX_GROUP_PRESETS,
+    MAX_PINNED_NODES_PER_WINDOW,
     ROOT_FOLDER_SENTINEL,
+    applyGroupPresetToState,
     buildGraphViewModel,
     clampLocalHops,
     createColorGroupRule,
     createDefaultWindowState,
+    createGroupPreset,
     extractFolderPath,
     extractNodeTags,
     hasActiveGraphFilters,
     matchesFolderPrefix,
     matchesTagPrefix,
+    moveColorGroupRule,
     normalizeGraphPreferences,
+    normalizeGraphPresetCatalog,
     normalizeTagString,
     normalizeWindowState,
     resetGraphFilters,
     serializeWindowState,
+    updateColorGroupRule,
 } from "../../plugins/core/app-graph/ui/graph_model.js";
 import {
     GRAPH_COLOR_SLOTS,
@@ -925,4 +933,157 @@ test("syncLayoutWithViewModel annotates bidirectional edges and spatial hitTestN
         true,
         "hitTestNode must return null for non-finite screenY"
     );
+});
+
+test("window state codecs persist camera, physicsPaused, and bounded prototype-safe pinnedPositions", () => {
+    const rawPins = Object.create(null);
+    rawPins["4aLpHa0001"] = { x: 123.456, y: -45.678 };
+    rawPins["4bEtA00002"] = { x: Number.NaN, y: 10 };
+    rawPins["__proto__"] = { x: 1, y: 2 };
+    rawPins["constructor"] = { x: 3, y: 4 };
+    rawPins["prototype"] = { x: 5, y: 6 };
+    for (let index = 0; index < MAX_PINNED_NODES_PER_WINDOW + 30; index += 1) {
+        rawPins[`4pIn${String(index).padStart(6, "0")}`] = { x: index, y: -index };
+    }
+
+    const restored = normalizeWindowState(
+        {
+            camera: { x: 42.5, y: -18.25, zoom: 99 },
+            physicsPaused: true,
+            pinnedPositions: rawPins,
+        },
+        DEFAULT_GRAPH_PREFERENCES
+    );
+    assert.equal(restored.physicsPaused, true);
+    assert.deepEqual(restored.camera, { x: 42.5, y: -18.25, zoom: MAX_CAMERA_ZOOM });
+    assert.equal(Object.hasOwn(restored.pinnedPositions, "__proto__"), false);
+    assert.equal(Object.hasOwn(restored.pinnedPositions, "constructor"), false);
+    assert.equal(Object.hasOwn(restored.pinnedPositions, "prototype"), false);
+    assert.equal(Object.hasOwn(restored.pinnedPositions, "4bEtA00002"), false);
+    assert.equal(Object.keys(restored.pinnedPositions).length, MAX_PINNED_NODES_PER_WINDOW);
+    assert.deepEqual(restored.pinnedPositions["4aLpHa0001"], { x: 123.5, y: -45.7 });
+
+    // Non-finite camera fails closed to null.
+    const badCamera = normalizeWindowState(
+        { camera: { x: Number.POSITIVE_INFINITY, y: 0, zoom: 1 } },
+        DEFAULT_GRAPH_PREFERENCES
+    );
+    assert.equal(badCamera.camera, null);
+
+    // Roundtrip serialization preserves camera, physicsPaused, and pinnedPositions cleanly.
+    const serialized = serializeWindowState(restored);
+    const roundTripped = normalizeWindowState(serialized, DEFAULT_GRAPH_PREFERENCES);
+    assert.equal(roundTripped.physicsPaused, true);
+    assert.deepEqual(roundTripped.camera, restored.camera);
+    assert.deepEqual(roundTripped.pinnedPositions["4aLpHa0001"], { x: 123.5, y: -45.7 });
+
+    // syncLayoutWithViewModel restores saved pinned coordinates and unpinAllLayoutNodes clears them.
+    const rawGraph = makeSampleGraph();
+    const viewModel = buildGraphViewModel(rawGraph, createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES));
+    const layout = createLayoutState("global");
+    syncLayoutWithViewModel(layout, viewModel.nodes, viewModel.edges, "global", {
+        pinnedPositions: { "4aLpHa0001": { x: 312.5, y: -204.2 } },
+        preservePositions: false,
+    });
+    const alphaNode = layout.nodes[layout.nodeIndexById.get("4aLpHa0001")];
+    assert.equal(alphaNode.pinned, true);
+    assert.equal(alphaNode.x, 312.5);
+    assert.equal(alphaNode.y, -204.2);
+
+    const clearedCount = unpinAllLayoutNodes(layout);
+    assert.equal(clearedCount, 1);
+    assert.equal(alphaNode.pinned, false);
+    assert.equal(unpinAllLayoutNodes(layout), 0);
+});
+
+test("custom group reorder, inline update, and bounded group presets preserve invariants", () => {
+    const rawGraph = makeSampleGraph();
+    const folderRule = createColorGroupRule(
+        { colorToken: "success", id: "grp-folder", kind: "folder", value: "projects/alpha" },
+        0
+    );
+    const directiveRule = createColorGroupRule(
+        { colorToken: "warn", id: "grp-doc", kind: "directive", value: "document" },
+        1
+    );
+    assert.ok(folderRule && directiveRule);
+
+    // Folder rule first -> Alpha gets success.
+    const baseState = {
+        ...createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES),
+        colorBy: "custom",
+        colorGroups: [folderRule, directiveRule],
+        searchQuery: "alpha",
+    };
+    assert.equal(
+        buildGraphViewModel(rawGraph, baseState).nodeById.get("4aLpHa0001")?.colorSlot,
+        "success"
+    );
+
+    // Move directive rule up -> directive wins first-match precedence for Alpha.
+    const reordered = moveColorGroupRule(baseState.colorGroups, "grp-doc", -1);
+    assert.deepEqual(
+        reordered.map((rule) => rule.id),
+        ["grp-doc", "grp-folder"]
+    );
+    assert.equal(
+        buildGraphViewModel(rawGraph, { ...baseState, colorGroups: reordered }).nodeById.get(
+            "4aLpHa0001"
+        )?.colorSlot,
+        "warn"
+    );
+
+    // Inline update preserves rule id and visible flag while validating fields.
+    const hiddenFolder = [{ ...folderRule, visible: false }, directiveRule];
+    const updated = updateColorGroupRule(hiddenFolder, "grp-folder", {
+        colorToken: "teal",
+        kind: "tag",
+        label: "Alpha tag",
+        value: "#project/alpha",
+    });
+    assert.ok(updated);
+    assert.equal(updated[0].id, "grp-folder");
+    assert.equal(updated[0].visible, false);
+    assert.equal(updated[0].kind, "tag");
+    assert.equal(updated[0].value, "project/alpha");
+    assert.equal(updated[0].label, "Alpha tag");
+    assert.equal(updated[0].colorToken, "teal");
+    assert.equal(
+        updateColorGroupRule(hiddenFolder, "grp-folder", { kind: "tag", value: "###" }),
+        null,
+        "Invalid edit patch must be rejected without mutating existing rules"
+    );
+
+    // Group presets normalize, cap at MAX_GROUP_PRESETS, and apply without wiping search/facet filters.
+    const preset = createGroupPreset({
+        colorBy: "custom",
+        colorGroups: reordered,
+        name: "  Project Focus \u0007 ",
+    });
+    assert.ok(preset);
+    assert.equal(preset.name, "Project Focus");
+
+    const catalog = normalizeGraphPresetCatalog(
+        Array.from({ length: MAX_GROUP_PRESETS + 5 }, (_, index) => ({
+            colorBy: "custom",
+            colorGroups: reordered,
+            id: `preset-${index}`,
+            name: `Preset ${index}`,
+        }))
+    );
+    assert.equal(catalog.length, MAX_GROUP_PRESETS);
+
+    const applied = applyGroupPresetToState(
+        {
+            ...baseState,
+            colorBy: "directive",
+            colorGroups: [],
+            soloGroupId: "stale-id",
+        },
+        preset
+    );
+    assert.equal(applied.colorBy, "custom");
+    assert.equal(applied.colorGroups.length, 2);
+    assert.equal(applied.soloGroupId, null);
+    assert.equal(applied.searchQuery, "alpha", "Applying a preset must preserve active search filter");
 });
