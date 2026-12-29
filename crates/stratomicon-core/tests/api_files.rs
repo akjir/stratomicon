@@ -1295,6 +1295,7 @@ fn case_mismatched_delete_rename_and_move_folder_keep_sqlite_index_consistent() 
 
     let first = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: vec![doc_spec_field()],
@@ -1333,6 +1334,7 @@ fn case_mismatched_delete_rename_and_move_folder_keep_sqlite_index_consistent() 
 
     let second = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: vec![doc_spec_field()],
@@ -1377,6 +1379,7 @@ fn copy_folder_recursively_clones_tree_with_fresh_entity_ids_and_enforces_safety
 
     let alpha = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: vec![doc_spec_field()],
@@ -1386,6 +1389,7 @@ fn copy_folder_recursively_clones_tree_with_fresh_entity_ids_and_enforces_safety
         .expect("create Projects/Alpha.nom");
     let beta = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: vec![doc_spec_field()],

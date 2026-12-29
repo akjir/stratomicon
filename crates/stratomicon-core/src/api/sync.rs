@@ -2350,6 +2350,7 @@ mod tests {
 
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: Vec::new(),

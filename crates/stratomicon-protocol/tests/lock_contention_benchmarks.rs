@@ -262,6 +262,7 @@ mod tests {
                     let mut edited = detail.file.clone();
                     if let Some(first_block) = edited.entity.blocks.first_mut() {
                         *first_block = NomBlockDto {
+                            attributes: std::collections::BTreeMap::new(),
                             children: vec![NomBlockMemberDto::Field(NomFieldDto {
                                 arguments: vec![NomArgTokenDto::Quoted(format!(
                                     "Concurrent write #{step} by writer {writer_idx} needle-01."

@@ -271,6 +271,7 @@ fn live_watcher_suppresses_self_writes_hidden_dirs_and_excluded_paths() {
     // Self-writes via CoreBridge must produce zero FileWatcher echo events.
     let _ = bridge
         .create_entity(CreateEntityRequestDto {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: Vec::new(),

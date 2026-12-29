@@ -101,6 +101,7 @@ mod tests {
 
     fn text_block(id: &str, body: &str, modified: NomUtcTimestamp) -> BlockNode {
         BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::Field(quoted_field("body", body))],
             directive: "text".to_owned(),
             id: id.to_owned(),
@@ -111,6 +112,7 @@ mod tests {
 
     fn document_create_request(relative_path: &str, blocks: Vec<BlockNode>) -> CreateEntityRequest {
         CreateEntityRequest {
+            attributes: BTreeMap::new(),
             blocks,
             directive: "document".to_owned(),
             fields: vec![bare_field("doc_spec", "0.1.0")],
@@ -121,6 +123,9 @@ mod tests {
 
     fn body_update_patch(body: &str) -> BlockUpdatePatch {
         BlockUpdatePatch {
+            attributes: None,
+            remove_attributes: Vec::new(),
+            set_attributes: BTreeMap::new(),
             children: None,
             directive: None,
             remove_fields: Vec::new(),
@@ -1301,6 +1306,7 @@ mod tests {
             .append_block(
                 &doc.file.entity.id,
                 NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "Duplicate"))],
                     directive: "text".to_owned(),
                     id: Some("dup1".to_owned()),
@@ -1322,6 +1328,7 @@ mod tests {
             .append_block(
                 &doc.file.entity.id,
                 NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "Early reuse"))],
                     directive: "text".to_owned(),
                     id: Some("dup1".to_owned()),
@@ -1626,6 +1633,7 @@ mod tests {
             .expect("add vault-b without diagram-opt");
 
         let diagram_block = BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![
                 BlockMember::Field(quoted_field("body", "flowchart TD\n    A --> B")),
                 BlockMember::Field(quoted_field("caption", "Sync pipeline")),
@@ -1636,6 +1644,7 @@ mod tests {
             span: None,
         };
         let future_plugin_block = BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![
                 BlockMember::Field(bare_field("columns", "todo")),
                 BlockMember::Field(quoted_field("title", "Future plugin widget")),
@@ -4665,6 +4674,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             .append_block(
                 &id_b,
                 NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "Remote edit"))],
                     directive: "text".to_owned(),
                     id: Some("b_remote".to_owned()),
@@ -4764,6 +4774,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
                         .core
                         .append_block(&AppendBlockRequest {
                             block: NewBlockInput {
+                                attributes: BTreeMap::new(),
                                 children: vec![BlockMember::Field(quoted_field(
                                     "body",
                                     &self.block_body,
@@ -4834,6 +4845,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             .append_block(
                 &id_b,
                 NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "Keep remote"))],
                     directive: "text".to_owned(),
                     id: Some("b_remote".to_owned()),
@@ -5123,6 +5135,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
                         .core
                         .append_block(&AppendBlockRequest {
                             block: NewBlockInput {
+                                attributes: BTreeMap::new(),
                                 children: vec![BlockMember::Field(quoted_field(
                                     "body",
                                     &self.block_body,
@@ -5364,6 +5377,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             .append_block(
                 &id_a,
                 NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "local"))],
                     directive: "text".to_owned(),
                     id: Some("b2".to_owned()),
@@ -5872,6 +5886,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             .append_block(
                 &id_b,
                 NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "Remote C edit"))],
                     directive: "text".to_owned(),
                     id: Some("b_remote".to_owned()),
@@ -6181,6 +6196,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             .append_block(
                 &id_clean,
                 NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "Added on A"))],
                     directive: "text".to_owned(),
                     id: Some("c2".to_owned()),
@@ -6240,6 +6256,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
                         .core
                         .append_block(&AppendBlockRequest {
                             block: NewBlockInput {
+                                attributes: BTreeMap::new(),
                                 children: vec![BlockMember::Field(quoted_field(
                                     "body",
                                     &self.block_body,

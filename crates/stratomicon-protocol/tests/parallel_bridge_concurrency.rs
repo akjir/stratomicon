@@ -57,6 +57,7 @@ mod tests {
 
     fn text_block(block_id: &str, body: &str) -> NomBlockDto {
         NomBlockDto {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![NomBlockMemberDto::Field(NomFieldDto {
                 arguments: vec![NomArgTokenDto::Quoted(body.to_owned())],
                 name: "body".to_owned(),
@@ -70,6 +71,7 @@ mod tests {
     fn create_doc(bridge: &CoreBridge, relative_path: &str, body: &str) -> String {
         bridge
             .create_entity(CreateEntityRequestDto {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: vec![text_block("tX01", body)],
                 directive: "document".to_owned(),
                 fields: vec![doc_spec_field()],
@@ -715,6 +717,7 @@ mod tests {
             .expect("open vault");
         let _ = bridge
             .create_entity(CreateEntityRequestDto {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "note".to_owned(),
                 fields: Vec::new(),
@@ -832,6 +835,7 @@ mod tests {
         for index in 0..20 {
             let _ = bridge
                 .create_entity(CreateEntityRequestDto {
+                    attributes: std::collections::BTreeMap::new(),
                     blocks: Vec::new(),
                     directive: "note".to_owned(),
                     fields: Vec::new(),

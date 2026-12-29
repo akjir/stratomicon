@@ -1318,7 +1318,9 @@ inventory_item 4iNvAsS001 2026-12-08T10:00:00Z {
         let _ = core.open_vault(vault_str, false).expect("open vault");
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: vec![BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(FieldNode {
                         argument_spans: Vec::new(),
                         arguments: vec![ArgumentToken::QuotedString(

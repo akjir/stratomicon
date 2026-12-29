@@ -139,6 +139,7 @@ view 7vIwCor002 2026-12-23T00:00:00Z {
         archived: &str,
     ) -> CreateEntityRequest {
         CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "task".to_owned(),
             fields: vec![

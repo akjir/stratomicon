@@ -15,6 +15,7 @@ import {
 
 const BACKSLASH_PATTERN = /\\/g;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_NOM_HEADER_ATTRIBUTES = 16;
 const VALID_CHANGE_GROUP_STATUSES = new Set([
     "active",
     "cancelled",
@@ -146,7 +147,7 @@ export function normalizeEntityMutationResult(payload, transportKind) {
     return {
         affectedBlock:
             record.affectedBlock !== null && record.affectedBlock !== undefined
-                ? /** @type {NomBlock} */ (record.affectedBlock)
+                ? normalizeNomTopLevelBlock(record.affectedBlock, transportKind)
                 : null,
         affectedBlockId: typeof record.affectedBlockId === "string" ? record.affectedBlockId : null,
         affectedField:
@@ -695,17 +696,26 @@ export function normalizeNomFile(payload, transportKind) {
     if (!valid) {
         throw new TransportError("invalid_response", message, transportKind);
     }
+    const entityAttributes = normalizeNomHeaderAttributes(entity.attributes, transportKind);
+    /** @type {NomEntity} */
+    const normalizedEntity = {
+        blocks: normalizeNomTopLevelBlocks(
+            /** @type {Array<unknown>} */ (entity.blocks),
+            transportKind
+        ),
+        directive: /** @type {string} */ (entity.directive),
+        fields: /** @type {Array<NomField>} */ (entity.fields),
+        id: /** @type {string} */ (entity.id),
+        modified: typeof entity.modified === "string" ? entity.modified : null,
+    };
+    if (entityAttributes !== null) {
+        normalizedEntity.attributes = entityAttributes;
+    }
     return {
         deleted: Array.isArray(record.deleted)
             ? /** @type {Array<DeletedBlockRecord>} */ (record.deleted)
             : [],
-        entity: {
-            blocks: /** @type {Array<NomBlock>} */ (entity.blocks),
-            directive: /** @type {string} */ (entity.directive),
-            fields: /** @type {Array<NomField>} */ (entity.fields),
-            id: /** @type {string} */ (entity.id),
-            modified: typeof entity.modified === "string" ? entity.modified : null,
-        },
+        entity: normalizedEntity,
         nomVersion: /** @type {string} */ (record.nomVersion),
     };
 }
@@ -829,6 +839,89 @@ function normalizeCompileErrorList(payload, transportKind) {
     return /** @type {Array<CompileError>} */ (
         requireArray(payload, "Backend returned an invalid ruleset compile error list.", transportKind)
     );
+}
+
+/**
+ * Validates and copies optional `NOM Base 1.0.0` header `key=value` attributes into a clean
+ * plain object while filtering prototype-pollution keys. Returns `null` when absent or empty.
+ * @param {unknown} payload Raw header attributes map.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Record<string, string> | null}
+ */
+function normalizeNomHeaderAttributes(payload, transportKind) {
+    if (payload === undefined || payload === null) {
+        return null;
+    }
+    const message = "Backend returned invalid .nom header attributes.";
+    const record = requirePlainObject(payload, message, transportKind);
+    const entries = Object.entries(record);
+    if (entries.length === 0) {
+        return null;
+    }
+    if (entries.length > MAX_NOM_HEADER_ATTRIBUTES) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    /** @type {Record<string, string>} */
+    const normalized = {};
+    let count = 0;
+    for (const [key, value] of entries) {
+        if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+            continue;
+        }
+        if (typeof value !== "string") {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        Object.defineProperty(normalized, key, {
+            configurable: true,
+            enumerable: true,
+            value,
+            writable: true,
+        });
+        count += 1;
+    }
+    return count > 0 ? normalized : null;
+}
+
+/**
+ * Validates optional header `attributes` on a Top-Level `NomBlock` DTO without adding empty maps.
+ * @param {unknown} payload Raw block DTO.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {NomBlock}
+ */
+function normalizeNomTopLevelBlock(payload, transportKind) {
+    const message = "Backend returned an invalid .nom block AST.";
+    const record = requireRecord(payload, message, transportKind);
+    if (record.attributes === undefined) {
+        return /** @type {NomBlock} */ (payload);
+    }
+    const attributes = normalizeNomHeaderAttributes(record.attributes, transportKind);
+    const clone = /** @type {NomBlock} */ (/** @type {unknown} */ ({ ...record }));
+    if (attributes !== null) {
+        clone.attributes = attributes;
+    } else {
+        delete clone.attributes;
+    }
+    return clone;
+}
+
+/**
+ * Normalizes optional header `attributes` across Top-Level `NomBlock` entries.
+ * @param {Array<unknown>} blocks Raw Top-Level Blocks array.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<NomBlock>}
+ */
+function normalizeNomTopLevelBlocks(blocks, transportKind) {
+    let needsClone = false;
+    for (const block of blocks) {
+        if (block && typeof block === "object" && /** @type {Record<string, unknown>} */ (block).attributes !== undefined) {
+            needsClone = true;
+            break;
+        }
+    }
+    if (!needsClone) {
+        return /** @type {Array<NomBlock>} */ (blocks);
+    }
+    return blocks.map((block) => normalizeNomTopLevelBlock(block, transportKind));
 }
 
 /**

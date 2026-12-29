@@ -27,6 +27,7 @@ use stratomicon_core::{
 
 fn text_block(block_id: &str, body: &str) -> BlockNode {
     BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::QuotedString(body.to_owned())],
@@ -42,6 +43,7 @@ fn text_block(block_id: &str, body: &str) -> BlockNode {
 
 fn sample_document_request(relative_path: &str, blocks: Vec<BlockNode>) -> CreateEntityRequest {
     CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks,
         directive: "document".to_owned(),
         fields: vec![FieldNode {

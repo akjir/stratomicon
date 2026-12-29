@@ -1,6 +1,6 @@
 # Stratomicon Ruleset Meta-Specification
 
-**Version:** 0.10.0
+**Version:** 0.11.0
 **Status:** Active (Layer 2 Meta-Specification on top of [NOM Base 1.0.0](nom-base-spec.md); wire header `ruleset_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Meta-Entity Directive:** `ruleset`
@@ -101,7 +101,7 @@ Every ruleset is a valid `NOM 1.0.0` file whose root Entity directive is `rulese
 
 A conforming `ruleset` `FileNode` MUST satisfy all `NOM Base 1.0.0` rules plus the following meta-framing constraints:
 
-1. **Root Entity Directive:** `file_node.entity.directive` MUST equal `"ruleset"`. Any other root directive passed to `compile(...)` or `check_ruleset(...)` MUST fail immediately with `InvalidRulesetEntity` without inspecting the body.
+1. **Root Entity Directive:** `file_node.entity.directive` MUST equal `"ruleset"`. Any other root directive passed to `compile(...)` or `check_ruleset(...)` MUST fail immediately with `InvalidRulesetEntity` without inspecting the body. `ruleset` entities and Top-Level Rule Blocks MUST NOT declare `NOM Base 1.0.0` header attributes (`InvalidMetaArgument`); during domain validation (`validate`), Entity and Top-Level Block header attributes on target domain `.nom` files are preserved transparently without emitting Layer 2 diagnostics.
 2. **Optional `deleted` Tombstones:** If `file_node.deleted` is non-empty (for example after `NOM Sync` tombstone recording), the Ruleset Compiler MUST accept and ignore `file_node.deleted`.
 3. **Direct Entity Fields (`depth == 1`):** All direct Entity Fields precede Top-Level Blocks per `NOM-GRAM-001`. Only the four fields below are permitted; any unknown direct Field MUST fail with `UnknownMetaDirective`, and any duplicate direct Field MUST fail with `DuplicateMetaField`:
 

@@ -162,6 +162,7 @@ fn core_api_rejects_vault_operations_until_vault_is_open() {
     ));
     assert!(matches!(
         core.create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".into(),
             fields: Vec::new(),
@@ -176,6 +177,7 @@ fn core_api_rejects_vault_operations_until_vault_is_open() {
             &FileNode {
                 deleted: Vec::new(),
                 entity: EntityNode {
+                    attributes: std::collections::BTreeMap::new(),
                     blocks: Vec::new(),
                     directive: "document".into(),
                     fields: Vec::new(),
@@ -804,6 +806,7 @@ fn core_api_trim_memory_clears_wasm_cache_and_trims_open_index() {
     // Create an entity to populate the WAL, then confirm close_vault checkpoints and truncates it.
     let _ = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "note".into(),
             fields: Vec::new(),
@@ -1784,6 +1787,7 @@ fn delete_and_move_vault_file_must_not_act_on_different_hard_linked_entity() {
 
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".into(),
             fields: Vec::new(),

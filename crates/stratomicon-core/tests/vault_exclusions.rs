@@ -335,6 +335,7 @@ mod tests {
         ));
         assert!(matches!(
             core.create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: Vec::new(),
@@ -542,6 +543,7 @@ mod tests {
             .expect("update secret");
         let secret_doc = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: vec![FieldNode {

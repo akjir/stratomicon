@@ -65,7 +65,8 @@ pub(crate) fn format_nom_base_source(
 /// - `NOM-SYNC-003` #3: `entity.id` and `entity.directive` remain immutable against `previous`.
 /// - `NOM-SYNC-003` / `NOM-SYNC-005`: Only modified Top-Level Blocks advance `modified = max(now, previous + 1s)`;
 ///   unchanged blocks preserve their previous `modified` verbatim. Entity-level `modified` advances
-///   only when direct Entity Fields or the ordered list of Top-Level Block IDs changed.
+///   only when Entity header `attributes`, direct Entity Fields, or the ordered list of Top-Level
+///   Block IDs changed.
 /// - `NOM-SYNC-007` / `NOM-SYNC-008`: Removed Top-Level Blocks record tombstones
 ///   `(block_id, max(now_utc, block.modified + 1s))`, active tombstones reject `<block_id>` reuse
 ///   with `DuplicateIdentifier`, and tombstones older than `retention_days` (`1..=3650`) are pruned
@@ -124,7 +125,8 @@ pub(crate) fn reconcile_local_save(
         }
     }
 
-    let entity_changed = previous_file.entity.fields != candidate.entity.fields
+    let entity_changed = previous_file.entity.attributes != candidate.entity.attributes
+        || previous_file.entity.fields != candidate.entity.fields
         || block_order_changed(previous_file, &candidate);
     candidate.entity.modified = if entity_changed {
         advance_monotonic(previous_file.entity.modified, now_utc)?
@@ -154,7 +156,9 @@ fn advance_monotonic(
 
 /// Compares two Top-Level Blocks structurally ignoring their Top-Level `modified` timestamp and spans.
 fn block_body_equals(left: &BlockNode, right: &BlockNode) -> bool {
-    left.directive == right.directive && left.children == right.children
+    left.directive == right.directive
+        && left.attributes == right.attributes
+        && left.children == right.children
 }
 
 /// Returns true when the ordered list of Top-Level Block IDs differs between `previous` and `candidate`.
@@ -500,6 +504,7 @@ mod tests {
 
     fn sample_block(id: &str, directive: &str, value: &str, modified: &str) -> BlockNode {
         BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::Field(sample_field("body", value))],
             directive: directive.to_owned(),
             id: id.to_owned(),
@@ -512,6 +517,7 @@ mod tests {
         FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: vec![
                     sample_block("b1aBcD", "para", "Alpha", "2026-12-01T10:00:00Z"),
                     sample_block("b2eFgH", "para", "Beta", "2026-12-01T10:00:00Z"),
@@ -975,5 +981,42 @@ custom_rec 4wElC0mE1a 2026-12-06T12:00:00Z {
                 "reconcile_local_save(None) must reject nom_version `{bad_version}`"
             );
         }
+    }
+
+    #[test]
+    fn reconcile_local_save_isolates_entity_and_block_header_attribute_timestamps() {
+        let previous = sample_file();
+        let now_utc = parse_timestamp("2026-12-06T12:00:00Z");
+
+        let mut entity_attr_edit = previous.clone();
+        entity_attr_edit
+            .entity
+            .attributes
+            .insert("fixed".to_owned(), "all".to_owned());
+        let saved_entity_attr =
+            reconcile_local_save(Some(&previous), entity_attr_edit, now_utc, 30)
+                .expect("entity header attr edit");
+        assert_eq!(saved_entity_attr.entity.modified, now_utc);
+        assert_eq!(
+            saved_entity_attr.entity.blocks[0].modified,
+            previous.entity.blocks[0].modified
+        );
+        assert_eq!(
+            saved_entity_attr.entity.blocks[1].modified,
+            previous.entity.blocks[1].modified
+        );
+
+        let mut block_attr_edit = previous.clone();
+        block_attr_edit.entity.blocks[0]
+            .attributes
+            .insert("fixed".to_owned(), "top".to_owned());
+        let saved_block_attr = reconcile_local_save(Some(&previous), block_attr_edit, now_utc, 30)
+            .expect("block header attr edit");
+        assert_eq!(saved_block_attr.entity.modified, previous.entity.modified);
+        assert_eq!(saved_block_attr.entity.blocks[0].modified, Some(now_utc));
+        assert_eq!(
+            saved_block_attr.entity.blocks[1].modified,
+            previous.entity.blocks[1].modified
+        );
     }
 }

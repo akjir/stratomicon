@@ -917,6 +917,7 @@ fn save_entity_rejects_unsupported_nom_version_without_overwriting_file() {
         .expect("open vault");
     let created = bridge
         .create_entity(CreateEntityRequestDto {
+            attributes: BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: Vec::new(),

@@ -804,6 +804,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
             coordinator
                 .create_entity(
                     &CreateEntityRequest {
+                        attributes: std::collections::BTreeMap::new(),
                         blocks: Vec::new(),
                         directive: "document".into(),
                         fields: Vec::new(),
@@ -841,6 +842,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         let created_revision = Revision::parse(&created.revision).expect("created revision");
         let mut updated_file = created.file;
         updated_file.entity.blocks.push(BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString("Updated body".into())],
@@ -916,6 +918,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -936,6 +939,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         let created_revision = Revision::parse(&created.revision).expect("created revision");
         let mut modified = created.file;
         modified.entity.blocks.push(BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString("Must not persist".into())],
@@ -1006,6 +1010,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
             );
             coordinator.create_entity(
                 &CreateEntityRequest {
+                    attributes: std::collections::BTreeMap::new(),
                     blocks: Vec::new(),
                     directive: "document".into(),
                     fields: Vec::new(),
@@ -1056,6 +1061,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
             );
             coordinator.create_entity(
                 &CreateEntityRequest {
+                    attributes: std::collections::BTreeMap::new(),
                     blocks: Vec::new(),
                     directive: "document".into(),
                     fields: Vec::new(),
@@ -1176,6 +1182,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: vec![FieldNode {
@@ -1384,6 +1391,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -1405,6 +1413,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
 
         let mut edited = created.file;
         edited.entity.blocks.push(BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString("stale editor change".into())],
@@ -1892,6 +1901,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -1952,6 +1962,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -1999,6 +2010,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2137,6 +2149,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2226,6 +2239,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2298,6 +2312,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2431,6 +2446,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2485,6 +2501,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2542,6 +2559,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2615,6 +2633,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         .with_history_policy(policy.clone())
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2785,6 +2804,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         .with_history_policy(policy.clone())
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2823,6 +2843,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         .with_history_policy(policy.clone())
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -2896,6 +2917,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         .with_history_policy(policy.clone())
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3027,6 +3049,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3089,6 +3112,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3161,6 +3185,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3233,6 +3258,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3281,6 +3307,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3360,6 +3387,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3477,6 +3505,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3572,6 +3601,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3781,6 +3811,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3819,6 +3850,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         )
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),
@@ -3862,6 +3894,7 @@ ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
         .with_history_policy(policy.clone())
         .create_entity(
             &CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".into(),
                 fields: Vec::new(),

@@ -547,6 +547,7 @@ impl StoredConfigFile {
         })?;
 
         Ok(BlockNode {
+            attributes: BTreeMap::new(),
             children: Vec::new(),
             directive: directive.to_owned(),
             id: block_id,
@@ -1081,6 +1082,7 @@ fn overlay_file_handler_sub_block(
     let slot_index = slots.len();
     sub_block_indices.insert(sub_block.id.clone(), slot_index);
     slots.push(Some(BlockMember::SubBlock(BlockNode {
+        attributes: BTreeMap::new(),
         children: normalized_children,
         directive: sub_block.directive.clone(),
         id: sub_block.id.clone(),
@@ -1141,6 +1143,7 @@ fn overlay_plugin_policy_sub_block(
     let slot_index = slots.len();
     sub_block_indices.insert(sub_block.id.clone(), slot_index);
     slots.push(Some(BlockMember::SubBlock(BlockNode {
+        attributes: BTreeMap::new(),
         children: normalized_children,
         directive: sub_block.directive.clone(),
         id: sub_block.id.clone(),

@@ -175,6 +175,7 @@ fn entity_patch_tool_definitions() -> Vec<JsonValue> {
         "required": ["directive"],
         "description": "Omit id to auto-generate. Example: {\"directive\":\"text\",\"children\":[{\"kind\":\"field\",\"name\":\"body\",\"arguments\":[{\"kind\":\"quoted\",\"value\":\"Hello\"}]}]}.",
         "properties": {
+            "attributes": { "type": "object" },
             "children": { "type": "array" },
             "directive": { "type": "string" },
             "id": { "type": ["string", "null"] }
@@ -301,9 +302,12 @@ fn entity_patch_tool_definitions() -> Vec<JsonValue> {
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
+                            "attributes": { "type": ["object", "null"] },
                             "children": { "type": ["array", "null"] },
                             "directive": { "type": ["string", "null"] },
+                            "removeAttributes": { "type": "array", "items": { "type": "string" } },
                             "removeFields": { "type": "array", "items": { "type": "string" } },
+                            "setAttributes": { "type": "object" },
                             "setFields": { "type": "array", "items": field_schema }
                         }
                     },
@@ -469,6 +473,7 @@ fn entity_write_tool_definitions() -> Vec<JsonValue> {
                 "additionalProperties": false,
                 "required": ["directive", "title"],
                 "properties": {
+                    "attributes": { "type": "object" },
                     "blocks": { "type": "array" },
                     "directive": { "type": "string" },
                     "fields": { "type": "array" },
@@ -499,6 +504,7 @@ fn entity_write_tool_definitions() -> Vec<JsonValue> {
                                 "additionalProperties": false,
                                 "required": ["id", "directive"],
                                 "properties": {
+                                    "attributes": { "type": "object" },
                                     "blocks": { "type": "array" },
                                     "directive": { "type": "string" },
                                     "fields": { "type": "array" },

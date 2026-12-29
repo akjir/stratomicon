@@ -55,6 +55,9 @@ impl From<BacklinkEntry> for BacklinkEntryDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateEntityRequestDto {
+    /// Optional rule-blind `key=value` Entity header attributes (`0..=16`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
     /// Optional initial Top-Level Blocks supplied by the caller or plugin.
     #[serde(default)]
     pub blocks: Vec<NomBlockDto>,
@@ -75,12 +78,14 @@ impl CreateEntityRequestDto {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when nested blocks, fields, arguments, or timestamps violate bounds.
+    /// Returns [`CoreError`] when nested blocks, fields, arguments, header attributes, or timestamps violate bounds.
     pub fn try_into_core(self) -> Result<CreateEntityRequest, CoreError> {
         nom_ast::validate_wire_entity_statement_count(self.fields.len(), self.blocks.len())?;
+        nom_ast::validate_wire_header_attributes(&self.attributes, true)?;
         let fields = nom_ast::convert_wire_fields(self.fields)?;
         let blocks = nom_ast::convert_wire_blocks(self.blocks)?;
         Ok(CreateEntityRequest {
+            attributes: self.attributes,
             blocks,
             directive: self.directive,
             fields,
@@ -692,6 +697,7 @@ mod tests {
     #[test]
     fn create_entity_request_dto_enforces_depth_8_and_missing_field_arguments() {
         let mut depth_9_block = NomBlockDto {
+            attributes: BTreeMap::new(),
             children: Vec::new(),
             directive: "leaf".to_owned(),
             id: "b8".to_owned(),
@@ -699,6 +705,7 @@ mod tests {
         };
         for level in (1..=7).rev() {
             depth_9_block = NomBlockDto {
+                attributes: BTreeMap::new(),
                 children: vec![NomBlockMemberDto::SubBlock(depth_9_block)],
                 directive: "node".to_owned(),
                 id: format!("b{level}"),
@@ -707,6 +714,7 @@ mod tests {
         }
 
         let too_deep = CreateEntityRequestDto {
+            attributes: BTreeMap::new(),
             blocks: vec![depth_9_block],
             directive: "document".to_owned(),
             fields: Vec::new(),
@@ -719,6 +727,7 @@ mod tests {
         ));
 
         let empty_field = CreateEntityRequestDto {
+            attributes: BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: vec![NomFieldDto {
@@ -738,8 +747,10 @@ mod tests {
     #[test]
     fn create_entity_request_dto_enforces_nom_val_002_entity_direct_statement_limit() {
         let too_many_blocks = CreateEntityRequestDto {
+            attributes: BTreeMap::new(),
             blocks: (0..=2_048)
                 .map(|index| NomBlockDto {
+                    attributes: BTreeMap::new(),
                     children: Vec::new(),
                     directive: "text".to_owned(),
                     id: format!("b{index}"),
@@ -760,8 +771,10 @@ mod tests {
         );
 
         let combined_overflow = CreateEntityRequestDto {
+            attributes: BTreeMap::new(),
             blocks: (0..1_025)
                 .map(|index| NomBlockDto {
+                    attributes: BTreeMap::new(),
                     children: Vec::new(),
                     directive: "text".to_owned(),
                     id: format!("b{index}"),

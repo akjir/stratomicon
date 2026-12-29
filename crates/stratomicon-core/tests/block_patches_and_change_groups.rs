@@ -44,6 +44,7 @@ mod tests {
 
     fn text_block(id: &str, content: &str) -> BlockNode {
         BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(field("body", content))],
             directive: "text".to_owned(),
             id: id.to_owned(),
@@ -59,6 +60,7 @@ mod tests {
     ) -> (String, String) {
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: vec![
                     text_block("blk001", "Alpha paragraph"),
                     text_block("blk002", "Beta paragraph"),
@@ -89,6 +91,7 @@ mod tests {
         let appended = core
             .append_block(&AppendBlockRequest {
                 block: NewBlockInput {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(field("body", "Gamma paragraph"))],
                     directive: "text".to_owned(),
                     id: None,
@@ -125,6 +128,7 @@ mod tests {
             .insert_block_after(&InsertBlockAfterRequest {
                 after_block_id: "blk001".to_owned(),
                 block: NewBlockInput {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(field("body", "Between alpha and beta"))],
                     directive: "text".to_owned(),
                     id: Some("blkMid".to_owned()),
@@ -160,6 +164,9 @@ mod tests {
                 block_id: "blk002".to_owned(),
                 change_group_id: None,
                 changes: BlockUpdatePatch {
+                    attributes: None,
+                    remove_attributes: Vec::new(),
+                    set_attributes: std::collections::BTreeMap::new(),
                     children: None,
                     directive: None,
                     remove_fields: Vec::new(),
@@ -249,6 +256,7 @@ mod tests {
         let reuse_err = core
             .append_block(&AppendBlockRequest {
                 block: NewBlockInput {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(field("body", "Reused"))],
                     directive: "text".to_owned(),
                     id: Some("blkMid".to_owned()),
@@ -335,6 +343,7 @@ mod tests {
                 "append_block",
                 core.append_block(&AppendBlockRequest {
                     block: NewBlockInput {
+                        attributes: std::collections::BTreeMap::new(),
                         children: vec![BlockMember::Field(field("body", "Stale"))],
                         directive: "text".to_owned(),
                         id: None,
@@ -350,6 +359,7 @@ mod tests {
                 core.insert_block_after(&InsertBlockAfterRequest {
                     after_block_id: "blk001".to_owned(),
                     block: NewBlockInput {
+                        attributes: std::collections::BTreeMap::new(),
                         children: vec![BlockMember::Field(field("body", "Stale"))],
                         directive: "text".to_owned(),
                         id: None,
@@ -451,6 +461,7 @@ mod tests {
         // Create a `template` entity which requires `template_spec` (cardinality 1 1 in document.nom).
         let template = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: vec![text_block("t1", "Template body")],
                 directive: "template".to_owned(),
                 fields: vec![bare_field("template_spec", "0.1.0")],
@@ -477,6 +488,7 @@ mod tests {
         // Appending a `heading` block with out-of-range level 9 must fail in Stage 1.
         let bad_heading = core.append_block(&AppendBlockRequest {
             block: NewBlockInput {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![
                     BlockMember::Field(bare_field("level", "9")),
                     BlockMember::Field(field("body", "Invalid level")),
@@ -498,6 +510,7 @@ mod tests {
         let missing_anchor = core.insert_block_after(&InsertBlockAfterRequest {
             after_block_id: "doesNotExist".to_owned(),
             block: NewBlockInput {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![BlockMember::Field(field("body", "Text"))],
                 directive: "text".to_owned(),
                 id: None,
@@ -559,6 +572,7 @@ mod tests {
         let preview_ok = core
             .append_block(&AppendBlockRequest {
                 block: NewBlockInput {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(field("body", "Preview line"))],
                     directive: "text".to_owned(),
                     id: Some("dryBlk".to_owned()),
@@ -663,6 +677,7 @@ mod tests {
         let step1 = core
             .append_block(&AppendBlockRequest {
                 block: NewBlockInput {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(field("body", "Committed via group"))],
                     directive: "text".to_owned(),
                     id: Some("grpB1".to_owned()),
@@ -858,6 +873,7 @@ mod tests {
 
         let patch_result = core.append_block(&AppendBlockRequest {
             block: NewBlockInput {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![BlockMember::Field(field("body", "Patched"))],
                 directive: "text".to_owned(),
                 id: None,

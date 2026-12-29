@@ -261,12 +261,20 @@ pub fn parse_declarative_view(source: &str) -> Result<DeclarativeViewSpec, Plugi
     if entity.directive != "view" {
         return Err(PluginError::ViewInvalidEntity { line: entity_line });
     }
+    if !entity.attributes.is_empty() {
+        return Err(PluginError::ViewInvalidValue { line: entity_line });
+    }
 
     let mut builder = ViewBuilder::new(entity.id.clone());
     for field in &entity.fields {
         builder.apply_direct_field(field)?;
     }
     for block in &entity.blocks {
+        if !block.attributes.is_empty() {
+            return Err(PluginError::ViewInvalidValue {
+                line: block.location().line,
+            });
+        }
         builder.apply_top_level_block(block)?;
     }
     builder.build(entity_line)
@@ -819,5 +827,44 @@ fn single_quoted_arg(field: &FieldNode) -> Result<&str, PluginError> {
     match &field.arguments[0] {
         ArgumentToken::QuotedString(raw) => Ok(raw.as_str()),
         ArgumentToken::BareWord(_) => Err(PluginError::ViewInvalidValue { line }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarative_view_parser_rejects_entity_and_block_header_attributes() {
+        let entity_attr = concat!(
+            "NOM 1.0.0\n\n",
+            "view 8vIeWaTtR1 2026-12-27T00:00:00Z fixed=all {\n",
+            "    view_spec 0.1.0\n",
+            "    id items\n",
+            "    title \"Items\"\n",
+            "    view_type table\n",
+            "}\n",
+        );
+        assert!(matches!(
+            parse_declarative_view(entity_attr),
+            Err(PluginError::ViewInvalidValue { line: 3 })
+        ));
+
+        let block_attr = concat!(
+            "NOM 1.0.0\n\n",
+            "view 8vIeWaTtR2 2026-12-27T00:00:00Z {\n",
+            "    view_spec 0.1.0\n",
+            "    id items\n",
+            "    title \"Items\"\n",
+            "    view_type table\n",
+            "    source s1 2026-12-27T00:00:00Z fixed=top {\n",
+            "        entity_type document\n",
+            "    }\n",
+            "}\n",
+        );
+        assert!(matches!(
+            parse_declarative_view(block_attr),
+            Err(PluginError::ViewInvalidValue { line: 8 })
+        ));
     }
 }

@@ -5,7 +5,7 @@
 **File Extension:** `.nom`
 **Character Encoding:** UTF-8
 
-This specification defines the universal, rule-blind **NOM Base** (`1.0.0`) plain-text data format. It is implementation-agnostic and specifies the format grammar, four-level structural model, Base62 Entity IDs, safe-ASCII sibling Block IDs, header `modified` UTC timestamps on sync units, optional trailing `deleted` tombstones, canonical addressing, resource bounds, canonical serialization, and Layer 2 extension boundaries.
+This specification defines the universal, rule-blind **NOM Base** (`1.0.0`) plain-text data format. It is implementation-agnostic and specifies the format grammar, four-level structural model, Base62 Entity IDs, safe-ASCII sibling Block IDs, header `modified` UTC timestamps and optional rule-blind `key=value` header attributes on sync units, optional trailing `deleted` tombstones, canonical addressing, resource bounds, canonical serialization, and Layer 2 extension boundaries.
 
 Synchronization semantics (revision advancement, tombstone retention and expiry pruning, and deterministic reconciliation) are specified in the companion [NOM Synchronization Specification](nom-sync-spec.md). Concrete entity schemas (for example `document`, `template`, or `ruleset`), entity-level schema versioning, field types, and inline syntax are out of scope here and defined in separate Layer 2 Entity Specifications.
 
@@ -51,7 +51,7 @@ Synchronization semantics (revision advancement, tombstone retention and expiry 
 ### 1.1 Design Principles
 
 1. **Four-Level Rule-Blind Model:** Every statement (excluding closing `}` lines, blank lines, and `#` comments) begins with an unquoted **Directive** name. Semantically, `NOM Base` classifies nodes into four kinds (**File**, **Entity**, **Block**, **Field**) plus an optional trailing root `deleted` block solely from brace presence, root position, and `{ ... }` open-brace depth, without external schema knowledge.
-2. **Fixed Headers, Open Bodies:** Entity and Top-Level Block headers carry fixed positional metadata (`<directive> <id> <modified_utc> {`). Nested Sub-Block headers carry `<directive> <id> {`. There are zero header flags and zero reserved Field names inside Entity or Block bodies (`depth` `1..=8`).
+2. **Fixed Positional Headers With Optional Rule-Blind Attributes:** Entity and Top-Level Block headers carry fixed positional metadata (`<directive> <id> <modified_utc>`) followed by zero or more optional, rule-blind `key=value` bare-word attributes before `{`. Nested Sub-Block headers carry `<directive> <id> {` with zero header attributes. There are zero reserved Field names inside Entity or Block bodies (`depth` `1..=8`).
 3. **Single-Pass Linear Grammar:** Conforming lexers and parsers run in a single `O(N)` linear pass with ASCII byte dispatch outside `"..."` strings and `#` comments, without regular expressions or backtracking.
 4. **Two-Layer Separation:** **Layer 1 (`NOM Base`)** validates encoding, syntax, framing, IDs, header timestamps, uniqueness, and resource bounds. **Layer 2 (External Entity Specifications)** defines concrete directives, schema versioning Fields, domain types, inline syntax, and domain constraints.
 5. **No Empty Directives:** Field statements with zero arguments are rejected (`MissingDirectiveArgument`); omit absent optional Fields.
@@ -100,8 +100,8 @@ entity_type 8jKaCdOkD2 2026-12-05T12:05:00Z {
     version 1.0.0
     label "Example"
 
-    # Top-Level Block (body depth 2): sync unit with header modified timestamp
-    block_type intro 2026-12-05T12:00:00Z {
+    # Top-Level Block (body depth 2): sync unit with header modified timestamp and optional header attribute
+    block_type intro 2026-12-05T12:00:00Z pin=top {
         summary "Rule-blind NOM Base format."
 
         # Nested Sub-Block (body depth 3): no base timestamp
@@ -144,9 +144,9 @@ A conforming Base Reader MUST NOT generate missing IDs, synthesize missing times
 | `depth` | Node Kind | Syntax Form and Cardinality | Mandatory ID and Scope | Header Timestamp |
 | :--- | :--- | :--- | :--- | :--- |
 | `0` | **File** | `NOM 1.0.0`, exact cardinality `1` Entity, optional cardinality `0..=1` trailing `deleted` block. | None | None |
-| `0` (header) / `1` (body) | **Entity** | `<entity_directive> <entity_id> <modified_utc> { ... }` (`<entity_directive> != "deleted"`). Direct Fields precede Top-Level Blocks. | 10-char Base62 `<entity_id>`, unique vault-wide. | Mandatory `<modified_utc>` |
-| `1` (header) / `2` (body) | **Top-Level Block** | `<block_directive> <block_id> <modified_utc> { ... }`. Direct Block child of Entity; primary content sync unit. | Safe-ASCII `<block_id>` (`1..=64`), unique among Top-Level Blocks and disjoint from `deleted`. | Mandatory `<modified_utc>` |
-| `2..=7` (header) / `3..=8` (body) | **Nested Sub-Block** | `<block_directive> <block_id> { ... }`. Block nested inside another Block; syncs as part of its Top-Level Block. | Safe-ASCII `<block_id>` (`1..=64`), unique among direct child Blocks of its immediate parent. | None |
+| `0` (header) / `1` (body) | **Entity** | `<entity_directive> <entity_id> <modified_utc> [attr ...] { ... }` (`<entity_directive> != "deleted"`). Direct Fields precede Top-Level Blocks. | 10-char Base62 `<entity_id>`, unique vault-wide. | Mandatory `<modified_utc>` (+ `0..=16` `key=value` attrs) |
+| `1` (header) / `2` (body) | **Top-Level Block** | `<block_directive> <block_id> <modified_utc> [attr ...] { ... }`. Direct Block child of Entity; primary content sync unit. | Safe-ASCII `<block_id>` (`1..=64`), unique among Top-Level Blocks and disjoint from `deleted`. | Mandatory `<modified_utc>` (+ `0..=16` `key=value` attrs) |
+| `2..=7` (header) / `3..=8` (body) | **Nested Sub-Block** | `<block_directive> <block_id> { ... }`. Block nested inside another Block; syncs as part of its Top-Level Block. | Safe-ASCII `<block_id>` (`1..=64`), unique among direct child Blocks of its immediate parent. | None (header attrs forbidden) |
 | `0`, `1..=8` | **Field** | Single-line `<field_name> <arg1> [<arg2> ...]` without `{`. Zero reserved Field names inside Entity or Block bodies (`depth` `1..=8`); `depth 0` permits only `NOM 1.0.0`, and `deleted` permits only `block`. | None | None |
 | `0` (header) / `1` (body) | **`deleted` Block** *(Optional)* | Trailing root `deleted { ... }` containing `0..=MAX_DELETED_RECORDS` `block <block_id> <deleted_at_utc>` lines. | References tombstoned Top-Level `<block_id>`s. | Per-entry `<deleted_at_utc>` |
 
@@ -157,8 +157,8 @@ Higher-level Entity Specifications express repeatable or structured sub-units as
 A decoded `NOM 1.0.0` file maps losslessly to a normalized base model:
 
 - **`FileNode`:** `(nomVersion, entity, deleted)` where `nomVersion == "1.0.0"`, `entity` is one `EntityNode`, and `deleted` is a sorted list of unique `(blockId, deletedAtUtc)` entries ordered by ascending unsigned ASCII byte order of `blockId` (empty list whether `deleted` was absent or empty).
-- **`EntityNode`:** `(directive, id, modified, fields, blocks)` where `directive` is a valid `<directive_name>` with `directive != "deleted"`, `id` is a 10-char Base62 `<entity_id>`, `modified` is a valid UTC instant (`NOM-TYPE-001`), `fields` is the ordered list of direct Entity `FieldNode`s, and `blocks` is the ordered list of Top-Level `BlockNode`s.
-- **`BlockNode`:** `(directive, id, modified, children)` where `directive` is a valid `<directive_name>`, `id` is a safe-ASCII `<block_id>`, `modified` is a mandatory valid UTC instant (`NOM-TYPE-001`) on Top-Level Blocks (`depth == 2` body) and absent on Nested Sub-Blocks (`depth` `3..=8` body), and `children` is the ordered list of child `FieldNode`s and nested `BlockNode`s.
+- **`EntityNode`:** `(directive, id, modified, attributes, fields, blocks)` where `directive` is a valid `<directive_name>` with `directive != "deleted"`, `id` is a 10-char Base62 `<entity_id>`, `modified` is a valid UTC instant (`NOM-TYPE-001`), `attributes` is a map of `0..=MAX_HEADER_ATTRS` unique `(attrKey, attrValue)` header pairs sorted by ascending unsigned ASCII byte order of `attrKey`, `fields` is the ordered list of direct Entity `FieldNode`s, and `blocks` is the ordered list of Top-Level `BlockNode`s.
+- **`BlockNode`:** `(directive, id, modified, attributes, children)` where `directive` is a valid `<directive_name>`, `id` is a safe-ASCII `<block_id>`, `modified` is a mandatory valid UTC instant (`NOM-TYPE-001`) on Top-Level Blocks (`depth == 2` body) and absent on Nested Sub-Blocks (`depth` `3..=8` body), `attributes` is a map of `0..=MAX_HEADER_ATTRS` unique `(attrKey, attrValue)` header pairs sorted by ascending unsigned ASCII byte order of `attrKey` on Top-Level Blocks and strictly empty on Nested Sub-Blocks, and `children` is the ordered list of child `FieldNode`s and nested `BlockNode`s.
 - **`FieldNode`:** `(name, arguments)` where `name` is a valid `<directive_name>` and `arguments` is a non-empty ordered list of `BareWord(raw)` or `QuotedString(decoded)` tokens.
 
 **Layer 1 Structural Equality:** Two `.nom` representations denote equal base models when their decoded `FileNode` values are identical, ignoring:
@@ -168,9 +168,10 @@ A decoded `NOM 1.0.0` file maps losslessly to a normalized base model:
 - raw `HT` (`U+0009`) vs. escaped `\t` inside `"..."` (both decode to `U+0009`);
 - line ending style (`LF` vs. `CRLF`, and presence or absence of a trailing newline at `EOF`);
 - absent `deleted` block vs. empty `deleted` block;
+- input declaration order of `header-attr` pairs within the same Entity or Top-Level Block header (sorted by ascending unsigned ASCII byte order of `<attr-key>`);
 - input declaration order of `block` entries inside `deleted` (sorted by ascending unsigned ASCII byte order of `<block_id>`).
 
-Token forms (`BareWord` vs. `QuotedString`), direct Entity Field order, Top-Level Block order, and statement order inside every Block ARE significant at Layer 1 and MUST be preserved by Base Readers and Canonical Serializers.
+Token forms (`BareWord` vs. `QuotedString`), Entity and Top-Level Block `attributes` key-value pairs, direct Entity Field order, Top-Level Block order, and statement order inside every Block ARE significant at Layer 1 and MUST be preserved by Base Readers and Canonical Serializers.
 
 ## 3. Lexical Syntax and Structural Grammar
 
@@ -191,8 +192,12 @@ Token forms (`BareWord` vs. `QuotedString`), direct Entity Field order, Top-Leve
 - **Reserved Punctuation:** Outside `"..."`, exactly four ASCII characters have syntactic meaning: `{`, `}`, `#`, and `"`. Single quotes (`'`) and semicolons (`;`) are ordinary bare-word characters outside `"..."`.
 - **Directive Names (`<directive_name>`):** Unquoted ASCII bare word of `1..=MAX_IDENTIFIER_LENGTH` (`64`) bytes matching `<ident-seg>` or `<ident-seg>::<ident-seg>` where `<ident-seg>` matches `[a-zA-Z_][a-zA-Z0-9_-]*` (at most one `::` namespace separator; single `:`, leading or trailing `::`, and `:::` are invalid), exact case-sensitive (`NOM` differs from `nom`; `deleted` differs from `Deleted`). After optional leading horizontal whitespace, a statement starting with `{`, `"`, or a bare word not matching this pattern MUST fail with `InvalidDirectiveName`; an unquoted leading bare word longer than `64` bytes MUST fail with `LimitExceeded`.
 - **Argument Lexical Forms:** An opening `"` immediately following a bare word or closing `"` without separating whitespace, or a closing `"` immediately followed by any byte other than `' '`, `'\t'`, `\r`, `\n`, `#`, or `EOF`, MUST fail with `UnexpectedToken`:
-  1. **Bare Word:** One or more contiguous printable ASCII bytes (`0x21..=0x7E`) excluding `{`, `}`, `"`, `#`. Used for versions, IDs, UTC timestamps, canonical addresses, keywords, booleans, and numbers.
+  1. **Bare Word:** One or more contiguous printable ASCII bytes (`0x21..=0x7E`) excluding `{`, `}`, `"`, `#`. Used for versions, IDs, UTC timestamps, header attributes, canonical addresses, keywords, booleans, and numbers.
   2. **Double-Quoted String (`"..."`):** Enclosed in `"`. Contains zero or more valid UTF-8 scalars subject to `NOM-LEX-001` (including `' '`, raw `HT` `U+0009`, non-ASCII Unicode, `#`, `{`, `}`, `'`). Any raw `\r`, raw `\n`, or `EOF` before the closing `"` MUST fail with `UnterminatedString` (including immediately after `\`). Backslash (`\`) introduces one of five escapes: `\"` (`"`), `\\` (`\`), `\n` (`LF`), `\r` (`CR`), `\t` (`HT`). Any other escape MUST fail with `InvalidEscapeSequence`.
+- **Header Attributes (`<header-attr>`, Entity and Top-Level Blocks Only):** Optional unquoted `BareWord` tokens of the exact form `<attr-key>=<attr-value>` placed after `<modified_utc>` and before `{` on Entity and Top-Level Block headers:
+  - `<attr-key>` MUST contain `1..=MAX_IDENTIFIER_LENGTH` (`64`) ASCII bytes matching `<lower-seg>` or `<lower-seg>::<lower-seg>`, where `<lower-seg>` matches `[a-z][a-z0-9_-]*` (at most one `::` namespace separator; lowercase ASCII only; single `:`, leading or trailing `::`, and `:::` are invalid).
+  - `<attr-value>` MUST contain `1..=MAX_HEADER_ATTR_VALUE_LENGTH` (`64`) ASCII bytes matching `[0-9A-Za-z._-]+` (excluding `=`, quotes, whitespace, colons, braces, `#`, and non-ASCII bytes).
+  - Keys MUST be unique within a single header. Quoted attribute tokens, missing `=`, multiple `=`, empty key or value, duplicate keys, or invalid key/value syntax within length bounds MUST fail with `InvalidBlockHeader`; exceeding `MAX_HEADER_ATTRS` (`16`) attributes on one header, `<attr-key>` `> 64` bytes, or `<attr-value>` `> 64` bytes MUST fail with `LimitExceeded`.
 
 ### 3.4 Rule-Blind Structural Framing (`NOM-GRAM-001`)
 
@@ -204,11 +209,11 @@ The Base Reader classifies every statement solely by brace presence, root positi
    - Root Block 2 is an optional trailing `deleted { ... }` block.
    - Missing Entity, a second Entity, a second `deleted` block, any root Field after `NOM 1.0.0`, an Entity named `deleted`, or `}` at `depth == 0` MUST fail with `InvalidStructure`.
 2. **Entity (`depth == 0` header, `depth == 1` body):**
-   - Header: `<entity_directive> <entity_id> <modified_utc> {` on one physical line (exact `2` header tokens after `<entity_directive>` before `{`; any other count MUST fail with `InvalidBlockHeader`).
+   - Header: `<entity_directive> <entity_id> <modified_utc> [header_attr ...] {` on one physical line (`2` mandatory positional tokens followed by `0..=MAX_HEADER_ATTRS` unique `<header-attr>` tokens before `{`; fewer than `2` tokens or malformed/duplicate header attributes MUST fail with `InvalidBlockHeader`, and more than `MAX_HEADER_ATTRS` attributes MUST fail with `LimitExceeded`).
    - Body: zero or more direct Entity Fields, followed by zero or more Top-Level Blocks. Any direct Field appearing after a Top-Level Block MUST fail with `InvalidStructure`.
 3. **Blocks Inside Entity:**
-   - **Top-Level Block (`depth == 1` header, `depth == 2` body):** `<block_directive> <block_id> <modified_utc> {` (exact `2` header tokens after `<block_directive>` before `{`; any other count MUST fail with `InvalidBlockHeader`).
-   - **Nested Sub-Block (`depth` `2..=7` header, `depth` `3..=8` body):** `<block_directive> <block_id> {` (exact `1` header token after `<block_directive>` before `{`; any other count MUST fail with `InvalidBlockHeader`).
+   - **Top-Level Block (`depth == 1` header, `depth == 2` body):** `<block_directive> <block_id> <modified_utc> [header_attr ...] {` (`2` mandatory positional tokens followed by `0..=MAX_HEADER_ATTRS` unique `<header-attr>` tokens before `{`; fewer than `2` tokens or malformed/duplicate header attributes MUST fail with `InvalidBlockHeader`, and more than `MAX_HEADER_ATTRS` attributes MUST fail with `LimitExceeded`).
+   - **Nested Sub-Block (`depth` `2..=7` header, `depth` `3..=8` body):** `<block_directive> <block_id> {` (exact `1` header token after `<block_directive>` before `{`; zero header attributes permitted; any other token count MUST fail with `InvalidBlockHeader`).
    - Block bodies contain zero or more Fields and nested Sub-Blocks in any order.
 4. **Optional `deleted` Block (`depth == 0` header, `depth == 1` body):**
    - Header: `deleted {` (`0` tokens between `deleted` and `{`; any header token MUST fail with `InvalidBlockHeader`).
@@ -236,6 +241,7 @@ version-header = { ws } "NOM" ws { ws } "1.0.0" { ws } [ comment ] newline ;
 
 (* Entity: header depth 0, body depth 1; directive-name != "deleted" *)
 entity-block   = { ws } directive-name ws { ws } entity-id ws { ws } utc-timestamp
+                 { ws { ws } header-attr }
                  ws { ws } "{" { ws } [ comment ] newline
                  { empty-line | field-stmt }
                  { empty-line | top-block-node }
@@ -243,6 +249,7 @@ entity-block   = { ws } directive-name ws { ws } entity-id ws { ws } utc-timesta
 
 (* Top-Level Block: header depth 1, body depth 2 *)
 top-block-node = { ws } directive-name ws { ws } block-id ws { ws } utc-timestamp
+                 { ws { ws } header-attr }
                  ws { ws } "{" { ws } [ comment ] newline
                  { empty-line | block-member }
                  { ws } "}" { ws } [ comment ] newline ;
@@ -282,6 +289,14 @@ block-id-char  = "0".."9" | "A".."Z" | "a".."z" | "_" | "-" ;
 utc-timestamp  = 4 * digit "-" 2 * digit "-" 2 * digit
                  "T" 2 * digit ":" 2 * digit ":" 2 * digit "Z" ;
 digit          = "0".."9" ;
+
+header-attr    = attr-key "=" attr-value ;
+attr-key       = lower-seg [ "::" lower-seg ] ; (* 1..=64 ASCII bytes *)
+lower-seg      = lower-start { lower-continue } ;
+lower-start    = "a".."z" ;
+lower-continue = "a".."z" | "0".."9" | "_" | "-" ;
+attr-value     = attr-val-char { attr-val-char } ; (* 1..=64 ASCII bytes *)
+attr-val-char  = "0".."9" | "A".."Z" | "a".."z" | "." | "_" | "-" ;
 
 argument       = double-string | bare-word ;
 
@@ -363,7 +378,9 @@ Implementations MUST enforce every bound below **before** allocating element `N 
 | `MAX_STMTS_PER_BLOCK` | `2_048` | Maximum direct child statements (Fields and direct child Blocks) inside the Entity or any Block. Does not apply to `deleted`. |
 | `MAX_DELETED_RECORDS` | `4_096` | Maximum `block` tombstone entries inside `deleted`. |
 | `MAX_ARGS_PER_STMT` | `64` | Maximum tokens following `<directive_name>` on any statement line before `{`, `#`, or line end. |
-| `MAX_IDENTIFIER_LENGTH` | `64` | Maximum raw ASCII byte length of any `<directive_name>` or `<block_id>` (`1..=64`). (`<entity_id>` is fixed at `10` bytes; `<utc-timestamp>` is fixed at `20` bytes.) |
+| `MAX_HEADER_ATTRS` | `16` | Maximum `key=value` header attributes on one Entity or Top-Level Block header (`0` permitted on Nested Sub-Blocks and `deleted`). |
+| `MAX_HEADER_ATTR_VALUE_LENGTH` | `64` | Maximum raw ASCII byte length of a `<header-attr>` value (`1..=64`). |
+| `MAX_IDENTIFIER_LENGTH` | `64` | Maximum raw ASCII byte length of any `<directive_name>`, `<block_id>`, or `<header-attr>` key (`1..=64`). (`<entity_id>` is fixed at `10` bytes; `<utc-timestamp>` is fixed at `20` bytes.) |
 | `MAX_TOKEN_BYTES` | `65_536` (`64 KiB`) | Maximum raw UTF-8 byte length of a single bare-word or double-quoted string token (including enclosing `"`). |
 
 ## 6. Canonical Base Serialization
@@ -373,7 +390,7 @@ Implementations MUST enforce every bound below **before** allocating element `N 
 Two independently implemented Canonical Serializers MUST emit **byte-for-byte identical UTF-8 output** for the same decoded `FileNode`:
 
 - Re-parsing canonical output MUST reproduce an equal `FileNode` (`NOM-MODEL-003`).
-- Before publication, the serializer MUST validate the complete in-memory model against all Layer 1 rules (`nomVersion == "1.0.0"`, valid directive names with `entity.directive != "deleted"`, valid IDs and intra-file uniqueness/disjointness, valid UTC timestamps, mandatory `modified` on Entity and Top-Level Blocks and absent on Nested Sub-Blocks, non-empty Field argument lists, lexically valid `BareWord` tokens, and `QuotedString` values free of `NOM-LEX-001` forbidden scalars, with `\n`, `\r`, and `\t` escaped per `NOM-SER-002`) and validate the complete serialized UTF-8 output against all `NOM-VAL-002` bounds. On any failure (including `LimitExceeded` when escaping or indentation exceeds `MAX_TOKEN_BYTES` or `MAX_FILE_BYTES`), the serializer MUST fail with the applicable Appendix A.1 error code at `(1, 1)` without partial output or truncation.
+- Before publication, the serializer MUST validate the complete in-memory model against all Layer 1 rules (`nomVersion == "1.0.0"`, valid directive names with `entity.directive != "deleted"`, valid IDs and intra-file uniqueness/disjointness, valid UTC timestamps, mandatory `modified` on Entity and Top-Level Blocks and absent on Nested Sub-Blocks, valid `0..=MAX_HEADER_ATTRS` `<attr-key>=<attr-value>` header attributes on Entity and Top-Level Blocks and empty `attributes` on Nested Sub-Blocks, non-empty Field argument lists, lexically valid `BareWord` tokens, and `QuotedString` values free of `NOM-LEX-001` forbidden scalars, with `\n`, `\r`, and `\t` escaped per `NOM-SER-002`) and validate the complete serialized UTF-8 output against all `NOM-VAL-002` bounds. On any failure (including `LimitExceeded` when escaping or indentation exceeds `MAX_TOKEN_BYTES` or `MAX_FILE_BYTES`), the serializer MUST fail with the applicable Appendix A.1 error code at `(1, 1)` without partial output or truncation.
 
 ### 6.2 Byte-Level Formatting and Order Preservation (`NOM-SER-002`)
 
@@ -386,12 +403,13 @@ Two independently implemented Canonical Serializers MUST emit **byte-for-byte id
    - When `deleted` is empty (`0` entries), omit the `deleted` block completely. When non-empty, emit one blank line (`\n`) after the Entity's closing `}`, followed by `deleted {\n`, sorted `block <block_id> <deleted_at_utc>\n` lines, and `}\n`.
 4. **Escaping and Order Preservation:**
    - Emit `QuotedString` values inside `"..."`, escaping only `\"`, `\\`, `\n`, `\r`, `\t`, emitting all other valid Unicode scalars unescaped without normalization. Emit `BareWord` values verbatim and all base UTC timestamps as `YYYY-MM-DDTHH:MM:SSZ`.
+   - Emit Entity and Top-Level Block `attributes` (when non-empty) sorted by ascending unsigned ASCII byte order of `<attr-key>`, formatted as ` <attr-key>=<attr-value>` immediately after `<modified_utc>` and before ` {`. When `attributes` is empty, emit `<directive> <id> <modified_utc> {` verbatim.
    - Preserve token forms (`BareWord` vs. `QuotedString`), direct Entity Field order, Top-Level Block order, and Block child order verbatim. Sort `deleted` entries by ascending unsigned ASCII byte order of `<block_id>`. Layer 2 canonical field-ordering rules (if any) apply strictly at Layer 2 and MUST NOT alter Layer 1 structural equality.
 
 ## 7. Layering, Graceful Degradation, and Extension Constraints (`NOM-EXT-001`)
 
-- **Responsibility Split:** `NOM Base` (Layer 1) owns encoding, security filtering, lexical syntax, four-level `{ ... }` framing, hybrid IDs, canonical addressing, header `<modified_utc>` syntax, optional `deleted` syntax, base bounds, and canonical serialization. External Entity Specifications (Layer 2) define concrete Entity/Block/Field vocabularies, entity schema version Fields, value types, decoded scalar bounds, defaults, inline syntax, and cross-node invariants.
-- **Graceful Degradation:** Every Base Reader, Vault Address Resolver, and Canonical Serializer MUST respectively parse, address, and losslessly round-trip (within `NOM-VAL-002` output bounds) any Layer-1-valid `.nom` file even when no Layer 2 specification is loaded for its `<entity_directive>`, `<block_directive>`, or `<field_name>` directives.
+- **Responsibility Split:** `NOM Base` (Layer 1) owns encoding, security filtering, lexical syntax, four-level `{ ... }` framing, hybrid IDs, canonical addressing, header `<modified_utc>` and rule-blind `key=value` header-attribute syntax, optional `deleted` syntax, base bounds, and canonical serialization. External Entity Specifications (Layer 2) define concrete Entity/Block/Field vocabularies, concrete header-attribute keys/values (unprefixed keys reserved for core specifications; `<namespace>::<local>` keys for external extensions), entity schema version Fields, value types, decoded scalar bounds, defaults, inline syntax, and cross-node invariants.
+- **Graceful Degradation:** Every Base Reader, Vault Address Resolver, and Canonical Serializer MUST respectively parse, address, and losslessly round-trip (within `NOM-VAL-002` output bounds) any Layer-1-valid `.nom` file even when no Layer 2 specification is loaded for its `<entity_directive>`, `<block_directive>`, `<field_name>`, or `<header-attr>` keys and values.
 - **Extension Constraints:** Every Layer 2 Entity Specification conforming to `NOM 1.0.0` MUST NOT:
   1. Alter or relax Layer 1 encoding, security filtering, lexical syntax, header framing, base UTC timestamps, or the four-level `{ ... }` structure (`NOM-LEX-001` to `NOM-GRAM-002`, `NOM-TYPE-001`).
   2. Relax any `NOM-VAL-002` resource ceiling (Layer 2 specs MAY tighten bounds).
@@ -412,7 +430,7 @@ A Canonical Serializer (`NOM-SER-001`) reuses every applicable code below at `(1
 | `UnterminatedString` | Double-quoted string reaches raw `\r`, raw `\n`, or `EOF` before closing `"` (including after `\`). | `NOM-LEX-003` |
 | `InvalidEscapeSequence` | Unsupported backslash escape inside `"..."` outside `\"`, `\\`, `\n`, `\r`, `\t`. | `NOM-LEX-003` |
 | `InvalidDirectiveName` | Line starting with `{`, `"`, or a malformed leading directive name not matching `<ident-seg> [ "::" <ident-seg> ]` (`<ident-seg> = [a-zA-Z_][a-zA-Z0-9_-]*`). | `NOM-LEX-003`, `NOM-GRAM-001` |
-| `InvalidBlockHeader` | Attached `{` without horizontal whitespace, wrong header token count on Entity (`!= 2`), Top-Level Block (`!= 2`), Nested Sub-Block (`!= 1`), or `deleted` (`!= 0`), or mismatched in-memory `modified` presence. | `NOM-GRAM-001` |
+| `InvalidBlockHeader` | Attached `{` without horizontal whitespace, wrong positional header token count on Entity (`< 2`), Top-Level Block (`< 2`), Nested Sub-Block (`!= 1`), or `deleted` (`!= 0`), malformed/quoted/duplicate `<header-attr>`, non-empty in-memory `attributes` on a Nested Sub-Block, or mismatched in-memory `modified` presence. | `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-SER-001` |
 | `InvalidStructure` | Unmatched `}` at `depth == 0`, missing or multiple Entities, root Field after `NOM 1.0.0`, Entity named `deleted`, direct Entity Field after a Top-Level Block, duplicate `deleted` block, or nested block / non-`block` Field inside `deleted`. | `NOM-MODEL-002`, `NOM-GRAM-001` |
 | `UnclosedBlock` | `EOF` reached while `depth > 0`. | `NOM-GRAM-001` |
 | `MissingDirectiveArgument` | Standalone Field directive with zero arguments and no opening `{`, or empty in-memory Field argument list. | `NOM-GRAM-001` |
@@ -469,7 +487,7 @@ entity_type 8jKaCdOkD2 2026-12-05T12:10:00Z {
     version 1.0.0
     category "reference"
 
-    block_type intro 2026-12-05T11:30:00Z {
+    block_type intro 2026-12-05T11:30:00Z pin=top {
         text "First Top-Level Block."
         comment c1 {
             author "Alice"

@@ -3,14 +3,15 @@
 
 //! Byte-exact canonical `NOM Base 1.0.0` serializer (`NOM-SER-001`, `NOM-SER-002`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::nom_base::model::{
     self, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode,
     FileNode, NomBaseError, NomBaseErrorCode, MAX_ARGS_PER_STMT, MAX_BLOCKS_PER_FILE,
-    MAX_DELETED_RECORDS, MAX_FILE_BYTES, MAX_IDENTIFIER_LENGTH, MAX_NESTING_DEPTH,
-    MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES, NOM_BASE_VERSION,
+    MAX_DELETED_RECORDS, MAX_FILE_BYTES, MAX_HEADER_ATTRS, MAX_HEADER_ATTR_VALUE_LENGTH,
+    MAX_IDENTIFIER_LENGTH, MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES,
+    NOM_BASE_VERSION,
 };
 use crate::nom_id;
 use crate::time::{NomUtcTimestamp, NOM_UTC_TIMESTAMP_LEN};
@@ -39,11 +40,13 @@ const NOM_FILE_HEADER: &str = "NOM 1.0.0\n\n";
 #[must_use]
 pub fn format_canonical_entity_fields_block(entity: &EntityNode) -> String {
     let mut output = String::new();
-    let _ = writeln!(
+    let _ = write!(
         output,
-        "{} {} {} {{",
+        "{} {} {}",
         entity.directive, entity.id, entity.modified
     );
+    write_header_attributes(&entity.attributes, &mut output);
+    output.push_str(" {\n");
     for field in &entity.fields {
         write_field(field, 1, CANONICAL_INDENT_WIDTH, &mut output);
     }
@@ -183,6 +186,7 @@ fn validate_block_tree_in_memory(
     if let Some(modified) = block.modified {
         validate_timestamp(modified)?;
     }
+    let _ = validate_header_attributes(&block.attributes, expected_modified)?;
     if block.children.len() > MAX_STMTS_PER_BLOCK {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
@@ -218,6 +222,7 @@ fn validate_entity_in_memory(
         return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidIdentifier));
     }
     validate_timestamp(entity.modified)?;
+    let _ = validate_header_attributes(&entity.attributes, true)?;
     if entity.fields.len().saturating_add(entity.blocks.len()) > MAX_STMTS_PER_BLOCK {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
@@ -357,6 +362,7 @@ fn validate_block_tree(
     if let Some(modified) = block.modified {
         validate_timestamp(modified)?;
     }
+    let attribute_bytes = validate_header_attributes(&block.attributes, expected_modified)?;
     if block.children.len() > MAX_STMTS_PER_BLOCK {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
@@ -373,6 +379,7 @@ fn validate_block_tree(
         .saturating_add(1)
         .saturating_add(block.id.len())
         .saturating_add(modified_bytes)
+        .saturating_add(attribute_bytes)
         .saturating_add(3);
 
     let mut child_ids = BTreeSet::new();
@@ -465,6 +472,7 @@ fn validate_entity(
         return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidIdentifier));
     }
     validate_timestamp(entity.modified)?;
+    let attribute_bytes = validate_header_attributes(&entity.attributes, true)?;
     if entity.fields.len().saturating_add(entity.blocks.len()) > MAX_STMTS_PER_BLOCK {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
@@ -476,6 +484,7 @@ fn validate_entity(
         .saturating_add(entity.id.len())
         .saturating_add(1)
         .saturating_add(NOM_UTC_TIMESTAMP_LEN)
+        .saturating_add(attribute_bytes)
         .saturating_add(3);
 
     let mut emitted_previous = false;
@@ -538,6 +547,42 @@ fn validate_field(
     Ok(line_bytes)
 }
 
+/// Validates header `attributes` bounds and `<attr-key>=<attr-value>` syntax, returning exact
+/// canonical serialized byte length (`0` when empty).
+fn validate_header_attributes(
+    attributes: &BTreeMap<String, String>,
+    allowed: bool,
+) -> Result<usize, NomBaseError> {
+    if !allowed {
+        if !attributes.is_empty() {
+            return Err(NomBaseError::at_origin(
+                NomBaseErrorCode::InvalidBlockHeader,
+            ));
+        }
+        return Ok(0);
+    }
+    if attributes.len() > MAX_HEADER_ATTRS {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+    let mut extra_bytes: usize = 0;
+    for (key, value) in attributes {
+        if key.len() > MAX_IDENTIFIER_LENGTH || value.len() > MAX_HEADER_ATTR_VALUE_LENGTH {
+            return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+        }
+        if !model::is_valid_header_attr_key(key) || !model::is_valid_header_attr_value(value) {
+            return Err(NomBaseError::at_origin(
+                NomBaseErrorCode::InvalidBlockHeader,
+            ));
+        }
+        extra_bytes = extra_bytes
+            .saturating_add(1)
+            .saturating_add(key.len())
+            .saturating_add(1)
+            .saturating_add(value.len());
+    }
+    Ok(extra_bytes)
+}
+
 /// Validates an in-memory [`NomUtcTimestamp`] against `NOM-TYPE-001` calendar and clock bounds.
 fn validate_timestamp(timestamp: NomUtcTimestamp) -> Result<(), NomBaseError> {
     if !timestamp.is_valid() {
@@ -558,7 +603,9 @@ fn write_argument(argument: &ArgumentToken, output: &mut String) {
 fn write_block(block: &BlockNode, header_depth: usize, indent_width: usize, output: &mut String) {
     push_indent(header_depth, indent_width, output);
     if let Some(modified) = block.modified {
-        let _ = writeln!(output, "{} {} {} {{", block.directive, block.id, modified);
+        let _ = write!(output, "{} {} {}", block.directive, block.id, modified);
+        write_header_attributes(&block.attributes, output);
+        output.push_str(" {\n");
     } else {
         let _ = writeln!(output, "{} {} {{", block.directive, block.id);
     }
@@ -574,6 +621,16 @@ fn write_block(block: &BlockNode, header_depth: usize, indent_width: usize, outp
 
     push_indent(header_depth, indent_width, output);
     output.push_str("}\n");
+}
+
+/// Emits canonically sorted ` <key>=<value>` header attributes on Entity or Top-Level Block lines.
+fn write_header_attributes(attributes: &BTreeMap<String, String>, output: &mut String) {
+    for (key, value) in attributes {
+        output.push(' ');
+        output.push_str(key);
+        output.push('=');
+        output.push_str(value);
+    }
 }
 
 /// Emits the non-empty trailing `deleted` block in the caller-supplied sorted order.
@@ -592,11 +649,13 @@ fn write_deleted_block<'a>(
 
 /// Emits the root Entity block following `NOM-SER-002`.
 fn write_entity(entity: &EntityNode, indent_width: usize, output: &mut String) {
-    let _ = writeln!(
+    let _ = write!(
         output,
-        "{} {} {} {{",
+        "{} {} {}",
         entity.directive, entity.id, entity.modified
     );
+    write_header_attributes(&entity.attributes, output);
+    output.push_str(" {\n");
     let mut emitted_previous = false;
     for field in &entity.fields {
         write_field(field, 1, indent_width, output);
@@ -663,6 +722,7 @@ mod tests {
         let file = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "config".to_owned(),
                 fields: vec![FieldNode {
@@ -690,7 +750,9 @@ mod tests {
 
         let mut bad_nested_timestamp = file.clone();
         bad_nested_timestamp.entity.blocks.push(BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::SubBlock(BlockNode {
+                attributes: BTreeMap::new(),
                 children: Vec::new(),
                 directive: "sub".to_owned(),
                 id: "s1".to_owned(),
@@ -735,7 +797,9 @@ mod tests {
                 },
             ],
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: vec![BlockNode {
+                    attributes: BTreeMap::new(),
                     children: vec![
                         BlockMember::Field(FieldNode {
                             argument_spans: Vec::new(),
@@ -746,6 +810,7 @@ mod tests {
                             span: None,
                         }),
                         BlockMember::SubBlock(BlockNode {
+                            attributes: BTreeMap::new(),
                             children: vec![BlockMember::Field(FieldNode {
                                 argument_spans: Vec::new(),
                                 arguments: vec![ArgumentToken::QuotedString(
@@ -825,6 +890,7 @@ mod tests {
         let oversized = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields,
@@ -844,7 +910,9 @@ mod tests {
         assert!(validate_nom_base_in_memory(&oversized).is_ok());
 
         let formatted_entity = format_canonical_entity_fields_block(&EntityNode {
+            attributes: BTreeMap::new(),
             blocks: vec![BlockNode {
+                attributes: BTreeMap::new(),
                 children: Vec::new(),
                 directive: "text".to_owned(),
                 id: "ignored".to_owned(),
@@ -868,6 +936,7 @@ mod tests {
         );
 
         let formatted_block = format_canonical_top_level_block(&BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString("Hi".to_owned())],
@@ -910,7 +979,9 @@ mod tests {
         let base_file = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: vec![BlockNode {
+                    attributes: BTreeMap::new(),
                     children: Vec::new(),
                     directive: "text".to_owned(),
                     id: "blk1".to_owned(),
@@ -988,5 +1059,121 @@ mod tests {
                 "valid edge timestamp `{valid_edge}` must serialize"
             );
         }
+    }
+
+    #[test]
+    fn serializer_emits_sorted_header_attributes_and_rejects_invalid_or_nested_attrs() {
+        let timestamp = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid ts");
+        let file = FileNode {
+            deleted: Vec::new(),
+            entity: EntityNode {
+                attributes: BTreeMap::from([
+                    ("fixed".to_owned(), "all".to_owned()),
+                    ("acme::mode".to_owned(), "strict".to_owned()),
+                ]),
+                blocks: vec![BlockNode {
+                    attributes: BTreeMap::from([
+                        ("z_rank".to_owned(), "2".to_owned()),
+                        ("fixed".to_owned(), "top".to_owned()),
+                    ]),
+                    children: vec![BlockMember::SubBlock(BlockNode {
+                        attributes: BTreeMap::new(),
+                        children: Vec::new(),
+                        directive: "item".to_owned(),
+                        id: "s1".to_owned(),
+                        modified: None,
+                        span: None,
+                    })],
+                    directive: "properties".to_owned(),
+                    id: "p1".to_owned(),
+                    modified: Some(timestamp),
+                    span: None,
+                }],
+                directive: "document".to_owned(),
+                fields: vec![FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+                    name: "doc_spec".to_owned(),
+                    span: None,
+                }],
+                id: "8jKaCdOkD2".to_owned(),
+                modified: timestamp,
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        };
+
+        let rendered = serialize_nom_base(&file).expect("valid serialize with attrs");
+        let expected = concat!(
+            "NOM 1.0.0\n\n",
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z acme::mode=strict fixed=all {\n",
+            "    doc_spec 0.1.0\n\n",
+            "    properties p1 2026-12-05T12:00:00Z fixed=top z_rank=2 {\n",
+            "        item s1 {\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(rendered, expected);
+        assert_eq!(
+            parser::parse_nom_base_str(&rendered).expect("round-trip attrs"),
+            file
+        );
+        assert_eq!(
+            format_canonical_entity_fields_block(&file.entity),
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z acme::mode=strict fixed=all {\n    doc_spec 0.1.0\n}\n"
+        );
+        assert_eq!(
+            format_canonical_top_level_block(&file.entity.blocks[0]),
+            "    properties p1 2026-12-05T12:00:00Z fixed=top z_rank=2 {\n        item s1 {\n        }\n    }\n"
+        );
+
+        let mut bad_sub_block_attr = file.clone();
+        if let BlockMember::SubBlock(sub_block) =
+            &mut bad_sub_block_attr.entity.blocks[0].children[0]
+        {
+            sub_block
+                .attributes
+                .insert("fixed".to_owned(), "top".to_owned());
+        }
+        assert_eq!(
+            serialize_nom_base(&bad_sub_block_attr)
+                .expect_err("nested sub-block attrs forbidden")
+                .code,
+            NomBaseErrorCode::InvalidBlockHeader
+        );
+        assert_eq!(
+            validate_nom_base_in_memory(&bad_sub_block_attr)
+                .expect_err("in-memory nested sub-block attrs forbidden")
+                .code,
+            NomBaseErrorCode::InvalidBlockHeader
+        );
+
+        let mut bad_attr_key = file.clone();
+        bad_attr_key
+            .entity
+            .attributes
+            .insert("BadKey".to_owned(), "1".to_owned());
+        assert_eq!(
+            serialize_nom_base(&bad_attr_key)
+                .expect_err("uppercase attr key forbidden")
+                .code,
+            NomBaseErrorCode::InvalidBlockHeader
+        );
+
+        let mut too_many_attrs = file;
+        too_many_attrs.entity.attributes.clear();
+        for index in 0..=MAX_HEADER_ATTRS {
+            too_many_attrs
+                .entity
+                .attributes
+                .insert(format!("k{index}"), "1".to_owned());
+        }
+        assert_eq!(
+            serialize_nom_base(&too_many_attrs)
+                .expect_err("too many attrs must fail")
+                .code,
+            NomBaseErrorCode::LimitExceeded
+        );
     }
 }

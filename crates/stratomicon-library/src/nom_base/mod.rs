@@ -9,8 +9,9 @@ pub mod parser;
 pub mod serializer;
 
 pub use crate::nom_base::model::{
-    ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode, FileNode,
-    NomBaseError, NomBaseErrorCode, SourceSpan, NOM_BASE_VERSION,
+    is_valid_header_attr_key, is_valid_header_attr_value, parse_header_attr_token, ArgumentToken,
+    BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode, FileNode, NomBaseError,
+    NomBaseErrorCode, SourceSpan, MAX_HEADER_ATTRS, MAX_HEADER_ATTR_VALUE_LENGTH, NOM_BASE_VERSION,
 };
 pub use crate::nom_base::parser::{parse_nom_base, parse_nom_base_str};
 pub use crate::nom_base::serializer::{

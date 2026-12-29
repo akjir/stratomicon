@@ -36,18 +36,18 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 
 | Crate | Version | Scope | Manifest |
 | :--- | :--- | :--- | :--- |
-| `stratomicon-library` | `0.16.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
-| `stratomicon-plugin` | `0.20.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
-| `stratomicon-ruleset` | `0.12.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
-| `stratomicon-core` | `0.41.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
-| `stratomicon-protocol` | `0.22.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
-| `stratomicon-server` | `0.20.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.48.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-library` | `0.17.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
+| `stratomicon-plugin` | `0.21.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
+| `stratomicon-ruleset` | `0.13.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
+| `stratomicon-core` | `0.42.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-protocol` | `0.23.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
+| `stratomicon-server` | `0.21.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
+| `stratomicon-app` | `0.49.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.11.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.40.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-docs` | Documents | `0.41.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
 | `app-gallery` | Gallery | `0.9.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Graph | `0.7.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-images` | Images | `0.22.0` | `core` | `false` | [`plugins/core/app-images/plugin.nom`](../plugins/core/app-images/plugin.nom) |
@@ -62,13 +62,13 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | :--- | :--- | :--- | :--- |
 | `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |
 | `nom-sync-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-sync-spec.md`](specs/nom-sync-spec.md) |
-| `strat-config-spec` | `category-2` | `0.13.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
+| `strat-config-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
 | `strat-core-state-events-spec` | `category-3` | `0.12.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.10.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.10.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
-| `strat-plugin-spec` | `category-2` | `0.12.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
-| `strat-ruleset-spec` | `category-2` | `0.10.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
-| `strat-server-mcp-spec` | `category-2` | `0.10.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
+| `strat-plugin-spec` | `category-2` | `0.13.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
+| `strat-ruleset-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
+| `strat-server-mcp-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.11.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
 | `strat-ui-framework-spec` | `category-3` | `0.13.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |

@@ -3,6 +3,8 @@
 
 //! Entity-blind Layer 1 `NOM Base 1.0.0` AST wire DTOs and bounded wire-to-core conversions.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreError, DeletedBlockRecord, EntityNode, FieldNode,
@@ -20,6 +22,9 @@ const MAX_WIRE_BLOCK_DEPTH: usize = 8;
 
 /// Maximum deleted tombstone records accepted per entity across wire boundaries (`NOM-SYNC-005`).
 const MAX_WIRE_DELETED_BLOCKS: usize = 4_096;
+
+/// Maximum header `key=value` attributes accepted per Entity or Top-Level Block (`NOM-VAL-002`).
+const MAX_WIRE_HEADER_ATTRS: usize = 16;
 
 /// Maximum direct statements accepted inside an entity or block across wire boundaries (`NOM-VAL-002`).
 const MAX_WIRE_STMTS_PER_BLOCK: usize = 2_048;
@@ -81,6 +86,9 @@ impl From<NomArgTokenDto> for ArgumentToken {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NomBlockDto {
+    /// Optional rule-blind `key=value` header attributes on Top-Level Blocks (empty on Nested Sub-Blocks).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
     /// Ordered interleaved child fields and nested sub-blocks.
     #[serde(default)]
     pub children: Vec<NomBlockMemberDto>,
@@ -96,6 +104,7 @@ pub struct NomBlockDto {
 impl From<BlockNode> for NomBlockDto {
     fn from(block: BlockNode) -> Self {
         Self {
+            attributes: block.attributes,
             children: block
                 .children
                 .into_iter()
@@ -131,6 +140,9 @@ impl From<BlockMember> for NomBlockMemberDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NomEntityDto {
+    /// Optional rule-blind `key=value` Entity header attributes (`0..=16`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
     /// Ordered Top-Level Blocks owned by this entity.
     #[serde(default)]
     pub blocks: Vec<NomBlockDto>,
@@ -149,6 +161,7 @@ pub struct NomEntityDto {
 impl From<EntityNode> for NomEntityDto {
     fn from(entity: EntityNode) -> Self {
         Self {
+            attributes: entity.attributes,
             blocks: entity.blocks.into_iter().map(NomBlockDto::from).collect(),
             directive: entity.directive,
             fields: entity.fields.into_iter().map(NomFieldDto::from).collect(),
@@ -218,6 +231,7 @@ impl NomFileDto {
             )));
         }
         validate_wire_entity_statement_count(self.entity.fields.len(), self.entity.blocks.len())?;
+        validate_wire_header_attributes(&self.entity.attributes, true)?;
         let modified = match self.entity.modified {
             Some(ref raw) => parse_wire_timestamp(raw)?,
             None => NomUtcTimestamp::now(),
@@ -234,6 +248,7 @@ impl NomFileDto {
         Ok(FileNode {
             deleted,
             entity: EntityNode {
+                attributes: self.entity.attributes,
                 blocks,
                 directive: self.entity.directive,
                 fields,
@@ -363,6 +378,41 @@ pub(crate) fn validate_wire_entity_statement_count(
     Ok(())
 }
 
+/// Enforces `NOM-VAL-002` header-attribute cardinality and Nested Sub-Block exclusion across wire
+/// boundaries.
+pub(crate) fn validate_wire_header_attributes(
+    attributes: &BTreeMap<String, String>,
+    allowed: bool,
+) -> Result<(), CoreError> {
+    if !allowed && !attributes.is_empty() {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::InvalidBlockHeader,
+            1,
+            1,
+        )));
+    }
+    if attributes.len() > MAX_WIRE_HEADER_ATTRS {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            1,
+            1,
+        )));
+    }
+    Ok(())
+}
+
+/// Enforces `NOM-VAL-002` cap on header-attribute removal lists across wire boundaries.
+pub(crate) fn validate_wire_remove_attributes(keys: &[String]) -> Result<(), CoreError> {
+    if keys.len() > MAX_WIRE_HEADER_ATTRS {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            1,
+            1,
+        )));
+    }
+    Ok(())
+}
+
 /// Enforces the `NOM-VAL-002` direct-statement cap on field-removal lists across wire boundaries.
 pub(crate) fn validate_wire_remove_fields(names: &[String]) -> Result<(), CoreError> {
     if names.len() > MAX_WIRE_STMTS_PER_BLOCK {
@@ -390,6 +440,7 @@ fn convert_wire_block(
     }
     *total_blocks += 1;
 
+    validate_wire_header_attributes(&dto.attributes, depth == TOP_LEVEL_BLOCK_DEPTH)?;
     let modified = match dto.modified {
         Some(ref raw) => Some(parse_wire_timestamp(raw)?),
         None => None,
@@ -420,6 +471,7 @@ fn convert_wire_block(
     }
 
     Ok(BlockNode {
+        attributes: dto.attributes,
         children,
         directive: dto.directive,
         id: dto.id,
@@ -471,6 +523,7 @@ mod tests {
 
     fn build_nested_block_chain(block_levels: usize) -> NomBlockDto {
         let mut current = NomBlockDto {
+            attributes: BTreeMap::new(),
             children: Vec::new(),
             directive: "leaf".to_owned(),
             id: format!("b{block_levels}"),
@@ -478,6 +531,7 @@ mod tests {
         };
         for level in (1..block_levels).rev() {
             current = NomBlockDto {
+                attributes: BTreeMap::new(),
                 children: vec![NomBlockMemberDto::SubBlock(current)],
                 directive: if level == 1 { "top" } else { "node" }.to_owned(),
                 id: format!("b{level}"),
@@ -495,7 +549,9 @@ mod tests {
                 deleted_at: "2026-12-06T11:00:00Z".to_owned(),
             }],
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: vec![NomBlockDto {
+                    attributes: BTreeMap::new(),
                     children: vec![
                         NomBlockMemberDto::Field(NomFieldDto {
                             arguments: vec![
@@ -505,6 +561,7 @@ mod tests {
                             name: "status".to_owned(),
                         }),
                         NomBlockMemberDto::SubBlock(NomBlockDto {
+                            attributes: BTreeMap::new(),
                             children: vec![NomBlockMemberDto::Field(NomFieldDto {
                                 arguments: vec![NomArgTokenDto::Quoted("Sub note".to_owned())],
                                 name: "note".to_owned(),
@@ -542,6 +599,7 @@ mod tests {
         let valid_depth_8 = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: vec![build_nested_block_chain(7)],
                 directive: "acme::board".to_owned(),
                 fields: Vec::new(),
@@ -559,6 +617,7 @@ mod tests {
         let too_deep = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: vec![build_nested_block_chain(8)],
                 directive: "acme::board".to_owned(),
                 fields: Vec::new(),
@@ -578,6 +637,7 @@ mod tests {
         let empty_args = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "acme::board".to_owned(),
                 fields: vec![NomFieldDto {
@@ -601,6 +661,7 @@ mod tests {
         let oversized_args = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "acme::board".to_owned(),
                 fields: vec![NomFieldDto {
@@ -626,6 +687,7 @@ mod tests {
         let bad_timestamp = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "acme::board".to_owned(),
                 fields: Vec::new(),
@@ -646,6 +708,7 @@ mod tests {
             let dto = NomFileDto {
                 deleted: Vec::new(),
                 entity: NomEntityDto {
+                    attributes: BTreeMap::new(),
                     blocks: Vec::new(),
                     directive: "document".to_owned(),
                     fields: Vec::new(),
@@ -669,6 +732,7 @@ mod tests {
     fn nom_file_dto_enforces_nom_val_002_entity_direct_statement_limit() {
         let exact_blocks: Vec<NomBlockDto> = (0..MAX_WIRE_STMTS_PER_BLOCK)
             .map(|index| NomBlockDto {
+                attributes: BTreeMap::new(),
                 children: Vec::new(),
                 directive: "text".to_owned(),
                 id: format!("b{index}"),
@@ -678,6 +742,7 @@ mod tests {
         let exact_limit = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: exact_blocks,
                 directive: "document".to_owned(),
                 fields: Vec::new(),
@@ -693,6 +758,7 @@ mod tests {
 
         let blocks: Vec<NomBlockDto> = (0..=MAX_WIRE_STMTS_PER_BLOCK)
             .map(|index| NomBlockDto {
+                attributes: BTreeMap::new(),
                 children: Vec::new(),
                 directive: "text".to_owned(),
                 id: format!("b{index}"),
@@ -702,6 +768,7 @@ mod tests {
         let too_many_top_blocks = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks,
                 directive: "document".to_owned(),
                 fields: Vec::new(),
@@ -721,8 +788,10 @@ mod tests {
         let combined_overflow = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
+                attributes: BTreeMap::new(),
                 blocks: (0..1_025)
                     .map(|index| NomBlockDto {
+                        attributes: BTreeMap::new(),
                         children: Vec::new(),
                         directive: "text".to_owned(),
                         id: format!("b{index}"),
@@ -748,5 +817,78 @@ mod tests {
             ),
             "entity with combined fields + blocks > MAX_WIRE_STMTS_PER_BLOCK must fail with LimitExceeded"
         );
+    }
+
+    #[test]
+    fn nom_file_dto_round_trips_header_attributes_omits_empty_and_rejects_nested_or_excess_attrs() {
+        let dto = NomFileDto {
+            deleted: Vec::new(),
+            entity: NomEntityDto {
+                attributes: BTreeMap::from([("fixed".to_owned(), "all".to_owned())]),
+                blocks: vec![NomBlockDto {
+                    attributes: BTreeMap::from([("fixed".to_owned(), "top".to_owned())]),
+                    children: vec![NomBlockMemberDto::SubBlock(NomBlockDto {
+                        attributes: BTreeMap::new(),
+                        children: Vec::new(),
+                        directive: "item".to_owned(),
+                        id: "s1".to_owned(),
+                        modified: None,
+                    })],
+                    directive: "properties".to_owned(),
+                    id: "p1".to_owned(),
+                    modified: Some("2026-12-06T12:00:00Z".to_owned()),
+                }],
+                directive: "document".to_owned(),
+                fields: Vec::new(),
+                id: "4bOaRd0001".to_owned(),
+                modified: Some("2026-12-06T12:00:00Z".to_owned()),
+            },
+            nom_version: "1.0.0".to_owned(),
+        };
+
+        let json = serde_json::to_string(&dto).expect("serialize dto");
+        assert!(json.contains("\"attributes\":{\"fixed\":\"all\"}"));
+        assert!(json.contains("\"attributes\":{\"fixed\":\"top\"}"));
+        // Empty attributes on nested sub-block must be omitted for JSON compactness.
+        assert!(!json.contains("\"attributes\":{}"));
+
+        let decoded: NomFileDto = serde_json::from_str(&json).expect("deserialize dto");
+        let core = decoded.try_into_core().expect("convert to core");
+        assert_eq!(
+            core.entity.attributes.get("fixed").map(String::as_str),
+            Some("all")
+        );
+        assert_eq!(
+            core.entity.blocks[0]
+                .attributes
+                .get("fixed")
+                .map(String::as_str),
+            Some("top")
+        );
+
+        let mut bad_nested = dto.clone();
+        if let NomBlockMemberDto::SubBlock(sub_block) = &mut bad_nested.entity.blocks[0].children[0]
+        {
+            sub_block
+                .attributes
+                .insert("fixed".to_owned(), "top".to_owned());
+        }
+        assert!(matches!(
+            bad_nested.try_into_core(),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidBlockHeader
+        ));
+
+        let mut too_many = dto;
+        too_many.entity.attributes.clear();
+        for index in 0..=MAX_WIRE_HEADER_ATTRS {
+            too_many
+                .entity
+                .attributes
+                .insert(format!("k{index}"), "1".to_owned());
+        }
+        assert!(matches!(
+            too_many.try_into_core(),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
     }
 }

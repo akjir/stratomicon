@@ -15,6 +15,10 @@ import {
     createTransport,
     detectTransportKind,
 } from "../../frontend/transport/index.js";
+import {
+    normalizeEntityMutationResult,
+    normalizeNomFile,
+} from "../../frontend/transport/norm_nom.js";
 import { normalizeIndexStats } from "../../frontend/transport/normalizers.js";
 import {
     MAX_IDENTIFIER_BYTES,
@@ -5271,4 +5275,117 @@ test("getVaultSnapshot maintains Tauri IPC, HTTP, and plugin call() parity", asy
     assert.deepEqual(tauriCommands, ["get_vault_snapshot", "get_vault_snapshot"]);
     assert.equal(httpCalls[0].method, "GET");
     assert.ok(httpCalls[0].url.endsWith("/api/vault/snapshot"));
+});
+
+test("normalizeNomFile and normalizeEntityMutationResult sanitize header attributes and omit empty maps", () => {
+    const rawWithAttrs = {
+        deleted: [],
+        entity: {
+            attributes: JSON.parse('{"__proto__":"polluted","fixed":"all"}'),
+            blocks: [
+                {
+                    attributes: JSON.parse('{"constructor":"bad","fixed":"top"}'),
+                    children: [],
+                    directive: "properties",
+                    id: "p1",
+                    modified: "2026-12-06T12:00:00Z",
+                },
+                {
+                    attributes: {},
+                    children: [],
+                    directive: "text",
+                    id: "t1",
+                    modified: "2026-12-06T12:00:00Z",
+                },
+                {
+                    attributes: null,
+                    children: [],
+                    directive: "text",
+                    id: "t2",
+                    modified: "2026-12-06T12:00:00Z",
+                },
+            ],
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+            modified: "2026-12-06T12:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+
+    const normalized = normalizeNomFile(rawWithAttrs, "http");
+    assert.deepEqual(normalized.entity.attributes, { fixed: "all" });
+    assert.equal(Object.hasOwn(normalized.entity.attributes, "__proto__"), false);
+    assert.deepEqual(normalized.entity.blocks[0].attributes, { fixed: "top" });
+    assert.equal(Object.hasOwn(normalized.entity.blocks[0].attributes, "constructor"), false);
+    assert.equal("attributes" in normalized.entity.blocks[1], false);
+    assert.equal("attributes" in normalized.entity.blocks[2], false);
+
+    assert.throws(
+        () =>
+            normalizeNomFile(
+                {
+                    ...rawWithAttrs,
+                    entity: {
+                        ...rawWithAttrs.entity,
+                        attributes: { fixed: 42 },
+                    },
+                },
+                "http"
+            ),
+        TransportError
+    );
+
+    const tooManyAttrs = {};
+    for (let index = 0; index <= 16; index += 1) {
+        tooManyAttrs[`k${index}`] = "1";
+    }
+    assert.throws(
+        () =>
+            normalizeNomFile(
+                {
+                    ...rawWithAttrs,
+                    entity: {
+                        ...rawWithAttrs.entity,
+                        attributes: tooManyAttrs,
+                    },
+                },
+                "http"
+            ),
+        TransportError
+    );
+
+    const mutation = normalizeEntityMutationResult(
+        {
+            affectedBlock: {
+                attributes: JSON.parse('{"prototype":"bad","fixed":"bottom"}'),
+                children: [],
+                directive: "text",
+                id: "b1",
+                modified: "2026-12-06T12:00:00Z",
+            },
+            affectedBlockId: "b1",
+            affectedField: null,
+            affectedFieldName: null,
+            blockCount: 1,
+            changeGroupId: null,
+            dryRun: false,
+            entityId: "8jKaCdOkD2",
+            indexStatus: "current",
+            modified: "2026-12-06T12:00:00Z",
+            operation: "update_block",
+            previousRevision: "sha256:aaa",
+            relativePath: "Note.nom",
+            revision: "sha256:bbb",
+            validation: {
+                diagnostics: [],
+                entityStatus: { kind: "matched", rulesetId: "r1" },
+                hasErrors: false,
+                isConformant: true,
+                truncated: false,
+            },
+        },
+        "http"
+    );
+    assert.deepEqual(mutation.affectedBlock?.attributes, { fixed: "bottom" });
 });

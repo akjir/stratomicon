@@ -460,6 +460,7 @@ mod tests {
         for index in 0..201 {
             let _ = device
                 .create_entity(&CreateEntityRequest {
+                    attributes: std::collections::BTreeMap::new(),
                     blocks: Vec::new(),
                     directive: "document".to_owned(),
                     fields: Vec::new(),
@@ -486,6 +487,7 @@ mod tests {
             .expect("add device");
         let created = device
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: Vec::new(),

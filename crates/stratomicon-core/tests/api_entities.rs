@@ -38,6 +38,7 @@ fn core_api_executes_full_entity_move_and_rebuild_lifecycle() {
 
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".into(),
             fields: vec![
@@ -63,6 +64,7 @@ fn core_api_executes_full_entity_move_and_rebuild_lifecycle() {
 
     let mut edited = created.file.clone();
     edited.entity.blocks.push(BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::QuotedString(
@@ -480,7 +482,9 @@ fn sample_record_request(
     title: &str,
 ) -> CreateEntityRequest {
     CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: vec![BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString(body_text.to_owned())],
@@ -661,6 +665,7 @@ fn off_lock_index_rebuild_catches_up_concurrent_edits_and_rejects_stale_vault_ep
 
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: vec![FieldNode {
@@ -897,6 +902,7 @@ fn get_entity_rejects_mismatched_entity_id_on_disk_for_core_and_read_handle() {
 
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "record".to_owned(),
             fields: Vec::new(),

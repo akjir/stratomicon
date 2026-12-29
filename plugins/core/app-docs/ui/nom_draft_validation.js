@@ -13,7 +13,11 @@ import {
 } from "./workspace_helpers.js";
 
 const BACKSLASH_PATTERN = /\\/g;
+const FORBIDDEN_ATTRIBUTE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_ENTITY_FILENAME_TITLE_BYTES = 200;
+const MAX_HEADER_ATTRIBUTES = 16;
+const MAX_HEADER_ATTR_KEY_BYTES = 64;
+const MAX_HEADER_ATTR_VALUE_BYTES = 64;
 const MAX_NOM_BLOCK_NESTING_DEPTH = 16;
 const TRIM_EDGE_SLASHES_PATTERN = /^\/+|\/+$/g;
 
@@ -86,6 +90,7 @@ export function isValidNomBlockChildren(children, depth = 0) {
             if (
                 typeof member.id !== "string" ||
                 typeof member.directive !== "string" ||
+                (member.attributes !== undefined && !isEmptyHeaderAttributes(member.attributes)) ||
                 !isValidNomBlockChildren(member.children, depth + 1)
             ) {
                 return false;
@@ -140,6 +145,12 @@ export function sanitizeIncomingEntityFile(expectedFile, updatedFile) {
     ) {
         return null;
     }
+    if (
+        candidateEntity.attributes !== undefined &&
+        !isValidHeaderAttributesShape(candidateEntity.attributes)
+    ) {
+        return null;
+    }
     for (const field of candidateEntity.fields) {
         if (!isValidNomFieldShape(field)) {
             return null;
@@ -151,6 +162,7 @@ export function sanitizeIncomingEntityFile(expectedFile, updatedFile) {
             typeof block !== "object" ||
             typeof block.id !== "string" ||
             typeof block.directive !== "string" ||
+            (block.attributes !== undefined && !isValidHeaderAttributesShape(block.attributes)) ||
             !isValidNomBlockChildren(block.children)
         ) {
             return null;
@@ -159,17 +171,260 @@ export function sanitizeIncomingEntityFile(expectedFile, updatedFile) {
     const sanitizedDeleted = Array.isArray(candidate.deleted)
         ? cloneNomAst(candidate.deleted)
         : cloneNomAst(expectedFile.deleted ?? []);
+    const sanitizedBlocks = /** @type {Array<NomBlock>} */ (cloneNomAst(candidateEntity.blocks));
+    cleanBlockTreeHeaderAttributes(sanitizedBlocks);
+    const sanitizedEntity = {
+        ...cloneNomAst(expectedFile.entity),
+        blocks: sanitizedBlocks,
+        directive: expectedFile.entity.directive,
+        fields: cloneNomAst(candidateEntity.fields),
+        id: expectedFile.entity.id,
+    };
+    if (candidateEntity.attributes !== undefined) {
+        const sanitizedAttributes = sanitizeHeaderAttributesObject(candidateEntity.attributes);
+        if (sanitizedAttributes !== null) {
+            sanitizedEntity.attributes = sanitizedAttributes;
+        } else {
+            delete sanitizedEntity.attributes;
+        }
+    }
     return /** @type {NomFile} */ ({
         deleted: sanitizedDeleted,
-        entity: {
-            ...cloneNomAst(expectedFile.entity),
-            blocks: cloneNomAst(candidateEntity.blocks),
-            directive: expectedFile.entity.directive,
-            fields: cloneNomAst(candidateEntity.fields),
-            id: expectedFile.entity.id,
-        },
+        entity: sanitizedEntity,
         nomVersion: expectedFile.nomVersion,
     });
+}
+
+/**
+ * Strips empty Top-Level Block `attributes` maps and removes any `attributes` property from
+ * Nested Sub-Blocks so sanitized drafts match `NOM Base 1.0.0` wire DTO contracts cleanly.
+ * @param {Array<NomBlock>} blocks Cloned Top-Level Block array.
+ */
+function cleanBlockTreeHeaderAttributes(blocks) {
+    for (const block of blocks) {
+        if (block.attributes !== undefined) {
+            const cleaned = sanitizeHeaderAttributesObject(block.attributes);
+            if (cleaned !== null) {
+                block.attributes = cleaned;
+            } else {
+                delete block.attributes;
+            }
+        }
+        cleanNestedSubBlockAttributes(block.children, 0);
+    }
+}
+
+/**
+ * Recursively deletes any `attributes` property on Nested Sub-Blocks within bounded depth.
+ * @param {Array<NomBlockMember>} members Cloned block child members.
+ * @param {number} depth Current nesting depth.
+ */
+function cleanNestedSubBlockAttributes(members, depth) {
+    if (!Array.isArray(members) || depth > MAX_NOM_BLOCK_NESTING_DEPTH) {
+        return;
+    }
+    for (const member of members) {
+        if (member?.kind === "sub_block") {
+            delete /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (member))
+                .attributes;
+            cleanNestedSubBlockAttributes(member.children, depth + 1);
+        }
+    }
+}
+
+/**
+ * Returns true when `value` represents absent or empty header attributes (required on Nested Sub-Blocks).
+ * @param {unknown} value Candidate nested block attributes value.
+ * @returns {boolean}
+ */
+function isEmptyHeaderAttributes(value) {
+    if (value === undefined || value === null) {
+        return true;
+    }
+    if (typeof value !== "object" || Array.isArray(value)) {
+        return false;
+    }
+    return Object.keys(value).length === 0;
+}
+
+/**
+ * Returns true when `key` satisfies `NOM-LEX-003` `<attr-key>` syntax (`<lower-seg>` or
+ * `<lower-seg>::<lower-seg>`, `1..=64` ASCII bytes).
+ * @param {string} key Candidate header attribute key.
+ * @returns {boolean}
+ */
+function isValidHeaderAttrKey(key) {
+    if (key.length === 0 || key.length > MAX_HEADER_ATTR_KEY_BYTES) {
+        return false;
+    }
+    const separatorIndex = key.indexOf("::");
+    if (separatorIndex === -1) {
+        return isValidLowerSegment(key);
+    }
+    return (
+        isValidLowerSegment(key.slice(0, separatorIndex)) &&
+        isValidLowerSegment(key.slice(separatorIndex + 2))
+    );
+}
+
+/**
+ * Returns true when `value` satisfies `NOM-LEX-003` `<attr-value>` syntax (`[0-9A-Za-z._-]{1,64}`).
+ * @param {string} value Candidate header attribute value.
+ * @returns {boolean}
+ */
+function isValidHeaderAttrValue(value) {
+    if (value.length === 0 || value.length > MAX_HEADER_ATTR_VALUE_BYTES) {
+        return false;
+    }
+    for (let index = 0; index < value.length; index += 1) {
+        const code = value.charCodeAt(index);
+        const isAllowed =
+            (code >= 0x30 && code <= 0x39) ||
+            (code >= 0x41 && code <= 0x5a) ||
+            (code >= 0x61 && code <= 0x7a) ||
+            code === 0x2e ||
+            code === 0x5f ||
+            code === 0x2d;
+        if (!isAllowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Returns true when `segment` matches `[a-z][a-z0-9_-]*` in pure ASCII.
+ * @param {string} segment Candidate identifier segment.
+ * @returns {boolean}
+ */
+function isValidLowerSegment(segment) {
+    if (segment.length === 0) {
+        return false;
+    }
+    const first = segment.charCodeAt(0);
+    if (first < 0x61 || first > 0x7a) {
+        return false;
+    }
+    for (let index = 1; index < segment.length; index += 1) {
+        const code = segment.charCodeAt(index);
+        const isAllowed =
+            (code >= 0x61 && code <= 0x7a) ||
+            (code >= 0x30 && code <= 0x39) ||
+            code === 0x5f ||
+            code === 0x2d;
+        if (!isAllowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Validates that `value` is a bounded plain object mapping safe attribute keys to strings.
+ * @param {unknown} value Candidate header attributes map.
+ * @returns {boolean}
+ */
+function isValidHeaderAttributesShape(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        return false;
+    }
+    const entries = Object.entries(value);
+    if (entries.length > MAX_HEADER_ATTRIBUTES) {
+        return false;
+    }
+    for (const [key, entryValue] of entries) {
+        if (
+            key.length === 0 ||
+            FORBIDDEN_ATTRIBUTE_KEYS.has(key) ||
+            typeof entryValue !== "string"
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Copies validated header attributes into a clean plain object, returning `null` when empty.
+ * @param {Record<string, string>} attributes Validated attributes map.
+ * @returns {Record<string, string> | null}
+ */
+function sanitizeHeaderAttributesObject(attributes) {
+    const entries = Object.entries(attributes);
+    if (entries.length === 0) {
+        return null;
+    }
+    /** @type {Record<string, string>} */
+    const clean = {};
+    let count = 0;
+    for (const [key, value] of entries) {
+        if (!FORBIDDEN_ATTRIBUTE_KEYS.has(key)) {
+            Object.defineProperty(clean, key, {
+                configurable: true,
+                enumerable: true,
+                value,
+                writable: true,
+            });
+            count += 1;
+        }
+    }
+    return count > 0 ? clean : null;
+}
+
+/**
+ * Validates `NOM Base 1.0.0` header `attributes` on an Entity, Top-Level Block, or Nested Sub-Block.
+ * @param {unknown} attributes Candidate header attributes map.
+ * @param {boolean} allowed True for Entity and Top-Level Blocks, false for Nested Sub-Blocks.
+ * @param {string | null} blockId Owning block ID or `null` for the root entity.
+ * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output error list.
+ */
+function validateHeaderAttributes(attributes, allowed, blockId, errors) {
+    if (attributes === undefined) {
+        return;
+    }
+    if (!allowed) {
+        if (!isEmptyHeaderAttributes(attributes)) {
+            errors.push({
+                blockId,
+                field: "attributes",
+                message: "Nested sub-blocks must not define header attributes.",
+            });
+        }
+        return;
+    }
+    if (attributes === null || typeof attributes !== "object" || Array.isArray(attributes)) {
+        errors.push({
+            blockId,
+            field: "attributes",
+            message: "Header attributes must be a plain key-value object.",
+        });
+        return;
+    }
+    const entries = Object.entries(attributes);
+    if (entries.length > MAX_HEADER_ATTRIBUTES) {
+        errors.push({
+            blockId,
+            field: "attributes",
+            message: `Header attributes must not exceed ${MAX_HEADER_ATTRIBUTES} entries.`,
+        });
+        return;
+    }
+    for (const [key, value] of entries) {
+        if (FORBIDDEN_ATTRIBUTE_KEYS.has(key) || !isValidHeaderAttrKey(key)) {
+            errors.push({
+                blockId,
+                field: "attributes",
+                message: `Header attribute key "${key}" is not a valid NOM attribute key.`,
+            });
+        }
+        if (typeof value !== "string" || !isValidHeaderAttrValue(value)) {
+            errors.push({
+                blockId,
+                field: "attributes",
+                message: `Header attribute "${key}" must have a valid NOM attribute value.`,
+            });
+        }
+    }
 }
 
 /**
@@ -195,11 +450,12 @@ export function validateDraftNomFile(file) {
         });
     }
 
+    validateHeaderAttributes(file.entity.attributes, true, null, errors);
     validateFieldList(file.entity.fields ?? [], null, errors);
 
     const seenTopIds = new Set();
     for (const block of file.entity.blocks ?? []) {
-        validateBlockNode(block, seenTopIds, errors);
+        validateBlockNode(block, seenTopIds, errors, true);
     }
 
     return {
@@ -335,8 +591,9 @@ function isValidNomFieldShape(field) {
  * @param {NomBlock} block Block AST node.
  * @param {Set<string>} seenSiblingIds Sibling block ID set for duplicate checks.
  * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output error list.
+ * @param {boolean} [isTopLevel] True for Top-Level Blocks, false for Nested Sub-Blocks.
  */
-function validateBlockNode(block, seenSiblingIds, errors) {
+function validateBlockNode(block, seenSiblingIds, errors, isTopLevel = true) {
     const blockId = String(block?.id ?? "");
     if (!isValidBlockId(blockId)) {
         errors.push({
@@ -362,12 +619,14 @@ function validateBlockNode(block, seenSiblingIds, errors) {
         });
     }
 
+    validateHeaderAttributes(block?.attributes, isTopLevel, blockId || null, errors);
+
     const childSiblingIds = new Set();
     for (const member of block?.children ?? []) {
         if (member?.kind === "field") {
             validateSingleField(member, blockId || null, errors);
         } else if (member?.kind === "sub_block") {
-            validateBlockNode(member, childSiblingIds, errors);
+            validateBlockNode(member, childSiblingIds, errors, false);
         } else {
             errors.push({
                 blockId: blockId || null,

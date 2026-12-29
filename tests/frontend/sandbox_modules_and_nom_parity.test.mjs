@@ -29,7 +29,10 @@ import {
     handleInputBlock,
     handleInputFile,
 } from "../../plugins/core/app-docs/ui/inline_edit_session.js";
-import { validateDraftNomFile } from "../../plugins/core/app-docs/ui/nom_draft_validation.js";
+import {
+    sanitizeIncomingEntityFile,
+    validateDraftNomFile,
+} from "../../plugins/core/app-docs/ui/nom_draft_validation.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
@@ -1213,4 +1216,200 @@ test("external nom_block propagates async onMutateBlock boolean results, gates r
     assert.deepEqual(fileFocused, ["win-docs-42"]);
     assert.equal(fileShortcuts.length, 1);
     assert.equal(fileShortcuts[0].key, "b");
+});
+
+test("sanitizeIncomingEntityFile preserves and validates entity and block header attributes while rejecting nested or prototype-polluted maps", () => {
+    const baseFile = {
+        deleted: [],
+        entity: {
+            attributes: { fixed: "all" },
+            blocks: [
+                {
+                    attributes: { fixed: "top" },
+                    children: [],
+                    directive: "properties",
+                    id: "p1",
+                    modified: "2026-12-06T12:00:00Z",
+                },
+            ],
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+            modified: "2026-12-06T12:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+
+    const preserved = sanitizeIncomingEntityFile(baseFile, {
+        entity: {
+            blocks: baseFile.entity.blocks,
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+        },
+    });
+    assert.deepEqual(preserved?.entity.attributes, { fixed: "all" });
+    assert.deepEqual(preserved?.entity.blocks[0].attributes, { fixed: "top" });
+
+    const cleared = sanitizeIncomingEntityFile(baseFile, {
+        entity: {
+            attributes: {},
+            blocks: baseFile.entity.blocks,
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+        },
+    });
+    assert.equal("attributes" in (cleared?.entity ?? {}), false);
+
+    const polluted = sanitizeIncomingEntityFile(baseFile, {
+        entity: {
+            attributes: JSON.parse('{"__proto__":"polluted"}'),
+            blocks: baseFile.entity.blocks,
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+        },
+    });
+    assert.equal(polluted, null);
+
+    const nestedAttr = sanitizeIncomingEntityFile(baseFile, {
+        entity: {
+            blocks: [
+                {
+                    children: [
+                        {
+                            attributes: { fixed: "top" },
+                            children: [],
+                            directive: "sub",
+                            id: "s1",
+                            kind: "sub_block",
+                            modified: null,
+                        },
+                    ],
+                    directive: "text",
+                    id: "b1",
+                    modified: "2026-12-06T12:00:00Z",
+                },
+            ],
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+        },
+    });
+    assert.equal(nestedAttr, null);
+
+    const cleanedBlockAttrs = sanitizeIncomingEntityFile(baseFile, {
+        entity: {
+            blocks: [
+                {
+                    attributes: {},
+                    children: [
+                        {
+                            attributes: null,
+                            children: [],
+                            directive: "sub",
+                            id: "s1",
+                            kind: "sub_block",
+                            modified: null,
+                        },
+                    ],
+                    directive: "text",
+                    id: "b1",
+                    modified: "2026-12-06T12:00:00Z",
+                },
+            ],
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+        },
+    });
+    assert.equal("attributes" in (cleanedBlockAttrs?.entity.blocks[0] ?? {}), false);
+    assert.equal(
+        "attributes" in (cleanedBlockAttrs?.entity.blocks[0]?.children[0] ?? {}),
+        false
+    );
+});
+
+test("validateDraftNomFile validates NOM Base header attributes on entities, top-level blocks, and nested sub-blocks", () => {
+    const valid = validateDraftNomFile({
+        deleted: [],
+        entity: {
+            attributes: { "ext-kit::mode": "v1.2", fixed: "all" },
+            blocks: [
+                {
+                    attributes: { fixed: "top" },
+                    children: [
+                        {
+                            children: [],
+                            directive: "item",
+                            id: "sub1",
+                            kind: "sub_block",
+                            modified: null,
+                        },
+                    ],
+                    directive: "properties",
+                    id: "p1",
+                    modified: "2026-12-06T12:00:00Z",
+                },
+            ],
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+            modified: "2026-12-06T12:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    });
+    assert.equal(valid.valid, true);
+    assert.equal(valid.errors.length, 0);
+
+    const invalidCases = [
+        { entityAttrs: { Fixed: "all" } },
+        { entityAttrs: { "a::b::c": "1" } },
+        { entityAttrs: { fixed: "bad value" } },
+        { entityAttrs: { fixed: "a=b" } },
+        { entityAttrs: { ["a".repeat(65)]: "1" } },
+        { entityAttrs: { fixed: "v".repeat(65) } },
+        {
+            entityAttrs: Object.fromEntries(
+                Array.from({ length: 17 }, (_, index) => [`k${index}`, "1"])
+            ),
+        },
+        { nestedAttrs: { fixed: "top" } },
+    ];
+    for (const testCase of invalidCases) {
+        const result = validateDraftNomFile({
+            deleted: [],
+            entity: {
+                attributes: testCase.entityAttrs,
+                blocks: [
+                    {
+                        children: [
+                            {
+                                attributes: testCase.nestedAttrs,
+                                children: [],
+                                directive: "item",
+                                id: "sub1",
+                                kind: "sub_block",
+                                modified: null,
+                            },
+                        ],
+                        directive: "properties",
+                        id: "p1",
+                        modified: "2026-12-06T12:00:00Z",
+                    },
+                ],
+                directive: "document",
+                fields: [],
+                id: "8jKaCdOkD2",
+                modified: "2026-12-06T12:00:00Z",
+            },
+            nomVersion: "1.0.0",
+        });
+        assert.equal(
+            result.valid,
+            false,
+            `validateDraftNomFile must reject invalid header attributes: ${JSON.stringify(testCase)}`
+        );
+    }
 });

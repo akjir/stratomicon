@@ -35,6 +35,7 @@ fn ledger_path(vault_dir: &Path) -> PathBuf {
 
 fn text_block(block_id: &str, body: &str) -> BlockNode {
     BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::QuotedString(body.to_owned())],
@@ -54,6 +55,7 @@ fn create_document(
     blocks: Vec<BlockNode>,
 ) -> Result<EntityDetail, Box<dyn Error>> {
     let detail = core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks,
         directive: "document".to_owned(),
         fields: vec![FieldNode {

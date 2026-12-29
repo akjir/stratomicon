@@ -431,6 +431,7 @@ mod tests {
             for rule_index in 0..MAX_RULES_PER_RULESET {
                 let parent_name = format!("{namespace}::r{rule_index}");
                 blocks.push(BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![
                         BlockMember::Field(bare_field("directive", &["shared"])),
                         BlockMember::Field(bare_field("parent", &[&parent_name])),
@@ -446,6 +447,7 @@ mod tests {
                 FileNode {
                     deleted: Vec::new(),
                     entity: EntityNode {
+                        attributes: std::collections::BTreeMap::new(),
                         blocks,
                         directive: "ruleset".to_owned(),
                         fields: vec![
@@ -466,6 +468,7 @@ mod tests {
             let mut blocks = Vec::with_capacity(MAX_RULES_PER_RULESET);
             let root_parent = format!("{namespace}::root");
             blocks.push(BlockNode {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![
                     BlockMember::Field(bare_field("directive", &["shared"])),
                     BlockMember::Field(bare_field("parent", &[&root_parent])),
@@ -479,6 +482,7 @@ mod tests {
             for rule_index in 1..MAX_RULES_PER_RULESET {
                 let child_name = format!("child_{rule_index}");
                 blocks.push(BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![
                         BlockMember::Field(bare_field("directive", &[&child_name])),
                         BlockMember::Field(bare_field("parent", &["shared"])),
@@ -494,6 +498,7 @@ mod tests {
                 FileNode {
                     deleted: Vec::new(),
                     entity: EntityNode {
+                        attributes: std::collections::BTreeMap::new(),
                         blocks,
                         directive: "ruleset".to_owned(),
                         fields: vec![

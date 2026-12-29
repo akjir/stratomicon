@@ -183,7 +183,11 @@ pub(super) fn execute_append_block(
         ],
     )?;
     if let Some(block) = arguments.get("block") {
-        validation::ensure_block_object_keys(block, &["children", "directive", "id"], 1)?;
+        validation::ensure_block_object_keys(
+            block,
+            &["attributes", "children", "directive", "id"],
+            1,
+        )?;
     }
     let request: AppendBlockRequestDto = decode_tool_arguments(arguments)?;
     to_compact_json_value(state.core().append_block(request)?)
@@ -219,7 +223,14 @@ pub(super) fn execute_create_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let allowed_keys = ["blocks", "directive", "fields", "relativePath", "title"];
+    let allowed_keys = [
+        "attributes",
+        "blocks",
+        "directive",
+        "fields",
+        "relativePath",
+        "title",
+    ];
     validation::ensure_allowed_object_keys(&arguments, &allowed_keys)?;
     validation::ensure_no_null_object_keys(&arguments, &allowed_keys)?;
     validation::ensure_field_array_keys(&arguments, "fields")?;
@@ -428,7 +439,11 @@ pub(super) fn execute_insert_block_after(
         ],
     )?;
     if let Some(block) = arguments.get("block") {
-        validation::ensure_block_object_keys(block, &["children", "directive", "id"], 1)?;
+        validation::ensure_block_object_keys(
+            block,
+            &["attributes", "children", "directive", "id"],
+            1,
+        )?;
     }
     let request: InsertBlockAfterRequestDto = decode_tool_arguments(arguments)?;
     to_compact_json_value(state.core().insert_block_after(request)?)

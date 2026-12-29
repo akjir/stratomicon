@@ -87,6 +87,7 @@ fn install_pipe_board_plugin(vault_dir: &Path) {
 
 fn valid_board_request(relative_path: &str) -> CreateEntityRequest {
     CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: Vec::new(),
         directive: "pipe-board::board".into(),
         fields: vec![FieldNode {
@@ -151,6 +152,7 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
     // 2. Structured save -> disk, SQLite, EntityUpdated.
     let mut updated_file = created.file.clone();
     updated_file.entity.blocks.push(BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::QuotedString("Structured edit".into())],
@@ -415,6 +417,7 @@ fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
 
     // 1. Failing structured create into a non-existent folder must leave no stray folder, index row, or event.
     let bad_create = core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: Vec::new(),
         directive: "pipe-board::board".into(),
         fields: Vec::new(),

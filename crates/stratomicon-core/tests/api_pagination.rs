@@ -25,7 +25,9 @@ mod tests {
         body_text: &str,
     ) -> String {
         core.create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: vec![BlockNode {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![BlockMember::Field(FieldNode {
                     argument_spans: Vec::new(),
                     arguments: vec![ArgumentToken::QuotedString(body_text.to_owned())],

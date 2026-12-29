@@ -96,6 +96,7 @@ mod tests {
 
     fn text_block(id: &str, body: &str, modified: NomUtcTimestamp) -> BlockNode {
         BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::Field(quoted_field("body", body))],
             directive: "text".to_owned(),
             id: id.to_owned(),
@@ -106,6 +107,7 @@ mod tests {
 
     fn document_create_request(relative_path: &str, blocks: Vec<BlockNode>) -> CreateEntityRequest {
         CreateEntityRequest {
+            attributes: BTreeMap::new(),
             blocks,
             directive: "document".to_owned(),
             fields: vec![bare_field("doc_spec", "0.1.0")],
@@ -116,6 +118,9 @@ mod tests {
 
     fn body_patch(body: &str) -> BlockUpdatePatch {
         BlockUpdatePatch {
+            attributes: None,
+            remove_attributes: Vec::new(),
+            set_attributes: BTreeMap::new(),
             children: None,
             directive: None,
             remove_fields: Vec::new(),
@@ -1433,6 +1438,7 @@ mod tests {
             .device_mut("device-a")
             .expect("device-a")
             .create_entity(&CreateEntityRequest {
+                attributes: BTreeMap::new(),
                 blocks: vec![
                     text_block("b001", "Original B1", initial_timestamp),
                     text_block("b002", "Original B2", initial_timestamp),
@@ -1466,6 +1472,7 @@ mod tests {
             .append_block(
                 &entity_id,
                 stratomicon_core::NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(quoted_field("body", "Remote B3"))],
                     directive: "text".to_owned(),
                     id: Some("b003".to_owned()),

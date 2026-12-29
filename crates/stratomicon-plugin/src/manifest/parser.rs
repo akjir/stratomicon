@@ -356,12 +356,20 @@ pub(crate) fn parse_plugin_manifest_with_version(
     if entity.directive != "plugin" {
         return Err(PluginError::ManifestInvalidEntity { line: entity_line });
     }
+    if !entity.attributes.is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line: entity_line });
+    }
 
     let mut builder = ManifestBuilder::new(entity.id.clone());
     for field in &entity.fields {
         builder.apply_direct_field(field)?;
     }
     for block in &entity.blocks {
+        if !block.attributes.is_empty() {
+            return Err(PluginError::ManifestInvalidValue {
+                line: block.location().line,
+            });
+        }
         builder.apply_top_level_block(block)?;
     }
     builder.build(entity_line)
@@ -1237,5 +1245,41 @@ plugin 6lNkTeSt01 2026-12-27T00:00:00Z {
                 "invalid link_handler must fail: {bad_block}"
             );
         }
+    }
+
+    #[test]
+    fn manifest_parser_rejects_entity_and_block_header_attributes() {
+        let entity_attr = concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 6lNkTeSt03 2026-12-27T00:00:00Z fixed=all {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id attr-bad\n",
+            "    name \"Attr bad\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "}\n",
+        );
+        assert!(matches!(
+            parse_plugin_manifest(entity_attr),
+            Err(PluginError::ManifestInvalidValue { line: 3 })
+        ));
+
+        let block_attr = concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 6lNkTeSt04 2026-12-27T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id attr-bad-blk\n",
+            "    name \"Attr bad block\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    ui ui-main 2026-12-27T00:00:00Z fixed=top {\n",
+            "        entry \"ui/index.js\"\n",
+            "    }\n",
+            "}\n",
+        );
+        assert!(matches!(
+            parse_plugin_manifest(block_attr),
+            Err(PluginError::ManifestInvalidValue { line: 9 })
+        ));
     }
 }

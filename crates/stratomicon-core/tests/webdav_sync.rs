@@ -194,6 +194,7 @@ mod tests {
 
     fn text_block(id: &str, body: &str, modified: NomUtcTimestamp) -> BlockNode {
         BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::Field(quoted_field("body", body))],
             directive: "text".to_owned(),
             id: id.to_owned(),
@@ -204,6 +205,7 @@ mod tests {
 
     fn doc_create_request(relative_path: &str, blocks: Vec<BlockNode>) -> CreateEntityRequest {
         CreateEntityRequest {
+            attributes: BTreeMap::new(),
             blocks,
             directive: "document".to_owned(),
             fields: vec![bare_field("doc_spec", "0.1.0")],
@@ -214,6 +216,9 @@ mod tests {
 
     fn body_patch(body: &str) -> BlockUpdatePatch {
         BlockUpdatePatch {
+            attributes: None,
+            remove_attributes: Vec::new(),
+            set_attributes: BTreeMap::new(),
             children: None,
             directive: None,
             remove_fields: Vec::new(),
@@ -1583,6 +1588,7 @@ mod tests {
                             .core
                             .append_block(&AppendBlockRequest {
                                 block: NewBlockInput {
+                                    attributes: BTreeMap::new(),
                                     children: vec![BlockMember::Field(quoted_field(
                                         "body",
                                         &format!("Appended c{cycle} by {}", device.name),

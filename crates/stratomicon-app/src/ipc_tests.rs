@@ -192,6 +192,7 @@ fn app_state_executes_full_vault_crud_move_raw_and_rebuild_flow() {
 
     let created = core
         .create_entity(CreateEntityRequestDto {
+            attributes: BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".into(),
             fields: vec![
@@ -213,6 +214,7 @@ fn app_state_executes_full_vault_crud_move_raw_and_rebuild_flow() {
 
     let mut edited = created.file.clone();
     edited.entity.blocks.push(NomBlockDto {
+        attributes: BTreeMap::new(),
         children: vec![NomBlockMemberDto::Field(NomFieldDto {
             arguments: vec![NomArgTokenDto::Quoted(
                 "Updated IPC **body** linking [[4wElC0mE1a]]".into(),
@@ -766,6 +768,7 @@ fn app_state_forwards_core_events_for_ipc_and_embedded_server_mutations() {
     let created = state
         .core()
         .create_entity(CreateEntityRequestDto {
+            attributes: BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: Vec::new(),
@@ -1600,6 +1603,7 @@ fn ipc_error_propagates_structured_revision_conflict_details_for_modified_and_de
         .expect("load seeded entity");
     let mut updated = initial.file.clone();
     updated.entity.blocks.push(NomBlockDto {
+        attributes: BTreeMap::new(),
         children: vec![NomBlockMemberDto::Field(NomFieldDto {
             arguments: vec![NomArgTokenDto::Quoted("Concurrent update".into())],
             name: "body".into(),

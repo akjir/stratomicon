@@ -204,6 +204,7 @@ mod tests {
             .map(|index| ArgumentToken::BareWord(format!("v{index}")))
             .collect();
         let arg_block = BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![
                 BlockMember::Field(spanless_field(
                     "type",
@@ -217,6 +218,7 @@ mod tests {
             span: None,
         };
         let field_block = BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![
                 BlockMember::Field(spanless_field(
                     "name",
@@ -239,7 +241,9 @@ mod tests {
         let ruleset_file = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: vec![BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![
                         BlockMember::Field(spanless_field(
                             "directive",
@@ -302,6 +306,7 @@ mod tests {
         let target = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "note".to_owned(),
                 fields: vec![spanless_field(
@@ -587,5 +592,46 @@ doc 9z8y7x6w5v 2026-12-05T12:00:00Z {
         let errors = check_ruleset(&over_ast, Some((RulesetOrigin::Core, "core")))
             .expect_err("513 scalars must exceed MAX_DESCRIPTION_SCALARS");
         assert_eq!(errors[0].code, CompileErrorCode::LimitExceeded);
+    }
+
+    #[test]
+    fn ruleset_meta_parser_rejects_header_attributes_while_domain_validation_preserves_them() {
+        let entity_attr_ruleset = parse_nom_base_str(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z fixed=all {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n}\n",
+        )
+        .expect("Layer 1 valid");
+        let entity_errors =
+            check_ruleset(&entity_attr_ruleset, Some((RulesetOrigin::Core, "core")))
+                .expect_err("ruleset entity header attributes must be rejected");
+        assert_eq!(entity_errors[0].code, CompileErrorCode::InvalidMetaArgument);
+
+        let block_attr_ruleset = parse_nom_base_str(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule ent1 2026-12-05T12:00:00Z fixed=top {\n        directive document\n        blocks open\n    }\n}\n",
+        )
+        .expect("Layer 1 valid");
+        let block_errors = check_ruleset(&block_attr_ruleset, Some((RulesetOrigin::Core, "core")))
+            .expect_err("ruleset block header attributes must be rejected");
+        assert_eq!(block_errors[0].code, CompileErrorCode::InvalidMetaArgument);
+
+        let valid_ruleset = parse_nom_base_str(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule ent1 2026-12-05T12:00:00Z {\n        directive document\n        blocks open\n    }\n    block_rule blk1 2026-12-05T12:00:00Z {\n        directive text\n        applies_to document\n    }\n}\n",
+        )
+        .expect("valid ruleset");
+        let registry = compile(&[RulesetInput {
+            file_node: &valid_ruleset,
+            origin: RulesetOrigin::Core,
+            verified_namespace: "core",
+        }])
+        .expect("compile ruleset");
+        let domain_doc = parse_nom_base_str(
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z fixed=all {\n    text b1 2026-12-05T12:00:00Z fixed=top acme::pin=1 {\n    }\n}\n",
+        )
+        .expect("valid domain doc with header attrs");
+        let report = validate(&domain_doc, &registry);
+        assert!(
+            report.diagnostics.is_empty(),
+            "domain Layer 2 validation must accept rule-blind header attributes losslessly: {:?}",
+            report.diagnostics
+        );
     }
 }

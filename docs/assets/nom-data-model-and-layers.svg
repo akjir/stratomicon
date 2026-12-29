@@ -66,12 +66,12 @@
   <text x="68" y="230" class="mono">aliases "Start Guide" "Quickstart"</text>
   <text x="364" y="182" class="label-md">Level 1: Entity</text>
   <text x="364" y="198" class="label-muted">10-char Base62 Entity ID</text>
-  <text x="364" y="214" class="label-muted">+ UTC modified timestamp</text>
+  <text x="364" y="214" class="label-muted">+ UTC stamp &amp; optional key=val attrs</text>
   <text x="364" y="230" class="label-muted">+ direct entity fields (tags, aliases)</text>
 
   <!-- Level 2 Core Blocks -->
   <rect x="40" y="252" width="548" height="162" rx="5" class="band-blue" />
-  <text x="64" y="272" class="mono">heading b2hEd1 2026-12-06T12:00:00Z {</text>
+  <text x="64" y="272" class="mono">heading b2hEd1 2026-12-06T12:00:00Z pin=top {</text>
   <text x="80" y="288" class="mono-muted">level 2  |  text "Overview"  |  numbered true</text>
   <text x="64" y="304" class="mono">}</text>
 
@@ -83,7 +83,7 @@
   <text x="64" y="392" class="mono">code b6cOd1 2026-12-06T12:00:00Z { ... }</text>
 
   <text x="364" y="272" class="label-md">Level 2: Blocks (+ Sub-Blocks)</text>
-  <text x="364" y="290" class="label-muted">Sibling Block ID + UTC stamp</text>
+  <text x="364" y="290" class="label-muted">Block ID + UTC + optional key=val</text>
   <text x="364" y="314" class="label-muted">STRAT-DOC 7 core blocks:</text>
   <text x="364" y="330" class="mono">text, heading, properties,</text>
   <text x="364" y="346" class="mono">callout, code, list,</text>
@@ -118,8 +118,8 @@
   <line x1="646" y1="130" x2="1156" y2="130" stroke="#2c4461" />
   <text x="646" y="150" class="label-muted">• Rule-blind single-pass O(N) lexer, parser, and canonical byte serializer.</text>
   <text x="646" y="168" class="label-muted">• Understands ANY entity or block directive without knowing what a "document" or "task" is.</text>
-  <text x="646" y="186" class="label-muted">• Enforces structural framing, Base62 IDs, UTC timestamps, and resource bounds.</text>
-  <text x="646" y="206" class="mono">Never drops unknown plugin directives or custom fields on save.</text>
+  <text x="646" y="186" class="label-muted">• Enforces framing, Base62 IDs, UTC stamps, rule-blind header key=val attrs (0..=16), and bounds.</text>
+  <text x="646" y="206" class="mono">Never drops unknown plugin directives, header attrs, or custom fields.</text>
 
   <line x1="901" y1="224" x2="901" y2="248" class="pipe-purple" marker-end="url(#arrow-purple)" />
 

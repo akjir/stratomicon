@@ -409,6 +409,7 @@ mod tests {
         let created = state
             .core()
             .create_entity(stratomicon_protocol::CreateEntityRequestDto {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: vec![stratomicon_protocol::NomFieldDto {
@@ -502,6 +503,127 @@ mod tests {
         assert_eq!(get_status, StatusCode::OK);
         assert_eq!(get_json["previewedCount"], json!(1));
         assert_eq!(get_json["succeededCount"], json!(0));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn mcp_entity_and_block_tools_round_trip_and_patch_header_attributes() {
+        let vault_dir = unique_temp_vault("mcp-header-attrs");
+        let state = open_state_with_plugins(&vault_dir);
+
+        // 1. create_entity accepts rule-blind entity and top-level block header attributes.
+        let created_response = call_mcp_tool(
+            &state,
+            10,
+            "create_entity",
+            json!({
+                "directive": "document",
+                "title": "Pinned",
+                "attributes": { "fixed": "all" },
+                "fields": [
+                    { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] }
+                ],
+                "blocks": [
+                    {
+                        "directive": "properties",
+                        "id": "p1",
+                        "attributes": { "fixed": "top" },
+                        "children": [
+                            { "kind": "field", "name": "status", "arguments": [{ "kind": "quoted", "value": "Open" }] }
+                        ]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(created_response["result"]["isError"], json!(false));
+        let created = &created_response["result"]["structuredContent"];
+        let entity_id = created["file"]["entity"]["id"].as_str().expect("entity id");
+        let rev1 = created["revision"].as_str().expect("rev1");
+        assert_eq!(
+            created["file"]["entity"]["attributes"]["fixed"],
+            json!("all")
+        );
+        assert_eq!(
+            created["file"]["entity"]["blocks"][0]["attributes"]["fixed"],
+            json!("top")
+        );
+        assert!(created["rawNom"]
+            .as_str()
+            .expect("rawNom")
+            .contains(" fixed=all {"));
+
+        // 2. append_block persists header attributes on the new block.
+        let appended_response = call_mcp_tool(
+            &state,
+            11,
+            "append_block",
+            json!({
+                "entityId": entity_id,
+                "expectedRevision": rev1,
+                "block": {
+                    "directive": "text",
+                    "id": "b2",
+                    "attributes": { "fixed": "bottom" },
+                    "children": [
+                        { "kind": "field", "name": "body", "arguments": [{ "kind": "quoted", "value": "Footer" }] }
+                    ]
+                }
+            }),
+        );
+        assert_eq!(appended_response["result"]["isError"], json!(false));
+        let appended = &appended_response["result"]["structuredContent"];
+        let rev2 = appended["revision"].as_str().expect("rev2");
+        assert_eq!(
+            appended["affectedBlock"]["attributes"]["fixed"],
+            json!("bottom")
+        );
+
+        // 3. update_block patches setAttributes and removeAttributes while keeping untouched keys.
+        let updated_response = call_mcp_tool(
+            &state,
+            12,
+            "update_block",
+            json!({
+                "entityId": entity_id,
+                "expectedRevision": rev2,
+                "blockId": "b2",
+                "changes": {
+                    "setAttributes": { "ext::pin": "v1" },
+                    "removeAttributes": ["fixed"]
+                }
+            }),
+        );
+        assert_eq!(updated_response["result"]["isError"], json!(false));
+        let updated = &updated_response["result"]["structuredContent"];
+        assert_eq!(
+            updated["affectedBlock"]["attributes"],
+            json!({ "ext::pin": "v1" })
+        );
+
+        // 4. Nested sub-block attributes are rejected by closed schema.
+        let bad_nested = call_mcp_tool(
+            &state,
+            13,
+            "append_block",
+            json!({
+                "entityId": entity_id,
+                "expectedRevision": updated["revision"].as_str().expect("rev3"),
+                "block": {
+                    "directive": "text",
+                    "children": [
+                        {
+                            "kind": "sub_block",
+                            "directive": "item",
+                            "id": "s1",
+                            "attributes": { "fixed": "top" },
+                            "children": []
+                        }
+                    ]
+                }
+            }),
+        );
+        assert_eq!(bad_nested["result"]["isError"], json!(true));
 
         let _ = fs::remove_dir_all(&vault_dir);
     }

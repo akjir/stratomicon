@@ -911,6 +911,7 @@ mod tests {
         FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "config".to_owned(),
                 fields,

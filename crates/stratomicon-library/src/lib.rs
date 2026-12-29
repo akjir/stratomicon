@@ -37,10 +37,12 @@ pub use crate::identifier::{
     MAX_CONFIG_SECTION_SUFFIX_BYTES, MAX_IDENTIFIER_BYTES, MAX_PLUGIN_ID_BYTES,
 };
 pub use crate::nom_base::{
-    format_canonical_entity_fields_block, format_canonical_top_level_block, parse_nom_base,
+    format_canonical_entity_fields_block, format_canonical_top_level_block,
+    is_valid_header_attr_key, is_valid_header_attr_value, parse_header_attr_token, parse_nom_base,
     parse_nom_base_str, serialize_nom_base, serialize_nom_base_with_indent,
     validate_nom_base_in_memory, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord,
-    EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode, SourceSpan, NOM_BASE_VERSION,
+    EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_HEADER_ATTRS,
+    MAX_HEADER_ATTR_VALUE_LENGTH, NOM_BASE_VERSION,
 };
 pub use crate::nom_id::{
     generate_base62_id, generate_base62_id_from_seed, generate_block_id, generate_entity_id,

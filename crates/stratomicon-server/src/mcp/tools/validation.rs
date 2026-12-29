@@ -50,7 +50,11 @@ pub(super) fn ensure_block_array_keys(
         return Ok(());
     };
     for block in blocks {
-        ensure_block_object_keys(block, &["children", "directive", "id", "modified"], 1)?;
+        ensure_block_object_keys(
+            block,
+            &["attributes", "children", "directive", "id", "modified"],
+            1,
+        )?;
     }
     Ok(())
 }
@@ -226,7 +230,17 @@ pub(super) fn ensure_save_entity_file_keys(arguments: &JsonValue) -> Result<(), 
     let Some(entity) = file.get("entity").filter(|value| value.is_object()) else {
         return Ok(());
     };
-    ensure_allowed_object_keys(entity, &["blocks", "directive", "fields", "id", "modified"])?;
+    ensure_allowed_object_keys(
+        entity,
+        &[
+            "attributes",
+            "blocks",
+            "directive",
+            "fields",
+            "id",
+            "modified",
+        ],
+    )?;
     ensure_field_array_keys(entity, "fields")?;
     ensure_block_array_keys(entity, "blocks")
 }
@@ -242,7 +256,15 @@ pub(super) fn ensure_update_block_changes_keys(arguments: &JsonValue) -> Result<
     };
     ensure_allowed_object_keys(
         changes,
-        &["children", "directive", "removeFields", "setFields"],
+        &[
+            "attributes",
+            "children",
+            "directive",
+            "removeAttributes",
+            "removeFields",
+            "setAttributes",
+            "setFields",
+        ],
     )?;
     ensure_field_array_keys(changes, "setFields")?;
     ensure_block_children_keys(changes, 1)

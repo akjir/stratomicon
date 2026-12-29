@@ -263,6 +263,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 let candidate = FileNode {
                     deleted: Vec::new(),
                     entity: EntityNode {
+                        attributes: request.attributes.clone(),
                         blocks: request.blocks.clone(),
                         directive: request.directive.clone(),
                         fields: request.fields.clone(),

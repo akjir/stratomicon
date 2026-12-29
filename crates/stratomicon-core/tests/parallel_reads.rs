@@ -30,6 +30,7 @@ fn doc_spec_field() -> FieldNode {
 
 fn text_block(block_id: &str, body: &str) -> BlockNode {
     BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::QuotedString(body.to_owned())],
@@ -49,6 +50,7 @@ fn create_doc(
     body: &str,
 ) -> Result<stratomicon_core::EntityDetail, CoreError> {
     core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: vec![text_block("tX01", body)],
         directive: "document".to_owned(),
         fields: vec![doc_spec_field()],
@@ -503,6 +505,7 @@ fn open_native_nom_file_and_validate_raw_nom_ignore_stale_sqlite_path_after_move
 
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: vec![doc_spec_field()],

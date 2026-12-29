@@ -132,6 +132,7 @@ pub(super) fn build_handler_sub_block(
         }));
     }
     BlockNode {
+        attributes: BTreeMap::new(),
         children,
         directive: "handler".to_owned(),
         id: extension_key.to_owned(),
@@ -189,6 +190,7 @@ pub(super) fn build_vault_registry_children(
     }
     for entry in vaults {
         children.push(BlockMember::SubBlock(BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString(entry.path.clone())],
@@ -227,6 +229,7 @@ pub(super) fn enforce_plugin_byte_quota(
     let probe = FileNode {
         deleted: Vec::new(),
         entity: EntityNode {
+            attributes: BTreeMap::new(),
             blocks: owned_blocks,
             directive: "config".to_owned(),
             fields: Vec::new(),
@@ -336,6 +339,7 @@ fn build_plugin_policy_sub_block(
         return None;
     }
     Some(BlockNode {
+        attributes: BTreeMap::new(),
         children,
         directive: "plugin".to_owned(),
         id: plugin_id.to_owned(),
@@ -412,8 +416,10 @@ mod tests {
         let file_node = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: vec![
                     BlockNode {
+                        attributes: BTreeMap::new(),
                         children: vec![BlockMember::Field(motion_field)],
                         directive: "app".to_owned(),
                         id: "3xN9rT".to_owned(),
@@ -421,6 +427,7 @@ mod tests {
                         span: None,
                     },
                     BlockNode {
+                        attributes: BTreeMap::new(),
                         children: vec![
                             BlockMember::Field(language_field),
                             BlockMember::Field(theme_field),
@@ -500,7 +507,9 @@ mod tests {
         let file_node = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: vec![BlockNode {
+                    attributes: BTreeMap::new(),
                     children: local_children,
                     directive: "plugins".to_owned(),
                     id: "3xN9rT".to_owned(),

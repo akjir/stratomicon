@@ -38,6 +38,15 @@ pub(crate) fn parse_single_ruleset(
         ));
         return None;
     }
+    if !entity.attributes.is_empty() {
+        sink.push(CompileError::new(
+            CompileErrorCode::InvalidMetaArgument,
+            entity.location(),
+            Some(entity.id.clone()),
+            None,
+            "Ruleset entity header attributes are not permitted.",
+        ));
+    }
 
     let header = parse_ruleset_header(entity, expected, sink);
     if sink.is_full() {
@@ -63,6 +72,16 @@ pub(crate) fn parse_single_ruleset(
                 "Ruleset exceeds MAX_RULES_PER_RULESET (128).",
             ));
             break;
+        }
+        if !block.attributes.is_empty() {
+            sink.push(CompileError::new(
+                CompileErrorCode::InvalidMetaArgument,
+                block.location(),
+                Some(entity.id.clone()),
+                Some(block.id.clone()),
+                "Ruleset rule block header attributes are not permitted.",
+            ));
+            continue;
         }
         if let Some(entry) = parse_top_level_rule(block, &context, sink) {
             rules.push(entry);

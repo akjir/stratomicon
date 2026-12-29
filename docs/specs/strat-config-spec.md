@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.13.0
+**Version:** 0.14.0
 **Status:** Active (Layer 2 Entity Specification on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `config`
@@ -117,7 +117,7 @@ Every configuration file across all three tiers is a valid `NOM 1.0.0` file whos
 A conforming `config` `FileNode` MUST satisfy all `NOM Base 1.0.0` rules plus the following entity framing constraints:
 
 1. **Base Version Header (`NOM-COMPAT-001`):** Statement 1 MUST be exact `NOM 1.0.0`.
-2. **Root Entity Header:** `file_node.entity.directive` MUST equal `"config"`. Any other root directive MUST fail with `InvalidConfigEntity`. `<entity_id>` MUST be a valid 10-char Base62 identifier (`NOM-ID-001`), preserved immutably across saves and sync (`NOM-SYNC-003`). `<modified_utc>` MUST be a valid UTC timestamp (`NOM-TYPE-001`).
+2. **Root Entity Header:** `file_node.entity.directive` MUST equal `"config"`. Any other root directive MUST fail with `InvalidConfigEntity`. `<entity_id>` MUST be a valid 10-char Base62 identifier (`NOM-ID-001`), preserved immutably across saves and sync (`NOM-SYNC-003`). `<modified_utc>` MUST be a valid UTC timestamp (`NOM-TYPE-001`). Neither the root `config` entity nor any Top-Level Scope Block MAY declare `NOM Base 1.0.0` header attributes (`ConfigInvalidValue`).
 3. **Optional `deleted` Tombstones:** A **Config Reader** MUST accept and preserve any Layer-1-valid trailing `deleted { ... }` block (`NOM-MODEL-001`, `NOM-SYNC-008`). `vault_shared` writers maintain `deleted` tombstones per `NOM-SYNC-007` and `NOM-SYNC-008`; `device` and `vault_local` writers MAY omit `deleted` since local-only files never participate in remote reconciliation.
 4. **Direct Entity Fields (`depth == 1`):** All direct Entity Fields precede Top-Level Blocks (`NOM-GRAM-001`). Duplicate known direct Entity Fields MUST fail with `DuplicateConfigField`:
 

@@ -44,7 +44,7 @@ Base lexical syntax, four-level structural framing, identifier generation, canon
 
 ### 1.1 Design Principles
 
-1. **Dual Sync Granularity:** Top-Level Blocks reconcile independently by `<block_id>` using per-block header `<modified_utc>`, while direct Entity Fields and live Top-Level Block ordering reconcile separately under Entity `<modified_utc>`.
+1. **Dual Sync Granularity:** Top-Level Blocks reconcile independently by `<block_id>` using per-block header `<modified_utc>` (covering directive, Top-Level Block header attributes, fields, and nested sub-blocks), while Entity header attributes, direct Entity Fields, and live Top-Level Block ordering reconcile separately under Entity `<modified_utc>`.
 2. **Strict Boundary Isolation:** Editing content inside one Top-Level Block never advances Entity `modified` or sibling block timestamps; editing Entity metadata, reordering blocks, or pruning expired tombstones never advances unrelated block timestamps.
 3. **Pure, Deterministic, Commutative Reconciliation:** Given identical inputs `(B?, L, R, now_utc, retention_days, resolutions?)`, any two conforming Reconcilers produce byte-for-byte identical canonical output regardless of `L`/`R` argument order.
 4. **Explicit Time and Retention Parameters:** Reconciliation never reads ambient wall-clock time. Tombstone retention (`retention_days`) is supplied explicitly by the host or caller and is never persisted inside `.nom` files.
@@ -83,16 +83,16 @@ Synchronization inside a single `.nom` file operates across three decoupled boun
 
 | Boundary | Model Scope (`NOM-MODEL-002`) | Tracking Metadata | Primary Sync Semantics |
 | :--- | :--- | :--- | :--- |
-| **1. Top-Level Block Content** | Each direct Block child of Entity (`depth == 2` body) and its entire Nested Sub-Block tree (`depth` `3..=8`). | Block header `<modified_utc>` | Primary content sync unit; reconciles independently by `<block_id>`. |
-| **2. Entity Metadata and Block List** | Direct Entity Fields (`depth == 1` Fields) and the ordered list of live Top-Level Block IDs (`Entity.blocks` membership and order). | Entity header `<modified_utc>` | Tracks Entity-level metadata and Top-Level Block additions, removals, and reordering. |
+| **1. Top-Level Block Content** | Each direct Block child of Entity (`depth == 2` body), its header `attributes`, and its entire Nested Sub-Block tree (`depth` `3..=8`). | Block header `<modified_utc>` | Primary content sync unit; reconciles independently by `<block_id>`. |
+| **2. Entity Metadata and Block List** | Entity header `attributes`, direct Entity Fields (`depth == 1` Fields), and the ordered list of live Top-Level Block IDs (`Entity.blocks` membership and order). | Entity header `<modified_utc>` | Tracks Entity-level metadata and Top-Level Block additions, removals, and reordering. |
 | **3. Tombstone Container (`deleted`)** | Trailing root `deleted { ... }` block listing `block <block_id> <deleted_at_utc>` records. | Per-entry `<deleted_at_utc>` | Propagates recent Top-Level Block deletions across offline replicas until expiry. |
 
 All conforming implementations MUST enforce these invariants:
 
 1. **Strict Isolation Invariant:**
-   - Editing `<block_directive>`, direct Fields, or Nested Sub-Blocks (additions, edits, deletions, or reordering at `depth` `3..=8`) inside an existing Top-Level Block MUST advance ONLY that Top-Level Block's `modified` and MUST NOT advance `Entity.modified` or any other Top-Level Block's `modified`.
-   - Editing direct Entity Fields or adding, removing, or reordering Top-Level Blocks MUST advance `Entity.modified` and MUST NOT advance any other surviving live Top-Level Block's `modified`.
-   - Save-time expiry pruning of `deleted` entries, or merging differing `deleted` sets without changing Entity Fields or live Top-Level Block IDs, MUST NOT advance `Entity.modified` or any live Top-Level Block's `modified`.
+   - Editing `<block_directive>`, Top-Level Block header `attributes`, direct Fields, or Nested Sub-Blocks (additions, edits, deletions, or reordering at `depth` `3..=8`) inside an existing Top-Level Block MUST advance ONLY that Top-Level Block's `modified` and MUST NOT advance `Entity.modified` or any other Top-Level Block's `modified`.
+   - Editing Entity header `attributes`, direct Entity Fields, or adding, removing, or reordering Top-Level Blocks MUST advance `Entity.modified` and MUST NOT advance any other surviving live Top-Level Block's `modified`.
+   - Save-time expiry pruning of `deleted` entries, or merging differing `deleted` sets without changing Entity header `attributes`, Entity Fields, or live Top-Level Block IDs, MUST NOT advance `Entity.modified` or any live Top-Level Block's `modified`.
 2. **Cross-Boundary Timestamp Independence:** `NOM Sync` imposes no ordering constraint between `Entity.modified`, individual Top-Level Block `modified` timestamps, and `deleted` `<deleted_at_utc>` timestamps. Implementations MUST NOT reject a file or advance timestamps solely because a Top-Level Block or tombstone timestamp is later than `Entity.modified`, or vice versa.
 3. **Synchronized Entity Identity Immutability:** `<entity_id>` is immutable (`NOM-ID-001`), and `<entity_directive>` is part of the reconciliation identity gate (`NOM-SYNC-010`). Sync-Aware Writers MUST NOT mutate `<entity_id>` or `<entity_directive>` in place on a synchronized file; changing Entity type requires creating a new Entity or performing an out-of-band migration.
 
@@ -116,20 +116,20 @@ A **Sync-Aware Writer** performing an atomic creation or mutation transaction at
    - When creating a new Entity, set `Entity.modified = now_utc`.
    - When creating a new Top-Level Block (either inside a newly created Entity or added to an existing Entity), set `block.modified = now_utc`.
 2. **Entity-Level Mutation:**
-   - If the transaction modifies direct Entity Fields (by Layer 1 structural equality `NOM-MODEL-003`) or modifies the ordered list of live Top-Level Block IDs (adding, removing, or reordering one or more Top-Level Blocks), advance `Entity.modified` once for the transaction:
+   - If the transaction modifies Entity header `attributes` or direct Entity Fields (by Layer 1 structural equality `NOM-MODEL-003`) or modifies the ordered list of live Top-Level Block IDs (adding, removing, or reordering one or more Top-Level Blocks), advance `Entity.modified` once for the transaction:
      ```text
      new_modified = max(now_utc, previous_entity_modified + 1 second)
      ```
    - Adding, removing, or reordering Top-Level Blocks MUST NOT advance any other existing Top-Level Block's `modified`.
 3. **Top-Level Block Mutation:**
-   - For each existing Top-Level Block whose payload `(directive, id, children)` changes (by Layer 1 structural equality `NOM-MODEL-003`, including changing `<block_directive>`, changing direct Fields, or adding, editing, deleting, or reordering any Nested Sub-Block at `depth` `3..=8`), advance that block's `modified` once for the transaction:
+   - For each existing Top-Level Block whose payload `(directive, id, attributes, children)` changes (by Layer 1 structural equality `NOM-MODEL-003`, including changing `<block_directive>`, changing Top-Level Block header `attributes`, changing direct Fields, or adding, editing, deleting, or reordering any Nested Sub-Block at `depth` `3..=8`), advance that block's `modified` once for the transaction:
      ```text
      new_modified = max(now_utc, previous_block_modified + 1 second)
      ```
    - This mutation MUST NOT advance `Entity.modified` or any other Top-Level Block's `modified`.
 4. **No-Op Preservation:**
-   - If a save transaction leaves `(Entity.fields, live Top-Level Block ID order)` structurally unchanged (`NOM-MODEL-003`), the writer MUST preserve `Entity.modified` unchanged (for example during re-canonicalization, comment stripping, or save-time tombstone expiry pruning).
-   - If a save transaction leaves a Top-Level Block's payload `(directive, id, children)` structurally unchanged (`NOM-MODEL-003`), the writer MUST preserve that Top-Level Block's `modified` unchanged.
+   - If a save transaction leaves `(Entity.attributes, Entity.fields, live Top-Level Block ID order)` structurally unchanged (`NOM-MODEL-003`), the writer MUST preserve `Entity.modified` unchanged (for example during re-canonicalization, comment stripping, or save-time tombstone expiry pruning).
+   - If a save transaction leaves a Top-Level Block's payload `(directive, id, attributes, children)` structurally unchanged (`NOM-MODEL-003`), the writer MUST preserve that Top-Level Block's `modified` unchanged.
 5. **Nested Sub-Block Neutrality:**
    - Nested Sub-Blocks (`depth` `3..=8` body) carry no base `modified` header (`NOM-MODEL-002`). Any `modified` or `created` Field appearing inside an Entity or Block body is ordinary Layer 2 data and MUST NOT be treated as a base revision timestamp by Layer 1 sync logic.
 
@@ -139,8 +139,8 @@ During reconciliation (`NOM-SYNC-013` and `NOM-SYNC-014`), final `modified` assi
 
 Given reconciled inputs `{L, R}` for the sync unit, let `M = max(L.modified, R.modified)` and define each unit's **normalized state** using Layer 1 structural equality (`NOM-MODEL-003`):
 
-- **Entity unit:** Each input `X in {L, R}` has normalized state `(X.entity.fields, live_ids(X))`, where `live_ids(X)` is the full ordered list of live Top-Level Block IDs in `X.entity.blocks` (not filtered to `S`). The reconciled target is `merged_state = (final_fields, final_order)`.
-- **Two-sided Top-Level Block unit (`<block_id>` live in both `L` and `R`):** Each input `X in {L, R}` has normalized state `payload(X[id]) = (X[id].directive, X[id].id, X[id].children)`. The reconciled target is `merged_state = merged_payload`.
+- **Entity unit:** Each input `X in {L, R}` has normalized state `(X.entity.attributes, X.entity.fields, live_ids(X))`, where `live_ids(X)` is the full ordered list of live Top-Level Block IDs in `X.entity.blocks` (not filtered to `S`). The reconciled target is `merged_state = (final_attributes, final_fields, final_order)`.
+- **Two-sided Top-Level Block unit (`<block_id>` live in both `L` and `R`):** Each input `X in {L, R}` has normalized state `payload(X[id]) = (X[id].directive, X[id].id, X[id].attributes, X[id].children)`. The reconciled target is `merged_state = merged_payload`.
 
 Assign the reconciled `modified` timestamp as follows:
 
@@ -248,7 +248,7 @@ Before running reconciliation logic, the Reconciler MUST validate parameters, sn
    - Reject invalid or out-of-range `now_utc` with `InvalidTimestamp`.
    - Reject `retention_days` outside `1..=3650` with `InvalidRetentionDays`.
    - If `resolutions` is provided, verify every key against safe-ASCII `<block_id>` rules (`NOM-ID-001`, `NOM-VAL-002`): reject keys exceeding `MAX_IDENTIFIER_LENGTH` (`64` bytes) with `LimitExceeded` before allocating beyond the bound, and reject empty keys or keys of `1..=64` bytes containing characters outside `[0-9A-Za-z_-]` with `InvalidIdentifier`.
-2. **Base Snapshot Validity:** Verify that `L`, `R`, and (when present) `B` are valid `NOM 1.0.0` `FileNode`s conforming to `NOM Base`. Implementations accepting raw UTF-8 byte streams directly MUST decode them with a conforming Base Reader (`NOM-COMPAT-001`, `NOM-MODEL-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-TYPE-001`, `NOM-VAL-001`, `NOM-VAL-002`). Implementations accepting pre-constructed in-memory `FileNode` values directly MUST validate them against the complete in-memory model rules of `NOM-SER-001` (`nomVersion == "1.0.0"`, valid directive names with `entity.directive != "deleted"`, valid IDs and intra-file uniqueness/disjointness, valid UTC timestamps, mandatory `modified` on Entity and Top-Level Blocks and absent on Nested Sub-Blocks, non-empty Field argument lists, lexically valid `BareWord` tokens, and `QuotedString` values free of `NOM-LEX-001` forbidden scalars) and structural `NOM-VAL-002` bounds (`MAX_NESTING_DEPTH`, `MAX_BLOCKS_PER_FILE`, `MAX_STMTS_PER_BLOCK`, `MAX_DELETED_RECORDS`, `MAX_ARGS_PER_STMT`, `MAX_IDENTIFIER_LENGTH`, and unescaped `MAX_TOKEN_BYTES` where `BareWord` length `<= 65_536` and `QuotedString` decoded length `+ 2 <= 65_536`), while canonical serialized UTF-8 output byte bounds (`MAX_FILE_BYTES` and escape-expanded `MAX_TOKEN_BYTES`) are enforced on the final reconciled candidate in Step 6 (`NOM-SYNC-015`). On any invalid snapshot, fail with the applicable `NOM Base` error code (`NOM-ERR-001`).
+2. **Base Snapshot Validity:** Verify that `L`, `R`, and (when present) `B` are valid `NOM 1.0.0` `FileNode`s conforming to `NOM Base`. Implementations accepting raw UTF-8 byte streams directly MUST decode them with a conforming Base Reader (`NOM-COMPAT-001`, `NOM-MODEL-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-TYPE-001`, `NOM-VAL-001`, `NOM-VAL-002`). Implementations accepting pre-constructed in-memory `FileNode` values directly MUST validate them against the complete in-memory model rules of `NOM-SER-001` (`nomVersion == "1.0.0"`, valid directive names with `entity.directive != "deleted"`, valid IDs and intra-file uniqueness/disjointness, valid UTC timestamps, mandatory `modified` on Entity and Top-Level Blocks and absent on Nested Sub-Blocks, valid `0..=MAX_HEADER_ATTRS` `<attr-key>=<attr-value>` header attributes on Entity and Top-Level Blocks and empty `attributes` on Nested Sub-Blocks, non-empty Field argument lists, lexically valid `BareWord` tokens, and `QuotedString` values free of `NOM-LEX-001` forbidden scalars) and structural `NOM-VAL-002` bounds (`MAX_NESTING_DEPTH`, `MAX_BLOCKS_PER_FILE`, `MAX_STMTS_PER_BLOCK`, `MAX_DELETED_RECORDS`, `MAX_ARGS_PER_STMT`, `MAX_HEADER_ATTRS`, `MAX_HEADER_ATTR_VALUE_LENGTH`, `MAX_IDENTIFIER_LENGTH`, and unescaped `MAX_TOKEN_BYTES` where `BareWord` length `<= 65_536` and `QuotedString` decoded length `+ 2 <= 65_536`), while canonical serialized UTF-8 output byte bounds (`MAX_FILE_BYTES` and escape-expanded `MAX_TOKEN_BYTES`) are enforced on the final reconciled candidate in Step 6 (`NOM-SYNC-015`). On any invalid snapshot, fail with the applicable `NOM Base` error code (`NOM-ERR-001`).
 3. **Entity Identity Gate:**
    - Verify `L.entity.id == R.entity.id` and `L.entity.directive == R.entity.directive`.
    - When `B` is present, also verify `B.entity.id == L.entity.id` and `B.entity.directive == L.entity.directive`.
@@ -291,23 +291,23 @@ Before running reconciliation logic, the Reconciler MUST validate parameters, sn
 
 ### 4.4 Step 3: Entity Metadata Reconciliation (`NOM-SYNC-012`)
 
-Reconcile direct Entity Fields (`L.entity.fields`, `R.entity.fields`, and `B.entity.fields` when `B` is present) using Layer 1 structural equality (`NOM-MODEL-003`) to determine `final_fields`:
+Define Entity metadata for snapshot `X` as `meta(X) = (X.entity.attributes, X.entity.fields)`. Reconcile `meta(L)`, `meta(R)`, and (when `B` is present) `meta(B)` using Layer 1 structural equality (`NOM-MODEL-003`) to determine `(final_attributes, final_fields)`:
 
-1. If `L.entity.fields == R.entity.fields`: `final_fields = L.entity.fields`.
-2. Else if `B` is present and `L.entity.fields == B.entity.fields`: `final_fields = R.entity.fields`.
-3. Else if `B` is present and `R.entity.fields == B.entity.fields`: `final_fields = L.entity.fields`.
-4. Else (concurrent divergence, or `B` absent with differing direct Entity Fields): select winner `W_E in {L, R}` by:
+1. If `meta(L) == meta(R)`: `(final_attributes, final_fields) = meta(L)`.
+2. Else if `B` is present and `meta(L) == meta(B)`: `(final_attributes, final_fields) = meta(R)`.
+3. Else if `B` is present and `meta(R) == meta(B)`: `(final_attributes, final_fields) = meta(L)`.
+4. Else (concurrent divergence, or `B` absent with differing Entity metadata): select winner `W_E in {L, R}` by:
    1. Later `Entity.modified` UTC timestamp.
-   2. Equal `Entity.modified`: lexicographically greater unsigned UTF-8 byte sequence (comparing unsigned byte values `0x00..=0xFF` at the earliest differing byte offset; if one sequence is a strict prefix of the other, the longer sequence is greater) of the `NOM Base` (`NOM-SER-002`) canonical formatting of the Entity block alone (`depth == 0` header through and including its `depth == 0` closing `}\n`, with `blocks = []`, preserving exact Layer 1 declared Field order and token forms without Layer 2 field reordering or premature `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation).
-   Set `final_fields = W_E.entity.fields`.
+   2. Equal `Entity.modified`: lexicographically greater unsigned UTF-8 byte sequence (comparing unsigned byte values `0x00..=0xFF` at the earliest differing byte offset; if one sequence is a strict prefix of the other, the longer sequence is greater) of the `NOM Base` (`NOM-SER-002`) canonical formatting of the Entity block alone (`depth == 0` header including canonically sorted `attributes` through and including its `depth == 0` closing `}\n`, with `blocks = []`, preserving exact Layer 1 declared Field order and token forms without Layer 2 field reordering or premature `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation).
+   Set `(final_attributes, final_fields) = meta(W_E)`.
 
-Because `L.entity.directive == R.entity.directive`, `L.entity.id == R.entity.id`, `L.entity.modified == R.entity.modified`, and `L.entity.fields != R.entity.fields` whenever tie-breaker 4.2 runs, `NOM-SER-001` injectivity guarantees distinct canonical byte sequences and a strict total order.
+Because `L.entity.directive == R.entity.directive`, `L.entity.id == R.entity.id`, `L.entity.modified == R.entity.modified`, and `meta(L) != meta(R)` whenever tie-breaker 4.2 runs, `NOM-SER-001` injectivity guarantees distinct canonical byte sequences and a strict total order.
 
 Step 3 does not assign final `Entity.modified`; `Entity.modified` is assigned in Step 5 after `final_order` is also determined.
 
 ### 4.5 Step 4: Independent Surviving Top-Level Block Content Reconciliation (`NOM-SYNC-013`)
 
-For any Top-Level Block `b`, define its content payload as `payload(b) = (b.directive, b.id, b.children)`, compared by Layer 1 structural equality (`NOM-MODEL-003`).
+For any Top-Level Block `b`, define its content payload as `payload(b) = (b.directive, b.id, b.attributes, b.children)`, compared by Layer 1 structural equality (`NOM-MODEL-003`).
 
 Reconcile each surviving `<block_id> in S` independently:
 
@@ -322,11 +322,11 @@ Reconcile each surviving `<block_id> in S` independently:
      4. Else (concurrent modification on both sides, or `B` lacks live `<block_id>` with differing payloads):
         - Determine rule-blind winner `W in {L, R}` by:
           1. Later `block.modified` UTC timestamp.
-          2. Equal `block.modified`: lexicographically greater unsigned UTF-8 byte sequence (comparing unsigned byte values `0x00..=0xFF` at the earliest differing byte offset; if one sequence is a strict prefix of the other, the longer sequence is greater) of the `NOM Base` (`NOM-SER-002`) canonical formatting of the Top-Level Block alone at `depth == 1` (`4`-space header through and including its `4`-space closing `}\n`, preserving exact Layer 1 declared child order and token forms without Layer 2 reordering or premature `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation).
+          2. Equal `block.modified`: lexicographically greater unsigned UTF-8 byte sequence (comparing unsigned byte values `0x00..=0xFF` at the earliest differing byte offset; if one sequence is a strict prefix of the other, the longer sequence is greater) of the `NOM Base` (`NOM-SER-002`) canonical formatting of the Top-Level Block alone at `depth == 1` (`4`-space header including canonically sorted `attributes` through and including its `4`-space closing `}\n`, preserving exact Layer 1 declared child order and token forms without Layer 2 reordering or premature `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation).
         - If an active Layer 2 Entity Specification matching `L.entity.directive` registers a block-internal merge rule for `L[id].directive` AND `L[id].directive == R[id].directive`:
           - Let `B_block = Some(B[id])` if `B` is present, contains live `<block_id>`, and `B[id].directive == L[id].directive`; otherwise `B_block = None`.
           - Invoke `merge_block(B_block, L[id], R[id])` (`NOM-SYNC-017`).
-          - If the rule returns `Merged(children)`: set `merged_payload = (L[id].directive, id, children)`.
+          - If the rule returns `Merged(children)`: set `merged_payload = (L[id].directive, id, W[id].attributes, children)`.
           - If the rule returns `Fallback`: set `merged_payload = payload(W[id])`.
         - Otherwise (no matching Layer 2 rule, directive mismatch `L[id].directive != R[id].directive`, or graceful degradation): set `merged_payload = payload(W[id])`.
    - Assign final `block.modified` using the clock-free merge revision rule (`NOM-SYNC-006`) over `{L[id], R[id]}` and `merged_payload`.
@@ -357,8 +357,8 @@ Execute Step 5 in three sub-steps:
    - Form `final_order` by starting with `base_order` and appending every `<block_id>` in `S` not yet present in `base_order`, sorted by ascending `(final_block[id].modified, id)` (earlier Step 4 reconciled `block.modified` first; equal `block.modified` ordered by ascending unsigned ASCII lexicographical byte order of `<block_id>`).
    - `final_order` is always a permutation of `S`.
 3. **Assign Final `Entity.modified`:**
-   - Assign final `Entity.modified` via the clock-free merge revision rule (`NOM-SYNC-006`) over `L`'s normalized Entity state `(L.entity.fields, live_ids(L))`, `R`'s normalized Entity state `(R.entity.fields, live_ids(R))`, and `merged_state = (final_fields, final_order)`.
-   - Top-Level Block body changes alone never alter `(final_fields, final_order)` and therefore never advance `Entity.modified`.
+   - Assign final `Entity.modified` via the clock-free merge revision rule (`NOM-SYNC-006`) over `L`'s normalized Entity state `(L.entity.attributes, L.entity.fields, live_ids(L))`, `R`'s normalized Entity state `(R.entity.attributes, R.entity.fields, live_ids(R))`, and `merged_state = (final_attributes, final_fields, final_order)`.
+   - Top-Level Block body or block header-attribute changes alone never alter `(final_attributes, final_fields, final_order)` and therefore never advance `Entity.modified`.
 
 ### 4.7 Step 6: Complete Candidate Validation and Canonical Serialization (`NOM-SYNC-015`)
 
@@ -367,7 +367,7 @@ Assemble the candidate `FileNode`:
 ```text
 candidate = FileNode(
     nomVersion = "1.0.0",
-    entity     = EntityNode(directive, id, final_entity_modified, final_fields, ordered_final_blocks),
+    entity     = EntityNode(directive, id, final_entity_modified, final_attributes, final_fields, ordered_final_blocks),
     deleted    = final_deleted,
 )
 ```
@@ -395,13 +395,13 @@ Reconciliation (`NOM-SYNC-009`) is a pure, side-effect-free transformation over 
      ```text
      merge_block(B_block?, L_block, R_block) -> Merged(children) | Fallback
      ```
-     where `L_block` and `R_block` are the full surviving Top-Level `BlockNode`s (including their `<modified_utc>` headers for deterministic internal tie-breaking, with identical `<block_id>` and `<block_directive>`), and `B_block?` is `Some(B[id])` only when `B` contains live `<block_id>` with the same `<block_directive>` (otherwise `None`). The Reconciler always retains `(L_block.directive, L_block.id)` and computes final `block.modified` via `NOM-SYNC-006`.
+     where `L_block` and `R_block` are the full surviving Top-Level `BlockNode`s (including their `<modified_utc>` headers and header `attributes` for deterministic internal tie-breaking, with identical `<block_id>` and `<block_directive>`), and `B_block?` is `Some(B[id])` only when `B` contains live `<block_id>` with the same `<block_directive>` (otherwise `None`). The Reconciler always retains `(L_block.directive, L_block.id, W[id].attributes)` and computes final `block.modified` via `NOM-SYNC-006`.
    - Every conforming **Layer 2 Merge Extension** MUST satisfy all seven invariants below:
      1. **Purity and Clock-Freedom:** Pure, deterministic, side-effect-free, and wall-clock-free (never reading ambient time, randomness, filesystem state, or network state).
      2. **Commutativity:** `merge_block(B_block?, L_block, R_block) == merge_block(B_block?, R_block, L_block)` for both `Merged(children)` (by Layer 1 structural equality `NOM-MODEL-003`) and `Fallback`.
      3. **Idempotence:** `merge_block(B_block?, X, X)` MUST return either `Merged(X.children)` or `Fallback`.
-     4. **Identity Preservation:** Preserves `<block_id>` and `<block_directive>` unchanged (the Reconciler retains `(L_block.directive, L_block.id)` and wraps `children`).
-     5. **Layer 1 Validity:** Every `Merged(children)` output, when wrapped with `(L_block.directive, L_block.id)` and Reconciler-assigned `modified`, MUST conform to all `NOM Base` rules (`NOM-MODEL-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-VAL-001`, `NOM-VAL-002`, `NOM-SER-001`), including unique sibling `<block_id>`s on Nested Sub-Blocks, `depth <= 8`, and absence of base `modified` headers on Nested Sub-Blocks.
+     4. **Identity Preservation:** Preserves `<block_id>`, `<block_directive>`, and header `attributes` unchanged (the Reconciler retains `(L_block.directive, L_block.id, W[id].attributes)` and wraps `children`).
+     5. **Layer 1 Validity:** Every `Merged(children)` output, when wrapped with `(L_block.directive, L_block.id, W[id].attributes)` and Reconciler-assigned `modified`, MUST conform to all `NOM Base` rules (`NOM-MODEL-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-VAL-001`, `NOM-VAL-002`, `NOM-SER-001`), including unique sibling `<block_id>`s on Nested Sub-Blocks, `depth <= 8`, and absence of base `modified` headers and header `attributes` on Nested Sub-Blocks.
      6. **Boundary and Equality Preservation:** MUST NOT violate `NOM-SYNC-003` isolation boundaries, alter `NOM-SYNC-006` `block.modified` assignment, mutate other blocks or Entity metadata, or alter Layer 1 structural equality (`NOM-MODEL-003`) or Layer 1 canonical byte tie-breaking (`NOM-SYNC-012`, `NOM-SYNC-013`).
      7. **Safe Fallback on Unrecognized Content:** If inputs contain unrecognized Layer 2 directives or fail Layer 2 domain expectations that the rule cannot safely merge, the rule MUST either preserve unknown Layer 1 children losslessly or return `Fallback` (delegating to rule-blind winner `W`), and MUST NOT abort Layer 1 reconciliation with a Layer 2 schema error.
 
@@ -497,7 +497,7 @@ From baseline `B` (`Entity.modified = 2026-12-05T10:00:00Z`, blocks `[intro, not
 2. **Second call (`resolutions = { "intro": Keep }`, `now_utc = 2026-12-05T10:10:00Z`):**
    - Step 2 retains `L[intro]` with `modified = max(2026-12-05T10:10:00Z, 2026-12-05T10:05:01Z, 2026-12-05T10:02:01Z) = 2026-12-05T10:10:00Z` and removes `intro` from `final_deleted`.
    - Step 5 finds neither side reordered relative to `B` and only `L_S = [intro, notes]` contains all of `S = {intro, notes}`, so `final_order = [intro, notes]`.
-   - `M = max(L.entity.modified, R.entity.modified) = 2026-12-05T10:02:00Z`. Only `R` has `Entity.modified == M`, and `R`'s normalized state `(fields, [notes])` differs from `(fields, [intro, notes])`, so `Entity.modified` advances to `M + 1 second = 2026-12-05T10:02:01Z` (`NOM-SYNC-006`).
+   - `M = max(L.entity.modified, R.entity.modified) = 2026-12-05T10:02:00Z`. Only `R` has `Entity.modified == M`, and `R`'s normalized state `(attributes, fields, [notes])` differs from `(attributes, fields, [intro, notes])`, so `Entity.modified` advances to `M + 1 second = 2026-12-05T10:02:01Z` (`NOM-SYNC-006`).
 
 **Reconciled output:**
 

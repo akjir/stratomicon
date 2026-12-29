@@ -79,6 +79,7 @@ fn create_document(
     relative_path: &str,
 ) -> Result<EntityDetail, Box<dyn std::error::Error>> {
     let detail = core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: Vec::new(),
         directive: "document".to_owned(),
         fields: vec![FieldNode {
@@ -95,6 +96,7 @@ fn create_document(
 
 fn append_text_block(file: &mut FileNode, id: &str, body: &str) {
     file.entity.blocks.push(BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::QuotedString(body.to_owned())],
@@ -1278,6 +1280,7 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
     let _ = core.configure_config_path(&config_file)?;
     let _ = core.open_vault(vault_dir.to_str().ok_or("utf8 vault")?, false)?;
     let created = core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: Vec::new(),
         directive: "record".into(),
         fields: Vec::new(),

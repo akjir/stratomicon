@@ -37,6 +37,8 @@ pub struct BacklinkEntry {
 /// Parameters used to create a new Layer-1-valid `.nom` entity inside the open vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateEntityRequest {
+    /// Optional rule-blind `key=value` Entity header attributes (`0..=16`).
+    pub attributes: BTreeMap<String, String>,
     /// Optional initial Top-Level Blocks supplied by the caller or plugin.
     pub blocks: Vec<BlockNode>,
     /// Target root `<entity_directive>` (must satisfy `NOM-LEX-003` and not equal `"deleted"`).

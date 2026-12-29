@@ -115,7 +115,9 @@ fn install_acme_board_plugin(vault_dir: &std::path::Path) {
 
 fn sample_acme_board_request() -> CreateEntityRequest {
     CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: vec![BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![
                 BlockMember::Field(FieldNode {
                     argument_spans: Vec::new(),
@@ -138,6 +140,7 @@ fn sample_acme_board_request() -> CreateEntityRequest {
                     span: None,
                 }),
                 BlockMember::SubBlock(BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(FieldNode {
                         argument_spans: Vec::new(),
                         arguments: vec![ArgumentToken::QuotedString(
@@ -342,6 +345,7 @@ fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_d
 
     // 1. Decision 4A: structured write missing required `board_spec` MUST fail with SchemaValidationFailed.
     let invalid_create = core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: Vec::new(),
         directive: "acme-board::board".into(),
         fields: Vec::new(),
@@ -464,7 +468,9 @@ ruleset 8uSeRrS001 2026-12-06T12:00:00Z {
 
 fn sample_simon_document_request() -> CreateEntityRequest {
     CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: vec![BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString("Was".into())],
@@ -590,8 +596,10 @@ fn document_and_template_tags_persist_to_nom_and_survive_index_rebuild() {
 
 fn sample_code_blocks_request(multiline_snippet: &str) -> CreateEntityRequest {
     CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         blocks: vec![
             BlockNode {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![
                     BlockMember::Field(FieldNode {
                         argument_spans: Vec::new(),
@@ -612,6 +620,7 @@ fn sample_code_blocks_request(multiline_snippet: &str) -> CreateEntityRequest {
                 span: None,
             },
             BlockNode {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![BlockMember::Field(FieldNode {
                     argument_spans: Vec::new(),
                     arguments: vec![ArgumentToken::QuotedString("echo ok".into())],
@@ -801,7 +810,9 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
 
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: vec![BlockNode {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![
                     BlockMember::Field(FieldNode {
                         argument_spans: Vec::new(),
@@ -945,6 +956,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         .expect("seeded vault must open");
 
     let list_block = BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![
             BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
@@ -999,6 +1011,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         span: None,
     };
     let divider_block = BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: Vec::new(),
         directive: "divider".into(),
         id: "dIv001".into(),
@@ -1006,6 +1019,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
         span: None,
     };
     let divider_with_ext = BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children: vec![BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::QuotedString("keep-div-ext".into())],
@@ -1020,6 +1034,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
 
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: vec![list_block, divider_block, divider_with_ext],
             directive: "document".into(),
             fields: vec![FieldNode {
@@ -1215,6 +1230,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
     invalid_divider_sub.entity.blocks[1]
         .children
         .push(BlockMember::SubBlock(BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: Vec::new(),
             directive: "nested".into(),
             id: "sUb001".into(),
@@ -1232,8 +1248,10 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
     // Template entity containing both mixed list and divider blocks creates and validates cleanly.
     let created_template = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: vec![
                 BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![
                         BlockMember::Field(FieldNode {
                             argument_spans: Vec::new(),
@@ -1262,6 +1280,7 @@ fn strat_doc_0_3_0_list_and_divider_blocks_validate_index_round_trip_and_preserv
                     span: None,
                 },
                 BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: Vec::new(),
                     directive: "divider".into(),
                     id: "tDiv01".into(),
@@ -1357,7 +1376,9 @@ fn strat_doc_0_3_0_document_aliases_validate_index_patch_and_rebuild() {
     // 2. Create document with multi-word and colon-containing aliases, verify canonical .nom + SQLite + VaultQuery.
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             blocks: vec![BlockNode {
+                attributes: std::collections::BTreeMap::new(),
                 children: vec![BlockMember::Field(FieldNode {
                     argument_spans: Vec::new(),
                     arguments: vec![ArgumentToken::QuotedString(
@@ -1705,6 +1726,7 @@ fn strat_doc_template_default_folder_and_stub_hydration_preserve_id_and_backlink
         span: None,
     };
     let make_block = |directive: &str, id: &str, children: Vec<BlockMember>| BlockNode {
+        attributes: std::collections::BTreeMap::new(),
         children,
         directive: directive.to_string(),
         id: id.to_string(),
@@ -1725,6 +1747,7 @@ fn strat_doc_template_default_folder_and_stub_hydration_preserve_id_and_backlink
     // 1. Template entity with default_folder + title_pattern validates cleanly and indexes onto EntitySummary.
     let template_detail = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             directive: "template".to_string(),
             title: "Planet".to_string(),
             relative_path: Some("templates/Planet.nom".to_string()),
@@ -1778,6 +1801,7 @@ fn strat_doc_template_default_folder_and_stub_hydration_preserve_id_and_backlink
 
     // 2. Empty and oversized (>256 chars) default_folder fail Layer 2 validation.
     let invalid_empty_folder = core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         directive: "template".to_string(),
         title: "InvalidEmptyFolder".to_string(),
         relative_path: Some("templates/InvalidEmptyFolder.nom".to_string()),
@@ -1795,6 +1819,7 @@ fn strat_doc_template_default_folder_and_stub_hydration_preserve_id_and_backlink
 
     let long_folder = "a".repeat(257);
     let invalid_long_folder = core.create_entity(&CreateEntityRequest {
+        attributes: std::collections::BTreeMap::new(),
         directive: "template".to_string(),
         title: "InvalidLongFolder".to_string(),
         relative_path: Some("templates/InvalidLongFolder.nom".to_string()),
@@ -1813,6 +1838,7 @@ fn strat_doc_template_default_folder_and_stub_hydration_preserve_id_and_backlink
     // 3. Create canonical forward-link stub (block_count == 0) and referencing document.
     let stub = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             directive: "document".to_string(),
             title: "Alkara Prime".to_string(),
             relative_path: Some("Alkara Prime.nom".to_string()),
@@ -1826,6 +1852,7 @@ fn strat_doc_template_default_folder_and_stub_hydration_preserve_id_and_backlink
     let link_body = format!("Capital world: [[{stub_id}]]");
     let sector_doc = core
         .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
             directive: "document".to_string(),
             title: "Sector Overview".to_string(),
             relative_path: Some("Sector Overview.nom".to_string()),

@@ -315,6 +315,7 @@ fn mutations_emit_typed_events_with_source_attribution() {
     let created = core
         .with_mutation_source(MutationSource::Api, |api| {
             api.create_entity(&CreateEntityRequest {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "record".to_owned(),
                 fields: Vec::new(),

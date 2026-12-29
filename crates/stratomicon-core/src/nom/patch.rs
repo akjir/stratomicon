@@ -4,9 +4,12 @@
 //! Entity-blind block- and field-level patch request/response contracts and pure AST
 //! transformation helpers for `NOM Base 1.0.0` documents.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use stratomicon_library::nom_base::model::MAX_ARGS_PER_STMT;
+use stratomicon_library::nom_base::model::{
+    is_valid_header_attr_key, is_valid_header_attr_value, MAX_ARGS_PER_STMT, MAX_HEADER_ATTRS,
+    MAX_HEADER_ATTR_VALUE_LENGTH, MAX_IDENTIFIER_LENGTH,
+};
 use stratomicon_library::nom_base::{
     ArgumentToken, BlockMember, BlockNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode,
 };
@@ -45,12 +48,18 @@ pub enum BlockMoveTarget {
 /// Targeted partial update patch applied to one existing Top-Level Block by `CoreApi::update_block`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BlockUpdatePatch {
-    /// Optional replacement ordered child list (direct fields and nested sub-blocks).
+    /// Optional replacement map of Top-Level Block header `key=value` attributes (`0..=16`).
+    pub attributes: Option<BTreeMap<String, String>>,
+    /// Optional replacement ordered child list (fields and nested sub-blocks).
     pub children: Option<Vec<BlockMember>>,
     /// Optional replacement `<block_directive>` name (preserves current directive when `None`).
     pub directive: Option<String>,
+    /// Top-Level Block header attribute keys to remove while preserving untouched attributes.
+    pub remove_attributes: Vec<String>,
     /// Direct child field names to remove from the block while leaving all other members intact.
     pub remove_fields: Vec<String>,
+    /// Top-Level Block header attributes to insert or update in place.
+    pub set_attributes: BTreeMap<String, String>,
     /// Direct child fields to insert or update in place (preserving sibling fields and sub-blocks).
     pub set_fields: Vec<FieldNode>,
 }
@@ -143,6 +152,8 @@ pub struct MoveBlockRequest {
 /// Input specification for creating a new Top-Level Block via `append_block` or `insert_block_after`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewBlockInput {
+    /// Optional rule-blind `key=value` Top-Level Block header attributes (`0..=16`).
+    pub attributes: BTreeMap<String, String>,
     /// Ordered child fields and nested sub-blocks inside the new block.
     pub children: Vec<BlockMember>,
     /// Case-sensitive `<block_directive>` name (must satisfy `NOM-LEX-003` and not equal `"deleted"`).
@@ -365,7 +376,7 @@ pub(crate) fn apply_entity_patch(
         }
         EntityPatchKind::UpdateBlock { block_id, changes } => {
             let block_index = find_block_index(&candidate.entity.blocks, block_id)?;
-            apply_block_patch(&mut candidate.entity.blocks[block_index], changes);
+            apply_block_patch(&mut candidate.entity.blocks[block_index], changes)?;
             Ok(AppliedEntityPatch {
                 affected_block_id: Some(block_id.clone()),
                 affected_field_name: None,
@@ -416,10 +427,25 @@ pub(crate) fn apply_entity_patch(
     }
 }
 
-/// Applies directive, child replacement, field removal, and field upsert updates to `block`.
-fn apply_block_patch(block: &mut BlockNode, changes: &BlockUpdatePatch) {
+/// Applies directive, header-attribute, child replacement, field removal, and field upsert updates
+/// to `block`.
+fn apply_block_patch(block: &mut BlockNode, changes: &BlockUpdatePatch) -> Result<(), CoreError> {
     if let Some(directive) = &changes.directive {
         directive.clone_into(&mut block.directive);
+    }
+    if let Some(attributes) = &changes.attributes {
+        block.attributes.clone_from(attributes);
+    }
+    for key in &changes.remove_attributes {
+        block.attributes.remove(key.as_str());
+    }
+    for (key, value) in &changes.set_attributes {
+        block.attributes.insert(key.clone(), value.clone());
+    }
+    if block.attributes.len() > MAX_HEADER_ATTRS {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
     }
     if let Some(children) = &changes.children {
         block.children.clone_from(children);
@@ -434,6 +460,7 @@ fn apply_block_patch(block: &mut BlockNode, changes: &BlockUpdatePatch) {
     if !changes.set_fields.is_empty() {
         apply_block_set_fields(&mut block.children, &changes.set_fields);
     }
+    Ok(())
 }
 
 /// Replaces or appends direct child fields inside `children`, supporting single and repeated names.
@@ -520,6 +547,7 @@ fn materialize_new_block(
     };
 
     Ok(BlockNode {
+        attributes: input.attributes.clone(),
         children: input.children.clone(),
         directive: input.directive.clone(),
         id: block_id,
@@ -578,11 +606,15 @@ fn set_direct_entity_field(fields: &mut Vec<FieldNode>, field: &str, value: &[Ar
     }
 }
 
-/// Validates a [`BlockUpdatePatch`] for non-emptiness, valid directives, and bounded arguments.
+/// Validates a [`BlockUpdatePatch`] for non-emptiness, valid directives, header attributes, and
+/// bounded arguments.
 fn validate_block_update_patch(changes: &BlockUpdatePatch) -> Result<(), CoreError> {
-    let has_any_change = changes.directive.is_some()
+    let has_any_change = changes.attributes.is_some()
+        || changes.directive.is_some()
         || changes.children.is_some()
+        || !changes.remove_attributes.is_empty()
         || !changes.remove_fields.is_empty()
+        || !changes.set_attributes.is_empty()
         || !changes.set_fields.is_empty();
     if !has_any_change {
         return Err(CoreError::InvalidBlockPatch);
@@ -592,12 +624,62 @@ fn validate_block_update_patch(changes: &BlockUpdatePatch) -> Result<(), CoreErr
             return Err(CoreError::InvalidIdentifier);
         }
     }
+    if let Some(attributes) = &changes.attributes {
+        validate_header_attr_map(attributes)?;
+    }
+    if changes.remove_attributes.len() > MAX_HEADER_ATTRS {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
+    for key in &changes.remove_attributes {
+        validate_header_attr_key(key)?;
+    }
+    validate_header_attr_map(&changes.set_attributes)?;
     for name in &changes.remove_fields {
         validate_field_name(name)?;
     }
     for field in &changes.set_fields {
         validate_field_name(&field.name)?;
         validate_field_arguments(&field.arguments)?;
+    }
+    Ok(())
+}
+
+/// Validates a single `<attr-key>` against `NOM-LEX-003` length and character rules.
+fn validate_header_attr_key(key: &str) -> Result<(), CoreError> {
+    if key.len() > MAX_IDENTIFIER_LENGTH {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
+    if !is_valid_header_attr_key(key) {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::InvalidBlockHeader,
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a map of `0..=MAX_HEADER_ATTRS` `<attr-key>=<attr-value>` header attributes.
+fn validate_header_attr_map(attributes: &BTreeMap<String, String>) -> Result<(), CoreError> {
+    if attributes.len() > MAX_HEADER_ATTRS {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
+    for (key, value) in attributes {
+        validate_header_attr_key(key)?;
+        if value.len() > MAX_HEADER_ATTR_VALUE_LENGTH {
+            return Err(CoreError::NomBase(NomBaseError::at_origin(
+                NomBaseErrorCode::LimitExceeded,
+            )));
+        }
+        if !is_valid_header_attr_value(value) {
+            return Err(CoreError::NomBase(NomBaseError::at_origin(
+                NomBaseErrorCode::InvalidBlockHeader,
+            )));
+        }
     }
     Ok(())
 }
@@ -633,7 +715,7 @@ fn validate_field_name(name: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Validates a [`NewBlockInput`] directive and optional explicit `<block_id>`.
+/// Validates a [`NewBlockInput`] directive, optional explicit `<block_id>`, and header attributes.
 fn validate_new_block_input(input: &NewBlockInput) -> Result<(), CoreError> {
     if !is_valid_directive_name(&input.directive) || input.directive == "deleted" {
         return Err(CoreError::InvalidIdentifier);
@@ -643,6 +725,7 @@ fn validate_new_block_input(input: &NewBlockInput) -> Result<(), CoreError> {
             return Err(CoreError::InvalidIdentifier);
         }
     }
+    validate_header_attr_map(&input.attributes)?;
     Ok(())
 }
 
@@ -663,6 +746,7 @@ mod tests {
 
     fn sample_block(id: &str, directive: &str, text: &str) -> BlockNode {
         BlockNode {
+            attributes: BTreeMap::new(),
             children: vec![BlockMember::Field(sample_field("content", text))],
             directive: directive.to_owned(),
             id: id.to_owned(),
@@ -681,6 +765,7 @@ mod tests {
                     .expect("valid timestamp"),
             }],
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: vec![
                     sample_block("blk001", "text", "First"),
                     sample_block("blk002", "text", "Second"),
@@ -704,6 +789,7 @@ mod tests {
             &base,
             &EntityPatchKind::AppendBlock {
                 block: NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(sample_field("content", "Fourth"))],
                     directive: "text".to_owned(),
                     id: None,
@@ -724,6 +810,7 @@ mod tests {
             &EntityPatchKind::InsertBlockAfter {
                 after_block_id: "blk001".to_owned(),
                 block: NewBlockInput {
+                    attributes: BTreeMap::new(),
                     children: vec![BlockMember::Field(sample_field("content", "Between"))],
                     directive: "text".to_owned(),
                     id: Some("blkMid".to_owned()),
@@ -746,6 +833,7 @@ mod tests {
                 &EntityPatchKind::InsertBlockAfter {
                     after_block_id: "missing".to_owned(),
                     block: NewBlockInput {
+                        attributes: BTreeMap::new(),
                         children: Vec::new(),
                         directive: "text".to_owned(),
                         id: None,
@@ -818,13 +906,11 @@ mod tests {
             &EntityPatchKind::UpdateBlock {
                 block_id: "blk002".to_owned(),
                 changes: BlockUpdatePatch {
-                    children: None,
-                    directive: None,
-                    remove_fields: Vec::new(),
                     set_fields: vec![
                         sample_field("content", "Updated second"),
                         sample_field("tone", "info"),
                     ],
+                    ..BlockUpdatePatch::default()
                 },
             },
         )
@@ -892,6 +978,183 @@ mod tests {
                 }
             ),
             Err(CoreError::FieldNotFound)
+        ));
+    }
+
+    #[test]
+    fn block_patches_create_update_and_validate_header_attributes() {
+        let base = sample_file();
+        let appended = apply_entity_patch(
+            &base,
+            &EntityPatchKind::AppendBlock {
+                block: NewBlockInput {
+                    attributes: BTreeMap::from([("fixed".to_owned(), "bottom".to_owned())]),
+                    children: vec![BlockMember::Field(sample_field("content", "Footer"))],
+                    directive: "note".to_owned(),
+                    id: Some("blk004".to_owned()),
+                },
+            },
+        )
+        .expect("append block with attrs");
+        assert_eq!(
+            appended.candidate.entity.blocks[3]
+                .attributes
+                .get("fixed")
+                .map(String::as_str),
+            Some("bottom")
+        );
+
+        let patched = apply_entity_patch(
+            &appended.candidate,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk004".to_owned(),
+                changes: BlockUpdatePatch {
+                    set_attributes: BTreeMap::from([("ext::pin".to_owned(), "1".to_owned())]),
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        )
+        .expect("set_attributes preserves existing attrs");
+        assert_eq!(
+            patched.candidate.entity.blocks[3].attributes,
+            BTreeMap::from([
+                ("ext::pin".to_owned(), "1".to_owned()),
+                ("fixed".to_owned(), "bottom".to_owned()),
+            ])
+        );
+
+        let removed = apply_entity_patch(
+            &patched.candidate,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk004".to_owned(),
+                changes: BlockUpdatePatch {
+                    remove_attributes: vec!["fixed".to_owned()],
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        )
+        .expect("remove_attributes removes only target key");
+        assert_eq!(
+            removed.candidate.entity.blocks[3].attributes,
+            BTreeMap::from([("ext::pin".to_owned(), "1".to_owned())])
+        );
+
+        let replaced = apply_entity_patch(
+            &removed.candidate,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk004".to_owned(),
+                changes: BlockUpdatePatch {
+                    attributes: Some(BTreeMap::new()),
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        )
+        .expect("empty replacement clears all attributes");
+        assert!(replaced.candidate.entity.blocks[3].attributes.is_empty());
+
+        let invalid_attr = apply_entity_patch(
+            &base,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk001".to_owned(),
+                changes: BlockUpdatePatch {
+                    set_attributes: BTreeMap::from([("BadKey".to_owned(), "1".to_owned())]),
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        );
+        assert!(matches!(
+            invalid_attr,
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidBlockHeader
+        ));
+
+        let full_attrs: BTreeMap<String, String> = (0..MAX_HEADER_ATTRS)
+            .map(|index| (format!("k{index}"), "1".to_owned()))
+            .collect();
+        let filled = apply_entity_patch(
+            &base,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk001".to_owned(),
+                changes: BlockUpdatePatch {
+                    attributes: Some(full_attrs),
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        )
+        .expect("setting exact MAX_HEADER_ATTRS must succeed");
+        assert_eq!(
+            filled.candidate.entity.blocks[0].attributes.len(),
+            MAX_HEADER_ATTRS
+        );
+
+        let overflow = apply_entity_patch(
+            &filled.candidate,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk001".to_owned(),
+                changes: BlockUpdatePatch {
+                    set_attributes: BTreeMap::from([("k_extra".to_owned(), "1".to_owned())]),
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        );
+        assert!(matches!(
+            overflow,
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+
+        let swap_at_cap = apply_entity_patch(
+            &filled.candidate,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk001".to_owned(),
+                changes: BlockUpdatePatch {
+                    remove_attributes: vec!["k0".to_owned()],
+                    set_attributes: BTreeMap::from([("k_extra".to_owned(), "2".to_owned())]),
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        )
+        .expect("removing one key while setting one new key at cap must succeed");
+        assert_eq!(
+            swap_at_cap.candidate.entity.blocks[0].attributes.len(),
+            MAX_HEADER_ATTRS
+        );
+        assert_eq!(
+            swap_at_cap.candidate.entity.blocks[0]
+                .attributes
+                .get("k_extra")
+                .map(String::as_str),
+            Some("2")
+        );
+
+        let too_many_removals = apply_entity_patch(
+            &base,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk001".to_owned(),
+                changes: BlockUpdatePatch {
+                    remove_attributes: (0..=MAX_HEADER_ATTRS)
+                        .map(|index| format!("k{index}"))
+                        .collect(),
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        );
+        assert!(matches!(
+            too_many_removals,
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+
+        let invalid_remove_key = apply_entity_patch(
+            &base,
+            &EntityPatchKind::UpdateBlock {
+                block_id: "blk001".to_owned(),
+                changes: BlockUpdatePatch {
+                    remove_attributes: vec!["BadKey".to_owned()],
+                    ..BlockUpdatePatch::default()
+                },
+            },
+        );
+        assert!(matches!(
+            invalid_remove_key,
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidBlockHeader
         ));
     }
 }

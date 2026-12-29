@@ -67,6 +67,7 @@ mod tests {
 
     fn new_text_block(text: &str) -> NewBlockInput {
         NewBlockInput {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString(text.to_owned())],
@@ -107,6 +108,7 @@ mod tests {
 
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -262,6 +264,7 @@ mod tests {
 
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -444,6 +447,7 @@ mod tests {
 
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -538,6 +542,7 @@ mod tests {
 
         let secret_doc = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -557,6 +562,7 @@ mod tests {
 
         let public_a = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -576,6 +582,7 @@ mod tests {
 
         let public_b = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -684,6 +691,7 @@ mod tests {
 
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -727,6 +735,7 @@ mod tests {
 
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -810,6 +819,7 @@ mod tests {
             .expect("open outside vault");
         let created = outside_core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -858,6 +868,7 @@ mod tests {
 
         let entity_a = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -867,6 +878,7 @@ mod tests {
             .expect("create notes/a.nom");
         let entity_b = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -990,6 +1002,7 @@ mod tests {
 
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -1060,6 +1073,7 @@ mod tests {
         // 1. Create and edit entity E1 at notes/shared.nom -> captures H1 (entity_id=E1, path="notes/shared.nom").
         let entity_one = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -1089,6 +1103,7 @@ mod tests {
         // 3. Create and edit distinct entity E2 at notes/shared.nom -> captures H2 (entity_id=E2, path="notes/shared.nom").
         let entity_two = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -1156,6 +1171,7 @@ mod tests {
         //    and E4 reuses notes/deleted.nom before E4's history is purged.
         let entity_three = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -1168,6 +1184,7 @@ mod tests {
             .expect("delete E3");
         let entity_four = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -1209,6 +1226,7 @@ mod tests {
         let (vault, mut core) = open_test_core("restore-degraded-none-entity-id");
         let created = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -1339,6 +1357,7 @@ mod tests {
         // 1. Create live indexed document notes/b.nom (entity E_b, v1).
         let entity_b_v1 = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),
@@ -1355,6 +1374,7 @@ mod tests {
         //    with entity_id == None and bytes == raw_b_v1.
         let entity_a = core
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "document".to_owned(),
                 fields: doc_spec_fields(),

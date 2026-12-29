@@ -47,6 +47,7 @@ type NomBlockMember =
 
 /** Recursive Layer 1 `NOM Base 1.0.0` block DTO (Top-Level Blocks and Nested Sub-Blocks). */
 interface NomBlock {
+    attributes?: Record<string, string>;
     children: NomBlockMember[];
     directive: string;
     id: string;
@@ -61,6 +62,7 @@ interface DeletedBlockRecord {
 
 /** Layer 1 `NOM Base 1.0.0` root Entity node DTO. */
 interface NomEntity {
+    attributes?: Record<string, string>;
     blocks: NomBlock[];
     directive: string;
     fields: NomField[];
@@ -103,6 +105,7 @@ interface EntityPage {
 
 /** Request payload for creating any Layer-1-valid `.nom` entity. */
 interface CreateEntityRequest {
+    attributes?: Record<string, string>;
     blocks?: NomBlock[];
     directive: string;
     fields?: NomField[];
@@ -369,16 +372,20 @@ interface RawNomValidation {
 
 /** Input specification for a new Top-Level Block appended or inserted into an entity. */
 interface NewBlockInput {
+    attributes?: Record<string, string>;
     children?: NomBlockMember[];
     directive: string;
     id?: string | null;
 }
 
-/** Partial directive, child, or field patch applied to one existing Top-Level Block. */
+/** Partial directive, header-attribute, child, or field patch applied to one existing Top-Level Block. */
 interface BlockUpdatePatch {
+    attributes?: Record<string, string> | null;
     children?: NomBlockMember[] | null;
     directive?: string | null;
+    removeAttributes?: string[];
     removeFields?: string[];
+    setAttributes?: Record<string, string>;
     setFields?: NomField[];
 }
 

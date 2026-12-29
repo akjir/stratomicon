@@ -3,9 +3,11 @@
 
 //! Decoded `NOM Base 1.0.0` data model, resource bounds (`NOM-VAL-002`), and error types (`NOM-ERR-001`).
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+use crate::identifier;
 use crate::NomUtcTimestamp;
 
 /// Maximum tokens following `<directive_name>` on any statement line (`NOM-VAL-002`).
@@ -20,7 +22,13 @@ pub const MAX_DELETED_RECORDS: usize = 4_096;
 /// Maximum input or canonical serialized `.nom` file size in UTF-8 bytes (`4 MiB`, `NOM-VAL-002`).
 pub const MAX_FILE_BYTES: usize = 4_194_304;
 
-/// Maximum raw ASCII byte length of `<directive_name>` or `<block_id>` (`NOM-VAL-002`).
+/// Maximum `key=value` header attributes permitted on one Entity or Top-Level Block (`NOM-VAL-002`).
+pub const MAX_HEADER_ATTRS: usize = 16;
+
+/// Maximum raw ASCII byte length of a `<header-attr>` value (`1..=64`, `NOM-VAL-002`).
+pub const MAX_HEADER_ATTR_VALUE_LENGTH: usize = 64;
+
+/// Maximum raw ASCII byte length of `<directive_name>`, `<block_id>`, or `<attr-key>` (`NOM-VAL-002`).
 pub const MAX_IDENTIFIER_LENGTH: usize = 64;
 
 /// Maximum open-brace nesting `depth` (`NOM-VAL-002`).
@@ -68,6 +76,8 @@ pub enum BlockMember {
 /// Structural equality ignores optional source spans per `NOM-MODEL-003`.
 #[derive(Clone, Debug)]
 pub struct BlockNode {
+    /// Sorted unique `key=value` header attributes on Top-Level Blocks (always empty on Nested Sub-Blocks).
+    pub attributes: BTreeMap<String, String>,
     /// Ordered child Fields and Nested Sub-Blocks.
     pub children: Vec<BlockMember>,
     /// Case-sensitive `<block_directive>` name.
@@ -98,6 +108,7 @@ impl PartialEq for BlockNode {
         self.directive == other.directive
             && self.id == other.id
             && self.modified == other.modified
+            && self.attributes == other.attributes
             && self.children == other.children
     }
 }
@@ -116,6 +127,8 @@ pub struct DeletedBlockRecord {
 /// Structural equality ignores optional source spans per `NOM-MODEL-003`.
 #[derive(Clone, Debug)]
 pub struct EntityNode {
+    /// Sorted unique `key=value` header attributes (`0..=MAX_HEADER_ATTRS`).
+    pub attributes: BTreeMap<String, String>,
     /// Ordered Top-Level Block children.
     pub blocks: Vec<BlockNode>,
     /// Case-sensitive `<entity_directive>` (`!= "deleted"`).
@@ -148,6 +161,7 @@ impl PartialEq for EntityNode {
         self.directive == other.directive
             && self.id == other.id
             && self.modified == other.modified
+            && self.attributes == other.attributes
             && self.fields == other.fields
             && self.blocks == other.blocks
     }
@@ -347,4 +361,48 @@ pub fn is_valid_bare_word(raw: &str) -> bool {
     bytes
         .iter()
         .all(|&byte| (0x21..=0x7E).contains(&byte) && !matches!(byte, b'{' | b'}' | b'"' | b'#'))
+}
+
+/// Returns true when `raw` is a valid `NOM Base 1.0.0` `<attr-key>` (`NOM-LEX-003`):
+/// `1..=64` ASCII bytes matching `<lower-seg>` or `<lower-seg>::<lower-seg>` (`[a-z][a-z0-9_-]*`).
+#[must_use]
+pub fn is_valid_header_attr_key(raw: &str) -> bool {
+    identifier::is_valid_lowercase_directive(raw)
+}
+
+/// Returns true when `raw` is a valid `NOM Base 1.0.0` `<attr-value>` (`NOM-LEX-003`):
+/// `1..=64` ASCII bytes matching `[0-9A-Za-z._-]+`.
+#[must_use]
+pub fn is_valid_header_attr_value(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_HEADER_ATTR_VALUE_LENGTH {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Splits and validates a raw `BareWord` `<header-attr>` token (`<attr-key>=<attr-value>`),
+/// returning `(key, value)` or the normative `NOM-ERR-001` error code.
+///
+/// # Errors
+///
+/// Returns [`NomBaseErrorCode::LimitExceeded`] when `<attr-key>` or `<attr-value>` exceeds `64`
+/// ASCII bytes, or [`NomBaseErrorCode::InvalidBlockHeader`] on missing `=`, empty side, or invalid
+/// characters.
+pub fn parse_header_attr_token(raw: &str) -> Result<(&str, &str), NomBaseErrorCode> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(NomBaseErrorCode::InvalidBlockHeader);
+    };
+    if key.is_empty() || value.is_empty() {
+        return Err(NomBaseErrorCode::InvalidBlockHeader);
+    }
+    if key.len() > MAX_IDENTIFIER_LENGTH || value.len() > MAX_HEADER_ATTR_VALUE_LENGTH {
+        return Err(NomBaseErrorCode::LimitExceeded);
+    }
+    if !is_valid_header_attr_key(key) || !is_valid_header_attr_value(value) {
+        return Err(NomBaseErrorCode::InvalidBlockHeader);
+    }
+    Ok((key, value))
 }

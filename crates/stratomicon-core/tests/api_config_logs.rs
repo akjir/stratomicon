@@ -1842,6 +1842,7 @@ fn core_domain_logging_covers_mutations_reconcile_config_plugins_history_and_syn
 
     // 2. Stage 1 rejection logs mutation.rejected
     let invalid_create = core.create_entity(&CreateEntityRequest {
+        attributes: BTreeMap::new(),
         blocks: Vec::new(),
         directive: "deleted".to_owned(),
         fields: Vec::new(),
@@ -1853,6 +1854,7 @@ fn core_domain_logging_covers_mutations_reconcile_config_plugins_history_and_syn
     // 3. Entity create, save with path, OCC conflict, NoOp move suppression, real move with old_path/new_path
     let created = core
         .create_entity(&CreateEntityRequest {
+            attributes: BTreeMap::new(),
             blocks: Vec::new(),
             directive: "document".to_owned(),
             fields: Vec::new(),

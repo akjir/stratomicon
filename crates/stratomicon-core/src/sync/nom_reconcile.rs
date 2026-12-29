@@ -34,7 +34,8 @@ pub const NOM_SYNC_HANDLER_ID: &str = "nom-sync-1.0.0";
 pub enum Layer2BlockMergeOutcome {
     /// Delegate to the rule-blind `NOM-SYNC-013` winner `W`.
     Fallback,
-    /// Replace the reconciled block's `children` while preserving `(directive, id)` and `NOM-SYNC-006`.
+    /// Replace the reconciled block's `children` while preserving `(directive, id, W[id].attributes)`
+    /// and `NOM-SYNC-006`.
     Merged(Vec<BlockMember>),
 }
 
@@ -492,7 +493,7 @@ fn run_steps3_to_6(
     let layer2_merger = inputs.layer2_merger;
 
     // Step 3: Entity metadata reconciliation (NOM-SYNC-012).
-    let final_fields = reconcile_entity_fields(baseline, local, remote);
+    let (final_attributes, final_fields) = reconcile_entity_metadata(baseline, local, remote);
 
     // Step 4: Independent surviving Top-Level Block content reconciliation (NOM-SYNC-013).
     let final_blocks = reconcile_surviving_blocks(
@@ -510,6 +511,7 @@ fn run_steps3_to_6(
         local,
         remote,
         &step2.surviving_ids,
+        &final_attributes,
         &final_fields,
         &final_blocks,
     )?;
@@ -525,6 +527,7 @@ fn run_steps3_to_6(
     let candidate = FileNode {
         deleted: step2.final_deleted,
         entity: EntityNode {
+            attributes: final_attributes,
             blocks: ordered_blocks,
             directive: local.entity.directive.clone(),
             fields: final_fields,
@@ -618,9 +621,12 @@ fn assign_merge_modified<T: PartialEq>(
     }
 }
 
-/// Compares two Top-Level Block payloads `(directive, id, children)` per `NOM-MODEL-003`.
+/// Compares two Top-Level Block payloads `(directive, id, attributes, children)` per `NOM-MODEL-003`.
 fn block_payload_equals(left: &BlockNode, right: &BlockNode) -> bool {
-    left.directive == right.directive && left.id == right.id && left.children == right.children
+    left.directive == right.directive
+        && left.id == right.id
+        && left.attributes == right.attributes
+        && left.children == right.children
 }
 
 /// Compares two ordered `<block_id>` lists per `NOM-SYNC-014` (`compare_order`).
@@ -943,21 +949,27 @@ fn run_step2_tombstones(
     }))
 }
 
-/// Executes Step 3 (`NOM-SYNC-012`): direct Entity Fields reconciliation.
-fn reconcile_entity_fields(
+/// Executes Step 3 (`NOM-SYNC-012`): Entity header `attributes` and direct Entity Fields reconciliation.
+fn reconcile_entity_metadata(
     baseline: Option<&FileNode>,
     local: &FileNode,
     remote: &FileNode,
-) -> Vec<FieldNode> {
-    if local.entity.fields == remote.entity.fields {
-        return local.entity.fields.clone();
+) -> (BTreeMap<String, String>, Vec<FieldNode>) {
+    let local_meta = (&local.entity.attributes, local.entity.fields.as_slice());
+    let remote_meta = (&remote.entity.attributes, remote.entity.fields.as_slice());
+    if local_meta == remote_meta {
+        return (local.entity.attributes.clone(), local.entity.fields.clone());
     }
     if let Some(base) = baseline {
-        if local.entity.fields == base.entity.fields {
-            return remote.entity.fields.clone();
+        let base_meta = (&base.entity.attributes, base.entity.fields.as_slice());
+        if local_meta == base_meta {
+            return (
+                remote.entity.attributes.clone(),
+                remote.entity.fields.clone(),
+            );
         }
-        if remote.entity.fields == base.entity.fields {
-            return local.entity.fields.clone();
+        if remote_meta == base_meta {
+            return (local.entity.attributes.clone(), local.entity.fields.clone());
         }
     }
     let ordering = local
@@ -970,8 +982,13 @@ fn reconcile_entity_fields(
             left_canonical.as_bytes().cmp(right_canonical.as_bytes())
         });
     match ordering {
-        Ordering::Greater | Ordering::Equal => local.entity.fields.clone(),
-        Ordering::Less => remote.entity.fields.clone(),
+        Ordering::Greater | Ordering::Equal => {
+            (local.entity.attributes.clone(), local.entity.fields.clone())
+        }
+        Ordering::Less => (
+            remote.entity.attributes.clone(),
+            remote.entity.fields.clone(),
+        ),
     }
 }
 
@@ -1033,34 +1050,54 @@ fn reconcile_two_sided_block(
         .modified
         .ok_or_else(|| NomBaseError::at_origin(NomBaseErrorCode::InvalidBlockHeader))?;
 
-    let (merged_directive, merged_children): (String, Vec<BlockMember>) =
-        if block_payload_equals(left, right) {
-            (left.directive.clone(), left.children.clone())
-        } else if baseline_block.is_some_and(|base| block_payload_equals(left, base)) {
-            (right.directive.clone(), right.children.clone())
-        } else if baseline_block.is_some_and(|base| block_payload_equals(right, base)) {
-            (left.directive.clone(), left.children.clone())
-        } else {
-            let winner = select_rule_blind_block_winner(left, left_modified, right, right_modified);
-            let l2_merged = match layer2_merger {
-                Some(merger) if left.directive == right.directive => {
-                    let matching_base =
-                        baseline_block.filter(|base| base.directive == left.directive);
-                    match merger.merge_block(entity_directive, matching_base, left, right) {
-                        Layer2BlockMergeOutcome::Merged(children) => {
-                            Some((left.directive.clone(), children))
-                        }
-                        Layer2BlockMergeOutcome::Fallback => None,
+    let (merged_directive, merged_attributes, merged_children): (
+        String,
+        BTreeMap<String, String>,
+        Vec<BlockMember>,
+    ) = if block_payload_equals(left, right) {
+        (
+            left.directive.clone(),
+            left.attributes.clone(),
+            left.children.clone(),
+        )
+    } else if baseline_block.is_some_and(|base| block_payload_equals(left, base)) {
+        (
+            right.directive.clone(),
+            right.attributes.clone(),
+            right.children.clone(),
+        )
+    } else if baseline_block.is_some_and(|base| block_payload_equals(right, base)) {
+        (
+            left.directive.clone(),
+            left.attributes.clone(),
+            left.children.clone(),
+        )
+    } else {
+        let winner = select_rule_blind_block_winner(left, left_modified, right, right_modified);
+        let l2_merged = match layer2_merger {
+            Some(merger) if left.directive == right.directive => {
+                let matching_base = baseline_block.filter(|base| base.directive == left.directive);
+                match merger.merge_block(entity_directive, matching_base, left, right) {
+                    Layer2BlockMergeOutcome::Merged(children) => {
+                        Some((left.directive.clone(), winner.attributes.clone(), children))
                     }
+                    Layer2BlockMergeOutcome::Fallback => None,
                 }
-                _ => None,
-            };
-            l2_merged.unwrap_or_else(|| (winner.directive.clone(), winner.children.clone()))
+            }
+            _ => None,
         };
+        l2_merged.unwrap_or_else(|| {
+            (
+                winner.directive.clone(),
+                winner.attributes.clone(),
+                winner.children.clone(),
+            )
+        })
+    };
 
-    let left_payload = (&left.directive, &left.children);
-    let right_payload = (&right.directive, &right.children);
-    let merged_payload = (&merged_directive, &merged_children);
+    let left_payload = (&left.directive, &left.attributes, &left.children);
+    let right_payload = (&right.directive, &right.attributes, &right.children);
+    let merged_payload = (&merged_directive, &merged_attributes, &merged_children);
     let final_modified = assign_merge_modified(
         left_modified,
         &left_payload,
@@ -1070,6 +1107,7 @@ fn reconcile_two_sided_block(
     )?;
 
     Ok(BlockNode {
+        attributes: merged_attributes,
         children: merged_children,
         directive: merged_directive,
         id: left.id.clone(),
@@ -1102,6 +1140,7 @@ fn reconcile_block_order_and_entity_modified(
     local: &FileNode,
     remote: &FileNode,
     surviving_ids: &BTreeSet<String>,
+    final_attributes: &BTreeMap<String, String>,
     final_fields: &[FieldNode],
     final_blocks: &BTreeMap<String, BlockNode>,
 ) -> Result<(Vec<String>, NomUtcTimestamp), NomReconcileError> {
@@ -1199,9 +1238,17 @@ fn reconcile_block_order_and_entity_modified(
     }
 
     let final_order_refs: Vec<&str> = final_order.iter().map(String::as_str).collect();
-    let left_entity_state = (local.entity.fields.as_slice(), live_ids_l.as_slice());
-    let right_entity_state = (remote.entity.fields.as_slice(), live_ids_r.as_slice());
-    let merged_entity_state = (final_fields, final_order_refs.as_slice());
+    let left_entity_state = (
+        &local.entity.attributes,
+        local.entity.fields.as_slice(),
+        live_ids_l.as_slice(),
+    );
+    let right_entity_state = (
+        &remote.entity.attributes,
+        remote.entity.fields.as_slice(),
+        live_ids_r.as_slice(),
+    );
+    let merged_entity_state = (final_attributes, final_fields, final_order_refs.as_slice());
     let final_entity_modified = assign_merge_modified(
         local.entity.modified,
         &left_entity_state,
@@ -2002,5 +2049,247 @@ entity_type 8jKaCdOkD2 2026-01-02T10:00:00Z {
             matches!(handler_outcome, ReconcileResult::Merged { .. }),
             "Rule 1 kept block must converge cleanly as Merged, got {handler_outcome:?}"
         );
+    }
+
+    #[test]
+    fn reconciles_entity_and_block_header_attributes_commutatively_with_isolation() {
+        struct CommutativeChildUnionMerger;
+        impl Layer2BlockMerger for CommutativeChildUnionMerger {
+            fn merge_block(
+                &self,
+                _entity_directive: &str,
+                _baseline_block: Option<&BlockNode>,
+                local_block: &BlockNode,
+                remote_block: &BlockNode,
+            ) -> Layer2BlockMergeOutcome {
+                let mut merged = BTreeMap::new();
+                for member in local_block
+                    .children
+                    .iter()
+                    .chain(remote_block.children.iter())
+                {
+                    if let BlockMember::Field(field) = member {
+                        merged.insert(field.name.clone(), member.clone());
+                    }
+                }
+                Layer2BlockMergeOutcome::Merged(merged.into_values().collect())
+            }
+        }
+
+        let base = parse_nom(
+            "\
+NOM 1.0.0
+
+document 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    doc_spec 0.1.0
+
+    properties p1 2026-12-05T10:00:00Z {
+        status \"Open\"
+    }
+}
+",
+        );
+        let left = parse_nom(
+            "\
+NOM 1.0.0
+
+document 8jKaCdOkD2 2026-12-05T10:05:00Z fixed=all {
+    doc_spec 0.1.0
+
+    properties p1 2026-12-05T10:00:00Z {
+        status \"Open\"
+    }
+}
+",
+        );
+        let right = parse_nom(
+            "\
+NOM 1.0.0
+
+document 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    doc_spec 0.1.0
+
+    properties p1 2026-12-05T10:06:00Z fixed=top {
+        status \"Open\"
+    }
+}
+",
+        );
+        let now = utc("2026-12-05T10:10:00Z");
+        let empty = BTreeMap::new();
+
+        let lr = reconcile_nom_files(Some(&base), &left, &right, now, 30, &empty, None)
+            .expect("reconcile L/R");
+        let rl = reconcile_nom_files(Some(&base), &right, &left, now, 30, &empty, None)
+            .expect("reconcile R/L");
+        assert_eq!(
+            lr, rl,
+            "header attribute reconciliation must be commutative"
+        );
+
+        assert!(
+            matches!(lr, NomReconcileOutcome::Reconciled { .. }),
+            "expected Reconciled outcome, got {lr:?}"
+        );
+        if let NomReconcileOutcome::Reconciled {
+            canonical_nom,
+            file,
+            ..
+        } = lr
+        {
+            assert_eq!(
+                file.entity.attributes.get("fixed").map(String::as_str),
+                Some("all")
+            );
+            assert_eq!(file.entity.modified, utc("2026-12-05T10:05:00Z"));
+            assert_eq!(
+                file.entity.blocks[0]
+                    .attributes
+                    .get("fixed")
+                    .map(String::as_str),
+                Some("top")
+            );
+            assert_eq!(
+                file.entity.blocks[0].modified,
+                Some(utc("2026-12-05T10:06:00Z"))
+            );
+            assert!(canonical_nom.contains("document 8jKaCdOkD2 2026-12-05T10:05:00Z fixed=all {"));
+            assert!(canonical_nom.contains("properties p1 2026-12-05T10:06:00Z fixed=top {"));
+
+            let fixed_point = reconcile_nom_files(Some(&base), &file, &file, now, 30, &empty, None)
+                .expect("idempotent re-reconcile");
+            assert!(
+                matches!(fixed_point, NomReconcileOutcome::Reconciled { canonical_nom: ref again, .. } if *again == canonical_nom),
+                "header attribute reconciliation must be idempotent"
+            );
+        }
+
+        // Equal-timestamp concurrent divergence on block header attributes must tie-break
+        // commutatively and advance block.modified by +1s without advancing Entity.modified.
+        let left_div = parse_nom(
+            "\
+NOM 1.0.0
+
+document 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    doc_spec 0.1.0
+
+    properties p1 2026-12-05T10:05:00Z fixed=bottom {
+        status \"Open\"
+    }
+}
+",
+        );
+        let right_div = parse_nom(
+            "\
+NOM 1.0.0
+
+document 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    doc_spec 0.1.0
+
+    properties p1 2026-12-05T10:05:00Z fixed=top {
+        status \"Open\"
+    }
+}
+",
+        );
+        let div_lr = reconcile_nom_files(Some(&base), &left_div, &right_div, now, 30, &empty, None)
+            .expect("div L/R");
+        let div_rl = reconcile_nom_files(Some(&base), &right_div, &left_div, now, 30, &empty, None)
+            .expect("div R/L");
+        assert_eq!(div_lr, div_rl);
+        assert!(
+            matches!(div_lr, NomReconcileOutcome::Reconciled { .. }),
+            "expected Reconciled outcome for equal-timestamp block attr tie-break, got {div_lr:?}"
+        );
+        if let NomReconcileOutcome::Reconciled { file: div_file, .. } = div_lr {
+            assert_eq!(div_file.entity.modified, utc("2026-12-05T10:00:00Z"));
+            assert_eq!(
+                div_file.entity.blocks[0].modified,
+                Some(utc("2026-12-05T10:05:01Z"))
+            );
+            assert_eq!(
+                div_file.entity.blocks[0]
+                    .attributes
+                    .get("fixed")
+                    .map(String::as_str),
+                Some("top"),
+                "fixed=top > fixed=bottom lexicographically"
+            );
+        }
+
+        // Layer 2 block merger (`NOM-SYNC-017`) returning Merged(children) with diverging block
+        // header attributes must remain strictly commutative and retain winner W[id].attributes.
+        let l2_left = parse_nom(
+            "\
+NOM 1.0.0
+
+document 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    doc_spec 0.1.0
+
+    properties p1 2026-12-05T10:05:00Z fixed=bottom {
+        alpha \"L\"
+    }
+}
+",
+        );
+        let l2_right = parse_nom(
+            "\
+NOM 1.0.0
+
+document 8jKaCdOkD2 2026-12-05T10:00:00Z {
+    doc_spec 0.1.0
+
+    properties p1 2026-12-05T10:06:00Z fixed=top {
+        beta \"R\"
+    }
+}
+",
+        );
+        let merger = CommutativeChildUnionMerger;
+        let l2_lr = reconcile_nom_files(
+            Some(&base),
+            &l2_left,
+            &l2_right,
+            now,
+            30,
+            &empty,
+            Some(&merger),
+        )
+        .expect("L2 merge L/R");
+        let l2_rl = reconcile_nom_files(
+            Some(&base),
+            &l2_right,
+            &l2_left,
+            now,
+            30,
+            &empty,
+            Some(&merger),
+        )
+        .expect("L2 merge R/L");
+        assert_eq!(
+            l2_lr, l2_rl,
+            "Layer 2 block merge with attrs must be commutative"
+        );
+        assert!(matches!(l2_lr, NomReconcileOutcome::Reconciled { .. }));
+        if let NomReconcileOutcome::Reconciled { file: l2_file, .. } = l2_lr {
+            assert_eq!(
+                l2_file.entity.blocks[0]
+                    .attributes
+                    .get("fixed")
+                    .map(String::as_str),
+                Some("top"),
+                "must retain rule-blind winner W[id].attributes (10:06:00Z > 10:05:00Z)"
+            );
+            assert_eq!(
+                l2_file.entity.blocks[0].children.len(),
+                2,
+                "must preserve Layer 2 merged children"
+            );
+            assert_eq!(
+                l2_file.entity.blocks[0].modified,
+                Some(utc("2026-12-05T10:06:01Z")),
+                "merged children differ from both sides so block.modified advances by +1s"
+            );
+        }
     }
 }

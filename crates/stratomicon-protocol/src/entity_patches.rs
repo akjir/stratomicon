@@ -5,6 +5,8 @@
 //! `insert_block_after`, `update_block`, `move_block`, `delete_block`, `set_entity_field`,
 //! `remove_entity_field`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     AppendBlockRequest, BlockMoveTarget, BlockUpdatePatch, CoreError, DeleteBlockRequest,
@@ -54,15 +56,24 @@ impl AppendBlockRequestDto {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockUpdatePatchDto {
+    /// Optional replacement map of Top-Level Block header `key=value` attributes (`0..=16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<BTreeMap<String, String>>,
     /// Optional replacement ordered child list (fields and nested sub-blocks).
     #[serde(default)]
     pub children: Option<Vec<NomBlockMemberDto>>,
     /// Optional replacement `<block_directive>` name.
     #[serde(default)]
     pub directive: Option<String>,
+    /// Top-Level Block header attribute keys to remove in place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_attributes: Vec<String>,
     /// Direct child field names to remove from the block.
     #[serde(default)]
     pub remove_fields: Vec<String>,
+    /// Top-Level Block header attributes to insert or update in place.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_attributes: BTreeMap<String, String>,
     /// Direct child fields to set or update in place.
     #[serde(default)]
     pub set_fields: Vec<NomFieldDto>,
@@ -73,8 +84,13 @@ impl BlockUpdatePatchDto {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when child sub-blocks, field removals, or field arguments violate Layer 1 bounds.
+    /// Returns [`CoreError`] when child sub-blocks, header attributes, field removals, or field arguments violate Layer 1 bounds.
     pub fn try_into_core(self) -> Result<BlockUpdatePatch, CoreError> {
+        if let Some(ref attributes) = self.attributes {
+            nom_ast::validate_wire_header_attributes(attributes, true)?;
+        }
+        nom_ast::validate_wire_remove_attributes(&self.remove_attributes)?;
+        nom_ast::validate_wire_header_attributes(&self.set_attributes, true)?;
         nom_ast::validate_wire_remove_fields(&self.remove_fields)?;
         let children = match self.children {
             Some(items) => Some(nom_ast::convert_wire_block_children(items)?),
@@ -82,9 +98,12 @@ impl BlockUpdatePatchDto {
         };
         let set_fields = nom_ast::convert_wire_fields(self.set_fields)?;
         Ok(BlockUpdatePatch {
+            attributes: self.attributes,
             children,
             directive: self.directive,
+            remove_attributes: self.remove_attributes,
             remove_fields: self.remove_fields,
+            set_attributes: self.set_attributes,
             set_fields,
         })
     }
@@ -269,6 +288,9 @@ impl MoveBlockRequestDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewBlockInputDto {
+    /// Optional rule-blind `key=value` Top-Level Block header attributes (`0..=16`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
     /// Ordered child fields and nested sub-blocks inside the new block.
     #[serde(default)]
     pub children: Vec<NomBlockMemberDto>,
@@ -284,10 +306,12 @@ impl NewBlockInputDto {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when nested block children or field arguments exceed Layer 1 bounds.
+    /// Returns [`CoreError`] when nested block children, header attributes, or field arguments exceed Layer 1 bounds.
     pub fn try_into_core(self) -> Result<NewBlockInput, CoreError> {
+        nom_ast::validate_wire_header_attributes(&self.attributes, true)?;
         let children = nom_ast::convert_wire_block_children(self.children)?;
         Ok(NewBlockInput {
+            attributes: self.attributes,
             children,
             directive: self.directive,
             id: self.id,

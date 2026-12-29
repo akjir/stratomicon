@@ -152,7 +152,9 @@ mod tests {
             .device_mut("device-a")
             .expect("a")
             .create_entity(&CreateEntityRequest {
+                attributes: std::collections::BTreeMap::new(),
                 blocks: vec![BlockNode {
+                    attributes: std::collections::BTreeMap::new(),
                     children: vec![BlockMember::Field(FieldNode {
                         argument_spans: Vec::new(),
                         arguments: vec![ArgumentToken::QuotedString("Base text".to_owned())],
@@ -188,6 +190,9 @@ mod tests {
                 &entity_id,
                 "b001",
                 BlockUpdatePatch {
+                    attributes: None,
+                    remove_attributes: Vec::new(),
+                    set_attributes: std::collections::BTreeMap::new(),
                     children: None,
                     directive: None,
                     remove_fields: Vec::new(),
@@ -207,6 +212,9 @@ mod tests {
                 &entity_id,
                 "b001",
                 BlockUpdatePatch {
+                    attributes: None,
+                    remove_attributes: Vec::new(),
+                    set_attributes: std::collections::BTreeMap::new(),
                     children: None,
                     directive: None,
                     remove_fields: Vec::new(),

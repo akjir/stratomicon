@@ -3,13 +3,13 @@
 
 //! Single-pass `O(N)` `NOM Base 1.0.0` AST parser enforcing `NOM-LEX-001` through `NOM-VAL-002`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::nom_base::lexer::{self, ParsedLine, SpannedArgument};
 use crate::nom_base::model::{
-    ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode, FileNode,
-    NomBaseError, NomBaseErrorCode, SourceSpan, MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS,
-    MAX_FILE_BYTES, MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, NOM_BASE_VERSION,
+    self, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode,
+    FileNode, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS,
+    MAX_FILE_BYTES, MAX_HEADER_ATTRS, MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, NOM_BASE_VERSION,
 };
 use crate::NomUtcTimestamp;
 
@@ -81,6 +81,7 @@ impl NomBaseParser {
         };
         match frame {
             OpenFrame::Block {
+                attributes,
                 children,
                 directive,
                 id,
@@ -89,6 +90,7 @@ impl NomBaseParser {
                 ..
             } => {
                 let block = BlockNode {
+                    attributes,
                     children,
                     directive,
                     id,
@@ -101,6 +103,7 @@ impl NomBaseParser {
                 self.deleted = Some(records);
             }
             OpenFrame::Entity {
+                attributes,
                 blocks,
                 directive,
                 fields,
@@ -111,6 +114,7 @@ impl NomBaseParser {
             } => {
                 self.entity_top_block_ids = top_block_ids;
                 self.entity = Some(EntityNode {
+                    attributes,
                     blocks,
                     directive,
                     fields,
@@ -282,10 +286,16 @@ impl NomBaseParser {
             ));
         };
 
-        let [block_id_argument, modified_argument] = <[SpannedArgument; 2]>::try_from(arguments)
-            .map_err(|_| {
-                NomBaseError::new(NomBaseErrorCode::InvalidBlockHeader, line, directive_column)
-            })?;
+        let mut argument_iter = arguments.into_iter();
+        let (Some(block_id_argument), Some(modified_argument)) =
+            (argument_iter.next(), argument_iter.next())
+        else {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidBlockHeader,
+                line,
+                directive_column,
+            ));
+        };
         if fields.len().saturating_add(blocks.len()) >= MAX_STMTS_PER_BLOCK
             || self.total_blocks >= MAX_BLOCKS_PER_FILE
         {
@@ -298,6 +308,7 @@ impl NomBaseParser {
         let block_id_column = block_id_argument.column;
         let id = lexer::take_block_id_argument(block_id_argument, line)?;
         let modified = lexer::parse_timestamp_argument(&modified_argument, line)?;
+        let attributes = parse_header_attributes(argument_iter, line)?;
         if !top_block_ids.insert(id.clone()) {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::DuplicateIdentifier,
@@ -307,6 +318,7 @@ impl NomBaseParser {
         }
         self.total_blocks += 1;
         self.frames.push(OpenFrame::Block {
+            attributes,
             child_block_ids: BTreeSet::new(),
             children: Vec::new(),
             directive,
@@ -357,13 +369,21 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let [entity_id_argument, modified_argument] = <[SpannedArgument; 2]>::try_from(arguments)
-            .map_err(|_| {
-            NomBaseError::new(NomBaseErrorCode::InvalidBlockHeader, line, directive_column)
-        })?;
+        let mut argument_iter = arguments.into_iter();
+        let (Some(entity_id_argument), Some(modified_argument)) =
+            (argument_iter.next(), argument_iter.next())
+        else {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidBlockHeader,
+                line,
+                directive_column,
+            ));
+        };
         let id = lexer::take_entity_id_argument(entity_id_argument, line)?;
         let modified = lexer::parse_timestamp_argument(&modified_argument, line)?;
+        let attributes = parse_header_attributes(argument_iter, line)?;
         self.frames.push(OpenFrame::Entity {
+            attributes,
             blocks: Vec::new(),
             directive,
             fields: Vec::new(),
@@ -420,6 +440,7 @@ impl NomBaseParser {
         }
         self.total_blocks += 1;
         self.frames.push(OpenFrame::Block {
+            attributes: BTreeMap::new(),
             child_block_ids: BTreeSet::new(),
             children: Vec::new(),
             directive,
@@ -487,6 +508,7 @@ impl NomBaseParser {
 enum OpenFrame {
     /// Top-Level Block (`depth == 2`) or Nested Sub-Block (`depth` `3..=8`).
     Block {
+        attributes: BTreeMap<String, String>,
         child_block_ids: BTreeSet<String>,
         children: Vec<BlockMember>,
         directive: String,
@@ -501,6 +523,7 @@ enum OpenFrame {
     },
     /// Root Entity body (`depth == 1`).
     Entity {
+        attributes: BTreeMap<String, String>,
         blocks: Vec<BlockNode>,
         directive: String,
         fields: Vec<FieldNode>,
@@ -588,6 +611,42 @@ fn build_field_node(
             line,
         }),
     })
+}
+
+/// Parses `0..=MAX_HEADER_ATTRS` optional `<attr-key>=<attr-value>` header attributes on an
+/// Entity or Top-Level Block header, enforcing `MAX_HEADER_ATTRS` before allocating element `N + 1`.
+fn parse_header_attributes(
+    arguments: impl Iterator<Item = SpannedArgument>,
+    line: usize,
+) -> Result<BTreeMap<String, String>, NomBaseError> {
+    let mut attributes = BTreeMap::new();
+    for argument in arguments {
+        if attributes.len() >= MAX_HEADER_ATTRS {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::LimitExceeded,
+                line,
+                argument.column,
+            ));
+        }
+        let ArgumentToken::BareWord(raw) = argument.token else {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidBlockHeader,
+                line,
+                argument.column,
+            ));
+        };
+        let (key, value) = model::parse_header_attr_token(&raw)
+            .map_err(|code| NomBaseError::new(code, line, argument.column))?;
+        if attributes.contains_key(key) {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidBlockHeader,
+                line,
+                argument.column,
+            ));
+        }
+        attributes.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(attributes)
 }
 
 /// Appends one validated `block <block_id> <deleted_at_utc>` entry inside trailing `deleted`.
@@ -1198,6 +1257,142 @@ mod tests {
         assert_eq!(
             parse_nom_base(&over_identifier_bad_utf8),
             Err(NomBaseError::new(NomBaseErrorCode::LimitExceeded, 3, 5))
+        );
+    }
+
+    #[test]
+    fn parses_header_attributes_on_entity_and_top_level_blocks_with_order_independent_equality() {
+        let first = concat!(
+            "NOM 1.0.0\n\n",
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z ext-kit::mode=v1.2 fixed=all {\n",
+            "    doc_spec 0.1.0\n\n",
+            "    properties p1 2026-12-05T12:00:00Z z_flag=1 fixed=top {\n",
+            "        status \"Open\"\n",
+            "        item sub1 {\n",
+            "            label \"Nested\"\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let reordered = concat!(
+            "NOM 1.0.0\n\n",
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z fixed=all ext-kit::mode=v1.2 {\n",
+            "    doc_spec 0.1.0\n\n",
+            "    properties p1 2026-12-05T12:00:00Z fixed=top z_flag=1 {\n",
+            "        status \"Open\"\n",
+            "        item sub1 {\n",
+            "            label \"Nested\"\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let parsed_first = parse_nom_base_str(first).expect("valid attrs");
+        let parsed_reordered = parse_nom_base_str(reordered).expect("reordered attrs");
+        assert_eq!(parsed_first, parsed_reordered);
+        assert_eq!(
+            parsed_first
+                .entity
+                .attributes
+                .get("fixed")
+                .map(String::as_str),
+            Some("all")
+        );
+        assert_eq!(
+            parsed_first
+                .entity
+                .attributes
+                .get("ext-kit::mode")
+                .map(String::as_str),
+            Some("v1.2")
+        );
+        assert_eq!(
+            parsed_first.entity.blocks[0]
+                .attributes
+                .get("fixed")
+                .map(String::as_str),
+            Some("top")
+        );
+        assert_eq!(
+            parsed_first.entity.blocks[0]
+                .attributes
+                .get("z_flag")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_duplicate_oversized_and_sub_block_header_attributes() {
+        let invalid_cases = [
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z \"fixed=all\" {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z fixed {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z =all {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z fixed= {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z Fixed=all {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z a:b=1 {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z a::b::c=1 {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z fixed=a=b {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z fixed=a:b {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z fixed=top fixed=bottom {\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    text b1 2026-12-05T12:00:00Z {\n        sub s1 fixed=top {\n        }\n    }\n}\n",
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z {\n}\ndeleted fixed=all {\n}\n",
+        ];
+        for source in invalid_cases {
+            assert_eq!(
+                parse_nom_base_str(source)
+                    .expect_err("invalid header attribute must fail")
+                    .code,
+                NomBaseErrorCode::InvalidBlockHeader,
+                "expected InvalidBlockHeader for:\n{source}"
+            );
+        }
+
+        let exact_max_attrs: String = (0..MAX_HEADER_ATTRS)
+            .map(|index| format!("k{index}=v{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let valid_max = format!(
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z {exact_max_attrs} {{\n}}\n"
+        );
+        assert_eq!(
+            parse_nom_base_str(&valid_max)
+                .expect("exact MAX_HEADER_ATTRS must succeed")
+                .entity
+                .attributes
+                .len(),
+            MAX_HEADER_ATTRS
+        );
+
+        let over_max = format!(
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z {exact_max_attrs} extra=1 {{\n}}\n"
+        );
+        assert_eq!(
+            parse_nom_base_str(&over_max)
+                .expect_err("MAX_HEADER_ATTRS + 1 must fail")
+                .code,
+            NomBaseErrorCode::LimitExceeded
+        );
+
+        let over_key = format!(
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z {}=1 {{\n}}\n",
+            "a".repeat(MAX_IDENTIFIER_LENGTH + 1)
+        );
+        assert_eq!(
+            parse_nom_base_str(&over_key)
+                .expect_err("oversized attr key must fail")
+                .code,
+            NomBaseErrorCode::LimitExceeded
+        );
+
+        let over_val = format!(
+            "NOM 1.0.0\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z k={} {{\n}}\n",
+            "v".repeat(model::MAX_HEADER_ATTR_VALUE_LENGTH + 1)
+        );
+        assert_eq!(
+            parse_nom_base_str(&over_val)
+                .expect_err("oversized attr value must fail")
+                .code,
+            NomBaseErrorCode::LimitExceeded
         );
     }
 }

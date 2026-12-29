@@ -223,6 +223,7 @@ mod tests {
 
         let mut updated = detail.file.clone();
         updated.entity.blocks.push(BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString(
@@ -339,6 +340,7 @@ mod tests {
 
         let mut edited = detail.file.clone();
         edited.entity.blocks.push(BlockNode {
+            attributes: std::collections::BTreeMap::new(),
             children: vec![BlockMember::Field(FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString(

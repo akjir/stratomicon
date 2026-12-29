@@ -97,6 +97,7 @@ impl StoredConfigFile {
         let file_node = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
+                attributes: BTreeMap::new(),
                 blocks: Vec::new(),
                 directive: "config".to_owned(),
                 fields,
@@ -834,6 +835,18 @@ fn validate_config_file_node(
     if file_node.entity.directive != "config" {
         return Err(CoreError::ConfigInvalidScope);
     }
+    if !file_node.entity.attributes.is_empty() {
+        return Err(CoreError::ConfigInvalidValue {
+            line: file_node.entity.location().line,
+        });
+    }
+    for block in &file_node.entity.blocks {
+        if !block.attributes.is_empty() {
+            return Err(CoreError::ConfigInvalidValue {
+                line: block.location().line,
+            });
+        }
+    }
 
     let (tier, vault_id) = parse_config_entity_headers(&file_node.entity.fields)?;
     if let Some(required_tier) = expected_tier {
@@ -1380,5 +1393,35 @@ mod tests {
             Some(&["window:app-graph:app-graph:graph".to_owned()][..]),
             "single-element app.ribbon_order must project as a 1-element StringList"
         );
+    }
+
+    #[test]
+    fn config_parser_rejects_entity_and_block_header_attributes() {
+        let entity_attr = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-27T10:00:00Z fixed=all {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n",
+            "}\n",
+        );
+        assert!(matches!(
+            StoredConfigFile::parse_strict_bytes(entity_attr.as_bytes(), Some(ConfigTier::Device)),
+            Err(CoreError::ConfigInvalidValue { line: 3 })
+        ));
+
+        let block_attr = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-27T10:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    app a00001 2026-12-27T10:00:00Z fixed=top {\n",
+            "        reduced_motion true\n",
+            "    }\n",
+            "}\n",
+        );
+        assert!(matches!(
+            StoredConfigFile::parse_strict_bytes(block_attr.as_bytes(), Some(ConfigTier::Device)),
+            Err(CoreError::ConfigInvalidValue { line: 7 })
+        ));
     }
 }
