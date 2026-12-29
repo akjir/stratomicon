@@ -15,7 +15,6 @@
  *                   ("Window as a Shell") with opt-in Left/Right/Bottom drawers.
  */
 
-import { createContextMenu } from "../shared/context_menu.js";
 import { findSplitNode } from "../tiling/bsp_tree.js";
 import { createTileDragController } from "../tiling/drag_controller.js";
 import { createFastSwitcher } from "../tiling/fast_switcher.js";
@@ -35,6 +34,7 @@ import {
 } from "./chrome_bindings.js";
 import { createShellClipboardController } from "./clipboard.js";
 import { createShellCommandRegistry } from "./command_registry.js";
+import { createShellContextMenuHost } from "./context_menu_host.js";
 import { createShellDataTransferController } from "./data_transfer.js";
 import {
     advanceVaultTransitionGeneration,
@@ -118,7 +118,32 @@ export function createShellHost(options) {
         }
     };
 
-    const contextMenu = createContextMenu({ documentObject, globalObject });
+    const state = createInitialShellState(documentObject);
+    if (documentObject.documentElement?.dataset) {
+        documentObject.documentElement.dataset.density = state.uiDensity;
+        documentObject.documentElement.dataset.motion = state.reducedMotion;
+    }
+    const { emit, emitAsync, on } = createShellEventBus(state, (eventName, error) =>
+        logShellListenerError(state, eventName, error)
+    );
+    const commandRegistry = createShellCommandRegistry({
+        getPluginPermissions: (targetPluginId) =>
+            state.pluginDescriptors?.get(targetPluginId)?.permissions ?? null,
+        onCommandError: (commandId, error) =>
+            logShellListenerError(state, `command:${commandId}`, error),
+    });
+    const contextMenu = createShellContextMenuHost({
+        commandRegistry,
+        documentObject,
+        getContextMenuMode: () => state.contextMenuMode,
+        getRadialMarkingMode: () => state.radialMarkingMode,
+        getRadialMenuTrigger: () => state.radialMenuTrigger,
+        globalObject,
+        isModalOpen,
+        onOpenCommandPalette: () => getFastSwitcherSafe()?.open({ initialScope: "commands" }),
+    });
+    const getFastSwitcherSafe = () => fastSwitcher;
+    disposers.push(contextMenu.bindGlobalTriggers(documentObject));
     overlayController = createShellOverlayController({
         documentObject,
         globalObject,
@@ -134,20 +159,6 @@ export function createShellHost(options) {
     const openShortcutsModal = () => shortcutsModal.open();
     const closeShortcutsModal = () => shortcutsModal.close();
     const workspaceStore = createWorkspaceStore();
-    const state = createInitialShellState(documentObject);
-    if (documentObject.documentElement?.dataset) {
-        documentObject.documentElement.dataset.density = state.uiDensity;
-        documentObject.documentElement.dataset.motion = state.reducedMotion;
-    }
-    const { emit, emitAsync, on } = createShellEventBus(state, (eventName, error) =>
-        logShellListenerError(state, eventName, error)
-    );
-    const commandRegistry = createShellCommandRegistry({
-        getPluginPermissions: (targetPluginId) =>
-            state.pluginDescriptors?.get(targetPluginId)?.permissions ?? null,
-        onCommandError: (commandId, error) =>
-            logShellListenerError(state, `command:${commandId}`, error),
-    });
     /**
      * @param {string} message
      * @param {string} [tone]
@@ -417,6 +428,7 @@ export function createShellHost(options) {
         elements,
         isOverlayModalOpen: () => overlayController.isModalOpen(),
         onConfirmAction: (spec) => overlayController.showConfirm(spec),
+        onContextMenuModeChange: (nextMode) => actions.setContextMenuMode(nextMode, { persist: true }),
         onFileHandlersChanged: (handlers) => emit("file-handlers:changed", { handlers }),
         onLinkHandlersChanged: (handlers) => {
             state.linkHandlers = Array.isArray(handlers) ? handlers : [];
@@ -428,6 +440,10 @@ export function createShellHost(options) {
         onModalStateChange: syncAppShellInert,
         onNotify: notify,
         onPluginsChanged: actions.handlePluginsChanged,
+        onRadialMarkingModeChange: (nextEnabled) =>
+            actions.setRadialMarkingMode(nextEnabled, { persist: true }),
+        onRadialMenuTriggerChange: (nextTrigger) =>
+            actions.setRadialMenuTrigger(nextTrigger, { persist: true }),
         onRebuildIndex: vaultLifecycle.triggerRebuildIndex,
         onReducedMotionChange: (nextMode) => actions.setReducedMotion(nextMode, { persist: true }),
         onReloadPlugins: actions.reloadPlugins,
@@ -565,8 +581,11 @@ export function createShellHost(options) {
         captureConfigWriteState: actions.captureConfigWriteState,
         emit,
         emitAsync,
+        hasPendingContextMenuModeWrite: actions.hasPendingContextMenuModeWrite,
         hasPendingHeaderModeWrite: actions.hasPendingHeaderModeWrite,
         hasPendingLanguageWrite: actions.hasPendingLanguageWrite,
+        hasPendingRadialMarkingModeWrite: actions.hasPendingRadialMarkingModeWrite,
+        hasPendingRadialMenuTriggerWrite: actions.hasPendingRadialMenuTriggerWrite,
         hasPendingReducedMotionWrite: actions.hasPendingReducedMotionWrite,
         hasPendingRibbonOrderWrite: actions.hasPendingRibbonOrderWrite,
         hasPendingThemeWrite: actions.hasPendingThemeWrite,
@@ -577,7 +596,10 @@ export function createShellHost(options) {
         pruneRibbonOrderForDisabledPlugins: actions.pruneRibbonOrderForDisabledPlugins,
         refreshWindowState: windowChrome.refreshWindowState,
         sessionStateController,
+        setContextMenuMode: actions.setContextMenuMode,
         setLanguage: actions.setLanguage,
+        setRadialMarkingMode: actions.setRadialMarkingMode,
+        setRadialMenuTrigger: actions.setRadialMenuTrigger,
         setReducedMotion: actions.setReducedMotion,
         setRibbonOrder: actions.setRibbonOrder,
         setTheme: actions.setTheme,

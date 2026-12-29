@@ -353,7 +353,11 @@ fn is_bare_enum_core_field(scope: &ConfigScope, key: &str) -> bool {
         (module.as_str(), key),
         (
             "app",
-            "reduced_motion" | "ui_density" | "window_frame" | "window_header_mode"
+            "context_menu_mode"
+                | "reduced_motion"
+                | "ui_density"
+                | "window_frame"
+                | "window_header_mode"
         ) | ("global", "theme")
             | ("logging", "level")
             | ("sync", "webdav_sync_mode")

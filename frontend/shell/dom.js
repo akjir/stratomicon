@@ -18,6 +18,13 @@ import {
     normalizeRibbonOrderList,
     pruneRibbonOrderForPlugins,
 } from "../tiling/ribbon_drag.js";
+import {
+    DEFAULT_CONTEXT_MENU_MODE,
+    DEFAULT_RADIAL_MARKING_MODE,
+    DEFAULT_RADIAL_MENU_TRIGGER,
+    normalizeContextMenuMode,
+    normalizeRadialMenuTrigger,
+} from "./context_menu_host.js";
 
 const INTERACTIVE_TOPBAR_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
 const TRAILING_PATH_SEPARATORS_PATTERN = /[/\\]+$/;
@@ -75,6 +82,7 @@ export function createInitialShellState(documentObject) {
     return {
         activeEntity: null,
         activeVaultEpoch: 0,
+        contextMenuMode: DEFAULT_CONTEXT_MENU_MODE,
         coreEventUnsubscribe: null,
         disposed: false,
         eventListeners: new Map(),
@@ -91,6 +99,8 @@ export function createInitialShellState(documentObject) {
         pluginDescriptors: new Map(),
         pluginRuntimeErrors: new Map(),
         pluginSessionGeneration: 0,
+        radialMarkingMode: DEFAULT_RADIAL_MARKING_MODE,
+        radialMenuTrigger: DEFAULT_RADIAL_MENU_TRIGGER,
         reducedMotion: "system",
         restoreWorkspaceState: true,
         ribbonActions: [],
@@ -138,7 +148,13 @@ export function createShellAppearanceController(context) {
     /** @type {Set<Promise<unknown>>} */
     const pendingHeaderModeWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
+    const pendingContextMenuModeWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
     const pendingLanguageWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingRadialMarkingModeWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingRadialMenuTriggerWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
     const pendingReducedMotionWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
@@ -190,8 +206,20 @@ export function createShellAppearanceController(context) {
     });
 
     const captureConfigWriteState = () => ({
+        contextMenuMode: readSettingWriteState(
+            "module:app:context_menu_mode",
+            pendingContextMenuModeWrites
+        ),
         headerMode: readSettingWriteState("module:app:window_header_mode", pendingHeaderModeWrites),
         language: readSettingWriteState("module:global:language", pendingLanguageWrites),
+        radialMarkingMode: readSettingWriteState(
+            "module:app:radial_marking_mode",
+            pendingRadialMarkingModeWrites
+        ),
+        radialMenuTrigger: readSettingWriteState(
+            "module:app:radial_menu_trigger",
+            pendingRadialMenuTriggerWrites
+        ),
         reducedMotion: readSettingWriteState("module:app:reduced_motion", pendingReducedMotionWrites),
         ribbonOrder: readSettingWriteState("module:app:ribbon_order", pendingRibbonOrderWrites),
         theme: readSettingWriteState("module:global:theme", pendingThemeWrites),
@@ -352,6 +380,54 @@ export function createShellAppearanceController(context) {
         }
     };
 
+    const setContextMenuMode = (mode, modeOptions = {}) => {
+        const normalized = normalizeContextMenuMode(mode);
+        state.contextMenuMode = normalized;
+        getSettingsController()?.setContextMenuMode?.(normalized);
+        if (modeOptions.persist !== false) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "context_menu_mode",
+                normalized,
+                "shell.context_menu_mode_config_write_failed",
+                { mode: normalized },
+                pendingContextMenuModeWrites
+            );
+        }
+    };
+
+    const setRadialMenuTrigger = (trigger, triggerOptions = {}) => {
+        const normalized = normalizeRadialMenuTrigger(trigger);
+        state.radialMenuTrigger = normalized;
+        getSettingsController()?.setRadialMenuTrigger?.(normalized);
+        if (triggerOptions.persist !== false) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "radial_menu_trigger",
+                normalized,
+                "shell.radial_menu_trigger_config_write_failed",
+                { trigger: normalized },
+                pendingRadialMenuTriggerWrites
+            );
+        }
+    };
+
+    const setRadialMarkingMode = (enabled, markingOptions = {}) => {
+        const normalized = Boolean(enabled);
+        state.radialMarkingMode = normalized;
+        getSettingsController()?.setRadialMarkingMode?.(normalized);
+        if (markingOptions.persist !== false) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "radial_marking_mode",
+                normalized,
+                "shell.radial_marking_mode_config_write_failed",
+                { enabled: normalized },
+                pendingRadialMarkingModeWrites
+            );
+        }
+    };
+
     const setWindowHoverFocus = (enabled, hoverOptions = {}) => {
         const normalized = Boolean(enabled);
         state.windowHoverFocus = normalized;
@@ -427,8 +503,11 @@ export function createShellAppearanceController(context) {
         },
         handleLanguageChange,
         handleSystemColorSchemeChange,
+        hasPendingContextMenuModeWrite: () => pendingContextMenuModeWrites.size > 0,
         hasPendingHeaderModeWrite: () => pendingHeaderModeWrites.size > 0,
         hasPendingLanguageWrite: () => pendingLanguageWrites.size > 0,
+        hasPendingRadialMarkingModeWrite: () => pendingRadialMarkingModeWrites.size > 0,
+        hasPendingRadialMenuTriggerWrite: () => pendingRadialMenuTriggerWrites.size > 0,
         hasPendingReducedMotionWrite: () => pendingReducedMotionWrites.size > 0,
         hasPendingRibbonOrderWrite: () => pendingRibbonOrderWrites.size > 0,
         hasPendingThemeWrite: () => pendingThemeWrites.size > 0,
@@ -436,7 +515,10 @@ export function createShellAppearanceController(context) {
         hasPendingWindowHoverFocusWrite: () => pendingWindowHoverFocusWrites.size > 0,
         persistThemeOption,
         pruneRibbonOrderForDisabledPlugins,
+        setContextMenuMode,
         setLanguage,
+        setRadialMarkingMode,
+        setRadialMenuTrigger,
         setReducedMotion,
         setRibbonOrder,
         setTheme,
@@ -765,6 +847,21 @@ export function queryShellElements(documentObject) {
         settingsTabPlugins: documentObject.getElementById("settings-tab-plugins"),
         settingsTabServer: documentObject.getElementById("settings-tab-server"),
         settingsThemeSelect: documentObject.getElementById("settings-theme-select"),
+        settingsContextMenuModeSelect: documentObject.getElementById(
+            "settings-context-menu-mode-select"
+        ),
+        settingsRadialMarkingModeCheckbox: documentObject.getElementById(
+            "settings-radial-marking-mode-checkbox"
+        ),
+        settingsRadialMarkingModeRow: documentObject.getElementById(
+            "settings-radial-marking-mode-row"
+        ),
+        settingsRadialMenuTriggerRow: documentObject.getElementById(
+            "settings-radial-menu-trigger-row"
+        ),
+        settingsRadialMenuTriggerSelect: documentObject.getElementById(
+            "settings-radial-menu-trigger-select"
+        ),
         settingsUiDensitySelect: documentObject.getElementById("settings-ui-density-select"),
         settingsWindowFrameRow: documentObject.getElementById("settings-window-frame-row"),
         settingsWindowFrameSelect: documentObject.getElementById("settings-window-frame-select"),

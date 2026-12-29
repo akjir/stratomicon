@@ -59,8 +59,11 @@ const MAX_ENTITY_HYDRATION_PAGES = 1_250;
 
 /**
  * @typedef {{
+ *   contextMenuMode?: { pending: boolean, writeGeneration: number },
  *   headerMode: { pending: boolean, writeGeneration: number },
  *   language: { pending: boolean, writeGeneration: number },
+ *   radialMarkingMode?: { pending: boolean, writeGeneration: number },
+ *   radialMenuTrigger?: { pending: boolean, writeGeneration: number },
  *   reducedMotion: { pending: boolean, writeGeneration: number },
  *   ribbonOrder?: { pending: boolean, writeGeneration: number },
  *   theme: { pending: boolean, writeGeneration: number },
@@ -71,7 +74,7 @@ const MAX_ENTITY_HYDRATION_PAGES = 1_250;
 
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
- * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingHeaderModeWrite?: () => boolean, hasPendingLanguageWrite?: () => boolean, hasPendingReducedMotionWrite?: () => boolean, hasPendingRibbonOrderWrite?: () => boolean, hasPendingThemeWrite?: () => boolean, hasPendingUiDensityWrite?: () => boolean, hasPendingWindowHoverFocusWrite?: () => boolean, notify: (message: string, tone?: string) => void, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>, reconcileOptions?: { skipDefaultWindow?: boolean }) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, pruneRibbonOrderForDisabledPlugins?: (plugins: Array<PluginDescriptor>) => boolean, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setLanguage?: (languageCode: string, languageOptions?: { persist?: boolean }) => void, setReducedMotion?: (mode: "no-preference" | "reduce" | "system", motionOptions?: { persist?: boolean }) => void, setRibbonOrder?: (nextOrder: unknown, orderOptions?: { persist?: boolean }) => string[], setTheme: (theme: string) => void, setUiDensity?: (density: "comfortable" | "compact", densityOptions?: { persist?: boolean }) => void, setWindowHeaderMode: (mode: "auto" | "pinned", headerOptions?: { persist?: boolean }) => void, setWindowHoverFocus?: (enabled: boolean, hoverOptions?: { persist?: boolean }) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
+ * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingContextMenuModeWrite?: () => boolean, hasPendingHeaderModeWrite?: () => boolean, hasPendingLanguageWrite?: () => boolean, hasPendingRadialMarkingModeWrite?: () => boolean, hasPendingRadialMenuTriggerWrite?: () => boolean, hasPendingReducedMotionWrite?: () => boolean, hasPendingRibbonOrderWrite?: () => boolean, hasPendingThemeWrite?: () => boolean, hasPendingUiDensityWrite?: () => boolean, hasPendingWindowHoverFocusWrite?: () => boolean, notify: (message: string, tone?: string) => void, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>, reconcileOptions?: { skipDefaultWindow?: boolean }) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, pruneRibbonOrderForDisabledPlugins?: (plugins: Array<PluginDescriptor>) => boolean, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setContextMenuMode?: (mode: "classic" | "radial_default" | "radial_trigger", modeOptions?: { persist?: boolean }) => void, setLanguage?: (languageCode: string, languageOptions?: { persist?: boolean }) => void, setRadialMarkingMode?: (enabled: boolean, markingOptions?: { persist?: boolean }) => void, setRadialMenuTrigger?: (trigger: string, triggerOptions?: { persist?: boolean }) => void, setReducedMotion?: (mode: "no-preference" | "reduce" | "system", motionOptions?: { persist?: boolean }) => void, setRibbonOrder?: (nextOrder: unknown, orderOptions?: { persist?: boolean }) => string[], setTheme: (theme: string) => void, setUiDensity?: (density: "comfortable" | "compact", densityOptions?: { persist?: boolean }) => void, setWindowHeaderMode: (mode: "auto" | "pinned", headerOptions?: { persist?: boolean }) => void, setWindowHoverFocus?: (enabled: boolean, hoverOptions?: { persist?: boolean }) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
  * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile: () => Promise<void>, getConfigFetchGeneration: () => number, getPluginsFetchGeneration: () => number, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hasReconciledPluginsForEpoch: (epoch: number) => boolean, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null) => Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>, nextConfigFetchGeneration: () => number, nextPluginsFetchGeneration: () => number, reconcileActivatingVaultRuntime: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier: () => void }}
  */
 export function createShellEventController(options) {
@@ -530,7 +533,10 @@ export function createShellEventController(options) {
 function applyConfigSnapshot(context, config, applyOptions) {
     const {
         sessionStateController,
+        setContextMenuMode,
         setLanguage,
+        setRadialMarkingMode,
+        setRadialMenuTrigger,
         setReducedMotion,
         setRibbonOrder,
         setTheme,
@@ -581,6 +587,45 @@ function applyConfigSnapshot(context, config, applyOptions) {
             appConfiguration?.window_header_mode === "pinned")
     ) {
         setWindowHeaderMode(appConfiguration.window_header_mode, { persist: false });
+    }
+    const skipContextMenuMode = shouldSkipSettingFromSnapshot(
+        "contextMenuMode",
+        capturedWriteState,
+        currentWriteState
+    );
+    if (
+        !skipContextMenuMode &&
+        (appConfiguration?.context_menu_mode === "classic" ||
+            appConfiguration?.context_menu_mode === "radial_default" ||
+            appConfiguration?.context_menu_mode === "radial_trigger") &&
+        appConfiguration.context_menu_mode !== state.contextMenuMode
+    ) {
+        setContextMenuMode?.(appConfiguration.context_menu_mode, { persist: false });
+    }
+    const skipRadialMenuTrigger = shouldSkipSettingFromSnapshot(
+        "radialMenuTrigger",
+        capturedWriteState,
+        currentWriteState
+    );
+    if (
+        !skipRadialMenuTrigger &&
+        typeof appConfiguration?.radial_menu_trigger === "string" &&
+        appConfiguration.radial_menu_trigger.length > 0 &&
+        appConfiguration.radial_menu_trigger !== state.radialMenuTrigger
+    ) {
+        setRadialMenuTrigger?.(appConfiguration.radial_menu_trigger, { persist: false });
+    }
+    const skipRadialMarkingMode = shouldSkipSettingFromSnapshot(
+        "radialMarkingMode",
+        capturedWriteState,
+        currentWriteState
+    );
+    if (
+        !skipRadialMarkingMode &&
+        typeof appConfiguration?.radial_marking_mode === "boolean" &&
+        appConfiguration.radial_marking_mode !== state.radialMarkingMode
+    ) {
+        setRadialMarkingMode?.(appConfiguration.radial_marking_mode, { persist: false });
     }
     const skipWindowHoverFocus = shouldSkipSettingFromSnapshot(
         "windowHoverFocus",
@@ -990,6 +1035,12 @@ function readConfigWriteState(context) {
         return context.captureConfigWriteState();
     }
     return {
+        contextMenuMode: {
+            pending:
+                typeof context.hasPendingContextMenuModeWrite === "function" &&
+                context.hasPendingContextMenuModeWrite(),
+            writeGeneration: 0,
+        },
         headerMode: {
             pending:
                 typeof context.hasPendingHeaderModeWrite === "function" &&
@@ -1000,6 +1051,18 @@ function readConfigWriteState(context) {
             pending:
                 typeof context.hasPendingLanguageWrite === "function" &&
                 context.hasPendingLanguageWrite(),
+            writeGeneration: 0,
+        },
+        radialMarkingMode: {
+            pending:
+                typeof context.hasPendingRadialMarkingModeWrite === "function" &&
+                context.hasPendingRadialMarkingModeWrite(),
+            writeGeneration: 0,
+        },
+        radialMenuTrigger: {
+            pending:
+                typeof context.hasPendingRadialMenuTriggerWrite === "function" &&
+                context.hasPendingRadialMenuTriggerWrite(),
             writeGeneration: 0,
         },
         reducedMotion: {

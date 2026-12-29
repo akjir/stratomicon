@@ -90,6 +90,15 @@ impl ConfigDocument {
 
         let mut app = BTreeMap::new();
         app.insert(
+            "context_menu_mode".to_owned(),
+            ConfigValue::String("classic".to_owned()),
+        );
+        app.insert("radial_marking_mode".to_owned(), ConfigValue::Bool(true));
+        app.insert(
+            "radial_menu_trigger".to_owned(),
+            ConfigValue::String("ctrl+right-click".to_owned()),
+        );
+        app.insert(
             "reduced_motion".to_owned(),
             ConfigValue::String("system".to_owned()),
         );
@@ -1069,6 +1078,18 @@ mod tests {
             Some(true)
         );
         assert_eq!(
+            document.get_module_str("app", "context_menu_mode"),
+            Some("classic")
+        );
+        assert_eq!(
+            document.get_module_bool("app", "radial_marking_mode"),
+            Some(true)
+        );
+        assert_eq!(
+            document.get_module_str("app", "radial_menu_trigger"),
+            Some("ctrl+right-click")
+        );
+        assert_eq!(
             document.get_module_string_list("app", "ribbon_order"),
             Some(&[][..])
         );
@@ -1205,6 +1226,9 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "context_menu_mode",
+                "radial_marking_mode",
+                "radial_menu_trigger",
                 "reduced_motion",
                 "restore_workspace_state",
                 "ribbon_order",
@@ -1213,6 +1237,18 @@ mod tests {
                 "window_header_mode",
                 "window_hover_focus",
             ]
+        );
+        assert_eq!(
+            app_section.get("context_menu_mode"),
+            Some(&ConfigValue::String("classic".to_owned()))
+        );
+        assert_eq!(
+            app_section.get("radial_marking_mode"),
+            Some(&ConfigValue::Bool(true))
+        );
+        assert_eq!(
+            app_section.get("radial_menu_trigger"),
+            Some(&ConfigValue::String("ctrl+right-click".to_owned()))
         );
         assert_eq!(
             app_section.get("reduced_motion"),

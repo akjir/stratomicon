@@ -26,7 +26,7 @@ import { createSettingsServerPaneController } from "./settings_server_pane.js";
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onContextMenuModeChange?: (mode: "classic" | "radial_default" | "radial_trigger") => Promise<void> | void, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onRadialMarkingModeChange?: (enabled: boolean) => Promise<void> | void, onRadialMenuTriggerChange?: (trigger: string) => Promise<void> | void, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
  * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void, setUiDensity: (density: string) => void }}
  */
 export function createShellSettingsController(options) {
@@ -36,12 +36,15 @@ export function createShellSettingsController(options) {
         elements,
         isOverlayModalOpen = null,
         onConfirmAction = null,
+        onContextMenuModeChange,
         onFileHandlersChanged,
         onLinkHandlersChanged,
         onLinkHandlersSync,
         onModalStateChange = null,
         onNotify,
         onPluginsChanged,
+        onRadialMarkingModeChange,
+        onRadialMenuTriggerChange,
         onRebuildIndex = null,
         onReducedMotionChange,
         onReloadPlugins = null,
@@ -296,6 +299,9 @@ export function createShellSettingsController(options) {
         documentObject,
         elements,
         isOverlayModalOpen,
+        onContextMenuModeChange,
+        onRadialMarkingModeChange,
+        onRadialMenuTriggerChange,
         onRebuildIndex,
         onReducedMotionChange,
         onResetWorkspaceState,
@@ -489,6 +495,37 @@ export function createShellSettingsController(options) {
                     mode === "auto" ? "auto" : "pinned";
             }
         },
+        setContextMenuMode(mode) {
+            if (state.disposed) {
+                return;
+            }
+            const normalized =
+                mode === "radial_default" || mode === "radial_trigger" ? mode : "classic";
+            if (elements.settingsContextMenuModeSelect) {
+                elements.settingsContextMenuModeSelect.value = normalized;
+            }
+            if (elements.settingsRadialMenuTriggerRow) {
+                elements.settingsRadialMenuTriggerRow.hidden = normalized !== "radial_trigger";
+            }
+            if (elements.settingsRadialMarkingModeRow) {
+                elements.settingsRadialMarkingModeRow.hidden = normalized === "classic";
+            }
+        },
+        setRadialMarkingMode(enabled) {
+            if (!state.disposed && elements.settingsRadialMarkingModeCheckbox) {
+                elements.settingsRadialMarkingModeCheckbox.checked = Boolean(enabled);
+            }
+        },
+        setRadialMenuTrigger(trigger) {
+            if (
+                !state.disposed &&
+                elements.settingsRadialMenuTriggerSelect &&
+                typeof trigger === "string" &&
+                trigger.length > 0
+            ) {
+                elements.settingsRadialMenuTriggerSelect.value = trigger;
+            }
+        },
         setWindowHoverFocus(enabled) {
             if (!state.disposed && elements.settingsWindowHoverFocusCheckbox) {
                 elements.settingsWindowHoverFocusCheckbox.checked = Boolean(enabled);
@@ -556,6 +593,9 @@ function bindSettingsModalListeners(context) {
         documentObject,
         elements,
         isOverlayModalOpen,
+        onContextMenuModeChange,
+        onRadialMarkingModeChange,
+        onRadialMenuTriggerChange,
         onRebuildIndex,
         onReducedMotionChange,
         onResetWorkspaceState,
@@ -606,6 +646,28 @@ function bindSettingsModalListeners(context) {
         const nextMode =
             elements.settingsWindowHeaderModeSelect?.value === "auto" ? "auto" : "pinned";
         void onWindowHeaderModeChange?.(nextMode);
+    });
+    bindListener(elements.settingsContextMenuModeSelect, "change", () => {
+        const raw = elements.settingsContextMenuModeSelect?.value;
+        const nextMode =
+            raw === "radial_default" || raw === "radial_trigger" ? raw : "classic";
+        if (elements.settingsRadialMenuTriggerRow) {
+            elements.settingsRadialMenuTriggerRow.hidden = nextMode !== "radial_trigger";
+        }
+        if (elements.settingsRadialMarkingModeRow) {
+            elements.settingsRadialMarkingModeRow.hidden = nextMode === "classic";
+        }
+        void onContextMenuModeChange?.(nextMode);
+    });
+    bindListener(elements.settingsRadialMenuTriggerSelect, "change", () => {
+        const nextTrigger = String(
+            elements.settingsRadialMenuTriggerSelect?.value ?? "ctrl+right-click"
+        );
+        void onRadialMenuTriggerChange?.(nextTrigger);
+    });
+    bindListener(elements.settingsRadialMarkingModeCheckbox, "change", () => {
+        const nextEnabled = Boolean(elements.settingsRadialMarkingModeCheckbox?.checked);
+        void onRadialMarkingModeChange?.(nextEnabled);
     });
     bindListener(elements.settingsWindowHoverFocusCheckbox, "change", () => {
         const nextEnabled = Boolean(elements.settingsWindowHoverFocusCheckbox?.checked);

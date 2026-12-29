@@ -580,6 +580,190 @@
     flex-shrink: 0;
 }
 
+/* Radial Pie Context Menu (Kando-Style) */
+.radial-menu-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1320;
+    user-select: none;
+    touch-action: none;
+}
+
+.radial-menu-svg {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
+
+.radial-menu-ring-halo {
+    fill: var(--surface);
+    fill-opacity: 0.72;
+    stroke: var(--border);
+    stroke-width: 1.25;
+}
+
+.radial-menu-wedge {
+    fill: var(--accent-soft);
+    stroke: var(--accent);
+    stroke-width: 1.5;
+    transition: opacity 90ms ease;
+}
+
+.radial-menu-wedge-danger {
+    fill: var(--danger-soft);
+    stroke: var(--danger);
+}
+
+.radial-menu-wedge-back {
+    fill: var(--surface-hover);
+    stroke: var(--border);
+}
+
+.radial-menu-connector {
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-dasharray: 4 4;
+    stroke-opacity: 0.75;
+}
+
+.radial-menu-parent-hub {
+    fill: var(--surface-alt);
+    stroke: var(--accent);
+    stroke-width: 1.5;
+}
+
+.radial-menu-trail {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2.25;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-opacity: 0.85;
+}
+
+.radial-menu-nodes {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+}
+
+.radial-menu-center {
+    position: fixed;
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    width: 64px;
+    height: 64px;
+    padding: 6px;
+    border-radius: 999px;
+    border: 1.5px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.15;
+    cursor: pointer;
+    transition: border-color 90ms ease, background-color 90ms ease;
+}
+
+.radial-menu-center:hover,
+.radial-menu-center:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+    background: var(--surface-hover);
+}
+
+.radial-menu-center-label {
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    word-break: break-word;
+}
+
+.radial-menu-center-icon {
+    color: var(--text-muted);
+}
+
+.radial-menu-node {
+    position: fixed;
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    max-width: 132px;
+    min-height: 32px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: transform 90ms ease, border-color 90ms ease, background-color 90ms ease, color 90ms ease;
+}
+
+.radial-menu-node:hover:not(:disabled),
+.radial-menu-node:focus-visible:not(:disabled),
+.radial-menu-node.is-active:not(:disabled) {
+    outline: none;
+    transform: translate(-50%, -50%) scale(1.06);
+    border-color: var(--accent);
+    background: var(--surface-hover);
+}
+
+.radial-menu-node.is-disabled,
+.radial-menu-node:disabled {
+    opacity: 0.42;
+    cursor: default;
+}
+
+.radial-menu-node.is-danger {
+    color: var(--danger);
+}
+
+.radial-menu-node.is-danger.is-active:not(:disabled),
+.radial-menu-node.is-danger:hover:not(:disabled) {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+}
+
+.radial-menu-node-icon {
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.radial-menu-node.is-danger .radial-menu-node-icon {
+    color: var(--danger);
+}
+
+.radial-menu-node-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.radial-menu-node-chevron {
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.radial-menu-node-check {
+    color: var(--accent);
+    flex-shrink: 0;
+}
+
 /* Shell-Tracked Dialogs and Popovers */
 .shell-overlay-backdrop {
     position: fixed;

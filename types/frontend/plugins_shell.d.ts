@@ -464,6 +464,7 @@ type ContextMenuItem =
 /** Normalized pointer or keyboard trigger metadata passed to context menu controllers. */
 interface ContextMenuTriggerInfo {
     altKey: boolean;
+    buttons?: number | null;
     ctrlKey: boolean;
     metaKey: boolean;
     shiftKey: boolean;
@@ -514,6 +515,52 @@ interface ShellOverlayController {
     showPrompt: (spec: ShellPromptSpec, ownerPluginId?: string | null) => Promise<string | null>;
 }
 
+/** Normalized radial context menu item descriptor produced by `normalizeRadialMenuItems`. */
+interface RadialMenuItem {
+    actionId?: string;
+    angle: number | null;
+    checked: boolean;
+    children: RadialMenuItem[] | null;
+    danger: boolean;
+    disabled: boolean;
+    icon: string | null;
+    isOverflowSubmenu?: boolean;
+    label: string;
+    onSelect: (() => void) | null;
+    shortLabel: string;
+    shortcut: string;
+}
+
+/** Positioned wedge slot inside a computed radial ring layout. */
+interface RadialRingSlot {
+    angleDeg: number;
+    index: number;
+    item: RadialMenuItem;
+    sectorEndDeg: number;
+    sectorStartDeg: number;
+    x: number;
+    y: number;
+}
+
+/** Computed geometry for one active radial pie menu ring. */
+interface RadialRingLayout {
+    backAngleDeg: number | null;
+    backSector: Readonly<{ angleDeg: number; endDeg: number; startDeg: number }> | null;
+    centerX: number;
+    centerY: number;
+    radiusPx: number;
+    slots: ReadonlyArray<Readonly<RadialRingSlot>>;
+}
+
+/** Sector hit-test outcome for a pointer coordinate relative to a radial ring. */
+interface RadialHitResult {
+    angleDeg: number;
+    distance: number;
+    index: number;
+    kind: "back" | "center" | "item";
+    slot: Readonly<RadialRingSlot> | null;
+}
+
 /** Reusable safe-DOM context menu controller owned by the App Shell. */
 interface ContextMenuController {
     close: () => void;
@@ -528,6 +575,12 @@ interface ContextMenuController {
         ownerPluginId?: string | null,
         trigger?: Readonly<ContextMenuTriggerInfo> | null
     ) => void;
+}
+
+/** Unified Shell context menu host switching between classic and radial presentations. */
+interface ShellContextMenuHost extends ContextMenuController {
+    bindGlobalTriggers: (targetDocument?: Document) => () => void;
+    getActivePresentation: () => "classic" | "radial" | null;
 }
 
 /* =========================================================================
@@ -2278,6 +2331,7 @@ interface ShellLoadedPluginHandle {
 interface ShellHostState {
     activeEntity: Readonly<ShellActiveEntityInfo> | null;
     activeVaultEpoch: number;
+    contextMenuMode: "classic" | "radial_default" | "radial_trigger";
     coreEventUnsubscribe: CoreEventSubscriptionDispose | null;
     disposed: boolean;
     eventListeners: Map<string, Set<(payload?: unknown) => void>>;
@@ -2294,6 +2348,8 @@ interface ShellHostState {
     pluginDescriptors: Map<string, PluginDescriptor>;
     pluginRuntimeErrors: Map<string, string>;
     pluginSessionGeneration: number;
+    radialMarkingMode: boolean;
+    radialMenuTrigger: string;
     reducedMotion: "no-preference" | "reduce" | "system";
     restoreWorkspaceState: boolean;
     ribbonActions: ShellRibbonActionEntry[];
@@ -2337,6 +2393,7 @@ interface ShellSettingsController {
         },
         sectionOptions?: { isCore?: boolean }
     ) => () => void;
+    setContextMenuMode?: (mode: "classic" | "radial_default" | "radial_trigger") => void;
     setExternalPluginsPath: (nextPath: string | null) => void;
     setFileHandlers: (entries: FileHandlerPreference[]) => void;
     setLinkHandlers?: (entries: LinkHandlerPreference[]) => void;
@@ -2348,6 +2405,8 @@ interface ShellSettingsController {
         errorMap: Map<string, string> | Record<string, string> | null | undefined
     ) => void;
     setPlugins: (plugins: PluginDescriptor[]) => void;
+    setRadialMarkingMode?: (enabled: boolean) => void;
+    setRadialMenuTrigger?: (trigger: string) => void;
     setReducedMotion?: (mode: string) => void;
     setRestoreWorkspaceState?: (enabled: boolean, hasActiveVault?: boolean) => void;
     setTheme: (theme: string) => void;

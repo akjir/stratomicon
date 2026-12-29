@@ -454,6 +454,48 @@
                             </label>
                         </div>
 
+                        <div class="settings-row" id="settings-context-menu-mode-row">
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-context-menu-mode-select" data-i18n="settings.appearance.contextMenuMode">Context menu style</label>
+                                <p class="muted-note" data-i18n="settings.appearance.contextMenuModeDesc">Use the classic list menu, replace right-click with the radial pie menu (Shift+Right-Click opens classic), or activate a custom radial menu via a dedicated trigger.</p>
+                            </div>
+                            <select id="settings-context-menu-mode-select" class="select-input settings-select" aria-label="Context menu style" data-i18n-aria-label="settings.appearance.contextMenuMode">
+                                <option value="classic" data-i18n="settings.appearance.contextMenuClassic">Classic list</option>
+                                <option value="radial_default" data-i18n="settings.appearance.contextMenuRadialDefault">Radial pie (replace right-click)</option>
+                                <option value="radial_trigger" data-i18n="settings.appearance.contextMenuRadialTrigger">Classic + custom radial trigger</option>
+                            </select>
+                        </div>
+
+                        <div class="settings-row" id="settings-radial-menu-trigger-row" hidden>
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-radial-menu-trigger-select" data-i18n="settings.appearance.radialMenuTrigger">Radial menu trigger</label>
+                                <p class="muted-note" data-i18n="settings.appearance.radialMenuTriggerDesc">Input shortcut that opens the custom radial pie menu while normal right-click stays classic.</p>
+                            </div>
+                            <select id="settings-radial-menu-trigger-select" class="select-input settings-select" aria-label="Radial menu trigger" data-i18n-aria-label="settings.appearance.radialMenuTrigger">
+                                <option value="ctrl+right-click" data-i18n="settings.appearance.triggerCtrlRightClick">Ctrl + Right-click</option>
+                                <option value="alt+right-click" data-i18n="settings.appearance.triggerAltRightClick">Alt + Right-click</option>
+                                <option value="shift+right-click" data-i18n="settings.appearance.triggerShiftRightClick">Shift + Right-click</option>
+                                <option value="middle-click" data-i18n="settings.appearance.triggerMiddleClick">Middle-click</option>
+                                <option value="alt+space" data-i18n="settings.appearance.triggerAltSpace">Alt + Space</option>
+                                <option value="ctrl+space" data-i18n="settings.appearance.triggerCtrlSpace">Ctrl + Space</option>
+                            </select>
+                        </div>
+
+                        <div class="settings-row" id="settings-radial-marking-mode-row" hidden>
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-radial-marking-mode-checkbox" data-i18n="settings.appearance.radialMarkingMode">Radial marking mode</label>
+                                <p class="muted-note" data-i18n="settings.appearance.radialMarkingModeDesc">Hold and drag through wedges and nested submenus in a single gesture stroke; quick clicks stay in point-and-click mode.</p>
+                            </div>
+                            <label class="settings-checkbox-toggle" for="settings-radial-marking-mode-checkbox">
+                                <input
+                                    id="settings-radial-marking-mode-checkbox"
+                                    type="checkbox"
+                                    checked
+                                >
+                                <span data-i18n="settings.appearance.enabled">Enabled</span>
+                            </label>
+                        </div>
+
                         <div class="settings-row" id="settings-window-frame-row">
                             <div class="settings-row-info">
                                 <label class="settings-label" for="settings-window-frame-select" data-i18n="settings.appearance.windowFrame">Desktop window frame</label>

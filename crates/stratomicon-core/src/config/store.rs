@@ -988,6 +988,43 @@ mod tests {
         assert!(hover_disabled
             .raw_nom
             .contains("window_hover_focus false\n"));
+        let radial_mode = store
+            .set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "context_menu_mode",
+                ConfigValue::String("radial_trigger".to_owned()),
+            )
+            .expect("setting app.context_menu_mode must persist");
+        assert!(radial_mode
+            .raw_nom
+            .contains("context_menu_mode radial_trigger\n"));
+        assert!(!radial_mode
+            .raw_nom
+            .contains("context_menu_mode \"radial_trigger\""));
+        let radial_trigger = store
+            .set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "radial_menu_trigger",
+                ConfigValue::String("alt+space".to_owned()),
+            )
+            .expect("setting app.radial_menu_trigger must persist");
+        assert_eq!(
+            radial_trigger.document.get_str(
+                &ConfigScope::module("app").expect("scope"),
+                "radial_menu_trigger"
+            ),
+            Some("alt+space")
+        );
+        let marking_disabled = store
+            .set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "radial_marking_mode",
+                ConfigValue::Bool(false),
+            )
+            .expect("setting app.radial_marking_mode false must persist");
+        assert!(marking_disabled
+            .raw_nom
+            .contains("radial_marking_mode false\n"));
         assert!(matches!(
             store.set_option(
                 &ConfigScope::module("app").expect("scope"),

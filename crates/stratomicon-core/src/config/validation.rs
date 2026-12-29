@@ -221,6 +221,61 @@ pub(super) fn is_valid_link_handling_key(key: &str) -> bool {
     matches!(key, "local_path" | "url")
 }
 
+/// Validates a `STRAT-CONFIG` `app.radial_menu_trigger` pointer or keyboard chord token.
+#[must_use]
+fn is_valid_radial_menu_trigger(raw: &str) -> bool {
+    if matches!(
+        raw,
+        "ctrl+right-click" | "alt+right-click" | "shift+right-click" | "middle-click"
+    ) {
+        return true;
+    }
+    if raw.is_empty() || raw.len() > 32 || !raw.is_ascii() {
+        return false;
+    }
+    let mut parts = raw.split('+').peekable();
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return is_valid_radial_trigger_key(part, has_ctrl || has_alt);
+        }
+        match part {
+            "ctrl" if !has_ctrl => {
+                has_ctrl = true;
+            }
+            "alt" if !has_alt => {
+                has_alt = true;
+            }
+            "shift" if !has_shift => {
+                has_shift = true;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Validates the terminal key token of a keyboard `app.radial_menu_trigger` chord.
+/// Non-function keys require `ctrl` or `alt` so lone `shift+<key>` cannot hijack text typing.
+#[must_use]
+fn is_valid_radial_trigger_key(key: &str, has_ctrl_or_alt: bool) -> bool {
+    if let Some(rest) = key.strip_prefix('f') {
+        if let Ok(number) = rest.parse::<u8>() {
+            return (1..=12).contains(&number) && rest.len() == if number >= 10 { 2 } else { 1 };
+        }
+    }
+    if !has_ctrl_or_alt {
+        return false;
+    }
+    if key == "space" || key == "tab" {
+        return true;
+    }
+    matches!(key.as_bytes(), [byte] if byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
 /// Validates an option key under `directive`, allowing numeric-leading extensions in `file-handling`,
 /// target kinds in `link-handling`, and forbidding credential keys inside `sync`.
 #[must_use]
@@ -453,7 +508,7 @@ pub(super) fn validate_core_option_value(
     let max_tab = i64::try_from(MAX_EDITOR_TAB_WIDTH).unwrap_or(8);
 
     match (normalized, key) {
-        ("app", "restore_workspace_state" | "window_hover_focus")
+        ("app", "radial_marking_mode" | "restore_workspace_state" | "window_hover_focus")
         | ("core", "seed_starter_vault")
         | ("editor", "auto_format" | "auto_indent" | "word_wrap")
         | ("history", "enabled")
@@ -498,6 +553,21 @@ pub(super) fn validate_core_option_value(
             {
                 Ok(())
             }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("app", "context_menu_mode") => match value {
+            ConfigValue::String(mode)
+                if matches!(
+                    mode.as_str(),
+                    "classic" | "radial_default" | "radial_trigger"
+                ) =>
+            {
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("app", "radial_menu_trigger") => match value {
+            ConfigValue::String(trigger) if is_valid_radial_menu_trigger(trigger) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("app", "reduced_motion") => match value {
@@ -959,6 +1029,9 @@ mod tests {
     #[test]
     fn app_ui_density_and_reduced_motion_are_enforced_as_device_only() {
         for key in [
+            "context_menu_mode",
+            "radial_marking_mode",
+            "radial_menu_trigger",
             "ui_density",
             "reduced_motion",
             "ribbon_order",
@@ -1246,6 +1319,102 @@ mod tests {
         // Non-string scalar types must be rejected.
         assert!(matches!(
             validate_option_entry(&app_scope, "ribbon_order", &ConfigValue::Bool(true)),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn app_radial_context_menu_options_validate_strictly() {
+        let app_scope = ConfigScope::module("app").expect("app scope");
+
+        for valid_mode in ["classic", "radial_default", "radial_trigger"] {
+            assert!(
+                validate_option_entry(
+                    &app_scope,
+                    "context_menu_mode",
+                    &ConfigValue::String(valid_mode.to_owned()),
+                )
+                .is_ok(),
+                "app.context_menu_mode must accept {valid_mode}"
+            );
+        }
+        for invalid_mode in ["", "radial", "CLASSIC", "pie"] {
+            assert!(
+                matches!(
+                    validate_option_entry(
+                        &app_scope,
+                        "context_menu_mode",
+                        &ConfigValue::String(invalid_mode.to_owned()),
+                    ),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "app.context_menu_mode must reject {invalid_mode:?}"
+            );
+        }
+
+        for valid_trigger in [
+            "ctrl+right-click",
+            "alt+right-click",
+            "shift+right-click",
+            "middle-click",
+            "alt+space",
+            "ctrl+space",
+            "ctrl+shift+k",
+            "f2",
+        ] {
+            assert!(
+                validate_option_entry(
+                    &app_scope,
+                    "radial_menu_trigger",
+                    &ConfigValue::String(valid_trigger.to_owned()),
+                )
+                .is_ok(),
+                "app.radial_menu_trigger must accept {valid_trigger}"
+            );
+        }
+        for invalid_trigger in [
+            "",
+            "right-click",
+            "space",
+            "k",
+            "shift+a",
+            "shift+space",
+            "ctrl+ctrl+space",
+            "Ctrl+Space",
+            "meta+space",
+            "f13",
+            "f0",
+            "alt+unknownkey",
+        ] {
+            assert!(
+                matches!(
+                    validate_option_entry(
+                        &app_scope,
+                        "radial_menu_trigger",
+                        &ConfigValue::String(invalid_trigger.to_owned()),
+                    ),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "app.radial_menu_trigger must reject {invalid_trigger:?}"
+            );
+        }
+
+        assert!(
+            validate_option_entry(&app_scope, "radial_marking_mode", &ConfigValue::Bool(true))
+                .is_ok()
+        );
+        assert!(validate_option_entry(
+            &app_scope,
+            "radial_marking_mode",
+            &ConfigValue::Bool(false)
+        )
+        .is_ok());
+        assert!(matches!(
+            validate_option_entry(
+                &app_scope,
+                "radial_marking_mode",
+                &ConfigValue::String("true".to_owned()),
+            ),
             Err(CoreError::ConfigInvalidValue { .. })
         ));
     }

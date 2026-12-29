@@ -33,8 +33,16 @@ export function normalizeContextMenuTrigger(rawTriggerOrEvent) {
         ? /** @type {"contextmenu" | "keyboard" | "pointer"} */ (rawSource)
         : "contextmenu";
 
+    const buttons =
+        typeof candidate?.buttons === "number" &&
+        Number.isFinite(candidate.buttons) &&
+        candidate.buttons >= 0
+            ? candidate.buttons
+            : null;
+
     return Object.freeze({
         altKey: Boolean(candidate?.altKey),
+        buttons,
         ctrlKey: Boolean(candidate?.ctrlKey),
         metaKey: Boolean(candidate?.metaKey),
         shiftKey: Boolean(candidate?.shiftKey),
