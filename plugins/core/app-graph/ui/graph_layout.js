@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure DOM-free damped force-directed layout engine, Barnes-Hut quadtree repulsion solver,
- * camera projection math, and node hit-testing for the optional Core `app-graph` plugin.
+ * Pure DOM-free damped force-directed layout engine, flat typed-array Barnes-Hut quadtree
+ * repulsion solver, `O(N)` spatial-hash collision resolver, camera projection math, and
+ * screen-radius-aligned hit-testing for the optional Core `app-graph` plugin.
  */
 
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
@@ -33,13 +34,37 @@
  */
 
 /**
+ * Reusable flat typed-array scratch buffers avoiding per-frame GC allocations during
+ * Barnes-Hut repulsion and uniform spatial-hash collision passes.
+ * @typedef {{
+ *   gridCellX: Int32Array,
+ *   gridCellY: Int32Array,
+ *   gridHeads: Int32Array,
+ *   gridNext: Int32Array,
+ *   qtCapacity: number,
+ *   qtCenterX: Float64Array,
+ *   qtCenterY: Float64Array,
+ *   qtChildren: Int32Array,
+ *   qtHalfSize: Float64Array,
+ *   qtMass: Float64Array,
+ *   qtNodeIndex: Int32Array,
+ *   qtOriginX: Float64Array,
+ *   qtOriginY: Float64Array,
+ *   qtStack: Int32Array,
+ * }} LayoutScratchBuffers
+ */
+
+/**
  * @typedef {{
  *   alpha: number,
+ *   edgeHashHigh: number,
+ *   edgeHashLow: number,
  *   edges: Array<LayoutEdge>,
  *   mode: "global" | "local",
  *   nodeIndexById: Map<string, number>,
  *   nodes: Array<LayoutNode>,
  *   paused: boolean,
+ *   scratch: LayoutScratchBuffers | null,
  *   settled: boolean,
  * }} GraphLayoutState
  */
@@ -59,51 +84,68 @@
  * }} GraphViewport
  */
 
-/**
- * @typedef {{
- *   centerOfMassX: number,
- *   centerOfMassY: number,
- *   children: Array<QuadtreeNode | null> | null,
- *   halfSize: number,
- *   mass: number,
- *   nodeIndex: number,
- *   originX: number,
- *   originY: number,
- * }} QuadtreeNode
- */
+export const MAX_CAMERA_ZOOM = 8.0;
+export const MIN_CAMERA_ZOOM = 0.08;
 
-export const MAX_CAMERA_ZOOM = 4.5;
-export const MIN_CAMERA_ZOOM = 0.12;
-
-const ALPHA_DECAY = 0.028;
-const ALPHA_MIN = 0.012;
-const BARNES_HUT_THETA = 0.72;
-const BARNES_HUT_THRESHOLD = 160;
-const BASE_NODE_RADIUS = 6.5;
-const CENTER_GRAVITY = 0.045;
-const COLLISION_STRENGTH = 0.42;
+const ALPHA_DECAY = 0.024;
+const ALPHA_MIN = 0.01;
+const BARNES_HUT_THETA_SQ = 0.72 * 0.72;
+const BARNES_HUT_THRESHOLD = 128;
+const BASE_NODE_RADIUS = 3.0;
+const CENTER_GRAVITY = 0.015;
+const COLLISION_GAP = 14;
+const COLLISION_STRENGTH = 0.45;
 const GOLDEN_ANGLE_RADIANS = Math.PI * (3 - Math.sqrt(5));
+const GRID_TABLE_MASK = 4095;
+const GRID_TABLE_SIZE = 4096;
 const HIT_PADDING_SCREEN_PX = 6;
-const LINK_DISTANCE_BASE = 84;
-const LINK_STRENGTH_BASE = 0.075;
-const LOCAL_HOP_RING_STEP = 108;
-const LOCAL_RING_BIAS_STRENGTH = 0.06;
-const MAX_NODE_SPEED = 42;
+const LINK_DISTANCE_BASE = 62;
+const LINK_STRENGTH_BASE = 0.24;
+const LOCAL_HOP_RING_STEP = 135;
+const LOCAL_RING_BIAS_STRENGTH = 0.07;
+const MAX_COLLISION_CELL_PROBES = 48;
+const MAX_NODE_RADIUS = 14.5;
+const MAX_NODE_SCREEN_RADIUS_PX = 26;
+const MAX_NODE_SPEED = 48;
 const MAX_QUADTREE_DEPTH = 14;
-const ORPHAN_GRAVITY = 0.03;
-const REPULSION_STRENGTH = 1850;
-const VELOCITY_DAMPING = 0.82;
-const VELOCITY_SETTLE_EPSILON = 0.09;
+const MIN_NODE_SCREEN_RADIUS_PX = 1.6;
+const ORPHAN_GRAVITY = 0.01;
+const REPULSION_SOFTENING_SQ = 36;
+const REPULSION_STRENGTH = 52;
+const SCREEN_RADIUS_ZOOM_EXPONENT = 0.68;
+const VELOCITY_DAMPING = 0.74;
+const VELOCITY_SETTLE_EPSILON = 0.08;
 
 /**
- * Computes the visual radius in world pixels for a node based on link degree and center status.
+ * Computes the visual world radius for a node based on link degree and center status.
+ * Uses compact base sizing with clear hub hierarchy so dense vaults stay readable.
  * @param {Pick<GraphViewNode, "degree" | "isCenter">} node Node metrics.
  * @returns {number}
  */
 export function computeNodeRadius(node) {
-    const degreeBoost = Math.min(10.5, Math.sqrt(Math.max(0, node.degree)) * 2.4);
-    const centerBoost = node.isCenter ? 2.5 : 0;
+    const degreeBoost = Math.min(
+        MAX_NODE_RADIUS - BASE_NODE_RADIUS,
+        Math.sqrt(Math.max(0, node.degree)) * 1.15
+    );
+    const centerBoost = node.isCenter ? 2.0 : 0;
     return BASE_NODE_RADIUS + degreeBoost + centerBoost;
+}
+
+/**
+ * Maps a node's world radius into screen pixels using sublinear zoom scaling.
+ * Zooming out preserves crisp hub hierarchy without giant overlapping disks, while zooming in
+ * expands whitespace between nodes faster than circle diameter.
+ * @param {number} worldRadius Node world radius from `computeNodeRadius`.
+ * @param {number} zoom Active camera zoom factor.
+ * @returns {number}
+ */
+export function computeNodeScreenRadius(worldRadius, zoom) {
+    const safeZoom = Math.max(MIN_CAMERA_ZOOM, Number.isFinite(zoom) ? zoom : 1);
+    const safeRadius = Number.isFinite(worldRadius)
+        ? Math.max(1, worldRadius)
+        : BASE_NODE_RADIUS;
+    const scaled = safeRadius * Math.pow(safeZoom, SCREEN_RADIUS_ZOOM_EXPONENT);
+    return Math.max(MIN_NODE_SCREEN_RADIUS_PX, Math.min(MAX_NODE_SCREEN_RADIUS_PX, scaled));
 }
 
 /**
@@ -122,11 +164,14 @@ export function createInitialCamera() {
 export function createLayoutState(mode = "global") {
     return {
         alpha: 0,
+        edgeHashHigh: 0,
+        edgeHashLow: 0,
         edges: [],
         mode,
         nodeIndexById: new Map(),
         nodes: [],
         paused: false,
+        scratch: null,
         settled: true,
     };
 }
@@ -154,12 +199,12 @@ export function fitCameraToBounds(layout, viewport, paddingPx = 48) {
         maxY = Math.max(maxY, node.y + node.radius);
     }
 
-    const spanX = Math.max(80, maxX - minX);
-    const spanY = Math.max(80, maxY - minY);
+    const spanX = Math.max(96, maxX - minX);
+    const spanY = Math.max(96, maxY - minY);
     const usableWidth = Math.max(40, viewport.width - paddingPx * 2);
     const usableHeight = Math.max(40, viewport.height - paddingPx * 2);
     const rawZoom = Math.min(usableWidth / spanX, usableHeight / spanY);
-    const clampedZoom = Math.max(MIN_CAMERA_ZOOM, Math.min(1.45, rawZoom));
+    const clampedZoom = Math.max(MIN_CAMERA_ZOOM, Math.min(1.25, rawZoom));
 
     return {
         x: (minX + maxX) * 0.5,
@@ -170,6 +215,7 @@ export function fitCameraToBounds(layout, viewport, paddingPx = 48) {
 
 /**
  * Finds the topmost node hit by a screen-space pointer coordinate, or `null` on empty canvas.
+ * Matches `computeNodeScreenRadius` so clicks align with drawn circles at every zoom level.
  * @param {GraphLayoutState} layout Active layout state.
  * @param {GraphCamera} camera Active camera.
  * @param {GraphViewport} viewport Viewport dimensions.
@@ -186,8 +232,9 @@ export function hitTestNode(
     screenY,
     preferredNodeId = null
 ) {
+    const safeZoom = Math.max(MIN_CAMERA_ZOOM, Number.isFinite(camera.zoom) ? camera.zoom : 1);
     const worldPoint = screenToWorld(camera, viewport, screenX, screenY);
-    const screenMarginWorld = HIT_PADDING_SCREEN_PX / Math.max(MIN_CAMERA_ZOOM, camera.zoom);
+    const screenMarginWorld = HIT_PADDING_SCREEN_PX / safeZoom;
     /** @type {LayoutNode | null} */
     let bestNode = null;
     let bestScore = Number.POSITIVE_INFINITY;
@@ -195,7 +242,8 @@ export function hitTestNode(
     for (const node of layout.nodes) {
         const deltaX = worldPoint.x - node.x;
         const deltaY = worldPoint.y - node.y;
-        const hitRadius = node.radius + screenMarginWorld;
+        const visualRadiusWorld = computeNodeScreenRadius(node.radius, safeZoom) / safeZoom;
+        const hitRadius = visualRadiusWorld + screenMarginWorld;
         const distanceSquared = deltaX * deltaX + deltaY * deltaY;
         if (distanceSquared > hitRadius * hitRadius) {
             continue;
@@ -235,7 +283,7 @@ export function reheatLayout(layout, targetAlpha = 0.45) {
  * @returns {{ x: number, y: number }}
  */
 export function screenToWorld(camera, viewport, screenX, screenY) {
-    const safeZoom = Math.max(MIN_CAMERA_ZOOM, camera.zoom);
+    const safeZoom = Math.max(MIN_CAMERA_ZOOM, Number.isFinite(camera.zoom) ? camera.zoom : 1);
     return {
         x: (screenX - viewport.width * 0.5) / safeZoom + camera.x,
         y: (screenY - viewport.height * 0.5) / safeZoom + camera.y,
@@ -243,17 +291,19 @@ export function screenToWorld(camera, viewport, screenX, screenY) {
 }
 
 /**
- * Runs a bounded synchronous simulation settle loop for reduced-motion mode and headless tests.
+ * Runs a bounded synchronous simulation settle loop for reduced-motion mode, initial warmup,
+ * and deterministic tests while respecting `draggedNodeId`.
  * @param {GraphLayoutState} layout Active layout state.
  * @param {number} [maxTicks] Maximum number of physics ticks.
+ * @param {string | null} [draggedNodeId] Currently dragged node exempted from integration.
  * @returns {number} Number of ticks executed before settling.
  */
-export function settleLayoutSynchronously(layout, maxTicks = 120) {
+export function settleLayoutSynchronously(layout, maxTicks = 120, draggedNodeId = null) {
     const previousPaused = layout.paused;
     layout.paused = false;
     let ticksExecuted = 0;
     while (!layout.settled && ticksExecuted < maxTicks) {
-        stepLayoutSimulation(layout, 1 / 60);
+        stepLayoutSimulation(layout, 1 / 60, draggedNodeId);
         ticksExecuted += 1;
     }
     layout.paused = previousPaused;
@@ -275,19 +325,21 @@ export function stepLayoutSimulation(layout, deltaSeconds = 1 / 60, draggedNodeI
 
     const nodeCount = layout.nodes.length;
     const stepScale = Math.max(0.4, Math.min(1.8, deltaSeconds * 60));
-    const alpha = layout.alpha;
+    const stepFactor = layout.alpha * stepScale;
 
     if (nodeCount <= BARNES_HUT_THRESHOLD) {
-        applyExactRepulsionForces(layout.nodes, alpha * stepScale);
+        applyExactRepulsionForces(layout.nodes, stepFactor);
     } else {
-        applyBarnesHutRepulsionForces(layout.nodes, alpha * stepScale);
+        const scratch = ensureScratchBuffers(layout, nodeCount);
+        applyBarnesHutRepulsionForces(layout.nodes, scratch, stepFactor);
     }
 
-    applyEdgeSpringForces(layout.nodes, layout.edges, alpha * stepScale);
-    applyGravityAndRingForces(layout.nodes, layout.mode, alpha * stepScale);
-    applyCollisionForces(layout.nodes, alpha * stepScale);
+    applyEdgeSpringForces(layout.nodes, layout.edges, stepFactor);
+    applyGravityAndRingForces(layout.nodes, layout.mode, stepFactor);
+    applySpatialCollisionForces(layout, stepFactor);
 
     let maxSpeedSquared = 0;
+    const maxSpeedSquaredLimit = MAX_NODE_SPEED * MAX_NODE_SPEED;
     for (const node of layout.nodes) {
         if (node.pinned || node.id === draggedNodeId) {
             node.velocityX = 0;
@@ -298,7 +350,7 @@ export function stepLayoutSimulation(layout, deltaSeconds = 1 / 60, draggedNodeI
         node.velocityY *= VELOCITY_DAMPING;
 
         const speedSquared = node.velocityX * node.velocityX + node.velocityY * node.velocityY;
-        if (speedSquared > MAX_NODE_SPEED * MAX_NODE_SPEED) {
+        if (speedSquared > maxSpeedSquaredLimit) {
             const scale = MAX_NODE_SPEED / Math.sqrt(speedSquared);
             node.velocityX *= scale;
             node.velocityY *= scale;
@@ -347,17 +399,32 @@ export function syncLayoutWithViewModel(
         }
     }
 
-    const previousEdgeSignature = buildEdgeSignature(layout);
+    const previousEdgeCount = layout.edges.length;
+    const previousEdgeHashLow = layout.edgeHashLow;
+    const previousEdgeHashHigh = layout.edgeHashHigh;
+
+    /** @type {Array<LayoutNode>} */
     const nextNodes = [];
+    /** @type {Map<string, number>} */
     const nextIndexById = new Map();
     let structureChanged = !preservePositions || viewNodes.length !== layout.nodes.length;
 
+    /** @type {Map<number, number>} */
     const ringCounters = new Map();
+    /** @type {Map<number, number>} */
     const ringTotals = new Map();
+    let connectedTotal = 0;
+    let connectedSlot = 0;
     if (mode === "local") {
         for (const node of viewNodes) {
             const ringKey = node.isCenter ? 0 : Math.max(1, node.hopDistance ?? 1);
             ringTotals.set(ringKey, (ringTotals.get(ringKey) ?? 0) + 1);
+        }
+    } else {
+        for (const node of viewNodes) {
+            if (!node.isOrphan) {
+                connectedTotal += 1;
+            }
         }
     }
 
@@ -380,9 +447,20 @@ export function syncLayoutWithViewModel(
             pinned = previous.pinned;
         } else {
             structureChanged = true;
-            const seeded = seedInitialNodePosition(viewNode, index, viewNodes.length, mode, ringCounters, ringTotals);
+            const seeded = seedInitialNodePosition(
+                viewNode,
+                index,
+                connectedSlot,
+                connectedTotal,
+                mode,
+                ringCounters,
+                ringTotals
+            );
             x = seeded.x;
             y = seeded.y;
+        }
+        if (!viewNode.isOrphan) {
+            connectedSlot += 1;
         }
 
         nextIndexById.set(viewNode.id, nextNodes.length);
@@ -403,6 +481,8 @@ export function syncLayoutWithViewModel(
 
     /** @type {Array<LayoutEdge>} */
     const nextEdges = [];
+    let hashLow = 2166136261;
+    let hashHigh = 0x811c9dc5 ^ 0x9e3779b9;
     for (const edge of viewEdges) {
         const sourceIndex = nextIndexById.get(edge.sourceId);
         const targetIndex = nextIndexById.get(edge.targetId);
@@ -414,24 +494,39 @@ export function syncLayoutWithViewModel(
             targetIndex,
             weight: edge.weight,
         });
+        hashLow = foldEdgeIntoHash(hashLow, edge.sourceId, edge.targetId, edge.weight, 16777619);
+        hashHigh = foldEdgeIntoHash(hashHigh, edge.targetId, edge.sourceId, edge.weight, 2246822519);
     }
 
     layout.mode = mode;
     layout.nodes = nextNodes;
     layout.nodeIndexById = nextIndexById;
     layout.edges = nextEdges;
+    layout.edgeHashLow = hashLow >>> 0;
+    layout.edgeHashHigh = hashHigh >>> 0;
 
-    const nextEdgeSignature = buildEdgeSignature(layout);
-    const topologyChanged = structureChanged || previousEdgeSignature !== nextEdgeSignature;
+    const topologyChanged =
+        structureChanged ||
+        previousEdgeCount !== nextEdges.length ||
+        previousEdgeHashLow !== layout.edgeHashLow ||
+        previousEdgeHashHigh !== layout.edgeHashHigh;
 
     if (nextNodes.length === 0) {
         layout.alpha = 0;
         layout.settled = true;
     } else if (topologyChanged) {
-        reheatLayout(layout, preservePositions ? 0.6 : 0.95);
+        reheatLayout(layout, preservePositions ? 0.55 : 0.95);
     }
 
     return { topologyChanged };
+}
+
+/**
+ * Releases reusable typed-array scratch buffers held by `layout` during memory trims.
+ * @param {GraphLayoutState} layout Layout state.
+ */
+export function trimLayoutScratchBuffers(layout) {
+    layout.scratch = null;
 }
 
 /**
@@ -469,40 +564,110 @@ export function zoomCameraAtScreenPoint(camera, viewport, screenX, screenY, fact
 }
 
 /**
- * Applies `O(N log N)` Barnes-Hut quadtree repulsion forces for large graphs (`N > 160`).
+ * Allocates one flat quadtree cell inside `scratch`, growing typed arrays dynamically if full.
+ * @param {LayoutScratchBuffers} scratch Reusable scratch buffers.
+ * @param {number} cellIndex Index to allocate.
+ * @param {number} originX Cell center X.
+ * @param {number} originY Cell center Y.
+ * @param {number} halfSize Cell half-width.
+ */
+function allocateQuadtreeCell(scratch, cellIndex, originX, originY, halfSize) {
+    if (cellIndex >= scratch.qtCapacity) {
+        growQuadtreeBuffers(scratch, Math.max(scratch.qtCapacity * 2, cellIndex + 64));
+    }
+    scratch.qtOriginX[cellIndex] = originX;
+    scratch.qtOriginY[cellIndex] = originY;
+    scratch.qtHalfSize[cellIndex] = halfSize;
+    scratch.qtCenterX[cellIndex] = 0;
+    scratch.qtCenterY[cellIndex] = 0;
+    scratch.qtMass[cellIndex] = 0;
+    scratch.qtNodeIndex[cellIndex] = -1;
+    const base = cellIndex * 4;
+    scratch.qtChildren[base] = -1;
+    scratch.qtChildren[base + 1] = -1;
+    scratch.qtChildren[base + 2] = -1;
+    scratch.qtChildren[base + 3] = -1;
+}
+
+/**
+ * Applies `O(N log N)` inverse-distance (`1/d`) Barnes-Hut repulsion using flat typed arrays
+ * with zero per-frame JS object allocations and no inner-loop `Math.sqrt`.
  * @param {Array<LayoutNode>} nodes Active layout nodes.
+ * @param {LayoutScratchBuffers} scratch Reusable typed-array buffers.
  * @param {number} stepFactor Combined alpha and frame delta factor.
  */
-function applyBarnesHutRepulsionForces(nodes, stepFactor) {
-    const root = buildQuadtree(nodes);
-    if (root === null) {
+function applyBarnesHutRepulsionForces(nodes, scratch, stepFactor) {
+    const cellCount = buildFlatQuadtree(nodes, scratch);
+    if (cellCount <= 0) {
         return;
     }
 
+    const qtCenterX = scratch.qtCenterX;
+    const qtCenterY = scratch.qtCenterY;
+    const qtHalfSize = scratch.qtHalfSize;
+    const qtMass = scratch.qtMass;
+    const qtNodeIndex = scratch.qtNodeIndex;
+    const qtChildren = scratch.qtChildren;
+    let stack = scratch.qtStack;
+
+    const repulsionBase = REPULSION_STRENGTH * stepFactor;
+
     for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex += 1) {
         const node = nodes[nodeIndex];
-        const stack = [root];
-        while (stack.length > 0) {
-            const cell = stack.pop();
-            if (!cell || cell.mass === 0) {
+        let stackTop = 0;
+        stack[stackTop] = 0;
+        stackTop += 1;
+
+        while (stackTop > 0) {
+            stackTop -= 1;
+            const cellIndex = stack[stackTop];
+            const mass = qtMass[cellIndex];
+            if (mass === 0) {
                 continue;
             }
-            if (cell.nodeIndex === nodeIndex && cell.children === null) {
+            const childBase = cellIndex * 4;
+            const hasChildren =
+                qtChildren[childBase] !== -1 ||
+                qtChildren[childBase + 1] !== -1 ||
+                qtChildren[childBase + 2] !== -1 ||
+                qtChildren[childBase + 3] !== -1;
+
+            if (!hasChildren && mass === 1 && qtNodeIndex[cellIndex] === nodeIndex) {
                 continue;
             }
-            const deltaX = node.x - cell.centerOfMassX;
-            const deltaY = node.y - cell.centerOfMassY;
-            const distanceSquared = deltaX * deltaX + deltaY * deltaY + 16;
-            const width = cell.halfSize * 2;
-            if (cell.children === null || (width * width) / distanceSquared < BARNES_HUT_THETA * BARNES_HUT_THETA) {
-                const distance = Math.sqrt(distanceSquared);
-                const force = (REPULSION_STRENGTH * cell.mass * stepFactor) / distanceSquared;
-                node.velocityX += (deltaX / distance) * force;
-                node.velocityY += (deltaY / distance) * force;
+
+            let deltaX = node.x - qtCenterX[cellIndex];
+            let deltaY = node.y - qtCenterY[cellIndex];
+            let distanceSquared = deltaX * deltaX + deltaY * deltaY;
+
+            if (!hasChildren && distanceSquared < 1e-6) {
+                // Coincident multi-node leaf at MAX_QUADTREE_DEPTH: deterministic radial nudge.
+                const angle = hashIdToAngle(node.id) + nodeIndex * 0.6180339;
+                deltaX = Math.cos(angle) * 0.75;
+                deltaY = Math.sin(angle) * 0.75;
+                distanceSquared = deltaX * deltaX + deltaY * deltaY;
+            }
+
+            const width = qtHalfSize[cellIndex] * 2;
+            if (!hasChildren || (width * width) < BARNES_HUT_THETA_SQ * (distanceSquared + REPULSION_SOFTENING_SQ)) {
+                const effectiveMass = !hasChildren && qtNodeIndex[cellIndex] === nodeIndex ? mass - 1 : mass;
+                if (effectiveMass > 0) {
+                    const invDistSq = (repulsionBase * effectiveMass) / (distanceSquared + REPULSION_SOFTENING_SQ);
+                    node.velocityX += deltaX * invDistSq;
+                    node.velocityY += deltaY * invDistSq;
+                }
             } else {
-                for (const child of cell.children) {
-                    if (child !== null) {
-                        stack.push(child);
+                if (stackTop + 4 >= stack.length) {
+                    const grown = new Int32Array(stack.length * 2);
+                    grown.set(stack);
+                    scratch.qtStack = grown;
+                    stack = grown;
+                }
+                for (let quadrant = 0; quadrant < 4; quadrant += 1) {
+                    const childCell = qtChildren[childBase + quadrant];
+                    if (childCell !== -1) {
+                        stack[stackTop] = childCell;
+                        stackTop += 1;
                     }
                 }
             }
@@ -511,39 +676,8 @@ function applyBarnesHutRepulsionForces(nodes, stepFactor) {
 }
 
 /**
- * Resolves overlapping node circles via gentle pairwise separation.
- * @param {Array<LayoutNode>} nodes Active layout nodes.
- * @param {number} stepFactor Combined alpha and frame delta factor.
- */
-function applyCollisionForces(nodes, stepFactor) {
-    if (nodes.length > BARNES_HUT_THRESHOLD * 2) {
-        return;
-    }
-    for (let firstIndex = 0; firstIndex < nodes.length; firstIndex += 1) {
-        const firstNode = nodes[firstIndex];
-        for (let secondIndex = firstIndex + 1; secondIndex < nodes.length; secondIndex += 1) {
-            const secondNode = nodes[secondIndex];
-            const deltaX = secondNode.x - firstNode.x;
-            const deltaY = secondNode.y - firstNode.y;
-            const minDistance = firstNode.radius + secondNode.radius + 8;
-            const distanceSquared = deltaX * deltaX + deltaY * deltaY;
-            if (distanceSquared >= minDistance * minDistance) {
-                continue;
-            }
-            const distance = Math.sqrt(distanceSquared) || 0.01;
-            const overlap = (minDistance - distance) * COLLISION_STRENGTH * stepFactor;
-            const unitX = deltaX / distance;
-            const unitY = deltaY / distance;
-            firstNode.velocityX -= unitX * overlap * 0.5;
-            firstNode.velocityY -= unitY * overlap * 0.5;
-            secondNode.velocityX += unitX * overlap * 0.5;
-            secondNode.velocityY += unitY * overlap * 0.5;
-        }
-    }
-}
-
-/**
- * Applies Hooke spring forces along all visible edges.
+ * Applies degree-normalized, degree-weighted Hooke spring forces along all visible edges so hubs
+ * remain stable while leaf clusters radiate cleanly into constellations and dandelion spokes.
  * @param {Array<LayoutNode>} nodes Active layout nodes.
  * @param {ReadonlyArray<LayoutEdge>} edges Active layout edges.
  * @param {number} stepFactor Combined alpha and frame delta factor.
@@ -552,40 +686,64 @@ function applyEdgeSpringForces(nodes, edges, stepFactor) {
     for (const edge of edges) {
         const sourceNode = nodes[edge.sourceIndex];
         const targetNode = nodes[edge.targetIndex];
-        const deltaX = targetNode.x - sourceNode.x;
-        const deltaY = targetNode.y - sourceNode.y;
-        const distance = Math.sqrt(deltaX * deltaX + deltaY * deltaY) || 0.01;
+        let deltaX = targetNode.x - sourceNode.x;
+        let deltaY = targetNode.y - sourceNode.y;
+        let distance = Math.sqrt(deltaX * deltaX + deltaY * deltaY);
+        if (distance < 0.01) {
+            const angle = hashIdToAngle(sourceNode.id);
+            deltaX = Math.cos(angle) * 0.5;
+            deltaY = Math.sin(angle) * 0.5;
+            distance = 0.5;
+        }
+
         const restLength =
-            LINK_DISTANCE_BASE + (sourceNode.radius + targetNode.radius) * 1.1;
-        const weightBoost = 1 + Math.min(0.6, Math.log2(Math.max(1, edge.weight)) * 0.2);
+            LINK_DISTANCE_BASE + (sourceNode.radius + targetNode.radius) * 1.8;
+        const minDegree = Math.max(1, Math.min(sourceNode.degree, targetNode.degree));
+        const degreeScale = 1 / Math.pow(minDegree, 0.72);
+        const weightBoost = 1 + Math.min(0.45, Math.log2(Math.max(1, edge.weight)) * 0.16);
         const displacement = distance - restLength;
-        const force = displacement * LINK_STRENGTH_BASE * weightBoost * stepFactor;
+        const force = displacement * LINK_STRENGTH_BASE * degreeScale * weightBoost * stepFactor;
         const impulseX = (deltaX / distance) * force;
         const impulseY = (deltaY / distance) * force;
-        sourceNode.velocityX += impulseX;
-        sourceNode.velocityY += impulseY;
-        targetNode.velocityX -= impulseX;
-        targetNode.velocityY -= impulseY;
+
+        const sourceDegree = Math.max(1, sourceNode.degree);
+        const targetDegree = Math.max(1, targetNode.degree);
+        const sourceShare = Math.max(
+            0.12,
+            Math.min(0.88, targetDegree / (sourceDegree + targetDegree))
+        );
+        const targetShare = 1 - sourceShare;
+
+        sourceNode.velocityX += impulseX * sourceShare;
+        sourceNode.velocityY += impulseY * sourceShare;
+        targetNode.velocityX -= impulseX * targetShare;
+        targetNode.velocityY -= impulseY * targetShare;
     }
 }
 
 /**
- * Applies exact `O(N^2)` pairwise repulsion for small and medium graphs (`N <= 160`).
+ * Applies exact `O(N^2)` inverse-distance (`1/d`) pairwise repulsion for small graphs (`N <= 128`).
  * @param {Array<LayoutNode>} nodes Active layout nodes.
  * @param {number} stepFactor Combined alpha and frame delta factor.
  */
 function applyExactRepulsionForces(nodes, stepFactor) {
+    const repulsionBase = REPULSION_STRENGTH * stepFactor;
     for (let firstIndex = 0; firstIndex < nodes.length; firstIndex += 1) {
         const firstNode = nodes[firstIndex];
         for (let secondIndex = firstIndex + 1; secondIndex < nodes.length; secondIndex += 1) {
             const secondNode = nodes[secondIndex];
-            const deltaX = secondNode.x - firstNode.x;
-            const deltaY = secondNode.y - firstNode.y;
-            const distanceSquared = deltaX * deltaX + deltaY * deltaY + 16;
-            const distance = Math.sqrt(distanceSquared);
-            const force = (REPULSION_STRENGTH * stepFactor) / distanceSquared;
-            const impulseX = (deltaX / distance) * force;
-            const impulseY = (deltaY / distance) * force;
+            let deltaX = secondNode.x - firstNode.x;
+            let deltaY = secondNode.y - firstNode.y;
+            let distanceSquared = deltaX * deltaX + deltaY * deltaY;
+            if (distanceSquared < 1e-6) {
+                const angle = hashIdToAngle(firstNode.id) + secondIndex * 0.6180339;
+                deltaX = Math.cos(angle) * 0.75;
+                deltaY = Math.sin(angle) * 0.75;
+                distanceSquared = deltaX * deltaX + deltaY * deltaY;
+            }
+            const invDistSq = repulsionBase / (distanceSquared + REPULSION_SOFTENING_SQ);
+            const impulseX = deltaX * invDistSq;
+            const impulseY = deltaY * invDistSq;
             firstNode.velocityX -= impulseX;
             firstNode.velocityY -= impulseY;
             secondNode.velocityX += impulseX;
@@ -595,7 +753,7 @@ function applyExactRepulsionForces(nodes, stepFactor) {
 }
 
 /**
- * Applies centering gravity and optional concentric local hop-ring guidance.
+ * Applies gentle scale-invariant centering gravity and optional concentric local hop-ring guidance.
  * @param {Array<LayoutNode>} nodes Active layout nodes.
  * @param {"global" | "local"} mode Active graph mode.
  * @param {number} stepFactor Combined alpha and frame delta factor.
@@ -603,8 +761,8 @@ function applyExactRepulsionForces(nodes, stepFactor) {
 function applyGravityAndRingForces(nodes, mode, stepFactor) {
     for (const node of nodes) {
         if (mode === "local" && node.isCenter) {
-            node.velocityX += -node.x * 0.18 * stepFactor;
-            node.velocityY += -node.y * 0.18 * stepFactor;
+            node.velocityX += -node.x * 0.22 * stepFactor;
+            node.velocityY += -node.y * 0.22 * stepFactor;
             continue;
         }
 
@@ -625,64 +783,275 @@ function applyGravityAndRingForces(nodes, mode, stepFactor) {
 }
 
 /**
- * Builds a compact string signature over the layout's active edge endpoints.
- * @param {GraphLayoutState} layout Layout state.
- * @returns {string}
+ * Resolves overlapping node circles across all graph sizes in `O(N)` expected time via a
+ * reusable uniform spatial hash grid.
+ * @param {GraphLayoutState} layout Active layout state.
+ * @param {number} stepFactor Combined alpha and frame delta factor.
  */
-function buildEdgeSignature(layout) {
-    if (layout.edges.length === 0) {
-        return "";
+function applySpatialCollisionForces(layout, stepFactor) {
+    const nodes = layout.nodes;
+    const nodeCount = nodes.length;
+    if (nodeCount < 2) {
+        return;
     }
-    /** @type {Array<string>} */
-    const parts = [];
-    for (const edge of layout.edges) {
-        const sourceId = layout.nodes[edge.sourceIndex]?.id ?? "";
-        const targetId = layout.nodes[edge.targetIndex]?.id ?? "";
-        parts.push(`${sourceId}>${targetId}:${edge.weight}`);
+
+    const scratch = ensureScratchBuffers(layout, nodeCount);
+    const gridHeads = scratch.gridHeads;
+    const gridNext = scratch.gridNext;
+    const gridCellX = scratch.gridCellX;
+    const gridCellY = scratch.gridCellY;
+    gridHeads.fill(-1);
+
+    const cellSize = MAX_NODE_RADIUS * 2 + COLLISION_GAP;
+    const invCellSize = 1 / cellSize;
+
+    for (let index = 0; index < nodeCount; index += 1) {
+        const node = nodes[index];
+        const cellX = Math.floor(node.x * invCellSize);
+        const cellY = Math.floor(node.y * invCellSize);
+        gridCellX[index] = cellX;
+        gridCellY[index] = cellY;
+        const bucket = hashGridCell(cellX, cellY);
+        gridNext[index] = gridHeads[bucket];
+        gridHeads[bucket] = index;
     }
-    return parts.join("|");
+
+    const strength = COLLISION_STRENGTH * stepFactor;
+    for (let firstIndex = 0; firstIndex < nodeCount; firstIndex += 1) {
+        const firstNode = nodes[firstIndex];
+        const baseCellX = gridCellX[firstIndex];
+        const baseCellY = gridCellY[firstIndex];
+
+        for (let offsetY = -1; offsetY <= 1; offsetY += 1) {
+            const neighborCellY = baseCellY + offsetY;
+            for (let offsetX = -1; offsetX <= 1; offsetX += 1) {
+                const neighborCellX = baseCellX + offsetX;
+                const bucket = hashGridCell(neighborCellX, neighborCellY);
+                let secondIndex = gridHeads[bucket];
+                let probes = 0;
+                while (secondIndex !== -1 && probes < MAX_COLLISION_CELL_PROBES) {
+                    probes += 1;
+                    if (
+                        secondIndex > firstIndex &&
+                        gridCellX[secondIndex] === neighborCellX &&
+                        gridCellY[secondIndex] === neighborCellY
+                    ) {
+                        const secondNode = nodes[secondIndex];
+                        let deltaX = secondNode.x - firstNode.x;
+                        let deltaY = secondNode.y - firstNode.y;
+                        const minDistance = firstNode.radius + secondNode.radius + COLLISION_GAP;
+                        const distanceSquared = deltaX * deltaX + deltaY * deltaY;
+                        if (distanceSquared < minDistance * minDistance) {
+                            let distance = Math.sqrt(distanceSquared);
+                            if (distance < 0.01) {
+                                const angle = hashIdToAngle(firstNode.id) + secondIndex * 0.6180339;
+                                deltaX = Math.cos(angle);
+                                deltaY = Math.sin(angle);
+                                distance = 1;
+                            }
+                            const overlap = (minDistance - distance) * strength;
+                            const pushX = (deltaX / distance) * overlap * 0.5;
+                            const pushY = (deltaY / distance) * overlap * 0.5;
+                            firstNode.velocityX -= pushX;
+                            firstNode.velocityY -= pushY;
+                            secondNode.velocityX += pushX;
+                            secondNode.velocityY += pushY;
+                        }
+                    }
+                    secondIndex = gridNext[secondIndex];
+                }
+            }
+        }
+    }
 }
 
 /**
- * Constructs a spatial Barnes-Hut quadtree covering all layout nodes.
+ * Builds the flat typed-array Barnes-Hut quadtree for all layout nodes.
  * @param {ReadonlyArray<LayoutNode>} nodes Active layout nodes.
- * @returns {QuadtreeNode | null}
+ * @param {LayoutScratchBuffers} scratch Reusable scratch buffers.
+ * @returns {number} Number of allocated quadtree cells.
  */
-function buildQuadtree(nodes) {
+function buildFlatQuadtree(nodes, scratch) {
     if (nodes.length === 0) {
-        return null;
+        return 0;
     }
+
     let minX = Number.POSITIVE_INFINITY;
     let maxX = Number.NEGATIVE_INFINITY;
     let minY = Number.POSITIVE_INFINITY;
     let maxY = Number.NEGATIVE_INFINITY;
 
     for (const node of nodes) {
-        minX = Math.min(minX, node.x);
-        maxX = Math.max(maxX, node.x);
-        minY = Math.min(minY, node.y);
-        maxY = Math.max(maxY, node.y);
+        if (node.x < minX) {
+            minX = node.x;
+        }
+        if (node.x > maxX) {
+            maxX = node.x;
+        }
+        if (node.y < minY) {
+            minY = node.y;
+        }
+        if (node.y > maxY) {
+            maxY = node.y;
+        }
     }
 
     const centerX = (minX + maxX) * 0.5;
     const centerY = (minY + maxY) * 0.5;
     const halfSize = Math.max(64, Math.max(maxX - minX, maxY - minY) * 0.55);
-    /** @type {QuadtreeNode} */
-    const root = {
-        centerOfMassX: 0,
-        centerOfMassY: 0,
-        children: null,
-        halfSize,
-        mass: 0,
-        nodeIndex: -1,
-        originX: centerX,
-        originY: centerY,
-    };
+
+    allocateQuadtreeCell(scratch, 0, centerX, centerY, halfSize);
+    let nextCellIndex = 1;
 
     for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex += 1) {
-        insertNodeIntoQuadtree(root, nodes, nodeIndex, 0);
+        nextCellIndex = insertNodeIntoFlatQuadtree(scratch, nodes, 0, nodeIndex, 0, nextCellIndex);
     }
-    return root;
+    return nextCellIndex;
+}
+
+/**
+ * Ensures the quadrant child covering `(x, y)` exists inside `parentCellIndex`.
+ * @param {LayoutScratchBuffers} scratch Reusable scratch buffers.
+ * @param {number} parentCellIndex Parent cell index.
+ * @param {number} x Node X coordinate.
+ * @param {number} y Node Y coordinate.
+ * @param {number} nextCellIndex Next free cell slot.
+ * @returns {{ allocated: boolean, childIndex: number, nextFreeCell: number }}
+ */
+function ensureQuadrantChildCell(scratch, parentCellIndex, x, y, nextCellIndex) {
+    const originX = scratch.qtOriginX[parentCellIndex];
+    const originY = scratch.qtOriginY[parentCellIndex];
+    const isEast = x >= originX ? 1 : 0;
+    const isSouth = y >= originY ? 2 : 0;
+    const slotOffset = parentCellIndex * 4 + isEast + isSouth;
+    const existing = scratch.qtChildren[slotOffset];
+    if (existing !== -1) {
+        return { allocated: false, childIndex: existing, nextFreeCell: nextCellIndex };
+    }
+    const childHalfSize = scratch.qtHalfSize[parentCellIndex] * 0.5;
+    const childIndex = nextCellIndex;
+    allocateQuadtreeCell(
+        scratch,
+        childIndex,
+        originX + (isEast ? childHalfSize : -childHalfSize),
+        originY + (isSouth ? childHalfSize : -childHalfSize),
+        childHalfSize
+    );
+    // Re-read slotOffset after potential growQuadtreeBuffers reallocation.
+    scratch.qtChildren[slotOffset] = childIndex;
+    return { allocated: true, childIndex, nextFreeCell: nextCellIndex + 1 };
+}
+
+/**
+ * Ensures `layout.scratch` has typed arrays sized for at least `nodeCount` nodes.
+ * @param {GraphLayoutState} layout Layout state.
+ * @param {number} nodeCount Current node count.
+ * @returns {LayoutScratchBuffers}
+ */
+function ensureScratchBuffers(layout, nodeCount) {
+    const requiredCapacity = Math.max(256, nodeCount * 4 + 64);
+    let scratch = layout.scratch;
+    if (scratch === null) {
+        scratch = {
+            gridCellX: new Int32Array(Math.max(16, nodeCount)),
+            gridCellY: new Int32Array(Math.max(16, nodeCount)),
+            gridHeads: new Int32Array(GRID_TABLE_SIZE),
+            gridNext: new Int32Array(Math.max(16, nodeCount)),
+            qtCapacity: requiredCapacity,
+            qtCenterX: new Float64Array(requiredCapacity),
+            qtCenterY: new Float64Array(requiredCapacity),
+            qtChildren: new Int32Array(requiredCapacity * 4),
+            qtHalfSize: new Float64Array(requiredCapacity),
+            qtMass: new Float64Array(requiredCapacity),
+            qtNodeIndex: new Int32Array(requiredCapacity),
+            qtOriginX: new Float64Array(requiredCapacity),
+            qtOriginY: new Float64Array(requiredCapacity),
+            qtStack: new Int32Array(128),
+        };
+        layout.scratch = scratch;
+        return scratch;
+    }
+
+    if (scratch.gridNext.length < nodeCount) {
+        const nextLen = Math.max(nodeCount, scratch.gridNext.length * 2);
+        scratch.gridCellX = new Int32Array(nextLen);
+        scratch.gridCellY = new Int32Array(nextLen);
+        scratch.gridNext = new Int32Array(nextLen);
+    }
+    if (scratch.qtCapacity < requiredCapacity) {
+        growQuadtreeBuffers(scratch, requiredCapacity);
+    }
+    return scratch;
+}
+
+/**
+ * Folds one edge's endpoints and weight into a 32-bit FNV-1a streaming hash.
+ * @param {number} hash Current hash state.
+ * @param {string} firstId First endpoint ID.
+ * @param {string} secondId Second endpoint ID.
+ * @param {number} weight Edge multiplicity.
+ * @param {number} prime Multiplicative prime.
+ * @returns {number}
+ */
+function foldEdgeIntoHash(hash, firstId, secondId, weight, prime) {
+    let next = hash;
+    for (let index = 0; index < firstId.length; index += 1) {
+        next ^= firstId.charCodeAt(index);
+        next = Math.imul(next, prime);
+    }
+    next ^= 62;
+    next = Math.imul(next, prime);
+    for (let index = 0; index < secondId.length; index += 1) {
+        next ^= secondId.charCodeAt(index);
+        next = Math.imul(next, prime);
+    }
+    next ^= weight & 0xffff;
+    return Math.imul(next, prime);
+}
+
+/**
+ * Grows flat quadtree typed arrays in place preserving existing cells.
+ * @param {LayoutScratchBuffers} scratch Scratch container.
+ * @param {number} nextCapacity New cell capacity.
+ */
+function growQuadtreeBuffers(scratch, nextCapacity) {
+    const nextCenterX = new Float64Array(nextCapacity);
+    const nextCenterY = new Float64Array(nextCapacity);
+    const nextOriginX = new Float64Array(nextCapacity);
+    const nextOriginY = new Float64Array(nextCapacity);
+    const nextHalfSize = new Float64Array(nextCapacity);
+    const nextMass = new Float64Array(nextCapacity);
+    const nextNodeIndex = new Int32Array(nextCapacity);
+    const nextChildren = new Int32Array(nextCapacity * 4);
+
+    nextCenterX.set(scratch.qtCenterX);
+    nextCenterY.set(scratch.qtCenterY);
+    nextOriginX.set(scratch.qtOriginX);
+    nextOriginY.set(scratch.qtOriginY);
+    nextHalfSize.set(scratch.qtHalfSize);
+    nextMass.set(scratch.qtMass);
+    nextNodeIndex.set(scratch.qtNodeIndex);
+    nextChildren.set(scratch.qtChildren);
+
+    scratch.qtCapacity = nextCapacity;
+    scratch.qtCenterX = nextCenterX;
+    scratch.qtCenterY = nextCenterY;
+    scratch.qtOriginX = nextOriginX;
+    scratch.qtOriginY = nextOriginY;
+    scratch.qtHalfSize = nextHalfSize;
+    scratch.qtMass = nextMass;
+    scratch.qtNodeIndex = nextNodeIndex;
+    scratch.qtChildren = nextChildren;
+}
+
+/**
+ * Hashes integer 2D spatial grid coordinates into `[0, GRID_TABLE_SIZE - 1]`.
+ * @param {number} cellX Integer grid X.
+ * @param {number} cellY Integer grid Y.
+ * @returns {number}
+ */
+function hashGridCell(cellX, cellY) {
+    return ((Math.imul(cellX, 73856093) ^ Math.imul(cellY, 19349663)) >>> 0) & GRID_TABLE_MASK;
 }
 
 /**
@@ -700,83 +1069,125 @@ function hashIdToAngle(identifier) {
 }
 
 /**
- * Inserts one node into a Barnes-Hut quadtree iteratively bounded by `MAX_QUADTREE_DEPTH`.
- * @param {QuadtreeNode} cell Current quadtree node.
- * @param {ReadonlyArray<LayoutNode>} nodes Layout nodes array.
- * @param {number} nodeIndex Index of node being inserted.
- * @param {number} depth Current subdivision depth.
+ * Inserts one node into the flat typed-array quadtree bounded by `MAX_QUADTREE_DEPTH`.
+ * @param {LayoutScratchBuffers} scratch Reusable scratch buffers.
+ * @param {ReadonlyArray<LayoutNode>} nodes Layout nodes.
+ * @param {number} rootCellIndex Starting cell index.
+ * @param {number} nodeIndex Node index to insert.
+ * @param {number} startDepth Starting depth.
+ * @param {number} nextCellIndex Next free cell slot.
+ * @returns {number} Updated next free cell slot.
  */
-function insertNodeIntoQuadtree(cell, nodes, nodeIndex, depth) {
+function insertNodeIntoFlatQuadtree(
+    scratch,
+    nodes,
+    rootCellIndex,
+    nodeIndex,
+    startDepth,
+    nextCellIndex
+) {
+    let cellIndex = rootCellIndex;
+    let depth = startDepth;
+    let freeCell = nextCellIndex;
     const node = nodes[nodeIndex];
-    const totalMass = cell.mass + 1;
-    cell.centerOfMassX = (cell.centerOfMassX * cell.mass + node.x) / totalMass;
-    cell.centerOfMassY = (cell.centerOfMassY * cell.mass + node.y) / totalMass;
-    cell.mass = totalMass;
 
-    if (cell.mass === 1) {
-        cell.nodeIndex = nodeIndex;
-        return;
-    }
+    while (true) {
+        const previousMass = scratch.qtMass[cellIndex];
+        const totalMass = previousMass + 1;
+        scratch.qtCenterX[cellIndex] =
+            (scratch.qtCenterX[cellIndex] * previousMass + node.x) / totalMass;
+        scratch.qtCenterY[cellIndex] =
+            (scratch.qtCenterY[cellIndex] * previousMass + node.y) / totalMass;
+        scratch.qtMass[cellIndex] = totalMass;
 
-    if (depth >= MAX_QUADTREE_DEPTH) {
-        return;
-    }
-
-    if (cell.children === null) {
-        cell.children = [null, null, null, null];
-        const previousIndex = cell.nodeIndex;
-        cell.nodeIndex = -1;
-        if (previousIndex >= 0) {
-            placeIntoChildQuadrant(cell, nodes, previousIndex, depth);
+        if (previousMass === 0) {
+            scratch.qtNodeIndex[cellIndex] = nodeIndex;
+            return freeCell;
         }
+        if (depth >= MAX_QUADTREE_DEPTH) {
+            return freeCell;
+        }
+
+        const existingNodeIndex = scratch.qtNodeIndex[cellIndex];
+        if (existingNodeIndex >= 0) {
+            scratch.qtNodeIndex[cellIndex] = -1;
+            freeCell = placeNodeIntoChildCell(
+                scratch,
+                nodes,
+                cellIndex,
+                existingNodeIndex,
+                depth,
+                freeCell
+            );
+        }
+
+        const childCell = ensureQuadrantChildCell(scratch, cellIndex, node.x, node.y, freeCell);
+        if (childCell.allocated) {
+            freeCell = childCell.nextFreeCell;
+        }
+        cellIndex = childCell.childIndex;
+        depth += 1;
     }
-    placeIntoChildQuadrant(cell, nodes, nodeIndex, depth);
 }
 
 /**
- * Places a node index into the appropriate quadrant child of a subdivided quadtree cell.
- * @param {QuadtreeNode} cell Subdivided parent cell.
- * @param {ReadonlyArray<LayoutNode>} nodes Layout nodes array.
- * @param {number} nodeIndex Node index to place.
- * @param {number} depth Current parent depth.
+ * Relocates a previously single-occupancy leaf node into its appropriate quadrant child.
+ * @param {LayoutScratchBuffers} scratch Reusable scratch buffers.
+ * @param {ReadonlyArray<LayoutNode>} nodes Layout nodes.
+ * @param {number} parentCellIndex Parent cell index.
+ * @param {number} displacedNodeIndex Displaced leaf node index.
+ * @param {number} parentDepth Depth of `parentCellIndex`.
+ * @param {number} nextCellIndex Next free cell slot.
+ * @returns {number} Updated next free cell slot.
  */
-function placeIntoChildQuadrant(cell, nodes, nodeIndex, depth) {
-    if (cell.children === null) {
-        return;
-    }
-    const node = nodes[nodeIndex];
-    const isEast = node.x >= cell.originX ? 1 : 0;
-    const isSouth = node.y >= cell.originY ? 2 : 0;
-    const quadrantIndex = isEast + isSouth;
-    let child = cell.children[quadrantIndex];
-    if (child === null) {
-        const childHalfSize = cell.halfSize * 0.5;
-        child = {
-            centerOfMassX: 0,
-            centerOfMassY: 0,
-            children: null,
-            halfSize: childHalfSize,
-            mass: 0,
-            nodeIndex: -1,
-            originX: cell.originX + (isEast ? childHalfSize : -childHalfSize),
-            originY: cell.originY + (isSouth ? childHalfSize : -childHalfSize),
-        };
-        cell.children[quadrantIndex] = child;
-    }
-    insertNodeIntoQuadtree(child, nodes, nodeIndex, depth + 1);
+function placeNodeIntoChildCell(
+    scratch,
+    nodes,
+    parentCellIndex,
+    displacedNodeIndex,
+    parentDepth,
+    nextCellIndex
+) {
+    const displaced = nodes[displacedNodeIndex];
+    const child = ensureQuadrantChildCell(
+        scratch,
+        parentCellIndex,
+        displaced.x,
+        displaced.y,
+        nextCellIndex
+    );
+    const freeAfterAlloc = child.allocated ? child.nextFreeCell : nextCellIndex;
+    return insertNodeIntoFlatQuadtree(
+        scratch,
+        nodes,
+        child.childIndex,
+        displacedNodeIndex,
+        parentDepth + 1,
+        freeAfterAlloc
+    );
 }
 
 /**
- * Deterministically seeds initial coordinates for a newly introduced node.
+ * Deterministically seeds initial coordinates for a newly introduced node with generous
+ * open-constellation spacing so connected clusters and orphans start separated cleanly.
  * @param {GraphViewNode} viewNode Visible node metadata.
  * @param {number} index Position in node array.
- * @param {number} totalCount Total visible nodes.
+ * @param {number} connectedSlot Index among non-orphan nodes.
+ * @param {number} connectedTotal Total non-orphan nodes.
  * @param {"global" | "local"} mode Active graph mode.
  * @param {Map<number, number>} ringCounters Per-ring placement counter.
  * @param {Map<number, number>} ringTotals Per-ring total node count.
  * @returns {{ x: number, y: number }}
  */
-function seedInitialNodePosition(viewNode, index, totalCount, mode, ringCounters, ringTotals) {
+function seedInitialNodePosition(
+    viewNode,
+    index,
+    connectedSlot,
+    connectedTotal,
+    mode,
+    ringCounters,
+    ringTotals
+) {
     if (mode === "local") {
         if (viewNode.isCenter) {
             return { x: 0, y: 0 };
@@ -793,18 +1204,18 @@ function seedInitialNodePosition(viewNode, index, totalCount, mode, ringCounters
         };
     }
 
-    const baseSpread = Math.max(24, Math.sqrt(Math.max(1, totalCount)) * 18);
+    const connectedOuterRadius = Math.max(60, Math.sqrt(Math.max(1, connectedTotal)) * 42);
     if (viewNode.isOrphan) {
         const angle = hashIdToAngle(viewNode.id);
-        const orphanRadius = baseSpread * 1.45 + (index % 7) * 14;
+        const orphanRadius = connectedOuterRadius + 95 + (index % 9) * 24;
         return {
             x: Math.cos(angle) * orphanRadius,
             y: Math.sin(angle) * orphanRadius,
         };
     }
 
-    const spiralRadius = Math.sqrt(index + 1) * 26;
-    const spiralAngle = index * GOLDEN_ANGLE_RADIANS;
+    const spiralRadius = Math.sqrt(connectedSlot + 1) * 42;
+    const spiralAngle = connectedSlot * GOLDEN_ANGLE_RADIANS;
     return {
         x: Math.cos(spiralAngle) * spiralRadius,
         y: Math.sin(spiralAngle) * spiralRadius,

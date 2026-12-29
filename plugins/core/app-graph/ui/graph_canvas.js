@@ -5,14 +5,14 @@
  * Interactive HiDPI Canvas 2D renderer and pointer/touch/keyboard controller for the optional
  * Core `app-graph` Tile Window.
  *
- * Encodes populated nodes (solid circles), `block_count == 0` stubs (dashed hollow circles),
- * orphans (solid diamonds), orphan stubs (dashed hollow diamonds), local-graph centers
- * (accent double halo), and `inline` (solid) vs `field_ref` (dashed) edges using live
- * `STRAT-UI` Tier 2 palette tokens.
+ * Uses frustum-culled batched edge passes, Z-ordered crisp node rendering (populated solid
+ * circles, dashed `block_count == 0` stubs, orphan diamonds, local center rings), smooth
+ * zoom-faded AABB-decluttered labels, and live `STRAT-UI` Tier 2 palette tokens.
  */
 
 import {
     MIN_CAMERA_ZOOM,
+    computeNodeScreenRadius,
     createInitialCamera,
     createLayoutState,
     fitCameraToBounds,
@@ -22,10 +22,10 @@ import {
     settleLayoutSynchronously,
     stepLayoutSimulation,
     syncLayoutWithViewModel,
-    worldToScreen,
+    trimLayoutScratchBuffers,
     zoomCameraAtScreenPoint,
 } from "./graph_layout.js";
-import { isReducedMotionActive, withResolvedAlpha } from "./graph_theme.js";
+import { isReducedMotionActive } from "./graph_theme.js";
 
 /** @typedef {import("./graph_layout.js").GraphCamera} GraphCamera */
 /** @typedef {import("./graph_layout.js").GraphLayoutState} GraphLayoutState */
@@ -35,10 +35,47 @@ import { isReducedMotionActive, withResolvedAlpha } from "./graph_theme.js";
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
 /** @typedef {import("./graph_theme.js").GraphThemePalette} GraphThemePalette */
 
+/**
+ * @typedef {{
+ *   alpha: number,
+ *   emphasis: boolean,
+ *   height: number,
+ *   id: string,
+ *   label: string,
+ *   priority: number,
+ *   radiusPx: number,
+ *   screenX: number,
+ *   screenY: number,
+ *   width: number,
+ * }} LabelCandidate
+ */
+
+/**
+ * @typedef {{
+ *   isDimmed: boolean,
+ *   isFocused: boolean,
+ *   isHovered: boolean,
+ *   isNeighbor: boolean,
+ *   isSelected: boolean,
+ *   layoutNode: LayoutNode,
+ *   radiusPx: number,
+ *   screenX: number,
+ *   screenY: number,
+ *   viewNode: GraphViewNode,
+ * }} ProjectedNode
+ */
+
 const DOUBLE_CLICK_THRESHOLD_MS = 320;
 const DRAG_ACTIVATION_DISTANCE_PX = 4;
-const LABEL_MAX_CHARS = 28;
-const LABEL_ZOOM_THRESHOLD = 0.62;
+const LABEL_BUCKET_SIZE_PX = 64;
+const LABEL_EXACT_MEASURE_LIMIT = 250;
+const LABEL_HUB_ZOOM_START = 0.46;
+const LABEL_MAX_CHARS_COMPACT = 26;
+const LABEL_MAX_CHARS_ZOOMED = 34;
+const LABEL_PAD_X_PX = 5;
+const LABEL_PAD_Y_PX = 3;
+const LABEL_ZOOM_FULL = 1.08;
+const LABEL_ZOOM_START = 0.54;
 const WHEEL_ZOOM_STEP = 1.12;
 const ZOOM_BUTTON_FACTOR = 1.24;
 
@@ -50,6 +87,7 @@ const ZOOM_BUTTON_FACTOR = 1.24;
  *   getPalette: () => Readonly<GraphThemePalette>,
  *   globalObject: StratomiconGlobalObject & Record<string, any>,
  *   onNodeContextMenu: (node: GraphViewNode, clientX: number, clientY: number, event?: Event) => void,
+ *   onNodePinnedChanged?: (nodeId: string, pinned: boolean) => void,
  *   onOpenNode: (node: GraphViewNode, options: { newWindow: boolean }) => void,
  *   onPhysicsStateChanged?: (paused: boolean) => void,
  *   onSelectNode: (nodeId: string | null) => void,
@@ -62,6 +100,7 @@ export function createGraphCanvasController(options) {
         getPalette,
         globalObject,
         onNodeContextMenu,
+        onNodePinnedChanged,
         onOpenNode,
         onPhysicsStateChanged,
         onSelectNode,
@@ -70,7 +109,7 @@ export function createGraphCanvasController(options) {
     const canvasElement = documentObject.createElement("canvas");
     canvasElement.className = "app-graph-canvas";
     canvasElement.setAttribute("role", "img");
-    canvasElement.setAttribute("aria-label", "Interactive link graph canvas");
+    canvasElement.setAttribute("aria-label", "Interactive graph canvas");
 
     const tooltipElement = documentObject.createElement("div");
     tooltipElement.className = "app-graph-tooltip";
@@ -95,6 +134,8 @@ export function createGraphCanvasController(options) {
     /** @type {string | null} */
     let hoveredNodeId = null;
     /** @type {string | null} */
+    let tooltipNodeId = null;
+    /** @type {string | null} */
     let draggedNodeId = null;
     let draggingMoved = false;
     let dragPinnedOnMove = false;
@@ -105,21 +146,35 @@ export function createGraphCanvasController(options) {
     let lastPointerY = 0;
     let lastClickNodeId = null;
     let lastClickTimestampMs = 0;
+    /** @type {number | null} */
     let activePointerId = null;
     /** @type {Map<number, { x: number, y: number }>} */
     const activeTouchPoints = new Map();
     let previousPinchDistance = 0;
+    let isTileVisible = true;
     let disposed = false;
     let animationFrameId = null;
     let lastFrameTimestampMs = 0;
     let needsAutoFit = true;
     /** @type {Array<() => void>} */
     const disposers = [];
+    const edgeDrawBuffers = createEdgeDrawBuffers();
 
     const context2d = resolveCanvasContext(canvasElement);
 
+    const cancelScheduledFrame = () => {
+        if (
+            animationFrameId !== null &&
+            typeof globalObject?.cancelAnimationFrame === "function"
+        ) {
+            globalObject.cancelAnimationFrame(animationFrameId);
+        }
+        animationFrameId = null;
+        lastFrameTimestampMs = 0;
+    };
+
     const requestFrame = () => {
-        if (disposed || animationFrameId !== null) {
+        if (disposed || !isTileVisible || animationFrameId !== null) {
             return;
         }
         const scheduleRaf =
@@ -132,7 +187,8 @@ export function createGraphCanvasController(options) {
         }
         animationFrameId = scheduleRaf((timestampMs) => {
             animationFrameId = null;
-            if (disposed) {
+            if (disposed || !isTileVisible) {
+                lastFrameTimestampMs = 0;
                 return;
             }
             const deltaSeconds =
@@ -143,17 +199,19 @@ export function createGraphCanvasController(options) {
 
             const reducedMotion = isReducedMotionActive(documentObject, globalObject);
             if (reducedMotion && !layout.settled && !layout.paused) {
-                settleLayoutSynchronously(layout, 90);
-                if (needsAutoFit) {
-                    camera = fitCameraToBounds(layout, viewport);
-                    needsAutoFit = false;
+                if (draggedNodeId === null) {
+                    settleLayoutSynchronously(layout, 90, null);
+                    if (needsAutoFit) {
+                        camera = fitCameraToBounds(layout, viewport);
+                        needsAutoFit = false;
+                    }
                 }
-            } else {
+            } else if (!layout.paused && !layout.settled) {
                 stepLayoutSimulation(layout, deltaSeconds, draggedNodeId);
             }
             renderFrame();
 
-            if (!layout.paused && !layout.settled) {
+            if (!layout.paused && !layout.settled && (!reducedMotion || draggedNodeId === null)) {
                 requestFrame();
             } else {
                 lastFrameTimestampMs = 0;
@@ -162,10 +220,17 @@ export function createGraphCanvasController(options) {
     };
 
     const syncCanvasDimensions = () => {
-        const rect =
-            typeof container.getBoundingClientRect === "function"
-                ? container.getBoundingClientRect()
-                : { height: 360, width: 640 };
+        if (disposed) {
+            return;
+        }
+        const hasMeasure = typeof container.getBoundingClientRect === "function";
+        const rect = hasMeasure
+            ? container.getBoundingClientRect()
+            : { height: 360, width: 640 };
+        if (hasMeasure && rect.width <= 0 && rect.height <= 0) {
+            // Hidden tile (`display: none`): preserve existing viewport and pending auto-fit.
+            return;
+        }
         const nextWidth = Math.max(120, Math.round(rect.width || 640));
         const nextHeight = Math.max(120, Math.round(rect.height || 360));
         if (nextWidth === viewport.width && nextHeight === viewport.height) {
@@ -183,7 +248,7 @@ export function createGraphCanvasController(options) {
     };
 
     const renderFrame = () => {
-        if (disposed || context2d === null || currentViewModel === null) {
+        if (disposed || !isTileVisible || context2d === null || currentViewModel === null) {
             return;
         }
         const pixelRatio = Math.max(1, Math.min(2.5, Number(globalObject?.devicePixelRatio) || 1));
@@ -204,8 +269,8 @@ export function createGraphCanvasController(options) {
             focusNodeId !== null ? currentViewModel.neighborsById.get(focusNodeId) ?? null : null;
 
         drawEdges(context2d, {
+            buffers: edgeDrawBuffers,
             camera,
-            focusNeighbors,
             focusNodeId,
             layout,
             palette,
@@ -232,6 +297,7 @@ export function createGraphCanvasController(options) {
     };
 
     const hideTooltip = () => {
+        tooltipNodeId = null;
         tooltipElement.hidden = true;
     };
 
@@ -240,30 +306,34 @@ export function createGraphCanvasController(options) {
             hideTooltip();
             return;
         }
-        const titleRow = documentObject.createElement("div");
-        titleRow.className = "app-graph-tooltip-title";
-        titleRow.textContent = node.displayLabel;
+        if (tooltipNodeId !== node.id) {
+            tooltipNodeId = node.id;
+            const titleRow = documentObject.createElement("div");
+            titleRow.className = "app-graph-tooltip-title";
+            titleRow.textContent = node.displayLabel;
 
-        const metaRow = documentObject.createElement("div");
-        metaRow.className = "app-graph-tooltip-meta";
-        const statusParts = [
-            node.directive,
-            `${node.incomingLinkCount} in`,
-            `${node.outgoingLinkCount} out`,
-        ];
-        if (node.isStub) {
-            statusParts.push("Stub (0 blocks)");
+            const metaRow = documentObject.createElement("div");
+            metaRow.className = "app-graph-tooltip-meta";
+            const statusParts = [
+                node.directive,
+                `${node.incomingLinkCount} in`,
+                `${node.outgoingLinkCount} out`,
+            ];
+            if (node.isStub) {
+                statusParts.push("Stub (0 blocks)");
+            }
+            if (node.isOrphan) {
+                statusParts.push("Orphan (0 links)");
+            }
+            metaRow.textContent = statusParts.join(" · ");
+            tooltipElement.replaceChildren(titleRow, metaRow);
         }
-        if (node.isOrphan) {
-            statusParts.push("Orphan (0 links)");
-        }
-        metaRow.textContent = statusParts.join(" · ");
-
-        tooltipElement.replaceChildren(titleRow, metaRow);
         tooltipElement.hidden = false;
 
-        const clampedLeft = Math.max(8, Math.min(viewport.width - 210, screenX + 14));
-        const clampedTop = Math.max(8, Math.min(viewport.height - 64, screenY + 14));
+        const preferLeft = screenX > viewport.width - 230 ? screenX - 224 : screenX + 16;
+        const preferTop = screenY > viewport.height - 76 ? screenY - 58 : screenY + 16;
+        const clampedLeft = Math.max(8, Math.min(viewport.width - 210, preferLeft));
+        const clampedTop = Math.max(8, Math.min(viewport.height - 64, preferTop));
         tooltipElement.style.left = `${Math.round(clampedLeft)}px`;
         tooltipElement.style.top = `${Math.round(clampedTop)}px`;
     };
@@ -279,7 +349,19 @@ export function createGraphCanvasController(options) {
         };
     };
 
+    const clearPointerInteraction = () => {
+        draggedNodeId = null;
+        panningCanvas = false;
+        activePointerId = null;
+        draggingMoved = false;
+        dragPinnedOnMove = false;
+        canvasElement.classList.remove("is-dragging", "is-panning");
+    };
+
     const handlePointerDown = (event) => {
+        if (event.pointerType === "mouse" && event.button !== 0) {
+            return;
+        }
         if (event.button === 2) {
             return;
         }
@@ -288,8 +370,8 @@ export function createGraphCanvasController(options) {
             activeTouchPoints.set(event.pointerId, localPoint);
             if (activeTouchPoints.size === 2) {
                 previousPinchDistance = computeTouchPinchDistance(activeTouchPoints);
-                draggedNodeId = null;
-                panningCanvas = false;
+                clearPointerInteraction();
+                hideTooltip();
                 return;
             }
         }
@@ -368,12 +450,17 @@ export function createGraphCanvasController(options) {
                     layoutNode.y = worldPoint.y;
                     layoutNode.velocityX = 0;
                     layoutNode.velocityY = 0;
-                    if (dragPinnedOnMove) {
+                    if (dragPinnedOnMove && !layoutNode.pinned) {
                         layoutNode.pinned = true;
+                        onNodePinnedChanged?.(layoutNode.id, true);
                     }
-                    reheatLayout(layout, 0.25);
                     hideTooltip();
-                    requestFrame();
+                    if (!layout.paused && !isReducedMotionActive(documentObject, globalObject)) {
+                        reheatLayout(layout, 0.25);
+                        requestFrame();
+                    } else {
+                        renderFrame();
+                    }
                 }
             }
             lastPointerX = localPoint.x;
@@ -384,7 +471,10 @@ export function createGraphCanvasController(options) {
         if (panningCanvas && event.pointerId === activePointerId) {
             const deltaX = localPoint.x - lastPointerX;
             const deltaY = localPoint.y - lastPointerY;
-            if (Math.hypot(localPoint.x - pointerStartX, localPoint.y - pointerStartY) >= DRAG_ACTIVATION_DISTANCE_PX) {
+            if (
+                Math.hypot(localPoint.x - pointerStartX, localPoint.y - pointerStartY) >=
+                DRAG_ACTIVATION_DISTANCE_PX
+            ) {
                 draggingMoved = true;
             }
             camera.x -= deltaX / Math.max(MIN_CAMERA_ZOOM, camera.zoom);
@@ -426,15 +516,27 @@ export function createGraphCanvasController(options) {
             return;
         }
 
+        const isCancel = event.type === "pointercancel";
         const releasedNodeId = draggedNodeId;
         const wasDragging = draggingMoved;
         const wasPanning = panningCanvas;
 
-        draggedNodeId = null;
-        panningCanvas = false;
-        activePointerId = null;
-        draggingMoved = false;
-        canvasElement.classList.remove("is-dragging", "is-panning");
+        clearPointerInteraction();
+
+        if (isCancel) {
+            return;
+        }
+
+        if (wasDragging && releasedNodeId !== null && !layout.paused) {
+            if (isReducedMotionActive(documentObject, globalObject)) {
+                reheatLayout(layout, 0.18);
+                settleLayoutSynchronously(layout, 30, null);
+                renderFrame();
+            } else {
+                requestFrame();
+            }
+            return;
+        }
 
         if (!wasDragging) {
             if (releasedNodeId !== null && currentViewModel) {
@@ -480,9 +582,15 @@ export function createGraphCanvasController(options) {
     };
 
     const handleWheel = (event) => {
+        if (!Number.isFinite(event.deltaY) || event.deltaY === 0) {
+            return;
+        }
         event.preventDefault();
         const localPoint = toLocalCoords(event.clientX, event.clientY);
-        const factor = event.deltaY < 0 ? WHEEL_ZOOM_STEP : 1 / WHEEL_ZOOM_STEP;
+        const modeScale =
+            event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? 320 : 1;
+        const normalizedDelta = Math.max(-180, Math.min(180, event.deltaY * modeScale));
+        const factor = Math.pow(WHEEL_ZOOM_STEP, -normalizedDelta / 100);
         zoomCameraAtScreenPoint(camera, viewport, localPoint.x, localPoint.y, factor);
         renderFrame();
     };
@@ -607,13 +715,33 @@ export function createGraphCanvasController(options) {
         const layoutNode = layout.nodes[nodeIndex];
         camera.x = layoutNode.x;
         camera.y = layoutNode.y;
-        camera.zoom = Math.max(camera.zoom, 0.95);
+        camera.zoom = Math.max(camera.zoom, 1.05);
         renderFrame();
     };
 
     const setPaused = (paused) => {
         layout.paused = Boolean(paused);
         onPhysicsStateChanged?.(layout.paused);
+        if (layout.paused) {
+            cancelScheduledFrame();
+        } else if (!layout.settled) {
+            requestFrame();
+        }
+    };
+
+    const setVisible = (visible) => {
+        const nextVisible = Boolean(visible);
+        if (nextVisible === isTileVisible) {
+            return;
+        }
+        isTileVisible = nextVisible;
+        if (!isTileVisible) {
+            cancelScheduledFrame();
+            hideTooltip();
+            return;
+        }
+        syncCanvasDimensions();
+        renderFrame();
         if (!layout.paused && !layout.settled) {
             requestFrame();
         }
@@ -625,7 +753,7 @@ export function createGraphCanvasController(options) {
             return false;
         }
         layout.nodes[nodeIndex].pinned = !layout.nodes[nodeIndex].pinned;
-        if (!layout.nodes[nodeIndex].pinned) {
+        if (!layout.nodes[nodeIndex].pinned && !layout.paused) {
             reheatLayout(layout, 0.3);
             requestFrame();
         } else {
@@ -643,6 +771,7 @@ export function createGraphCanvasController(options) {
     registerListener(disposers, canvasElement, "pointermove", handlePointerMove);
     registerListener(disposers, canvasElement, "pointerup", handlePointerUp);
     registerListener(disposers, canvasElement, "pointercancel", handlePointerUp);
+    registerListener(disposers, canvasElement, "lostpointercapture", clearPointerInteraction);
     registerListener(disposers, canvasElement, "pointerleave", handlePointerLeave);
     registerListener(disposers, canvasElement, "wheel", handleWheel, { passive: false });
     registerListener(disposers, canvasElement, "contextmenu", handleContextMenu);
@@ -665,18 +794,14 @@ export function createGraphCanvasController(options) {
                 return;
             }
             disposed = true;
-            if (
-                animationFrameId !== null &&
-                typeof globalObject?.cancelAnimationFrame === "function"
-            ) {
-                globalObject.cancelAnimationFrame(animationFrameId);
-                animationFrameId = null;
-            }
+            cancelScheduledFrame();
             for (const runDisposer of disposers) {
                 runDisposer();
             }
             disposers.length = 0;
             activeTouchPoints.clear();
+            clearEdgeDrawBuffers(edgeDrawBuffers);
+            trimLayoutScratchBuffers(layout);
             canvasElement.remove();
             tooltipElement.remove();
             shapeKeyElement.remove();
@@ -694,7 +819,12 @@ export function createGraphCanvasController(options) {
             selectedNodeId = nextSelectedId;
             renderFrame();
         },
+        setVisible,
         toggleNodePin,
+        trimMemory() {
+            clearEdgeDrawBuffers(edgeDrawBuffers);
+            trimLayoutScratchBuffers(layout);
+        },
         update(nextViewModel, updateOptions) {
             currentViewModel = nextViewModel;
             cachedTopHubIds = new Set(nextViewModel.topHubs.map((hub) => hub.id));
@@ -714,12 +844,24 @@ export function createGraphCanvasController(options) {
                 { preservePositions: updateOptions.preservePositions }
             );
 
+            const preservePaused =
+                updateOptions.preservePositions !== false && layout.paused;
+
             if (updateOptions.autoFit || (!updateOptions.preservePositions && topologyChanged)) {
                 needsAutoFit = true;
             }
 
+            if (preservePaused) {
+                if (needsAutoFit && layout.nodes.length > 0) {
+                    camera = fitCameraToBounds(layout, viewport);
+                    needsAutoFit = false;
+                }
+                renderFrame();
+                return;
+            }
+
             if (isReducedMotionActive(documentObject, globalObject) || context2d === null) {
-                settleLayoutSynchronously(layout, 90);
+                settleLayoutSynchronously(layout, 90, draggedNodeId);
                 if (needsAutoFit) {
                     camera = fitCameraToBounds(layout, viewport);
                     needsAutoFit = false;
@@ -729,10 +871,11 @@ export function createGraphCanvasController(options) {
             }
 
             if (needsAutoFit && layout.nodes.length > 0) {
-                settleLayoutSynchronously(layout, 40);
+                const warmupTicks = layout.nodes.length > 400 ? 45 : 65;
+                settleLayoutSynchronously(layout, warmupTicks, draggedNodeId);
                 camera = fitCameraToBounds(layout, viewport);
                 needsAutoFit = false;
-                reheatLayout(layout, 0.35);
+                reheatLayout(layout, 0.32);
             }
             renderFrame();
             if (!layout.paused && !layout.settled) {
@@ -746,6 +889,136 @@ export function createGraphCanvasController(options) {
             zoomBy(1 / ZOOM_BUTTON_FACTOR);
         },
     };
+}
+
+/**
+ * Selects a non-overlapping subset of label candidates in strict priority order using a
+ * lightweight screen-space cell occupancy grid so labels never pile on top of each other.
+ * @param {ReadonlyArray<LabelCandidate>} candidates Candidate labels.
+ * @param {GraphViewport} viewport Viewport dimensions.
+ * @returns {Array<LabelCandidate>}
+ */
+export function selectVisibleLabels(candidates, viewport) {
+    if (candidates.length === 0 || viewport.width <= 0 || viewport.height <= 0) {
+        return [];
+    }
+
+    const sorted = [...candidates].sort((left, right) => {
+        if (right.priority !== left.priority) {
+            return right.priority - left.priority;
+        }
+        return left.id.localeCompare(right.id);
+    });
+
+    /** @type {Map<number, Array<{ bottom: number, left: number, right: number, top: number }>>} */
+    const buckets = new Map();
+    /** @type {Array<LabelCandidate>} */
+    const accepted = [];
+
+    for (const candidate of sorted) {
+        const halfWidth = candidate.width * 0.5 + LABEL_PAD_X_PX;
+        const labelTop = candidate.screenY + candidate.radiusPx + 4;
+        const box = {
+            bottom: labelTop + candidate.height + LABEL_PAD_Y_PX,
+            left: candidate.screenX - halfWidth,
+            right: candidate.screenX + halfWidth,
+            top: labelTop - LABEL_PAD_Y_PX,
+        };
+
+        if (
+            box.right < 0 ||
+            box.left > viewport.width ||
+            box.bottom < 0 ||
+            box.top > viewport.height
+        ) {
+            continue;
+        }
+
+        const minCellX = Math.floor(box.left / LABEL_BUCKET_SIZE_PX);
+        const maxCellX = Math.floor(box.right / LABEL_BUCKET_SIZE_PX);
+        const minCellY = Math.floor(box.top / LABEL_BUCKET_SIZE_PX);
+        const maxCellY = Math.floor(box.bottom / LABEL_BUCKET_SIZE_PX);
+
+        let collides = false;
+        for (let cellY = minCellY; cellY <= maxCellY && !collides; cellY += 1) {
+            for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
+                const cellKey = ((cellX & 0xffff) << 16) | (cellY & 0xffff);
+                const entries = buckets.get(cellKey);
+                if (!entries) {
+                    continue;
+                }
+                for (const existing of entries) {
+                    if (
+                        box.left < existing.right &&
+                        box.right > existing.left &&
+                        box.top < existing.bottom &&
+                        box.bottom > existing.top
+                    ) {
+                        collides = true;
+                        break;
+                    }
+                }
+                if (collides) {
+                    break;
+                }
+            }
+        }
+
+        if (collides) {
+            continue;
+        }
+
+        accepted.push(candidate);
+        for (let cellY = minCellY; cellY <= maxCellY; cellY += 1) {
+            for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
+                const cellKey = ((cellX & 0xffff) << 16) | (cellY & 0xffff);
+                let entries = buckets.get(cellKey);
+                if (!entries) {
+                    entries = [];
+                    buckets.set(cellKey, entries);
+                }
+                entries.push(box);
+            }
+        }
+    }
+
+    return accepted;
+}
+
+/**
+ * Appends a directional arrowhead subpath cleanly outside the target node's screen radius.
+ * @param {CanvasRenderingContext2D} context2d 2D rendering context.
+ * @param {number} sourceX Source screen X.
+ * @param {number} sourceY Source screen Y.
+ * @param {number} targetX Target screen X.
+ * @param {number} targetY Target screen Y.
+ * @param {number} targetRadiusPx Target screen radius.
+ * @param {number} arrowLength Arrowhead length in pixels.
+ */
+function appendArrowheadSubpath(
+    context2d,
+    sourceX,
+    sourceY,
+    targetX,
+    targetY,
+    targetRadiusPx,
+    arrowLength
+) {
+    const angle = Math.atan2(targetY - sourceY, targetX - sourceX);
+    const tipX = targetX - Math.cos(angle) * (targetRadiusPx + 2.5);
+    const tipY = targetY - Math.sin(angle) * (targetRadiusPx + 2.5);
+    const arrowSpread = 0.42;
+
+    context2d.moveTo(tipX, tipY);
+    context2d.lineTo(
+        tipX - Math.cos(angle - arrowSpread) * arrowLength,
+        tipY - Math.sin(angle - arrowSpread) * arrowLength
+    );
+    context2d.lineTo(
+        tipX - Math.cos(angle + arrowSpread) * arrowLength,
+        tipY - Math.sin(angle + arrowSpread) * arrowLength
+    );
+    context2d.closePath();
 }
 
 /**
@@ -780,6 +1053,52 @@ function buildVisualShapeKey(documentObject) {
 }
 
 /**
+ * Clears reusable flat edge drawing buffers to release retained capacity.
+ * @param {ReturnType<typeof createEdgeDrawBuffers>} buffers Edge buffers.
+ */
+function clearEdgeDrawBuffers(buffers) {
+    buffers.dimmedSolid.length = 0;
+    buffers.dimmedDashed.length = 0;
+    buffers.normalSolid.length = 0;
+    buffers.normalDashed.length = 0;
+    buffers.incidentSolid.length = 0;
+    buffers.incidentDashed.length = 0;
+    buffers.normalArrows.length = 0;
+    buffers.incidentArrows.length = 0;
+}
+
+/**
+ * Computes zoom-adaptive hairline edge stroke width in screen pixels.
+ * @param {number} zoom Camera zoom.
+ * @returns {number}
+ */
+function computeEdgeLineWidth(zoom) {
+    if (zoom <= 0.45) {
+        return 0.65;
+    }
+    if (zoom >= 1.6) {
+        return 1.05;
+    }
+    return 0.65 + ((zoom - 0.45) / 1.15) * 0.4;
+}
+
+/**
+ * Computes smooth zoom-based opacity for regular or top-hub labels.
+ * @param {number} zoom Active camera zoom.
+ * @param {boolean} isTopHub Whether this node is in the top hub set.
+ * @returns {number} Opacity in `[0, 1]` (`0` suppresses label).
+ */
+function computeLabelZoomAlpha(zoom, isTopHub) {
+    if (isTopHub && zoom >= LABEL_HUB_ZOOM_START) {
+        return Math.min(0.88, (zoom - LABEL_HUB_ZOOM_START) / 0.42);
+    }
+    if (zoom < LABEL_ZOOM_START) {
+        return 0;
+    }
+    return Math.min(0.92, (zoom - LABEL_ZOOM_START) / (LABEL_ZOOM_FULL - LABEL_ZOOM_START));
+}
+
+/**
  * Computes midpoint between two active touch points for pinch-zoom anchoring.
  * @param {Map<number, { x: number, y: number }>} points Touch point map.
  * @returns {{ x: number, y: number }}
@@ -803,35 +1122,27 @@ function computeTouchPinchDistance(points) {
 }
 
 /**
- * Draws a directional arrowhead cleanly outside the target node's outer radius.
- * @param {CanvasRenderingContext2D} context2d 2D rendering context.
- * @param {number} sourceX Source screen X.
- * @param {number} sourceY Source screen Y.
- * @param {number} targetX Target screen X.
- * @param {number} targetY Target screen Y.
- * @param {number} targetRadiusPx Target screen radius.
- * @param {string} fillStyle Arrow fill color.
+ * Allocates a reusable bucket container for batched edge and arrowhead drawing.
  */
-function drawArrowhead(context2d, sourceX, sourceY, targetX, targetY, targetRadiusPx, fillStyle) {
-    const angle = Math.atan2(targetY - sourceY, targetX - sourceX);
-    const tipX = targetX - Math.cos(angle) * (targetRadiusPx + 3);
-    const tipY = targetY - Math.sin(angle) * (targetRadiusPx + 3);
-    const arrowLength = 7;
-    const arrowSpread = 0.44;
-
-    context2d.beginPath();
-    context2d.moveTo(tipX, tipY);
-    context2d.lineTo(
-        tipX - Math.cos(angle - arrowSpread) * arrowLength,
-        tipY - Math.sin(angle - arrowSpread) * arrowLength
-    );
-    context2d.lineTo(
-        tipX - Math.cos(angle + arrowSpread) * arrowLength,
-        tipY - Math.sin(angle + arrowSpread) * arrowLength
-    );
-    context2d.closePath();
-    context2d.fillStyle = fillStyle;
-    context2d.fill();
+function createEdgeDrawBuffers() {
+    return {
+        /** @type {Array<number>} */
+        dimmedDashed: [],
+        /** @type {Array<number>} */
+        dimmedSolid: [],
+        /** @type {Array<number>} */
+        incidentArrows: [],
+        /** @type {Array<number>} */
+        incidentDashed: [],
+        /** @type {Array<number>} */
+        incidentSolid: [],
+        /** @type {Array<number>} */
+        normalArrows: [],
+        /** @type {Array<number>} */
+        normalDashed: [],
+        /** @type {Array<number>} */
+        normalSolid: [],
+    };
 }
 
 /**
@@ -851,12 +1162,35 @@ function drawDiamondPath(context2d, centerX, centerY, halfSpan) {
 }
 
 /**
- * Draws all visible graph edges with solid (`inline`) vs dashed (`field_ref`) line styles,
- * 1-hop neighborhood highlighting, and optional directional arrowheads.
+ * Draws a batched array of flat `[sx, sy, tx, ty, ...]` edge segments in one stroke call.
+ * @param {CanvasRenderingContext2D} context2d 2D rendering context.
+ * @param {Array<number>} coords Flat segment coordinates.
+ * @param {string} strokeStyle Resolved stroke color.
+ * @param {number} lineWidth Stroke width in CSS pixels.
+ * @param {Array<number>} dashPattern Line dash segments (`[]` for solid).
+ */
+function drawEdgeBatch(context2d, coords, strokeStyle, lineWidth, dashPattern) {
+    if (coords.length === 0) {
+        return;
+    }
+    context2d.beginPath();
+    context2d.setLineDash(dashPattern);
+    context2d.strokeStyle = strokeStyle;
+    context2d.lineWidth = lineWidth;
+    for (let index = 0; index < coords.length; index += 4) {
+        context2d.moveTo(coords[index], coords[index + 1]);
+        context2d.lineTo(coords[index + 2], coords[index + 3]);
+    }
+    context2d.stroke();
+}
+
+/**
+ * Draws all visible on-screen graph edges in frustum-culled batched style passes with crisp
+ * hairlines, solid (`inline`) vs dashed (`field_ref`) encoding, and optional directional arrows.
  * @param {CanvasRenderingContext2D} context2d 2D rendering context.
  * @param {{
+ *   buffers: ReturnType<typeof createEdgeDrawBuffers>,
  *   camera: GraphCamera,
- *   focusNeighbors: Set<string> | null,
  *   focusNodeId: string | null,
  *   layout: GraphLayoutState,
  *   palette: Readonly<GraphThemePalette>,
@@ -866,7 +1200,28 @@ function drawDiamondPath(context2d, centerX, centerY, halfSpan) {
  * }} params Draw parameters.
  */
 function drawEdges(context2d, params) {
-    const { camera, focusNodeId, layout, palette, showArrows, viewModel, viewport } = params;
+    const { buffers, camera, focusNodeId, layout, palette, showArrows, viewModel, viewport } =
+        params;
+    const width = viewport.width;
+    const height = viewport.height;
+    const halfWidth = width * 0.5;
+    const halfHeight = height * 0.5;
+    const zoom = camera.zoom;
+    const camX = camera.x;
+    const camY = camera.y;
+    const cullMargin = 24;
+
+    clearEdgeDrawBuffers(buffers);
+    const {
+        dimmedDashed,
+        dimmedSolid,
+        incidentArrows,
+        incidentDashed,
+        incidentSolid,
+        normalArrows,
+        normalDashed,
+        normalSolid,
+    } = buffers;
 
     for (const edge of viewModel.edges) {
         const sourceIndex = layout.nodeIndexById.get(edge.sourceId);
@@ -876,8 +1231,19 @@ function drawEdges(context2d, params) {
         }
         const sourceLayout = layout.nodes[sourceIndex];
         const targetLayout = layout.nodes[targetIndex];
-        const sourceScreen = worldToScreen(camera, viewport, sourceLayout.x, sourceLayout.y);
-        const targetScreen = worldToScreen(camera, viewport, targetLayout.x, targetLayout.y);
+        const sourceX = (sourceLayout.x - camX) * zoom + halfWidth;
+        const sourceY = (sourceLayout.y - camY) * zoom + halfHeight;
+        const targetX = (targetLayout.x - camX) * zoom + halfWidth;
+        const targetY = (targetLayout.y - camY) * zoom + halfHeight;
+
+        if (
+            Math.max(sourceX, targetX) < -cullMargin ||
+            Math.min(sourceX, targetX) > width + cullMargin ||
+            Math.max(sourceY, targetY) < -cullMargin ||
+            Math.min(sourceY, targetY) > height + cullMargin
+        ) {
+            continue;
+        }
 
         const isIncident =
             focusNodeId !== null &&
@@ -885,41 +1251,83 @@ function drawEdges(context2d, params) {
         const isDimmed = focusNodeId !== null && !isIncident;
         const fieldRefOnly = !edge.hasInline && edge.hasFieldRef;
 
-        context2d.save();
-        context2d.beginPath();
-        if (fieldRefOnly) {
-            context2d.setLineDash([5, 4]);
-        }
-        context2d.moveTo(sourceScreen.x, sourceScreen.y);
-        context2d.lineTo(targetScreen.x, targetScreen.y);
-        context2d.lineWidth = Math.min(2.6, 1 + Math.log2(edge.weight) * 0.55);
-
-        const baseColor = isIncident ? palette.accent : palette.border;
-        const edgeAlpha = isDimmed ? 0.14 : isIncident ? 0.92 : 0.65;
-        context2d.strokeStyle = withResolvedAlpha(baseColor, edgeAlpha);
-        context2d.stroke();
-
-        if (showArrows && !isDimmed) {
-            const targetRadiusPx = Math.max(4, targetLayout.radius * camera.zoom);
-            if (Math.hypot(targetScreen.x - sourceScreen.x, targetScreen.y - sourceScreen.y) > targetRadiusPx + 10) {
-                drawArrowhead(
-                    context2d,
-                    sourceScreen.x,
-                    sourceScreen.y,
-                    targetScreen.x,
-                    targetScreen.y,
-                    targetRadiusPx,
-                    withResolvedAlpha(baseColor, edgeAlpha)
-                );
+        if (isDimmed) {
+            const bucket = fieldRefOnly ? dimmedDashed : dimmedSolid;
+            bucket.push(sourceX, sourceY, targetX, targetY);
+        } else if (isIncident) {
+            const bucket = fieldRefOnly ? incidentDashed : incidentSolid;
+            bucket.push(sourceX, sourceY, targetX, targetY);
+            if (showArrows) {
+                const targetRadiusPx = computeNodeScreenRadius(targetLayout.radius, zoom);
+                if (Math.hypot(targetX - sourceX, targetY - sourceY) > targetRadiusPx + 9) {
+                    incidentArrows.push(sourceX, sourceY, targetX, targetY, targetRadiusPx);
+                }
+            }
+        } else {
+            const bucket = fieldRefOnly ? normalDashed : normalSolid;
+            bucket.push(sourceX, sourceY, targetX, targetY);
+            if (showArrows) {
+                const targetRadiusPx = computeNodeScreenRadius(targetLayout.radius, zoom);
+                if (Math.hypot(targetX - sourceX, targetY - sourceY) > targetRadiusPx + 9) {
+                    normalArrows.push(sourceX, sourceY, targetX, targetY, targetRadiusPx);
+                }
             }
         }
-        context2d.restore();
     }
+
+    const baseWidth = computeEdgeLineWidth(zoom);
+    const arrowLength = Math.max(4.5, Math.min(7.5, 4.5 + zoom * 1.4));
+
+    context2d.save();
+    drawEdgeBatch(context2d, dimmedSolid, palette.edgeDimmedColor, baseWidth, []);
+    drawEdgeBatch(context2d, dimmedDashed, palette.edgeDimmedColor, baseWidth, [5, 4]);
+    drawEdgeBatch(context2d, normalSolid, palette.edgeNormalColor, baseWidth, []);
+    drawEdgeBatch(context2d, normalDashed, palette.edgeNormalColor, baseWidth, [5, 4]);
+    drawEdgeBatch(context2d, incidentSolid, palette.edgeIncidentColor, baseWidth + 0.55, []);
+    drawEdgeBatch(context2d, incidentDashed, palette.edgeIncidentColor, baseWidth + 0.55, [5, 4]);
+
+    if (normalArrows.length > 0) {
+        context2d.beginPath();
+        context2d.setLineDash([]);
+        context2d.fillStyle = palette.edgeNormalColor;
+        for (let index = 0; index < normalArrows.length; index += 5) {
+            appendArrowheadSubpath(
+                context2d,
+                normalArrows[index],
+                normalArrows[index + 1],
+                normalArrows[index + 2],
+                normalArrows[index + 3],
+                normalArrows[index + 4],
+                arrowLength
+            );
+        }
+        context2d.fill();
+    }
+
+    if (incidentArrows.length > 0) {
+        context2d.beginPath();
+        context2d.setLineDash([]);
+        context2d.fillStyle = palette.edgeIncidentColor;
+        for (let index = 0; index < incidentArrows.length; index += 5) {
+            appendArrowheadSubpath(
+                context2d,
+                incidentArrows[index],
+                incidentArrows[index + 1],
+                incidentArrows[index + 2],
+                incidentArrows[index + 3],
+                incidentArrows[index + 4],
+                arrowLength + 1
+            );
+        }
+        context2d.fill();
+    }
+
+    context2d.restore();
 }
 
 /**
- * Draws all visible graph nodes with shape/stroke differentiation for stubs and orphans,
- * center halos, focus rings, and zoom-thresholded decluttered labels.
+ * Draws all visible graph nodes in strict Z-order (dimmed -> normal -> neighbors -> focused)
+ * followed by smooth zoom-faded, priority-sorted, AABB-decluttered labels.
  * @param {CanvasRenderingContext2D} context2d 2D rendering context.
  * @param {{
  *   camera: GraphCamera,
@@ -950,22 +1358,38 @@ function drawNodesAndLabels(context2d, params) {
         viewport,
     } = params;
 
-    /** @type {Array<{ emphasis: boolean, label: string, radiusPx: number, screenX: number, screenY: number }>} */
-    const deferredLabels = [];
+    /** @type {Array<ProjectedNode>} */
+    const dimmedNodes = [];
+    /** @type {Array<ProjectedNode>} */
+    const normalNodes = [];
+    /** @type {Array<ProjectedNode>} */
+    const neighborNodes = [];
+    /** @type {Array<ProjectedNode>} */
+    const focusedNodes = [];
+    /** @type {Array<LabelCandidate>} */
+    const labelCandidates = [];
+
+    const maxLabelChars = camera.zoom >= 1.5 ? LABEL_MAX_CHARS_ZOOMED : LABEL_MAX_CHARS_COMPACT;
+    const halfWidth = viewport.width * 0.5;
+    const halfHeight = viewport.height * 0.5;
+    const zoom = camera.zoom;
+    const camX = camera.x;
+    const camY = camera.y;
 
     for (const layoutNode of layout.nodes) {
         const viewNode = viewModel.nodeById.get(layoutNode.id);
         if (!viewNode) {
             continue;
         }
-        const screen = worldToScreen(camera, viewport, layoutNode.x, layoutNode.y);
-        const radiusPx = Math.max(3.5, Math.min(28, layoutNode.radius * camera.zoom));
+        const screenX = (layoutNode.x - camX) * zoom + halfWidth;
+        const screenY = (layoutNode.y - camY) * zoom + halfHeight;
+        const radiusPx = computeNodeScreenRadius(layoutNode.radius, zoom);
 
         if (
-            screen.x + radiusPx + 40 < 0 ||
-            screen.x - radiusPx - 40 > viewport.width ||
-            screen.y + radiusPx + 40 < 0 ||
-            screen.y - radiusPx - 40 > viewport.height
+            screenX + radiusPx + 48 < 0 ||
+            screenX - radiusPx - 48 > viewport.width ||
+            screenY + radiusPx + 48 < 0 ||
+            screenY - radiusPx - 48 > viewport.height
         ) {
             continue;
         }
@@ -975,101 +1399,128 @@ function drawNodesAndLabels(context2d, params) {
         const isHovered = layoutNode.id === hoveredNodeId;
         const isNeighbor = focusNeighbors !== null && focusNeighbors.has(layoutNode.id);
         const isDimmed = focusNodeId !== null && !isFocused && !isNeighbor;
-        const nodeColor = palette.slots[viewNode.colorSlot] ?? palette.accent;
 
-        context2d.save();
-        let nodeAlpha = 1;
-        if (isDimmed) {
-            nodeAlpha = 0.2;
-        } else if (viewNode.isOrphan) {
-            nodeAlpha = 0.8;
-        }
-        context2d.globalAlpha = nodeAlpha;
+        /** @type {ProjectedNode} */
+        const projected = {
+            isDimmed,
+            isFocused,
+            isHovered,
+            isNeighbor,
+            isSelected,
+            layoutNode,
+            radiusPx,
+            screenX,
+            screenY,
+            viewNode,
+        };
 
-        if (viewNode.isCenter) {
-            context2d.beginPath();
-            context2d.arc(screen.x, screen.y, radiusPx + 5.5, 0, Math.PI * 2);
-            context2d.strokeStyle = palette.accent;
-            context2d.lineWidth = 2;
-            context2d.stroke();
-        }
-
-        if (viewNode.isOrphan) {
-            drawDiamondPath(context2d, screen.x, screen.y, radiusPx * 1.18);
+        if (isHovered || isSelected || viewNode.isCenter) {
+            focusedNodes.push(projected);
+        } else if (isNeighbor) {
+            neighborNodes.push(projected);
+        } else if (isDimmed) {
+            dimmedNodes.push(projected);
         } else {
-            context2d.beginPath();
-            context2d.arc(screen.x, screen.y, radiusPx, 0, Math.PI * 2);
+            normalNodes.push(projected);
         }
 
-        if (viewNode.isStub) {
-            context2d.fillStyle = palette.background;
-            context2d.fill();
-            context2d.setLineDash([4, 3]);
-            context2d.strokeStyle = nodeColor;
-            context2d.lineWidth = 2;
-            context2d.stroke();
+        if (!showLabels || isDimmed) {
+            continue;
+        }
+
+        const isEmphasis = isHovered || isSelected || viewNode.isCenter;
+        let labelAlpha = 0;
+        let priority = viewNode.degree;
+
+        if (isEmphasis) {
+            labelAlpha = 1;
+            priority = isHovered ? 1200 : isSelected ? 1100 : 1050;
+        } else if (isNeighbor) {
+            labelAlpha = 0.94;
+            priority = 500 + viewNode.degree;
         } else {
-            context2d.fillStyle = nodeColor;
-            context2d.fill();
-            context2d.strokeStyle = palette.background;
-            context2d.lineWidth = 1.4;
-            context2d.stroke();
+            const isTopHub = topHubIds.has(viewNode.id);
+            labelAlpha = computeLabelZoomAlpha(zoom, isTopHub);
+            if (isTopHub) {
+                priority = 200 + viewNode.degree;
+            }
         }
 
-        if (isSelected || isHovered) {
-            context2d.setLineDash([]);
-            context2d.beginPath();
-            context2d.arc(screen.x, screen.y, radiusPx + 3.2, 0, Math.PI * 2);
-            context2d.strokeStyle = palette.text;
-            context2d.lineWidth = isSelected ? 2 : 1.5;
-            context2d.stroke();
-        }
-
-        if (layoutNode.pinned) {
-            context2d.setLineDash([]);
-            context2d.beginPath();
-            context2d.arc(screen.x + radiusPx * 0.72, screen.y - radiusPx * 0.72, 2.5, 0, Math.PI * 2);
-            context2d.fillStyle = palette.text;
-            context2d.fill();
-        }
-
-        context2d.restore();
-
-        const shouldDrawLabel =
-            showLabels &&
-            !isDimmed &&
-            (isSelected ||
-                isHovered ||
-                viewNode.isCenter ||
-                isNeighbor ||
-                camera.zoom >= LABEL_ZOOM_THRESHOLD ||
-                (camera.zoom >= 0.42 && topHubIds.has(viewNode.id)));
-        if (shouldDrawLabel) {
-            deferredLabels.push({
-                emphasis: isSelected || isHovered || viewNode.isCenter,
-                label: truncateLabel(viewNode.displayLabel),
+        if (labelAlpha > 0.04) {
+            const label = truncateLabel(viewNode.displayLabel, maxLabelChars);
+            const approxWidth = Math.max(28, label.length * (isEmphasis ? 7.4 : 6.7));
+            labelCandidates.push({
+                alpha: labelAlpha,
+                emphasis: isEmphasis,
+                height: isEmphasis ? 16 : 15,
+                id: viewNode.id,
+                label,
+                priority,
                 radiusPx,
-                screenX: screen.x,
-                screenY: screen.y,
+                screenX,
+                screenY,
+                width: approxWidth,
             });
         }
     }
 
-    if (deferredLabels.length === 0) {
+    context2d.save();
+    for (const node of dimmedNodes) {
+        drawProjectedNode(context2d, node, palette);
+    }
+    for (const node of normalNodes) {
+        drawProjectedNode(context2d, node, palette);
+    }
+    for (const node of neighborNodes) {
+        drawProjectedNode(context2d, node, palette);
+    }
+    for (const node of focusedNodes) {
+        drawProjectedNode(context2d, node, palette);
+    }
+    context2d.restore();
+
+    if (labelCandidates.length === 0) {
+        return;
+    }
+
+    const normalFont = `500 11.5px ${palette.fontSans}`;
+    const emphasisFont = `600 12px ${palette.fontSans}`;
+    if (
+        labelCandidates.length <= LABEL_EXACT_MEASURE_LIMIT &&
+        typeof context2d.measureText === "function"
+    ) {
+        let activeFont = "";
+        for (const candidate of labelCandidates) {
+            const nextFont = candidate.emphasis ? emphasisFont : normalFont;
+            if (nextFont !== activeFont) {
+                context2d.font = nextFont;
+                activeFont = nextFont;
+            }
+            const measured = context2d.measureText(candidate.label).width;
+            if (Number.isFinite(measured) && measured > 0) {
+                candidate.width = candidate.emphasis ? measured + 10 : measured;
+            }
+        }
+    }
+
+    const visibleLabels = selectVisibleLabels(labelCandidates, viewport);
+    if (visibleLabels.length === 0) {
         return;
     }
 
     context2d.save();
     context2d.textAlign = "center";
     context2d.textBaseline = "top";
-    for (const item of deferredLabels) {
-        context2d.font = `${item.emphasis ? "600" : "500"} ${item.emphasis ? 12 : 11}px ${palette.fontSans}`;
+
+    for (let index = visibleLabels.length - 1; index >= 0; index -= 1) {
+        const item = visibleLabels[index];
+        context2d.font = item.emphasis ? emphasisFont : normalFont;
         const labelY = item.screenY + item.radiusPx + 5;
+        context2d.globalAlpha = item.alpha;
         if (item.emphasis) {
-            const metrics = context2d.measureText(item.label);
-            const pillWidth = metrics.width + 10;
-            const pillHeight = 16;
-            context2d.fillStyle = withResolvedAlpha(palette.surface, 0.92);
+            const pillWidth = Math.max(item.width, context2d.measureText(item.label).width + 10);
+            const pillHeight = 17;
+            context2d.fillStyle = palette.labelPillBg;
             context2d.fillRect(
                 item.screenX - pillWidth * 0.5,
                 labelY - 2,
@@ -1078,11 +1529,101 @@ function drawNodesAndLabels(context2d, params) {
             );
             context2d.fillStyle = palette.text;
         } else {
-            context2d.fillStyle = palette.textMuted;
+            context2d.fillStyle = palette.labelColor;
         }
         context2d.fillText(item.label, item.screenX, labelY);
     }
     context2d.restore();
+}
+
+/**
+ * Draws a single projected node respecting stub, orphan, center, pinned, and focus styling.
+ * @param {CanvasRenderingContext2D} context2d 2D rendering context.
+ * @param {ProjectedNode} projected Projected node record.
+ * @param {Readonly<GraphThemePalette>} palette Active theme palette.
+ */
+function drawProjectedNode(context2d, projected, palette) {
+    const {
+        isDimmed,
+        isFocused,
+        isHovered,
+        isNeighbor,
+        isSelected,
+        layoutNode,
+        radiusPx,
+        screenX,
+        screenY,
+        viewNode,
+    } = projected;
+
+    const slotColor = palette.slots[viewNode.colorSlot] ?? palette.nodeFill;
+    const isNeutralSlot = viewNode.colorSlot === "neutral";
+    const fillTone =
+        (isHovered || isSelected) && isNeutralSlot
+            ? palette.accent
+            : slotColor;
+
+    let nodeAlpha = 1;
+    if (isDimmed) {
+        nodeAlpha = 0.16;
+    } else if (viewNode.isOrphan && !isFocused && !isNeighbor) {
+        nodeAlpha = 0.78;
+    }
+    context2d.globalAlpha = nodeAlpha;
+
+    if (viewNode.isCenter) {
+        context2d.setLineDash([]);
+        context2d.beginPath();
+        context2d.arc(screenX, screenY, radiusPx + 4.5, 0, Math.PI * 2);
+        context2d.strokeStyle = palette.accent;
+        context2d.lineWidth = 1.8;
+        context2d.stroke();
+    }
+
+    if (viewNode.isOrphan) {
+        drawDiamondPath(context2d, screenX, screenY, radiusPx * 1.14);
+    } else {
+        context2d.beginPath();
+        context2d.arc(screenX, screenY, radiusPx, 0, Math.PI * 2);
+    }
+
+    if (viewNode.isStub) {
+        context2d.fillStyle = palette.nodeStubFill;
+        context2d.fill();
+        context2d.setLineDash([4, 3]);
+        context2d.strokeStyle = isNeutralSlot && !isHovered && !isSelected
+            ? palette.nodeStubStroke
+            : fillTone;
+        context2d.lineWidth = radiusPx >= 5 ? 1.5 : 1.15;
+        context2d.stroke();
+    } else {
+        context2d.setLineDash([]);
+        context2d.fillStyle = fillTone;
+        context2d.fill();
+    }
+
+    if (isSelected || isHovered) {
+        context2d.setLineDash([]);
+        context2d.beginPath();
+        context2d.arc(screenX, screenY, radiusPx + 2.8, 0, Math.PI * 2);
+        context2d.strokeStyle = isSelected ? palette.text : palette.accent;
+        context2d.lineWidth = isSelected ? 1.8 : 1.4;
+        context2d.stroke();
+    }
+
+    if (layoutNode.pinned) {
+        context2d.setLineDash([]);
+        context2d.beginPath();
+        context2d.arc(
+            screenX + radiusPx * 0.72,
+            screenY - radiusPx * 0.72,
+            2.2,
+            0,
+            Math.PI * 2
+        );
+        context2d.fillStyle = palette.text;
+        context2d.fill();
+    }
 }
 
 /**
@@ -1117,11 +1658,12 @@ function resolveCanvasContext(canvasElement) {
 /**
  * Truncates long node labels cleanly with an ellipsis for canvas readability.
  * @param {string} text Raw label text.
+ * @param {number} maxChars Maximum character budget.
  * @returns {string}
  */
-function truncateLabel(text) {
-    if (text.length <= LABEL_MAX_CHARS) {
+function truncateLabel(text, maxChars) {
+    if (text.length <= maxChars) {
         return text;
     }
-    return `${text.slice(0, LABEL_MAX_CHARS - 1)}…`;
+    return `${text.slice(0, maxChars - 1)}…`;
 }

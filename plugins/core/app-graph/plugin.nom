@@ -3,8 +3,8 @@ NOM 1.0.0
 plugin 7gRaPhV100 2026-12-27T00:00:00Z {
     plugin_spec 0.4.0
     id app-graph
-    name "Link graph"
-    version 0.3.0
+    name "Graph"
+    version 0.4.0
     description "Optional core multi-window interactive link graph with global and local N-hop views, directive/tag/folder color and filter groups, and visual distinction for stubs and orphans."
     origin core
     permissions clipboard:write config:read config:write file:read
@@ -17,7 +17,7 @@ plugin 7gRaPhV100 2026-12-27T00:00:00Z {
     ui_slot slot-graph 2026-12-27T00:00:00Z {
         id graph
         region window
-        title "Link graph"
+        title "Graph"
         icon graph
         window_mode multi
         placement top
@@ -29,7 +29,7 @@ plugin 7gRaPhV100 2026-12-27T00:00:00Z {
     ui_slot slot-graph-settings 2026-12-27T00:00:00Z {
         id graph-settings
         region settings
-        title "Link graph"
+        title "Graph"
         order 28
     }
 

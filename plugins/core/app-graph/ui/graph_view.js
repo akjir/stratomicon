@@ -43,6 +43,7 @@ const GRAPH_SELECT_FIELDS = Object.freeze(["tags"]);
  *   centerPillElement: HTMLSpanElement,
  *   container: HTMLElement,
  *   degradedMessage: string | null,
+ *   disposePane: () => void,
  *   disposers: Array<() => void>,
  *   emptyOverlayElement: HTMLDivElement,
  *   filtersDrawerContainer: HTMLElement | null,
@@ -67,7 +68,7 @@ const GRAPH_SELECT_FIELDS = Object.freeze(["tags"]);
  */
 
 /**
- * Creates the multi-window Link graph controller for `app-graph:graph`.
+ * Creates the multi-window Graph controller for `app-graph:graph`.
  * @param {{
  *   context: ShellPluginContext,
  *   documentObject: Document,
@@ -266,7 +267,7 @@ export function createGraphWorkspaceController(options) {
             return;
         }
 
-        windowShell.setTitle("Link graph");
+        windowShell.setTitle("Graph");
         windowShell.setSubtitle("Global");
         if (pane.viewModel.facets.truncated) {
             windowShell.setHeaderBadge("Truncated", "warn");
@@ -378,7 +379,7 @@ export function createGraphWorkspaceController(options) {
                     }
                     void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
                 },
-                title: "Link graph unavailable",
+                title: "Graph unavailable",
             });
             return;
         }
@@ -400,7 +401,7 @@ export function createGraphWorkspaceController(options) {
         if (pane.viewModel.facets.totalNodeCount === 0) {
             renderEmptyOverlay(pane, {
                 actionLabel: null,
-                copy: "Create or index .nom documents in this vault to populate the link graph.",
+                copy: "Create or index .nom documents in this vault to populate the graph.",
                 onAction: null,
                 title: "No indexed documents",
             });
@@ -622,6 +623,7 @@ export function createGraphWorkspaceController(options) {
             return;
         }
         if (shell.getVaultSnapshot() === null || typeof transport?.getLinkGraph !== "function") {
+            pane.loadGeneration += 1;
             pane.rawGraph = null;
             pane.degradedMessage = null;
             pane.loadErrorMessage = null;
@@ -633,6 +635,7 @@ export function createGraphWorkspaceController(options) {
         const centerEntityId = resolveEffectiveCenterId(pane);
         pane.activeCenterEntityId = centerEntityId;
         if (pane.state.mode === "local" && centerEntityId === null) {
+            pane.loadGeneration += 1;
             pane.rawGraph = null;
             pane.degradedMessage = null;
             pane.loadErrorMessage = null;
@@ -672,7 +675,7 @@ export function createGraphWorkspaceController(options) {
             pane.loadErrorMessage = null;
             pane.degradedMessage =
                 snapshot.indexStatus === "degraded" || snapshot.indexStatus === "rebuilding"
-                    ? "The search index is degraded. Rebuild the index to refresh link graph data."
+                    ? "The search index is degraded. Rebuild the index to refresh graph data."
                     : null;
             recomputeAndRenderPane(pane, {
                 autoFit: Boolean(refreshOptions.autoFit),
@@ -690,7 +693,7 @@ export function createGraphWorkspaceController(options) {
             const errorCode = typeof error?.code === "string" ? error.code : "unknown";
             if (errorCode === "index_degraded") {
                 pane.degradedMessage =
-                    "The search index is degraded or rebuilding. Rebuild the index to load the link graph.";
+                    "The search index is degraded or rebuilding. Rebuild the index to load the graph.";
                 pane.loadErrorMessage = null;
             } else if (errorCode === "not_found" && pane.state.mode === "local") {
                 pane.rawGraph = null;
@@ -702,7 +705,7 @@ export function createGraphWorkspaceController(options) {
                 pane.loadErrorMessage =
                     typeof error?.message === "string" && error.message.length > 0
                         ? error.message
-                        : "Could not load link graph data.";
+                        : "Could not load graph data.";
             }
             void context.log?.warn?.("graph.load_failed", {
                 code: errorCode,
@@ -771,6 +774,11 @@ export function createGraphWorkspaceController(options) {
             globalObject,
             onNodeContextMenu: (node, clientX, clientY, triggerEvent) =>
                 showNodeContextMenu(pane, node, clientX, clientY, triggerEvent),
+            onNodePinnedChanged: () => {
+                if (pane) {
+                    syncInspectorDrawer(pane);
+                }
+            },
             onOpenNode: openNodeDocument,
             onPhysicsStateChanged: () => {
                 if (pane) {
@@ -787,6 +795,25 @@ export function createGraphWorkspaceController(options) {
             },
         });
 
+        let paneDisposed = false;
+        const disposePane = () => {
+            if (paneDisposed) {
+                return;
+            }
+            paneDisposed = true;
+            if (openWindows.get(windowId) === pane) {
+                openWindows.delete(windowId);
+            }
+            pane.loadGeneration += 1;
+            pane.canvasController.dispose();
+            for (const runDisposer of paneDisposers) {
+                runDisposer();
+            }
+            paneDisposers.length = 0;
+            pane.filtersDrawerContainer = null;
+            pane.inspectorDrawerContainer = null;
+        };
+
         pane = {
             activeCenterEntityId: null,
             bannerElement,
@@ -794,6 +821,7 @@ export function createGraphWorkspaceController(options) {
             centerPillElement: toolbar.centerPillElement,
             container,
             degradedMessage: null,
+            disposePane,
             disposers: paneDisposers,
             emptyOverlayElement,
             filtersDrawerContainer: null,
@@ -928,23 +956,12 @@ export function createGraphWorkspaceController(options) {
             );
         }
 
-        let paneDisposed = false;
-        const disposePane = () => {
-            if (paneDisposed) {
-                return;
+        registerDomListener(paneDisposers, container, "stratomicon:tile-visibility", (event) => {
+            const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible;
+            if (typeof visible === "boolean") {
+                pane.canvasController.setVisible(visible);
             }
-            paneDisposed = true;
-            if (openWindows.get(windowId) === pane) {
-                openWindows.delete(windowId);
-            }
-            pane.canvasController.dispose();
-            for (const runDisposer of paneDisposers) {
-                runDisposer();
-            }
-            paneDisposers.length = 0;
-            pane.filtersDrawerContainer = null;
-            pane.inspectorDrawerContainer = null;
-        };
+        });
 
         if (signal && typeof signal.addEventListener === "function") {
             signal.addEventListener("abort", disposePane, { once: true });
@@ -1007,11 +1024,7 @@ export function createGraphWorkspaceController(options) {
             disposed = true;
             clearRefreshTimer();
             for (const pane of [...openWindows.values()]) {
-                pane.canvasController.dispose();
-                for (const runDisposer of pane.disposers) {
-                    runDisposer();
-                }
-                pane.disposers.length = 0;
+                pane.disposePane();
             }
             openWindows.clear();
             savedWindowStates.clear();
@@ -1043,6 +1056,7 @@ export function createGraphWorkspaceController(options) {
             clearRefreshTimer();
             activeEntity = null;
             for (const pane of openWindows.values()) {
+                pane.loadGeneration += 1;
                 pane.rawGraph = null;
                 pane.degradedMessage = null;
                 pane.loadErrorMessage = null;
@@ -1068,6 +1082,9 @@ export function createGraphWorkspaceController(options) {
         scheduleRefreshAll,
         trimMemory() {
             savedWindowStates.clear();
+            for (const pane of openWindows.values()) {
+                pane.canvasController.trimMemory();
+            }
         },
     };
 }

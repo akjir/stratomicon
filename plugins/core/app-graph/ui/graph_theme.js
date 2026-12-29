@@ -19,8 +19,17 @@
  *   border: string,
  *   borderSubtle: string,
  *   danger: string,
+ *   edgeColor: string,
+ *   edgeDimmedColor: string,
+ *   edgeIncidentColor: string,
+ *   edgeNormalColor: string,
  *   fontMono: string,
  *   fontSans: string,
+ *   labelColor: string,
+ *   labelPillBg: string,
+ *   nodeFill: string,
+ *   nodeStubFill: string,
+ *   nodeStubStroke: string,
  *   onAccent: string,
  *   slots: Readonly<Record<GraphColorSlot, string>>,
  *   success: string,
@@ -156,6 +165,28 @@ export function readGraphThemePalette(documentObject, globalObject, uiTheme) {
     const rose = blendResolvedColors(danger, template, 0.45);
     const olive = blendResolvedColors(warn, success, 0.48);
 
+    const nodeFill = blendResolvedColors(
+        textMuted,
+        text,
+        theme === "dark" ? 0.56 : 0.22
+    );
+    const edgeColor = blendResolvedColors(
+        border,
+        textMuted,
+        theme === "dark" ? 0.38 : 0.48
+    );
+    const edgeNormalColor = withResolvedAlpha(edgeColor, theme === "dark" ? 0.34 : 0.42);
+    const edgeDimmedColor = withResolvedAlpha(edgeColor, theme === "dark" ? 0.08 : 0.1);
+    const edgeIncidentColor = withResolvedAlpha(accent, 0.88);
+    const labelColor = blendResolvedColors(
+        textMuted,
+        text,
+        theme === "dark" ? 0.46 : 0.32
+    );
+    const labelPillBg = withResolvedAlpha(surface, 0.92);
+    const nodeStubFill = withResolvedAlpha(textMuted, theme === "dark" ? 0.2 : 0.16);
+    const nodeStubStroke = withResolvedAlpha(textMuted, theme === "dark" ? 0.72 : 0.68);
+
     return Object.freeze({
         accent,
         accentSoft,
@@ -163,13 +194,22 @@ export function readGraphThemePalette(documentObject, globalObject, uiTheme) {
         border,
         borderSubtle,
         danger,
+        edgeColor,
+        edgeDimmedColor,
+        edgeIncidentColor,
+        edgeNormalColor,
         fontMono,
         fontSans,
+        labelColor,
+        labelPillBg,
+        nodeFill,
+        nodeStubFill,
+        nodeStubStroke,
         onAccent,
         slots: Object.freeze({
             accent,
             danger,
-            neutral: textMuted,
+            neutral: nodeFill,
             olive,
             rose,
             success,

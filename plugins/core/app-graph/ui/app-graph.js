@@ -2,14 +2,14 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Optional Core `app-graph` (`0.1.0`) plugin entry point for Stratomicon.
+ * Optional Core `app-graph` plugin entry point for Stratomicon.
  *
  * Provides:
- * - Multi-window `Link graph` Tile Window (`app-graph:graph`, `window_mode multi`, `placement top`)
+ * - Multi-window `Graph` Tile Window (`app-graph:graph`, `window_mode multi`, `placement top`)
  * - Global vault graph and local N-hop neighborhood graph synced to the focused document
  * - Directive, tag, folder, stub, and orphan color/filter groups with visual distinction for
  *   `block_count == 0` stubs and zero-link orphans
- * - `Settings -> Link graph` device-local preferences (`graph-settings`)
+ * - `Settings -> Graph` device-local preferences (`graph-settings`)
  * - Command Palette launchers (`app-graph:open-global`, `app-graph:open-local`)
  */
 
@@ -106,7 +106,7 @@ export async function activate(context) {
                     const reason =
                         typeof error?.message === "string" && error.message.length > 0
                             ? error.message
-                            : "Could not save link graph preference.";
+                            : "Could not save graph preference.";
                     void context.log?.warn?.("graph.preference_save_failed", {
                         key,
                         reason,
@@ -142,7 +142,7 @@ export async function activate(context) {
                     void refreshPreferences();
                 },
                 order: 28,
-                title: "Link graph",
+                title: "Graph",
             })
         );
     }
@@ -159,7 +159,7 @@ export async function activate(context) {
             mount: (windowContext) => workspaceController.mount(windowContext),
             order: 25,
             placement: "top",
-            title: "Link graph",
+            title: "Graph",
             windowMode: "multi",
         })
     );
@@ -168,7 +168,7 @@ export async function activate(context) {
         disposers.push(
             shell.registerCommand({
                 category: "Navigation",
-                description: "Open a new Link graph window showing the global vault graph.",
+                description: "Open a new Graph window showing the global vault graph.",
                 icon: "graph",
                 id: "app-graph:open-global",
                 keywords: ["graph", "global", "links", "network", "vault"],
@@ -177,12 +177,12 @@ export async function activate(context) {
                         launchParams: { mode: "global" },
                     });
                 },
-                title: "Open global link graph",
+                title: "Open global graph",
             }),
             shell.registerCommand({
                 category: "Navigation",
                 description:
-                    "Open a new Link graph window synced to the focused document's local neighborhood.",
+                    "Open a new Graph window synced to the focused document's local neighborhood.",
                 icon: "graph",
                 id: "app-graph:open-local",
                 keywords: ["graph", "local", "neighborhood", "hops", "links"],
@@ -191,7 +191,7 @@ export async function activate(context) {
                         launchParams: { followFocused: true, mode: "local" },
                     });
                 },
-                title: "Open local link graph",
+                title: "Open local graph",
             })
         );
     }
@@ -201,7 +201,7 @@ export async function activate(context) {
             shell.registerAction({
                 category: "Navigation",
                 contexts: ["nom-entity"],
-                description: "Open a Local link graph window centered on the selected document.",
+                description: "Open a local Graph window centered on the selected document.",
                 icon: "graph",
                 id: "app-graph:open-entity-local-graph",
                 menuGroup: "navigation",
@@ -227,7 +227,7 @@ export async function activate(context) {
                     actionContext.data.entityId.length > 0,
             }),
             shell.registerAction({
-                category: "Link graph",
+                category: "Graph",
                 contexts: ["graph-node"],
                 icon: "file-text",
                 id: "app-graph:node-open",
@@ -243,7 +243,7 @@ export async function activate(context) {
                 title: "Open document",
             }),
             shell.registerAction({
-                category: "Link graph",
+                category: "Graph",
                 contexts: ["graph-node"],
                 icon: "external-link",
                 id: "app-graph:node-open-new-window",
@@ -259,7 +259,7 @@ export async function activate(context) {
                 title: "Open in new window",
             }),
             shell.registerAction({
-                category: "Link graph",
+                category: "Graph",
                 contexts: ["graph-node"],
                 icon: "graph",
                 id: "app-graph:node-focus-local",
@@ -274,7 +274,7 @@ export async function activate(context) {
                     typeof actionContext?.ownerData?.focusLocalOnNode === "function",
             }),
             shell.registerAction({
-                category: "Link graph",
+                category: "Graph",
                 contexts: ["graph-node"],
                 icon: "graph",
                 id: "app-graph:node-open-local-new-window",
@@ -296,7 +296,7 @@ export async function activate(context) {
                 title: "Open local graph in new window",
             }),
             shell.registerAction({
-                category: "Link graph",
+                category: "Graph",
                 contexts: ["graph-node"],
                 icon: "bookmark",
                 id: "app-graph:node-toggle-pin",
@@ -313,7 +313,7 @@ export async function activate(context) {
                     typeof actionContext?.ownerData?.togglePin === "function",
             }),
             shell.registerAction({
-                category: "Link graph",
+                category: "Graph",
                 contexts: ["graph-node"],
                 icon: "link",
                 id: "app-graph:node-copy-interlink",

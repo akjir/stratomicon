@@ -11,6 +11,10 @@ import test from "node:test";
 
 import { UI_THEME_PALETTES } from "../../frontend/stratomicon-ui/theme_helpers.js";
 import {
+    MAX_CAMERA_ZOOM,
+    MIN_CAMERA_ZOOM,
+    computeNodeRadius,
+    computeNodeScreenRadius,
     createInitialCamera,
     createLayoutState,
     fitCameraToBounds,
@@ -18,6 +22,7 @@ import {
     screenToWorld,
     settleLayoutSynchronously,
     syncLayoutWithViewModel,
+    trimLayoutScratchBuffers,
     worldToScreen,
     zoomCameraAtScreenPoint,
 } from "../../plugins/core/app-graph/ui/graph_layout.js";
@@ -184,7 +189,12 @@ test("graph_theme derives all 9 semantic color slots from live STRAT-UI Tier 2 t
     const palette = readGraphThemePalette(null, {}, fakeUiTheme);
     assert.equal(palette.theme, "dark");
     assert.equal(palette.slots.accent, UI_THEME_PALETTES.dark["--accent"]);
-    assert.equal(palette.slots.neutral, UI_THEME_PALETTES.dark["--text-muted"]);
+    assert.match(palette.slots.neutral, /^rgb\(\d+, \d+, \d+\)$/);
+    assert.match(palette.nodeFill, /^rgb\(\d+, \d+, \d+\)$/);
+    assert.match(palette.edgeColor, /^rgb\(\d+, \d+, \d+\)$/);
+    assert.match(palette.edgeNormalColor, /^rgba\(\d+, \d+, \d+, [0-9.]+\)$/);
+    assert.match(palette.edgeDimmedColor, /^rgba\(\d+, \d+, \d+, [0-9.]+\)$/);
+    assert.match(palette.edgeIncidentColor, /^rgba\(\d+, \d+, \d+, [0-9.]+\)$/);
     assert.match(palette.slots.teal, /^rgb\(\d+, \d+, \d+\)$/);
     assert.match(palette.slots.rose, /^rgb\(\d+, \d+, \d+\)$/);
     assert.match(palette.slots.olive, /^rgb\(\d+, \d+, \d+\)$/);
@@ -256,11 +266,14 @@ test("graph_model preferences, window state codecs, tag/folder helpers, and stub
     ]);
     assert.deepEqual(tags, ["Work/Plan", "focus"]);
 
+    assert.equal(DEFAULT_GRAPH_PREFERENCES.colorBy, "custom");
+
     const initial = createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES, {
         centerEntityId: "4aLpHa0001",
         mode: "local",
     });
     assert.equal(initial.mode, "local");
+    assert.equal(initial.colorBy, "custom");
     assert.equal(initial.pinnedCenterEntityId, "4aLpHa0001");
     assert.equal(initial.followFocused, false);
 
@@ -268,7 +281,16 @@ test("graph_model preferences, window state codecs, tag/folder helpers, and stub
         { colorToken: "template", kind: "tag", value: "#project/alpha" },
         0
     );
-    assert.ok(groupRule);
+    const secondSameTickRule = createColorGroupRule(
+        { colorToken: "warn", kind: "tag", value: "#project/beta" },
+        0
+    );
+    assert.ok(groupRule && secondSameTickRule);
+    assert.notEqual(
+        groupRule.id,
+        secondSameTickRule.id,
+        "Auto-generated custom group IDs must stay unique even within the same millisecond"
+    );
     initial.colorGroups.push(groupRule);
     initial.soloGroupId = groupRule.id;
 
@@ -277,6 +299,19 @@ test("graph_model preferences, window state codecs, tag/folder helpers, and stub
     assert.equal(restored.colorGroups.length, 1);
     assert.equal(restored.colorGroups[0].value, "project/alpha");
     assert.equal(restored.soloGroupId, groupRule.id);
+
+    // Duplicate IDs in persisted state must be deduplicated cleanly.
+    const deduplicated = normalizeWindowState(
+        {
+            colorGroups: [
+                { colorToken: "accent", id: "dup-id", kind: "stub" },
+                { colorToken: "warn", id: "dup-id", kind: "orphan" },
+            ],
+        },
+        DEFAULT_GRAPH_PREFERENCES
+    );
+    assert.equal(deduplicated.colorGroups.length, 2);
+    assert.notEqual(deduplicated.colorGroups[0].id, deduplicated.colorGroups[1].id);
 });
 
 test("buildGraphViewModel filters by directive, hierarchical tag, folder, stubs, orphans, link type, and custom groups", () => {
@@ -286,6 +321,11 @@ test("buildGraphViewModel filters by directive, hierarchical tag, folder, stubs,
     const fullView = buildGraphViewModel(rawGraph, baseState);
     assert.equal(fullView.nodes.length, 5);
     assert.equal(fullView.edges.length, 2);
+    assert.equal(
+        fullView.nodeById.get("4aLpHa0001")?.colorSlot,
+        "neutral",
+        "Default neutral/custom mode must render ungrouped nodes in neutral tone instead of blue accent"
+    );
     assert.equal(fullView.facets.stubCount, 2);
     assert.equal(fullView.facets.orphanCount, 2);
     assert.equal(fullView.facets.orphanStubCount, 1);
@@ -475,4 +515,248 @@ test("graph_layout solves small exact and large Barnes-Hut graphs cleanly, prese
     for (const node of largeLayout.nodes) {
         assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y));
     }
+    trimLayoutScratchBuffers(largeLayout);
+});
+
+test("graph_layout prevents blob collapse at 1200 nodes, separates coincident nodes, preserves dragged node, and aligns zoom hit-testing", () => {
+    assert.ok(MAX_CAMERA_ZOOM >= 8.0, "Graph camera must support deep inspection zoom");
+    assert.ok(MIN_CAMERA_ZOOM <= 0.1, "Graph camera must support wide overview zoom");
+
+    // Screen radius grows sublinearly with zoom so zooming in opens clear spacing between nodes.
+    const hubRadius = computeNodeRadius({ degree: 40, isCenter: false });
+    const leafRadius = computeNodeRadius({ degree: 1, isCenter: false });
+    assert.ok(hubRadius > leafRadius * 1.8, "Hubs must visually stand out over degree-1 leaves");
+    assert.ok(
+        computeNodeScreenRadius(leafRadius, 0.25) < 3.0,
+        "Zoomed-out leaf circles must stay compact instead of forming overlapping blobs"
+    );
+    assert.ok(
+        computeNodeScreenRadius(hubRadius, 0.25) > computeNodeScreenRadius(leafRadius, 0.25),
+        "Hub size hierarchy must remain visible when zoomed out"
+    );
+
+    // Hit-testing at high zoom must respect the clamped screen radius rather than hitting empty air.
+    const singleLayout = createLayoutState("global");
+    singleLayout.nodes.push({
+        degree: 64,
+        hopDistance: null,
+        id: "4hUb000001",
+        isCenter: false,
+        isOrphan: false,
+        pinned: false,
+        radius: computeNodeRadius({ degree: 64, isCenter: false }),
+        velocityX: 0,
+        velocityY: 0,
+        x: 0,
+        y: 0,
+    });
+    singleLayout.nodeIndexById.set("4hUb000001", 0);
+    const highZoomCamera = { x: 0, y: 0, zoom: 7.0 };
+    const viewport = { height: 600, width: 800 };
+    const drawnScreenRadius = computeNodeScreenRadius(singleLayout.nodes[0].radius, highZoomCamera.zoom);
+    const farOutsideMiss = hitTestNode(
+        singleLayout,
+        highZoomCamera,
+        viewport,
+        viewport.width * 0.5 + drawnScreenRadius + 14,
+        viewport.height * 0.5
+    );
+    assert.equal(
+        farOutsideMiss === null,
+        true,
+        "hitTestNode at high zoom must not hit empty air well outside the clamped visual circle"
+    );
+
+    // Coincident nodes in Barnes-Hut (> 160 nodes) must separate cleanly without skipping node 0.
+    const coincidentNodes = Array.from({ length: 180 }, (_, index) => ({
+        blockCount: 1,
+        directive: "document",
+        fields: [],
+        hopDistance: null,
+        id: `4cOiN${String(index).padStart(5, "0")}`,
+        incomingLinkCount: 0,
+        outgoingLinkCount: 0,
+        relativePath: `c/${index}.nom`,
+        titlePlain: `C${index}`,
+    }));
+    const coincidentView = buildGraphViewModel(
+        {
+            centerEntityId: null,
+            edges: [],
+            indexStatus: "current",
+            maxHops: null,
+            nodes: coincidentNodes,
+            totalEdgeCount: 0,
+            totalEntityCount: coincidentNodes.length,
+            truncated: false,
+            unresolvedLinkCount: 0,
+        },
+        createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES)
+    );
+    const coincidentLayout = createLayoutState("global");
+    syncLayoutWithViewModel(coincidentLayout, coincidentView.nodes, coincidentView.edges, "global", {
+        preservePositions: false,
+    });
+    // Force first 5 nodes to exact identical coordinates.
+    for (let index = 0; index < 5; index += 1) {
+        coincidentLayout.nodes[index].x = 10;
+        coincidentLayout.nodes[index].y = 10;
+    }
+    settleLayoutSynchronously(coincidentLayout, 25);
+    let coincidentPairs = 0;
+    for (let first = 0; first < 5; first += 1) {
+        for (let second = first + 1; second < 5; second += 1) {
+            const distance = Math.hypot(
+                coincidentLayout.nodes[first].x - coincidentLayout.nodes[second].x,
+                coincidentLayout.nodes[first].y - coincidentLayout.nodes[second].y
+            );
+            if (distance < 1) {
+                coincidentPairs += 1;
+            }
+        }
+    }
+    assert.equal(coincidentPairs, 0, "Coincident nodes in Barnes-Hut must repel and separate cleanly");
+
+    // Dragged node must remain fixed during synchronous settle (reduced-motion drag regression).
+    const draggedNode = coincidentLayout.nodes[0];
+    draggedNode.x = 123.45;
+    draggedNode.y = -67.89;
+    coincidentLayout.alpha = 0.5;
+    coincidentLayout.settled = false;
+    settleLayoutSynchronously(coincidentLayout, 40, draggedNode.id);
+    assert.equal(draggedNode.x, 123.45);
+    assert.equal(draggedNode.y, -67.89);
+
+    // Topology changes while paused must still mark layout reheated so mode switches warm up
+    // and clicking Resume settles newly revealed nodes.
+    coincidentLayout.paused = true;
+    coincidentLayout.settled = true;
+    coincidentLayout.alpha = 0;
+    syncLayoutWithViewModel(
+        coincidentLayout,
+        coincidentView.nodes.slice(0, 10),
+        [],
+        "global",
+        { preservePositions: false }
+    );
+    assert.equal(coincidentLayout.settled, false);
+    assert.ok(coincidentLayout.alpha > 0.5);
+    assert.equal(coincidentLayout.paused, true);
+
+    // 1,200-node clustered graph (20 hubs with 55 leaves each + cross-cluster bridges + 80 orphans)
+    // must spread cleanly with low pairwise circle overlap instead of collapsing into a dense blob.
+    const clusterCount = 20;
+    const leavesPerCluster = 55;
+    const orphanCount = 80;
+    const nodes = [];
+    const edges = [];
+    for (let cluster = 0; cluster < clusterCount; cluster += 1) {
+        const hubId = `4hUb${String(cluster).padStart(6, "0")}`;
+        nodes.push({
+            blockCount: 4,
+            directive: "document",
+            fields: [],
+            hopDistance: null,
+            id: hubId,
+            incomingLinkCount: leavesPerCluster,
+            outgoingLinkCount: 2,
+            relativePath: `hubs/hub-${cluster}.nom`,
+            titlePlain: `Hub ${cluster}`,
+        });
+        for (let leaf = 0; leaf < leavesPerCluster; leaf += 1) {
+            const leafId = `4lEf${String(cluster * leavesPerCluster + leaf).padStart(6, "0")}`;
+            nodes.push({
+                blockCount: 2,
+                directive: "document",
+                fields: [],
+                hopDistance: null,
+                id: leafId,
+                incomingLinkCount: 0,
+                outgoingLinkCount: 1,
+                relativePath: `notes/c${cluster}-${leaf}.nom`,
+                titlePlain: `Leaf ${cluster}-${leaf}`,
+            });
+            edges.push({
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: leafId,
+                targetId: hubId,
+                weight: 1,
+            });
+        }
+    }
+    for (let cluster = 0; cluster < clusterCount; cluster += 1) {
+        edges.push({
+            hasFieldRef: false,
+            hasInline: true,
+            sourceId: `4hUb${String(cluster).padStart(6, "0")}`,
+            targetId: `4hUb${String((cluster + 1) % clusterCount).padStart(6, "0")}`,
+            weight: 1,
+        });
+    }
+    for (let orphan = 0; orphan < orphanCount; orphan += 1) {
+        nodes.push({
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            hopDistance: null,
+            id: `4oRp${String(orphan).padStart(6, "0")}`,
+            incomingLinkCount: 0,
+            outgoingLinkCount: 0,
+            relativePath: `orphans/o-${orphan}.nom`,
+            titlePlain: `Orphan ${orphan}`,
+        });
+    }
+
+    const largeView = buildGraphViewModel(
+        {
+            centerEntityId: null,
+            edges,
+            indexStatus: "current",
+            maxHops: null,
+            nodes,
+            totalEdgeCount: edges.length,
+            totalEntityCount: nodes.length,
+            truncated: false,
+            unresolvedLinkCount: 0,
+        },
+        createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES)
+    );
+    const largeClusterLayout = createLayoutState("global");
+    syncLayoutWithViewModel(largeClusterLayout, largeView.nodes, largeView.edges, "global", {
+        preservePositions: false,
+    });
+    settleLayoutSynchronously(largeClusterLayout, 80);
+
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const node of largeClusterLayout.nodes) {
+        assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y));
+        minX = Math.min(minX, node.x);
+        maxX = Math.max(maxX, node.x);
+        minY = Math.min(minY, node.y);
+        maxY = Math.max(maxY, node.y);
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    assert.ok(
+        spanX > 900 && spanY > 900,
+        `1200-node clustered graph must spread openly across world space (got ${Math.round(spanX)}x${Math.round(spanY)})`
+    );
+
+    // Sample hub separation: neighboring hubs must not collapse onto each other.
+    let hubOverlaps = 0;
+    for (let first = 0; first < clusterCount; first += 1) {
+        const firstHub = largeClusterLayout.nodes[largeClusterLayout.nodeIndexById.get(`4hUb${String(first).padStart(6, "0")}`)];
+        for (let second = first + 1; second < clusterCount; second += 1) {
+            const secondHub = largeClusterLayout.nodes[largeClusterLayout.nodeIndexById.get(`4hUb${String(second).padStart(6, "0")}`)];
+            const distance = Math.hypot(firstHub.x - secondHub.x, firstHub.y - secondHub.y);
+            if (distance < firstHub.radius + secondHub.radius + 16) {
+                hubOverlaps += 1;
+            }
+        }
+    }
+    assert.equal(hubOverlaps, 0, "Cluster hubs must remain clearly separated instead of collapsing into a blob");
 });

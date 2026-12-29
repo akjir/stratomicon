@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Settings -> Link graph` view controller persisting device-local `app-graph`
+ * Safe-DOM `Settings -> Graph` view controller persisting device-local `app-graph`
  * default mode, local hop depth, color grouping, and display preferences in `config.nom`.
  */
 
@@ -20,10 +20,10 @@ const MODE_OPTIONS = Object.freeze([
 
 /** @type {ReadonlyArray<readonly [string, string]>} */
 const COLOR_BY_OPTIONS = Object.freeze([
+    ["custom", "Neutral (custom groups)"],
     ["directive", "Directive"],
     ["tag", "Tag"],
     ["folder", "Folder"],
-    ["custom", "Custom groups"],
 ]);
 
 /** @type {ReadonlyArray<readonly [string, string]>} */
@@ -35,7 +35,7 @@ const HOP_OPTIONS = Object.freeze(
 );
 
 /**
- * Creates the mount and sync controller for the `Settings -> Link graph` section.
+ * Creates the mount and sync controller for the `Settings -> Graph` section.
  * @param {{
  *   documentObject: Document,
  *   getPreferences: () => import("./graph_model.js").GraphPreferences,
@@ -85,7 +85,7 @@ export function createGraphSettingsController(options) {
         root.className = "app-graph-settings-root";
 
         const modeRow = buildSelectRow(documentObject, {
-            description: "Initial graph mode when opening a new Link graph window.",
+            description: "Initial mode when opening a new Graph window.",
             id: "settings-graph-default-mode",
             options: MODE_OPTIONS,
             title: "Default graph mode",
@@ -97,7 +97,7 @@ export function createGraphSettingsController(options) {
             title: "Default local hop depth",
         });
         const colorByRow = buildSelectRow(documentObject, {
-            description: "Default node color grouping strategy for new Link graph windows.",
+            description: "Default node color grouping strategy for new Graph windows.",
             id: "settings-graph-color-by",
             options: COLOR_BY_OPTIONS,
             title: "Default color grouping",
@@ -152,7 +152,7 @@ export function createGraphSettingsController(options) {
             void options.onUpdatePreference(
                 "default_mode",
                 mountedElements.modeSelect.value,
-                "Updated default link graph mode."
+                "Updated default graph mode."
             );
         });
         registerListener(disposers, mountedElements.hopsSelect, "change", () => {
@@ -217,7 +217,7 @@ export function createGraphSettingsController(options) {
 }
 
 /**
- * Builds one checkbox preference row inside `Settings -> Link graph`.
+ * Builds one checkbox preference row inside `Settings -> Graph`.
  * @param {Document} documentObject DOM factory.
  * @param {{ description: string, id: string, title: string }} descriptor Row metadata.
  * @returns {{ checkbox: HTMLInputElement, row: HTMLDivElement }}
@@ -233,26 +233,26 @@ function buildCheckboxRow(documentObject, descriptor) {
 }
 
 /**
- * Builds the launcher footer row inside `Settings -> Link graph`.
+ * Builds the launcher footer row inside `Settings -> Graph`.
  * @param {Document} documentObject DOM factory.
  * @returns {{ openButton: HTMLButtonElement, row: HTMLDivElement }}
  */
 function buildFooterRow(documentObject) {
     const row = buildSettingsRowShell(
         documentObject,
-        "Link graph workspace",
-        "Open a new interactive Link graph window for the active vault."
+        "Graph workspace",
+        "Open a new interactive Graph window for the active vault."
     );
     const openButton = documentObject.createElement("button");
     openButton.type = "button";
     openButton.className = "btn btn-sm";
-    openButton.textContent = "Open Link graph";
+    openButton.textContent = "Open Graph";
     row.appendChild(openButton);
     return { openButton, row };
 }
 
 /**
- * Builds one `<select>` preference row inside `Settings -> Link graph`.
+ * Builds one `<select>` preference row inside `Settings -> Graph`.
  * @param {Document} documentObject DOM factory.
  * @param {{ description: string, id: string, options: ReadonlyArray<readonly [string, string]>, title: string }} descriptor Row metadata.
  * @returns {{ row: HTMLDivElement, select: HTMLSelectElement }}

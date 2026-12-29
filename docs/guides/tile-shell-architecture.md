@@ -34,7 +34,7 @@ flowchart TD
     Exists -->|"Yes (in another WS)"| SwitchWs["Switch to that workspace\nand focus the existing window"]
 ```
 
-- **Why multi-window is useful:** You can tile two **Documents (`app-docs`)** windows side by side to compare or edit two notes at once (or edit the same `.nom` note in two views synced live through `DocumentStore`), pair a **Documents** window beside a **Link graph (`app-graph`)** local neighborhood window synced to the focused document, inspect multiple images or PDFs side by side in dedicated **Image viewer (`app-images`)** or **PDF viewer (`app-pdf`)** windows opened via file routing (`placement none`, no Ribbon icon), or place two **Task board** windows side by side.
+- **Why multi-window is useful:** You can tile two **Documents (`app-docs`)** windows side by side to compare or edit two notes at once (or edit the same `.nom` note in two views synced live through `DocumentStore`), pair a **Documents** window beside a **Graph (`app-graph`)** local neighborhood window synced to the focused document, inspect multiple images or PDFs side by side in dedicated **Image viewer (`app-images`)** or **PDF viewer (`app-pdf`)** windows opened via file routing (`placement none`, no Ribbon icon), or place two **Task board** windows side by side.
 - **Why single-window is useful:** Vault-wide hubs like **Gallery (`app-gallery`, `requires app-images`)** and global streams like **Diagnostic logs (`app-log`)** represent one workspace-wide view. Enforcing `window_mode single` prevents accidental duplicates while letting you move that single window to any workspace (`1..9`).
 
 ## 3. How Window Tiling & 6-Zone Drag-and-Drop Work

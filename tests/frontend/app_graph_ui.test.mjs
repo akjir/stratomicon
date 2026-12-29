@@ -18,6 +18,7 @@ import {
     disposePluginRuntime,
     trimPluginMemory,
 } from "../../plugins/core/app-graph/ui/app-graph.js";
+import { selectVisibleLabels } from "../../plugins/core/app-graph/ui/graph_canvas.js";
 import { createMockDocument, flushMicrotasks } from "./helpers/mock_dom.mjs";
 
 function makeFixtureGraph(centerEntityId = null, maxHops = null) {
@@ -208,7 +209,7 @@ function createFakeGraphHarness(options = {}) {
     const contextMenus = [];
     const commands = new Map();
     const configStore = {
-        color_by: "directive",
+        color_by: "custom",
         default_local_hops: 1,
         default_mode: "global",
         show_arrows: false,
@@ -437,6 +438,7 @@ test("app-graph activates multi-window slot, commands, global graph rendering, s
     const windowType = harness.getRegisteredWindowType();
     assert.ok(windowType);
     assert.equal(windowType.id, APP_GRAPH_WINDOW_TYPE_ID);
+    assert.equal(windowType.title, "Graph");
     assert.equal(windowType.windowMode, "multi");
     assert.equal(windowType.placement, "top");
     assert.equal(windowType.icon, "graph");
@@ -459,7 +461,7 @@ test("app-graph activates multi-window slot, commands, global graph rendering, s
         includeOrphans: true,
         selectFields: ["tags"],
     });
-    assert.equal(mounted.headerState.title, "Link graph");
+    assert.equal(mounted.headerState.title, "Graph");
     assert.equal(mounted.headerState.subtitle, "Global");
 
     // Verify Canvas 2D rendered dashed strokes for stubs and field_ref edges.
@@ -528,9 +530,8 @@ test("app-graph activates multi-window slot, commands, global graph rendering, s
         filtersRoot,
         (element) => element.getAttribute?.("aria-label") === "Filter graph nodes"
     )[0];
-    assert.equal(
-        searchInputAfter,
-        searchInputBefore,
+    assert.ok(
+        searchInputAfter === searchInputBefore,
         "Typing into Left drawer search input must preserve DOM element identity without losing focus"
     );
     searchInputBefore.value = "";
@@ -680,7 +681,7 @@ test("app-graph local mode syncs to shell:active-entity-changed, honors pin togg
     assert.equal(banner.hidden, true);
 });
 
-test("Settings -> Link graph persists device-local defaults and launches Link graph window", async (t) => {
+test("Settings -> Graph persists device-local defaults and launches Graph window", async (t) => {
     const harness = createFakeGraphHarness();
     const pluginHandle = await activateAppGraph(harness.context);
     t.after(() => {
@@ -691,6 +692,7 @@ test("Settings -> Link graph persists device-local defaults and launches Link gr
     const settingsSection = harness.getRegisteredSettingsSection();
     assert.ok(settingsSection);
     assert.equal(settingsSection.id, APP_GRAPH_SETTINGS_SECTION_ID);
+    assert.equal(settingsSection.title, "Graph");
 
     const container = harness.documentObject.createElement("div");
     const unmount = settingsSection.mount(container);
@@ -707,11 +709,342 @@ test("Settings -> Link graph persists device-local defaults and launches Link gr
 
     const openButton = findAllDescendants(
         container,
-        (element) => element.tagName === "BUTTON" && element.textContent === "Open Link graph"
+        (element) => element.tagName === "BUTTON" && element.textContent === "Open Graph"
     )[0];
+    assert.ok(openButton, "Settings -> Graph must render an Open Graph launcher button");
     openButton.dispatchEvent({ type: "click" });
     assert.equal(harness.spawnedWindows.length, 1);
     assert.equal(harness.spawnedWindows[0].typeId, APP_GRAPH_WINDOW_TYPE_ID);
+});
+
+test("selectVisibleLabels prevents overlapping labels while prioritizing focused and high-degree nodes", () => {
+    const viewport = { height: 600, width: 800 };
+    const candidates = [
+        {
+            alpha: 1,
+            emphasis: false,
+            height: 15,
+            id: "low-degree",
+            label: "Low degree node",
+            priority: 10,
+            radiusPx: 4,
+            screenX: 200,
+            screenY: 200,
+            width: 96,
+        },
+        {
+            alpha: 1,
+            emphasis: true,
+            height: 16,
+            id: "focused",
+            label: "Focused hub",
+            priority: 1000,
+            radiusPx: 8,
+            screenX: 204,
+            screenY: 198,
+            width: 90,
+        },
+        {
+            alpha: 0.9,
+            emphasis: false,
+            height: 15,
+            id: "distant",
+            label: "Distant node",
+            priority: 20,
+            radiusPx: 5,
+            screenX: 520,
+            screenY: 420,
+            width: 84,
+        },
+    ];
+
+    const selected = selectVisibleLabels(candidates, viewport);
+    assert.deepEqual(
+        selected.map((item) => item.id),
+        ["focused", "distant"],
+        "Higher-priority focused label must suppress colliding lower-priority label while keeping non-overlapping labels"
+    );
+});
+
+test("app-graph cancels stale in-flight fetches on vault close, matches facet filters case-insensitively, and preserves paused physics", async (t) => {
+    /** @type {Array<(value: any) => void>} */
+    const resolvers = [];
+    const harness = createFakeGraphHarness({
+        graphResponder: () =>
+            new Promise((resolve) => {
+                resolvers.push(resolve);
+            }),
+    });
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const mounted = harness.mountWindow("graph-race-1", {
+        restoredState: {
+            colorBy: "custom",
+            folderFilter: "projects/alpha",
+            tagFilter: "project/alpha",
+        },
+    });
+    await flushMicrotasks();
+    assert.equal(resolvers.length, 1);
+
+    // Close vault before the first getLinkGraph response resolves; stale payload must be ignored.
+    harness.setVaultOpen(false);
+    harness.emit("core:vault:closed", {});
+    resolvers[0](makeFixtureGraph());
+    await flushMicrotasks();
+
+    const emptyOverlay = findAllDescendants(
+        mounted.container,
+        (element) => element.className === "app-graph-empty-overlay"
+    )[0];
+    assert.equal(emptyOverlay.hidden, false);
+    assert.ok(emptyOverlay.textContent.includes("No vault open"));
+
+    // Reopen vault with case-variant tag/folder filters and verify no bogus "(0)" option appears.
+    harness.setVaultOpen(true);
+    harness.setGraphResponder(async () => makeFixtureGraph());
+    harness.emit("core:vault:opened", {});
+    await flushMicrotasks();
+
+    const filtersRoot = mounted.drawers.left.get("filters").container;
+    const tagSelect = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Filter by tag"
+    )[0];
+    assert.ok(tagSelect);
+    const tagOptionTexts = Array.from(tagSelect.children ?? []).map((opt) => opt.textContent);
+    assert.equal(
+        tagOptionTexts.some((text) => text.endsWith("(0)")),
+        false,
+        "Case-insensitive tag filter match must not inject a duplicate (0) fallback option"
+    );
+
+    // Verify pausing physics stays paused across filter toggles.
+    const pauseButton = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Pause"
+    )[0];
+    assert.ok(pauseButton);
+    pauseButton.dispatchEvent({ type: "click" });
+    assert.equal(pauseButton.textContent, "Resume");
+
+    const showOrphansCheckbox = findAllDescendants(
+        filtersRoot,
+        (element) => element.tagName === "INPUT" && element.type === "checkbox"
+    )[1];
+    assert.ok(showOrphansCheckbox);
+    showOrphansCheckbox.checked = false;
+    showOrphansCheckbox.dispatchEvent({ type: "change" });
+    assert.equal(
+        pauseButton.textContent,
+        "Resume",
+        "Paused physics must remain paused when toggling filters"
+    );
+});
+
+test("app-graph canvas handles hidden 0x0 tiles, tile-visibility, non-primary mouse buttons, pinch cleanup, tooltip caching, and Shift-drag pin sync", async (t) => {
+    let resizeCallback = null;
+    let stageRect = { height: 0, left: 0, top: 0, width: 0 };
+    const rafCallbacks = [];
+    const cancelledFrames = [];
+    const harness = createFakeGraphHarness();
+    harness.context.globalObject.ResizeObserver = class {
+        constructor(callback) {
+            resizeCallback = callback;
+        }
+        disconnect() {}
+        observe() {}
+    };
+    harness.context.globalObject.requestAnimationFrame = (callback) => {
+        rafCallbacks.push(callback);
+        return rafCallbacks.length;
+    };
+    harness.context.globalObject.cancelAnimationFrame = (frameId) => {
+        cancelledFrames.push(frameId);
+    };
+    const originalCreate = harness.documentObject.createElement.bind(harness.documentObject);
+    harness.documentObject.createElement = (tagName) => {
+        const element = originalCreate(tagName);
+        if (String(tagName).toLowerCase() === "div") {
+            element.getBoundingClientRect = () => stageRect;
+        }
+        return element;
+    };
+
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const mounted = harness.mountWindow("graph-interact-1");
+    await flushMicrotasks();
+
+    const canvas = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "CANVAS"
+    )[0];
+    const tooltip = findAllDescendants(
+        mounted.container,
+        (element) => element.className === "app-graph-tooltip"
+    )[0];
+    assert.ok(canvas && tooltip);
+
+    // ResizeObserver firing while hidden (0x0) must not clobber canvas dimensions.
+    const widthWhileHidden = canvas.width;
+    resizeCallback?.();
+    assert.equal(canvas.width, widthWhileHidden);
+
+    // Becoming visible with real dimensions updates canvas cleanly.
+    stageRect = { height: 420, left: 0, top: 0, width: 640 };
+    resizeCallback?.();
+    assert.equal(canvas.width, 640);
+    assert.equal(canvas.height, 420);
+
+    // Hiding tile via stratomicon:tile-visibility cancels active RAF cleanly.
+    mounted.container.dispatchEvent({
+        detail: { visible: false },
+        type: "stratomicon:tile-visibility",
+    });
+    assert.ok(cancelledFrames.length >= 1, "Hiding tile must cancel scheduled animation frames");
+    mounted.container.dispatchEvent({
+        detail: { visible: true },
+        type: "stratomicon:tile-visibility",
+    });
+
+    // Middle mouse button must not activate panning or dragging classes.
+    canvas.dispatchEvent({
+        button: 1,
+        clientX: 10,
+        clientY: 10,
+        pointerId: 10,
+        pointerType: "mouse",
+        type: "pointerdown",
+    });
+    assert.equal(canvas.classList.contains("is-panning"), false);
+    assert.equal(canvas.classList.contains("is-dragging"), false);
+
+    // Two-finger touch pinch must clear drag/pan classes cleanly.
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 10,
+        clientY: 10,
+        pointerId: 21,
+        pointerType: "touch",
+        type: "pointerdown",
+    });
+    assert.equal(canvas.classList.contains("is-panning"), true);
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 80,
+        clientY: 80,
+        pointerId: 22,
+        pointerType: "touch",
+        type: "pointerdown",
+    });
+    assert.equal(canvas.classList.contains("is-panning"), false);
+    assert.equal(canvas.classList.contains("is-dragging"), false);
+    canvas.dispatchEvent({ pointerId: 21, pointerType: "touch", type: "pointerup" });
+    canvas.dispatchEvent({ pointerId: 22, pointerType: "touch", type: "pointerup" });
+
+    // Select a node via Inspector, then Shift-drag at center and verify tooltip caching + Inspector pin sync.
+    const inspectorRoot = mounted.drawers.right.get("inspector").container;
+    const hubButton = findAllDescendants(
+        inspectorRoot,
+        (element) => element.className === "app-graph-neighbor-btn"
+    )[0];
+    assert.ok(hubButton);
+    hubButton.dispatchEvent({ type: "click" });
+
+    // Centering places the selected node at viewport center (320, 210).
+    canvas.dispatchEvent({
+        clientX: 320,
+        clientY: 210,
+        pointerId: 30,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(tooltip.hidden, false);
+    const firstTitleNode = tooltip.children[0];
+    canvas.dispatchEvent({
+        clientX: 321,
+        clientY: 211,
+        pointerId: 30,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.ok(
+        tooltip.children[0] === firstTitleNode,
+        "Moving pointer over the same hovered node must reuse tooltip DOM without rebuilding children"
+    );
+
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 320,
+        clientY: 210,
+        pointerId: 31,
+        pointerType: "mouse",
+        shiftKey: true,
+        type: "pointerdown",
+    });
+    canvas.dispatchEvent({
+        clientX: 340,
+        clientY: 225,
+        pointerId: 31,
+        pointerType: "mouse",
+        shiftKey: true,
+        type: "pointermove",
+    });
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 340,
+        clientY: 225,
+        pointerId: 31,
+        pointerType: "mouse",
+        shiftKey: true,
+        type: "pointerup",
+    });
+
+    const unpinButton = findAllDescendants(
+        inspectorRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Unpin position"
+    )[0];
+    assert.ok(
+        unpinButton,
+        "Shift-dragging a node must immediately sync Inspector button state to Unpin position"
+    );
+
+    // Zero deltaY (horizontal scroll) must not zoom or preventDefault.
+    let wheelPrevented = false;
+    canvas.dispatchEvent({
+        clientX: 320,
+        clientY: 210,
+        deltaMode: 0,
+        deltaX: 40,
+        deltaY: 0,
+        preventDefault() {
+            wheelPrevented = true;
+        },
+        type: "wheel",
+    });
+    assert.equal(wheelPrevented, false, "Pure horizontal wheel event (deltaY === 0) must not hijack zoom");
+
+    // lostpointercapture clears active pan/drag classes cleanly.
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 20,
+        clientY: 20,
+        pointerId: 40,
+        pointerType: "mouse",
+        type: "pointerdown",
+    });
+    assert.equal(canvas.classList.contains("is-panning"), true);
+    canvas.dispatchEvent({ type: "lostpointercapture" });
+    assert.equal(canvas.classList.contains("is-panning"), false);
 });
 
 test("Shell host active-entity tracking stays pinned when focus moves to non-entity windows and prunes closed entity windows", () => {

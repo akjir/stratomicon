@@ -207,12 +207,13 @@
 
 .app-graph-shape-marker.is-solid-circle {
     border-radius: 50%;
-    background: var(--accent);
+    background: var(--text-muted);
+    background: color-mix(in srgb, var(--text) 62%, var(--text-muted));
 }
 
 .app-graph-shape-marker.is-dashed-circle {
     border-radius: 50%;
-    border: 1.5px dashed var(--accent);
+    border: 1.5px dashed var(--text-muted);
     background: var(--workspace-bg);
 }
 
@@ -321,6 +322,7 @@
 
 [data-graph-color="neutral"] {
     --app-graph-slot-color: var(--text-muted);
+    --app-graph-slot-color: color-mix(in srgb, var(--text) 56%, var(--text-muted));
 }
 
 /* Drawers & Inspector */

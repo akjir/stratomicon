@@ -3541,8 +3541,8 @@ fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
         .find(|entry| entry.id == "app-graph")
         .expect("bundled core app-graph plugin must be discovered");
 
-    assert_eq!(app_graph.name, "Link graph");
-    assert_eq!(app_graph.version, "0.3.0");
+    assert_eq!(app_graph.name, "Graph");
+    assert_eq!(app_graph.version, "0.4.0");
     assert_eq!(app_graph.origin, PluginOrigin::Core);
     assert!(
         !app_graph.required,

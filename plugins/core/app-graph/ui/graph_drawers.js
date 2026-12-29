@@ -27,10 +27,10 @@ import { GRAPH_COLOR_SLOT_LABELS, GRAPH_COLOR_SLOTS } from "./graph_theme.js";
 
 /** @type {ReadonlyArray<readonly [GraphColorByMode, string]>} */
 const COLOR_BY_OPTIONS = Object.freeze([
+    ["custom", "Neutral (custom groups)"],
     ["directive", "Directive"],
     ["tag", "Tag"],
     ["folder", "Folder"],
-    ["custom", "Custom groups"],
 ]);
 
 /** @type {ReadonlyArray<readonly [GraphGroupCriterion, string]>} */
@@ -689,6 +689,8 @@ function buildFacetSelect(documentObject, config) {
     allOption.textContent = config.allLabel;
     select.appendChild(allOption);
 
+    const selectedLower = config.selectedValue.toLowerCase();
+    let matchedValue = config.selectedValue;
     let hasSelected = config.selectedValue === "";
     for (const item of config.items) {
         const optionValue = config.useLabelAsValue ? item.label : item.key;
@@ -696,8 +698,9 @@ function buildFacetSelect(documentObject, config) {
         option.value = optionValue;
         option.textContent = `${item.label} (${item.count})`;
         select.appendChild(option);
-        if (optionValue === config.selectedValue) {
+        if (!hasSelected && optionValue.toLowerCase() === selectedLower) {
             hasSelected = true;
+            matchedValue = optionValue;
         }
     }
 
@@ -708,7 +711,7 @@ function buildFacetSelect(documentObject, config) {
         select.appendChild(customOption);
     }
 
-    select.value = config.selectedValue;
+    select.value = matchedValue;
     return select;
 }
 

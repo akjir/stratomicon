@@ -165,7 +165,7 @@ export const GRAPH_MODES = Object.freeze(["global", "local"]);
 
 /** @type {Readonly<GraphPreferences>} */
 export const DEFAULT_GRAPH_PREFERENCES = Object.freeze({
-    colorBy: "directive",
+    colorBy: "custom",
     defaultLocalHops: DEFAULT_LOCAL_HOPS,
     defaultMode: "global",
     showArrows: false,
@@ -500,7 +500,7 @@ export function createColorGroupRule(input, sequenceIndex = 0) {
     const colorToken = normalizeGraphColorSlot(input.colorToken, defaultSlot);
     const rawId = typeof input.id === "string" ? input.id.trim() : "";
     const id =
-        rawId.length > 0 ? rawId.slice(0, 64) : `group-${kind}-${sequenceIndex + 1}-${Date.now()}`;
+        rawId.length > 0 ? rawId.slice(0, 64) : generateUniqueGroupId(kind, sequenceIndex);
     const rawLabel = typeof input.label === "string" ? input.label.trim() : "";
     const label = rawLabel.length > 0 ? rawLabel.slice(0, 64) : formatDefaultGroupLabel(kind, value);
 
@@ -770,6 +770,8 @@ export function normalizeWindowState(raw, preferences) {
     const record = /** @type {Record<string, unknown>} */ (raw);
     /** @type {Array<GraphColorGroupRule>} */
     const colorGroups = [];
+    /** @type {Set<string>} */
+    const seenGroupIds = new Set();
     if (Array.isArray(record.colorGroups)) {
         for (let index = 0; index < record.colorGroups.length && colorGroups.length < MAX_COLOR_GROUPS; index += 1) {
             const rule = createColorGroupRule(
@@ -777,7 +779,14 @@ export function normalizeWindowState(raw, preferences) {
                 index
             );
             if (rule !== null) {
-                colorGroups.push(rule);
+                let uniqueId = rule.id;
+                let suffix = 2;
+                while (seenGroupIds.has(uniqueId)) {
+                    uniqueId = `${rule.id.slice(0, 56)}-${suffix}`;
+                    suffix += 1;
+                }
+                seenGroupIds.add(uniqueId);
+                colorGroups.push(uniqueId === rule.id ? rule : { ...rule, id: uniqueId });
             }
         }
     }
@@ -1156,6 +1165,25 @@ function formatDefaultGroupLabel(kind, value) {
         default:
             return "Group";
     }
+}
+
+/**
+ * Generates a collision-resistant custom color group rule ID using Web Crypto when available.
+ * @param {GraphGroupCriterion} kind Group criterion.
+ * @param {number} sequenceIndex Sequence hint.
+ * @returns {string}
+ */
+function generateUniqueGroupId(kind, sequenceIndex) {
+    const cryptoApi = globalThis.crypto;
+    if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
+        return `group-${kind}-${cryptoApi.randomUUID().slice(0, 12)}`;
+    }
+    if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
+        const bytes = new Uint32Array(2);
+        cryptoApi.getRandomValues(bytes);
+        return `group-${kind}-${bytes[0].toString(36)}${bytes[1].toString(36)}`;
+    }
+    return `group-${kind}-${sequenceIndex + 1}-${Date.now()}`;
 }
 
 /**
