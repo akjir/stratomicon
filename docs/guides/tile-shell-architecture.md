@@ -4,7 +4,7 @@
 
 This guide explains Stratomicon's **Tile App Shell** visually from top to bottom so both non-experts and plugin developers can trace how workspaces, tiling splits, per-window drawers, mobile layouts, and plugin isolation fit together.
 
-For normative contracts, see [UI Framework `0.2.0`](../specs/strat-ui-framework-spec-0.2.0.md), [STRAT-PLUGIN `0.4.0`](../specs/strat-plugin-spec-0.4.0.md), [UI Design Language `0.1.0`](../specs/strat-ui-design-spec-0.1.0.md), and [`ADR-0002`](../decisions/0002-tile-shell-and-plugin-window-isolation.md). For an exact function-by-function reference of all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
+For normative contracts, see [UI Framework](../specs/strat-ui-framework-spec.md), [STRAT-PLUGIN](../specs/strat-plugin-spec.md), [UI Design Language](../specs/strat-ui-design-spec.md), and [`ADR-0002`](../decisions/0002-tile-shell-and-plugin-window-isolation.md). For an exact function-by-function reference of all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
 
 ## 1. The Big Picture: Three Outer Regions and Per-Window Mini-Shells
 

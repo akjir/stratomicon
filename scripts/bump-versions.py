@@ -30,14 +30,22 @@ PDF_WASM_ABI_VERSION_RE = re.compile(
     re.DOTALL,
 )
 PLUGIN_NOM_FIELD_RE = re.compile(r"^(\s*)(id|version)\s+(\S+)(\s*)$")
-VERSION_MATRIX_HEADING = "### 1.2 Crates and Plugins Version Matrix"
+SPEC_FILENAME_RE = re.compile(r"^((?:nom|strat)-[a-z0-9]+(?:-[a-z0-9]+)*-spec)\.md$")
+SPEC_VERSION_HEADER_RE = re.compile(
+    r"^(\*\*Version:\*\*\s*)((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(\s*)$"
+)
+VERSION_MATRIX_HEADING = "### 1.2 Crates, Plugins, and Specs Version Matrix"
 CRATE_MATRIX_HEADER = "| Crate | Version | Scope | Manifest |"
 PLUGIN_MATRIX_HEADER = "| Plugin ID | Name | Version | Origin | Required | Manifest |"
+SPEC_MATRIX_HEADER = "| Spec ID | Category | Version | Document |"
 CRATE_MATRIX_ROW_RE = re.compile(
     r"^(\|\s*`([^`]+)`\s*\|\s*`)(\d+\.\d+\.\d+)(`\s*\|\s*`[^`]+`\s*\|\s*\[`[^`]+`\]\([^)]+\)\s*\|)$"
 )
 PLUGIN_MATRIX_ROW_RE = re.compile(
     r"^(\|\s*`([^`]+)`\s*\|\s*[^|]+?\s*\|\s*`)(\d+\.\d+\.\d+)(`\s*\|\s*`[^`]+`\s*\|\s*`[^`]+`\s*\|\s*\[`[^`]+`\]\([^)]+\)\s*\|)$"
+)
+SPEC_MATRIX_ROW_RE = re.compile(
+    r"^(\|\s*`([^`]+)`\s*\|\s*`category-[123]`\s*\|\s*`)(\d+\.\d+\.\d+)(`\s*\|\s*\[`[^`]+`\]\([^)]+\)\s*\|)$"
 )
 FRONTEND_PROD_EXTENSIONS = frozenset({".js", ".css", ".html", ".svg"})
 IGNORED_TOP_PREFIXES = (
@@ -81,6 +89,15 @@ class PluginInfo:
     version: str
     tier: str
     manifest_rel: str
+
+
+@dataclasses.dataclass(frozen=True)
+class SpecInfo:
+    """Metadata for one specification document under docs/specs/."""
+
+    spec_id: str
+    version: str
+    doc_rel: str
 
 
 def bump_minor_semver(version: str) -> str:
@@ -283,6 +300,42 @@ def discover_plugins(root: pathlib.Path) -> list[PluginInfo]:
     return plugins
 
 
+def parse_spec_header_version(spec_path: pathlib.Path) -> str:
+    """Extracts the exact SemVer `**Version:**` header from the top of a spec document."""
+    with spec_path.open("r", encoding="utf-8") as handle:
+        for _ in range(20):
+            raw = handle.readline()
+            if not raw:
+                break
+            line = raw.rstrip("\r\n")
+            if line.startswith("## "):
+                break
+            match = SPEC_VERSION_HEADER_RE.match(line)
+            if match is not None:
+                return match.group(2)
+    raise ValueError(f"{spec_path}: unable to parse '**Version:** X.Y.Z' header")
+
+
+def discover_specs(root: pathlib.Path) -> list[SpecInfo]:
+    """Discovers specification documents under docs/specs/*.md sorted by spec ID."""
+    specs_dir = root / "docs" / "specs"
+    if not specs_dir.is_dir():
+        return []
+    specs: list[SpecInfo] = []
+    for spec_path in sorted(specs_dir.glob("*.md")):
+        if not spec_path.is_file():
+            continue
+        match = SPEC_FILENAME_RE.match(spec_path.name)
+        if match is None:
+            continue
+        spec_id = match.group(1)
+        version = parse_spec_header_version(spec_path)
+        doc_rel = spec_path.relative_to(root).as_posix()
+        specs.append(SpecInfo(spec_id=spec_id, version=version, doc_rel=doc_rel))
+    specs.sort(key=lambda item: item.spec_id)
+    return specs
+
+
 def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[str]:
     """Collects normalized relative paths from explicit flags or Git status/diff."""
     if args.paths:
@@ -361,10 +414,12 @@ def classify_changed_paths(
     changed_paths: list[str],
     crates_by_name: dict[str, CrateInfo],
     plugins_by_id: dict[str, PluginInfo],
-) -> tuple[set[str], set[str]]:
-    """Maps changed production paths to existing crates and plugins requiring a minor bump."""
+    specs_by_id: dict[str, SpecInfo],
+) -> tuple[set[str], set[str], set[str]]:
+    """Maps changed paths to existing crates, plugins, and specs requiring a minor bump."""
     bumped_crates: set[str] = set()
     bumped_plugins: set[str] = set()
+    bumped_specs: set[str] = set()
     crate_by_dir = {
         pathlib.PurePosixPath(info.manifest_rel).parent.as_posix(): info
         for info in crates_by_name.values()
@@ -373,8 +428,15 @@ def classify_changed_paths(
         pathlib.PurePosixPath(info.manifest_rel).parent.as_posix(): info
         for info in plugins_by_id.values()
     }
+    spec_by_rel = {info.doc_rel: info for info in specs_by_id.values()}
 
     for rel_path in changed_paths:
+        spec_info = spec_by_rel.get(rel_path)
+        if spec_info is not None:
+            if file_exists_in_head(root, spec_info.doc_rel):
+                bumped_specs.add(spec_info.spec_id)
+            continue
+
         if is_test_or_doc_path(rel_path):
             continue
 
@@ -427,7 +489,7 @@ def classify_changed_paths(
                 if plugin_info is not None and file_exists_in_head(root, plugin_info.manifest_rel):
                     bumped_plugins.add(plugin_info.plugin_id)
 
-    return bumped_crates, bumped_plugins
+    return bumped_crates, bumped_plugins, bumped_specs
 
 
 def update_toml_section_version(
@@ -589,17 +651,46 @@ def update_plugin_nom_version(content: str, new_version: str) -> str:
     return "".join(updated_lines)
 
 
+def update_spec_header_version(content: str, new_version: str) -> str:
+    """Replaces the top-level `**Version:** X.Y.Z` header before the first section heading."""
+    lines = content.splitlines(keepends=True)
+    replaced = False
+    in_header = True
+    updated_lines: list[str] = []
+
+    for index, line in enumerate(lines):
+        raw_no_nl = line.rstrip("\r\n")
+        line_ending = "\n" if line.endswith("\n") else ""
+        if in_header and (index >= 20 or raw_no_nl.startswith("## ")):
+            in_header = False
+        if in_header and not replaced:
+            match = SPEC_VERSION_HEADER_RE.match(raw_no_nl)
+            if match is not None:
+                updated_lines.append(
+                    f"{match.group(1)}{new_version}{match.group(3)}{line_ending}"
+                )
+                replaced = True
+                continue
+        updated_lines.append(line)
+
+    if not replaced:
+        raise ValueError("Could not locate '**Version:** X.Y.Z' header in spec")
+    return "".join(updated_lines)
+
+
 def update_codebase_map_versions(
     content: str,
     crate_updates: dict[str, str],
     plugin_updates: dict[str, str],
+    spec_updates: dict[str, str],
 ) -> str:
-    """Updates matching crate and plugin version cells inside docs/codebase-map.md Section 1.2."""
+    """Updates matching crate, plugin, and spec version cells in docs/codebase-map.md Section 1.2."""
     lines = content.splitlines(keepends=True)
     in_section = False
     active_table: str | None = None
     updated_crates: set[str] = set()
     updated_plugins: set[str] = set()
+    updated_specs: set[str] = set()
     output: list[str] = []
 
     for line in lines:
@@ -627,6 +718,10 @@ def update_codebase_map_versions(
             active_table = "plugins"
             output.append(line)
             continue
+        if stripped == SPEC_MATRIX_HEADER:
+            active_table = "specs"
+            output.append(line)
+            continue
 
         if active_table == "crates":
             row_match = CRATE_MATRIX_ROW_RE.match(stripped)
@@ -644,14 +739,23 @@ def update_codebase_map_versions(
                 output.append(f"{row_match.group(1)}{new_ver}{row_match.group(4)}{line_ending}")
                 updated_plugins.add(plugin_id)
                 continue
+        elif active_table == "specs":
+            row_match = SPEC_MATRIX_ROW_RE.match(stripped)
+            if row_match is not None and row_match.group(2) in spec_updates:
+                spec_id = row_match.group(2)
+                new_ver = spec_updates[spec_id]
+                output.append(f"{row_match.group(1)}{new_ver}{row_match.group(4)}{line_ending}")
+                updated_specs.add(spec_id)
+                continue
         output.append(line)
 
     missing_crates = sorted(set(crate_updates) - updated_crates)
     missing_plugins = sorted(set(plugin_updates) - updated_plugins)
-    if missing_crates or missing_plugins:
+    missing_specs = sorted(set(spec_updates) - updated_specs)
+    if missing_crates or missing_plugins or missing_specs:
         raise ValueError(
             f"docs/codebase-map.md Section 1.2 missing rows for crates={missing_crates}, "
-            f"plugins={missing_plugins}"
+            f"plugins={missing_plugins}, specs={missing_specs}"
         )
     return "".join(output)
 
@@ -678,10 +782,12 @@ def compute_planned_edits(
     workspace_version: str | None,
     crates: list[CrateInfo],
     plugins: list[PluginInfo],
+    specs: list[SpecInfo],
     selected_crates: set[str],
     selected_plugins: set[str],
+    selected_specs: set[str],
     all_workspace: bool,
-) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[str]]:
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str], list[str]]:
     """Computes exact file contents for all version bumps and companion mirrors."""
     file_cache: dict[str, str] = {}
     notes: list[str] = []
@@ -696,6 +802,7 @@ def compute_planned_edits(
 
     crate_updates: dict[str, str] = {}
     plugin_updates: dict[str, str] = {}
+    spec_updates: dict[str, str] = {}
 
     root_cargo_text = read_rel("Cargo.toml")
     root_cargo_table = tomllib.loads(root_cargo_text)
@@ -851,11 +958,23 @@ def compute_planned_edits(
                 )
             write_rel(packaging_tests_rel, packaging_text)
 
+    for spec in specs:
+        if spec.spec_id not in selected_specs:
+            continue
+        new_ver = bump_minor_semver(spec.version)
+        spec_updates[spec.spec_id] = new_ver
+        write_rel(
+            spec.doc_rel,
+            update_spec_header_version(read_rel(spec.doc_rel), new_ver),
+        )
+
     map_rel = "docs/codebase-map.md"
-    if (crate_updates or plugin_updates) and (root / map_rel).is_file():
+    if (crate_updates or plugin_updates or spec_updates) and (root / map_rel).is_file():
         write_rel(
             map_rel,
-            update_codebase_map_versions(read_rel(map_rel), crate_updates, plugin_updates),
+            update_codebase_map_versions(
+                read_rel(map_rel), crate_updates, plugin_updates, spec_updates
+            ),
         )
 
     # Filter out files whose content did not actually change.
@@ -865,7 +984,7 @@ def compute_planned_edits(
         if new_content != original:
             changed_files[rel_path] = new_content
 
-    return crate_updates, plugin_updates, changed_files, notes
+    return crate_updates, plugin_updates, spec_updates, changed_files, notes
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -907,10 +1026,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit plugin IDs to bump (disables path auto-detection).",
     )
     parser.add_argument(
+        "--specs",
+        nargs="*",
+        default=None,
+        help="Explicit spec IDs to bump (disables path auto-detection).",
+    )
+    parser.add_argument(
         "--exclude",
         nargs="*",
         default=None,
-        help="Crate names or plugin IDs to exclude from bumping.",
+        help="Crate names, plugin IDs, or spec IDs to exclude from bumping.",
     )
     parser.add_argument(
         "--all-workspace",
@@ -933,21 +1058,25 @@ def main(argv: list[str] | None = None) -> int:
 
     workspace_version, crates = discover_crates(root)
     plugins = discover_plugins(root)
+    specs = discover_specs(root)
     crates_by_name = {info.name: info for info in crates}
     plugins_by_id = {info.plugin_id: info for info in plugins}
+    specs_by_id = {info.spec_id: info for info in specs}
 
     selected_crates: set[str] = set()
     selected_plugins: set[str] = set()
+    selected_specs: set[str] = set()
 
     if args.all_workspace:
         selected_crates.update(info.name for info in crates if info.scope == "workspace")
-    elif args.crates is None and args.plugins is None:
+    elif args.crates is None and args.plugins is None and args.specs is None:
         changed_paths = collect_changed_paths(root, args)
-        detected_crates, detected_plugins = classify_changed_paths(
-            root, changed_paths, crates_by_name, plugins_by_id
+        detected_crates, detected_plugins, detected_specs = classify_changed_paths(
+            root, changed_paths, crates_by_name, plugins_by_id, specs_by_id
         )
         selected_crates.update(detected_crates)
         selected_plugins.update(detected_plugins)
+        selected_specs.update(detected_specs)
 
     for crate_name in args.crates or []:
         if crate_name not in crates_by_name:
@@ -961,21 +1090,30 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         selected_plugins.add(plugin_id)
 
+    for spec_id in args.specs or []:
+        if spec_id not in specs_by_id:
+            print(f"Error: unknown spec '{spec_id}'", file=sys.stderr)
+            return 2
+        selected_specs.add(spec_id)
+
     for excluded in args.exclude or []:
         selected_crates.discard(excluded)
         selected_plugins.discard(excluded)
+        selected_specs.discard(excluded)
 
-    if not selected_crates and not selected_plugins and not args.all_workspace:
-        print("No crate or plugin version bumps required.")
+    if not selected_crates and not selected_plugins and not selected_specs and not args.all_workspace:
+        print("No crate, plugin, or spec version bumps required.")
         return 0
 
-    crate_updates, plugin_updates, changed_files, notes = compute_planned_edits(
+    crate_updates, plugin_updates, spec_updates, changed_files, notes = compute_planned_edits(
         root,
         workspace_version,
         crates,
         plugins,
+        specs,
         selected_crates,
         selected_plugins,
+        selected_specs,
         args.all_workspace,
     )
 
@@ -1002,6 +1140,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"{mode} plugin bumps: {summary}")
         trailer_parts.extend(f"{pid} {plugin_updates[pid]}" for pid in ordered_plugins)
+
+    if spec_updates:
+        ordered_specs = [info.spec_id for info in specs if info.spec_id in spec_updates]
+        summary = ", ".join(
+            f"{sid} ({specs_by_id[sid].version} -> {spec_updates[sid]})"
+            for sid in ordered_specs
+        )
+        print(f"{mode} spec bumps: {summary}")
+        trailer_parts.extend(f"{sid} {spec_updates[sid]}" for sid in ordered_specs)
 
     label = "Modified files" if args.apply else "Would modify"
     print(f"{label} ({len(changed_files)}): {', '.join(sorted(changed_files))}")

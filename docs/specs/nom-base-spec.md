@@ -7,7 +7,7 @@
 
 This specification defines the universal, rule-blind **NOM Base** (`1.0.0`) plain-text data format. It is implementation-agnostic and specifies the format grammar, four-level structural model, Base62 Entity IDs, safe-ASCII sibling Block IDs, header `modified` UTC timestamps on sync units, optional trailing `deleted` tombstones, canonical addressing, resource bounds, canonical serialization, and Layer 2 extension boundaries.
 
-Synchronization semantics (revision advancement, tombstone retention and expiry pruning, and deterministic reconciliation) are specified in the companion [NOM Synchronization Specification](nom-sync-spec-1.0.0.md). Concrete entity schemas (for example `document`, `template`, or `ruleset`), entity-level schema versioning, field types, and inline syntax are out of scope here and defined in separate Layer 2 Entity Specifications.
+Synchronization semantics (revision advancement, tombstone retention and expiry pruning, and deterministic reconciliation) are specified in the companion [NOM Synchronization Specification](nom-sync-spec.md). Concrete entity schemas (for example `document`, `template`, or `ruleset`), entity-level schema versioning, field types, and inline syntax are out of scope here and defined in separate Layer 2 Entity Specifications.
 
 ## Table of Contents
 
@@ -74,7 +74,7 @@ An implementation conforms to one or more roles below and MUST satisfy every nor
 | **Vault Address Resolver** | Enforce vault-wide Entity ID uniqueness across `.nom` files and resolve `<entity_id>[:<block_id>]*` addresses independently of paths or Entity Specifications. | All **Base Reader** sections, plus Section 4.2 (vault-wide) and Section 4.3 |
 | **Entity-Spec Validator *(Extension Role)*** | Apply external Layer 2 Entity Specifications on top of valid Layer 1 base trees while preserving graceful degradation for unrecognized entities. | All **Base Reader** sections, plus Section 7 |
 
-Synchronization and reconciliation roles are specified in [NOM Synchronization Specification](nom-sync-spec-1.0.0.md).
+Synchronization and reconciliation roles are specified in [NOM Synchronization Specification](nom-sync-spec.md).
 
 ### 1.4 Base Format Version Header (`NOM-COMPAT-001`)
 
@@ -133,7 +133,7 @@ Implementations MUST keep four processing stages distinct:
 1. **Base Decoding (Layer 1, Read-Only):** Validate UTF-8/security rules, parse the base tree and optional `deleted` block, verify IDs, header UTC timestamps, intra-file uniqueness, and resource bounds. Deterministic, path-independent, rule-blind, and wall-clock-free.
 2. **Entity-Spec Validation (Layer 2, Read-Only, Optional):** Apply matching external Layer 2 Entity Specifications without mutating storage or failing Layer 1 decoding on unrecognized directives.
 3. **Vault Address Resolution (Read-Only):** Verify vault-wide Entity ID uniqueness and resolve `<entity_id>[:<block_id>]*` addresses against live nodes.
-4. **Mutation, Reconciliation, and Save (Write):** Apply edits or [NOM Sync](nom-sync-spec-1.0.0.md) reconciliation, validate complete candidates against all Layer 1 rules and bounds, and emit canonical bytes.
+4. **Mutation, Reconciliation, and Save (Write):** Apply edits or [NOM Sync](nom-sync-spec.md) reconciliation, validate complete candidates against all Layer 1 rules and bounds, and emit canonical bytes.
 
 A conforming Base Reader MUST NOT generate missing IDs, synthesize missing timestamps, prune `deleted` entries, discard unrecognized directives, advance `modified`, or mutate storage during loading.
 
@@ -396,7 +396,7 @@ Two independently implemented Canonical Serializers MUST emit **byte-for-byte id
   1. Alter or relax Layer 1 encoding, security filtering, lexical syntax, header framing, base UTC timestamps, or the four-level `{ ... }` structure (`NOM-LEX-001` to `NOM-GRAM-002`, `NOM-TYPE-001`).
   2. Relax any `NOM-VAL-002` resource ceiling (Layer 2 specs MAY tighten bounds).
   3. Break `<entity_id>` / `<block_id>` syntax, uniqueness scopes, or `<entity_id>[:<block_id>]*` canonical addressing (`NOM-ID-001` to `NOM-ADDR-001`).
-  4. Alter Layer 1 structural equality (`NOM-MODEL-003`), canonical serialization (`NOM-SER-001`, `NOM-SER-002`), or [NOM Sync](nom-sync-spec-1.0.0.md) boundaries and determinism when participating in synchronization.
+  4. Alter Layer 1 structural equality (`NOM-MODEL-003`), canonical serialization (`NOM-SER-001`, `NOM-SER-002`), or [NOM Sync](nom-sync-spec.md) boundaries and determinism when participating in synchronization.
 
 ## Appendix A: Error Codes and Rule ID Index
 

@@ -1,9 +1,9 @@
-# Stratomicon UI Kit Specification (Working Draft)
+# Stratomicon UI Kit Specification
 
-**Version:** 0.2.0-draft
-**Status:** Working Draft (extends STRAT-UIKIT 0.1.0)
+**Version:** 0.10.0
+**Status:** Active (runtime namespace `context.ui` v`1.0.0`)
 **Normative Rule Prefix:** `STRAT-UIKIT-*`
-**Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0` during draft; bumps to `1.1.0` on finalization)
+**Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0`)
 
 This specification defines **Stratomicon UI Kit (`stratomicon-ui`)**, the built-in, zero-dependency, domain-agnostic vanilla ES-module UI library (`frontend/stratomicon-ui/`) injected as a deeply frozen `context.ui` namespace into all Stratomicon UI plugins (both verified Core plugins in the App Shell realm and external JavaScript UI plugins inside isolated `<iframe sandbox="allow-scripts">` realms), `.nom` entity and block handler Web Components, and file-handler Web Components. It guarantees security, lifecycle safety, visual conformance with `STRAT-UI-*`, and effortless custom extension without coupling plugins to domain-specific assumptions.
 
@@ -23,12 +23,12 @@ This specification defines **Stratomicon UI Kit (`stratomicon-ui`)**, the built-
   - [3.4 Overlays (`context.ui.overlays`, `STRAT-UIKIT-008`)](#34-overlays-contextuioverlays-strat-uikit-008)
   - [3.5 Selection, Pointer Drag, and Shortcuts (`STRAT-UIKIT-009`)](#35-selection-pointer-drag-and-shortcuts-strat-uikit-009)
   - [3.6 Reserved Rule Identifier (`STRAT-UIKIT-010`)](#36-reserved-rule-identifier-strat-uikit-010)
-- [4. Backward Compatibility and Migration Notes (`0.1.0` to `0.2.0`)](#4-backward-compatibility-and-migration-notes-010-to-020)
+- [4. Backward Compatibility and Migration Notes (`0.1.0` to `0.10.0`)](#4-backward-compatibility-and-migration-notes-010-to-0100)
 - [Appendix A: Normative Rule ID Index (`STRAT-UIKIT-TRACE-001`)](#appendix-a-normative-rule-id-index-strat-uikit-trace-001)
 
 ## 1. Scope, Principles, and Conformance
 
-`STRAT-UIKIT` governs the runtime API, security boundaries, extensibility guarantees, and `.skit-*` stylesheet contract of `frontend/stratomicon-ui/`. Window slot topology and plugin sandboxing remain governed by [UI Framework 0.2.0](strat-ui-framework-spec-0.2.0.md), and visual tokens, contrast, radii, z-index tiers, and block card archetypes remain governed by [UI Design Language 0.1.0](strat-ui-design-spec-0.1.0.md).
+`STRAT-UIKIT` governs the runtime API, security boundaries, extensibility guarantees, and `.skit-*` stylesheet contract of `frontend/stratomicon-ui/`. Window slot topology and plugin sandboxing remain governed by [UI Framework 0.2.0](strat-ui-framework-spec.md), and visual tokens, contrast, radii, z-index tiers, and block card archetypes remain governed by [UI Design Language 0.1.0](strat-ui-design-spec.md).
 
 For copy-paste walkthroughs and plugin extension recipes, see [`docs/guides/ui-kit.md`](../guides/ui-kit.md).
 
@@ -42,13 +42,13 @@ For copy-paste walkthroughs and plugin extension recipes, see [`docs/guides/ui-k
 
 ### 1.2 Normative Conventions and Dependencies (`STRAT-UIKIT-001`)
 
-Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, `OPTIONAL`) follow `NOM-META-001` in [NOM Base Section 1.2](nom-base-spec-1.0.0.md#12-normative-conventions-and-rule-identifiers-nom-meta-001).
+Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, `OPTIONAL`) follow `NOM-META-001` in [NOM Base Section 1.2](nom-base-spec.md#12-normative-conventions-and-rule-identifiers-nom-meta-001).
 
 This specification depends normatively on:
 
-- **[UI Framework 0.2.0](strat-ui-framework-spec-0.2.0.md):** Tile App Shell plugin context injection (`ShellPluginContext`, `WindowMountContext`, `NomPluginContext`, `PluginFileHostContext`), `WindowShellApi`, `ShellOverlayController`, and CSS ownership boundaries.
-- **[UI Design Language 0.1.0](strat-ui-design-spec-0.1.0.md):** `STRAT-UI-003` through `STRAT-UI-016` (Tier 2 tokens, surface planes, WCAG AA contrast, typography, concentric radii, z-index tiers, deterministic states, utilitarian motion, `24x24` `1.8`-stroke iconography, shared primitives, and Archetype 5 Canonical Framed Block Card).
-- **[STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md)** (and [0.5.0-draft](strat-plugin-spec-0.5.0-draft.md)): `<plugin_id>` syntax (`[a-z][a-z0-9-]{0,31}`), plugin stylesheet isolation, sandboxed `<iframe>` UI kit parity, and handler lifecycle teardown.
+- **[UI Framework](strat-ui-framework-spec.md):** Tile App Shell plugin context injection (`ShellPluginContext`, `WindowMountContext`, `NomPluginContext`, `PluginFileHostContext`), `WindowShellApi`, `ShellOverlayController`, and CSS ownership boundaries.
+- **[UI Design Language](strat-ui-design-spec.md):** `STRAT-UI-003` through `STRAT-UI-016` (Tier 2 tokens, surface planes, WCAG AA contrast, typography, concentric radii, z-index tiers, deterministic states, utilitarian motion, `24x24` `1.8`-stroke iconography, shared primitives, and Archetype 5 Canonical Framed Block Card).
+- **[STRAT-PLUGIN](strat-plugin-spec.md):** `<plugin_id>` syntax (`[a-z][a-z0-9-]{0,31}`), plugin stylesheet isolation, sandboxed `<iframe>` UI kit parity, and handler lifecycle teardown.
 
 Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix A](#appendix-a-normative-rule-id-index-strat-uikit-trace-001).
 
@@ -61,7 +61,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
    - Sandboxed external `<iframe>` plugin contexts (`frontend/plugin-host/sandbox_bootstrap.js`, receiving host-injected `stratomicon-ui.css` plus frozen sandbox-local `components` [all 19 builders via `frontend/plugin-host/sandbox_ui_components.js`], `dom`, `overlays` [delegating confirm/prompt/dialog to host RPC], `pointerDrag`, `selection`, `shortcuts`, and `theme` namespaces over `plugin-bridge/1`),
    - `NomPluginContext` (`frontend/plugin-host/nom_views.js`), and
    - `PluginFileHostContext` (`frontend/plugin-host/file_views.js`).
-4. **Runtime Version:** `context.ui.version` (`STRATOMICON_UI_VERSION`) MUST report a SemVer string. During the `0.2.0-draft` working cycle, `STRATOMICON_UI_VERSION` remains `"1.0.0"` and bumps to `"1.1.0"` upon explicit finalization of `STRAT-UIKIT 0.2.0`.
+4. **Runtime Version:** `context.ui.version` (`STRATOMICON_UI_VERSION`) MUST report a SemVer string (`"1.0.0"`).
 5. **Static Contract Parity:** Every exported symbol, option shape, and return payload MUST match ambient `Ui*` and `StratomiconUi*` declarations in `types/frontend/stratomicon_ui.d.ts` (loaded via `types/frontend/*.d.ts` in `jsconfig.json`) with zero `tsc --noEmit -p jsconfig.json` errors and zero global name collisions with Core plugin typedefs.
 
 ## 2. Security, DOM Safety, and Visual Conformance
@@ -199,12 +199,12 @@ Built-in host surfaces, including the zero-code declarative `.nom` view renderer
 
 `STRAT-UIKIT-010` previously described an internal in-window tabbed/split workspace helper (`context.ui.splitWorkspace`). Because Stratomicon's Tile App Shell uses multi-window BSP tiling (`1` active view + Back/Forward history per tiled window) instead of nested internal document tabs, `splitWorkspace` is removed from `STRATOMICON_UI`, leaving seven frozen namespaces (`components`, `dom`, `overlays`, `pointerDrag`, `selection`, `shortcuts`, `theme`). The `STRAT-UIKIT-010` identifier remains retired to preserve rule-ID immutability.
 
-## 4. Backward Compatibility and Migration Notes (`0.1.0` to `0.2.0`)
+## 4. Backward Compatibility and Migration Notes (`0.1.0` to `0.10.0`)
 
-`STRAT-UIKIT 0.2.0` is a **purely additive** minor revision of [STRAT-UIKIT 0.1.0](strat-ui-kit-spec-0.1.0.md):
+`STRAT-UIKIT 0.10.0` is a **purely additive** revision over `STRAT-UIKIT 0.1.0`:
 
 1. **Zero Breaking Changes:** All 7 frozen namespaces (`components`, `dom`, `overlays`, `pointerDrag`, `selection`, `shortcuts`, `theme`), all 16 original `context.ui.components` builders, all 28 Tier 2 `UI_TOKENS`, all `UI_Z_INDEX` constants, and all existing `.skit-*` CSS classes retain identical signatures, semantics, and security invariants.
-2. **Runtime Version Transition:** `STRATOMICON_UI_VERSION` (`context.ui.version`) stays `"1.0.0"` while this specification remains in `0.2.0-draft` status and bumps to `"1.1.0"` upon explicit finalization of `STRAT-UIKIT 0.2.0`. Plugins targeting mixed host versions MAY feature-detect new builders (`typeof context.ui.components.createVirtualList === "function"`) before invoking them.
+2. **Runtime Version Compatibility:** `STRATOMICON_UI_VERSION` (`context.ui.version`) remains `"1.0.0"` for additive runtime compatibility. Plugins targeting mixed host versions MAY feature-detect new builders (`typeof context.ui.components.createVirtualList === "function"`) before invoking them.
 3. **Adopting New Builders and Reduced Motion:**
    - Pass `context.signal` (or invoke `handle.dispose()` during teardown) when constructing `createTabs` or `createVirtualList` so listeners and `ResizeObserver` handles release cleanly on plugin unload.
    - Rely on `.skit-*` classes and Tier 2 CSS tokens instead of writing bespoke reduced-motion media queries; host `html[data-motion="reduce"]` rules now mirror `@media (prefers-reduced-motion: reduce)` across both Core plugins and sandboxed external iframes.

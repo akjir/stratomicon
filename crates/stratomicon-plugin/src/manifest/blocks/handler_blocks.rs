@@ -236,7 +236,7 @@ pub(crate) fn parse_link_handler_block(block: &BlockNode) -> Result<LinkHandlerS
     })
 }
 
-/// Parses a `thumbnail_provider` Top-Level Block (`STRAT-PLUGIN 0.5.0-draft`).
+/// Parses a `thumbnail_provider` Top-Level Block (`STRAT-PLUGIN`).
 pub(crate) fn parse_thumbnail_provider_block(
     block: &BlockNode,
 ) -> Result<ThumbnailProviderSpec, PluginError> {

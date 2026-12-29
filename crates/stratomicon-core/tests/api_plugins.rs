@@ -671,9 +671,9 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root
             .join("docs")
             .join("specs")
-            .join("strat-plugin-spec-0.5.0-draft.md"),
+            .join("strat-plugin-spec.md"),
     )
-    .expect("read strat-plugin-spec-0.5.0-draft.md");
+    .expect("read strat-plugin-spec.md");
 
     let section_marker = "### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)";
     let section_start = spec_text

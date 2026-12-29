@@ -1,12 +1,12 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.2.0
-**Status:** Final (replaces `UI Framework 0.1.0` seven-region layout with the Tile Window Shell)
+**Version:** 0.10.0
+**Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
 This document specifies Stratomicon's **Tile App Shell** (`frontend/`), its three-region outer chrome, Binary Space Partitioning (BSP) tiling stage with flat zero-reparent DOM projection, per-window container-responsive mini-shell, single-window vs multi-window plugin lifecycle, uniform Core and External plugin isolation boundaries, entity-blind capability routing, disposable `version: 2` session persistence, and desktop/mobile adaptation across **Windows, Linux, and Android** (iOS architecturally considered via Tauri v2, untested; macOS out of scope).
 
-For visual design tokens, contrast, radii, stacking tiers, and `.nom` block archetypes, see [UI Design Language 0.1.0](strat-ui-design-spec-0.1.0.md). For the built-in plugin UI library (`context.ui`), see [UI Kit 0.1.0](strat-ui-kit-spec-0.1.0.md) and working draft [UI Kit 0.2.0-draft](strat-ui-kit-spec-0.2.0-draft.md). For normative plugin manifest, permission, and `<iframe sandbox="allow-scripts">` `plugin-bridge/1` RPC contracts, see [STRAT-PLUGIN 0.4.0](strat-plugin-spec-0.4.0.md) and working draft [STRAT-PLUGIN 0.5.0-draft](strat-plugin-spec-0.5.0-draft.md). For non-expert visual walkthroughs and diagrams, see [`docs/guides/tile-shell-architecture.md`](../guides/tile-shell-architecture.md) and [`docs/guides/plugins.md`](../guides/plugins.md).
+For visual design tokens, contrast, radii, stacking tiers, and `.nom` block archetypes, see [UI Design Language](strat-ui-design-spec.md). For the built-in plugin UI library (`context.ui`), see [UI Kit](strat-ui-kit-spec.md). For normative plugin manifest, permission, and `<iframe sandbox="allow-scripts">` `plugin-bridge/1` RPC contracts, see [STRAT-PLUGIN](strat-plugin-spec.md). For non-expert visual walkthroughs and diagrams, see [`docs/guides/tile-shell-architecture.md`](../guides/tile-shell-architecture.md) and [`docs/guides/plugins.md`](../guides/plugins.md).
 
 ## 1. Core Architectural Invariants
 

@@ -3,7 +3,7 @@
 
 //! Normative six-step `NOM Sync 1.0.0` Reconciler ([`reconcile_nom_files`]) and built-in
 //! byte-based [`NomSyncHandler`] implementing `NOM-SYNC-004` through `NOM-SYNC-017`
-//! (`docs/specs/nom-sync-spec-1.0.0.md`).
+//! (`docs/specs/nom-sync-spec.md`).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};

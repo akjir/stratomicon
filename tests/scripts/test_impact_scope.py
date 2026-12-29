@@ -118,7 +118,7 @@ class ImpactScopeLiveRepoTests(unittest.TestCase):
         self.assertEqual(leaf_app["rustdoc_crates"], ["stratomicon-app"])
 
     def test_js_reverse_import_graph_is_sound_and_precise(self) -> None:
-        # Leaf plugin module reaches only its own tests (no Rust builds).
+        # Leaf plugin module reaches only its direct and importing tests (no Rust builds).
         graph_leaf = run_impact(
             REPO_ROOT,
             "--mode",
@@ -129,6 +129,7 @@ class ImpactScopeLiveRepoTests(unittest.TestCase):
         self.assertEqual(
             graph_leaf["js_tests"],
             [
+                "tests/frontend/action_registry.test.mjs",
                 "tests/frontend/app_graph_model.test.mjs",
                 "tests/frontend/app_graph_ui.test.mjs",
             ],
@@ -193,6 +194,30 @@ class ImpactScopeLiveRepoTests(unittest.TestCase):
         self.assertEqual(docs_only["js_tests"], [])
         self.assertFalse(docs_only["run_tsc"])
         self.assertEqual(docs_only["script_tests"], [])
+
+        plugin_spec_task = run_impact(
+            REPO_ROOT,
+            "--mode",
+            "task",
+            "--paths",
+            "docs/specs/strat-plugin-spec.md",
+        )
+        self.assertTrue(plugin_spec_task["check_full_rules"])
+        self.assertEqual(plugin_spec_task["rust_crates"], ["stratomicon-core"])
+        self.assertEqual(
+            plugin_spec_task["rust_test_filters"],
+            {"stratomicon-core": ["api_plugins::"]},
+        )
+
+        other_spec = run_impact(
+            REPO_ROOT,
+            "--mode",
+            "task",
+            "--paths",
+            "docs/specs/strat-logging-spec.md",
+        )
+        self.assertTrue(other_spec["check_full_rules"])
+        self.assertEqual(other_spec["rust_crates"], [])
 
         wt_only = run_impact(
             REPO_ROOT,

@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-12-28
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
-**Related Specifications:** [STRAT-PLUGIN 0.5.0-draft](../specs/strat-plugin-spec-0.5.0-draft.md), [STRAT-CONFIG 0.10.0-draft](../specs/strat-config-spec-0.10.0-draft.md), [STRAT-SERVER-MCP 0.4.0-draft](../specs/strat-server-mcp-spec-0.4.0-draft.md), [Shell and Plugin API Reference](../guides/shell-and-plugin-api-reference.md)
+**Related Specifications:** [STRAT-PLUGIN](../specs/strat-plugin-spec.md), [STRAT-CONFIG](../specs/strat-config-spec.md), [STRAT-SERVER-MCP](../specs/strat-server-mcp-spec.md), [Shell and Plugin API Reference](../guides/shell-and-plugin-api-reference.md)
 
 ## 1. Context
 

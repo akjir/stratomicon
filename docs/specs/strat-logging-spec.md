@@ -1,7 +1,7 @@
 # Stratomicon Diagnostic Logging Specification
 
-**Version:** 0.2.0
-**Status:** Final (extends `Diagnostic Logging 0.1.0`)
+**Version:** 0.10.0
+**Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
 This document defines Stratomicon's unified core and plugin diagnostic logging architecture, secret sanitization, bounded memory buffering and per-plugin rate limiting, daily local file persistence, crash hooks, plugin attribution rules, and the mandatory Core `app-log` viewer plugin.
@@ -14,7 +14,7 @@ Core cryptographic hashing (SHA-256) and UTC calendar/timestamp formatting are p
 
 ## 2. Configuration (`config.nom`)
 
-Logging policy lives in the Core `logging` scope block of `device` `config.nom` ([STRAT-CONFIG 0.9.0](strat-config-spec-0.9.0.md), so it remains directly editable in `config.nom` even when UI plugins are disabled). Viewer display preferences live in the `device_only` plugin section for `app-log`. When the mandatory `app-log` Core plugin is loaded, it exposes both in Settings under **Diagnostics**:
+Logging policy lives in the Core `logging` scope block of `device` `config.nom` ([STRAT-CONFIG 0.9.0](strat-config-spec.md), so it remains directly editable in `config.nom` even when UI plugins are disabled). Viewer display preferences live in the `device_only` plugin section for `app-log`. When the mandatory `app-log` Core plugin is loaded, it exposes both in Settings under **Diagnostics**:
 
 - `logging.enabled` (`bool`, default `false`): Controls whether structured diagnostic entries are captured in memory and appended to daily local log files. Disabling logging clears the in-memory buffer, deletes stored local log files for the platform across vaults, and hides the `app-log` bottom Ribbon icon and Top Bar alert pill.
 - `logging.level` (`BareWord` enum: `debug` | `info` | `warn` | `error`, default `info`): Minimum recorded severity (`[CRASH]` entries are always recorded for Core subsystems while logging is enabled).

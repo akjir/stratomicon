@@ -129,15 +129,15 @@ JS_TRANSPORT_CALL_KEY_RE = re.compile(r'\[\s*"([a-z0-9_]+)"\s*,')
 TS_INTERFACE_METHOD_RE = re.compile(r"^\s{4}([a-zA-Z0-9_]+)\??\s*:", re.MULTILINE)
 API_CONTRACT_REL_PATH = "docs/contracts/api-contract.json"
 API_OVERVIEW_REL_PATH = "docs/contracts/api-overview.md"
-SPEC_VERSIONED_RE = re.compile(
-    r"^(?P<family>(?:nom|strat)-[a-z0-9]+(?:-[a-z0-9]+)*-spec)-(?P<version>\d+\.\d+\.\d+)(?P<draft>-draft)?\.md$"
+SPEC_FILENAME_RE = re.compile(
+    r"^(?P<family>(?:nom|strat)-[a-z0-9]+(?:-[a-z0-9]+)*-spec)\.md$"
 )
 SPEC_VERSION_HEADER_RE = re.compile(r"^\*\*Version:\*\*\s*(.+?)\s*$")
 SPEC_STATUS_HEADER_RE = re.compile(r"^\*\*Status:\*\*\s*(.+?)\s*$")
 SPEC_TITLE_DRAFT_RE = re.compile(r"(?i)\((?:working\s+)?draft\)")
 SPEC_STATUS_DRAFT_WORD_RE = re.compile(r"(?i)\bdraft\b")
-SPEC_STATUS_DRAFT_PREFIX_RE = re.compile(r"(?i)^(?:working\s+)?draft\b")
-SPEC_STATUS_FINAL_PREFIX_RE = re.compile(r"(?i)^final\b")
+DOC_SPEC_PATH_RE = re.compile(r"\bdocs/specs/[a-z0-9._-]+\.md\b")
+SPEC_MIN_VERSION = (0, 10, 0)
 SVG_VIEWBOX_RE = re.compile(
     r"^\s*-?\d+(?:\.\d+)?(?:\s+|,\s*)-?\d+(?:\.\d+)?(?:\s+|,\s*)(\d+(?:\.\d+)?)(?:\s+|,\s*)(\d+(?:\.\d+)?)\s*$"
 )
@@ -149,14 +149,18 @@ DOC_SVG_PATH_RE = re.compile(r"\bdocs/assets/[a-z0-9-]+\.svg\b")
 SVG_MATRIX_ROW_RE = re.compile(
     r"^\|\s*\[`(docs/assets/[a-z0-9-]+\.svg)`\]\([^)]+\)\s*\|(.*)$"
 )
-VERSION_MATRIX_HEADING = "### 1.2 Crates and Plugins Version Matrix"
+VERSION_MATRIX_HEADING = "### 1.2 Crates, Plugins, and Specs Version Matrix"
 CRATE_MATRIX_HEADER = "| Crate | Version | Scope | Manifest |"
 PLUGIN_MATRIX_HEADER = "| Plugin ID | Name | Version | Origin | Required | Manifest |"
+SPEC_MATRIX_HEADER = "| Spec ID | Category | Version | Document |"
 CRATE_MATRIX_ROW_RE = re.compile(
     r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*\[`([^`]+)`\]\(([^)]+)\)\s*\|$"
 )
 PLUGIN_MATRIX_ROW_RE = re.compile(
     r"^\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*\[`([^`]+)`\]\(([^)]+)\)\s*\|$"
+)
+SPEC_MATRIX_ROW_RE = re.compile(
+    r"^\|\s*`([^`]+)`\s*\|\s*`(category-[123])`\s*\|\s*`([^`]+)`\s*\|\s*\[`([^`]+)`\]\(([^)]+)\)\s*\|$"
 )
 PLUGIN_NOM_BARE_FIELD_RE = re.compile(r"^(id|version|origin|required)\s+(\S+)$")
 PLUGIN_NOM_NAME_FIELD_RE = re.compile(r'^name\s+"((?:\\.|[^"\\])*)"$')
@@ -498,16 +502,37 @@ def check_agents_budget(errors: list[str]) -> None:
         )
 
 
-def parse_spec_filename(filename: str) -> tuple[str, str, bool] | None:
-    """Parses a docs/specs/*.md filename into (family, semver, is_draft)."""
-    versioned = SPEC_VERSIONED_RE.match(filename)
-    if versioned is None:
+def parse_spec_filename(filename: str) -> str | None:
+    """Parses a docs/specs/*.md filename into its stable spec family ID."""
+    matched = SPEC_FILENAME_RE.match(filename)
+    if matched is None:
         return None
-    return (
-        versioned.group("family"),
-        versioned.group("version"),
-        versioned.group("draft") is not None,
-    )
+    return matched.group("family")
+
+
+def parse_semver_tuple(version: str) -> tuple[int, int, int] | None:
+    """Parses canonical SemVer 2.0.0 X.Y.Z (no leading zeros) into an int tuple."""
+    if not SEMVER_EXACT_RE.match(version):
+        return None
+    parts = version.split(".")
+    if any(len(part) > 1 and part.startswith("0") for part in parts):
+        return None
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def read_spec_header_lines(path: pathlib.Path, max_lines: int = 20) -> list[str]:
+    """Reads at most `max_lines` header lines from a spec file without loading its full body."""
+    header_lines: list[str] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for _ in range(max_lines):
+            raw = handle.readline()
+            if not raw:
+                break
+            line = raw.rstrip("\r\n")
+            if line.startswith("## "):
+                break
+            header_lines.append(line)
+    return header_lines
 
 
 def extract_spec_header(lines: list[str]) -> tuple[str | None, str | None, str | None]:
@@ -531,107 +556,90 @@ def extract_spec_header(lines: list[str]) -> tuple[str | None, str | None, str |
     return title_line, version_value, status_value
 
 
-def check_versioned_spec_header(
+def check_spec_header(
     path: pathlib.Path,
     relative_path: str,
-    version: str,
-    is_draft: bool,
     errors: list[str],
-) -> None:
-    """Verifies versioned spec header metadata matches its final or -draft filename."""
-    lines = path.read_text(encoding="utf-8").splitlines()
+) -> str | None:
+    """Verifies spec header metadata has non-draft Status/Title and exact SemVer >= 0.10.0."""
+    lines = read_spec_header_lines(path)
     title_line, version_value, status_value = extract_spec_header(lines)
-    expected_version = f"{version}-draft" if is_draft else version
-    if version_value != expected_version:
-        errors.append(
-            f"{relative_path}: expected '**Version:** {expected_version}' header "
-            f"(found {version_value!r}) (P-SPEC-DRAFT)"
-        )
-    if is_draft:
-        if status_value is None or not SPEC_STATUS_DRAFT_WORD_RE.search(status_value):
-            errors.append(
-                f"{relative_path}: draft spec must declare a draft '**Status:**' header "
-                "(P-SPEC-DRAFT)"
-            )
-        elif SPEC_STATUS_FINAL_PREFIX_RE.match(status_value):
-            errors.append(
-                f"{relative_path}: draft spec must not declare Final status (P-SPEC-DRAFT)"
-            )
-        return
     if title_line is not None and SPEC_TITLE_DRAFT_RE.search(title_line):
         errors.append(
-            f"{relative_path}: finalized spec title must not contain '(Working Draft)' or "
-            "'(Draft)' (P-SPEC-DRAFT)"
+            f"{relative_path}: spec title must not contain '(Working Draft)' or "
+            "'(Draft)' (P-SPEC-VERSION)"
         )
+    if version_value is None:
+        errors.append(
+            f"{relative_path}: spec must declare an exact '**Version:** X.Y.Z' header "
+            "(P-SPEC-VERSION)"
+        )
+        parsed_semver = None
+    else:
+        parsed_semver = parse_semver_tuple(version_value)
+        if parsed_semver is None:
+            errors.append(
+                f"{relative_path}: spec '**Version:**' header must be exact SemVer X.Y.Z "
+                f"without '-draft' (found {version_value!r}) (P-SPEC-VERSION)"
+            )
+        elif parsed_semver < SPEC_MIN_VERSION:
+            errors.append(
+                f"{relative_path}: spec version '{version_value}' must be >= 0.10.0 "
+                "(P-SPEC-VERSION)"
+            )
     if status_value is None:
         errors.append(
-            f"{relative_path}: finalized spec must declare a '**Status:**' header "
-            "(P-SPEC-DRAFT)"
+            f"{relative_path}: spec must declare a '**Status:**' header (P-SPEC-VERSION)"
         )
-    elif SPEC_STATUS_DRAFT_PREFIX_RE.match(status_value):
+    elif SPEC_STATUS_DRAFT_WORD_RE.search(status_value):
         errors.append(
-            f"{relative_path}: finalized spec must not declare draft status (P-SPEC-DRAFT)"
+            f"{relative_path}: spec '**Status:**' must not declare draft status "
+            f"(found {status_value!r}) (P-SPEC-VERSION)"
         )
-
-
-def check_spec_family_rules(
-    family: str,
-    finals: list[tuple[str, str]],
-    drafts: list[tuple[str, str]],
-    errors: list[str],
-) -> None:
-    """Enforces at-most-one final and no same-version final/draft collisions per spec family."""
-    if len(finals) > 1:
-        names = ", ".join(relative_path for relative_path, _ in sorted(finals))
-        errors.append(
-            f"docs/specs/: spec family '{family}' has multiple final versions ({names}); "
-            "only one final version is allowed (P-SPEC-DRAFT)"
-        )
-    final_versions = {version for _, version in finals}
-    for draft_path, draft_version in sorted(drafts):
-        if draft_version in final_versions:
-            errors.append(
-                f"{draft_path}: draft version '{draft_version}-draft' collides with finalized "
-                f"'{family}-{draft_version}.md'; use a new version (P-SPEC-DRAFT)"
-            )
+    return version_value if parsed_semver is not None else None
 
 
 def check_spec_versioning(
     files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
 ) -> None:
-    """Enforces P-SPEC-DRAFT naming, cardinality, and header metadata under docs/specs/."""
+    """Enforces P-SPEC-VERSION stable naming, >= 0.10.0 floor, zero -draft, and governance parity."""
     specs_dir = root / "docs" / "specs"
-    finals_by_family: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    drafts_by_family: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    families: set[str] = set()
+    actual_spec_rels: set[str] = set()
 
-    for path in files:
-        if path.suffix != ".md" or path.parent != specs_dir:
+    for path in sorted(files):
+        if path.suffix != ".md" or specs_dir not in path.parents:
             continue
         relative_path = path.relative_to(root).as_posix()
-        parsed = parse_spec_filename(path.name)
-        if parsed is None:
+        if path.parent != specs_dir:
             errors.append(
-                f"{relative_path}: invalid spec filename; expected "
-                "'<nom|strat>-<topic>-spec-<X.Y.Z>[-draft].md' without leading 'v' "
-                "(P-SPEC-DRAFT)"
+                f"{relative_path}: nested spec subdirectories under docs/specs/ are forbidden; "
+                "place specs directly at 'docs/specs/<nom|strat>-<topic>-spec.md' (P-SPEC-VERSION)"
             )
             continue
-        family, version, is_draft = parsed
-        families.add(family)
-        if is_draft:
-            drafts_by_family[family].append((relative_path, version))
-        else:
-            finals_by_family[family].append((relative_path, version))
-        check_versioned_spec_header(path, relative_path, version, is_draft, errors)
+        actual_spec_rels.add(relative_path)
+        family = parse_spec_filename(path.name)
+        if family is None:
+            errors.append(
+                f"{relative_path}: invalid spec filename; expected stable "
+                "'<nom|strat>-<topic>-spec.md' without version suffix or '-draft' "
+                "(P-SPEC-VERSION)"
+            )
+            continue
+        check_spec_header(path, relative_path, errors)
 
-    for family in sorted(families):
-        check_spec_family_rules(
-            family,
-            finals_by_family[family],
-            drafts_by_family[family],
-            errors,
-        )
+    governance_path = root / "docs" / "spec-governance.md"
+    if governance_path.is_file():
+        gov_specs = set(DOC_SPEC_PATH_RE.findall(governance_path.read_text(encoding="utf-8")))
+        for missing_spec in sorted(actual_spec_rels - gov_specs):
+            errors.append(
+                f"docs/spec-governance.md: Classification Matrix missing '{missing_spec}' "
+                "(P-SPEC-VERSION)"
+            )
+        for stale_spec in sorted(gov_specs - actual_spec_rels):
+            errors.append(
+                f"docs/spec-governance.md: Classification Matrix references missing spec "
+                f"'{stale_spec}' (P-SPEC-VERSION)"
+            )
 
 
 def _blank_preserving_newlines(segment: str) -> str:
@@ -3530,15 +3538,44 @@ def collect_plugin_versions(
     return plugins_by_id
 
 
+def collect_spec_versions(
+    files: list[pathlib.Path],
+    root: pathlib.Path,
+    errors: list[str],
+) -> dict[str, dict[str, str]]:
+    """Collects stable specification documents under docs/specs/*.md keyed by spec ID."""
+    specs_dir = root / "docs" / "specs"
+    specs_by_id: dict[str, dict[str, str]] = {}
+    for path in sorted(files):
+        if path.suffix != ".md" or path.parent != specs_dir:
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        spec_id = parse_spec_filename(path.name)
+        if spec_id is None:
+            continue
+        lines = read_spec_header_lines(path)
+        _title, version_value, _status = extract_spec_header(lines)
+        if version_value is None or parse_semver_tuple(version_value) is None:
+            errors.append(
+                f"{rel_path}: unable to parse exact SemVer '**Version:**' header for version matrix"
+            )
+            continue
+        specs_by_id[spec_id] = {
+            "version": version_value,
+            "document": rel_path,
+        }
+    return specs_by_id
+
+
 def parse_codebase_map_version_matrix(
     root: pathlib.Path,
     errors: list[str],
-) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
-    """Parses Section 1.2 Crates and Plugins Version Matrix tables from docs/codebase-map.md."""
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """Parses Section 1.2 Crates, Plugins, and Specs Version Matrix tables from docs/codebase-map.md."""
     codebase_map_path = root / "docs" / "codebase-map.md"
     if not codebase_map_path.is_file():
-        errors.append("docs/codebase-map.md: missing codebase map for crate/plugin version parity")
-        return {}, {}
+        errors.append("docs/codebase-map.md: missing codebase map for version matrix parity")
+        return {}, {}, {}
 
     lines = codebase_map_path.read_text(encoding="utf-8").splitlines()
     in_section = False
@@ -3546,6 +3583,7 @@ def parse_codebase_map_version_matrix(
     active_table: str | None = None
     doc_crates: dict[str, dict[str, str]] = {}
     doc_plugins: dict[str, dict[str, str]] = {}
+    doc_specs: dict[str, dict[str, str]] = {}
 
     for line_no, line in enumerate(lines, 1):
         stripped = line.strip()
@@ -3563,6 +3601,9 @@ def parse_codebase_map_version_matrix(
             continue
         if stripped == PLUGIN_MATRIX_HEADER:
             active_table = "plugins"
+            continue
+        if stripped == SPEC_MATRIX_HEADER:
+            active_table = "specs"
             continue
         if not stripped.startswith("|") or stripped.startswith("| :---"):
             continue
@@ -3617,12 +3658,43 @@ def parse_codebase_map_version_matrix(
                 "required": required,
                 "manifest": manifest_rel,
             }
+        elif active_table == "specs":
+            row_match = SPEC_MATRIX_ROW_RE.match(stripped)
+            if row_match is None:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: malformed Specs Version Matrix row"
+                )
+                continue
+            spec_id, category, version, doc_rel, link_target = row_match.groups()
+            expected_doc = f"docs/specs/{spec_id}.md"
+            expected_link = f"specs/{spec_id}.md"
+            if doc_rel != expected_doc or link_target != expected_link:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: spec '{spec_id}' document link "
+                    f"must be '[`{expected_doc}`]({expected_link})'"
+                )
+            parsed_semver = parse_semver_tuple(version)
+            if parsed_semver is None or parsed_semver < SPEC_MIN_VERSION:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: spec '{spec_id}' version '{version}' "
+                    "must be exact SemVer >= 0.10.0"
+                )
+            if spec_id in doc_specs:
+                errors.append(
+                    f"docs/codebase-map.md:{line_no}: duplicate Specs Version Matrix row for '{spec_id}'"
+                )
+                continue
+            doc_specs[spec_id] = {
+                "category": category,
+                "version": version,
+                "document": doc_rel,
+            }
 
     if not found_section:
         errors.append(
             f"docs/codebase-map.md: missing '{VERSION_MATRIX_HEADING}' section"
         )
-    return doc_crates, doc_plugins
+    return doc_crates, doc_plugins, doc_specs
 
 
 def check_version_mirrors(
@@ -3743,10 +3815,11 @@ def check_crate_and_plugin_version_matrix(
     errors: list[str],
     root: pathlib.Path = ROOT,
 ) -> None:
-    """Enforces 1:1 parity between docs/codebase-map.md Section 1.2 and crate/plugin manifests."""
+    """Enforces 1:1 parity between docs/codebase-map.md Section 1.2 and crate/plugin/spec files."""
     actual_crates, workspace_version = collect_crate_versions(files, root, errors)
     actual_plugins = collect_plugin_versions(files, root, errors)
-    doc_crates, doc_plugins = parse_codebase_map_version_matrix(root, errors)
+    actual_specs = collect_spec_versions(files, root, errors)
+    doc_crates, doc_plugins, doc_specs = parse_codebase_map_version_matrix(root, errors)
 
     for missing_crate in sorted(set(actual_crates) - set(doc_crates)):
         errors.append(
@@ -3784,6 +3857,25 @@ def check_crate_and_plugin_version_matrix(
                 errors.append(
                     f"docs/codebase-map.md: plugin '{plugin_id}' {field} "
                     f"'{documented[field]}' does not match manifest '{actual[field]}'"
+                )
+
+    for missing_spec in sorted(set(actual_specs) - set(doc_specs)):
+        errors.append(
+            f"docs/codebase-map.md: Specs Version Matrix missing '{missing_spec}' "
+            f"(version '{actual_specs[missing_spec]['version']}')"
+        )
+    for stale_spec in sorted(set(doc_specs) - set(actual_specs)):
+        errors.append(
+            f"docs/codebase-map.md: Specs Version Matrix references unknown spec '{stale_spec}'"
+        )
+    for spec_id in sorted(set(actual_specs) & set(doc_specs)):
+        actual = actual_specs[spec_id]
+        documented = doc_specs[spec_id]
+        for field in ("version", "document"):
+            if documented[field] != actual[field]:
+                errors.append(
+                    f"docs/codebase-map.md: spec '{spec_id}' {field} "
+                    f"'{documented[field]}' does not match spec file '{actual[field]}'"
                 )
 
     check_version_mirrors(root, actual_crates, actual_plugins, workspace_version, errors)
@@ -4458,7 +4550,7 @@ def main() -> int:
         for path in files
     ):
         check_agents_budget(errors)
-        check_spec_versioning(all_files if is_full else files, errors)
+        check_spec_versioning(all_files, errors)
         if is_full or args.scope == "docs":
             check_doc_svg_assets(all_files, errors)
 
@@ -4501,6 +4593,7 @@ def main() -> int:
 
     if is_full or args.scope in {"docs", "rust", "plugins"} or any(
         path.relative_to(ROOT).as_posix() in VERSION_MATRIX_TRIGGER_PATHS
+        or path.relative_to(ROOT).as_posix().startswith("docs/specs/")
         or path.name in {"Cargo.toml", "plugin.nom"}
         for path in files
     ):

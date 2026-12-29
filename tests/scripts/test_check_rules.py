@@ -1008,9 +1008,25 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
                 "    origin external\n"
                 "}\n"
             ),
+            "docs/specs/nom-base-spec.md": (
+                "# NOM Base Format Specification\n\n"
+                "**Version:** 1.0.0\n"
+                "**Status:** Final\n"
+            ),
+            "docs/specs/strat-plugin-spec.md": (
+                "# Stratomicon Plugin Architecture Specification\n\n"
+                "**Version:** 0.10.0\n"
+                "**Status:** Active\n"
+            ),
+            "docs/specs/strat-logging-spec.md": (
+                "# Stratomicon Diagnostic Logging Specification\n\n"
+                "**Version:** 0.10.0\n"
+                "**Status:** Active\n"
+                "**Category:** Internal Architecture (Flexible)\n"
+            ),
             "docs/codebase-map.md": (
                 "# Stratomicon Codebase Map\n\n"
-                "### 1.2 Crates and Plugins Version Matrix\n\n"
+                "### 1.2 Crates, Plugins, and Specs Version Matrix\n\n"
                 "| Crate | Version | Scope | Manifest |\n"
                 "| :--- | :--- | :--- | :--- |\n"
                 "| `stratomicon-core` | `0.10.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |\n"
@@ -1020,7 +1036,12 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
                 "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
                 "| `app-docs` | Documents | `0.10.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |\n"
                 "| `app-pdf` | PDF viewer | `0.10.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |\n"
-                "| `mock-external` | Mock external plugin | `0.1.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |\n"
+                "| `mock-external` | Mock external plugin | `0.1.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |\n\n"
+                "| Spec ID | Category | Version | Document |\n"
+                "| :--- | :--- | :--- | :--- |\n"
+                "| `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |\n"
+                "| `strat-logging-spec` | `category-3` | `0.10.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |\n"
+                "| `strat-plugin-spec` | `category-2` | `0.10.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |\n"
             ),
         }
         paths: list[pathlib.Path] = []
@@ -1068,7 +1089,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
     def test_detects_crate_and_plugin_matrix_drift(self) -> None:
         stale_map = (
             "# Stratomicon Codebase Map\n\n"
-            "### 1.2 Crates and Plugins Version Matrix\n\n"
+            "### 1.2 Crates, Plugins, and Specs Version Matrix\n\n"
             "| Crate | Version | Scope | Manifest |\n"
             "| :--- | :--- | :--- | :--- |\n"
             "| `stratomicon-core` | `0.9.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |\n"
@@ -1077,7 +1098,12 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             "| Plugin ID | Name | Version | Origin | Required | Manifest |\n"
             "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
             "| `app-docs` | Documents | `0.1.0` | `core` | `false` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |\n"
-            "| `stale-plugin` | Stale | `0.1.0` | `external` | `false` | [`plugins/examples/stale/plugin.nom`](../plugins/examples/stale/plugin.nom) |\n"
+            "| `stale-plugin` | Stale | `0.1.0` | `external` | `false` | [`plugins/examples/stale/plugin.nom`](../plugins/examples/stale/plugin.nom) |\n\n"
+            "| Spec ID | Category | Version | Document |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |\n"
+            "| `strat-plugin-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |\n"
+            "| `strat-ghost-spec` | `category-2` | `0.10.0` | [`docs/specs/strat-ghost-spec.md`](specs/strat-ghost-spec.md) |\n"
         )
         errors = self._run_matrix_check({"docs/codebase-map.md": stale_map})
         joined = "\n".join(errors)
@@ -1087,6 +1113,9 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
         self.assertIn("app-docs", joined)
         self.assertIn("app-pdf", joined)
         self.assertIn("stale-plugin", joined)
+        self.assertIn("strat-plugin-spec", joined)
+        self.assertIn("strat-logging-spec", joined)
+        self.assertIn("strat-ghost-spec", joined)
 
     def test_detects_mirror_and_whitelist_drift(self) -> None:
         errors = self._run_matrix_check(
@@ -1183,6 +1212,118 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             }
         )
         self.assertIn("workspace.metadata.stratomicon", "\n".join(mismatch_errors))
+
+
+class SpecVersioningTests(unittest.TestCase):
+    """Verifies P-SPEC-VERSION rules: stable filenames, >= 0.10.0 floor, zero -draft, governance parity."""
+
+    def _run_spec_check(self, files_to_write: dict[str, str]) -> list[str]:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-spec-ver-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            paths: list[pathlib.Path] = []
+            for rel, content in files_to_write.items():
+                full = root / rel
+                full.parent.mkdir(parents=True, exist_ok=True)
+                full.write_text(content, encoding="utf-8", newline="\n")
+                paths.append(full)
+            errors: list[str] = []
+            CHECK_RULES.check_spec_versioning(sorted(paths), errors, root=root)
+            return errors
+
+    def test_accepts_versionless_specs_at_or_above_0_10_0(self) -> None:
+        errors = self._run_spec_check(
+            {
+                "docs/specs/nom-base-spec.md": (
+                    "# NOM Base Format Specification\n\n"
+                    "**Version:** 1.0.0\n"
+                    "**Status:** Final\n"
+                ),
+                "docs/specs/strat-plugin-spec.md": (
+                    "# Stratomicon Plugin Architecture Specification\n\n"
+                    "**Version:** 0.10.0\n"
+                    "**Status:** Active\n"
+                ),
+                "docs/specs/strat-config-spec.md": (
+                    "# Stratomicon Configuration Specification\n\n"
+                    "**Version:** 0.11.0\n"
+                    "**Status:** Active\n"
+                ),
+                "docs/spec-governance.md": (
+                    "| [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) | Category 1 |\n"
+                    "| [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) | Category 2 |\n"
+                    "| [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) | Category 2 |\n"
+                ),
+            }
+        )
+        self.assertEqual(errors, [])
+
+    def test_rejects_draft_and_versioned_spec_filenames(self) -> None:
+        errors = self._run_spec_check(
+            {
+                "docs/specs/strat-plugin-spec-0.10.0-draft.md": (
+                    "# Plugin Spec (Working Draft)\n\n"
+                    "**Version:** 0.10.0-draft\n"
+                    "**Status:** Working Draft\n"
+                ),
+                "docs/specs/strat-config-spec-0.10.0.md": (
+                    "# Config Spec\n\n"
+                    "**Version:** 0.10.0\n"
+                    "**Status:** Active\n"
+                ),
+            }
+        )
+        joined = "\n".join(errors)
+        self.assertIn("strat-plugin-spec-0.10.0-draft.md", joined)
+        self.assertIn("strat-config-spec-0.10.0.md", joined)
+
+    def test_rejects_versions_below_0_10_0_and_draft_headers(self) -> None:
+        errors = self._run_spec_check(
+            {
+                "docs/specs/strat-low-spec.md": (
+                    "# Low Spec\n\n"
+                    "**Version:** 0.9.0\n"
+                    "**Status:** Active\n"
+                ),
+                "docs/specs/strat-leading-zero-spec.md": (
+                    "# Leading Zero Spec\n\n"
+                    "**Version:** 0.010.0\n"
+                    "**Status:** Active\n"
+                ),
+                "docs/specs/strat-draft-header-spec.md": (
+                    "# Draft Header Spec (Working Draft)\n\n"
+                    "**Version:** 0.10.0-draft\n"
+                    "**Status:** Working Draft\n"
+                ),
+                "docs/specs/drafts/strat-nested-spec.md": (
+                    "# Nested Spec\n\n"
+                    "**Version:** 0.10.0\n"
+                    "**Status:** Active\n"
+                ),
+            }
+        )
+        joined = "\n".join(errors)
+        self.assertIn("strat-low-spec.md", joined)
+        self.assertIn("0.10.0", joined)
+        self.assertIn("strat-leading-zero-spec.md", joined)
+        self.assertIn("strat-draft-header-spec.md", joined)
+        self.assertIn("docs/specs/drafts/strat-nested-spec.md", joined)
+
+    def test_detects_spec_governance_matrix_drift(self) -> None:
+        errors = self._run_spec_check(
+            {
+                "docs/specs/strat-plugin-spec.md": (
+                    "# Plugin Spec\n\n"
+                    "**Version:** 0.10.0\n"
+                    "**Status:** Active\n"
+                ),
+                "docs/spec-governance.md": (
+                    "| [`docs/specs/strat-stale-spec.md`](specs/strat-stale-spec.md) | Category 2 |\n"
+                ),
+            }
+        )
+        joined = "\n".join(errors)
+        self.assertIn("strat-plugin-spec.md", joined)
+        self.assertIn("strat-stale-spec.md", joined)
 
 
 class AuditDiffTests(unittest.TestCase):

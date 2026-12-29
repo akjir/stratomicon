@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-12-27
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
-**Related Specifications:** [NOM Base 1.0.0](../specs/nom-base-spec-1.0.0.md), [NOM Sync 1.0.0](../specs/nom-sync-spec-1.0.0.md), [STRAT-DOC 0.2.0](../specs/strat-document-spec-0.2.0.md), [STRAT-DOC 0.3.0-draft](../specs/strat-document-spec-0.3.0-draft.md)
+**Related Specifications:** [NOM Base 1.0.0](../specs/nom-base-spec.md), [NOM Sync 1.0.0](../specs/nom-sync-spec.md), [STRAT-DOC](../specs/strat-document-spec.md)
 
 ## 1. Context
 

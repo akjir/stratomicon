@@ -7,7 +7,7 @@
 
 Stratomicon separates rule-blind `.nom` storage (`stratomicon-core`) from concrete schemas (`STRAT-RULESET 0.5.0`) and UI renderers (`STRAT-PLUGIN 0.4.0`). Integrating third-party tools such as Mermaid diagrams as bundled Core plugins creates three architectural risks if left uncodified:
 
-1. **Specification bloat:** Adding tool-specific blocks to `STRAT-DOC` ([strat-document-spec-0.2.0.md](../specs/strat-document-spec-0.2.0.md)) or `plugins/core/app-docs/rulesets/document.nom` couples the universal document format to third-party ecosystems.
+1. **Specification bloat:** Adding tool-specific blocks to `STRAT-DOC` ([strat-document-spec.md](../specs/strat-document-spec.md)) or `plugins/core/app-docs/rulesets/document.nom` couples the universal document format to third-party ecosystems.
 2. **Directive lock-in:** Unprefixed directives under `namespace core` cannot move cleanly to `origin external` without breaking existing `.nom` files under `STRAT-RULESET-010`.
 3. **Runtime footprint and supply-chain drift:** Heavy third-party JS libraries loaded directly into the main App Shell JS realm stay pinned in the WebView ES Module Map even after disabling a plugin, and unverified vendored files violate license hygiene and `P-MINIMAL-DEPS`.
 

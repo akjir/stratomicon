@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-12-24
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
-**Related Specifications:** [UI Framework 0.2.0](../specs/strat-ui-framework-spec-0.2.0.md), [STRAT-PLUGIN 0.4.0](../specs/strat-plugin-spec-0.4.0.md), [STRAT-UI-KIT 0.1.0](../specs/strat-ui-kit-spec-0.1.0.md), [UI Design Language 0.1.0](../specs/strat-ui-design-spec-0.1.0.md), [STRAT-CONFIG 0.9.0](../specs/strat-config-spec-0.9.0.md)
+**Related Specifications:** [UI Framework](../specs/strat-ui-framework-spec.md), [STRAT-PLUGIN](../specs/strat-plugin-spec.md), [STRAT-UI-KIT](../specs/strat-ui-kit-spec.md), [UI Design Language](../specs/strat-ui-design-spec.md), [STRAT-CONFIG](../specs/strat-config-spec.md)
 
 ## 1. Context
 

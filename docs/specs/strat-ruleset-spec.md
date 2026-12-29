@@ -1,13 +1,13 @@
 # Stratomicon Ruleset Meta-Specification
 
-**Version:** 0.5.0
-**Status:** Pre-1.0 Baseline (Layer 2 Meta-Specification on top of [NOM Base 1.0.0](nom-base-spec-1.0.0.md))
-**Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
+**Version:** 0.10.0
+**Status:** Active (Layer 2 Meta-Specification on top of [NOM Base 1.0.0](nom-base-spec.md); wire header `ruleset_spec 0.5.0`)
+**Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Meta-Entity Directive:** `ruleset`
 
-This specification defines the declarative **Stratomicon Ruleset (`STRAT-RULESET 0.5.0`)** Layer 2 meta-schema and pure validation contract on top of [NOM Base 1.0.0](nom-base-spec-1.0.0.md). It is domain-neutral and implementation-agnostic, specifying active-plugin-only ruleset activation, the `ruleset` `NOM 1.0.0` entity format (`entity_rule`, `block_rule`, `sub_block_rule`, `field`, `any_field`, `arg`), the fixed regex-free primitive type system, namespace isolation with underscore (`_`) prefixing, deterministic conflict-free compilation, resource bounds, and the read-only Layer 2 validation pipeline.
+This specification defines the declarative **Stratomicon Ruleset (`STRAT-RULESET`)** Layer 2 meta-schema and pure validation contract on top of [NOM Base 1.0.0](nom-base-spec.md) (retaining the `ruleset_spec 0.5.0` wire header). It is domain-neutral and implementation-agnostic, specifying active-plugin-only ruleset activation, the `ruleset` `NOM 1.0.0` entity format (`entity_rule`, `block_rule`, `sub_block_rule`, `field`, `any_field`, `arg`), the fixed regex-free primitive type system, namespace isolation with double-colon (`::`) prefixing, deterministic conflict-free compilation, resource bounds, and the read-only Layer 2 validation pipeline.
 
-Concrete domain entity and block schemas, plugin packaging and ruleset delivery ([`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md)), inline markup parsing, search or query indexing, `NOM-SYNC-017` block-internal merge handlers, schema exporters, and user interface rendering are strictly outside this specification and belong to downstream consumers and companion specifications.
+Concrete domain entity and block schemas, plugin packaging and ruleset delivery ([`STRAT-PLUGIN`](strat-plugin-spec.md)), inline markup parsing, search or query indexing, `NOM-SYNC-017` block-internal merge handlers, schema exporters, and user interface rendering are strictly outside this specification and belong to downstream consumers and companion specifications.
 
 ## Table of Contents
 
@@ -25,7 +25,7 @@ Concrete domain entity and block schemas, plugin packaging and ruleset delivery 
   - [3.1 Token-Form-Aware Primitive Type System (`STRAT-RULESET-008`)](#31-token-form-aware-primitive-type-system-strat-ruleset-008)
   - [3.2 Value Constraints and Effective Defaults (`STRAT-RULESET-009`)](#32-value-constraints-and-effective-defaults-strat-ruleset-009)
 - [4. Namespacing, Compilation, and Resource Bounds](#4-namespacing-compilation-and-resource-bounds)
-  - [4.1 Namespace Identifiers and Underscore Prefix Enforcement (`STRAT-RULESET-010`)](#41-namespace-identifiers-and-underscore-prefix-enforcement-strat-ruleset-010)
+  - [4.1 Namespace Identifiers and `::` Prefix Enforcement (`STRAT-RULESET-010`)](#41-namespace-identifiers-and--prefix-enforcement-strat-ruleset-010)
   - [4.2 Deterministic Ruleset Compilation, Authoring Checks, and Conflict Rejection (`STRAT-RULESET-011`)](#42-deterministic-ruleset-compilation-authoring-checks-and-conflict-rejection-strat-ruleset-011)
   - [4.3 Meta-Resource Bounds (`STRAT-RULESET-012`)](#43-meta-resource-bounds-strat-ruleset-012)
 - [5. Pure Validation Pipeline and Diagnostic Contract](#5-pure-validation-pipeline-and-diagnostic-contract)
@@ -41,6 +41,7 @@ Concrete domain entity and block schemas, plugin packaging and ruleset delivery 
   - [B.1 Core Ruleset With an Open Entity and Representative Block Patterns](#b1-core-ruleset-with-an-open-entity-and-representative-block-patterns)
   - [B.2 Valid Target `record` File Conforming to B.1](#b2-valid-target-record-file-conforming-to-b1)
   - [B.3 External Plugin Ruleset Extending `record` With Plugin-Private Sub-Blocks](#b3-external-plugin-ruleset-extending-record-with-plugin-private-sub-blocks)
+- [Appendix C: Backward Compatibility and Migration Notes *(Informative)*](#appendix-c-backward-compatibility-and-migration-notes-informative)
 
 ## 1. Scope, Conformance, and Activation Model
 
@@ -53,19 +54,19 @@ Concrete domain entity and block schemas, plugin packaging and ruleset delivery 
 3. **Table-Driven Evaluation Without Runtime Codegen:** Conforming engines compile `ruleset` `.nom` files into compact, read-only in-memory validation tables (`O(N)` linear evaluation, safe for concurrent validation across multiple files) rather than emitting runtime code or bytecode.
 4. **Active-Plugin-Only Activation:** Only rulesets supplied by active, verified plugins (`Core` or `External`) enter the compiled registry. Disabled plugins, unapproved plugins, and ordinary vault `.nom` files never activate validation rules.
 5. **Flat Rule Definitions, Full Base Depth:** `entity_rule`, `block_rule`, and `sub_block_rule` sit flat at `depth == 2` inside a `ruleset`, capping every valid `ruleset` file at `depth <= 4` while validating target `.nom` files across the full `NOM Base` nesting range (`depth 0..=8`), including self-recursive sub-blocks.
-6. **Non-Blocking Layer 2 Separation and Zero Silent Shadowing:** Layer 2 diagnostics never fail Layer 1 decoding, never block `NOM Sync` reconciliation, and never mutate storage or inject defaults during validation. Core rulesets own unprefixed directives; External rulesets must prefix non-local directives with `<namespace>_`; overlapping rule targets fail deterministically at compile time.
+6. **Non-Blocking Layer 2 Separation and Zero Silent Shadowing:** Layer 2 diagnostics never fail Layer 1 decoding, never block `NOM Sync` reconciliation, and never mutate storage or inject defaults during validation. Core rulesets own unprefixed directives; External (and Optional Core external-parity) rulesets must prefix non-local directives with `<namespace>::`; overlapping rule targets fail deterministically at compile time.
 
 ### 1.2 Normative Conventions, Base Dependency, and Rule Identifiers (`STRAT-RULESET-001`)
 
-Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `NOT RECOMMENDED`, `MAY`, and `OPTIONAL`) follow `NOM-META-001` in [NOM Base Section 1.2](nom-base-spec-1.0.0.md#12-normative-conventions-and-rule-identifiers-nom-meta-001). Sections marked `*(Informative)*` do not override normative rules.
+Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `NOT RECOMMENDED`, `MAY`, and `OPTIONAL`) follow `NOM-META-001` in [NOM Base Section 1.2](nom-base-spec.md#12-normative-conventions-and-rule-identifiers-nom-meta-001). Sections marked `*(Informative)*` do not override normative rules.
 
-This specification depends normatively on `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md)), specifically:
+This specification depends normatively on `NOM 1.0.0` ([NOM Base](nom-base-spec.md)), specifically:
 
-- Processing stage separation and read-only load neutrality ([`NOM-MODEL-001`](nom-base-spec-1.0.0.md#21-processing-stages-nom-model-001));
-- Four-level decoded base model (`FileNode`, `EntityNode`, `BlockNode`, `FieldNode`) and `BareWord` vs. `QuotedString` preservation ([`NOM-MODEL-002`](nom-base-spec-1.0.0.md#22-four-level-base-model-and-optional-deleted-block-nom-model-002), [`NOM-MODEL-003`](nom-base-spec-1.0.0.md#23-decoded-base-tree-and-structural-equality-nom-model-003));
-- Directive names, identifier syntax, and canonical addressing ([`NOM-LEX-003`](nom-base-spec-1.0.0.md#33-delimiters-directive-names-and-argument-forms-nom-lex-003), [`NOM-ID-001`](nom-base-spec-1.0.0.md#41-hybrid-identifiers-and-entity-id-generation-nom-id-001), [`NOM-ADDR-001`](nom-base-spec-1.0.0.md#43-canonical-node-addressing-nom-addr-001));
-- Base UTC timestamps and Unicode scalar length measurement ([`NOM-TYPE-001`](nom-base-spec-1.0.0.md#51-base-value-primitives-nom-type-001));
-- Validation coordinates, base resource ceilings, and Layer 2 extension constraints ([`NOM-VAL-001`](nom-base-spec-1.0.0.md#52-validation-contract-and-error-reporting-nom-val-001), [`NOM-VAL-002`](nom-base-spec-1.0.0.md#53-base-resource-bounds-nom-val-002), [`NOM-EXT-001`](nom-base-spec-1.0.0.md#7-layering-graceful-degradation-and-extension-constraints-nom-ext-001)).
+- Processing stage separation and read-only load neutrality ([`NOM-MODEL-001`](nom-base-spec.md#21-processing-stages-nom-model-001));
+- Four-level decoded base model (`FileNode`, `EntityNode`, `BlockNode`, `FieldNode`) and `BareWord` vs. `QuotedString` preservation ([`NOM-MODEL-002`](nom-base-spec.md#22-four-level-base-model-and-optional-deleted-block-nom-model-002), [`NOM-MODEL-003`](nom-base-spec.md#23-decoded-base-tree-and-structural-equality-nom-model-003));
+- Directive names, identifier syntax, and canonical addressing ([`NOM-LEX-003`](nom-base-spec.md#33-delimiters-directive-names-and-argument-forms-nom-lex-003), [`NOM-ID-001`](nom-base-spec.md#41-hybrid-identifiers-and-entity-id-generation-nom-id-001), [`NOM-ADDR-001`](nom-base-spec.md#43-canonical-node-addressing-nom-addr-001));
+- Base UTC timestamps and Unicode scalar length measurement ([`NOM-TYPE-001`](nom-base-spec.md#51-base-value-primitives-nom-type-001));
+- Validation coordinates, base resource ceilings, and Layer 2 extension constraints ([`NOM-VAL-001`](nom-base-spec.md#52-validation-contract-and-error-reporting-nom-val-001), [`NOM-VAL-002`](nom-base-spec.md#53-base-resource-bounds-nom-val-002), [`NOM-EXT-001`](nom-base-spec.md#7-layering-graceful-degradation-and-extension-constraints-nom-ext-001)).
 
 Cohesive normative rules carry chapter-independent identifiers of the form `STRAT-RULESET-*`, indexed in [Appendix A.3](#a3-normative-rule-id-index-strat-ruleset-trace-001). Moving or renumbering sections MUST NOT alter locked Rule IDs, and Rule IDs MUST NOT be reassigned to unrelated semantics.
 
@@ -88,7 +89,7 @@ To minimize attack surface, schema drift, and unintended activation of draft fil
 1. **Permitted Origins:** The Ruleset Compiler accepts inputs tagged with exactly two host-verified origins:
    - **`Core`:** Supplied by an active, verified first-party Core plugin with host-assigned `verified_namespace = "core"`.
    - **`External`:** Supplied by an active, verified External plugin with host-assigned `verified_namespace = <plugin_id>`.
-2. **Inactive Plugin Exclusion and Packaging Boundary:** How plugins package, declare, verify, enable, or unload ruleset files is specified externally in [`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md). Hosts MUST NOT pass rulesets from inactive, disabled, or unapproved plugins to `compile(...)`. When active plugin membership changes at runtime, the host MUST recompile the active registry strictly from currently active plugins.
+2. **Inactive Plugin Exclusion and Packaging Boundary:** How plugins package, declare, verify, enable, or unload ruleset files is specified externally in [`STRAT-PLUGIN`](strat-plugin-spec.md). Hosts MUST NOT pass rulesets from inactive, disabled, or unapproved plugins to `compile(...)`. When active plugin membership changes at runtime, the host MUST recompile the active registry strictly from currently active plugins.
 3. **Vault File Non-Activation:** Ordinary `.nom` files stored inside user vault directories MUST NOT be activated in the `CompiledRegistry`, even when their root Entity directive is `ruleset`. A host MAY invoke the Ruleset Compiler's isolated authoring check (`check_ruleset(...)`, `STRAT-RULESET-011`) to display Appendix A.1 authoring diagnostics when a user edits a `ruleset` `.nom` file, without activating it globally.
 4. **Storage Independence:** The Ruleset Compiler operates strictly on explicit in-memory `(origin, verified_namespace, file_node)` tuples passed by the host and MUST NOT read the filesystem, plugin archives, or network directly.
 
@@ -128,7 +129,9 @@ The Top-Level Block's `<block_id>` serves strictly as the rule's stable `NOM Bas
 
 Any unknown or duplicate singleton Field inside a rule block MUST fail with `UnknownMetaDirective` or `DuplicateMetaField`; omitting a required Field MUST fail with `MissingMetaField`.
 
-- `directive <name>` *(Required, `1..=1`, 1 `BareWord`)*: Checked first against reserved `"NOM"`, `"deleted"`, `"ruleset"` (`ReservedDirective`, `STRAT-RULESET-004`), then as a target lowercase `.nom` directive name matching `[a-z][a-z0-9_-]{0,63}` (`InvalidMetaArgument` if malformed), then against `STRAT-RULESET-010` namespace prefix rules (`InvalidDirectiveNamespace`).
+Every rule directive and target reference (`directive`, `allow_block`, `sub_block`, `applies_to`, `parent`) accepts a lowercase `NOM Base 1.0.0` `<directive_name>` matching `<lower-seg>` or `<lower-seg>::<lower-seg>` (`1..=64` ASCII bytes total, where `<lower-seg>` matches `[a-z][a-z0-9_-]*`, rejecting single `:`, leading or trailing `::`, and `:::`).
+
+- `directive <name>` *(Required, `1..=1`, 1 `BareWord`)*: Checked first against reserved `"NOM"`, `"deleted"`, `"ruleset"` (`ReservedDirective`, `STRAT-RULESET-004`), then against lowercase `<directive_name>` syntax (`<lower-seg>` or `<lower-seg>::<lower-seg>`, `InvalidMetaArgument` if malformed), then against `STRAT-RULESET-010` namespace ownership rules (`InvalidDirectiveNamespace`).
 - `description "<text>"` *(Optional, `0..=1`, 1 `QuotedString`, `1..=512` scalars)*: Plain-text documentation for downstream consumers (`InvalidMetaArgument` if wrong arity, wrong form, or empty `""`; `LimitExceeded` if `> 512` scalars).
 - `unknown_fields <policy>` *(Optional, `0..=1`, 1 `BareWord`: `preserve` | `warn` | `reject`; default `preserve`)*: Action taken when a target node contains a direct Field matching neither a named `field` nor `any_field`.
 - `max_stmts <n>` *(Optional, `0..=1`, 1 `BareWord` `int`, `1..=2_048`)*: Tightens `NOM-VAL-002` `MAX_STMTS_PER_BLOCK` for matching target nodes (`LimitExceeded` if `> 2_048`; `InvalidRuleConstraint` if `< 1`).
@@ -138,7 +141,7 @@ Any unknown or duplicate singleton Field inside a rule block MUST fail with `Unk
 - `blocks <mode>` *(Required, `1..=1`, 1 `BareWord`: `open` | `closed`)*:
   - `open`: Accepts any Top-Level Block governed by an active `block_rule` matching this Entity (including wildcard `*`), plus any `allow_block` cardinality limits declared here.
   - `closed`: Accepts ONLY Top-Level Block directives explicitly listed in `allow_block` on this `entity_rule`.
-- `allow_block <block_directive> <min> <max>` *(Optional, `0..=MAX_SUB_BLOCK_REFS_PER_RULE`, 3 `BareWord`s: lowercase `<directive_name>` `[a-z][a-z0-9_-]{0,63}`, `int`, `int`)*: Declares an allowed Top-Level Block directive and required/maximum occurrence count (`0 <= min <= max`, `1 <= max <= 2_048`, bounded by `NOM-VAL-002` `MAX_STMTS_PER_BLOCK`; `LimitExceeded` if `max > 2_048` or `> MAX_SUB_BLOCK_REFS_PER_RULE` entries; `InvalidRuleConstraint` if `min < 0`, `max < 1`, or `min > max`). Duplicate `<block_directive>` entries within the same `entity_rule` MUST fail with `DuplicateBlockRef`.
+- `allow_block <block_directive> <min> <max>` *(Optional, `0..=MAX_SUB_BLOCK_REFS_PER_RULE`, 3 `BareWord`s: lowercase `<directive_name>` accepting both unprefixed Core and `::`-qualified External directives, `int`, `int`)*: Declares an allowed Top-Level Block directive and required/maximum occurrence count (`0 <= min <= max`, `1 <= max <= 2_048`, bounded by `NOM-VAL-002` `MAX_STMTS_PER_BLOCK`; `LimitExceeded` if `max > 2_048` or `> MAX_SUB_BLOCK_REFS_PER_RULE` entries; `InvalidRuleConstraint` if `min < 0`, `max < 1`, or `min > max`). Duplicate `<block_directive>` entries within the same `entity_rule` MUST fail with `DuplicateBlockRef`.
 - `unknown_blocks <policy>` *(Optional, `0..=1`, 1 `BareWord`: `preserve` | `warn` | `reject`; default `preserve`)*:
   - When `blocks open`: governs Top-Level Blocks that have neither a matching active `block_rule` nor an explicit `allow_block` entry on this `entity_rule` (for example blocks created by a currently disabled plugin).
   - When `blocks closed`: unlisted Top-Level Blocks ALWAYS emit `DisallowedBlock` (`Error`); `unknown_blocks` is forbidden on `blocks closed` (`InvalidRuleConstraint`).
@@ -146,14 +149,14 @@ Any unknown or duplicate singleton Field inside a rule block MUST fail with `Unk
 
 #### `block_rule` Additional Direct Fields
 
-- `applies_to <target1> [<target2> ...]` *(Required, `1..=1`, `1..=64` unique `BareWord`s)*: Target Entity directive(s) to which this Top-Level Block attaches. Each token is either exact `*` (universal Top-Level Block usable in any `blocks open` Entity) or a lowercase `<directive_name>` (`[a-z][a-z0-9_-]{0,63}`). Mixing `*` with explicit directive names, or duplicating a target name, MUST fail with `InvalidRuleConstraint`.
+- `applies_to <target1> [<target2> ...]` *(Required, `1..=1`, `1..=64` unique `BareWord`s)*: Target Entity directive(s) to which this Top-Level Block attaches. Each token is either exact `*` (universal Top-Level Block usable in any `blocks open` Entity) or a lowercase `<directive_name>` (unprefixed Core such as `document` or `::`-qualified External such as `task-tracker::task`). Mixing `*` with explicit directive names, or duplicating a target name, MUST fail with `InvalidRuleConstraint`.
 - `sub_blocks <mode>` *(Optional, `0..=1`, 1 `BareWord`: `open` | `closed`; default `closed`)*: Governs Nested Sub-Blocks inside this Top-Level Block identically to `entity_rule.blocks`.
-- `sub_block <sub_directive> <min> <max>` *(Optional, `0..=MAX_SUB_BLOCK_REFS_PER_RULE`, 3 `BareWord`s: lowercase `<directive_name>` `[a-z][a-z0-9_-]{0,63}`, `int`, `int`)*: Declares an allowed direct child Sub-Block directive and occurrence bounds (`0 <= min <= max`, `1 <= max <= 2_048`; `LimitExceeded` if `max > 2_048` or `> MAX_SUB_BLOCK_REFS_PER_RULE` entries; `InvalidRuleConstraint` if `min < 0`, `max < 1`, or `min > max`). Duplicate `<sub_directive>` entries within the same rule MUST fail with `DuplicateBlockRef`.
+- `sub_block <sub_directive> <min> <max>` *(Optional, `0..=MAX_SUB_BLOCK_REFS_PER_RULE`, 3 `BareWord`s: lowercase `<directive_name>` accepting unprefixed Core and `::`-qualified External directives, `int`, `int`)*: Declares an allowed direct child Sub-Block directive and occurrence bounds (`0 <= min <= max`, `1 <= max <= 2_048`; `LimitExceeded` if `max > 2_048` or `> MAX_SUB_BLOCK_REFS_PER_RULE` entries; `InvalidRuleConstraint` if `min < 0`, `max < 1`, or `min > max`). Duplicate `<sub_directive>` entries within the same rule MUST fail with `DuplicateBlockRef`.
 - `unknown_sub_blocks <policy>` *(Optional, `0..=1`, 1 `BareWord`: `preserve` | `warn` | `reject`; default `preserve`)*: Permitted ONLY when `sub_blocks open` (`InvalidRuleConstraint` if specified when effective `sub_blocks` is `closed`, whether explicit or by default); governs direct child Sub-Blocks with neither a matching active `sub_block_rule` nor an explicit `sub_block` entry on this rule.
 
 #### `sub_block_rule` Additional Direct Fields
 
-- `parent <parent1> [<parent2> ...]` *(Required, `1..=1`, `1..=64` unique `BareWord`s)*: Enclosing Block or Sub-Block directive(s) under which this Nested Sub-Block attaches (either single `*` or one or more lowercase `<directive_name>`s; mixing `*` with explicit names or duplicates MUST fail with `InvalidRuleConstraint`). A `sub_block_rule` MAY list its own `directive` in `parent` for self-recursive nesting bounded by `NOM Base` `MAX_NESTING_DEPTH = 8`.
+- `parent <parent1> [<parent2> ...]` *(Required, `1..=1`, `1..=64` unique `BareWord`s)*: Enclosing Block or Sub-Block directive(s) under which this Nested Sub-Block attaches (either single `*` or one or more lowercase `<directive_name>`s, unprefixed Core or `::`-qualified External; mixing `*` with explicit names or duplicates MUST fail with `InvalidRuleConstraint`). A `sub_block_rule` MAY list its own `directive` in `parent` for self-recursive nesting bounded by `NOM Base` `MAX_NESTING_DEPTH = 8`.
 - `sub_blocks`, `sub_block`, and `unknown_sub_blocks`: Identical syntax and semantics to `block_rule`.
 
 #### Child Sub-Blocks (`depth == 3`) Inside Any Rule Block
@@ -283,23 +286,24 @@ The Ruleset Compiler MUST enforce the constraint compatibility matrix below on e
 
 ## 4. Namespacing, Compilation, and Resource Bounds
 
-### 4.1 Namespace Identifiers and Underscore Prefix Enforcement (`STRAT-RULESET-010`)
+### 4.1 Namespace Identifiers and `::` Prefix Enforcement (`STRAT-RULESET-010`)
 
-To eliminate cross-plugin directive collisions inside shared `.nom` files (such as open container entities) while staying strictly inside `NOM-LEX-003` (`[a-zA-Z_][a-zA-Z0-9_-]*`):
+To eliminate cross-plugin directive collisions inside shared `.nom` files (such as open container entities) while staying strictly inside `NOM-LEX-003` (`<segment>` or `<segment>::<segment>`):
 
 1. **Namespace Identifier Syntax (`<namespace>`):**
-   - MUST match `[a-z][a-z0-9-]{0,31}` (`1..=32` lowercase ASCII bytes; digits and hyphens `-` allowed; underscores `_` **forbidden**). Both the declared `namespace` Field and any host-supplied `verified_namespace` MUST satisfy this syntax (`NamespaceMismatch`).
-   - Because `_` is forbidden inside `<namespace>`, splitting any prefixed directive on its **first** `_` unambiguously extracts `(namespace, local_name)` and prevents overlap between namespaces such as `acme` and `acme-ext`.
+   - MUST match `[a-z][a-z0-9-]{0,31}` (`1..=32` lowercase ASCII bytes; digits and hyphens `-` allowed; underscores `_` and colons `:` **forbidden**). Both the declared `namespace` Field and any host-supplied `verified_namespace` MUST satisfy this syntax (`NamespaceMismatch`).
+   - Because `:` is forbidden inside `<namespace>`, splitting any qualified directive on `::` unambiguously extracts `(namespace, local_name)` and prevents overlap between namespaces such as `acme` and `acme-ext`.
    - `"core"` is bound exclusively to `origin == Core`: an `origin == Core` input MUST hold `verified_namespace == "core"` (and declared `namespace == "core"`), and an `origin == External` input MUST NOT hold `verified_namespace == "core"` (or declared `namespace == "core"`). Any violation MUST fail with `NamespaceMismatch`.
-2. **Directive Prefix Rules:**
-   - **`origin == Core` (`namespace == "core"`):** `entity_rule`, `block_rule`, and `sub_block_rule` `directive` values MUST NOT equal reserved `"NOM"`, `"deleted"`, or `"ruleset"` (`ReservedDirective`) and MUST match `[a-z][a-z0-9_-]{0,63}` (`InvalidMetaArgument`). Unprefixed directives are reserved for `Core`.
-   - **`origin == External` (`namespace == <plugin_id>`):**
-     - Define a **validly prefixed directive** for `verified_namespace` as `<verified_namespace>_` followed by `[a-z][a-z0-9_-]*` (`total <= 64` bytes; for example `acme_card` or `acme-ext_item_ref`, rejecting bare `<verified_namespace>_` or `<verified_namespace>_0`).
+2. **Directive Qualification Rules:**
+   - **`origin == Core` (`namespace == "core"`):** `entity_rule`, `block_rule`, and `sub_block_rule` `directive` values MUST NOT equal reserved `"NOM"`, `"deleted"`, or `"ruleset"` (`ReservedDirective`), MUST be unprefixed (`[a-z][a-z0-9_-]{0,63}`, containing zero `::`), and MUST fail with `InvalidDirectiveNamespace` if declaring any `::`-qualified directive. Unprefixed directives are reserved for mandatory `Core`.
+   - **`origin == External` (`namespace == <plugin_id>`, including Optional Core plugins with `required false`):**
+     - Define a **validly prefixed directive** for `verified_namespace` as `<verified_namespace>::` followed by `[a-z][a-z0-9_-]*` (`total <= 64` bytes; for example `app-images::image`, `acme-ext::item_ref`; rejecting `acme_card`, `acme::`, `acme::0`, `acme::a::b`, or `core::card`).
      - Every `entity_rule` and `block_rule` `directive` MUST be a validly prefixed directive for `verified_namespace`. Violations MUST fail compilation with `InvalidDirectiveNamespace`.
-     - An External `sub_block_rule` `directive` MAY omit the `<verified_namespace>_` prefix (a **plugin-private** `sub_block_rule`, matching `[a-z][a-z0-9_-]{0,63}`) if and only if all three conditions hold within the same `verified_namespace`:
+     - An External `sub_block_rule` `directive` MAY omit the `<verified_namespace>::` prefix (a **plugin-private** `sub_block_rule`) if and only if it contains **zero** `::` (matching `[a-z][a-z0-9_-]{0,63}`) AND all three conditions hold within the same `verified_namespace`:
        1. `parent` does NOT contain `*`;
        2. Every directive `p` listed in `parent` is either a validly prefixed directive for `verified_namespace` OR is the `directive` of a `sub_block_rule` declared in the same `verified_namespace` (including self-recursion as in [Appendix B.3](#b3-external-plugin-ruleset-extending-record-with-plugin-private-sub-blocks));
        3. There exists a directed path of one or more `parent` edges within `verified_namespace` from this `sub_block_rule` to at least one validly prefixed directive for `verified_namespace` (inductively rooting every plugin-private sub-block tree under a prefixed parent and rejecting unrooted cycles).
+     - Any External `sub_block_rule` declaring a foreign `<other>::<local>` directive MUST fail Stage 5 rooting with `InvalidDirectiveNamespace` (never classified as plugin-private).
      - Every other External `sub_block_rule` `directive` MUST be a validly prefixed directive for `verified_namespace` (`InvalidDirectiveNamespace` on violation).
      - **Plugin-Private Binding Scope:** A plugin-private unprefixed External `sub_block_rule` attaches strictly to enclosing parent rules owned by the same `verified_namespace` (`parent_owner_ns == verified_namespace`), preventing cross-plugin collisions when two plugins define identical local sub-block names (such as `item` or `detail`) inside their own prefixed block trees. Core and validly prefixed External `sub_block_rule`s attach to any matching parent regardless of parent owner namespace.
 
@@ -473,7 +477,7 @@ When `entity_status` is `Matched`, a `FileNode` is **Layer 2 conformant** agains
 ## 6. Downstream Consumer Boundary and Graceful Degradation (`STRAT-RULESET-016`)
 
 1. **Strict Scope Separation:** `STRAT-RULESET 0.5.0` governs exclusively declarative schema definition, active-plugin compilation, and read-only validation. Downstream processing of validated data belongs strictly to external components and companion specifications:
-   - **Concrete Domain Schemas** are delivered as `ruleset` `.nom` files through active plugins ([`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md)), never hardcoded into the `STRAT-RULESET` engine.
+   - **Concrete Domain Schemas** are delivered as `ruleset` `.nom` files through active plugins ([`STRAT-PLUGIN`](strat-plugin-spec.md)), never hardcoded into the `STRAT-RULESET` engine.
    - **Indexing and Query Engines** consume validated `FileNode` trees independently of the ruleset validator.
    - **Inline Markup and Link Extraction** are evaluated by downstream consumers on `string` field values.
    - **Block-Internal Synchronization Merges (`NOM-SYNC-017`)** are registered separately from schema validation.
@@ -548,7 +552,7 @@ When `entity_status` is `Matched`, a `FileNode` is **Layer 2 conformant** agains
 | `STRAT-RULESET-007` | Normative Meta-Schema Reference | [Section 2.4](#24-normative-meta-schema-reference-strat-ruleset-007) |
 | `STRAT-RULESET-008` | Token-Form-Aware Primitive Type System | [Section 3.1](#31-token-form-aware-primitive-type-system-strat-ruleset-008) |
 | `STRAT-RULESET-009` | Value Constraints and Effective Defaults | [Section 3.2](#32-value-constraints-and-effective-defaults-strat-ruleset-009) |
-| `STRAT-RULESET-010` | Namespace Identifiers and Underscore Prefix Enforcement | [Section 4.1](#41-namespace-identifiers-and-underscore-prefix-enforcement-strat-ruleset-010) |
+| `STRAT-RULESET-010` | Namespace Identifiers and `::` Prefix Enforcement | [Section 4.1](#41-namespace-identifiers-and--prefix-enforcement-strat-ruleset-010) |
 | `STRAT-RULESET-011` | Deterministic Ruleset Compilation, Authoring Checks, and Conflict Rejection | [Section 4.2](#42-deterministic-ruleset-compilation-authoring-checks-and-conflict-rejection-strat-ruleset-011) |
 | `STRAT-RULESET-012` | Meta-Resource Bounds | [Section 4.3](#43-meta-resource-bounds-strat-ruleset-012) |
 | `STRAT-RULESET-013` | Validation Signature and Purity Invariants | [Section 5.1](#51-validation-signature-and-purity-invariants-strat-ruleset-013) |
@@ -756,7 +760,7 @@ record 8jKaCdOkD2 2026-12-05T12:05:00Z {
 
 ### B.3 External Plugin Ruleset Extending `record` With Plugin-Private Sub-Blocks
 
-A fictional active External plugin (`verified_namespace = "acme"`) extends Core's open `record` entity with a prefixed Top-Level Block `acme_card` and inductively rooted, self-recursive plugin-private `detail` Sub-Blocks:
+A fictional active External plugin (`verified_namespace = "acme"`) extends Core's open `record` entity with a `::`-qualified Top-Level Block `acme::card` and inductively rooted, self-recursive plugin-private `detail` Sub-Blocks:
 
 ```text
 NOM 1.0.0
@@ -768,7 +772,7 @@ ruleset 3tTmPqR8Wz 2026-12-05T12:00:00Z {
     description "Fictional external plugin ruleset extending record with nested sub-blocks."
 
     block_rule blk-card 2026-12-05T12:00:00Z {
-        directive acme_card
+        directive acme::card
         applies_to record
         sub_blocks closed
         sub_block detail 0 64
@@ -800,7 +804,7 @@ ruleset 3tTmPqR8Wz 2026-12-05T12:00:00Z {
 
     sub_block_rule sub-detail 2026-12-05T12:00:00Z {
         directive detail
-        parent acme_card detail
+        parent acme::card detail
         sub_blocks closed
         sub_block detail 0 32
         field complete {
@@ -822,3 +826,10 @@ ruleset 3tTmPqR8Wz 2026-12-05T12:00:00Z {
     }
 }
 ```
+
+## Appendix C: Backward Compatibility and Migration Notes *(Informative)*
+
+- `NOM Base 1.0.0` (`NOM-LEX-003`, `NOM-GRAM-002`) directly supports optional single-`::` qualification on `<directive_name>` so qualified directives parse and round-trip losslessly under `NOM 1.0.0`.
+- `ruleset_spec 0.5.0` wire headers remain unchanged.
+- Existing External and Optional Core rulesets using legacy `<plugin_id>_<noun>` directives (such as `app-images_image`, `task-tracker_task`, `mock-external_config`) fail compilation with `InvalidDirectiveNamespace` until updated to `<plugin_id>::<noun>` (`app-images::image`, `task-tracker::task`, `mock-external::config`).
+- Vault `.nom` files authored with older `<plugin_id>_<noun>` directives remain Layer-1-valid (`NOM-EXT-001`) and render as unrecognized read-only blocks in Display mode until updated in Raw `.nom` mode.

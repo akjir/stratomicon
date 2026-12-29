@@ -1,12 +1,12 @@
 # NOM Synchronization Specification
 
 **Version:** 1.0.0
-**Status:** Final (companion specification to [NOM Base 1.0.0](nom-base-spec-1.0.0.md))
-**Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
+**Status:** Final (companion specification to [NOM Base 1.0.0](nom-base-spec.md))
+**Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 
-This specification defines deterministic, rule-blind synchronization semantics for `NOM 1.0.0` files on top of [NOM Base](nom-base-spec-1.0.0.md). It is implementation-agnostic and specifies synchronization conformance roles, decoupled Entity and Top-Level Block sync boundaries, header `modified` revision advancement, `deleted` tombstone retention and save-time expiry pruning, the six-step commutative reconciliation pipeline, transport and storage independence, graceful degradation, and Layer 2 block-internal merge constraints.
+This specification defines deterministic, rule-blind synchronization semantics for `NOM 1.0.0` files on top of [NOM Base](nom-base-spec.md). It is implementation-agnostic and specifies synchronization conformance roles, decoupled Entity and Top-Level Block sync boundaries, header `modified` revision advancement, `deleted` tombstone retention and save-time expiry pruning, the six-step commutative reconciliation pipeline, transport and storage independence, graceful degradation, and Layer 2 block-internal merge constraints.
 
-Base lexical syntax, four-level structural framing, identifier generation, canonical addressing, resource bounds, and canonical byte serialization are defined in [NOM Base](nom-base-spec-1.0.0.md). Concrete entity schemas, domain field types, inline syntax, and transport or storage engines (such as WebDAV sync) are out of scope here.
+Base lexical syntax, four-level structural framing, identifier generation, canonical addressing, resource bounds, and canonical byte serialization are defined in [NOM Base](nom-base-spec.md). Concrete entity schemas, domain field types, inline syntax, and transport or storage engines (such as WebDAV sync) are out of scope here.
 
 ## Table of Contents
 
@@ -53,15 +53,15 @@ Base lexical syntax, four-level structural framing, identifier generation, canon
 
 ### 1.2 Normative Conventions, Base Dependency, and Rule Identifiers (`NOM-SYNC-001`)
 
-Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `NOT RECOMMENDED`, `MAY`, and `OPTIONAL`) follow `NOM-META-001` in [NOM Base Section 1.2](nom-base-spec-1.0.0.md#12-normative-conventions-and-rule-identifiers-nom-meta-001). Sections marked `*(Informative)*` do not override normative rules.
+Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `NOT RECOMMENDED`, `MAY`, and `OPTIONAL`) follow `NOM-META-001` in [NOM Base Section 1.2](nom-base-spec.md#12-normative-conventions-and-rule-identifiers-nom-meta-001). Sections marked `*(Informative)*` do not override normative rules.
 
-This specification depends normatively on `NOM 1.0.0` as defined in [NOM Base](nom-base-spec-1.0.0.md), specifically:
+This specification depends normatively on `NOM 1.0.0` as defined in [NOM Base](nom-base-spec.md), specifically:
 
-- Decoded base model (`FileNode`, `EntityNode`, `BlockNode`, `FieldNode`) and Layer 1 structural equality ([`NOM-MODEL-002`](nom-base-spec-1.0.0.md#22-four-level-base-model-and-optional-deleted-block-nom-model-002), [`NOM-MODEL-003`](nom-base-spec-1.0.0.md#23-decoded-base-tree-and-structural-equality-nom-model-003));
-- Read-only load neutrality ([`NOM-MODEL-001`](nom-base-spec-1.0.0.md#21-processing-stages-nom-model-001));
-- Identifier syntax and intra-file uniqueness/disjointness ([`NOM-ID-001`](nom-base-spec-1.0.0.md#41-hybrid-identifiers-and-entity-id-generation-nom-id-001), [`NOM-ID-002`](nom-base-spec-1.0.0.md#42-uniqueness-scopes-nom-id-002));
-- Base UTC timestamps and uniform `86_400`-second calendar arithmetic ([`NOM-TYPE-001`](nom-base-spec-1.0.0.md#51-base-value-primitives-nom-type-001));
-- Validation contract, resource bounds, canonical serialization, and base error codes ([`NOM-VAL-001`](nom-base-spec-1.0.0.md#52-validation-contract-and-error-reporting-nom-val-001), [`NOM-VAL-002`](nom-base-spec-1.0.0.md#53-base-resource-bounds-nom-val-002), [`NOM-SER-001`](nom-base-spec-1.0.0.md#61-canonical-serialization-contract-nom-ser-001), [`NOM-SER-002`](nom-base-spec-1.0.0.md#62-byte-level-formatting-and-order-preservation-nom-ser-002), [`NOM-ERR-001`](nom-base-spec-1.0.0.md#a1-base-error-codes-nom-err-001)).
+- Decoded base model (`FileNode`, `EntityNode`, `BlockNode`, `FieldNode`) and Layer 1 structural equality ([`NOM-MODEL-002`](nom-base-spec.md#22-four-level-base-model-and-optional-deleted-block-nom-model-002), [`NOM-MODEL-003`](nom-base-spec.md#23-decoded-base-tree-and-structural-equality-nom-model-003));
+- Read-only load neutrality ([`NOM-MODEL-001`](nom-base-spec.md#21-processing-stages-nom-model-001));
+- Identifier syntax and intra-file uniqueness/disjointness ([`NOM-ID-001`](nom-base-spec.md#41-hybrid-identifiers-and-entity-id-generation-nom-id-001), [`NOM-ID-002`](nom-base-spec.md#42-uniqueness-scopes-nom-id-002));
+- Base UTC timestamps and uniform `86_400`-second calendar arithmetic ([`NOM-TYPE-001`](nom-base-spec.md#51-base-value-primitives-nom-type-001));
+- Validation contract, resource bounds, canonical serialization, and base error codes ([`NOM-VAL-001`](nom-base-spec.md#52-validation-contract-and-error-reporting-nom-val-001), [`NOM-VAL-002`](nom-base-spec.md#53-base-resource-bounds-nom-val-002), [`NOM-SER-001`](nom-base-spec.md#61-canonical-serialization-contract-nom-ser-001), [`NOM-SER-002`](nom-base-spec.md#62-byte-level-formatting-and-order-preservation-nom-ser-002), [`NOM-ERR-001`](nom-base-spec.md#a1-base-error-codes-nom-err-001)).
 
 Cohesive normative rules carry chapter-independent identifiers of the form `NOM-SYNC-*`, indexed in [Appendix A.2](#a2-normative-rule-id-index-nom-sync-trace-001). Moving or renumbering sections MUST NOT alter locked Rule IDs, and Rule IDs MUST NOT be reassigned to unrelated semantics.
 
@@ -421,7 +421,7 @@ Synchronization outcomes and sync-specific errors represent conflict states or i
 
 #### Reused `NOM Base` Error Codes
 
-Format, timestamp, identifier, and resource-bound failures reuse error codes from [NOM Base Appendix A.1 (`NOM-ERR-001`)](nom-base-spec-1.0.0.md#a1-base-error-codes-nom-err-001):
+Format, timestamp, identifier, and resource-bound failures reuse error codes from [NOM Base Appendix A.1 (`NOM-ERR-001`)](nom-base-spec.md#a1-base-error-codes-nom-err-001):
 
 | Reused Error Code | Typical Synchronization Triggers | Authoritative Rules |
 | :--- | :--- | :--- |

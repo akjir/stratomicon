@@ -2,7 +2,7 @@
 
 This practical guide shows plugin authors how to build safe, responsive, Stratomicon-native user interfaces using the built-in `stratomicon-ui` library (`context.ui` v`1.0.0`) inside both **verified Core Tile Windows** and **isolated External `<iframe sandbox="allow-scripts">` Tile Windows**.
 
-For normative rules, see [`docs/specs/strat-ui-kit-spec-0.1.0.md`](../specs/strat-ui-kit-spec-0.1.0.md), working draft [`docs/specs/strat-ui-kit-spec-0.2.0-draft.md`](../specs/strat-ui-kit-spec-0.2.0-draft.md), [`docs/specs/strat-ui-design-spec-0.1.0.md`](../specs/strat-ui-design-spec-0.1.0.md), and [`docs/specs/strat-ui-framework-spec-0.2.0.md`](../specs/strat-ui-framework-spec-0.2.0.md). For the exact signature of every function across all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
+For normative rules, see [`docs/specs/strat-ui-kit-spec.md`](../specs/strat-ui-kit-spec.md), [`docs/specs/strat-ui-design-spec.md`](../specs/strat-ui-design-spec.md), and [`docs/specs/strat-ui-framework-spec.md`](../specs/strat-ui-framework-spec.md). For the exact signature of every function across all Shell and Plugin APIs, see [Shell and Plugin API Reference](shell-and-plugin-api-reference.md).
 
 ## 1. Visual Overview: How `context.ui` Fits Inside a Tile Window
 

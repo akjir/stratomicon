@@ -819,6 +819,15 @@ def resolve_impact_plan(
                 check_full_rules = True
             continue
 
+        if rel_path == "docs/specs/strat-plugin-spec.md":
+            check_full_rules = True
+            rule_paths.add(rel_path)
+            add_existing_crates(("stratomicon-core",), full_tests=(mode != "task"))
+            if mode == "task" and "stratomicon-core" in workspace_crate_set:
+                crate_test_filters["stratomicon-core"].add("api_plugins::")
+            reasons.append("strat-plugin-spec.md -> stratomicon-core (Appendix B.4 manifest ruleset)")
+            continue
+
         if rel_path.startswith("docs/") or rel_path in FULL_RULES_FILES:
             check_full_rules = True
             rule_paths.add(rel_path)

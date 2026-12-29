@@ -126,9 +126,23 @@ def build_mock_workspace(root: pathlib.Path) -> None:
             "const PLUGIN_INFO_JSON: &str =\n"
             '    r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.10.0","commands":["inspect_pdf"],"hooks":[]}"#;\n'
         ),
+        "docs/specs/nom-base-spec.md": (
+            "# NOM Base Format Specification\n\n"
+            "**Version:** 1.0.0\n"
+            "**Status:** Final\n\n"
+            "## 1. Scope\n\n"
+            "**Version:** 0.1.0\n"
+        ),
+        "docs/specs/strat-plugin-spec.md": (
+            "# Stratomicon Plugin Architecture Specification\n\n"
+            "**Version:** 0.10.0\n"
+            "**Status:** Active\n\n"
+            "## 1. Scope\n\n"
+            "Body.\n"
+        ),
         "docs/codebase-map.md": (
             "# Stratomicon Codebase Map\n\n"
-            "### 1.2 Crates and Plugins Version Matrix\n\n"
+            "### 1.2 Crates, Plugins, and Specs Version Matrix\n\n"
             "| Crate | Version | Scope | Manifest |\n"
             "| :--- | :--- | :--- | :--- |\n"
             "| `stratomicon-core` | `0.10.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |\n"
@@ -137,7 +151,11 @@ def build_mock_workspace(root: pathlib.Path) -> None:
             "| Plugin ID | Name | Version | Origin | Required | Manifest |\n"
             "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
             "| `app-docs` | Documents | `0.15.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |\n"
-            "| `app-pdf` | PDF viewer | `0.10.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |\n"
+            "| `app-pdf` | PDF viewer | `0.10.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |\n\n"
+            "| Spec ID | Category | Version | Document |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |\n"
+            "| `strat-plugin-spec` | `category-2` | `0.10.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |\n"
         ),
     }
     for rel, content in files.items():
@@ -266,7 +284,7 @@ class BumpVersionsScriptTests(unittest.TestCase):
         run_cmd(["git", "add", "-A"], cwd=self.root)
 
         result = self.run_bump("--staged", "--apply")
-        self.assertIn("No crate or plugin version bumps required.", result.stdout)
+        self.assertIn("No crate, plugin, or spec version bumps required.", result.stdout)
         self.assertIn("version 0.1.0", (new_plugin_dir / "plugin.nom").read_text(encoding="utf-8"))
 
     def test_pdf_wasm_bump_syncs_abi_and_test_and_emits_rebuild_note(self) -> None:
@@ -425,9 +443,57 @@ class BumpVersionsScriptTests(unittest.TestCase):
     def test_explicit_paths_preserve_leading_dots_and_strip_only_dot_slash(self) -> None:
         """--paths strips leading './' without corrupting dotfiles like .github/workflows/ci.yml."""
         preview_dot = self.run_bump("--paths", ".github/workflows/ci.yml", "./.cargo/config.toml")
-        self.assertIn("No crate or plugin version bumps required.", preview_dot.stdout)
+        self.assertIn("No crate, plugin, or spec version bumps required.", preview_dot.stdout)
         preview_core = self.run_bump("--paths", "./crates/stratomicon-core/src/lib.rs")
         self.assertIn("stratomicon-core 0.11.0", preview_core.stdout)
+
+    def test_spec_changes_bump_existing_specs_skip_new_specs_and_sync_matrix(self) -> None:
+        """Modified existing specs bump +1 minor in header and matrix; newly added 0.10.0 specs do not."""
+        plugin_spec = self.root / "docs/specs/strat-plugin-spec.md"
+        plugin_spec.write_text(
+            plugin_spec.read_text(encoding="utf-8") + "Added clause.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        nom_spec = self.root / "docs/specs/nom-base-spec.md"
+        nom_spec.write_text(
+            nom_spec.read_text(encoding="utf-8") + "Added base note.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        new_spec = self.root / "docs/specs/strat-new-spec.md"
+        new_spec.write_text(
+            "# New Specification\n\n**Version:** 0.10.0\n**Status:** Active\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.root / "docs/architecture.md").write_text("# Architecture\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=self.root)
+
+        dry = self.run_bump("--staged")
+        self.assertIn("Versions: nom-base-spec 1.1.0, strat-plugin-spec 0.11.0", dry.stdout)
+        self.assertNotIn("strat-new-spec", dry.stdout)
+
+        applied = self.run_bump("--staged", "--apply")
+        self.assertIn("Versions: nom-base-spec 1.1.0, strat-plugin-spec 0.11.0", applied.stdout)
+        self.assertIn("**Version:** 0.11.0\n", plugin_spec.read_text(encoding="utf-8"))
+        nom_text = nom_spec.read_text(encoding="utf-8")
+        self.assertIn("**Version:** 1.1.0\n", nom_text)
+        # Body text after section heading must remain untouched.
+        self.assertIn("## 1. Scope\n\n**Version:** 0.1.0\n", nom_text)
+        self.assertIn("**Version:** 0.10.0\n", new_spec.read_text(encoding="utf-8"))
+        # Remove the unregistered new spec before verifying Section 1.2 parity on existing specs.
+        new_spec.unlink()
+        self.assert_matrix_valid()
+
+        # Explicit --specs, --exclude, and unknown spec ID rejection.
+        explicit = self.run_bump("--specs", "strat-plugin-spec")
+        self.assertIn("Versions: strat-plugin-spec 0.12.0", explicit.stdout)
+        excluded = self.run_bump("--specs", "strat-plugin-spec", "--exclude", "strat-plugin-spec")
+        self.assertIn("No crate, plugin, or spec version bumps required.", excluded.stdout)
+        bad_spec = self.run_bump("--specs", "strat-missing-spec", check=False)
+        self.assertEqual(bad_spec.returncode, 2)
+        self.assertIn("strat-missing-spec", bad_spec.stderr)
 
 
 if __name__ == "__main__":

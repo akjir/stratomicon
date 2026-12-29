@@ -4,11 +4,11 @@ This practical guide walks through Stratomicon's **Tile App Shell** from a plugi
 
 For a complete visual map of every capability a plugin can use and how each runtime delivers it, see the [Plugin Capabilities and Delivery Guide](plugin-capabilities-overview.md). For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and mobile layouts, see the [Tile Shell Visual Architecture Guide](tile-shell-architecture.md). For an exact function-by-function specification of every `context.*`, `shell.*`, `windowShell.*`, `context.ui.*`, handler, event, and `plugin-bridge/1` contract, see the [Shell and Plugin API Reference](shell-and-plugin-api-reference.md). Normative contracts live in the authoritative specifications:
 
-- [UI Framework `0.2.0`](../specs/strat-ui-framework-spec-0.2.0.md) (3-region Tile Shell, flat BSP projection, `WindowShell`, `context.shell`, shortcuts, `version: 2` session state)
-- [Plugin Runtime `0.4.0`](../specs/strat-plugin-spec-0.4.0.md) (`plugin_spec 0.4.0`, 4 Tile Shell regions, `window_mode single | multi`, permissions, `<iframe sandbox="allow-scripts">` + `plugin-bridge/1` RPC, WASM ABI v2, `.nom` handlers)
-- [UI Design Language `0.1.0`](../specs/strat-ui-design-spec-0.1.0.md) (`STRAT-UI-*` Tier 2 CSS tokens, container queries, Framed Block Card standard)
-- [UI Kit `0.1.0`](../specs/strat-ui-kit-spec-0.1.0.md) and [UI Kit Developer Guide](ui-kit.md) (`context.ui` safe-DOM builders, tokens, overlays, drag, shortcuts)
-- [Document `0.2.0`](../specs/strat-document-spec-0.2.0.md), [Config `0.9.0`](../specs/strat-config-spec-0.9.0.md), [Core State & Events `0.2.0`](../specs/strat-core-state-events-spec-0.2.0.md), and [Diagnostic Logging `0.2.0`](../specs/strat-logging-spec-0.2.0.md)
+- [UI Framework](../specs/strat-ui-framework-spec.md) (3-region Tile Shell, flat BSP projection, `WindowShell`, `context.shell`, shortcuts, `version: 2` session state)
+- [Plugin Runtime](../specs/strat-plugin-spec.md) (`plugin_spec 0.4.0`, 4 Tile Shell regions, `window_mode single | multi`, permissions, `<iframe sandbox="allow-scripts">` + `plugin-bridge/1` RPC, WASM ABI v2, `.nom` handlers)
+- [UI Design Language](../specs/strat-ui-design-spec.md) (`STRAT-UI-*` Tier 2 CSS tokens, container queries, Framed Block Card standard)
+- [UI Kit](../specs/strat-ui-kit-spec.md) and [UI Kit Developer Guide](ui-kit.md) (`context.ui` safe-DOM builders, tokens, overlays, drag, shortcuts)
+- [Document](../specs/strat-document-spec.md), [Config](../specs/strat-config-spec.md), [Core State & Events](../specs/strat-core-state-events-spec.md), and [Diagnostic Logging](../specs/strat-logging-spec.md)
 
 ## 1. Visual Overview: Shell Regions and Plugin Isolation
 

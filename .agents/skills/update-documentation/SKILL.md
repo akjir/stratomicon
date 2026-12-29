@@ -1,41 +1,38 @@
 ---
 name: update-documentation
-description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions, visual SVGs under docs/assets/), spec draft/final lifecycle, and root README.md/CHANGELOG.md (if present). Activate when authoring, editing, or finalizing specs/docs, or changing crates, .nom, sync, plugins, config, logs, events, UI, or transport.
+description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions, visual SVGs under docs/assets/), spec versioning, and root README.md/CHANGELOG.md (if present). Activate when authoring, editing, or updating specs/docs, or changing crates, .nom, sync, plugins, config, logs, events, UI, or transport.
 ---
 
 # Updating Documentation
 
 ## 1. SSOT Map
-Consult `docs/spec-governance.md` for the authoritative classification of every file under `docs/`, and `docs/codebase-map.md` for the module index, Section 1.1 SVG Ownership & Change-Trigger Matrix, and Section 1.2 Crates and Plugins Version Matrix.
+Consult `docs/spec-governance.md` for the authoritative classification of every file under `docs/`, and `docs/codebase-map.md` for the module index, Section 1.1 SVG Ownership & Change-Trigger Matrix, and Section 1.2 Crates, Plugins, and Specs Version Matrix.
 
 | Location | Authoritative Scope |
 | :--- | :--- |
 | `AGENTS.md` | Engineering/TDD/layout/security/logging/testing (`P-*`, `M-*`) rules and high-level crate/plugin boundaries (`< 24,000` bytes; no file inventories or duplicated spec prose). |
 | `docs/spec-governance.md` | Central three-tier stability policy and complete document classification matrix; sync when adding, removing, or reclassifying any file under `docs/`. |
-| `docs/architecture.md` & `docs/codebase-map.md` | Vision, crate/storage/transport architecture, open boundaries (`architecture.md`), module index, vertical-slice checklists, SVG trigger matrix, and crates/plugins version matrix (`codebase-map.md`; mirror current manifests and sync bumped crate/plugin versions strictly during `/commit` or `/release`). |
+| `docs/architecture.md` & `docs/codebase-map.md` | Vision, crate/storage/transport architecture, open boundaries (`architecture.md`), module index, vertical-slice checklists, SVG trigger matrix, and crates/plugins/specs version matrix (`codebase-map.md`; mirror current manifests and specs and sync bumped versions strictly during `/commit`, `/wt-merge`, or `/release`). |
 | `docs/specs/*.md` & `docs/contracts/` | Category 1/2 normative specs (`nom-base`, `nom-sync`, `strat-ruleset`, `strat-plugin`, `strat-document`, `strat-config`, `strat-ui-kit`, `strat-server-mcp`), Category 3 living specs (`strat-core-state-events`, `strat-logging`, `strat-ui-framework`, `strat-ui-design`), and machine-readable `api-contract.json` -> `api-overview.md` (`scripts/sync-api-overview.py`). |
 | `docs/guides/*.md`, `docs/decisions/*.md`, `docs/assets/*.svg` | Non-expert visual guides, plugin/UI-kit/API references (`shell-and-plugin-api-reference.md`), ADRs, and living visual architecture SVG diagrams. |
 | Root `README.md`, `CHANGELOG.md`, `stratomicon.code-workspace` | Root entry point (`< 130`L), user-facing release history (`changelog-updater`), and VS Code settings/tasks/exclusions (enforced by `scripts/check-rules.py`). |
 
-## 2. Three-Tier Governance & Spec Lifecycle (`P-SPEC-DRAFT`)
+## 2. Three-Tier Governance & Spec Versioning (`P-SPEC-VERSION`)
 See `docs/spec-governance.md` for the authoritative category table of all `docs/` files:
-- **Category 1 (Public Standards)** (`NOM Base`, `NOM Sync`) and **Category 2 (Extension Contracts)** (`STRAT-RULESET`, `STRAT-DOC`, `STRAT-CONFIG`, `STRAT-PLUGIN`, `STRAT-SERVER-MCP`, `STRAT-UI-KIT`) MUST follow the strict draft lifecycle below.
-- **Category 3 (Internal Architecture)** (`strat-core-state-events`, `strat-logging`, `strat-ui-framework`, `strat-ui-design`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/spec-governance.md`, `docs/guides/*`, `docs/decisions/*`) are flexible living documentation and MAY be updated directly alongside code refactors without a formal spec lifecycle or `/verify-spec` pass (while retaining valid `docs/specs/` filename and `Version`/`Status` headers for files stored under `docs/specs/`).
+- **Category 1 (Public Standards)** (`NOM Base`, `NOM Sync`) require explicit user confirmation and full backward-compatibility and migration review before modification.
+- **Category 2 (Extension Contracts)** (`STRAT-RULESET`, `STRAT-DOC`, `STRAT-CONFIG`, `STRAT-PLUGIN`, `STRAT-SERVER-MCP`, `STRAT-UI-KIT`) require updated contract tests and explicit migration notes when changed.
+- **Category 3 (Internal Architecture)** (`strat-core-state-events`, `strat-logging`, `strat-ui-framework`, `strat-ui-design`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/spec-governance.md`, `docs/guides/*`, `docs/decisions/*`) are flexible living documentation updated directly alongside code refactors without `/verify-spec`.
 
-Strict lifecycle for **Category 1** and **Category 2** specs under `docs/specs/`:
-1. **Uniform naming and `-draft` creation:** Every file in `docs/specs/` MUST match `docs/specs/<namespace>-<topic>-spec-<X.Y.Z>[-draft].md` (`<namespace>` is `nom` or `strat`, SemVer without leading `v`). Create every new Category 1/2 specification or spec version as `docs/specs/<namespace>-<topic>-spec-<X.Y.Z>-draft.md` (header `**Version:** <X.Y.Z>-draft` and draft `**Status:**`). When revising an existing finalized Category 1/2 spec, copy from the current final into `<namespace>-<topic>-spec-<next-X.Y.Z>-draft.md`. Never create a new Category 1/2 spec version directly as a final file.
-2. **Draft-only edits (immutable finals):** Make ALL Category 1/2 specification edits exclusively in `*-draft.md` files. Never edit a finalized Category 1/2 spec (`<namespace>-<topic>-spec-<X.Y.Z>.md`) in place; open a new `-draft` version or edit an existing `-draft` for the target version instead. Category 1 changes require full backward-compatibility and migration review; Category 2 changes require contract test updates and explicit migration notes.
-3. **Cardinality:** Each spec family (`<namespace>-<topic>-spec`) allows **at most one** final version and **zero or more** parallel `-draft` versions with distinct `<X.Y.Z>` numbers (for example `1.4.0`, `1.4.1-draft`, and `1.5.0-draft`). Never keep both `<family>-<X.Y.Z>.md` and `<family>-<X.Y.Z>-draft.md` for the same version.
-4. **Finalization (explicit user confirmation only):**
-   - Run `/verify-spec <draft-filepath>` (`spec-verification-loop`) before finalizing normative Category 1/2 changes.
-   - Rename `docs/specs/<family>-<X.Y.Z>-draft.md` to `docs/specs/<family>-<X.Y.Z>.md`, strip `-draft` from `**Version:** <X.Y.Z>` and any `(Working Draft)` title suffix, and update `**Status:**` to final or baseline.
-   - Remove the superseded final version (`docs/specs/<family>-<old-X.Y.Z>.md`) so only one final remains (Git history retains older versions). Keep independent parallel `-draft` files intact (for example `1.5.0-draft` remains when `1.4.1-draft` finalizes to `1.4.1`).
-   - Update non-spec references (`AGENTS.md`, `docs/spec-governance.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/*.md`, `.agents/skills/*`) and affected open `-draft` specs to reference the new final; never edit finalized Category 1/2 sibling specs in place.
+Rules for all specifications under `docs/specs/`:
+1. **Single stable file, zero `-draft` files:** Every file in `docs/specs/` MUST match `docs/specs/<nom|strat>-<topic>-spec.md` with zero version suffixes and zero `-draft` files.
+2. **Minimum version `0.10.0` and non-draft headers:** Every spec MUST declare an exact SemVer `**Version:** X.Y.Z` header `>= 0.10.0` (new specs start at `0.10.0`), a non-draft title, and a non-draft `**Status:**` header.
+3. **Direct edits and commit-time minor increment:** Edit existing specs directly in place during tasks without bumping their version prematurely on `wt/<slug>` branches. At `/commit` or `/wt-merge` time, `scripts/bump-versions.py` increments every modified existing spec by `+1` minor (`X.Y.0` -> `X.(Y+1).0`) and synchronizes `docs/codebase-map.md` Section 1.2 (identical to crates and plugins).
+4. **Matrix sync for new or removed specs:** Whenever a spec file is added or removed, update both `docs/codebase-map.md` Section 1.2 and `docs/spec-governance.md` Section 4 (enforced by `scripts/check-rules.py`).
 
 ## 3. Sync & Formatting
 1. Place all descriptive documentation under `docs/` (`architecture.md`, `codebase-map.md`, `spec-governance.md`, `specs/*.md`, `guides/*.md`, `decisions/*.md` on demand); only `AGENTS.md`, `.agents/skills/`, and root `README.md`/`CHANGELOG.md` when present stay outside `docs/`. Update only the authoritative doc per contract; cross-link siblings instead of duplicating prose, and keep `docs/spec-governance.md` synchronized whenever documents under `docs/` are added, removed, or reclassified.
 2. Check `wc -c AGENTS.md` (< `24,000` bytes); preserve `AGENTS.md` Sec 7 open boundaries unless user confirms.
-3. Run `/verify-spec <draft-filepath>` (`spec-verification-loop`) on normative Category 1/2 `docs/specs/*-draft.md` edits and before finalizing a Category 1/2 draft.
+3. Run `/verify-spec <spec-filepath>` (`spec-verification-loop`) on normative Category 1/2 edits under `docs/specs/` when verifying specification consistency.
 4. **Formatting (`P-LANG-RULES`):** Follow `AGENTS.md` hygiene (`##`/`###`/`####` headings, no `---` outside frontmatter, avoid `—`, `:---` tables with `\|`, GitHub alerts `> [!NOTE]`/`> [!IMPORTANT]`, backticks for paths/symbols/commands/flags/directives, copy-paste shell blocks, generic placeholders `https://cloud.example.com`/`example-user`/`vault`).
 
 ## 4. Visual Architecture Diagrams (`docs/assets/*.svg`) Maintenance

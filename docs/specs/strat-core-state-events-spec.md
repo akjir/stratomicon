@@ -1,7 +1,7 @@
 # Stratomicon Core State Machine and Reactive Event Specification
 
-**Version:** 0.2.0
-**Status:** Final (extends `Core State Machine and Reactive Events 0.1.0`)
+**Version:** 0.10.0
+**Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
 This document defines Stratomicon's internal `stratomicon-core` service modularization and `MutationCoordinator` write pipeline, single-vault `CoreApi` state machine, deterministic vault teardown, off-lock `CoreBridge` execution with `vault_epoch` guards, `SQLite` v6 `FTS5` trigram indexing, generic declarative `query_engine/` and `trim_memory`, bounded domain event bus, host-mode remote vault-switching policy, and reactive transport and UI delivery pipeline.
