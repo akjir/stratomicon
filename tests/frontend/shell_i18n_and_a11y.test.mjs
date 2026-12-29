@@ -56,6 +56,10 @@ test("i18n normalizes locales, translates en/en-GB/de with safe interpolation, a
     // English strings stay identical to concise Sentence-case UI defaults.
     assert.equal(translateUi("en", "settings.tab.appearance"), "Appearance");
     assert.equal(translateUi("en", "settings.appearance.colorTheme"), "Color theme");
+    assert.equal(
+        translateUi("en", "settings.appearance.windowHoverFocus"),
+        "Focus window on hover"
+    );
     assert.equal(translateUi("en", "settings.appearance.behavior"), "Behavior");
     assert.equal(translateUi("en", "vault.createTitle"), "Create new vault");
     assert.equal(translateUi("en", "shortcuts.title"), "Keyboard shortcuts");
@@ -74,6 +78,10 @@ test("i18n normalizes locales, translates en/en-GB/de with safe interpolation, a
     // Authentic German translations across Settings, Vault, Startup recovery, Top Bar, Switcher, Shortcuts, Notifications.
     assert.equal(translateUi("de", "settings.tab.appearance"), "Erscheinungsbild");
     assert.equal(translateUi("de", "settings.appearance.colorTheme"), "Farbschema");
+    assert.equal(
+        translateUi("de", "settings.appearance.windowHoverFocus"),
+        "Fenster bei Mauskontakt fokussieren"
+    );
     assert.equal(translateUi("de", "vault.createTitle"), "Neuen Vault erstellen");
     assert.equal(translateUi("de", "startup.retryAction"), "Verbindung wiederholen");
     assert.equal(translateUi("de", "topbar.shortcutsAria"), "Tastenkürzel");
@@ -1100,5 +1108,38 @@ test("regression: startup error overlay traps focus, guards disposed state, and 
 
     for (const dispose of disposers) {
         dispose();
+    }
+});
+
+test("Settings controller initializes window hover focus checkbox off by default and wires setWindowHoverFocus / onWindowHoverFocusChange", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+    const changes = [];
+    const controller = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        onNotify() {},
+        async onPluginsChanged() {},
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+        onWindowHoverFocusChange(enabled) {
+            changes.push(enabled);
+        },
+    });
+    try {
+        assert.ok(elements.settingsWindowHoverFocusCheckbox);
+        assert.equal(elements.settingsWindowHoverFocusCheckbox.checked, false);
+
+        controller.setWindowHoverFocus(true);
+        assert.equal(elements.settingsWindowHoverFocusCheckbox.checked, true);
+
+        elements.settingsWindowHoverFocusCheckbox.checked = false;
+        elements.settingsWindowHoverFocusCheckbox.dispatchEvent({ type: "change" });
+        assert.deepEqual(changes, [false]);
+    } finally {
+        controller.dispose();
     }
 });

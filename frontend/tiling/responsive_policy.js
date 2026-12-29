@@ -20,7 +20,7 @@ const SOFT_KEYBOARD_WIDTH_TOLERANCE_PX = 8;
  * Resolves breakpoint, effective tiling vs maximum mode, ribbon placement, header reveal mode,
  * desktop hover-to-focus eligibility, gap size, split width multiplier, and soft-keyboard shrink
  * hysteresis state from current stage and device metrics.
- * @param {{ baselineStageHeight?: number, baselineStageWidth?: number, headerVisibility?: "auto" | "pinned", isAndroid?: boolean, isCoarsePointer?: boolean, isEditableFocused?: boolean, layoutExceedsBounds?: boolean, previousEffectiveMode?: string | null, previousSoftKeyboardShrinkActive?: boolean, previousStageHeight?: number, previousStageWidth?: number, stageHeight: number, stageWidth: number, userLayoutMode: "tiled" | "maximized", viewportWidth: number }} metrics Runtime metrics.
+ * @param {{ baselineStageHeight?: number, baselineStageWidth?: number, headerVisibility?: "auto" | "pinned", hoverFocus?: boolean, isAndroid?: boolean, isCoarsePointer?: boolean, isEditableFocused?: boolean, layoutExceedsBounds?: boolean, previousEffectiveMode?: string | null, previousSoftKeyboardShrinkActive?: boolean, previousStageHeight?: number, previousStageWidth?: number, stageHeight: number, stageWidth: number, userLayoutMode: "tiled" | "maximized", viewportWidth: number }} metrics Runtime metrics.
  * @returns {TilePresentationPolicy & { softKeyboardShrinkActive: boolean }}
  */
 export function resolvePresentationPolicy(metrics) {
@@ -31,6 +31,7 @@ export function resolvePresentationPolicy(metrics) {
     const isCoarsePointer = Boolean(metrics?.isCoarsePointer);
     const userLayoutMode = metrics?.userLayoutMode === "maximized" ? "maximized" : "tiled";
     const headerVisibility = metrics?.headerVisibility === "auto" ? "auto" : "pinned";
+    const hoverFocusRequested = metrics?.hoverFocus === true;
 
     const breakpoint = classifyBreakpoint(viewportWidth, isAndroid);
     const ribbonPlacement = viewportWidth < NARROW_PHONE_BREAKPOINT_PX ? "bottom" : "left";
@@ -40,7 +41,8 @@ export function resolvePresentationPolicy(metrics) {
             : headerVisibility === "auto"
               ? "hover-reveal"
               : "pinned";
-    const hoverFocusAllowed = !isAndroid && !isCoarsePointer && breakpoint !== "mobile";
+    const hoverFocusAllowed =
+        hoverFocusRequested && !isAndroid && !isCoarsePointer && breakpoint !== "mobile";
 
     const gapPx = breakpoint === "ultrawide" ? 8 : breakpoint === "mobile" ? 0 : 6;
     const outerGapPx = breakpoint === "ultrawide" ? 8 : breakpoint === "mobile" ? 0 : 6;

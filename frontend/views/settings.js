@@ -26,7 +26,7 @@ import { createSettingsServerPaneController } from "./settings_server_pane.js";
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
  * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void, setUiDensity: (density: string) => void }}
  */
 export function createShellSettingsController(options) {
@@ -51,6 +51,7 @@ export function createShellSettingsController(options) {
         onUiDensityChange,
         onWindowFrameChange,
         onWindowHeaderModeChange,
+        onWindowHoverFocusChange,
     } = options;
 
     /** @type {Array<() => void>} */
@@ -303,6 +304,7 @@ export function createShellSettingsController(options) {
         onUiDensityChange,
         onWindowFrameChange,
         onWindowHeaderModeChange,
+        onWindowHoverFocusChange,
         openSettings,
         pluginsActions,
         serverPane,
@@ -487,6 +489,11 @@ export function createShellSettingsController(options) {
                     mode === "auto" ? "auto" : "pinned";
             }
         },
+        setWindowHoverFocus(enabled) {
+            if (!state.disposed && elements.settingsWindowHoverFocusCheckbox) {
+                elements.settingsWindowHoverFocusCheckbox.checked = Boolean(enabled);
+            }
+        },
         setWindowState(windowState) {
             if (!state.disposed) {
                 applyWindowStateControls(elements, state, windowState);
@@ -557,6 +564,7 @@ function bindSettingsModalListeners(context) {
         onUiDensityChange,
         onWindowFrameChange,
         onWindowHeaderModeChange,
+        onWindowHoverFocusChange,
         openSettings,
         pluginsActions,
         serverPane,
@@ -598,6 +606,10 @@ function bindSettingsModalListeners(context) {
         const nextMode =
             elements.settingsWindowHeaderModeSelect?.value === "auto" ? "auto" : "pinned";
         void onWindowHeaderModeChange?.(nextMode);
+    });
+    bindListener(elements.settingsWindowHoverFocusCheckbox, "change", () => {
+        const nextEnabled = Boolean(elements.settingsWindowHoverFocusCheckbox?.checked);
+        void onWindowHoverFocusChange?.(nextEnabled);
     });
     bindListener(elements.settingsRestoreWorkspaceStateCheckbox, "change", () => {
         const nextEnabled = Boolean(elements.settingsRestoreWorkspaceStateCheckbox?.checked);

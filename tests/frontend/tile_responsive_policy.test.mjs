@@ -18,10 +18,32 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
     });
     assert.equal(defaultDesktop.breakpoint, "desktop");
     assert.equal(defaultDesktop.headerMode, "pinned");
-    assert.equal(defaultDesktop.hoverFocusEnabled, true);
+    assert.equal(
+        defaultDesktop.hoverFocusEnabled,
+        false,
+        "hover-to-focus must default to off when hoverFocus option is omitted"
+    );
+
+    const optInDesktop = resolvePresentationPolicy({
+        hoverFocus: true,
+        isAndroid: false,
+        isCoarsePointer: false,
+        layoutExceedsBounds: false,
+        stageHeight: 900,
+        stageWidth: 1400,
+        userLayoutMode: "tiled",
+        viewportWidth: 1440,
+    });
+    assert.equal(optInDesktop.breakpoint, "desktop");
+    assert.equal(
+        optInDesktop.hoverFocusEnabled,
+        true,
+        "hover-to-focus must activate on desktop tiled mode when hoverFocus is enabled"
+    );
 
     const ultrawide = resolvePresentationPolicy({
         headerVisibility: "auto",
+        hoverFocus: true,
         isAndroid: false,
         isCoarsePointer: false,
         layoutExceedsBounds: false,
@@ -39,6 +61,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
 
     const fineTablet = resolvePresentationPolicy({
         headerVisibility: "pinned",
+        hoverFocus: true,
         isAndroid: false,
         isCoarsePointer: false,
         layoutExceedsBounds: false,
@@ -53,6 +76,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
 
     const desktopMaximized = resolvePresentationPolicy({
         headerVisibility: "pinned",
+        hoverFocus: true,
         isAndroid: false,
         isCoarsePointer: false,
         layoutExceedsBounds: false,
@@ -70,6 +94,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
 
     const androidWide = resolvePresentationPolicy({
         headerVisibility: "pinned",
+        hoverFocus: true,
         isAndroid: true,
         isCoarsePointer: false,
         layoutExceedsBounds: false,
@@ -87,6 +112,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
 
     const mobile = resolvePresentationPolicy({
         headerVisibility: "pinned",
+        hoverFocus: true,
         isAndroid: false,
         isCoarsePointer: true,
         layoutExceedsBounds: false,
@@ -103,6 +129,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
 
     const coarseTabletPinned = resolvePresentationPolicy({
         headerVisibility: "pinned",
+        hoverFocus: true,
         isAndroid: false,
         isCoarsePointer: true,
         layoutExceedsBounds: false,
@@ -126,6 +153,7 @@ test("resolvePresentationPolicy handles ultrawide, desktop, tablet, and narrow m
 test("resolvePresentationPolicy auto-maximizes when tree overflows stage and honors soft-keyboard hysteresis", () => {
     const narrowOverflow = resolvePresentationPolicy({
         headerVisibility: "pinned",
+        hoverFocus: true,
         isAndroid: false,
         isCoarsePointer: false,
         layoutExceedsBounds: true,

@@ -84,6 +84,11 @@ const DE_MESSAGES = new Map([
         "Angeheftet zeigt Desktop-Kachelkopfzeilen immer an; Automatisch blendet sie aus, bis der obere Rand berührt wird (Touch-Geräte behalten eine feste Leiste).",
     ],
     ["settings.appearance.windowHeadersPinned", "Angeheftet"],
+    ["settings.appearance.windowHoverFocus", "Fenster bei Mauskontakt fokussieren"],
+    [
+        "settings.appearance.windowHoverFocusDesc",
+        "Gekachelte Fenster auf dem Desktop automatisch fokussieren, wenn der Mauszeiger darüber bewegt wird (im Vollbildmodus und auf Touch-Geräten deaktiviert).",
+    ],
     ["settings.categoriesAria", "Einstellungskategorien"],
     ["settings.close", "Schließen"],
     ["settings.pluginOptions", "Plugin-Optionen"],
@@ -272,6 +277,11 @@ const EN_MESSAGES = new Map([
         "Pinned keeps desktop tile headers always visible; Auto hides them until hovered near the top edge (touch devices keep a persistent bar).",
     ],
     ["settings.appearance.windowHeadersPinned", "Pinned"],
+    ["settings.appearance.windowHoverFocus", "Focus window on hover"],
+    [
+        "settings.appearance.windowHoverFocusDesc",
+        "Automatically focus tiled windows when moving the mouse pointer over them on desktop (ignored in maximum mode and on touch devices).",
+    ],
     ["settings.categoriesAria", "Settings categories"],
     ["settings.close", "Close"],
     ["settings.pluginOptions", "Plugin options"],

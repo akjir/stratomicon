@@ -920,6 +920,13 @@ mod tests {
             Some("pinned")
         );
         assert_eq!(
+            initial.document.get_bool(
+                &ConfigScope::module("app").expect("scope"),
+                "window_hover_focus"
+            ),
+            Some(false)
+        );
+        assert_eq!(
             initial
                 .document
                 .get_bool(&ConfigScope::module("server").expect("scope"), "auto_start"),
@@ -957,6 +964,35 @@ mod tests {
                 &ConfigScope::module("app").expect("scope"),
                 "window_header_mode",
                 ConfigValue::String("invalid".to_owned()),
+            ),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+        let hover_enabled = store
+            .set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "window_hover_focus",
+                ConfigValue::Bool(true),
+            )
+            .expect("setting app.window_hover_focus true must persist");
+        assert!(hover_enabled.raw_nom.contains("window_hover_focus true\n"));
+        assert!(!hover_enabled
+            .raw_nom
+            .contains("window_hover_focus \"true\""));
+        let hover_disabled = store
+            .set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "window_hover_focus",
+                ConfigValue::Bool(false),
+            )
+            .expect("setting app.window_hover_focus false must persist");
+        assert!(hover_disabled
+            .raw_nom
+            .contains("window_hover_focus false\n"));
+        assert!(matches!(
+            store.set_option(
+                &ConfigScope::module("app").expect("scope"),
+                "window_hover_focus",
+                ConfigValue::String("true".to_owned()),
             ),
             Err(CoreError::ConfigInvalidValue { .. })
         ));

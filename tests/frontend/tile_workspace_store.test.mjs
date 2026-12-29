@@ -6020,6 +6020,29 @@ test("tiling stage desktop hover-to-focus focuses hovered tiles only in tiled mo
     });
     assert.equal(documentObject.activeElement, outerInput);
 
+    // Omitting hoverFocusEnabled from policy defaults safely to off.
+    stage.reconcile(stageRect, {
+        effectiveMode: "tiled",
+        gapPx: 6,
+        gutterHitPx: 10,
+        headerMode: "pinned",
+        outerGapPx: 6,
+    });
+    store.focusWindow(win1.windowId, { switchWorkspace: false });
+    shell2.root.dispatchEvent({
+        bubbles: true,
+        buttons: 0,
+        clientX: 710,
+        clientY: 305,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(
+        store.getActiveWorkspace().focusedWindowId,
+        win1.windowId,
+        "omitting hoverFocusEnabled from policy must default hover-to-focus to off"
+    );
+
     // Disposal detaches document hover listeners cleanly.
     const callsBeforeDispose = focusCalls.length;
     stage.dispose();

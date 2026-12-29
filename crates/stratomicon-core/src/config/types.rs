@@ -113,6 +113,7 @@ impl ConfigDocument {
             "window_header_mode".to_owned(),
             ConfigValue::String("pinned".to_owned()),
         );
+        app.insert("window_hover_focus".to_owned(), ConfigValue::Bool(false));
         sections.insert(ConfigScope::Module("app".to_owned()), app);
 
         let mut global = BTreeMap::new();
@@ -1083,6 +1084,10 @@ mod tests {
             document.get_module_str("app", "window_header_mode"),
             Some("pinned")
         );
+        assert_eq!(
+            document.get_module_bool("app", "window_hover_focus"),
+            Some(false)
+        );
         assert_eq!(document.get_module_i64("editor", "tab_width"), Some(4));
         assert_eq!(document.get_module_str("global", "theme"), Some("dark"));
         assert_eq!(
@@ -1206,6 +1211,7 @@ mod tests {
                 "ui_density",
                 "window_frame",
                 "window_header_mode",
+                "window_hover_focus",
             ]
         );
         assert_eq!(
@@ -1231,6 +1237,10 @@ mod tests {
         assert_eq!(
             app_section.get("window_header_mode"),
             Some(&ConfigValue::String("pinned".to_owned()))
+        );
+        assert_eq!(
+            app_section.get("window_hover_focus"),
+            Some(&ConfigValue::Bool(false))
         );
         assert_eq!(document.get_module_str("global", "theme"), Some("dark"));
     }

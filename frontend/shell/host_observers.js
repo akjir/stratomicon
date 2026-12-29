@@ -397,6 +397,7 @@ export function createShellViewportController(context) {
                 baselineStageHeight,
                 baselineStageWidth,
                 headerVisibility: workspaceStore.getHeaderVisibility(),
+                hoverFocus: Boolean(state.windowHoverFocus),
                 isAndroid,
                 isCoarsePointer: cachedIsCoarsePointer,
                 isEditableFocused,

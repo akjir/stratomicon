@@ -632,10 +632,7 @@ export function createTilingStage(options) {
             return latestLayout;
         }
         latestEffectiveMode = policy.effectiveMode;
-        latestHoverFocusEnabled =
-            typeof policy.hoverFocusEnabled === "boolean"
-                ? policy.hoverFocusEnabled
-                : policy.effectiveMode === "tiled" && policy.headerMode !== "touch-bar";
+        latestHoverFocusEnabled = policy.hoverFocusEnabled === true;
         if (liveSplitOverride !== null && policy.effectiveMode === "tiled") {
             const tiledLayout = computeStageLayout(liveSplitOverride, stageRect, {
                 gapPx: policy.gapPx,

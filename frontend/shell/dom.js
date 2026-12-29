@@ -106,6 +106,7 @@ export function createInitialShellState(documentObject) {
         windowActiveEntities: new Map(),
         windowCloseRequestedUnsubscribe: null,
         windowHeaderMode: "pinned",
+        windowHoverFocus: false,
         windowState: createDefaultWindowState(),
         windowStateChangedUnsubscribe: null,
     };
@@ -114,7 +115,7 @@ export function createInitialShellState(documentObject) {
 /**
  * Creates the Shell appearance, reduced-motion, UI density, i18n language, window-header-mode,
  * ribbon icon order, and tracked `config.nom` persistence controller.
- * @param {{ documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: (() => MediaQueryList | null) | null, getSettingsController: () => ShellSettingsController | null, getVaultController?: (() => ShellVaultController | null) | null, globalObject?: StratomiconGlobalObject, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Appearance controller dependencies.
+ * @param {{ documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: (() => MediaQueryList | null) | null, getSettingsController: () => ShellSettingsController | null, getVaultController?: (() => ShellVaultController | null) | null, globalObject?: StratomiconGlobalObject, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, reconcileShellView?: (() => void) | null, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Appearance controller dependencies.
  */
 export function createShellAppearanceController(context) {
     const {
@@ -125,6 +126,7 @@ export function createShellAppearanceController(context) {
         getVaultController = null,
         globalObject = /** @type {StratomiconGlobalObject} */ (globalThis),
         notify,
+        reconcileShellView = null,
         renderRibbon = null,
         renderTopBar,
         state,
@@ -145,6 +147,8 @@ export function createShellAppearanceController(context) {
     const pendingThemeWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
     const pendingUiDensityWrites = new Set();
+    /** @type {Set<Promise<unknown>>} */
+    const pendingWindowHoverFocusWrites = new Set();
     /** @type {Map<string, number>} */
     const configWriteGenerations = new Map();
     /** @type {Map<string, Promise<unknown>>} */
@@ -192,6 +196,10 @@ export function createShellAppearanceController(context) {
         ribbonOrder: readSettingWriteState("module:app:ribbon_order", pendingRibbonOrderWrites),
         theme: readSettingWriteState("module:global:theme", pendingThemeWrites),
         uiDensity: readSettingWriteState("module:app:ui_density", pendingUiDensityWrites),
+        windowHoverFocus: readSettingWriteState(
+            "module:app:window_hover_focus",
+            pendingWindowHoverFocusWrites
+        ),
     });
 
     const emitThemeChanged = () => {
@@ -344,6 +352,23 @@ export function createShellAppearanceController(context) {
         }
     };
 
+    const setWindowHoverFocus = (enabled, hoverOptions = {}) => {
+        const normalized = Boolean(enabled);
+        state.windowHoverFocus = normalized;
+        getSettingsController()?.setWindowHoverFocus?.(normalized);
+        reconcileShellView?.();
+        if (hoverOptions.persist !== false) {
+            persistConfig(
+                { kind: "module", name: "app" },
+                "window_hover_focus",
+                normalized,
+                "shell.window_hover_focus_config_write_failed",
+                { enabled: normalized },
+                pendingWindowHoverFocusWrites
+            );
+        }
+    };
+
     const setRibbonOrder = (nextOrder, orderOptions = {}) => {
         const normalized = normalizeRibbonOrderList(nextOrder);
         const changed = !areRibbonOrderListsEqual(state.ribbonOrder, normalized);
@@ -408,6 +433,7 @@ export function createShellAppearanceController(context) {
         hasPendingRibbonOrderWrite: () => pendingRibbonOrderWrites.size > 0,
         hasPendingThemeWrite: () => pendingThemeWrites.size > 0,
         hasPendingUiDensityWrite: () => pendingUiDensityWrites.size > 0,
+        hasPendingWindowHoverFocusWrite: () => pendingWindowHoverFocusWrites.size > 0,
         persistThemeOption,
         pruneRibbonOrderForDisabledPlugins,
         setLanguage,
@@ -416,6 +442,7 @@ export function createShellAppearanceController(context) {
         setTheme,
         setUiDensity,
         setWindowHeaderMode,
+        setWindowHoverFocus,
         toggleHeaderVisibility,
         toggleTheme,
     };
@@ -743,6 +770,9 @@ export function queryShellElements(documentObject) {
         settingsWindowFrameSelect: documentObject.getElementById("settings-window-frame-select"),
         settingsWindowHeaderModeSelect: documentObject.getElementById(
             "settings-window-header-mode-select"
+        ),
+        settingsWindowHoverFocusCheckbox: documentObject.getElementById(
+            "settings-window-hover-focus-checkbox"
         ),
         stage: documentObject.getElementById("tile-stage"),
         startupErrorCopyButton: documentObject.getElementById("startup-error-copy-btn"),

@@ -169,6 +169,7 @@ export function createShellHostActions(context) {
         getVaultController,
         globalObject,
         notify,
+        reconcileShellView,
         renderRibbon,
         renderTopBar,
         state,

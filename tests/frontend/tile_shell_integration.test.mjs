@@ -193,6 +193,7 @@ async function createProductionTileShellHarness() {
     let siblingShell = null;
     const configWrites = [];
     let appHeaderMode = "pinned";
+    let appHoverFocus = false;
     let loggingEnabled = true;
 
     const transport = {
@@ -206,6 +207,7 @@ async function createProductionTileShellHarness() {
                 restore_workspace_state: true,
                 window_frame: "custom",
                 window_header_mode: appHeaderMode,
+                window_hover_focus: appHoverFocus,
             };
             config.modules.global = { theme: "dark" };
             config.modules.logging = {
@@ -324,6 +326,9 @@ async function createProductionTileShellHarness() {
             configWrites.push({ key, scope, value });
             if (scope?.kind === "module" && scope?.name === "app" && key === "window_header_mode") {
                 appHeaderMode = value;
+            }
+            if (scope?.kind === "module" && scope?.name === "app" && key === "window_hover_focus") {
+                appHoverFocus = Boolean(value);
             }
             if (scope?.kind === "module" && scope?.name === "logging" && key === "enabled") {
                 loggingEnabled = Boolean(value);
@@ -684,8 +689,8 @@ test("production Tile Shell fast switcher exits command prefix mode cleanly when
     }
 });
 
-test("desktop hover-to-focus routes hotkeys immediately to hovered tiles, skips Maximum Mode, and respects stationary cursor and overlays", async () => {
-    const { app, appShell, documentObject, setViewportSize, stage } =
+test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotkeys when enabled, and respects Maximum Mode, stationary cursor, and overlays", async () => {
+    const { app, appShell, configWrites, documentObject, setViewportSize, stage } =
         await createProductionTileShellHarness();
     try {
         // Spawn a second app-docs window and a sandboxed external iframe window alongside the default window.
@@ -703,11 +708,48 @@ test("desktop hover-to-focus routes hotkeys immediately to hovered tiles, skips 
         const sandboxIframe = iframeWindow.querySelector("iframe");
         assert.ok(sandboxIframe);
 
+        // Hover-to-focus starts disabled by default (Settings checkbox unchecked).
+        const hoverFocusCheckbox = documentObject.getElementById("settings-window-hover-focus-checkbox");
+        assert.ok(hoverFocusCheckbox, "Settings -> Appearance must provide hover-to-focus checkbox");
+        assert.equal(hoverFocusCheckbox.checked, false, "hover-to-focus option must default to off");
+
         // Initially the newly spawned mock-external window is focused.
         assert.equal(iframeWindow.dataset.focused, "true");
         assert.equal(firstDocs.dataset.focused, "false");
 
-        // Pointing at firstDocs focuses it immediately so Alt+[ toggles firstDocs' left drawer.
+        // Moving pointer over firstDocs while option is off must NOT transfer focus.
+        firstDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 190,
+            clientY: 250,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await flushMicrotasks();
+        assert.equal(
+            iframeWindow.dataset.focused,
+            "true",
+            "hovering another tile must not switch focus while app.window_hover_focus is off"
+        );
+        assert.equal(firstDocs.dataset.focused, "false");
+
+        // Enable hover-to-focus via Settings checkbox -> persists app.window_hover_focus = true.
+        hoverFocusCheckbox.checked = true;
+        hoverFocusCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.ok(
+            configWrites.some(
+                (write) =>
+                    write.scope?.kind === "module" &&
+                    write.scope?.name === "app" &&
+                    write.key === "window_hover_focus" &&
+                    write.value === true
+            ),
+            "enabling hover-to-focus checkbox must persist app.window_hover_focus = true"
+        );
+
+        // Pointing at firstDocs now focuses it immediately so Alt+[ toggles firstDocs' left drawer.
         const firstLeftToggle = firstDocs.querySelector(".tile-window-left-toggle");
         const secondLeftToggle = secondDocs.querySelector(".tile-window-left-toggle");
         const initialFirstLeftPressed = firstLeftToggle.getAttribute("aria-pressed");
@@ -856,6 +898,37 @@ test("desktop hover-to-focus routes hotkeys immediately to hovered tiles, skips 
         });
         await flushMicrotasks();
         assert.equal(documentObject.activeElement, topBarThemeBtn);
+
+        // Disabling hover-to-focus via Settings checkbox persists false and stops hover focus immediately.
+        setViewportSize(1404, 860);
+        await flushMicrotasks();
+        hoverFocusCheckbox.checked = false;
+        hoverFocusCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.ok(
+            configWrites.some(
+                (write) =>
+                    write.scope?.kind === "module" &&
+                    write.scope?.name === "app" &&
+                    write.key === "window_hover_focus" &&
+                    write.value === false
+            ),
+            "disabling hover-to-focus checkbox must persist app.window_hover_focus = false"
+        );
+        firstDocs.dispatchEvent({
+            bubbles: true,
+            buttons: 0,
+            clientX: 215,
+            clientY: 275,
+            pointerType: "mouse",
+            type: "pointermove",
+        });
+        await flushMicrotasks();
+        assert.equal(
+            secondDocs.dataset.focused,
+            "true",
+            "disabling hover-to-focus must immediately stop mouse-hover focus switching"
+        );
     } finally {
         app.dispose();
     }

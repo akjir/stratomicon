@@ -453,7 +453,7 @@ pub(super) fn validate_core_option_value(
     let max_tab = i64::try_from(MAX_EDITOR_TAB_WIDTH).unwrap_or(8);
 
     match (normalized, key) {
-        ("app", "restore_workspace_state")
+        ("app", "restore_workspace_state" | "window_hover_focus")
         | ("core", "seed_starter_vault")
         | ("editor", "auto_format" | "auto_indent" | "word_wrap")
         | ("history", "enabled")
@@ -958,7 +958,12 @@ mod tests {
 
     #[test]
     fn app_ui_density_and_reduced_motion_are_enforced_as_device_only() {
-        for key in ["ui_density", "reduced_motion", "ribbon_order"] {
+        for key in [
+            "ui_density",
+            "reduced_motion",
+            "ribbon_order",
+            "window_hover_focus",
+        ] {
             assert!(
                 ensure_tier_allows_option(ConfigTier::Device, "app", key).is_ok(),
                 "app.{key} must be allowed in Device tier"
@@ -1243,6 +1248,32 @@ mod tests {
             validate_option_entry(&app_scope, "ribbon_order", &ConfigValue::Bool(true)),
             Err(CoreError::ConfigInvalidValue { .. })
         ));
+    }
+
+    #[test]
+    fn app_window_hover_focus_accepts_booleans_and_rejects_other_types() {
+        let app_scope = ConfigScope::module("app").expect("app scope");
+        assert!(
+            validate_option_entry(&app_scope, "window_hover_focus", &ConfigValue::Bool(false))
+                .is_ok()
+        );
+        assert!(
+            validate_option_entry(&app_scope, "window_hover_focus", &ConfigValue::Bool(true))
+                .is_ok()
+        );
+        for invalid in [
+            ConfigValue::Integer(1),
+            ConfigValue::String("true".to_owned()),
+            ConfigValue::StringList(vec!["true".to_owned()]),
+        ] {
+            assert!(
+                matches!(
+                    validate_option_entry(&app_scope, "window_hover_focus", &invalid),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "app.window_hover_focus must reject non-boolean value {invalid:?}"
+            );
+        }
     }
 
     #[test]

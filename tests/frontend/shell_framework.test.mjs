@@ -2927,3 +2927,105 @@ test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with res
         appTwo.dispose();
     }
 });
+
+test("app.window_hover_focus hydrates from config, guards in-flight writes against stale config_changed, and logs write failures", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const baseTransport = createSkeletonTransport();
+    baseTransport.appConfig.window_hover_focus = true;
+
+    let coreEventListener = null;
+    let pendingWriteResolver = null;
+    let shouldFailNextWrite = false;
+    const loggedEvents = [];
+    const transport = {
+        ...baseTransport,
+        async logEvent(level, subsystem, event, fields, message) {
+            loggedEvents.push({ event, fields, level, message, subsystem });
+            return { recorded: true };
+        },
+        setConfigOption(scope, key, value) {
+            if (shouldFailNextWrite) {
+                shouldFailNextWrite = false;
+                return Promise.reject(new Error("Disk full"));
+            }
+            if (pendingWriteResolver === null && key === "window_hover_focus") {
+                return new Promise((resolve) => {
+                    pendingWriteResolver = async () => {
+                        const result = await baseTransport.setConfigOption(scope, key, value);
+                        resolve(result);
+                    };
+                });
+            }
+            return baseTransport.setConfigOption(scope, key, value);
+        },
+        subscribeEvents(handler) {
+            coreEventListener = handler;
+            return () => {
+                coreEventListener = null;
+            };
+        },
+    };
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: createInteractiveGlobal(1344, 860),
+        transport,
+    });
+    try {
+        await app.ready;
+        const checkbox = doc.getElementById("settings-window-hover-focus-checkbox");
+        assert.ok(checkbox, "hover-to-focus Settings checkbox must exist");
+        assert.equal(checkbox.checked, true, "checkbox must hydrate true from config.nom");
+
+        // Toggle off (starts in-flight write); stale config_changed must not revert checkbox to true.
+        checkbox.checked = false;
+        checkbox.dispatchEvent({ type: "change" });
+        assert.equal(typeof coreEventListener, "function");
+        coreEventListener({
+            event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+            seq: 2,
+            source: "core",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(
+            checkbox.checked,
+            false,
+            "stale config_changed must not revert an in-flight window_hover_focus toggle"
+        );
+
+        await pendingWriteResolver();
+        await flushMicrotasks();
+
+        // External config_changed updating window_hover_focus to true synchronizes the checkbox live.
+        baseTransport.appConfig.window_hover_focus = true;
+        coreEventListener({
+            event: {
+                keys: ["window_hover_focus"],
+                scope: { kind: "module", name: "app" },
+                type: "config_changed",
+            },
+            seq: 3,
+            source: "core",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(
+            checkbox.checked,
+            true,
+            "external config_changed must update hover-to-focus checkbox live"
+        );
+
+        // Write failure must be logged via transport.logEvent.
+        shouldFailNextWrite = true;
+        checkbox.checked = false;
+        checkbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.ok(
+            loggedEvents.some((entry) => entry.event === "shell.window_hover_focus_config_write_failed"),
+            "failed window_hover_focus config writes must be logged via transport.logEvent"
+        );
+    } finally {
+        app.dispose();
+    }
+});

@@ -47,7 +47,7 @@ Dragging any window by its **header grip** (or holding `Alt+Drag` anywhere insid
 
 ![Tile 6-zone drag-and-drop, window cardinality, and entity-blind routing](../assets/tile-interactions-and-window-modes.svg)
 
-Drag the thin **split gutter** between any two tiles to resize them, resize directly from the keyboard with `Alt+Ctrl+Arrow`, duplicate the focused window with `Alt+D`, double-click a gutter (or click **Balance** / `Alt+B`) to reset splits evenly to `50/50`, or step backward/forward through layout history with `Alt+Z` (Undo) and `Alt+Shift+Z` (Redo). In **Desktop Tiled Mode**, moving the mouse pointer over a tile automatically focuses that window (without scrolling or stealing focus during drags, open menus/modals, stationary layout shifts, or Maximum Mode) so hotkeys act immediately on the pointed window.
+Drag the thin **split gutter** between any two tiles to resize them, resize directly from the keyboard with `Alt+Ctrl+Arrow`, duplicate the focused window with `Alt+D`, double-click a gutter (or click **Balance** / `Alt+B`) to reset splits evenly to `50/50`, or step backward/forward through layout history with `Alt+Z` (Undo) and `Alt+Shift+Z` (Redo). Optional desktop hover-to-focus (`app.window_hover_focus`, off by default; enable **Focus window on hover** in `Settings -> Appearance`) automatically focuses tiled windows when moving the mouse pointer over them (without scrolling or stealing focus during drags, open menus/modals, stationary layout shifts, or Maximum Mode) so hotkeys act immediately on the pointed window.
 
 ## 4. Why Windows & Sandboxed Iframes Never Reload (Flat DOM Projection)
 

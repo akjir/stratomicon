@@ -102,6 +102,7 @@ export function createSkeletonTransport(overrides = {}) {
         restore_workspace_state: true,
         window_frame: "custom",
         window_header_mode: "pinned",
+        window_hover_focus: false,
     };
     const workspaceStateByVault = new Map();
     const restoreEnabledByVault = new Map();

@@ -436,6 +436,8 @@ export function createShellHost(options) {
         onWindowFrameChange: windowChrome.handleWindowFrameChange,
         onWindowHeaderModeChange: (nextMode) =>
             actions.setWindowHeaderMode(nextMode, { persist: true }),
+        onWindowHoverFocusChange: (nextEnabled) =>
+            actions.setWindowHoverFocus(nextEnabled, { persist: true }),
     });
 
     sessionStateController = createShellSessionStateController({
@@ -567,6 +569,7 @@ export function createShellHost(options) {
         hasPendingRibbonOrderWrite: actions.hasPendingRibbonOrderWrite,
         hasPendingThemeWrite: actions.hasPendingThemeWrite,
         hasPendingUiDensityWrite: actions.hasPendingUiDensityWrite,
+        hasPendingWindowHoverFocusWrite: actions.hasPendingWindowHoverFocusWrite,
         notify,
         pluginManager,
         pruneRibbonOrderForDisabledPlugins: actions.pruneRibbonOrderForDisabledPlugins,
@@ -578,6 +581,7 @@ export function createShellHost(options) {
         setTheme: actions.setTheme,
         setUiDensity: actions.setUiDensity,
         setWindowHeaderMode: actions.setWindowHeaderMode,
+        setWindowHoverFocus: actions.setWindowHoverFocus,
         settingsController,
         state,
         vaultController,

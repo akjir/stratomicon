@@ -2167,6 +2167,7 @@ interface ShellHostState {
     windowActiveEntities: Map<string, Readonly<ShellActiveEntityInfo>>;
     windowCloseRequestedUnsubscribe: (() => void) | null;
     windowHeaderMode: "auto" | "pinned";
+    windowHoverFocus: boolean;
     windowState: WindowState;
     windowStateChangedUnsubscribe: (() => void) | null;
 }
@@ -2220,6 +2221,7 @@ interface ShellSettingsController {
         vaultKey?: string | null
     ) => void;
     setWindowHeaderMode?: (mode: "auto" | "pinned") => void;
+    setWindowHoverFocus?: (enabled: boolean) => void;
     setWindowState: (windowState: WindowState) => void;
 }
 
